@@ -70,7 +70,9 @@ pub fn shows_form(request: &Value, state: &CardState) -> bool {
 }
 
 /// The web view of the form in `request`: its HTML, an Other answer for every choice that
-/// allows one (by field name), and the card's colors and text size.
+/// allows one (by field name), and the card's colors and text size. The page's own
+/// validation holds a submit back unless the daemon marks the form's rules advisory
+/// (`metadata.formRulesAdvisory`, OMP 19.2 and later).
 pub fn form_options(request: &Value, theme: WebTheme) -> Option<WebViewOptions> {
     let other = get(get(request, "input"), "questions")
         .as_array()?
@@ -83,7 +85,14 @@ pub fn form_options(request: &Value, theme: WebTheme) -> Option<WebViewOptions> 
         other,
         other_label: t("message.question.otherPlaceholder"),
         theme,
+        enforce_rules: !rules_advisory(request),
     })
+}
+
+/// The form's rules (`required`, `pattern`, ranges) are advisory: every question may be
+/// left as it is, and Dismiss cancels rather than submitting the empty form.
+fn rules_advisory(request: &Value) -> bool {
+    get(get(request, "metadata"), "formRulesAdvisory") == true
 }
 
 /// parseQuestionFormQuestions: None unless every question is well formed.
@@ -181,7 +190,8 @@ impl CardState {
             return true;
         }
         if !q.shows_text_input() {
-            return false;
+            // A choice without a free-text answer may be left unanswered when it says so.
+            return q.allow_empty;
         }
         if self
             .other_texts
@@ -1112,6 +1122,7 @@ fn form_card(
         border: p.border,
         accent: p.accent,
         surface: p.surface2,
+        danger: p.danger,
         font_size: d.look.ui(14.0),
     };
     let mut field = None;
@@ -1324,7 +1335,8 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
     // The answer names its fields; the form's HTML need not travel back.
     input.remove("html");
     if dismiss {
-        let submit_empty = qs.iter().all(|q| q.allow_empty && q.options.is_empty());
+        let submit_empty =
+            !rules_advisory(r) && qs.iter().all(|q| q.allow_empty && q.options.is_empty());
         if !submit_empty {
             return json!({"behavior": "deny", "message": "Dismissed by user"});
         }

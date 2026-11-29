@@ -13,6 +13,19 @@ pub(super) struct Usage {
     accounts_without_usage: Vec<Credential>,
     #[serde(default)]
     disabled_credentials: Vec<Credential>,
+    /// OAuth logins a provider refused under its organization's policy (`omp usage` 19.2+).
+    #[serde(default)]
+    org_policy_rejected_accounts: Vec<Rejected>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rejected {
+    provider: String,
+    #[serde(flatten)]
+    identity: Identity,
+    /// When OMP tries the login again, in Unix milliseconds.
+    blocked_until_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -318,6 +331,35 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
             report,
         });
     };
+    // OMP sends no request through a login its provider refused under the organization's
+    // policy until the block ends, so that outranks the login's quota: these rows go first.
+    // Keep an unnamed rejected login as its own row rather than guessing which quota is its own.
+    for rejected in usage
+        .org_policy_rejected_accounts
+        .into_iter()
+        .filter(|row| native_provider(&row.provider))
+    {
+        let until = rejected
+            .blocked_until_ms
+            .and_then(|at| DateTime::from_timestamp_millis(at.trunc() as i64))
+            .map(|at| {
+                format!(
+                    " OMP tries it again after {}.",
+                    at.format("%Y-%m-%d %H:%M UTC")
+                )
+            })
+            .unwrap_or_default();
+        measured_providers.insert(rejected.provider.clone());
+        add(
+            &rejected.provider,
+            rejected.identity.key(&rejected.provider),
+            None,
+            rejected.identity.label(),
+            no_quota(&format!(
+                "The provider rejected this login under its organization's policy, so OMP does not use it.{until}"
+            )),
+        );
+    }
     let mut candidates = HashMap::<String, usize>::new();
     for report in &usage.reports {
         *candidates.entry(report.provider.clone()).or_default() += 1;

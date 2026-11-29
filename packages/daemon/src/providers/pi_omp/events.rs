@@ -307,6 +307,13 @@ impl Mapper {
     pub fn set_cwd(&mut self, cwd: &str) {
         self.permissions.set_cwd(cwd);
     }
+    /// The OMP release this session runs, once its `--version` answered. An `ask` form's
+    /// rules became advisory in 19.2 (see `ask_form`).
+    pub fn set_runtime_version(&mut self, version: &semver::Version) {
+        self.permissions.set_advisory_form_rules(
+            self.family == "omp" && *version >= semver::Version::new(19, 2, 0),
+        );
+    }
     pub fn set_bridged_tools(&mut self, tools: &Value) {
         self.bridged.clear();
         for pair in array(tools) {
@@ -626,7 +633,7 @@ impl Mapper {
             }
             "tool_execution_start"=>{let id=string(&frame["toolCallId"]);let name=string(&frame["toolName"]);let args=&frame["args"];self.tools.insert(id.into(),(name.into(),args.clone()));if let Some(req)=self.permissions.start(&self.family,&self.provider,id,name,args){let mut e=self.event("permission_requested");e["request"]=req;out.push(e);}out.extend(self.tool_events(ToolCall { id, name, args },"running",&Value::Null,&Value::Null,false));},
             "tool_execution_update"=>{let id=string(&frame["toolCallId"]);if let Some((name,args))=self.tools.get(id).cloned(){out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },"running",&frame["partialResult"],&Value::Null,false));}},
-            "tool_execution_end"=>{let id=string(&frame["toolCallId"]);let (name,args)=self.tools.remove(id).unwrap_or_else(||(string(&frame["toolName"]).into(),Value::Null));self.permissions.finish(id,&name);let result=&frame["result"];let failed=frame["isError"]==true||(self.family=="omp"&&name=="web_search"&&result["details"]["error"].is_string());let error=if !failed{Value::Null}else if self.family=="omp"{json!(tools::failure(result))}else{result.clone()};out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },if failed{"failed"}else{"completed"},result,&error,false));if name=="task"{self.extensions.finish_card(id);self.card_updates.remove(id);}},
+            "tool_execution_end"=>{let id=string(&frame["toolCallId"]);let (name,args)=self.tools.remove(id).unwrap_or_else(||(string(&frame["toolName"]).into(),Value::Null));self.permissions.finish(id,&name);let result=&frame["result"];let failed=frame["isError"]==true||(self.family=="omp"&&name=="web_search"&&result["details"]["error"].is_string());let error=if !failed{Value::Null}else if self.family=="omp"{json!(tools::failure(&name,result))}else{result.clone()};out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },if failed{"failed"}else{"completed"},result,&error,false));if name=="task"{self.extensions.finish_card(id);self.card_updates.remove(id);}},
             "extension_error" if self.family == "omp" => {
                 let extension = string(&frame["extensionPath"])
                     .rsplit(['/', '\\'])
@@ -816,7 +823,7 @@ impl Mapper {
                         && result["details"]["error"].is_string());
                 let error = if failed {
                     json!(if self.family == "omp" {
-                        tools::failure(&result)
+                        tools::failure(&name, &result)
                     } else {
                         tools::text(&result).unwrap_or_else(|| "Tool call failed".into())
                     })
@@ -940,7 +947,7 @@ mod tests {
         let args = json!({"title":"오류 상태 집계","language":"py","code":"print('결과')",
             "timeout":30,"reset":false});
         let partial = json!({"content":[{"type":"text","text":"partial result"}]});
-        let result = json!({"content":[{"type":"text","text":"example error"}],
+        let result = json!({"content":[{"type":"text","text":"example error\n[exit code 3]"}],
             "details":{"title":"not the request title","exitCode":1}});
         let tool = |events: Vec<Value>| {
             events
@@ -983,6 +990,30 @@ mod tests {
         assert_eq!(restored["detail"], finished["detail"]);
         assert_eq!(restored["status"], "failed");
         assert_eq!(restored["error"], finished["error"]);
+    }
+
+    /// A failed command ends with `Command exited with code N` before OMP 19.3 and with
+    /// `[exit code N]` since; both carry the status in `details.exitCode`.
+    #[test]
+    fn omp_failed_command_names_its_exit_status_across_notice_formats() {
+        for notice in ["Command exited with code 3", "[exit code 3]"] {
+            let mut mapper = Mapper::new("omp", "omp");
+            mapper.map(&json!({"type":"tool_execution_start","toolCallId":"sh",
+                "toolName":"bash","args":{"command":"make"}}));
+            let output = format!("Command exited with code 9\nsecond line\n\n\n{notice}");
+            let events = mapper.map(&json!({"type":"tool_execution_end","toolCallId":"sh",
+                "toolName":"bash","isError":true,
+                "result":{"content":[{"type":"text","text":output}],"details":{"exitCode":3}}}));
+            let item = events
+                .iter()
+                .find(|event| event["item"]["type"] == "tool_call")
+                .map(|event| &event["item"])
+                .expect("tool timeline item");
+            assert_eq!(item["status"], "failed", "{notice}");
+            assert_eq!(item["error"], "Command exited with code 3", "{notice}");
+            assert_eq!(item["detail"]["exitCode"], 3, "{notice}");
+            assert_eq!(item["detail"]["output"], output, "{notice}");
+        }
     }
 
     #[test]

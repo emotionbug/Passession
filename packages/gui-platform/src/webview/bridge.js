@@ -44,7 +44,8 @@
         }
 
         function submit() {
-            if (form && !form.reportValidity()) {
+            // A form whose rules are advisory is sent as it stands (`enforceRules: false`).
+            if (form && config.enforceRules !== false && !form.reportValidity()) {
                 post({ type: "invalid" });
                 return;
             }

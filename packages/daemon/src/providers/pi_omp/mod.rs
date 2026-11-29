@@ -334,6 +334,7 @@ impl AgentProvider for JsonlProvider {
         let persistence = history::import_persistence(
             &self.spec.id,
             handle,
+            &path,
             stored_config["cwd"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Import requires cwd"))?,

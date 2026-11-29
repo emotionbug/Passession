@@ -45,6 +45,8 @@ pub struct WebTheme {
     pub accent: Vec4,
     /// Fields and code.
     pub surface: Vec4,
+    /// The outline of a field whose own rule (`required`, `pattern`, a range) is broken.
+    pub danger: Vec4,
     /// CSS px, equal to the app's logical px.
     pub font_size: f64,
 }
@@ -58,6 +60,9 @@ pub struct WebViewOptions {
     /// Placeholder of the Other text field.
     pub other_label: String,
     pub theme: WebTheme,
+    /// Hold a submit back while the page's own validation fails. False for a form whose
+    /// rules are advisory: a broken field is outlined and the form is sent as it stands.
+    pub enforce_rules: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +233,7 @@ input[type=password],input[type=tel],input[type=time],input[type=datetime-local]
 box-sizing:border-box;max-width:100%;background:var(--paseo-surface);border:1px solid var(--paseo-border);\
 border-radius:6px;padding:5px 8px}textarea{width:100%;min-height:4.5em}\
 input:focus,select:focus,textarea:focus{outline:2px solid var(--paseo-accent);outline-offset:-1px}\
+input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--paseo-danger)}\
 input[type=radio],input[type=checkbox]{margin:0 6px 0 0;vertical-align:-2px}\
 a{color:var(--paseo-accent)}code,pre,kbd{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.92em}\
 code{background:var(--paseo-surface);border-radius:4px;padding:1px 4px}\
@@ -253,12 +259,14 @@ pub fn config(options: &WebViewOptions) -> Value {
         "dark": theme.dark,
         "other": options.other,
         "otherLabel": options.other_label,
+        "enforceRules": options.enforce_rules,
         "theme": {
             "--paseo-fg": css_color(theme.foreground),
             "--paseo-muted": css_color(theme.muted),
             "--paseo-border": css_color(theme.border),
             "--paseo-accent": css_color(theme.accent),
             "--paseo-surface": css_color(theme.surface),
+            "--paseo-danger": css_color(theme.danger),
             "--paseo-size": format!("{}px", theme.font_size),
         },
     })
@@ -344,6 +352,7 @@ mod tests {
             border: Vec4::default(),
             accent: Vec4::default(),
             surface: Vec4::default(),
+            danger: Vec4::default(),
             font_size: 14.0,
         };
         let page = wrap_html("<form><script>x()</script></form>", &theme);

@@ -835,7 +835,8 @@
       "completed": "Context compacted",
       "failed": "Context compaction failed",
       "skipped": "Context compaction skipped",
-      "handoff": "Context handed off"
+      "handoff": "Context handed off",
+      "clear": "Context cleared"
     }
   },
   "importSession": {

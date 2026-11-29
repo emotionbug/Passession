@@ -432,6 +432,9 @@ fn fake_native_omp() {
                     json!({"output":"captured output","exitCode":130,"cancelled":true}),
                 );
             }
+            "clear_context" => {
+                respond(&q, json!({"droppedCount":1}));
+            }
             "cycle_model" => {
                 provider = "openai-codex";
                 account = None;

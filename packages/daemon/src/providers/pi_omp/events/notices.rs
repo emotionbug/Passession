@@ -279,17 +279,28 @@ pub fn runtime(event: &Value) -> Option<Value> {
             let role = string(&event["role"]);
             let from = string(&event["from"]);
             let to = string(&event["to"]);
+            // Why OMP left the model: the failed request's error, or the usage or
+            // credential condition.
+            let reason = event["reason"].as_str().map(str::trim).unwrap_or("");
+            let mut text = format!("{from} -> {to}");
+            if !reason.is_empty() {
+                text = format!("{text}\n{reason}");
+            }
+            let mut metadata = json!({"synthetic":true,"source":"omp_retry_fallback_applied","role":role,"from":from,"to":to});
+            if !reason.is_empty() {
+                metadata["reason"] = json!(reason);
+            }
             Some(status(
                 format!("omp-retry-fallback:{}", hash(&[role, from, to], true)),
                 "omp_retry_fallback",
                 NoticeDetail {
                     label: format!("OMP fallback applied for {role}"),
-                    text: format!("{from} -> {to}"),
+                    text,
                     icon: "sparkles",
                 },
                 "completed",
                 Value::Null,
-                json!({"synthetic":true,"source":"omp_retry_fallback_applied","role":role,"from":from,"to":to}),
+                metadata,
             ))
         }
         "retry_fallback_succeeded" if event["role"].is_string() && event["model"].is_string() => {

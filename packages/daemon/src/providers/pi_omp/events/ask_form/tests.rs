@@ -639,6 +639,55 @@ fn invalid_answer_keeps_the_card_pending() {
     assert_eq!(mapper.pending_permissions().len(), 1);
 }
 
+/// OMP 19.1 fails the `ask` when the data breaks a `required` rule, so the card holds such
+/// an answer back. OMP 19.2 and later take the answer as given: a required text left empty
+/// is sent empty and a single choice left unanswered is left out.
+#[test]
+fn rules_are_enforced_only_while_omp_enforces_them() {
+    const HTML: &str = "<form><fieldset><legend>Channel</legend>\
+        <label><input type='radio' name='channel' value='stable' required> Stable</label>\
+        <label><input type='radio' name='channel' value='beta'> Beta</label></fieldset>\
+        <label>Release name <input type='text' name='name' required pattern='[a-z]+'></label>\
+        <label>Rollout hours <input type='number' name='hours' value='36'></label></form>";
+    let card_answer = json!({"behavior":"allow","updatedInput":{"answers":{"Rollout hours":"36"}}});
+    let html_answer = json!({"behavior":"allow","formData":{"values":{"hours":["36"]},"other":{}}});
+    let allow_empty = |card: &Value| -> Vec<bool> {
+        card["input"]["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|question| question["allowEmpty"] == true)
+            .collect()
+    };
+
+    for version in [None, Some(semver::Version::new(19, 1, 1))] {
+        for answer in [&card_answer, &html_answer] {
+            let mut mapper = Mapper::new("omp", "omp");
+            if let Some(version) = &version {
+                mapper.set_runtime_version(version);
+            }
+            let card = form_card(&mut mapper, HTML);
+            assert!(card["metadata"].get("formRulesAdvisory").is_none());
+            assert_eq!(allow_empty(&card), [false, false, true]);
+            assert!(mapper.permission_response("form-1", answer).is_err());
+            assert_eq!(mapper.pending_permissions().len(), 1);
+        }
+    }
+
+    for answer in [&card_answer, &html_answer] {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.set_runtime_version(&semver::Version::new(19, 2, 0));
+        let card = form_card(&mut mapper, HTML);
+        assert_eq!(card["metadata"]["formRulesAdvisory"], true);
+        assert_eq!(allow_empty(&card), [true, true, true]);
+        assert_eq!(
+            mapper.permission_response("form-1", answer).unwrap(),
+            json!({"type":"extension_ui_response","id":"form-1","data":{"name":"","hours":"36"}})
+        );
+        assert!(mapper.pending_permissions().is_empty());
+    }
+}
+
 /// The first dialog OMP sends for `html`.
 fn omp_first_dialog(html: &str) -> Value {
     let mut first = None;

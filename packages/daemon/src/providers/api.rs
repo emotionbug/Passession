@@ -515,13 +515,18 @@ pub trait AgentSession: Send + Sync {
     async fn set_feature(&self, feature: &str, value: Value) -> Result<()>;
     async fn rewind(&self, target: RewindTarget, message_id: &str) -> Result<()>;
     /// Recognize without requests or events. The manager publishes the accepted
-    /// prompt before polling this owned operation outside its admission barrier.
+    /// prompt before polling this owned operation. Most commands run outside the
+    /// prompt admission barrier; only commands that require ordering run inside it.
     /// Execution failures become command-error stream events, not rejected sends.
     fn prepare_out_of_band(
         self: Arc<Self>,
         _prompt: &Value,
     ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
         None
+    }
+    /// Whether this recognized command must finish before admitting the next prompt.
+    fn out_of_band_requires_order(&self, _prompt: &Value) -> bool {
+        false
     }
     /// Some providers return a turn ID before their native prompt request is
     /// acknowledged. They return that turn's correlated acknowledgement here,

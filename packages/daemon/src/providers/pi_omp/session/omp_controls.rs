@@ -45,6 +45,11 @@ pub(in crate::providers::pi_omp) const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("handoff", "Hand off with an OMP summary", "[instructions]"),
     (
+        "clear",
+        "Clear the conversation context in place, keeping the session",
+        "",
+    ),
+    (
         "fork",
         "Fork the native conversation into a new Passession agent",
         "[entry id]",
@@ -455,17 +460,34 @@ impl Session {
                     let id = number.parse::<u64>().map_err(|_| usage())?;
                     let account = accounts.iter().find(|account| account["credentialId"] == id)
                         .ok_or_else(|| anyhow!("No stored account #{id} for OMP provider {provider}; run /logout {provider} to list accounts"))?;
-                    runtime
+                    let removed = runtime
                         .request(json!({"type":"logout","providerId":provider,"credentialId":id}))
                         .await?;
                     self.inner
                         .after_authentication()
                         .await
                         .context("Signed out, but could not refresh OMP session data")?;
-                    format!(
+                    let mut output = format!(
                         "Signed out of OMP provider {provider}: {}.",
                         label(account, "label")
-                    )
+                    );
+                    // OMP 19.3 revokes the credential at the provider and says when that
+                    // failed; the stored credential is removed either way.
+                    if let Some(error) = removed["signOutError"].as_str().filter(|e| !e.is_empty())
+                    {
+                        output.push_str(&format!(
+                            " The provider's own sign-out failed, so the login may still be valid there: {error}"
+                        ));
+                    }
+                    if let Some(source) = removed["remainingSource"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        output.push_str(&format!(
+                            " OMP still authenticates {provider} through {source}."
+                        ));
+                    }
+                    output
                 } else if accounts.is_empty() {
                     format!("OMP has no stored credentials for {provider}.")
                 } else {
@@ -632,6 +654,7 @@ impl Session {
                 }
             }
             ("handoff", _) => return self.native_handoff(&runtime, args).await,
+            ("clear", []) => return self.native_clear().await,
             ("fork", [] | [_]) => return self.native_fork(words.first().copied()).await,
             ("todo", [verb, ..]) if verb.eq_ignore_ascii_case("edit") => {
                 let edit = args
@@ -642,6 +665,35 @@ impl Session {
             _ => return Err(usage()),
         };
         self.inner.out_of_band_message(output).await
+    }
+
+    /// OMP's `/clear`: the model's context starts empty while the session, its settings and
+    /// its transcript stay, so the conversation shown here keeps its rows above a marker.
+    /// The request exists since OMP 19.3 (`clear_context`).
+    async fn native_clear(&self) -> Result<()> {
+        let _gate = self.inner.lock_operation().await?;
+        let native = self.inner.refresh().await?;
+        self.inner.require_idle(&native, "clearing the context")?;
+        if let Err(error) = self
+            .inner
+            .runtime()?
+            .request(json!({"type":"clear_context"}))
+            .await
+        {
+            if error.to_string().contains("Unknown command") {
+                bail!(
+                    "This OMP cannot clear its context from Passession. Update OMP to 19.3 or later."
+                );
+            }
+            bail!("Failed to clear the OMP context: {error}");
+        }
+        self.inner.emit(json!({"type":"timeline","provider":self.inner.spec.id,"item":{"type":"compaction","status":"completed","trigger":"clear"}})).await?;
+        let after = self
+            .inner
+            .refresh()
+            .await
+            .context("OMP cleared its context, but the session state could not be read")?;
+        self.inner.publish_control_state(&after).await
     }
 
     async fn native_handoff(&self, runtime: &Transport, instructions: &str) -> Result<()> {

@@ -810,7 +810,7 @@ fn timeline(value: &mut Value) -> Result<()> {
                 "status",
                 Enum(&["loading", "completed", "failed", "skipped"]),
             ),
-            ("trigger?", Enum(&["auto", "manual", "handoff"])),
+            ("trigger?", Enum(&["auto", "manual", "handoff", "clear"])),
             ("preTokens?", Number),
         ],
         "plugin" => &[

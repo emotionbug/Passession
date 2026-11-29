@@ -104,6 +104,67 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
     );
 }
 
+/// `omp usage` 19.2 and later lists OAuth logins a provider refused under its organization's
+/// policy. OMP sends nothing through such a login, so its row says that instead of a quota,
+/// and the login is not listed twice.
+#[test]
+fn omp_org_policy_rejection_outranks_the_login_quota() {
+    let mut payload = usage();
+    let baseline = normalize::project(
+        serde_json::from_value(payload.clone()).unwrap(),
+        Some(serde_json::from_value(accounts()).unwrap()),
+        "fixture",
+    )
+    .len();
+    payload["orgPolicyRejectedAccounts"] = json!([{"provider":"anthropic","type":"oauth",
+        "email":"dev@example.test","orgId":"work","orgName":"Work",
+        "status":"rejected by org policy","eligible":false,"blockedUntilMs":1750003600000u64}]);
+    let rows = normalize::project(
+        serde_json::from_value(payload).unwrap(),
+        Some(serde_json::from_value(accounts()).unwrap()),
+        "fixture",
+    );
+    assert_eq!(rows.len(), baseline);
+    let report = &rows
+        .values()
+        .find(|row| row.label == "OMP · anthropic · dev@example.test · Work")
+        .unwrap()
+        .report;
+    assert_eq!(report["status"], "unavailable");
+    let detail = report["problem"]["detail"].as_str().unwrap();
+    assert!(detail.contains("organization's policy"), "{detail}");
+    assert!(detail.contains("2025-06-15 16:06 UTC"), "{detail}");
+    validate_report(report.clone()).unwrap();
+}
+
+#[test]
+fn omp_org_policy_rejection_without_identity_is_still_reported() {
+    let rows = normalize::project(
+        serde_json::from_value(json!({"reports":[],"orgPolicyRejectedAccounts":[
+            {"provider":"anthropic","type":"oauth","status":"rejected by org policy",
+             "eligible":false,"blockedUntilMs":1750003600000u64}
+        ]}))
+        .unwrap(),
+        Some(
+            serde_json::from_value(json!({
+                "accounts":[{"provider":"anthropic","identityKey":null}]
+            }))
+            .unwrap(),
+        ),
+        "fixture",
+    );
+    assert_eq!(rows.len(), 1);
+    let row = rows.values().next().unwrap();
+    assert_eq!(row.label, "OMP · anthropic · Account 1");
+    assert_eq!(row.report["status"], "unavailable");
+    assert!(
+        row.report["problem"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("organization's policy")
+    );
+}
+
 #[cfg(unix)]
 fn spec(
     id: &str,

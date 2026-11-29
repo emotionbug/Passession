@@ -5,6 +5,11 @@
 //! Paseo answers those dialogs itself, checking each one against the dialog OMP's own rules
 //! predict. A dialog that does not match stops the replay and is shown to the user, with
 //! every later one.
+//!
+//! OMP 19.1 refuses form data that breaks a field's `required`, `pattern` or range rule and
+//! fails the `ask`, so the card holds such an answer back. OMP 19.2 and later only flag those
+//! rules in their own dialog and take the answer as given ("reply to the question instead of
+//! satisfying it"); the card then lets every field be left as it is.
 
 mod dom;
 mod images;
@@ -33,6 +38,9 @@ pub(super) struct AskForm {
     plans: Vec<Plan>,
     title: String,
     trailing: Vec<String>,
+    /// The card holds back an answer that breaks a field's `required` rule (see the module
+    /// text); false once OMP itself only flags the rules.
+    enforced: bool,
     stage: Stage,
 }
 
@@ -86,7 +94,8 @@ enum PlanKind {
 
 #[derive(Clone, Debug)]
 enum Target {
-    Single(Pick),
+    /// `None`: a single choice left unanswered, which only a form with advisory rules takes.
+    Single(Option<Pick>),
     Multi {
         picks: BTreeSet<usize>,
         other: Option<String>,
@@ -278,6 +287,7 @@ impl AskForm {
             plans,
             title,
             trailing: pending,
+            enforced: true,
             stage: Stage::Waiting,
         })
     }
@@ -285,6 +295,13 @@ impl AskForm {
     /// Resolves the form's image paths against `cwd` when the card is built.
     pub(super) fn with_cwd(mut self, cwd: Option<PathBuf>) -> Self {
         self.cwd = cwd;
+        self
+    }
+
+    /// `enforced`: OMP refuses an answer that breaks the form's rules. Otherwise it takes the
+    /// answer as given.
+    pub(super) fn with_rules(mut self, enforced: bool) -> Self {
+        self.enforced = enforced;
         self
     }
 
@@ -387,7 +404,7 @@ impl AskForm {
                                 }
                             })
                             .collect();
-                        json!({"question":text,"header":plan.header,"name":plan.name,"options":options,"multiSelect":multi,"allowOther":other.is_some(),"allowEmpty":*multi && !required})
+                        json!({"question":text,"header":plan.header,"name":plan.name,"options":options,"multiSelect":multi,"allowOther":other.is_some(),"allowEmpty":!self.enforced || (*multi && !required)})
                     }
                     PlanKind::Text {
                         value,
@@ -395,7 +412,7 @@ impl AskForm {
                         required,
                         ..
                     } => {
-                        let mut q = json!({"question":text,"header":plan.header,"name":plan.name,"options":[],"multiSelect":false,"allowEmpty":!required});
+                        let mut q = json!({"question":text,"header":plan.header,"name":plan.name,"options":[],"multiSelect":false,"allowEmpty":!self.enforced || !required});
                         if !placeholder.is_empty() {
                             q["placeholder"] = json!(placeholder);
                         }
@@ -412,7 +429,12 @@ impl AskForm {
             Some(cwd) => images::inline(&self.html, cwd),
             None => self.html.clone(),
         };
-        json!({"id":id,"provider":provider,"name":"OMP ask","kind":"question","title":self.title,"input":{"questions":questions,"html":html},"metadata":{"ompAskForm":true}})
+        let mut request = json!({"id":id,"provider":provider,"name":"OMP ask","kind":"question","title":self.title,"input":{"questions":questions,"html":html},"metadata":{"ompAskForm":true}});
+        if !self.enforced {
+            // A client showing the HTML skips the browser's own validation as well.
+            request["metadata"]["formRulesAdvisory"] = json!(true);
+        }
+        request
     }
 
     /// Targets from the data of the form shown as HTML: `values` holds every submitted
@@ -456,9 +478,12 @@ impl AskForm {
                             });
                         }
                         match (custom, picks.first()) {
-                            (Some(text), _) => Ok(Target::Single(Pick::Other(text))),
-                            (None, Some(&index)) => Ok(Target::Single(Pick::Option(index))),
-                            (None, None) => Err(format!("Answer “{}”", plan.title)),
+                            (Some(text), _) => Ok(Target::Single(Some(Pick::Other(text)))),
+                            (None, Some(&index)) => Ok(Target::Single(Some(Pick::Option(index)))),
+                            (None, None) if self.enforced => {
+                                Err(format!("Answer “{}”", plan.title))
+                            }
+                            (None, None) => Ok(Target::Single(None)),
                         }
                     }
                     PlanKind::Text { .. } => Ok(Target::Text(
@@ -507,13 +532,13 @@ impl AskForm {
                         });
                     }
                     let pick = match (picks.first(), custom) {
-                        (_, Some(text)) => Pick::Other(text),
-                        (Some(&index), None) => Pick::Option(index),
-                        (None, None) => defaults
-                            .first()
-                            .map(|&index| Pick::Option(index))
-                            .ok_or_else(|| format!("Answer “{}”", plan.title))?,
+                        (_, Some(text)) => Some(Pick::Other(text)),
+                        (Some(&index), None) => Some(Pick::Option(index)),
+                        (None, None) => defaults.first().map(|&index| Pick::Option(index)),
                     };
+                    if pick.is_none() && self.enforced {
+                        return Err(format!("Answer “{}”", plan.title));
+                    }
                     Ok(Target::Single(pick))
                 }
                 PlanKind::Text { value, .. } => Ok(Target::Text(
@@ -526,16 +551,20 @@ impl AskForm {
 
     /// The form data the answers submit, in the shape OMP's `form` dialog validates: each
     /// field's value under its name, an array for a checkbox group or multi-select of several
-    /// options, and nothing for a lone checkbox left unchecked. A required field left empty is
-    /// refused, so the card stays open instead of OMP failing the ask.
+    /// options, and nothing for a lone checkbox left unchecked or a single choice left
+    /// unanswered. While OMP enforces the rules, a required field left empty is refused, so
+    /// the card stays open instead of OMP failing the ask.
     fn data(&self, targets: &[Target]) -> Result<Map<String, Value>, String> {
         let mut data = Map::new();
         for (plan, target) in self.plans.iter().zip(targets) {
             let value = match (&plan.kind, target) {
-                (PlanKind::Choice { values, .. }, Target::Single(Pick::Option(index))) => {
+                (PlanKind::Choice { values, .. }, Target::Single(Some(Pick::Option(index)))) => {
                     Some(json!(values[*index]))
                 }
-                (PlanKind::Choice { .. }, Target::Single(Pick::Other(text))) => Some(json!(text)),
+                (PlanKind::Choice { .. }, Target::Single(Some(Pick::Other(text)))) => {
+                    Some(json!(text))
+                }
+                (PlanKind::Choice { .. }, Target::Single(None)) => None,
                 (
                     PlanKind::Choice {
                         values,
@@ -552,7 +581,7 @@ impl AskForm {
                             chosen.push(entry);
                         }
                     }
-                    if *required && chosen.is_empty() {
+                    if self.enforced && *required && chosen.is_empty() {
                         return Err(format!("Answer “{}”", plan.title));
                     }
                     if *array {
@@ -562,7 +591,7 @@ impl AskForm {
                     }
                 }
                 (PlanKind::Text { required, .. }, Target::Text(text)) => {
-                    if *required && text.trim().is_empty() {
+                    if self.enforced && *required && text.trim().is_empty() {
                         return Err(format!("Answer “{}”", plan.title));
                     }
                     Some(json!(text))
@@ -739,7 +768,7 @@ impl Replay {
         let plan = &plans[self.index];
         let reply = |value: &str| Step::Reply(json!({"value":value}));
         match (&plan.kind, self.targets[self.index].clone()) {
-            (PlanKind::Choice { labels, other, .. }, Target::Single(pick)) => match pick {
+            (PlanKind::Choice { labels, other, .. }, Target::Single(Some(pick))) => match pick {
                 Pick::Other(text) if self.other_input => {
                     self.advance(plans);
                     reply(&text)

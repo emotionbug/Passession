@@ -555,11 +555,17 @@ pub async fn resolve_session_file(
     Ok(None)
 }
 
-pub fn import_persistence(provider: &str, handle: &str, cwd: &str, stored_config: &Value) -> Value {
+pub fn import_persistence(
+    provider: &str,
+    handle: &str,
+    path: &Path,
+    cwd: &str,
+    stored_config: &Value,
+) -> Value {
     let mut metadata = stored_config.as_object().cloned().unwrap_or_default();
     metadata.insert("provider".into(), json!(provider));
     metadata.insert("cwd".into(), json!(cwd));
-    json!({"provider":provider,"sessionId":handle,"nativeHandle":handle,"metadata":metadata})
+    json!({"provider":provider,"sessionId":handle,"nativeHandle":path,"metadata":metadata})
 }
 
 fn title_preamble(entry: &Value) -> bool {
@@ -740,6 +746,8 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
         return Some(message);
     }
     let kind = entry["type"].as_str()?;
+    // Records of session state that say nothing the conversation shows: a kind missing here
+    // is shown as unsupported, so a record OMP adds later is noticed.
     if family == "pi"
         || matches!(
             kind,
@@ -752,6 +760,11 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
                 | "system_prompt"
                 | "model_change"
                 | "thinking_level_change"
+                | "service_tier_change"
+                | "mode_change"
+                | "credential_pin"
+                | "label"
+                | "branch_summary"
                 | "ttsr_injection"
                 | "tool_execution"
         )
@@ -1010,9 +1023,17 @@ fn replay_entry(
     } else {
         None
     };
-    if family == "omp" && entry["type"] == "compaction" {
+    if family == "omp"
+        && matches!(
+            entry["type"].as_str(),
+            Some("compaction" | "reset_boundary")
+        )
+    {
         let mut item = json!({"type":"compaction","status":"completed"});
-        if entry["tokensBefore"].is_number() {
+        if entry["type"] == "reset_boundary" {
+            // `/clear`: the model's context starts empty here; the transcript keeps the rest.
+            item["trigger"] = json!("clear");
+        } else if entry["tokensBefore"].is_number() {
             item["preTokens"] = entry["tokensBefore"].clone();
         }
         let mut event = json!({"type":"timeline","provider":provider,"item":item});
@@ -1744,6 +1765,43 @@ mod tests {
             usage_entry("late", "old", Some(Value::Null)),
         ];
         assert_replayed_branch("omp", &entries, None, None, &[]).await;
+    }
+
+    /// `/clear` leaves a `reset_boundary` record: the conversation keeps its rows above a
+    /// marker. Records of session settings show nothing, and a record this build does not
+    /// know is still shown, so that it is noticed.
+    #[test]
+    fn omp_reset_boundary_marks_the_cleared_context_and_setting_records_stay_hidden() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let replay =
+            |mapper: &mut Mapper, entry: Value| replay_entry(mapper, "omp", "omp", &entry).0;
+        let cleared = replay(
+            &mut mapper,
+            json!({"type":"reset_boundary","id":"b","parentId":"a",
+                "timestamp":"2026-01-01T00:00:02.000Z"}),
+        );
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(
+            cleared[0]["item"],
+            json!({"type":"compaction","status":"completed","trigger":"clear"})
+        );
+        for kind in [
+            "service_tier_change",
+            "mode_change",
+            "credential_pin",
+            "label",
+            "branch_summary",
+        ] {
+            let entry = json!({"type":kind,"id":"x","parentId":"a","provider":"anthropic",
+                "hash":"digest","mode":"plan","summary":"left behind","serviceTier":null});
+            assert!(replay(&mut mapper, entry).is_empty(), "{kind}");
+        }
+        let unknown = replay(&mut mapper, json!({"type":"later_record","id":"y"}));
+        assert!(
+            json!(unknown)
+                .to_string()
+                .contains("[later_record] Unsupported history record")
+        );
     }
 
     #[tokio::test]

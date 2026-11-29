@@ -941,6 +941,29 @@ impl Inner {
             }
         }
     }
+    /// Asks the command behind `launch` which OMP release it is and tells the mapper, off the
+    /// launch path: until it answers the session assumes nothing about the release.
+    fn probe_runtime_version(self: &Arc<Self>, launch: &paseo_client::process::CommandSpec) {
+        if self.spec.family != "omp" {
+            return;
+        }
+        let command = launch::version_command(&self.spec, launch);
+        let cancel = self.context.cancel.child_token();
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Some(version) = launch::runtime_version(command, cancel).await else {
+                return;
+            };
+            if let Some(inner) = inner.upgrade() {
+                inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .mapper
+                    .set_runtime_version(&version);
+            }
+        });
+    }
     async fn restart(self: &Arc<Self>, mode: &str) -> Result<()> {
         let (mut config, path, previous_id) = {
             let state = self.state.lock().unwrap();
@@ -962,6 +985,7 @@ impl Inner {
             path.as_deref(),
             self.assets.lock().unwrap().as_ref(),
         )?;
+        self.probe_runtime_version(&command);
         let (next, mut receiver) = Transport::spawn(
             command,
             launch::timeout(&self.spec, &config),
@@ -1447,6 +1471,7 @@ impl Session {
             usage_command,
         });
         if let Some(command) = launch_command {
+            inner.probe_runtime_version(&command);
             let (runtime, receiver) = Transport::spawn(
                 command,
                 launch::timeout(&inner.spec, &config),
@@ -2542,6 +2567,13 @@ impl AgentSession for Session {
             }
             Ok(())
         }))
+    }
+    fn out_of_band_requires_order(&self, prompt: &Value) -> bool {
+        self.inner.spec.family == "omp"
+            && prompt
+                .as_str()
+                .and_then(omp_controls::slash)
+                .is_some_and(|(name, args)| name.eq_ignore_ascii_case("clear") && args.is_empty())
     }
 }
 

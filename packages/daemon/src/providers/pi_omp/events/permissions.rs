@@ -19,6 +19,8 @@ pub struct Permissions {
     form: Option<AskForm>,
     /// The agent's working directory: `ask` form image paths are relative to it.
     cwd: Option<std::path::PathBuf>,
+    /// OMP takes a `form` dialog's answer as given, without enforcing the form's rules.
+    advisory_form_rules: bool,
 }
 struct Pending {
     title: String,
@@ -56,6 +58,10 @@ impl Permissions {
     /// The agent's working directory, which `ask` form image paths are relative to.
     pub fn set_cwd(&mut self, cwd: &str) {
         self.cwd = (!cwd.is_empty()).then(|| cwd.into());
+    }
+    /// OMP 19.2 and later only flag a form's `required`, `pattern` and range rules.
+    pub fn set_advisory_form_rules(&mut self, advisory: bool) {
+        self.advisory_form_rules = advisory;
     }
     pub fn pending(&self) -> Vec<Value> {
         self.requests.clone()
@@ -269,7 +275,10 @@ impl Permissions {
         let form = (family == "omp")
             .then(|| AskForm::new(&tool, string(&event["html"])))
             .flatten()
-            .map(|form| form.with_cwd(self.cwd.clone()));
+            .map(|form| {
+                form.with_cwd(self.cwd.clone())
+                    .with_rules(!self.advisory_form_rules)
+            });
         let Some(mut form) = form else {
             // OMP waits for an answer to every dialog; one Paseo cannot show is cancelled.
             tracing::warn!(family, "cancelling a form dialog Paseo cannot show");

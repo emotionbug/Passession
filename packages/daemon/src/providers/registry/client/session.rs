@@ -112,6 +112,9 @@ impl AgentSession for Session {
     ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
         self.inner.clone().prepare_out_of_band(prompt)
     }
+    fn out_of_band_requires_order(&self, prompt: &Value) -> bool {
+        self.inner.out_of_band_requires_order(prompt)
+    }
     fn native_acknowledgement(
         &self,
         turn_id: &str,

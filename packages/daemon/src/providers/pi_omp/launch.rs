@@ -46,11 +46,53 @@ pub(super) fn command_prefix(spec: &ProviderSpec, env: &BTreeMap<String, String>
     vec![program.clone()]
 }
 
+/// Whether the session may load Passession's OMP extension (the Account picker's bridge).
+/// `--no-tools` rules it out since OMP 19.2: that flag loads no extension and refuses to start
+/// together with `--extension`.
 pub(super) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
     !spec.command.iter().skip(1).any(|arg| {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        matches!(flag, "--trusted-extension" | "--no-extensions" | "--no-ui")
+        matches!(
+            flag,
+            "--trusted-extension" | "--no-extensions" | "--no-ui" | "--no-tools"
+        )
     })
+}
+
+/// `--version` for the command behind `launch`, with the configured command's own arguments.
+pub(super) fn version_command(spec: &ProviderSpec, launch: &CommandSpec) -> CommandSpec {
+    let mut args: Vec<String> = command_prefix(spec, &launch.env)
+        .into_iter()
+        .skip(1)
+        .collect();
+    args.push("--version".into());
+    CommandSpec {
+        program: launch.program.clone(),
+        args,
+        cwd: launch.cwd.clone(),
+        env: launch.env.clone(),
+        clear_env: launch.clear_env,
+    }
+}
+
+/// The release a `--version` command reports (OMP prints `19.3.0`). `None` when it does not
+/// answer with one within five seconds; a caller then assumes nothing about the release.
+pub(super) async fn runtime_version(
+    command: CommandSpec,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<semver::Version> {
+    let output = paseo_client::process::run(command, 64 * 1024, Duration::from_secs(5), cancel)
+        .await
+        .ok()?;
+    if output.status != 0 {
+        return None;
+    }
+    // The first whitespace-separated word that is a version: `19.3.0`, `omp/19.3.0`.
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find_map(|word| {
+            semver::Version::parse(word.rsplit('/').next()?.trim_start_matches('v')).ok()
+        })
 }
 
 pub fn command(

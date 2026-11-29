@@ -2018,7 +2018,9 @@ pub(super) mod tests {
     use crate::transport::{OutboundFrame, RequestContext};
 
     #[cfg(unix)]
-    async fn omp_control_fixture() -> Result<(tempfile::TempDir, Arc<AppState>, String)> {
+    async fn omp_control_fixture(
+        import_session_id: Option<&str>,
+    ) -> Result<(tempfile::TempDir, Arc<AppState>, String)> {
         use crate::providers::pi_omp::fixture_provider_spec;
         let root = tempfile::tempdir()?;
         let home = root.path().join("daemon");
@@ -2041,15 +2043,18 @@ pub(super) mod tests {
         }}), &json!({})).await?;
         let workspace = app.projects.resolve_workspace(root.path()).await?;
         let native = root.path().join("source.jsonl");
+        let session_id = import_session_id.unwrap_or("source");
+        let handle = import_session_id.map_or_else(|| json!(native), |id| json!(id));
         tokio::fs::write(&native, format!("{}\n{}\n",
-            json!({"type":"session","version":3,"id":"source","cwd":root.path(),"timestamp":"2026-01-01T00:00:00.000Z"}),
+            json!({"type":"session","version":3,"id":session_id,"cwd":root.path(),"timestamp":"2026-01-01T00:00:00.000Z"}),
             json!({"type":"message","id":"question","parentId":null,"message":{"role":"user","content":"previous question"}})
         )).await?;
         let imported = app
             .agents
             .import_session_with_config(
-                json!({"provider":fixture.id,"cwd":root.path(),"providerHandleId":native,"workspaceId":workspace["workspaceId"]}),
-                json!({"provider":fixture.id,"cwd":root.path(),"modeId":"ask","model":"kiro/one"}),
+                json!({"provider":fixture.id,"cwd":root.path(),"providerHandleId":handle,"workspaceId":workspace["workspaceId"]}),
+                json!({"provider":fixture.id,"cwd":root.path(),"modeId":"ask","model":"kiro/one",
+                    "providerOptions":{"sessionDir":root.path()}}),
             )
             .await?;
         let id = required(&imported, "id")?.to_owned();
@@ -2058,8 +2063,48 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn omp_import_by_uuid_replays_the_resolved_file() -> Result<()> {
+        let (_root, app, id) =
+            omp_control_fixture(Some("01a228e8-d978-7072-be9b-ceb65a12dc50")).await?;
+        let manager = &app.agents;
+        let items = manager.timeline_items(&id).await?;
+        assert!(items.iter().any(|item| item["text"] == "previous question"));
+        let cell = manager.cell(&id).await?;
+        manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_operator_clear_publishes_the_marker_before_acknowledging() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let sent = manager
+            .send_immediate(
+                &json!({"kind":"owner"}),
+                &id,
+                json!({"prompt":"/clear","clientMessageId":"clear-control"}),
+            )
+            .await?;
+        assert_eq!(sent["disposition"], "out_of_band");
+        let items = manager.timeline_items(&id).await?;
+        assert_eq!(
+            items.last().unwrap(),
+            &json!({"type":"compaction","status":"completed","trigger":"clear"})
+        );
+        let cell = manager.cell(&id).await?;
+        manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn omp_operator_queue_submission_and_reply_survive_reload() -> Result<()> {
-        let (root, app, id) = omp_control_fixture().await?;
+        let (root, app, id) = omp_control_fixture(None).await?;
         let manager = &app.agents;
         let mut events = manager.subscribe_events();
         let sent = manager
@@ -2134,7 +2179,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn omp_agent_slash_payload_is_delivered_with_sender_provenance() -> Result<()> {
-        let (_root, app, id) = omp_control_fixture().await?;
+        let (_root, app, id) = omp_control_fixture(None).await?;
         let manager = &app.agents;
         let caller = "00000000-0000-4000-8000-000000000064";
         // The sender only needs a managed identity; no provider or event owner
@@ -2245,7 +2290,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn omp_native_fork_opens_with_inherited_restrictions() -> Result<()> {
-        let (root, app, id) = omp_control_fixture().await?;
+        let (root, app, id) = omp_control_fixture(None).await?;
         let manager = &app.agents;
         let source = manager.cell(&id).await?;
         manager

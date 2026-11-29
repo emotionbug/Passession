@@ -179,6 +179,7 @@ pub fn compaction_label(status: &str, trigger: Option<&str>, pre_tokens: Option<
         Some("auto") => t("message.compaction.auto"),
         Some("manual") => t("message.compaction.manual"),
         Some("handoff") => t("message.compaction.handoff"),
+        Some("clear") => t("message.compaction.clear"),
         _ => match pre_tokens {
             Some(tokens) if tokens != 0.0 => ta(
                 "message.compaction.withTokens",

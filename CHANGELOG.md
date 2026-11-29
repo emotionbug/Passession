@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- OMP 19.3 or later: send `/clear` to an idle agent to start its context over without deleting the conversation or opening a new session. The transcript keeps a "Context cleared" marker where you ran it, including when you reopen or import the session.
+
+### Fixed
+
+- OMP 19.3: a failed shell command now shows its exit code in the error and the command details. Before, the error showed the first line of output and the exit code was missing.
+- OMP 19.2 or later: `ask` forms no longer force you to fill required fields or fix values that break the form's rules. You can submit the fields as they are, just as in OMP. Dismiss still cancels the question.
+- Reopening or importing an OMP session no longer shows `[mode_change] Unsupported history record` or similar rows for changes to session settings.
+- `paseo import --provider omp <session-id>` now loads the transcript when given an OMP session's UUID. Before, it found the session but only loaded its history if you gave the file path.
+- OMP 19.2 or later starts again when its configured command includes `--no-tools`. Passession no longer adds the account-picker extension in that case, because OMP refuses to run with both flags.
+- OMP usage now names logins that a provider rejected under its organization's policy. The login is shown as unavailable instead of showing its quota, with the time OMP can retry when it is known.
+- OMP: `/logout` reports when the provider could not sign you out, GitLab calls get their own tool card like GitHub calls, and the fallback notice shows why OMP changed models.
+
 ## 0.13.53 - 2026-11-30
 
 ### Added

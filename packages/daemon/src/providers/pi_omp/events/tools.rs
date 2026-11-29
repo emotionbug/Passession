@@ -29,14 +29,38 @@ pub fn content_text(content: &Value) -> String {
             .join("\n\n")
     })
 }
-pub fn failure(result: &Value) -> String {
+/// The exit status a tool result reports. OMP's `bash` puts it in `details`; its text carries
+/// the status only as a notice, `Command exited with code N` before OMP 19.3 and
+/// `[exit code N]` since.
+fn exit_code(result: &Value) -> Option<&Value> {
+    [
+        &result["exitCode"],
+        &result["code"],
+        &result["details"]["exitCode"],
+    ]
+    .into_iter()
+    .find(|code| code.is_number())
+}
+pub(super) fn failure(name: &str, result: &Value) -> String {
     if let Some(s) = first(&[
         &result["details"]["error"],
         &result["details"]["error"]["message"],
     ]) {
         return s.lines().next().unwrap_or("").chars().take(240).collect();
     }
+    if name == "bash"
+        && let Some(code) = exit_code(result)
+    {
+        return format!("Command exited with code {code}");
+    }
     if let Some(s) = text(result) {
+        // OMP 19.3 ends a failed command's output with `[exit code N]`.
+        if name == "bash"
+            && let Some(m) = cached_regex!(r"^\[exit code (\d+)\]$")
+                .captures(s.trim_end().lines().last().unwrap_or(""))
+        {
+            return format!("Command exited with code {}", &m[1]);
+        }
         if let Some(m) = cached_regex!(r"(?i)(?:Command|Process) exited with code \d+").find(&s) {
             return m.as_str().to_owned();
         }
@@ -44,11 +68,7 @@ pub fn failure(result: &Value) -> String {
             return line.trim().chars().take(240).collect();
         }
     }
-    if let Some(code) = result
-        .get("exitCode")
-        .or_else(|| result.get("code"))
-        .filter(|v| v.is_number())
-    {
+    if let Some(code) = exit_code(result) {
         return format!("Tool exited with code {code}");
     }
     "Tool call failed".into()
@@ -334,11 +354,7 @@ fn detail(
             let mut d = json!({"type":"shell","command":args["command"]});
             put(&mut d, "output", output.as_deref());
             if result.is_object() {
-                d["exitCode"] = result
-                    .get("exitCode")
-                    .or_else(|| result.get("code"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                d["exitCode"] = exit_code(result).cloned().unwrap_or(Value::Null);
             }
             d
         }
@@ -510,6 +526,7 @@ fn opaque(name: &str) -> bool {
             | "debug"
             | "eval"
             | "github"
+            | "gitlab"
             | "checkpoint"
             | "rewind"
             | "context_notes"

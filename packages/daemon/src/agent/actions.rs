@@ -530,7 +530,7 @@ impl AgentManager {
             if let Some(gate) = gate {
                 gate.invoke();
             }
-            tokio::spawn(async move {
+            let finish = async move {
                 let _work = work;
                 let result = tokio::select! {
                     biased;
@@ -546,7 +546,13 @@ impl AgentManager {
                         tracing::error!(error=%error,report_error=%report_error,"Failed to report out-of-band command failure");
                     }
                 }
-            });
+            };
+            if session.out_of_band_requires_order(prompt) {
+                finish.await;
+                self.drain_events(cell).await?;
+            } else {
+                tokio::spawn(finish);
+            }
             return Ok(json!({"disposition":"out_of_band"}));
         }
         if is_busy(&before) && input["activeTurnBehavior"] == "steer" {

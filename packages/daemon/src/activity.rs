@@ -172,6 +172,9 @@ fn curate_projected<'a>(
             "compaction" if item["trigger"] == "handoff" => {
                 push(&mut entries, "[Handed off]".into())
             }
+            "compaction" if item["trigger"] == "clear" => {
+                push(&mut entries, "[Context cleared]".into())
+            }
             "compaction" => push(&mut entries, "[Compacted]".into()),
             _ => {}
         }
