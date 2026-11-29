@@ -1,0 +1,7 @@
+Fixed
+- A conversation no longer gets slower the longer its agent runs.
+- The model picker no longer lags with a long model list.
+- OMP: an agent waiting on a background job shows "Waiting on background work" instead of "Working".
+- An OMP ask form no longer covers the controls drawn over the conversation.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.53

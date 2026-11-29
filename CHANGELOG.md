@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.53 - 2026-11-30
+
 ### Added
 
 - Find in a conversation from the keyboard: Ctrl+F (Cmd+F on macOS) opens the find bar of the conversation in the focused pane while the message box, or nothing else, holds the keyboard. Before, the bar opened only from the conversation's menu. File, Git log and log views keep their own find on the same keys, and a terminal keeps Ctrl+Shift+F. The shortcut is listed under Settings → Shortcuts, where it can be changed.
