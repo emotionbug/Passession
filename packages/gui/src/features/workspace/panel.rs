@@ -172,6 +172,22 @@ impl WorkspacePanelRef {
         true
     }
 
+    /// Whether this is a New session form with nothing typed, attached or started; such a
+    /// form takes the keyboard (see `WaNewTabView::reuse_untouched`).
+    pub(crate) fn reuse_untouched_new_tab(&self, cx: &mut Cx) -> bool {
+        let Some(inner) = self.borrow() else {
+            return false;
+        };
+        if inner.active != Active::NewTab {
+            return false;
+        }
+        let form = inner.view.wa_new_tab_view(id!(new_tab));
+        let Some(mut form) = form.borrow_mut() else {
+            return false;
+        };
+        form.reuse_untouched(cx)
+    }
+
     /// Mounts the panel on a workspace tab target.
     pub fn set_target(&self, cx: &mut Cx, target: WorkspaceTarget) {
         let Some(mut inner) = self.borrow_mut() else {

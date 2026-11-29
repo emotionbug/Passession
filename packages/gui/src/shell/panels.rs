@@ -252,6 +252,16 @@ pub fn retarget(cx: &mut Cx, panel: &Panel) {
     }
 }
 
+/// Whether `panel` is a New session form with nothing typed, attached or started. Such a
+/// form takes the keyboard: New session lands on it instead of opening one more.
+pub fn reuse_untouched_new_tab(cx: &mut Cx, panel: &Panel) -> bool {
+    panel.kind == RootKind::Workspace
+        && panel
+            .widget
+            .as_workspace_panel()
+            .reuse_untouched_new_tab(cx)
+}
+
 /// Presentation changes (`PanelActivity` visible/focused), applied only on change.
 pub fn set_activity(cx: &mut Cx, panel: &mut Panel, visible: bool, focused: bool) {
     if panel.visible != visible {

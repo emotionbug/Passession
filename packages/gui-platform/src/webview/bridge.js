@@ -1,7 +1,7 @@
 // Passession's script for an `ask` form shown in a web view. The app injects it; the page's own
 // scripts never run (a CSP in `wrap_html` and each engine's settings block them). Native
 // engines evaluate it in the page; the browser build evaluates it in the app's page against
-// the sandboxed iframe's document. `paseoInit(doc, post, config)` returns `{submit}`.
+// the sandboxed iframe's document. `paseoInit(doc, post, config)` returns `{submit, setTheme}`.
 //
 // Messages to the app (`post`): {type:"height", value} with the content height in CSS px;
 // {type:"submitted", data:{values:{name:[value...]}, other:{name:text}}}; {type:"invalid"};
@@ -12,10 +12,16 @@
 
     function init(doc, post, config) {
         const root = doc.documentElement;
-        for (const [name, value] of Object.entries(config.theme)) {
-            root.style.setProperty(name, value);
-        }
-        root.style.colorScheme = config.dark ? "dark" : "light";
+        // The app's colours and text size, at load and again whenever the app's theme changes
+        // (the card around the page is repainted; the page has to follow it).
+        const setTheme = (next) => {
+            for (const [name, value] of Object.entries(next.theme)) {
+                root.style.setProperty(name, value);
+            }
+            root.style.colorScheme = next.dark ? "dark" : "light";
+            root.style.background = next.background;
+        };
+        setTheme(config);
         const form = doc.querySelector("form");
 
         // OMP adds a free-text Other answer to radio and checkbox groups; so does the card.
@@ -128,7 +134,7 @@
         };
         new doc.defaultView.ResizeObserver(measure).observe(doc.body);
         measure();
-        return { submit };
+        return { submit, setTheme };
     }
 
     window.paseoInit = init;

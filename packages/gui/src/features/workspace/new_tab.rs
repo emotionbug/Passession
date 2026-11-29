@@ -751,6 +751,27 @@ impl WaNewTabView {
         self.presentation_dirty = true;
     }
 
+    /// Whether nothing was typed, attached or started here. Such a form takes the keyboard:
+    /// New session lands on it instead of opening one more. A chosen model or directory
+    /// does not count as touched; it is still there when the form is used again.
+    pub(super) fn reuse_untouched(&mut self, cx: &mut Cx) -> bool {
+        let untouched = !self.busy
+            && !self.finishing
+            && self.intent.is_none()
+            && self.create.is_none()
+            && self.added_project.is_none()
+            && self.title.trim().is_empty()
+            && self.prompt.trim().is_empty()
+            && self.images.is_empty()
+            && self.attachments.is_empty()
+            && self.upload_name.is_none();
+        if untouched {
+            self.focus_prompt = !self.compact;
+            self.root().area().redraw(cx);
+        }
+        untouched
+    }
+
     /// `initState` + `didChangeDependencies`.
     fn initialize(&mut self, ctx: &mut UiContext) {
         self.initialized = true;

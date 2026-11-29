@@ -178,6 +178,13 @@
     "bottomSheetBackdrop": "Bottom sheet backdrop",
     "back": "Back",
     "loading": "Loading...",
+    "duration": {
+      "seconds": "{{seconds}}s",
+      "minutes": "{{minutes}}m",
+      "minutesSeconds": "{{minutes}}m {{seconds}}s",
+      "hours": "{{hours}}h",
+      "hoursMinutes": "{{hours}}h {{minutes}}m"
+    },
     "actions": {
       "save": "Save",
       "back": "Back",
@@ -480,6 +487,7 @@
   },
   "agentStream": {
     "thinking": "Thinking",
+    "thought": "Thought",
     "turnSummary": { "details": "Details" },
     "empty": "Start chatting with this agent...",
     "scrollToBottom": "Scroll to bottom",
@@ -2572,7 +2580,8 @@
     "empty": "No additional details available",
     "subAgentActivity": "Sub-agent activity",
     "input": "Input",
-    "output": "Output"
+    "output": "Output",
+    "exitCode": "exit {{code}}"
   },
   "toolCallGroup": {
     "editedFiles": { "one": "edited {{count}} file", "other": "edited {{count}} files" },

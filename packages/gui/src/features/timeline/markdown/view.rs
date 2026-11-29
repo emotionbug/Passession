@@ -1731,7 +1731,10 @@ fn table(
         }
     }
     let total: f64 = widths.iter().sum();
-    let max_scroll = (total - w).max(0.0);
+    // Columns widened to fill the column can sum a rounding error past it. Under half a
+    // pixel there is nothing to scroll, so no scroll bar and no strip reserved for one.
+    let overflow = total - w;
+    let max_scroll = if overflow < 0.5 { 0.0 } else { overflow };
     d.state.extent_x.insert(key.clone(), max_scroll);
     let scroll = d
         .state

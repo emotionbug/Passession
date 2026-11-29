@@ -1573,15 +1573,22 @@ fn draw_tab_strip(
             10.0 + 15.0 + 7.0 + 2.0 + 28.0 * 2.0
         };
         let gap = if pill { 2.0 } else { 0.0 };
-        // Desktop Explorer: only the active tab reserves its menu/close slot; inactive tabs take
-        // their label's width and show close on hover, so labels fit before anything ellipsizes.
-        let slim = explorer && !pill;
-        let slim_chrome_w = 10.0 + 15.0 + 7.0 + 10.0;
+        // Desktop strips: only the active tab shows its menu and close; an inactive tab shows
+        // close while hovered (its menu stays on right-click), so titles get the room that a
+        // menu and close on every tab took. A pane tab still reserves the close slot while its
+        // title fits beside it, so hovering does not cut the title; the narrower Explorer
+        // strip gives that room to the label.
+        let slim = !pill;
+        let slim_chrome_w = if explorer {
+            10.0 + 15.0 + 7.0 + 10.0
+        } else {
+            10.0 + 15.0 + 7.0 + 2.0 + 28.0
+        };
         // Without its menu and close (a narrow chip drops them), a tab needs this beside its label.
         let bare_chrome_w = if pill {
             10.0 + 14.0 + 6.0 + 10.0
         } else {
-            slim_chrome_w
+            10.0 + 15.0 + 7.0 + 10.0
         };
         let icon_tab_w = 10.0 + if pill { 14.0 } else { 15.0 } + 10.0;
         let mut bare_chrome = Vec::with_capacity(tabs.len());
@@ -1684,22 +1691,24 @@ fn draw_tab_strip(
             cx_x += icon_size + if pill { 6.0 } else { 7.0 };
             // Tab menu and close need their 58px plus a little title; a narrower chip keeps
             // only icon and title (its menu stays on right-click) so no action lands outside it.
-            let actions =
-                !pill && (!slim || active) && chip.size.x >= 10.0 + 15.0 + 7.0 + 58.0 + 24.0;
-            // Slim inactive Explorer tabs show a close button only while hovered.
+            let actions = !pill && active && chip.size.x >= 10.0 + 15.0 + 7.0 + 58.0 + 24.0;
+            // Inactive desktop tabs show a close button only while hovered.
             let close_id = format!("tabclose:{pane_id}:{key}");
-            let hover_close = slim
-                && !active
-                && chip.size.x >= 10.0 + 15.0 + 7.0 + 30.0
-                && (ui.is_hover(&tab_id) || ui.is_hover(&close_id));
+            let close_room = slim && !active && chip.size.x >= 10.0 + 15.0 + 7.0 + 30.0;
+            let hover_close = close_room && (ui.is_hover(&tab_id) || ui.is_hover(&close_id));
+            let dot_w = if modified { 12.0 } else { 0.0 };
+            let label_room = chip.pos.x + chip.size.x - 30.0 - dot_w - cx_x;
+            let reserve_close = close_room
+                && !explorer
+                && !icon_only
+                && ui.measure(cx, label_spec, &label) <= label_room + 0.5;
             let buttons_w = if actions {
                 2.0 + 56.0
-            } else if hover_close {
+            } else if hover_close || reserve_close {
                 2.0 + 28.0
             } else {
                 10.0
             };
-            let dot_w = if modified { 12.0 } else { 0.0 };
             let text_rect = rect(
                 cx_x,
                 chip.pos.y,
@@ -2653,9 +2662,11 @@ pub(crate) struct TabFit {
 }
 
 /// Fits chips of `natural` widths (each already ≤ `available`) into a strip: when they do not
-/// fit, the other tabs shrink toward `min_w`; tabs that still do not fit stay out of the
-/// visible run and `overflow_w` is reserved for the `+N` button. The selected tab is always
-/// visible (clamped to the remaining room), with as many tabs before it, then after it, as fit.
+/// fit, the other tabs shrink to one common cap, no lower than `min_w`. A tab narrower than
+/// the cap keeps its width and the room it leaves goes to the wider ones, so no label is cut
+/// while the strip has room left. Tabs that still do not fit stay out of the visible run and
+/// `overflow_w` is reserved for the `+N` button. The selected tab is always visible (clamped
+/// to the remaining room), with as many tabs before it, then after it, as fit.
 pub(crate) fn fit_tabs(
     natural: &[f64],
     active: usize,
@@ -2667,12 +2678,26 @@ pub(crate) fn fit_tabs(
     let mut widths = natural.to_vec();
     let total = |widths: &[f64]| widths.iter().map(|w| w + gap).sum::<f64>();
     if total(&widths) > available && widths.len() > 1 {
-        let active_w = widths.get(active).map_or(0.0, |w| w + gap);
-        let others = (widths.len() - 1).max(1) as f64;
-        let share = ((available - active_w) / others - gap).max(min_w);
+        let mut others: Vec<f64> = widths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != active)
+            .map(|(_, width)| *width)
+            .collect();
+        others.sort_by(f64::total_cmp);
+        let mut room = available - widths.get(active).map_or(0.0, |w| w + gap);
+        let mut cap = f64::INFINITY;
+        for (taken, width) in others.iter().enumerate() {
+            let share = room / (others.len() - taken) as f64 - gap;
+            if *width > share {
+                cap = share.max(min_w);
+                break;
+            }
+            room -= width + gap;
+        }
         for (i, width) in widths.iter_mut().enumerate() {
             if i != active {
-                *width = width.min(share);
+                *width = width.min(cap);
             }
         }
     }
@@ -2772,6 +2797,22 @@ mod tests {
                 widths: vec![150.0, 150.0, 200.0],
                 first: 0,
                 end: 3
+            }
+        );
+    }
+
+    #[test]
+    fn narrow_tabs_leave_their_unused_share_to_the_wider_ones() {
+        // 600px beside the selected 200px tab leaves 400px for three tabs. An even split
+        // (133px each) would cut both wide tabs to 133px and leave 73px of the strip empty,
+        // because the 60px tab cannot use its share.
+        let fit = fit_tabs(&[60.0, 200.0, 180.0, 200.0], 3, 600.0, 0.0, 40.0, 36.0);
+        assert_eq!(
+            fit,
+            TabFit {
+                widths: vec![60.0, 170.0, 170.0, 200.0],
+                first: 0,
+                end: 4
             }
         );
     }

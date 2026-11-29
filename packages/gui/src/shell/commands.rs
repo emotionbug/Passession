@@ -670,13 +670,13 @@ pub fn host_chosen(
     match purpose {
         HostPurpose::NewSession => {
             let current = selected(shell).filter(|t| t.server_id == host_id);
-            let target = PanelTarget::new(
-                "new_tab",
-                &host_id,
-                current.as_ref().map_or("", |t| t.workspace_id.as_str()),
-                current.as_ref().map_or("", |t| t.cwd.as_str()),
-            )
-            .with_id(new_id());
+            let workspace_id = current.as_ref().map_or("", |t| t.workspace_id.as_str());
+            let cwd = current.as_ref().map_or("", |t| t.cwd.as_str());
+            // Asking again while a form for the same directory is still untouched lands on
+            // that form; before, every request added another empty "New session" tab.
+            let target = untouched_new_tab(shell, cx, &host_id, cwd).unwrap_or_else(|| {
+                PanelTarget::new("new_tab", &host_id, workspace_id, cwd).with_id(new_id())
+            });
             open_tab(shell, cx, ui, target, TabPlacement::Main);
         }
         HostPurpose::AddProject => {
@@ -702,6 +702,34 @@ pub fn host_chosen(
         HostPurpose::ProjectPath(path) => open_project_path(shell, ui, &host_id, &path),
         HostPurpose::SessionHistory => show_sessions(shell, cx, &host_id, true, "", ""),
     }
+}
+
+/// The focused pane's New session form for this host and directory that nothing was typed
+/// into, attached to or started from. Sessions of one directory can sit in different
+/// workspaces; the form opens in the same place for all of them.
+fn untouched_new_tab(
+    shell: &PaseoShell,
+    cx: &mut Cx,
+    host_id: &str,
+    cwd: &str,
+) -> Option<PanelTarget> {
+    let layout = &shell.data.layout;
+    layout.focused().tabs.iter().find_map(|key| {
+        let target = layout.target(key)?;
+        // Add project and a carried draft are other forms on the same tab kind.
+        let plain = target.kind == "new_tab"
+            && target.server_id == host_id
+            && target.cwd == cwd
+            && target.data.as_object().is_none_or(Map::is_empty);
+        // A form that was never shown has no panel yet, and nothing in it.
+        (plain
+            && shell
+                .data
+                .panels
+                .get(key)
+                .is_none_or(|panel| panels::reuse_untouched_new_tab(cx, panel)))
+        .then(|| target.clone())
+    })
 }
 
 /// `openProjectPath`: `project.add` on a capable connected host; the sidebar shows it.

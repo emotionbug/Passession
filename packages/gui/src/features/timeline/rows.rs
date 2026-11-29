@@ -581,7 +581,12 @@ fn entry(
             let badge = Badge {
                 key: format!("thinking:{id}"),
                 glyph: ToolGlyph::Brain,
-                label: t("agentStream.thinking"),
+                // A finished block is no longer "thinking".
+                label: if streaming {
+                    t("agentStream.thinking")
+                } else {
+                    t("agentStream.thought")
+                },
                 secondary: None,
                 loading: streaming,
                 error: false,
@@ -593,6 +598,7 @@ fn entry(
                 borderless: false,
                 sheet: format!("thinking:{id}"),
                 tap: None,
+                note: None,
             };
             draw_badge(cx, d, ctx, &badge, cx0, y, cw, |cx, d, x, y, w| {
                 let detail = json!({"type": "unknown", "input": visible, "output": null});
@@ -709,6 +715,7 @@ fn entry(
                 borderless: false,
                 sheet: format!("tool:{id}"),
                 tap: None,
+                note: presentation.failure_note(),
             };
             let tool_name = presentation.tool_name.clone();
             let error = presentation.error_text.clone();
@@ -1379,9 +1386,7 @@ fn todo(
     let activities = todo_activities(item, previous);
     let mut cy = y;
     for (index, (kind, task, count)) in activities.iter().enumerate() {
-        if index > 0 {
-            cy += 4.0;
-        }
+        // No gap between one update's rows: they keep the rhythm of the tool rows around them.
         let glyph = match *kind {
             "added" => ToolGlyph::Plus,
             "started" => ToolGlyph::CircleDot,
@@ -1411,6 +1416,7 @@ fn todo(
             borderless: false,
             sheet: String::new(),
             tap: None,
+            note: None,
         };
         let tasks = tasks.clone();
         cy += draw_badge(cx, d, ctx, &badge, x, cy, w, |cx, d, x, y, w| {
@@ -1460,6 +1466,8 @@ pub struct Badge {
     pub tap: Option<HitTarget>,
     /// An image the call read, shown below the row.
     pub image: Option<BadgeImage>,
+    /// Why the call failed, in a few words ("exit 101"), at the row's right edge.
+    pub note: Option<String>,
 }
 
 /// An image file shown under a badge; `row` is the timeline row the lightbox
@@ -1563,6 +1571,9 @@ pub fn draw_badge(
     let base = look.ui(14.0);
     let label_color = if badge.loading {
         with_alpha(p.foreground, 0.72)
+    } else if badge.error {
+        // A failed call reads as failed with or without the pointer on it.
+        p.danger
     } else if active {
         p.foreground
     } else {
@@ -1570,7 +1581,25 @@ pub fn draw_badge(
     };
     let secondary_color = if active { p.foreground } else { p.muted };
     let lx = x + 8.0 + 26.0;
-    let avail = (w - 8.0 - 26.0 - 8.0 - if show_file { 26.0 } else { 0.0 }).max(1.0);
+    let note = badge
+        .note
+        .as_deref()
+        .filter(|note| !note.is_empty())
+        .map(|note| {
+            d.kit.layout_clamped(
+                cx,
+                Font::Regular,
+                look.ui(12.0),
+                1.3,
+                note,
+                (w * 0.4).max(1.0),
+                1,
+            )
+        });
+    let note_w = note
+        .as_ref()
+        .map_or(0.0, |note| laidout_size(note).x + 12.0);
+    let avail = (w - 8.0 - 26.0 - 8.0 - note_w - if show_file { 26.0 } else { 0.0 }).max(1.0);
     let label = d
         .kit
         .layout_clamped(cx, Font::Regular, base, 1.3, &badge.label, avail, 1);
@@ -1703,9 +1732,19 @@ pub fn draw_badge(
         }
     }
     cx.end_turtle();
+    if let Some(note) = &note {
+        let size = laidout_size(note);
+        d.kit.draw_laidout(
+            cx,
+            Font::Regular,
+            with_alpha(p.danger, 0.9),
+            dvec2(x + w - 8.0 - size.x, y + (header_h - size.y) * 0.5),
+            note,
+        );
+    }
     if let (Some(path), true) = (&badge.open_file, show_file) {
         let r = rect_xywh(
-            (end_x + 4.0).min(x + w - 30.0),
+            (end_x + 4.0).min(x + w - 30.0 - note_w),
             y + (header_h - 22.0) * 0.5,
             22.0,
             22.0,
@@ -1795,6 +1834,7 @@ fn turn_summary(
         borderless: true,
         sheet: String::new(),
         tap: Some(tap),
+        note: None,
     };
     draw_badge(cx, d, ctx, &badge, x, y, w, |_, _, _, _, _| 0.0)
 }
@@ -1833,6 +1873,7 @@ fn overview_group(
         borderless: true,
         sheet: format!("group:{id}"),
         tap: None,
+        note: None,
     };
     let calls: Vec<Rc<Value>> = calls.to_vec();
     draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
@@ -1927,6 +1968,7 @@ pub fn embedded_calls(
             borderless: false,
             sheet: String::new(),
             tap: None,
+            note: presentation.failure_note(),
         };
         let detail = presentation.detail.clone();
         let tool = presentation.tool_name.clone();

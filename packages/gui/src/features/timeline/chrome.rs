@@ -544,7 +544,7 @@ pub fn empty_state(cx: &mut Cx2d, d: &mut Draw, x: f64, bottom: f64, w: f64) {
     );
 }
 
-/// scrollToBottomButton: a 48px surface2 circle with a 24px ChevronDown. With
+/// scrollToBottomButton: an outlined surface2 circle (40px, 48px on touch) with a ChevronDown. With
 /// pending permissions it becomes a pill naming them ("Approval pending ↓").
 /// Returns the button's rect.
 pub fn jump_button(
@@ -588,10 +588,15 @@ pub fn jump_button(
         d.canvas.add_hit(r, HitTarget::Chrome("jump-latest".into()));
         return r;
     }
-    let r = rect_xywh(center_x - 24.0, bottom - 48.0, 48.0, 48.0);
-    d.kit.rect(cx, r.translate(dvec2(0.0, 2.0)), shadow, 24.0);
-    d.kit.rect(cx, r, p.surface2, 24.0);
-    d.kit.icon(cx, "chevron-down", r, 24.0, p.foreground);
+    // Touch keeps the 48px target; a pointer needs less, and a smaller button covers less
+    // of the text under it. The outline keeps it visible over a block of its own colour.
+    let size = if d.look.mobile { 48.0 } else { 40.0 };
+    let r = rect_xywh(center_x - size * 0.5, bottom - size, size, size);
+    d.kit
+        .rect(cx, r.translate(dvec2(0.0, 2.0)), shadow, size * 0.5);
+    d.kit
+        .bordered(cx, r, p.surface2, size * 0.5, p.border_accent, 1.0);
+    d.kit.icon(cx, "chevron-down", r, size * 0.5, p.foreground);
     d.canvas.add_hit(r, HitTarget::Chrome("jump-latest".into()));
     r
 }

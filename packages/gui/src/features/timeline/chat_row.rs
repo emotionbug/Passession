@@ -16,7 +16,7 @@ use crate::common::{FileLinkIntent, UiContext, UiEffect};
 use makepad_widgets::makepad_draw::event::{DigitDevice, TAP_COUNT_DISTANCE, TouchState};
 use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
-use paseo_gui_platform::webview::{WebView, WebViewEvent};
+use paseo_gui_platform::webview::{WebTheme, WebView, WebViewEvent};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -28,6 +28,8 @@ const HIDDEN_FORM_LIFETIME: f64 = 30.0;
 struct FormView {
     request: String,
     view: WebView,
+    /// The colours and text size the page was last given.
+    theme: WebTheme,
     /// Pumps the view while it is shown.
     pump: Timer,
     /// Closes the view when it stays hidden.
@@ -411,7 +413,7 @@ impl ChatRow {
                 .get_current_window_id()
                 .ok_or_else(|| "No window to place the form in".to_owned())
                 .and_then(|window| {
-                    let options = permission::form_options(request, field.theme)
+                    let options = permission::form_options(request, field.theme.clone())
                         .ok_or_else(|| "The request has no form".to_owned())?;
                     WebView::new(cx, window, options)
                 });
@@ -420,6 +422,7 @@ impl ChatRow {
                     self.form = Some(FormView {
                         request: id.to_owned(),
                         view,
+                        theme: field.theme.clone(),
                         pump: Timer::empty(),
                         expiry: Timer::empty(),
                     });
@@ -437,6 +440,10 @@ impl ChatRow {
         let dpi = cx.current_dpi_factor();
         let viewport = self.canvas.viewport;
         if let Some(form) = &mut self.form {
+            if form.theme != field.theme {
+                form.view.set_theme(&field.theme);
+                form.theme = field.theme;
+            }
             form.view.place(cx, field.rect, viewport, dpi);
             if form.pump.is_empty() {
                 form.pump = cx.start_interval(0.016);

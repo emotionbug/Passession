@@ -188,6 +188,14 @@ impl WebView {
             .run_script("window.paseo && window.paseo.submit()");
     }
 
+    /// Restyles the page after the app's theme or text size changed. The form keeps what
+    /// was entered.
+    pub fn set_theme(&mut self, theme: &WebTheme) {
+        let theme = theme_config(theme);
+        self.view
+            .run_script(&format!("window.paseo && window.paseo.setTheme({theme})"));
+    }
+
     /// The app took the keyboard back (a press outside the view).
     pub fn blur(&mut self) {
         self.view.blur();
@@ -218,7 +226,9 @@ pub fn wrap_html(html: &str, theme: &WebTheme) -> String {
     )
 }
 
-/// Inline style of the form: system fonts at the card's size, fields like the card's.
+/// Inline style of the form: system fonts at the card's size, fields like the card's. Radio
+/// buttons and checkboxes are drawn here rather than by the engine: WebKitGTK paints its own
+/// white boxes on a dark card whatever `color-scheme` says, and each engine's differ.
 const STYLE: &str = "\
 html,body{margin:0;padding:0;overflow:hidden;color:var(--paseo-fg);\
 font:var(--paseo-size) system-ui,-apple-system,'Segoe UI',Roboto,'Noto Sans KR','Apple SD Gothic Neo','Malgun Gothic',sans-serif;\
@@ -234,7 +244,19 @@ box-sizing:border-box;max-width:100%;background:var(--paseo-surface);border:1px 
 border-radius:6px;padding:5px 8px}textarea{width:100%;min-height:4.5em}\
 input:focus,select:focus,textarea:focus{outline:2px solid var(--paseo-accent);outline-offset:-1px}\
 input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--paseo-danger)}\
-input[type=radio],input[type=checkbox]{margin:0 6px 0 0;vertical-align:-2px}\
+input[type=radio],input[type=checkbox]{-webkit-appearance:none;appearance:none;box-sizing:border-box;\
+display:inline-block;width:16px;height:16px;margin:0 8px 0 0;vertical-align:-3px;\
+border:1.5px solid var(--paseo-muted);background:transparent center/12px no-repeat}\
+input[type=radio]{border-radius:50%}input[type=checkbox]{border-radius:4px}\
+input[type=radio]:hover,input[type=checkbox]:hover{border-color:var(--paseo-fg)}\
+input[type=radio]:checked{border-color:var(--paseo-accent);\
+background-image:radial-gradient(circle,var(--paseo-accent) 0 3.5px,transparent 4px);background-size:auto}\
+input[type=checkbox]:checked{border-color:var(--paseo-accent);background-color:var(--paseo-accent);\
+background-image:url(data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%2012%2012%27%3E\
+%3Cpath%20d=%27M2.5%206.2l2.4%202.4%204.6-5%27%20fill=%27none%27%20stroke=%27%23fff%27%20stroke-width=%271.8%27%20\
+stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3C/svg%3E)}\
+input[type=radio]:focus-visible,input[type=checkbox]:focus-visible{outline:2px solid var(--paseo-accent);outline-offset:2px}\
+input:disabled{opacity:.5}\
 a{color:var(--paseo-accent)}code,pre,kbd{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.92em}\
 code{background:var(--paseo-surface);border-radius:4px;padding:1px 4px}\
 pre{background:var(--paseo-surface);border-radius:6px;padding:8px 10px;overflow:auto;white-space:pre-wrap}\
@@ -254,12 +276,18 @@ pub fn bootstrap(options: &WebViewOptions, post: &str) -> String {
 
 /// The `config` argument of `paseoInit`.
 pub fn config(options: &WebViewOptions) -> Value {
-    let theme = &options.theme;
+    let mut config = theme_config(&options.theme);
+    config["other"] = json!(options.other);
+    config["otherLabel"] = json!(options.other_label);
+    config["enforceRules"] = json!(options.enforce_rules);
+    config
+}
+
+/// The part of the bridge's `config` its `setTheme` takes.
+fn theme_config(theme: &WebTheme) -> Value {
     json!({
         "dark": theme.dark,
-        "other": options.other,
-        "otherLabel": options.other_label,
-        "enforceRules": options.enforce_rules,
+        "background": css_color(theme.background),
         "theme": {
             "--paseo-fg": css_color(theme.foreground),
             "--paseo-muted": css_color(theme.muted),

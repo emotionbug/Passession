@@ -178,6 +178,13 @@
     "bottomSheetBackdrop": "하단 시트 배경",
     "back": "뒤로",
     "loading": "불러오는 중...",
+    "duration": {
+      "seconds": "{{seconds}}초",
+      "minutes": "{{minutes}}분",
+      "minutesSeconds": "{{minutes}}분 {{seconds}}초",
+      "hours": "{{hours}}시간",
+      "hoursMinutes": "{{hours}}시간 {{minutes}}분"
+    },
     "actions": {
       "save": "저장",
       "back": "뒤로",
@@ -477,7 +484,8 @@
     "hints": { "thinking": "추론 모드", "model": "모델 변경", "mode": "모드 변경" }
   },
   "agentStream": {
-    "thinking": "생각중",
+    "thinking": "생각 중",
+    "thought": "생각 과정",
     "turnSummary": { "details": "세부 정보" },
     "empty": "이 에이전트와 대화를 시작하세요...",
     "scrollToBottom": "맨 아래로 스크롤",
@@ -2574,7 +2582,8 @@
     "empty": "추가 세부 정보가 없습니다",
     "subAgentActivity": "서브에이전트 활동",
     "input": "입력",
-    "output": "출력"
+    "output": "출력",
+    "exitCode": "종료 코드 {{code}}"
   },
   "toolCallGroup": {
     "editedFiles": { "one": "파일 {{count}}개 편집함", "other": "파일 {{count}}개 편집함" },

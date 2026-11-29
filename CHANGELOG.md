@@ -6,6 +6,18 @@
 
 - OMP 19.3 or later: send `/clear` to an idle agent to start its context over without deleting the conversation or opening a new session. The transcript keeps a "Context cleared" marker where you ran it, including when you reopen or import the session.
 
+### Changed
+
+- Tabs: only the selected tab shows its menu (⋯) and close (×) buttons. Other tabs show × while the pointer is on them, and their menu is still on right-click. Before, every tab carried both buttons and titles were cut short to make room ("Releas…"). When the strip is too narrow for all titles, short tabs now leave the room they do not use to the long ones; before, each tab got an equal share, so titles were cut while part of the strip stayed empty.
+- "New session" goes to a new-session tab that is already open for the same folder and still empty, and puts the cursor in its message box. Before, each click added another empty "New session" tab.
+- A failed command stands out in the conversation: its name is red and its exit status shows on the right of the row ("exit 101"). Before, the only sign was a small warning icon, which disappeared while the pointer was on the row.
+- Task-list updates ("Completed …", "Started …") are spaced like the tool rows around them. Before, the rows of one update were 4px further apart, so the list looked uneven.
+- Text scrolled under the task and subagent bar now fades out above it instead of running into the bar's buttons.
+- The "jump to latest" button is smaller on desktop (40px, 48px on touch screens) and has an outline, so it stays visible over a code block of the same colour.
+- Durations follow the interface language: "Worked for 2s" reads "작업 시간 2초" in Korean.
+- A finished reasoning block is labelled "Thought" ("생각 과정") instead of "Thinking" ("생각중").
+- OMP `ask` forms: radio buttons and checkboxes are drawn in the app's colours. Before, the Linux web view drew white boxes on the dark theme.
+
 ### Fixed
 
 - OMP 19.3: a failed shell command now shows its exit code in the error and the command details. Before, the error showed the first line of output and the exit code was missing.
@@ -15,6 +27,9 @@
 - OMP 19.2 or later starts again when its configured command includes `--no-tools`. Passession no longer adds the account-picker extension in that case, because OMP refuses to run with both flags.
 - OMP usage now names logins that a provider rejected under its organization's policy. The login is shown as unavailable instead of showing its quota, with the time OMP can retry when it is known.
 - OMP: `/logout` reports when the provider could not sign you out, GitLab calls get their own tool card like GitHub calls, and the fallback notice shows why OMP changed models.
+- A session waiting for your answer or approval shows "Needs input" in the sidebar when the app connects after the question was asked. Before, it could show "Working": while the agent was busy, the session list was built from the saved record, which does not hold pending requests. This affected every provider.
+- An open OMP `ask` form follows a theme change. Before, a form opened in one theme kept its colours until it was closed, for example a dark form on a light card.
+- A table that fits the conversation no longer shows a scroll bar under it. The column widths, stretched to fill the row, could add up to a fraction of a pixel more than the row.
 
 ## 0.13.53 - 2026-11-30
 

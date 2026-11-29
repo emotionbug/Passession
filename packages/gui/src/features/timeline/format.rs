@@ -107,26 +107,37 @@ fn date_label(
     }
 }
 
+/// A whole-second duration in the interface language ("2s", "1m 5s"; "2초", "1분 5초").
 pub fn duration(millis: i64) -> String {
     let total = (millis.max(0) / 1000) as u64;
     if total < 60 {
-        return format!("{total}s");
+        return ta(
+            "common.duration.seconds",
+            &[("seconds", &total.to_string())],
+        );
     }
     let minutes = total / 60;
     if minutes < 60 {
         let seconds = total % 60;
+        let minutes = minutes.to_string();
         return if seconds == 0 {
-            format!("{minutes}m")
+            ta("common.duration.minutes", &[("minutes", &minutes)])
         } else {
-            format!("{minutes}m {seconds}s")
+            ta(
+                "common.duration.minutesSeconds",
+                &[("minutes", &minutes), ("seconds", &seconds.to_string())],
+            )
         };
     }
-    let hours = minutes / 60;
+    let hours = (minutes / 60).to_string();
     let rest = minutes % 60;
     if rest == 0 {
-        format!("{hours}h")
+        ta("common.duration.hours", &[("hours", &hours)])
     } else {
-        format!("{hours}h {rest}m")
+        ta(
+            "common.duration.hoursMinutes",
+            &[("hours", &hours), ("minutes", &rest.to_string())],
+        )
     }
 }
 

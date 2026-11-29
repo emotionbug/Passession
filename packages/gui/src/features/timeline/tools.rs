@@ -1044,6 +1044,20 @@ impl ToolCallPresentation {
     pub fn is_error(&self) -> bool {
         self.status == "failed"
     }
+    /// Why a failed call failed, in a few words: a command's exit status when the provider
+    /// reports one, else nothing (the row's colour already says it failed).
+    pub fn failure_note(&self) -> Option<String> {
+        if !self.is_error() || get(&self.detail, "type") != "shell" {
+            return None;
+        }
+        let code = get(&self.detail, "exitCode")
+            .as_i64()
+            .filter(|code| *code != 0)?;
+        Some(ta(
+            "toolCallDetails.exitCode",
+            &[("code", &code.to_string())],
+        ))
+    }
 }
 
 pub fn build_tool_call_presentation(

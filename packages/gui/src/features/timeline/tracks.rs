@@ -411,6 +411,27 @@ pub fn draw_bar(
     let has_tasks = !model.tasks.is_empty() || !model.provider_tasks.is_empty();
     let pills = has_tasks as usize
         + (!model.rows.is_empty() || model.delete != DeleteFinished::Idle) as usize;
+    if pills > 0 {
+        // Rows scrolled under the bar fade into the page above it instead of running into
+        // the pills. Only the content column is covered: the prompt rail beside it stays.
+        const FADE: f64 = 16.0;
+        const STEPS: usize = 8;
+        let bg = d.look.palette.surface0;
+        let left = (bx - 16.0).max(x);
+        let band_w = (outer + 32.0).min(x + w - left);
+        let step = FADE / STEPS as f64;
+        for i in 0..STEPS {
+            let t = (i + 1) as f32 / STEPS as f32;
+            d.kit.rect(
+                cx,
+                rect_xywh(left, y - FADE + step * i as f64, band_w, step),
+                with_alpha(bg, bg.w * t * t * 0.9),
+                0.0,
+            );
+        }
+        d.kit
+            .rect(cx, rect_xywh(left, y, band_w, bottom - y), bg, 0.0);
+    }
     let avail = (outer - 4.0 * pills.saturating_sub(1) as f64).max(80.0);
     let each = if pills > 0 {
         avail / pills as f64
