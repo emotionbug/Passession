@@ -871,7 +871,7 @@ impl AgentManager {
             if ready {
                 self.persist_snapshot(&mut snapshot, touch).await?;
             }
-            cell.data.lock().await.snapshot = snapshot.clone();
+            cell.replace_snapshot(&mut *cell.data.lock().await, &snapshot);
             self.publish_state(&snapshot);
             (snapshot, attention.filter(|_| ready))
         };
@@ -1707,7 +1707,7 @@ impl AgentManager {
         }
         self.persist_snapshot(&mut snapshot, true).await?;
         if let Ok(cell) = self.cell(id).await {
-            cell.data.lock().await.snapshot = snapshot.clone();
+            cell.replace_snapshot(&mut *cell.data.lock().await, &snapshot);
             if snapshot["_historyOnly"] == true {
                 self.close_cell(id, &cell).await?;
             }

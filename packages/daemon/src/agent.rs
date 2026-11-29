@@ -173,6 +173,9 @@ impl AgentData {
 }
 struct AgentCell {
     data: Mutex<AgentData>,
+    // Directory reads can fall back to a stored record without waiting on `data`.
+    // Keep the live requests available separately; the record never contains them.
+    directory_permissions: StdMutex<Vec<Value>>,
     mutation: Mutex<()>,
     commit: Mutex<()>,
     timeline: Arc<StdMutex<Timeline>>,
@@ -184,6 +187,27 @@ struct AgentCell {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     activity: Arc<idle_unload::RuntimeActivity>,
     unloaded: AtomicBool,
+}
+
+impl AgentCell {
+    fn replace_snapshot(&self, data: &mut AgentData, snapshot: &Value) {
+        if data.ready && data.snapshot["pendingPermissions"] != snapshot["pendingPermissions"] {
+            self.set_directory_permissions(snapshot);
+        }
+        data.snapshot = snapshot.clone();
+    }
+
+    fn set_directory_permissions(&self, snapshot: &Value) {
+        let mut pending = self
+            .directory_permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(requests) = snapshot["pendingPermissions"].as_array() {
+            pending.clone_from(requests);
+        } else {
+            pending.clear();
+        }
+    }
 }
 
 pub struct AgentManager {
@@ -506,6 +530,13 @@ impl AgentManager {
                 _ => {
                     if let Some(snapshot) = all.get_mut(&id) {
                         snapshot["snapshotAvailability"] = json!("last_persisted");
+                        let pending = cell
+                            .directory_permissions
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if !pending.is_empty() {
+                            snapshot["pendingPermissions"] = Value::Array(pending.clone());
+                        }
                     }
                 }
             }
@@ -709,6 +740,7 @@ impl AgentManager {
                 owner_ended: false,
                 pending_replacement: false,
             }),
+            directory_permissions: StdMutex::default(),
             mutation: Mutex::new(()),
             commit: Mutex::new(()),
             timeline: Arc::new(StdMutex::new(timeline)),
@@ -914,6 +946,7 @@ impl AgentManager {
             snapshot["activeForegroundTurnId"] = Value::Null;
             snapshot["activeTurn"] = Value::Null;
             snapshot["pendingPermissions"] = json!([]);
+            cell.set_directory_permissions(snapshot);
             runtime::transition_attention(None, snapshot);
             self.publish_state(snapshot);
         }
@@ -1054,7 +1087,7 @@ impl AgentManager {
                 data.session = None;
                 cell.owner_ended.cancel();
             }
-            data.snapshot = snapshot.clone();
+            cell.replace_snapshot(&mut data, &snapshot);
         }
         if ready {
             self.publish_state(&snapshot);
@@ -1124,6 +1157,81 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_retains_pending_permissions_until_they_are_resolved() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let app = AppState::new(home.clone(), root.path().into(), std::env::current_exe()?);
+        let manager = &app.agents;
+        let storage = manager
+            .storage
+            .get_or_init(|| async { AgentStorage::new(home) })
+            .await;
+        let id = "00000000-0000-4000-8000-000000000044";
+        let stored = json!({
+            "id":id,"provider":"mock","cwd":root.path(),"config":{},
+            "createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z",
+            "lastStatus":"running"
+        });
+        storage.upsert(stored.clone()).await?;
+        let (cell, _) = manager.make_cell(id, stored, true).await?;
+        {
+            let mut data = cell.data.lock().await;
+            data.ready = true;
+            data.snapshot["lifecycle"] = json!("running");
+        }
+
+        let request = json!({"id":"approval","name":"Review change"});
+        manager
+            .apply_event(
+                id,
+                &cell,
+                json!({"type":"permission_requested","provider":"mock","request":request}),
+                false,
+            )
+            .await?;
+        let persisted = storage.get(id).await?.context("Missing agent record")?;
+        assert!(persisted.get("pendingPermissions").is_none());
+
+        let directory_row = async || -> Result<Value> {
+            let _data = cell.data.lock().await;
+            let snapshots =
+                tokio::time::timeout(Duration::from_secs(5), manager.list_snapshots()).await??;
+            assert_eq!(snapshots.len(), 1);
+            let row = snapshot_payload(&snapshots[0]);
+            assert_eq!(row["id"], id);
+            assert_eq!(row["snapshotAvailability"], "last_persisted");
+            Ok(row)
+        };
+        assert_eq!(
+            directory_row().await?["pendingPermissions"],
+            json!([request])
+        );
+
+        manager
+            .update_snapshot(&cell, |snapshot| {
+                snapshot["title"] = json!("Renamed while waiting");
+                Ok(())
+            })
+            .await?;
+        assert_eq!(
+            directory_row().await?["pendingPermissions"],
+            json!([request])
+        );
+
+        manager
+            .apply_event(
+                id,
+                &cell,
+                json!({"type":"permission_resolved","provider":"mock","requestId":"approval",
+                    "resolution":{"behavior":"deny"}}),
+                false,
+            )
+            .await?;
+        assert_eq!(directory_row().await?["pendingPermissions"], json!([]));
+        Ok(())
     }
 
     #[tokio::test]

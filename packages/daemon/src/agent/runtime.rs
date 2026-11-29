@@ -311,6 +311,7 @@ impl AgentManager {
         self.persist_snapshot(&mut snapshot, !restoring).await?;
         {
             let mut data = cell.data.lock().await;
+            cell.set_directory_permissions(&snapshot);
             data.ready = true;
             cell.activity.touch();
             data.snapshot = snapshot.clone();
@@ -819,7 +820,7 @@ impl AgentManager {
         if ready {
             self.persist_snapshot(&mut snapshot, true).await?;
         }
-        cell.data.lock().await.snapshot = snapshot.clone();
+        cell.replace_snapshot(&mut *cell.data.lock().await, &snapshot);
         if ready {
             self.publish_state(&snapshot);
             for (event, row) in events.into_iter().zip(rows) {
@@ -1511,7 +1512,7 @@ impl AgentManager {
         if ready {
             self.persist_snapshot(&mut snapshot, !from_history).await?;
         }
-        cell.data.lock().await.snapshot = snapshot.clone();
+        cell.replace_snapshot(&mut *cell.data.lock().await, &snapshot);
         if ready && from_history {
             self.publications.note_snapshot(&snapshot);
         }
