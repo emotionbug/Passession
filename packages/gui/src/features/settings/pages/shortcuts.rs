@@ -123,7 +123,7 @@ pub fn draw_shortcuts(ui: &mut Ui, s: &Settings, v: &View) {
         for binding in rows {
             ui.card_row_separator();
             let capturing = s.shortcuts.capturing.as_deref() == Some(binding.id.as_str());
-            let name = crate::shell::shortcuts::help_label(&binding.help_id, &binding.label);
+            let name = crate::shell::shortcuts::help_label(&binding.name_id, &binding.label);
             let combo = shortcuts::effective_combo(&overrides, binding);
             let has_override = overrides.contains_key(&binding.id);
             let complete = shortcuts::capture_complete(binding, &s.shortcuts.steps);

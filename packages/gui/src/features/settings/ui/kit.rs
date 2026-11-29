@@ -477,6 +477,9 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
     }
 
     pub fn hline(&mut self, x: f64, y: f64, w: f64) {
+        if !self.in_view(y, 1.0) {
+            return;
+        }
         let color = self.pal.border;
         self.rect(
             Rect {
@@ -489,8 +492,20 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
         );
     }
 
+    /// False when the `h`-tall band at `y` lies wholly outside the scroll region being
+    /// drawn. Nothing there can show, so a long list lays such rows out without painting
+    /// them: each painted primitive costs a draw list, and a list of several hundred rows
+    /// repainted them all on every scroll step.
+    pub fn in_view(&self, y: f64, h: f64) -> bool {
+        self.clip
+            .is_none_or(|clip| y + h > clip.pos.y && y < clip.pos.y + clip.size.y)
+    }
+
     /// A Lucide glyph of `size` at `pos` (loading uses a native ring).
     pub fn icon(&mut self, icon: Icon, pos: DVec2, size: f64, color: Vec4) {
+        if !self.in_view(pos.y, size) {
+            return;
+        }
         let rect = Rect {
             pos,
             size: dvec2(size, size),
@@ -522,6 +537,9 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
         size: f64,
         color: Vec4,
     ) {
+        if !self.in_view(pos.y, size) {
+            return;
+        }
         let rect = Rect {
             pos,
             size: dvec2(size, size),
@@ -592,6 +610,9 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
             return self.measure(font, size, text, max_w);
         }
         let measured = self.measure(font, size, text, max_w);
+        if !self.in_view(pos.y, measured.y) {
+            return measured;
+        }
         let mut input = self.paint_input(
             3,
             Rect {
@@ -701,19 +722,72 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
         if full.x <= max_w || max_w <= 0.0 {
             return self.text(font, size, color, pos, None, text);
         }
-        let chars: Vec<char> = text.chars().collect();
-        let (mut lo, mut hi) = (0usize, chars.len());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-            if self.measure(font, size, &candidate, None).x <= max_w {
-                lo = mid
-            } else {
-                hi = mid - 1
+        // A prefix of `n` chars ends at byte `ends[n]`.
+        let ends: Vec<usize> = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .collect();
+        let clipped = |n: usize| format!("{}…", &text[..ends[n]]);
+        let fits = |ui: &mut Self, n: usize| ui.measure(font, size, &clipped(n), None).x <= max_w;
+        let kept = match self.chars_within(font, size, text, max_w) {
+            // The glyph positions of the full text give the cut, so only that candidate
+            // is measured. Each candidate is a new string to shape, and a search over
+            // them shaped half a dozen per text for every list row scrolled into view.
+            Some(mut n) => {
+                while n > 0 && !fits(self, n) {
+                    n -= 1;
+                }
+                n
+            }
+            None => {
+                let (mut lo, mut hi) = (0usize, ends.len() - 1);
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if fits(self, mid) {
+                        lo = mid
+                    } else {
+                        hi = mid - 1
+                    }
+                }
+                lo
+            }
+        };
+        self.text(font, size, color, pos, None, &clipped(kept))
+    }
+
+    /// How many leading chars of `text` fit `max_w` with an ellipsis after them, read off
+    /// the glyph positions of its one-row layout. None when the glyphs are not in text
+    /// order (a right-to-left run), where a position does not bound a prefix.
+    fn chars_within(&mut self, font: Font, size: f64, text: &str, max_w: f64) -> Option<usize> {
+        let room = max_w - self.measure(font, size, "…", None).x;
+        let size = self.typography.ui_size(size);
+        let cx: &mut Cx = &mut *self.cx;
+        let d = match font {
+            Font::Regular => &mut self.d.text,
+            Font::Medium => &mut self.d.medium,
+            Font::Code => &mut self.d.code,
+        };
+        d.text_style.font_size = (size * 0.75) as f32;
+        let laid = d.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
+        let scale = d.font_scale as f64;
+        let [row] = laid.rows.as_slice() else {
+            return None;
+        };
+        let mut end = text.len();
+        let mut previous = 0;
+        for glyph in &row.glyphs {
+            if glyph.cluster < previous {
+                return None;
+            }
+            previous = glyph.cluster;
+            if (glyph.origin_in_lpxs.x + glyph.advance_in_lpxs()) as f64 * scale > room {
+                end = glyph.cluster;
+                break;
             }
         }
-        let clipped: String = chars[..lo].iter().collect::<String>() + "…";
-        self.text(font, size, color, pos, None, &clipped)
+        text.is_char_boundary(end)
+            .then(|| text[..end].chars().count())
     }
 
     // ---------------------------------------------------------------- zones

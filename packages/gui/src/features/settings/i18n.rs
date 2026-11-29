@@ -370,6 +370,26 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "허브 접근 및 권한",
     ),
     ("settingsNative.relationship", "Relationship", "관계"),
+    (
+        "settingsNative.hubStateNotConnected",
+        "Not connected",
+        "연결되지 않음",
+    ),
+    ("settingsNative.hubStatePending", "Pending", "대기 중"),
+    ("settingsNative.hubStateConnecting", "Connecting", "연결 중"),
+    ("settingsNative.hubStateConnected", "Connected", "연결됨"),
+    (
+        "settingsNative.hubStateReconnecting",
+        "Reconnecting",
+        "다시 연결 중",
+    ),
+    (
+        "settingsNative.hubStateDisconnecting",
+        "Disconnecting",
+        "연결 해제 중",
+    ),
+    ("settingsNative.hubStateActive", "Active", "활성"),
+    ("settingsNative.hubStateRevoked", "Revoked", "해지됨"),
     ("settingsNative.connectHub", "Connect hub", "허브 연결"),
     ("settingsNative.hubUrl", "Hub URL", "허브 URL"),
     (

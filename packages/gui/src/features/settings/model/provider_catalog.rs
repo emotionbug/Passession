@@ -120,19 +120,19 @@ pub fn provider_status(
     }
 }
 
-pub fn selectable_models(entry: &Value) -> Vec<Value> {
+/// The models of a provider entry an agent can run. Borrowed: the provider pages ask on
+/// every draw, and a catalog runs to hundreds of models.
+pub fn selectable_models(entry: &Value) -> impl Iterator<Item = &Value> {
     arr(entry, "models")
         .iter()
         .filter(|m| m.get("isSelectable").and_then(Value::as_bool) != Some(false))
-        .cloned()
-        .collect()
 }
 
 /// `providers.<id>.additionalModels` from the daemon config.
-pub fn additional_models(config: &Value, provider: &str) -> Vec<Value> {
+pub fn additional_models<'a>(config: &'a Value, provider: &str) -> &'a [Value] {
     obj(config, "providers")
         .get(provider)
-        .map(|p| arr(p, "additionalModels").to_vec())
+        .map(|p| arr(p, "additionalModels"))
         .unwrap_or_default()
 }
 
@@ -146,29 +146,50 @@ pub struct DiscoveredCache {
 
 /// Original `resolveProviderDiscoveredModels`: while the snapshot refreshes
 /// with none, the last list for the same host and provider stays.
-pub fn resolve_discovered(
+pub fn discovered_models<'a>(
     server_id: &str,
     provider: &str,
-    current: &Value,
+    current: &'a Value,
     refreshing: bool,
-    cache: &mut Option<DiscoveredCache>,
-) -> Vec<Value> {
-    let selectable = selectable_models(current);
+    cache: Option<&'a DiscoveredCache>,
+) -> Vec<&'a Value> {
+    let selectable: Vec<&Value> = selectable_models(current).collect();
     if !selectable.is_empty() {
-        *cache = Some(DiscoveredCache {
-            server_id: server_id.into(),
-            provider: provider.into(),
-            models: selectable.clone(),
-        });
         return selectable;
     }
     match cache {
         Some(previous)
             if refreshing && previous.server_id == server_id && previous.provider == provider =>
         {
-            previous.models.clone()
+            previous.models.iter().collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// Keeps `cache` at the snapshot's non-empty model list for [`discovered_models`],
+/// copying the list only when it differs from the one remembered.
+pub fn remember_discovered(
+    server_id: &str,
+    provider: &str,
+    current: &Value,
+    cache: &mut Option<DiscoveredCache>,
+) {
+    let selectable: Vec<&Value> = selectable_models(current).collect();
+    if selectable.is_empty() {
+        return;
+    }
+    let remembered = cache.as_ref().is_some_and(|previous| {
+        previous.server_id == server_id
+            && previous.provider == provider
+            && previous.models.iter().eq(selectable.iter().copied())
+    });
+    if !remembered {
+        *cache = Some(DiscoveredCache {
+            server_id: server_id.into(),
+            provider: provider.into(),
+            models: selectable.into_iter().cloned().collect(),
+        });
     }
 }
 

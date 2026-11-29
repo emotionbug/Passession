@@ -25,6 +25,9 @@ pub struct Binding {
     pub combo: String,
     pub section: String,
     pub help_id: String,
+    /// The help id whose translation names the row: the binding's own, or for a binding
+    /// without help (an extra chord) that of another binding of the same action.
+    pub name_id: String,
     pub index_payload: bool,
 }
 
@@ -51,13 +54,26 @@ pub fn catalog() -> Vec<Binding> {
         .map(|binding| {
             let help = get(binding, "help");
             let action = str_of(binding, "action");
+            // An extra chord without help is named and filed like the action's other
+            // binding, not listed under General by its raw action id.
+            let named = if help.is_null() {
+                CATALOG
+                    .iter()
+                    .filter(|other| str_of(other, "action") == action)
+                    .map(|other| get(other, "help"))
+                    .find(|help| !help.is_null())
+                    .unwrap_or(help)
+            } else {
+                help
+            };
+            let id = str_of(binding, "id");
             Binding {
-                id: str_of(binding, "id").to_string(),
-                label: crate::features::settings::json::str_or(help, "label", action).to_string(),
+                id: id.to_string(),
+                label: crate::features::settings::json::str_or(named, "label", action).to_string(),
                 combo: str_of(binding, "combo").to_string(),
-                section: str_of(help, "section").to_string(),
-                help_id: crate::features::settings::json::str_or(help, "id", str_of(binding, "id"))
-                    .to_string(),
+                section: str_of(named, "section").to_string(),
+                help_id: crate::features::settings::json::str_or(help, "id", id).to_string(),
+                name_id: crate::features::settings::json::str_or(named, "id", id).to_string(),
                 index_payload: str_of(get(binding, "payload"), "type") == "index",
             }
         })
@@ -318,4 +334,36 @@ pub fn format_step(step: &str) -> String {
 
 pub fn combo_steps(combo: &str) -> Vec<String> {
     combo.split_whitespace().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every row of the shortcut settings has a translated name, including a chord the
+    /// catalog lists without help: it is named after its action's other binding and keeps
+    /// its own row.
+    #[test]
+    fn every_binding_row_has_a_translated_name() {
+        let bindings = catalog();
+        for binding in &bindings {
+            assert!(
+                crate::shell::shortcuts::help_locale_key(&binding.name_id).is_some(),
+                "{} shows as {:?}",
+                binding.id,
+                binding.label
+            );
+        }
+        let extra = bindings
+            .iter()
+            .find(|binding| binding.id == "sidebar-toggle-right-ctrl-backquote")
+            .unwrap();
+        assert_eq!(extra.name_id, "toggle-right-sidebar");
+        assert_eq!(extra.section, "layout");
+        assert!(
+            section_rows(&bindings, "layout")
+                .iter()
+                .any(|binding| binding.id == extra.id)
+        );
+    }
 }

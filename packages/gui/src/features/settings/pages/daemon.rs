@@ -1853,6 +1853,21 @@ fn hub_request(
     );
 }
 
+/// The hub relationship state as text. A state this build does not know shows as sent.
+fn hub_state(state: &str) -> String {
+    t(match state {
+        "not_connected" => "settingsNative.hubStateNotConnected",
+        "pending" => "settingsNative.hubStatePending",
+        "connecting" => "settingsNative.hubStateConnecting",
+        "connected" => "settingsNative.hubStateConnected",
+        "reconnecting" => "settingsNative.hubStateReconnecting",
+        "disconnecting" => "settingsNative.hubStateDisconnecting",
+        "active" => "settingsNative.hubStateActive",
+        "revoked" => "settingsNative.hubStateRevoked",
+        other => return other.to_string(),
+    })
+}
+
 pub fn draw_hub(ui: &mut Ui, s: &Settings, host: &HostView) {
     let id = host.server_id.clone();
     let state = s.hub.get(&id);
@@ -1877,7 +1892,10 @@ pub fn draw_hub(ui: &mut Ui, s: &Settings, host: &HostView) {
         ),
     );
     ui.card_begin();
-    let mut hint = vec![str_or(&status, "state", &t("settings.providers.loading")).to_string()];
+    let mut hint = vec![match str_of(&status, "state") {
+        "" => t("settings.providers.loading"),
+        state => hub_state(state),
+    }];
     if let Some(origin) = status.get("hubOrigin").filter(|o| !o.is_null()) {
         hint.push(scalar_text(origin));
     }

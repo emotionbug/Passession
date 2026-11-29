@@ -13,7 +13,7 @@ use crate::features::settings::json::{str_of, str_or};
 use crate::features::settings::model::match_score::rank;
 use crate::features::settings::model::provider_catalog::{
     DiscoveredCache, Tone, acp_install_patch, additional_models, available_catalog, config_owned,
-    provider_status, resolve_discovered, selectable_models,
+    discovered_models, provider_status, remember_discovered, selectable_models,
 };
 use crate::features::settings::model::time::relative;
 use crate::features::settings::rpc::{Env, handler};
@@ -160,7 +160,7 @@ fn status_ctl(ui: &mut Ui, entry: &Value, compact: bool) -> Ctl {
     let (tone, key, count) = provider_status(
         str_of(entry, "status"),
         enabled,
-        selectable_models(entry).len(),
+        selectable_models(entry).count(),
     );
     let dot = match tone {
         Tone::Success => Ctl::Dot(pal.success, 8.0),
@@ -493,15 +493,17 @@ pub fn open_provider_sheet(s: &mut Settings, host: &str, provider: &str) {
     );
 }
 
-fn provider_entry(s: &Settings, host: &str, provider: &str) -> Value {
+/// Stands in for a provider entry or host config that is not loaded.
+static NULL: Value = Value::Null;
+
+fn provider_entry<'a>(s: &'a Settings, host: &str, provider: &str) -> &'a Value {
     data(s, host)
         .and_then(|d| {
             d.providers
                 .iter()
                 .find(|e| str_of(e, "provider") == provider)
-                .cloned()
         })
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or(&NULL)
 }
 
 fn refresh_sheet(s: &mut Settings, env: &mut Env, id: u64) {
@@ -533,8 +535,9 @@ fn delete_model(s: &mut Settings, env: &mut Env, id: u64, model: String) {
         .map(|d| d.config.clone())
         .unwrap_or(Value::Null);
     let next: Vec<Value> = additional_models(&config, &provider)
-        .into_iter()
+        .iter()
         .filter(|m| str_of(m, "id") != model)
+        .cloned()
         .collect();
     let host2 = host.clone();
     let provider2 = provider.clone();
@@ -564,34 +567,33 @@ fn delete_model(s: &mut Settings, env: &mut Env, id: u64, model: String) {
 
 pub fn provider_sheet_head(s: &Settings, v: &View, id: u64, p: &ProviderSheet) -> SheetHead {
     let entry = provider_entry(s, &p.host, &p.provider);
-    let mut head = SheetHead::new(str_or(&entry, "label", &p.provider).to_string());
+    let mut head = SheetHead::new(str_or(entry, "label", &p.provider).to_string());
     head.search = Some((format!("sheet.{id}.search"), pt("models.searchPlaceholder")));
-    let fetched = str_of(&entry, "fetchedAt");
+    let fetched = str_of(entry, "fetchedAt");
     head.footer_meta = Some(
         relative((!fetched.is_empty()).then_some(fetched), true)
             .map(|time| ta("settings.providers.models.updated", &[("time", &time)]))
             .unwrap_or_default(),
     );
     head.stack_compact = true;
-    let refreshing = p.refreshing || str_of(&entry, "status") == "loading";
+    let refreshing = p.refreshing || str_of(entry, "status") == "loading";
     // Flutter `onConfigure` is offered only when the connection may manage the daemon.
     let manage = s.daemon.contains_key(&p.host)
         && v.host(&p.host).map(HostView::can_manage).unwrap_or(false);
-    let host = p.host.clone();
-    let configure_entry = if entry.as_object().map(|m| m.is_empty()).unwrap_or(true) {
-        json!({"provider": p.provider})
-    } else {
-        entry.clone()
-    };
     let can_configure = manage;
     if can_configure {
+        let (host, provider) = (p.host.clone(), p.provider.clone());
         head.actions.push(
-            // Flutter's label is the untranslated "Configure".
             button(
                 format!("sheet.{id}.configure"),
-                "Configure",
+                pt("models.configure"),
+                // The entry is read when the button is used, not copied on each draw.
                 Some(handler(move |s, env| {
-                    daemon::edit_provider_config(s, env, &host, &configure_entry)
+                    let entry = match provider_entry(s, &host, &provider) {
+                        Value::Object(map) if !map.is_empty() => Value::Object(map.clone()),
+                        _ => json!({"provider": provider}),
+                    };
+                    daemon::edit_provider_config(s, env, &host, &entry)
                 })),
             )
             .icon(Icon::Settings2)
@@ -656,7 +658,7 @@ pub fn provider_sheet_head(s: &Settings, v: &View, id: u64, p: &ProviderSheet) -
 fn model_section(
     ui: &mut Ui,
     title: &str,
-    models: &[Value],
+    models: &[&Value],
     deleting: Option<&str>,
     sheet: Option<u64>,
 ) {
@@ -681,14 +683,20 @@ fn model_section(
     );
     ui.gap(16.0 + 8.0);
     ui.card_begin();
+    // A row is a 1 px rule over a 36 px line. Only the rows in view are drawn: an
+    // aggregator's catalog runs to hundreds of models.
+    let h = 36.0;
     for model in models {
-        let mid = str_of(model, "id").to_string();
-        let label = str_or(model, "label", &mid).to_string();
-        let description = str_of(model, "description").to_string();
+        if !ui.in_view(ui.y, 1.0 + h) {
+            ui.y += 1.0 + h;
+            continue;
+        }
+        let mid = str_of(model, "id");
+        let label = str_or(model, "label", mid);
+        let description = str_of(model, "description");
         ui.hline(ui.x, ui.y, ui.w);
         ui.y += 1.0;
         let (x, y, w) = (ui.x, ui.y, ui.w);
-        let h = 36.0;
         let mut cx = x + 16.0;
         let third = (w - 32.0) / 3.0;
         cx +=
@@ -698,19 +706,13 @@ fn model_section(
                 pal.foreground,
                 dvec2(cx, y + 9.0),
                 third,
-                &label,
+                label,
             )
             .x + 12.0;
-        cx +=
-            ui.text_line(
-                Font::Code,
-                12.0,
-                pal.muted,
-                dvec2(cx, y + 11.0),
-                third,
-                &mid,
-            )
-            .x + 12.0;
+        cx += ui
+            .text_line(Font::Code, 12.0, pal.muted, dvec2(cx, y + 11.0), third, mid)
+            .x
+            + 12.0;
         match sheet {
             None => {
                 if !description.is_empty() {
@@ -720,13 +722,13 @@ fn model_section(
                         pal.muted,
                         dvec2(cx, y + 11.0),
                         (x + w - 16.0 - cx).max(0.0),
-                        &description,
+                        description,
                     );
                 }
             }
             Some(sheet) => {
-                let busy = deleting == Some(mid.as_str());
-                let del_id = mid.clone();
+                let busy = deleting == Some(mid);
+                let del_id = mid.to_string();
                 let act = (!busy)
                     .then(|| handler(move |s, env| delete_model(s, env, sheet, del_id.clone())));
                 ui.draw_ctl(
@@ -751,23 +753,20 @@ fn model_section(
 pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, _v: &View, id: u64, p: &ProviderSheet) {
     let pal = ui.pal;
     let entry = provider_entry(s, &p.host, &p.provider);
-    let config = data(s, &p.host)
-        .map(|d| d.config.clone())
-        .unwrap_or(Value::Null);
-    let additional = additional_models(&config, &p.provider);
-    let status = str_of(&entry, "status");
+    let config = data(s, &p.host).map_or(&NULL, |d| &d.config);
+    let additional: Vec<&Value> = additional_models(config, &p.provider).iter().collect();
+    let status = str_of(entry, "status");
     let snapshot_refreshing = status == "loading";
-    // `resolve_discovered` updates the cache; the sheet copy is refreshed in `tick`.
-    let mut cache = p.cache.clone();
-    let discovered = resolve_discovered(
+    // Read in place: `tick` keeps the sheet's cache current.
+    let discovered = discovered_models(
         &p.host,
         &p.provider,
-        &entry,
+        entry,
         snapshot_refreshing,
-        &mut cache,
+        p.cache.as_ref(),
     );
     let raw_error = if status == "error" {
-        str_or(&entry, "error", &pt("diagnostic.unknownError")).to_string()
+        str_or(entry, "error", &pt("diagnostic.unknownError")).to_string()
     } else {
         String::new()
     };
@@ -854,25 +853,18 @@ pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, _v: &View, id: u64, p: &Pr
 
 /// Keeps each open provider sheet's discovered-model cache current.
 pub fn tick(s: &mut Settings) {
-    let snapshots: Vec<(u64, Value)> = s
-        .sheets
-        .iter()
-        .filter_map(|sheet| match &sheet.kind {
-            SheetKind::Provider(p) => Some((sheet.id, provider_entry(s, &p.host, &p.provider))),
-            _ => None,
-        })
-        .collect();
-    for (id, entry) in snapshots {
-        if let Some(SheetKind::Provider(p)) = s.sheet_mut(id) {
-            let refreshing = str_of(&entry, "status") == "loading";
-            let mut cache = p.cache.take();
-            resolve_discovered(
-                &p.host.clone(),
-                &p.provider.clone(),
-                &entry,
-                refreshing,
-                &mut cache,
-            );
+    for index in 0..s.sheets.len() {
+        let SheetKind::Provider(p) = &mut s.sheets[index].kind else {
+            continue;
+        };
+        let (host, provider, mut cache) = (p.host.clone(), p.provider.clone(), p.cache.take());
+        remember_discovered(
+            &host,
+            &provider,
+            provider_entry(s, &host, &provider),
+            &mut cache,
+        );
+        if let SheetKind::Provider(p) = &mut s.sheets[index].kind {
             p.cache = cache;
         }
     }
@@ -903,7 +895,7 @@ fn add_model(s: &mut Settings, env: &mut Env, id: u64) {
     let config = data(s, &host)
         .map(|d| d.config.clone())
         .unwrap_or(Value::Null);
-    let mut models = additional_models(&config, &provider);
+    let mut models = additional_models(&config, &provider).to_vec();
     if models.iter().any(|m| str_of(m, "id") == model) {
         return;
     }
@@ -950,11 +942,9 @@ pub fn add_model_body(ui: &mut Ui, s: &Settings, id: u64, p: &AddModelSheet) {
     ui.gap(12.0);
     let field = format!("sheet.{id}.model");
     let text = ui.fields.text(&field).trim().to_string();
-    let config = data(s, &p.host)
-        .map(|d| d.config.clone())
-        .unwrap_or(Value::Null);
+    let config = data(s, &p.host).map_or(&NULL, |d| &d.config);
     let can_add = !text.is_empty()
-        && !additional_models(&config, &p.provider)
+        && !additional_models(config, &p.provider)
             .iter()
             .any(|m| str_of(m, "id") == text)
         && !p.saving;
