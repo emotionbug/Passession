@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.54 - 2026-11-30
+
 ### Added
 
 - OMP 19.3 or later: send `/clear` to an idle agent to start its context over without deleting the conversation or opening a new session. The transcript keeps a "Context cleared" marker where you ran it, including when you reopen or import the session.

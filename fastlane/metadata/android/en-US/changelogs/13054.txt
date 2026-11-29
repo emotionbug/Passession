@@ -1,0 +1,13 @@
+New
+- OMP 19.3: /clear starts the agent's context over.
+
+Changed
+- Only the selected tab shows its menu and close buttons, so titles are not cut short.
+- A failed command shows its exit status.
+
+Fixed
+- OMP 19.2+: ask forms no longer force required fields.
+- A session waiting for your answer shows "Needs input", not "Working".
+- An open ask form follows a theme change.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.54
