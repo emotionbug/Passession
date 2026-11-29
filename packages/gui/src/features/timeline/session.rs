@@ -19,6 +19,14 @@ use std::rc::Rc;
 /// timeline-fetch-policy.ts TIMELINE_FETCH_PAGE_SIZE: projected items per page.
 pub const TIMELINE_FETCH_PAGE_SIZE: i64 = 40;
 
+/// Projected entries a conversation keeps once its history is cut back. Rows a
+/// running agent appends would otherwise accumulate for as long as the tab stays
+/// open, and every update and frame walks all of them.
+pub const RETAINED_ENTRIES: usize = 200;
+/// The projection length at which history is cut back to [RETAINED_ENTRIES]:
+/// twice as long, so one cut pays for the next [RETAINED_ENTRIES] appended entries.
+const TRIM_ENTRIES: usize = 2 * RETAINED_ENTRIES;
+
 /// viewed-timeline-sync.ts getNextRetryDelayMs: 1s doubling to a 30s ceiling.
 pub fn next_retry_delay(previous: Option<f64>) -> f64 {
     match previous {
@@ -307,11 +315,20 @@ pub struct ChatSession {
     projection_pending: bool,
     /// The projection (fold entries); a new Rc only when an entry changed.
     pub timeline: Rc<Vec<Rc<Value>>>,
+    /// The newest task list (`todo`) entry the conversation showed, also after
+    /// its row left the retained history.
+    pub tasks: Option<Rc<Value>>,
+    /// A view shows history older than the newest rows (or something that
+    /// refers to one of them): nothing is cut back meanwhile.
+    history_held: bool,
+    /// The projection length at which the next cut is attempted.
+    trim_at: usize,
     pub agent: Value,
     /// Pending permission requests by [pending_permission_key], in arrival order.
     pub permissions: Vec<(String, Value)>,
     pub subagents: Vec<Value>,
-    pub turns: HashMap<String, Value>,
+    /// Turn starts by turn id; shared with every presented snapshot.
+    pub turns: Rc<HashMap<String, Value>>,
     pub epoch: Option<String>,
     pub start_cursor: Option<Cursor>,
     pub end_cursor: Option<Cursor>,
@@ -378,10 +395,13 @@ impl ChatSession {
             fold: TimelineFold::default(),
             projection_pending: false,
             timeline: Rc::new(Vec::new()),
+            tasks: None,
+            history_held: false,
+            trim_at: TRIM_ENTRIES,
             agent: Value::Object(Default::default()),
             permissions: Vec::new(),
             subagents: Vec::new(),
-            turns: HashMap::new(),
+            turns: Rc::new(HashMap::new()),
             epoch: None,
             start_cursor: None,
             end_cursor: None,
@@ -1521,8 +1541,10 @@ impl ChatSession {
             Mode::Replace => {
                 self.rows = incoming;
                 self.fold.reset();
+                self.tasks = None;
+                self.trim_at = TRIM_ENTRIES;
                 if self.epoch.as_deref() != Some(next_epoch.as_str()) {
-                    self.turns.clear();
+                    self.turns = Rc::new(HashMap::new());
                 }
                 self.epoch = Some(next_epoch.clone());
                 self.start_cursor = page_start.map(|seq| Cursor {
@@ -1780,7 +1802,10 @@ impl ChatSession {
             if let Some(known) = known.filter(|k| !k.is_null()) {
                 record["startedAt"] = known;
             }
-            self.turns.insert(turn_id.to_owned(), record);
+            // Every agent update repeats the open turn; only a change copies the map.
+            if self.turns.get(turn_id) != Some(&record) {
+                Rc::make_mut(&mut self.turns).insert(turn_id.to_owned(), record);
+            }
         }
         self.permissions = list(get(&self.agent, "pendingPermissions"))
             .iter()
@@ -1853,7 +1878,9 @@ impl ChatSession {
                     self.generation += 1;
                     self.rows.clear();
                     self.fold.reset();
-                    self.turns.clear();
+                    self.tasks = None;
+                    self.trim_at = TRIM_ENTRIES;
+                    self.turns = Rc::new(HashMap::new());
                     self.epoch = Some(event_epoch.to_owned());
                     self.start_cursor = Some(Cursor {
                         epoch: event_epoch.to_owned(),
@@ -1911,7 +1938,7 @@ impl ChatSession {
                     .unwrap_or(started_at);
                 let mut record = event.clone();
                 record["startedAt"] = first;
-                self.turns.insert(turn_id, record);
+                Rc::make_mut(&mut self.turns).insert(turn_id, record);
             }
         } else if matches!(ty, "turn_completed" | "turn_canceled" | "turn_failed") {
             // An identified terminal never closes a different identified turn.
@@ -1961,9 +1988,79 @@ impl ChatSession {
             if refold && !self.timeline.is_empty() {
                 self.keep_unchanged();
             }
+            self.trim_history();
+            if let Some(todo) = self.fold.latest_todo() {
+                self.tasks = Some(todo.clone());
+            }
             self.timeline = Rc::new(self.fold.entries.clone());
         }
         self.notify();
+    }
+
+    /// A view reads history older than the newest rows, or has something open
+    /// that refers to one of them: nothing is cut back until it lets go.
+    pub fn hold_history(&mut self, held: bool) {
+        self.history_held = held;
+    }
+
+    /// Cuts the retained history back to about its newest [RETAINED_ENTRIES] entries
+    /// once it holds [TRIM_ENTRIES], leaving the conversation as a fresh open would:
+    /// the newest rows, with the rest one `before` page away. The cut falls where no
+    /// dropped entry reaches a sequence the kept ones cover, and never past a tool
+    /// call the running turn may still update.
+    fn trim_history(&mut self) {
+        let count = self.fold.entries.len();
+        if count < self.trim_at
+            || self.history_held
+            || !self.synced
+            || self.active.is_some()
+            || !self.queue.is_empty()
+            || !self.buffer.is_empty()
+            || self.end_cursor.is_none()
+        {
+            return;
+        }
+        let Some(epoch) = self.epoch.clone() else {
+            return;
+        };
+        // Checked again only once as many entries as a cut keeps have arrived.
+        self.trim_at = count + RETAINED_ENTRIES;
+        let entries = &self.fold.entries;
+        let mut latest = count - RETAINED_ENTRIES;
+        if self.running(false)
+            && let Some(open) = entries[..latest].iter().position(|entry| {
+                let item = get(entry, "item");
+                get(item, "type") == "tool_call" && get(item, "status") == "running"
+            })
+        {
+            latest = open;
+        }
+        // The lowest sequence each suffix of the entries starts at.
+        let mut kept_from = vec![i64::MAX; count + 1];
+        for (index, entry) in entries.iter().enumerate().rev() {
+            let Some(start) = get(entry, "seqStart").as_i64() else {
+                return;
+            };
+            kept_from[index] = kept_from[index + 1].min(start);
+        }
+        let mut dropped_to = i64::MIN;
+        let mut cut = None;
+        for index in 1..=latest {
+            dropped_to = dropped_to.max(int_of(get(&entries[index - 1], "seqEnd")));
+            if dropped_to < kept_from[index] {
+                cut = Some(index);
+            }
+        }
+        let Some(cut) = cut else {
+            return;
+        };
+        let start = kept_from[cut];
+        self.rows
+            .retain(|row| int_of(get(row, "seqStart")) >= start);
+        self.fold.drop_front(cut, self.rows.len());
+        self.start_cursor = Some(Cursor { epoch, seq: start });
+        self.has_older = true;
+        self.trim_at = TRIM_ENTRIES;
     }
 
     fn keep_unchanged(&mut self) {
@@ -2010,13 +2107,11 @@ impl ChatSession {
         }
     }
 
-    pub fn latest_tasks(&self) -> Vec<Value> {
-        self.timeline
-            .iter()
-            .rev()
-            .map(|entry| get(entry, "item"))
-            .find(|item| get(item, "type") == "todo")
-            .map(|item| list(get(item, "items")).to_vec())
+    /// The items of the newest task list the conversation showed.
+    pub fn latest_tasks(&self) -> &[Value] {
+        self.tasks
+            .as_deref()
+            .map(|entry| list(get(get(entry, "item"), "items")))
             .unwrap_or_default()
     }
 
@@ -2121,5 +2216,169 @@ mod provider_subagent_removal_tests {
             session.version, version,
             "an already dropped child is a no-op"
         );
+    }
+}
+
+#[cfg(test)]
+mod history_retention_tests {
+    use super::*;
+
+    fn synced() -> ChatSession {
+        let key = SessionKey {
+            host_id: "host".into(),
+            agent_id: "agent".into(),
+            subagent_id: None,
+        };
+        let mut session = ChatSession::new(key, true);
+        session.synced = true;
+        session
+    }
+
+    fn live(session: &mut ChatSession, seq: i64, item: Value) {
+        session.apply_event_inner(
+            None,
+            &json!({"type": "agent_stream", "payload": {
+                "agentId": "agent", "seq": seq, "epoch": "epoch",
+                "timestamp": "2026-11-29T00:00:00Z",
+                "event": {"type": "timeline", "provider": "omp", "turnId": "turn", "item": item},
+            }}),
+        );
+    }
+
+    fn call(id: i64, status: &str) -> Value {
+        json!({"type": "tool_call", "callId": format!("call-{id}"), "name": "bash", "status": status})
+    }
+
+    fn starts(session: &ChatSession) -> Vec<i64> {
+        session
+            .timeline
+            .iter()
+            .map(|entry| int_of(get(entry, "seqStart")))
+            .collect()
+    }
+
+    #[test]
+    fn long_live_history_keeps_its_newest_entries_and_pages_the_rest() {
+        let mut session = synced();
+        live(
+            &mut session,
+            1,
+            json!({"type": "todo", "items": [{"text": "ship", "completed": false}]}),
+        );
+        for seq in 2..TRIM_ENTRIES as i64 {
+            live(&mut session, seq, call(seq, "completed"));
+        }
+        session.project();
+        assert_eq!(
+            session.timeline.len(),
+            TRIM_ENTRIES - 1,
+            "below the cut length"
+        );
+        assert!(!session.has_older);
+
+        live(
+            &mut session,
+            TRIM_ENTRIES as i64,
+            call(TRIM_ENTRIES as i64, "completed"),
+        );
+        session.project();
+        let first = (TRIM_ENTRIES - RETAINED_ENTRIES) as i64 + 1;
+        assert_eq!(
+            starts(&session),
+            (first..=TRIM_ENTRIES as i64).collect::<Vec<_>>()
+        );
+        // Exactly what a fresh open holds: the newest rows, the rest one page away.
+        assert!(session.has_older);
+        assert_eq!(session.start_cursor.as_ref().map(|c| c.seq), Some(first));
+        assert_eq!(
+            session.end_cursor.as_ref().map(|c| c.seq),
+            Some(TRIM_ENTRIES as i64)
+        );
+        assert_eq!(session.rows.len(), RETAINED_ENTRIES);
+        // The task list outlives its row.
+        assert_eq!(session.latest_tasks()[0]["text"], "ship");
+
+        // The stream goes on in place: a chunk still extends the latest message.
+        let next = TRIM_ENTRIES as i64 + 1;
+        live(
+            &mut session,
+            next,
+            json!({"type": "assistant_message", "messageId": "m", "text": "Hel"}),
+        );
+        live(
+            &mut session,
+            next + 1,
+            json!({"type": "assistant_message", "messageId": "m", "text": "lo"}),
+        );
+        // A kept call's later update lands on its own entry.
+        live(&mut session, next + 2, call(TRIM_ENTRIES as i64, "failed"));
+        session.project();
+        assert_eq!(session.timeline.len(), RETAINED_ENTRIES + 1);
+        let last = session.timeline.last().unwrap();
+        assert_eq!(last["item"]["text"], "Hello");
+        let updated = &session.timeline[RETAINED_ENTRIES - 1];
+        assert_eq!(updated["item"]["callId"], format!("call-{TRIM_ENTRIES}"));
+        assert_eq!(updated["item"]["status"], "failed");
+    }
+
+    #[test]
+    fn history_a_view_reads_is_kept_whole_until_it_lets_go() {
+        let mut session = synced();
+        session.hold_history(true);
+        for seq in 1..=(TRIM_ENTRIES as i64 + 50) {
+            live(&mut session, seq, call(seq, "completed"));
+        }
+        session.project();
+        assert_eq!(session.timeline.len(), TRIM_ENTRIES + 50);
+        assert!(!session.has_older);
+
+        session.hold_history(false);
+        live(&mut session, TRIM_ENTRIES as i64 + 51, call(0, "completed"));
+        session.project();
+        assert_eq!(session.timeline.len(), RETAINED_ENTRIES);
+        assert!(session.has_older);
+    }
+
+    #[test]
+    fn a_cut_never_splits_an_entry_or_drops_a_call_the_turn_still_runs() {
+        // An early call finishes late: its entry reaches into the kept rows.
+        let mut session = synced();
+        for seq in 1..=TRIM_ENTRIES as i64 {
+            live(
+                &mut session,
+                seq,
+                call(seq, if seq == 150 { "running" } else { "completed" }),
+            );
+        }
+        live(
+            &mut session,
+            TRIM_ENTRIES as i64 + 1,
+            call(150, "completed"),
+        );
+        session.project();
+        assert_eq!(
+            starts(&session)[0],
+            150,
+            "cut before the entry that spans it"
+        );
+        assert_eq!(session.timeline[0]["item"]["status"], "completed");
+        assert_eq!(session.start_cursor.as_ref().map(|c| c.seq), Some(150));
+
+        // A call the open turn has not finished stays, however old.
+        let mut session = synced();
+        session.agent = json!({"status": "running", "activeTurn": {"turnId": "turn"}});
+        for seq in 1..=TRIM_ENTRIES as i64 {
+            live(
+                &mut session,
+                seq,
+                call(seq, if seq == 40 { "running" } else { "completed" }),
+            );
+        }
+        session.project();
+        assert_eq!(starts(&session)[0], 40);
+        live(&mut session, TRIM_ENTRIES as i64 + 1, call(40, "completed"));
+        session.project();
+        assert_eq!(session.timeline[0]["item"]["status"], "completed");
+        assert_eq!(session.timeline.len(), TRIM_ENTRIES - 39);
     }
 }

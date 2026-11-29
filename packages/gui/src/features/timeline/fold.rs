@@ -151,6 +151,8 @@ pub struct TimelineFold {
     tools: HashMap<String, usize>,
     plugins: HashMap<String, usize>,
     users: HashMap<String, usize>,
+    /// The newest task list (`todo`) entry.
+    todo: Option<usize>,
     /// How many stored rows are folded in.
     pub consumed: usize,
 }
@@ -248,7 +250,31 @@ impl TimelineFold {
         self.tools.clear();
         self.plugins.clear();
         self.users.clear();
+        self.todo = None;
         self.consumed = 0;
+    }
+
+    /// The newest task list (`todo`) entry folded in.
+    pub fn latest_todo(&self) -> Option<&Rc<Value>> {
+        self.todo.map(|index| &self.entries[index])
+    }
+
+    /// Forgets the oldest `count` entries. Every one of the `rows` stored rows
+    /// that remain is already folded in. A later update for a forgotten tool
+    /// call, plugin card or prompt starts a new entry.
+    pub(super) fn drop_front(&mut self, count: usize, rows: usize) {
+        self.entries.drain(..count);
+        for indexes in [&mut self.tools, &mut self.plugins, &mut self.users] {
+            indexes.retain(|_, index| match index.checked_sub(count) {
+                Some(kept) => {
+                    *index = kept;
+                    true
+                }
+                None => false,
+            });
+        }
+        self.todo = self.todo.and_then(|index| index.checked_sub(count));
+        self.consumed = rows;
     }
 
     pub(super) fn add(&mut self, host_id: &str, agent_id: &str, row: &Value) {
@@ -431,6 +457,9 @@ impl TimelineFold {
                 next_item = Some(Value::Object(m));
             }
             _ => {}
+        }
+        if kind == "todo" {
+            self.todo = Some(self.entries.len());
         }
         self.entries.push(Rc::new(with_item(
             row,

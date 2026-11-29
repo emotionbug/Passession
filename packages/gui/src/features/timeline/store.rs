@@ -26,6 +26,9 @@ struct SessionView {
     key: SessionKey,
     window_id: String,
     visible: bool,
+    /// The view shows rows older than the newest ones, or has something open
+    /// that refers to one: the session keeps all of its history meanwhile.
+    holds_history: bool,
 }
 
 pub struct TimelineStore {
@@ -241,12 +244,17 @@ impl TimelineStore {
         self.sessions
             .entry(key.clone())
             .or_insert_with(|| ChatSession::new(key.clone(), connected));
+        let holds_history = self
+            .views
+            .get(&view)
+            .is_some_and(|previous| previous.key == *key && previous.holds_history);
         self.views.insert(
             view,
             SessionView {
                 key: key.clone(),
                 window_id: ui.window_id.clone(),
                 visible,
+                holds_history,
             },
         );
         let mut effects = std::mem::take(&mut ui.effects);
@@ -278,6 +286,29 @@ impl TimelineStore {
         self.refresh_visibility(cx, &mut Vec::new(), &key);
     }
 
+    /// A view started or stopped showing history older than the newest rows.
+    pub fn set_view_holds_history(&mut self, view: u64, holds: bool) {
+        let Some(view) = self.views.get_mut(&view) else {
+            return;
+        };
+        if view.holds_history == holds {
+            return;
+        }
+        view.holds_history = holds;
+        let key = view.key.clone();
+        self.refresh_history_hold(&key);
+    }
+
+    fn refresh_history_hold(&mut self, key: &SessionKey) {
+        let held = self
+            .views
+            .values()
+            .any(|view| view.key == *key && view.holds_history);
+        if let Some(session) = self.sessions.get_mut(key) {
+            session.hold_history(held);
+        }
+    }
+
     pub fn release_view(&mut self, cx: &mut Cx, view: u64) {
         let Some(view) = self.views.remove(&view) else {
             return;
@@ -288,6 +319,7 @@ impl TimelineStore {
     fn release_unviewed(&mut self, cx: &mut Cx, key: &SessionKey) {
         if self.views.values().any(|view| view.key == *key) {
             self.refresh_visibility(cx, &mut Vec::new(), key);
+            self.refresh_history_hold(key);
         } else {
             self.release(cx, key);
         }

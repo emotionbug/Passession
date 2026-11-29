@@ -92,7 +92,9 @@ pub fn is_groupable_tool_call(entry: &Value) -> bool {
         return false;
     }
     get(get(item, "detail"), "type") != "plan"
-        && str_of(get(item, "name")).trim().to_lowercase() != "speak"
+        && !str_of(get(item, "name"))
+            .trim()
+            .eq_ignore_ascii_case("speak")
 }
 
 /// stream.ts reduceTimelineToolCall: a Claude `TodoWrite` call becomes a task
@@ -103,6 +105,10 @@ fn todo_write_as_todo(entry: &Rc<Value>, fallback_provider: &str) -> Option<Rc<V
         return Some(entry.clone());
     }
     let provider = str_or(get(entry, "provider"), fallback_provider);
+    // Every tool call of every rebuild passes here: only Claude's are normalized.
+    if provider != "claude" {
+        return Some(entry.clone());
+    }
     let name = str_of(get(item, "name")).trim().to_lowercase();
     let mut normalized = String::with_capacity(name.len());
     let mut last_sep = false;
@@ -117,7 +123,7 @@ fn todo_write_as_todo(entry: &Rc<Value>, fallback_provider: &str) -> Option<Rc<V
             last_sep = false;
         }
     }
-    if provider != "claude" || (normalized != "todowrite" && normalized != "todo_write") {
+    if normalized != "todowrite" && normalized != "todo_write" {
         return Some(entry.clone());
     }
     let detail = get(item, "detail");

@@ -779,18 +779,17 @@ fn terminal_directories(state: &paseo_gui_core::CoreState) -> Vec<(String, Strin
         if !host.connected() || (!hf.is_empty() && !hf.iter().any(|h| h == sid)) {
             continue;
         }
-        let kept: Vec<String> = projects(&host)
-            .iter()
-            .filter(|p| pf.is_empty() || pf.contains(&project_key(&host, p)))
-            .map(|p| j::text(p, "projectId").to_string())
-            .collect();
+        // Every workspace's project is a sidebar project, so only the filter decides.
+        // This runs on every batch of host events: nothing is copied for it.
+        let kept =
+            |project_id: &str| pf.is_empty() || pf.contains(&format!("project:{sid}:{project_id}"));
         for workspace in host.workspaces() {
             let id = j::text(workspace, "id");
             let directory = j::text(workspace, "workspaceDirectory");
             if id.is_empty()
                 || directory.is_empty()
                 || !j::is_null_or_missing(workspace, "archivedAt")
-                || !kept.iter().any(|p| p == j::text(workspace, "projectId"))
+                || !kept(j::text(workspace, "projectId"))
                 || (!show_background && j::boolean(workspace, "background", false))
                 || !workspace_matches_labels(workspace, &labels)
             {

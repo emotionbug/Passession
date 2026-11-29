@@ -61,7 +61,7 @@ pub struct RowContext {
     pub core: CoreHandle,
     pub find: Option<FindTarget>,
     /// Host agents' titles (Paseo tool target agent titles).
-    pub agent_titles: HashMap<String, String>,
+    pub agent_titles: Rc<HashMap<String, String>>,
     pub footer: LiveFooter,
     pub can_fork_cursor: bool,
     pub epoch: Option<String>,

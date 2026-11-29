@@ -287,10 +287,12 @@ fn remap_reading_anchor(
 struct Snap {
     version: u64,
     timeline: Rc<Vec<Rc<Value>>>,
+    /// The newest task list entry the session showed (it outlives its row).
+    tasks: Option<Rc<Value>>,
     agent: Arc<Value>,
     permissions: Vec<(String, Value)>,
     subagents: Vec<Value>,
-    turns: HashMap<String, Value>,
+    turns: Rc<HashMap<String, Value>>,
     epoch: Option<String>,
     start_cursor: Option<Cursor>,
     has_older: bool,
@@ -325,6 +327,7 @@ impl Snap {
             || self.agent != next.agent
             || self.permissions != next.permissions
             || self.turns != next.turns
+            || self.tasks != next.tasks
             || self.epoch != next.epoch
             || self.running != next.running
             || self.loading != next.loading
@@ -338,6 +341,7 @@ impl Snap {
         Self {
             version: s.version,
             timeline: s.timeline.clone(),
+            tasks: s.tasks.clone(),
             agent: Arc::new(s.agent.clone()),
             permissions: s.permissions.clone(),
             subagents: s.subagents.clone(),
@@ -375,9 +379,13 @@ struct HostFacts {
     host_error: Option<String>,
     maintenance: Option<String>,
     labels: HashMap<String, String>,
-    /// (serverId, agent) for every host agent (subagent tracks, titles).
-    agents: Vec<(String, Value)>,
-    agent_row: Option<Value>,
+    /// (serverId, directory row) of every host agent (subagent tracks); the
+    /// agent itself is [agent_of] the row. Shared with the directory, not copied.
+    agents: Vec<(String, Arc<Value>)>,
+    /// This conversation's own directory row.
+    agent_row: Option<Arc<Value>>,
+    /// Titles of this host's agents by id (Paseo tool targets).
+    agent_titles: Rc<HashMap<String, String>>,
     preferences: Value,
     server_info: Value,
 }
@@ -970,6 +978,12 @@ fn host_row<'a>(state: &'a Value, host_id: &str) -> Option<&'a Value> {
         .find(|h| get(h, "serverId") == host_id)
 }
 
+/// The agent of a directory row, which is the agent itself or wraps it.
+fn agent_of(row: &Value) -> &Value {
+    let agent = get(row, "agent");
+    if agent.is_object() { agent } else { row }
+}
+
 fn error_text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
@@ -1109,6 +1123,18 @@ impl ChatPanel {
             }
             self.redraw_session(cx);
         }
+    }
+
+    /// Whether this view needs history older than the newest rows: the reader
+    /// left the newest edge, or a search, jump, sheet or lightbox refers to a row.
+    /// The session cuts its retained history back only while no view does.
+    fn sync_history_hold(&self) {
+        let holds = !self.sticky
+            || self.find_open
+            || self.modal.is_some()
+            || self.pending_jump.is_some()
+            || !self.reveals.is_empty();
+        with_store(|store| store.set_view_holds_history(self.uid, holds));
     }
 
     /// Text that arrived while this conversation was off screen (hidden tab or
@@ -1430,27 +1456,33 @@ impl ChatPanel {
                 server_id.clone(),
                 crate::common::host_display_name(host).to_owned(),
             );
+            let own = server_id == target.host_id;
+            let mut titles = HashMap::new();
             for raw in ui
                 .directory(host)
                 .into_iter()
                 .flat_map(|directory| directory.agents.iter())
-                .map(Arc::as_ref)
             {
-                let agent = if get(raw, "agent").is_object() {
-                    get(raw, "agent")
+                let agent = agent_of(raw);
+                if own {
+                    if let Some(id) = non_empty_str(get(agent, "id")) {
+                        titles.insert(id.to_owned(), str_of(get(agent, "title")).to_owned());
+                    }
+                    if facts.agent_row.is_none() && get(agent, "id") == target.agent_id.as_str() {
+                        facts.agent_row = Some(raw.clone());
+                    }
+                }
+                facts.agents.push((server_id.clone(), raw.clone()));
+            }
+            if own {
+                // Rows compare titles: unchanged ones keep their identity.
+                facts.agent_titles = if *self.host.agent_titles == titles {
+                    self.host.agent_titles.clone()
                 } else {
-                    raw
+                    Rc::new(titles)
                 };
-                facts.agents.push((server_id.clone(), agent.clone()));
             }
         }
-        facts.agent_row = facts
-            .agents
-            .iter()
-            .find(|(server, agent)| {
-                *server == target.host_id && get(agent, "id") == target.agent_id.as_str()
-            })
-            .map(|(_, a)| a.clone());
         facts.preferences = ui.preferences().clone();
         facts.server_info = server_info
             .or_else(|| {
@@ -1502,14 +1534,16 @@ impl ChatPanel {
         let mut rows = Vec::new();
         if !target.is_subagent() {
             for (server_id, child) in &self.host.agents {
+                let child = agent_of(child);
                 let labels = get(child, "labels");
-                let id = str_of(get(child, "id")).to_owned();
-                let parent_server = str_or(get(labels, "paseo.parent-server-id"), server_id);
                 if get(labels, "paseo.parent-agent-id") != target.agent_id.as_str()
-                    || parent_server != target.host_id
+                    || str_or(get(labels, "paseo.parent-server-id"), server_id) != target.host_id
                     || !get(child, "archivedAt").is_null()
-                    || self.pending_removal.contains(&format!("{server_id}:{id}"))
                 {
+                    continue;
+                }
+                let id = str_of(get(child, "id")).to_owned();
+                if self.pending_removal.contains(&format!("{server_id}:{id}")) {
                     continue;
                 }
                 rows.push(SubagentRow {
@@ -1570,16 +1604,12 @@ impl ChatPanel {
         rows
     }
 
+    /// The items of the newest task list the conversation showed.
     fn latest_tasks(&self) -> Vec<Value> {
-        let Some(snap) = &self.snap else {
-            return Vec::new();
-        };
-        snap.timeline
-            .iter()
-            .rev()
-            .map(|e| get(e, "item"))
-            .find(|i| get(i, "type") == "todo")
-            .map(|i| list(get(i, "items")).to_vec())
+        self.snap
+            .as_ref()
+            .and_then(|snap| snap.tasks.as_deref())
+            .map(|entry| list(get(get(entry, "item"), "items")).to_vec())
             .unwrap_or_default()
     }
 
@@ -1740,7 +1770,24 @@ impl ChatPanel {
         } else {
             rows.len()
         };
-        let timing = derive_turn_timing(&rows, running);
+        let mut timing = derive_turn_timing(&rows, running);
+        // The oldest loaded turn can have its prompt in history that is not loaded
+        // (a page boundary, or rows the session let go): it still has the start
+        // the session saw.
+        if snap.has_older {
+            let first_prompt = rows
+                .iter()
+                .position(|row| row.kind() == "user_message")
+                .unwrap_or(rows.len());
+            for (index, turn) in &mut timing {
+                if *index < first_prompt && turn.started_at.is_none() {
+                    turn.started_at = get(&rows[*index].entry, "turnId")
+                        .as_str()
+                        .and_then(|id| snap.turns.get(id))
+                        .and_then(|started| parse_time(get(started, "startedAt")));
+                }
+            }
+        }
         let mut used = HashSet::new();
         let mut row_id = |i: usize| -> String {
             let row = &rows[i];
@@ -1949,18 +1996,7 @@ impl ChatPanel {
                 row_seq,
                 occurrence,
             });
-        let agent_titles = self
-            .host
-            .agents
-            .iter()
-            .filter(|(server, _)| *server == target.host_id)
-            .filter_map(|(_, a)| {
-                Some((
-                    non_empty_str(get(a, "id"))?.to_owned(),
-                    str_of(get(a, "title")).to_owned(),
-                ))
-            })
-            .collect();
+        let agent_titles = self.host.agent_titles.clone();
         Rc::new(RowContext {
             look,
             host_id: target.host_id.clone(),
@@ -2014,6 +2050,7 @@ impl ChatPanel {
         }
         self.sticky = false;
         self.list.as_portal_list().set_tail_range(false);
+        self.sync_history_hold();
     }
 
     /// view.tsx scrollToBottom("jump-to-bottom").
@@ -2127,6 +2164,7 @@ impl ChatPanel {
         }
         let token = self.token();
         self.reveals.insert(token, RevealFor::Prompt(seq));
+        self.sync_history_hold();
         self.with_session(cx, ui, |s, io| s.reveal(io, seq, token));
     }
 
@@ -2264,6 +2302,7 @@ impl ChatPanel {
                 find::Request::Load { token, seq } => {
                     let reveal = self.token();
                     self.reveals.insert(reveal, RevealFor::Find(token));
+                    self.sync_history_hold();
                     self.with_session(cx, ui, |s, io| s.reveal(io, seq, reveal));
                 }
                 find::Request::ScrollTo { row } => {
@@ -3956,17 +3995,19 @@ impl ChatPanel {
     fn attention_state(&self, ui: &UiContext) -> attention::State {
         let target = self.target.clone().unwrap_or_default();
         let id = (!target.is_subagent()).then(|| target.agent_id.clone());
+        let own = self.snap.as_ref().map(|s| &*s.agent);
         let agent = self
             .host
             .agent_row
-            .clone()
-            .or_else(|| self.snap.as_ref().map(|s| (*s.agent).clone()))
-            .unwrap_or_default();
+            .as_deref()
+            .map(agent_of)
+            .or(own)
+            .unwrap_or(&Value::Null);
         attention::State {
             agent_id: id,
             connected: self.host.connected,
-            requires_attention: is_true(get(&agent, "requiresAttention")),
-            attention_reason: optional(get(&agent, "attentionReason")),
+            requires_attention: is_true(get(agent, "requiresAttention")),
+            attention_reason: optional(get(agent, "attentionReason")),
             screen_focused: self.focused,
             app_visible: ui.activity.app_active,
         }
@@ -4728,6 +4769,7 @@ impl Widget for ChatPanel {
                         .is_some_and(|overflow| overflow <= 32.0);
                     portal.set_tail_range(at_end);
                 }
+                self.sync_history_hold();
             }
             self.timeline_texture_wait = (crate::features::composer::texture_misses()
                 != texture_misses)
@@ -5656,6 +5698,7 @@ impl ChatPanel {
         for reveal in reveals {
             self.on_reveal(cx, ui, reveal.token, reveal.ok);
         }
+        self.sync_history_hold();
         if self.visible && (changed || self.snapshot_stale) {
             self.snapshot_stale = false;
             self.on_session_changed(cx, ui);
