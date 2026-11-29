@@ -710,6 +710,42 @@
     "parsedChord": [{ "code": "KeyL", "ctrl": true, "key": "l" }]
   },
   {
+    "id": "conversation-find-cmd-f-mac",
+    "action": "conversation.find",
+    "combo": "Cmd+F",
+    "when": {
+      "mac": true,
+      "desktop": true,
+      "commandCenter": false,
+      "focusScope": ["message-input", "workspace"]
+    },
+    "preventDefault": false,
+    "help": {
+      "id": "find-in-conversation",
+      "section": "agent-input",
+      "label": "Find in conversation"
+    },
+    "parsedChord": [{ "code": "KeyF", "meta": true, "key": "f" }]
+  },
+  {
+    "id": "conversation-find-ctrl-f-non-mac",
+    "action": "conversation.find",
+    "combo": "Ctrl+F",
+    "when": {
+      "mac": false,
+      "desktop": true,
+      "commandCenter": false,
+      "focusScope": ["message-input", "workspace"]
+    },
+    "preventDefault": false,
+    "help": {
+      "id": "find-in-conversation",
+      "section": "agent-input",
+      "label": "Find in conversation"
+    },
+    "parsedChord": [{ "code": "KeyF", "ctrl": true, "key": "f" }]
+  },
+  {
     "id": "message-input-mode-cycle-shift-tab",
     "action": "message-input.action",
     "combo": "Shift+Tab",

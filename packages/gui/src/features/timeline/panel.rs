@@ -2249,6 +2249,10 @@ impl ChatPanel {
             .set_placeholder(cx, &t("paneFind.placeholder"));
         self.find_open = true;
         self.redraw_chrome_part(cx, FIND);
+        // The card's layer has nothing painted before its first open, so redrawing it
+        // alone schedules no frame: opened from the keyboard, the card stayed away
+        // until the pointer moved. The stream redraws too, as it makes room for it.
+        self.redraw_timeline(cx);
     }
 
     fn close_find(&mut self, cx: &mut Cx) {

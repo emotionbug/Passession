@@ -19,6 +19,12 @@ use std::rc::Rc;
 /// timeline-fetch-policy.ts TIMELINE_FETCH_PAGE_SIZE: projected items per page.
 pub const TIMELINE_FETCH_PAGE_SIZE: i64 = 40;
 
+/// The most rows one `before` page asks for while paging back to a row to reveal
+/// (chat find, a prompt jump). Each page that arrives folds the whole window again
+/// and redraws it, so a target thousands of rows back is reached in few large pages
+/// rather than hundreds of small ones.
+const REVEAL_PAGE_SIZE: i64 = 400;
+
 /// Projected entries a conversation keeps once its history is cut back. Rows a
 /// running agent appends would otherwise accumulate for as long as the tab stays
 /// open, and every update and frame walks all of them.
@@ -1196,7 +1202,7 @@ impl ChatSession {
                         continue;
                     }
                     active.previous_start = self.start_cursor.as_ref().map(|c| c.seq);
-                    active.request = Some(self.fetch(io, "before", false));
+                    active.request = Some(self.fetch_older(io, reveal.map(|(seq, _)| seq)));
                 }
             }
             self.active = Some(active);
@@ -1204,6 +1210,29 @@ impl ChatSession {
     }
 
     fn fetch(&mut self, io: &mut Io, direction: &'static str, force_replace: bool) -> RequestId {
+        self.fetch_page(io, direction, force_replace, TIMELINE_FETCH_PAGE_SIZE)
+    }
+
+    /// One `before` page: the usual size, or up to [REVEAL_PAGE_SIZE] rows towards
+    /// the sequence number to reveal.
+    fn fetch_older(&mut self, io: &mut Io, reveal: Option<i64>) -> RequestId {
+        let limit = match (reveal, &self.start_cursor) {
+            // No more rows than sequence numbers lie between the window and the target.
+            (Some(seq), Some(start)) => {
+                (start.seq - seq).clamp(TIMELINE_FETCH_PAGE_SIZE, REVEAL_PAGE_SIZE)
+            }
+            _ => TIMELINE_FETCH_PAGE_SIZE,
+        };
+        self.fetch_page(io, "before", false, limit)
+    }
+
+    fn fetch_page(
+        &mut self,
+        io: &mut Io,
+        direction: &'static str,
+        force_replace: bool,
+        limit: i64,
+    ) -> RequestId {
         let generation = self.generation;
         let cursor = if direction == "before" {
             self.start_cursor.clone()
@@ -1217,7 +1246,7 @@ impl ChatSession {
         };
         let obj = fields.as_object_mut().expect("object");
         obj.insert("direction".into(), json!(direction));
-        obj.insert("limit".into(), json!(TIMELINE_FETCH_PAGE_SIZE));
+        obj.insert("limit".into(), json!(limit));
         if direction != "tail"
             && let Some(cursor) = cursor
         {
@@ -1328,7 +1357,7 @@ impl ChatSession {
                     if more {
                         self.projection_pending = true;
                         active.previous_start = start;
-                        active.request = Some(self.fetch(io, "before", false));
+                        active.request = Some(self.fetch_older(io, Some(seq)));
                         self.active = Some(active);
                         return;
                     }

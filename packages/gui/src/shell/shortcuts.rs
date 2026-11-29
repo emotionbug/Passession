@@ -565,6 +565,7 @@ pub fn help_locale_key(help_id: &str) -> Option<&'static str> {
         "toggle-focus" => "toggleFocusMode",
         "cycle-theme" => "cycleTheme",
         "focus-message-input" => "focusMessageInput",
+        "find-in-conversation" => "findInConversation",
         "cycle-agent-mode" => "cycleAgentMode",
         "agent-interrupt" => "interruptAgent",
         _ => return None,

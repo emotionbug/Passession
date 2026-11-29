@@ -1367,6 +1367,10 @@ pub fn run_command(
     action: &str,
     args: &Value,
 ) {
+    // A page covers the workspace: there is no conversation in view to search.
+    if action == "conversation.find" && shell.data.page.is_some() {
+        return;
+    }
     if let Some(key) = chrome::focused_tab(shell).filter(|k| shell.data.panels.contains_key(k)) {
         shell.queue_command(key, action.to_string(), args.clone());
         return;
