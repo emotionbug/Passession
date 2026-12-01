@@ -1,19 +1,15 @@
 ---
-title: 在聊天中创建定时任务
-description: 在聊天中让 Agent 为你创建和管理定时任务。
+title: 在聊天中创建 heartbeat
+description: 让 Agent 定期唤醒自己，并在同一个对话中继续任务。
 nav: 聊天
 ---
 
-# 在聊天中创建定时任务 {#schedules-from-chat}
+# 在聊天中创建 heartbeat {#schedules-from-chat}
 
-你不必填写表单。在任意 Agent 聊天中直接提出要求，Agent 就会通过 [Paseo MCP](/docs/mcp) 为你创建定时任务。
+请[已启用 Paseo 工具的 Agent](/docs/orchestration#get-started)创建 **heartbeat**。它会定期向当前对话发送提示词，不会启动新的 Agent。
 
-示例提示词：
+> 每 20 分钟检查这次重构做到哪里，然后继续下一步。重构完成后停止 heartbeat，或者让它在两小时后过期。
 
-- “每个工作日早上 9 点，分拣新的 GitHub issue 和 PR，并总结需要关注的内容。”
-- “每 5 分钟检查一次发布构建，直到通过为止；如果失败，就修复原因。”
-- “继续做这次重构：每 20 分钟唤醒自己一次，从上次停下的地方接着做。”
+用 `create_heartbeat` 设置提示词和频率，用 `delete_heartbeat` 停止。再次用相同名称调用 `create_heartbeat` 会替换同一对话中尚未完成的 heartbeat。要修改没有名称的 heartbeat，请先删除，再创建新的。参数见 [MCP 参考](/docs/mcp#schedules-and-heartbeats)。
 
-Agent 会根据你的要求选择 cron 频率、Agent 设置和提示词，创建定时任务并向你汇报。你也可以用同样的方式管理新建 Agent 类的定时任务，比如“暂停分拣任务”“把构建检查改成每 2 分钟运行一次”“现在运行一次”或“删除它”；也可以在[定时任务视图](/docs/schedules)和 [CLI](/docs/schedules-cli) 中管理。
-
-Agent 为自己安排稍后唤醒，称为 **heartbeat**。通过 MCP，Agent 可以创建或删除自己的 heartbeat；要修改 heartbeat，需要先删除再创建一个替代的。这个很小的接口可以防止 heartbeat 悄悄变成另一项工作或另一个 Agent。底层工具见 [Paseo MCP](/docs/mcp)。
+如果希望每次都由一个新 Agent 处理任务（例如每日分拣 issue），请[在定时任务视图或 CLI 中创建定时任务](/docs/schedules#ways-to-create-one)。注入 Agent 聊天的工具无法管理这类定时任务。

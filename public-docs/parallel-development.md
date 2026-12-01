@@ -47,4 +47,6 @@ For independent tasks, review and merge each branch. For competing implementatio
 
 ## Let an agent coordinate the tasks
 
-When you want an agent to launch workers in existing directories and collect their results, use [orchestration](/docs/orchestration). The workers appear in Paseo so you can inspect their conversations and changes as they work.
+For local delegation, see [orchestration](/docs/orchestration). The provider must support native
+subagents and directory selection for it to assign workers to separate checkouts. Otherwise,
+open the parallel sessions yourself as described above.

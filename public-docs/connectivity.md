@@ -12,7 +12,9 @@ The native client connects to the Rust daemon on your desktop computer or server
 
 On the daemon host, use `paseo onboard` for explicit setup, then `paseo daemon start` and `paseo daemon status`. Bare `paseo` opens chat. Normal operation uses port `6767`; repository development defaults to `.dev/paseo-home` and `6768`. This native migration is unpublished; see [Updates](/docs/updates) for local build availability.
 
-This is client-to-daemon transport. If you are looking for the service that starts agents from GitHub, Slack, and Discord events, that is [Hub](/docs/hub).
+An app's saved connection lets that client reach a daemon. It does not register a peer for
+[daemon-to-daemon delegation](/docs/cli#connected-hosts). [Hub](/docs/hub), the service that
+starts agents from GitHub, Slack, and Discord events, is separate from both.
 
 - [SSH](#ssh)
 - [Paseo relay](#paseo-relay)

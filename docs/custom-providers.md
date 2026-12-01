@@ -647,7 +647,11 @@ Required fields for ACP providers:
 - `label`
 - `command` — the command to spawn the agent process (must support ACP over stdio)
 
-Paseo tools such as subagent creation come from the shared internal tool catalog. ACP providers receive those tools through the MCP fallback by default because ACP exposes `mcpServers`, not Paseo's native tool catalog. Some ACP adapters cannot create sessions when `mcpServers` is non-empty. Disable injected MCP for those providers with `options.supportsMcpServers: false`:
+When Paseo tool injection is enabled, ACP providers receive the shared tool catalog through the
+MCP fallback because ACP exposes `mcpServers`, not Paseo's native tool interface. This catalog
+includes delegation to connected daemons, not local subagent creation; local subagents are a
+capability of the provider. Some ACP adapters cannot create sessions when `mcpServers` is
+non-empty. Disable injected MCP for those providers with `options.supportsMcpServers: false`:
 
 ```json
 {

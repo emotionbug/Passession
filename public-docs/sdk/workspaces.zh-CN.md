@@ -60,7 +60,7 @@ async fn run_log(client: &DaemonClient, agent_id: &str) -> Result<()> {
 
 Capture 是某一时刻的快照，不等待进程退出。需要等待输出/退出时，使用 `Arc<DaemonClient>::observe_terminal` 接收 `TerminalEvent`，并释放订阅；参见[参考](reference.zh-CN.md#terminals-and-files)。传入会话的内部 `workspaceId`，以区分共享目录的归属记录。`list_terminals` 接受相同上下文。通过 `TerminalStream::input` 输入；可执行文件与参数分开传递，不要把不可信文本拼入 shell 命令。
 
-原生应用以 **Terminal** 标签页打开交互式 shell，并以只读日志显示脚本输出。显式启动已配置脚本，参见[项目脚本](../worktrees.zh-CN.md#scripts-and-services)。公开 MCP 脚本工具使用 `agentId`；保留的 SDK 脚本方法使用会话快照中的 `workspaceId`。
+原生应用以 **Terminal** 标签页打开交互式 shell，并以只读日志显示脚本输出。显式启动已配置脚本，参见[项目脚本](../worktrees.zh-CN.md#scripts-and-services)。SDK 脚本方法使用会话快照中的 `workspaceId`。
 
 ## 观察与归档会话
 

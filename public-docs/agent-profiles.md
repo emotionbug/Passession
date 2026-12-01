@@ -1,6 +1,6 @@
 ---
 title: Agent profiles
-description: Save agent settings for one-click selection and use notes to guide delegation for UI work, planning, and reviews.
+description: Save agent settings for one-click selection and note when to use them.
 nav: Agent profiles
 order: 32
 category: Orchestration
@@ -11,7 +11,6 @@ category: Orchestration
 Save the settings you use together as a named profile. Choose **UI work**, **Planning**, or **Review** when creating an agent instead of selecting its model, thinking level, and mode each time.
 
 - **For you:** one selection applies the saved provider, model, mode, thinking level, and available feature settings.
-- **For an orchestrating agent:** profile notes explain when to choose those settings for delegated work.
 
 ## Create a profile
 
@@ -29,9 +28,11 @@ When creating an agent, open the model picker and select a saved profile under *
 
 Changing a saved profile affects future selections. It does not update agents you already launched.
 
-## Guide delegation with notes
+## Guide selection with notes
 
-The **When to use** field is the profile's notes. Paseo exposes these notes through its tools so an orchestrating agent can read them before choosing how to launch a worker.
+Use **When to use** to record the kinds of work each profile suits. The app and owner MCP can
+access saved profiles on that host. Agent-bound Paseo tools cannot look them up, and provider-native
+subagent tools use their own settings.
 
 Give each profile a clear specialty:
 
@@ -43,12 +44,8 @@ Give each profile a clear specialty:
 
 Each profile can use a different provider and model, or different settings for the same model.
 
-After [enabling Paseo tools](/docs/orchestration#get-started), ask:
-
-> Check my Paseo profiles and their notes. Choose one for the settings-page UI change, then use a review profile for an independent review of the diff.
-
-The orchestrator reads the profiles, selects settings for each task, and launches the workers. Notes guide that choice; put the worker's actual assignment in its task prompt.
-
-The bundled [Paseo skill](/docs/skills#paseo-paseo-reference) instructs agents to check profiles and read their notes before delegating. If none fit, it directs the agent to discover configured providers and models and tell you about the fallback.
+For a [remote launch](/docs/orchestration-workflows#work-on-another-machine), specify the desired
+settings and have the agent confirm the model with `list_remote_models` on the destination.
+Put the worker's actual assignment in its task prompt, not in the profile notes.
 
 See [Common workflows](/docs/orchestration-workflows) for delegation examples or the [MCP reference](/docs/mcp#agent-profiles) for the tool interface.

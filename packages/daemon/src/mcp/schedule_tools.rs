@@ -12,95 +12,111 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
     }
     json!({"name":name,"title":title,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":true}})
 }
+
+fn create_definition(
+    name: &str,
+    description: &str,
+    mut properties: Value,
+    required: &[&str],
+) -> Value {
+    for key in ["prompt", "cron", "timezone"] {
+        properties[key]["x-trim"] = json!(true);
+    }
+    let mut tool = definition(name, description, properties, required);
+    tool["inputSchema"]["x-strip-unknown"] = json!(true);
+    tool["inputSchema"]["additionalProperties"] = json!(false);
+    tool
+}
+
 pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
-    let mut create = json!({"prompt":{"type":"string","minLength":1},"cron":{"type":"string","minLength":1},"timezone":{"type":"string","minLength":1,"description":"IANA time zone for the cron cadence. For example: America/New_York."},"name":{"type":"string"},"maxRuns":{"type":"integer","minimum":1},"expiresIn":{"type":"string"}});
-    let heartbeat = create.clone();
-    create["provider"] = json!({"type":"string","description":"Provider, or provider/model (for example: codex or codex/gpt-5.4). Defaults to the caller's provider in an agent-scoped session."});
-    create["cwd"] = json!({"type":"string"});
+    let mut create = json!({
+        "prompt":{"type":"string","minLength":1,"description":"Prompt to dispatch on each run."},
+        "cron":{"type":"string","minLength":1,"description":"Five-field cron expression, e.g. */15 * * * *."},
+        "timezone":{"type":"string","minLength":1,"description":"IANA time zone for cron, e.g. America/New_York. A new schedule defaults to UTC."},
+        "name":{"type":"string","description":"Optional name. A matching name and target replace an existing non-completed entry, preserving its id."},
+        "maxRuns":{"type":"integer","minimum":1,"description":"Stop after this many runs."},
+        "expiresIn":{"type":"string","description":"Stop after a relative duration, e.g. 30m or 2h30m."}
+    });
+    if agent_scope {
+        return vec![
+            create_definition(
+                "create_heartbeat",
+                "Schedule a recurring prompt to this session, without starting another agent. Returns the heartbeat id and nextRunAt; save the id for delete_heartbeat.",
+                create,
+                &["prompt", "cron"],
+            ),
+            definition(
+                "delete_heartbeat",
+                "Delete a recurring prompt to this session. Pass the id returned by create_heartbeat; cannot delete other sessions' heartbeats.",
+                json!({"id":{"type":"string","minLength":1}}),
+                &["id"],
+            ),
+        ];
+    }
+    create["provider"] = json!({"type":"string","description":"Provider ID or provider/model pair, for example codex or codex/gpt-5.4."});
+    create["cwd"] = json!({"type":"string","description":"Working directory for the new agent. Defaults to the daemon's working directory."});
     let mut out = vec![
-        definition(
+        create_definition(
             "create_schedule",
-            "Create a recurring schedule that starts a new agent on a cron cadence.",
+            "Start a new agent on this daemon on each cron run. Returns the schedule id and nextRunAt; use inspect_schedule for the full record and history.",
             create,
-            if agent_scope {
-                &["prompt", "cron"]
-            } else {
-                &["prompt", "cron", "provider"]
-            },
-        ),
-        definition(
-            "create_heartbeat",
-            "Create a recurring heartbeat that sends you a prompt on a cron cadence.",
-            heartbeat,
-            &["prompt", "cron"],
+            &["prompt", "cron", "provider"],
         ),
         definition(
             "list_schedules",
-            "List compact schedule summaries. Use each row's detail reference to inspect the full prompt, target configuration, and run history.",
+            "List compact summaries of new-agent schedules on this daemon. Use each row's detail reference for the full prompt, target configuration, and run history.",
             json!({}),
             &[],
         ),
         definition(
             "update_schedule",
-            "Update an existing schedule. Only provided fields are changed; omitted fields remain unchanged.",
+            "Change an existing new-agent schedule by id. Omitted fields remain unchanged.",
             json!({
                 "id":{"type":"string"},
                 "cron":{"type":"string","description":"New cron expression."},
-                "timezone":{"type":"string","minLength":1,"description":"IANA time zone for cron cadence; requires cron. For example: America/New_York."},
+                "timezone":{"type":"string","x-trim":true,"minLength":1,"description":"IANA time zone for cron cadence; requires cron. For example: America/New_York."},
                 "name":{"type":["string","null"],"description":"New name (null to clear)."},
-                "prompt":{"type":"string","minLength":1,"description":"New prompt text."},
+                "prompt":{"type":"string","x-trim":true,"minLength":1,"description":"New prompt text."},
                 "maxRuns":{"type":["integer","null"],"minimum":1,"description":"New max runs limit (null to clear)."},
-                "provider":{"type":"string","minLength":1,"description":"New provider for new-agent target."},
-                "model":{"type":["string","null"],"minLength":1,"description":"New model for new-agent target (null to clear)."},
-                "mode":{"type":["string","null"],"minLength":1,"description":"New mode for new-agent target (null to clear)."},
-                "cwd":{"type":"string","minLength":1,"description":"New cwd for new-agent target."},
-                "expiresIn":{"type":"string","description":"New relative expiry duration (for example: 1h, 2d)."},
+                "provider":{"type":"string","x-trim":true,"minLength":1,"description":"New provider for new-agent target."},
+                "model":{"type":["string","null"],"x-trim":true,"minLength":1,"description":"New model for new-agent target (null to clear)."},
+                "mode":{"type":["string","null"],"x-trim":true,"minLength":1,"description":"New mode for new-agent target (null to clear)."},
+                "cwd":{"type":"string","x-trim":true,"minLength":1,"description":"New cwd for new-agent target."},
+                "expiresIn":{"type":"string","description":"New relative expiry duration, e.g. 30m or 2h30m."},
                 "clearExpires":{"type":"boolean","description":"Clear any schedule expiry."}
             }),
             &["id"],
         ),
     ];
     for (name, description) in [
-        ("delete_heartbeat", "Delete one of your heartbeats."),
         (
             "inspect_schedule",
-            "Inspect a schedule and its run history.",
+            "Read the full new-agent schedule, including its prompt, target configuration, and run history.",
         ),
-        ("pause_schedule", "Pause an active schedule."),
-        ("resume_schedule", "Resume a paused schedule."),
-        ("delete_schedule", "Delete a schedule permanently."),
+        (
+            "pause_schedule",
+            "Pause upcoming runs of an active new-agent schedule.",
+        ),
+        (
+            "resume_schedule",
+            "Resume cron runs for a paused new-agent schedule.",
+        ),
+        ("delete_schedule", "Permanently delete a new-agent schedule."),
         (
             "schedule_logs",
-            "Get the run history (logs) for a schedule.",
+            "Read recorded runs and their output or errors for a new-agent schedule.",
         ),
         (
             "run_schedule_once",
-            "Run a schedule immediately without changing its cron cadence.",
+            "Start one run of a new-agent schedule now without changing its cron cadence.",
         ),
     ] {
-        let schema = if matches!(name, "delete_heartbeat" | "run_schedule_once") {
+        let schema = if name == "run_schedule_once" {
             json!({"id":{"type":"string","minLength":1}})
         } else {
             json!({"id":{"type":"string"}})
         };
         out.push(definition(name, description, schema, &["id"]));
-    }
-    for tool in &mut out {
-        let name = tool["name"].as_str().unwrap_or("").to_owned();
-        let fields: &[&str] = if name == "update_schedule" {
-            &["timezone", "prompt", "provider", "model", "mode", "cwd"]
-        } else if matches!(name.as_str(), "create_schedule" | "create_heartbeat") {
-            &["prompt", "cron", "timezone"]
-        } else {
-            &[]
-        };
-        for key in fields {
-            tool["inputSchema"]["properties"][*key]["x-trim"] = json!(true);
-        }
-        if matches!(name.as_str(), "create_schedule" | "create_heartbeat") {
-            tool["inputSchema"]["x-strip-unknown"] = json!(true);
-            tool["inputSchema"]["additionalProperties"] = json!(false);
-        }
     }
     out
 }
@@ -109,16 +125,6 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 fn trimmed<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     text(v, key).map(str::trim).filter(|s| !s.is_empty())
-}
-/// JavaScript truthiness, used where the source copies caller settings with `x ? {...} : {}`.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
 }
 fn provider_model(raw: &str) -> Result<(&str, Option<&str>)> {
     let raw = raw.trim();
@@ -313,6 +319,9 @@ pub(crate) async fn execute(
     name: &str,
     input: Value,
 ) -> Result<Value> {
+    if caller.is_some() != matches!(name, "create_heartbeat" | "delete_heartbeat") {
+        return Err(input_error(format!("Paseo tool not found: {name}")));
+    }
     if name == "list_schedules" {
         let schedules = app
             .automation
@@ -331,68 +340,25 @@ pub(crate) async fn execute(
         if create["prompt"] == "" {
             return Err(input_error("prompt is required"));
         }
-        let parent = if let Some(id) = caller {
-            Some(
-                app.agents
-                    .agent_snapshot(id)
-                    .await?
-                    .ok_or_else(|| input_error(format!("Parent agent {id} not found")))?,
-            )
+        create["target"] = if let Some(id) = caller {
+            app.agents
+                .agent_snapshot(id)
+                .await?
+                .ok_or_else(|| input_error(format!("Calling agent {id} not found")))?;
+            json!({"type":"agent","agentId":id})
         } else {
-            None
-        };
-        create["target"] = if name == "create_heartbeat" {
-            json!({"type":"agent","agentId":caller.ok_or_else(||input_error("create_heartbeat requires an agent-scoped session"))?})
-        } else {
-            let parent_config = parent
-                .as_ref()
-                .and_then(|p| p.get("config"))
-                .unwrap_or(&Value::Null);
-            let parent_provider = parent
-                .as_ref()
-                .and_then(|p| text(p, "provider"))
-                .or_else(|| text(parent_config, "provider"));
             let provider_input = trimmed(&input, "provider")
-                .or(parent_provider)
                 .ok_or_else(|| input_error("provider is required when target is new-agent"))?;
             let (provider, model) = provider_model(provider_input)?;
             // expandUserPath: tilde expansion plus path.resolve against the daemon cwd.
             let cwd = if let Some(c) = trimmed(&input, "cwd") {
                 super::workspace_tools::expand_path(app, c, None)?
-            } else if let Some(id) = caller {
-                app.agents.cwd(id).await?
             } else {
                 std::env::current_dir()?
             };
             let mut config = json!({"provider":provider,"cwd":cwd});
             if let Some(m) = model {
                 config["model"] = json!(m);
-            } else if input.get("provider").is_none()
-                && let Some(m) = parent_config.get("model").filter(|v| truthy(v))
-            {
-                config["model"] = m.clone();
-            }
-            if parent_provider == Some(provider) {
-                if let Some(mode) = parent
-                    .as_ref()
-                    .and_then(|p| p.get("currentModeId"))
-                    .filter(|v| truthy(v))
-                {
-                    config["modeId"] = mode.clone();
-                }
-                if let Some(v) = parent_config.get("providerOptions").filter(|v| truthy(v)) {
-                    config["providerOptions"] = v.clone();
-                }
-            }
-            for key in [
-                "thinkingOptionId",
-                "featureValues",
-                "systemPrompt",
-                "mcpServers",
-            ] {
-                if let Some(v) = parent_config.get(key).filter(|v| truthy(v)) {
-                    config[key] = v.clone();
-                }
             }
             if let Some(v) = input.get("isolation") {
                 config["isolation"] = v.clone();
@@ -413,9 +379,7 @@ pub(crate) async fn execute(
         )));
     }
     let id = text(&input, "id").ok_or_else(|| input_error("id is required"))?;
-    if name == "delete_heartbeat" {
-        let caller = caller
-            .ok_or_else(|| input_error("Heartbeat operations require an agent-scoped session"))?;
+    if let Some(caller) = caller {
         let record = require_target(app, id, "agent").await?;
         if record.pointer("/target/agentId").and_then(Value::as_str) != Some(caller) {
             return Err(input_error(format!(
@@ -496,6 +460,42 @@ pub(crate) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_and_heartbeats_have_distinct_catalogs() {
+        let bound = definitions(true);
+        assert_eq!(bound.len(), 2);
+        assert_eq!(bound[0]["name"], "create_heartbeat");
+        assert_eq!(bound[1]["name"], "delete_heartbeat");
+        assert_eq!(bound[0]["inputSchema"]["required"], json!(["prompt", "cron"]));
+        assert!(bound[0]["inputSchema"]["properties"].get("agentId").is_none());
+        assert!(bound[0]["inputSchema"]["properties"].get("provider").is_none());
+
+        let owner = definitions(false);
+        let names = owner
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "create_schedule",
+                "list_schedules",
+                "update_schedule",
+                "inspect_schedule",
+                "pause_schedule",
+                "resume_schedule",
+                "delete_schedule",
+                "schedule_logs",
+                "run_schedule_once",
+            ],
+        );
+        assert_eq!(
+            owner[0]["inputSchema"]["required"],
+            json!(["prompt", "cron", "provider"]),
+        );
+    }
+
     #[test]
     fn list_summaries_preserve_schedule_state_without_prompts_or_run_payloads() {
         let full = json!({
@@ -564,14 +564,5 @@ mod tests {
             provider_model("openrouter/vendor/model").unwrap(),
             ("openrouter", Some("vendor/model"))
         );
-    }
-    #[test]
-    fn caller_settings_inherit_only_when_set() {
-        for empty in [json!(null), json!(""), json!(false), json!(0)] {
-            assert!(!truthy(&empty), "{empty}");
-        }
-        for set in [json!("gpt-5.4"), json!({}), json!([]), json!(true)] {
-            assert!(truthy(&set), "{set}");
-        }
     }
 }

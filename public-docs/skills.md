@@ -9,10 +9,12 @@ category: Orchestration
 # Orchestration skills
 
 Skills give your agents reusable instructions for delegation, handoffs, and reviews. You can also [ask for these workflows directly](/docs/orchestration-workflows) without installing skills.
+They use the current provider's native tools for local workers and the injected Paseo tools
+for work on [connected daemons](/docs/orchestration-workflows#work-on-another-machine).
 
 | Skill              | Use it to                                                            |
 | ------------------ | -------------------------------------------------------------------- |
-| `/paseo`           | Look up how to manage sessions, scripts, schedules, and heartbeats. |
+| `/paseo`           | Use Paseo tools for remote sessions and commands, terminals, scripts, and heartbeats. |
 | `/paseo-handoff`   | Transfer a task and its context to another agent.                    |
 | `/paseo-committee` | Get two independent analyses of a difficult problem.                 |
 | `/paseo-advisor`   | Get a second opinion on your current work.                           |
@@ -26,13 +28,14 @@ Use the same settings card to update or uninstall skills. The host also refreshe
 
 ## `/paseo`, Paseo Reference
 
-The foundational reference used by the other skills. It teaches agents to check your [agent profiles and their notes](/docs/agent-profiles#guide-delegation-with-notes) before delegating, then apply the selected launch settings. If no profile fits, it directs them to discover available providers and models and tell you about the fallback.
+The foundational tool reference. It explains how to reuse a session on a connected daemon,
+find a model for a new child there, or ask the destination owner to review a remote command.
 
-> /paseo show me how to create an agent session in an existing directory
+> /paseo show me how to reuse a review session on the connected build daemon
 
 ## `/paseo-handoff`, Task Handoff
 
-Transfer the current task with a briefing: relevant files, progress, decisions, constraints, and acceptance criteria. The skill checks profiles before choosing the receiving agent; you can name the profile you want.
+Transfer the current task with a briefing: relevant files, progress, decisions, constraints, and acceptance criteria. For a separate full local session, use the app and give it the briefing directly.
 
 > /paseo-handoff hand off the auth fix to an implementation agent in the existing directory /projects/auth-fix
 
@@ -40,7 +43,7 @@ The receiving agent gets the context it needs to continue. Supply a separate, al
 
 ## `/paseo-committee`, Committee Planning
 
-Get two agents to analyze a difficult problem independently. The skill checks profile notes for planning and analysis, preferring different provider families when possible.
+Get two agents to analyze a difficult problem independently. The skill gives them contrasting reasoning roles, using different models where supported.
 
 > /paseo-committee why are the websocket connections dropping under load?
 
@@ -48,7 +51,7 @@ Committee members return analyses without editing files. The main agent synthesi
 
 ## `/paseo-advisor`, Advisor
 
-Get another agent's judgment on a design, diff, or question. The skill chooses a profile whose notes fit the work, or uses the profile you name.
+Get another agent's judgment on a design, diff, or question. The skill chooses an advisor using settings the selected runtime supports.
 
 > /paseo-advisor did I miss anything in this migration plan?
 

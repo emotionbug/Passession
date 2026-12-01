@@ -435,10 +435,12 @@ fn notification_body(
     if reason == "needs permission"
         && let Some(permission) = permission
     {
-        sections.push(
+        let instruction = if record.server_id.is_some() {
+            "Ask the user to review this permission in the session on the destination daemon."
+        } else {
             "Respond with `respond_to_permission` using the `agentId` and `requestId` below."
-                .into(),
-        );
+        };
+        sections.push(instruction.into());
         let request = json!({"agentId":record.child_agent_id,"serverId":server,"requestId":permission["id"],"request":permission});
         sections.push(format!(
             "<permission-request>\n{}\n</permission-request>",
@@ -454,8 +456,13 @@ fn notification_body(
         let utf16_length = text.encode_utf16().count();
         let text = if utf16_length > 4000 {
             let prefix: Vec<u16> = text.encode_utf16().take(4000).collect();
+            let read_more = if record.server_id.is_some() {
+                "use get_remote_agent_activity with the serverId and agentId above"
+            } else {
+                "open the agent's session for the full response"
+            };
             format!(
-                "{}\n[truncated {} chars; use get_agent_activity for the full response]",
+                "{}\n[truncated {} chars; {read_more}]",
                 String::from_utf16_lossy(&prefix),
                 utf16_length - 4000
             )

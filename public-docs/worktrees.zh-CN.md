@@ -36,8 +36,6 @@ paseo script start web --agent <agent-id>
 paseo script stop web --agent <agent-id>
 ```
 
-[MCP 脚本工具](/docs/mcp#scripts)为 `list_scripts`、`start_script` 和 `stop_script`。它们接受 `agentId`，默认为调用方 Agent；顶层调用方必须提供它。启动和停止还需要 `scriptName`。
-
 ## 服务端口 {#service-ports}
 
 让服务绑定 `$PASEO_PORT`。脚本中显式设置的 `port` 优先；省略时动态分配，默认向操作系统请求可用的临时端口。

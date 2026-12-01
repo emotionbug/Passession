@@ -2,11 +2,16 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{state::AppState, transport::hosts::HostClient};
 use paseo_client::transport::HostError;
+
+#[path = "remote_models.rs"]
+mod remote_models;
+pub(super) use remote_models::model_definition;
+#[path = "remote_terminals.rs"]
+mod remote_terminals;
 
 pub(super) fn server_identity(app: &AppState) -> Result<String> {
     app.transport
@@ -18,27 +23,18 @@ pub(super) fn server_identity(app: &AppState) -> Result<String> {
         .ok_or_else(|| anyhow!("Daemon server identity is not initialized"))
 }
 
-pub(super) async fn is_local(app: &Arc<AppState>, server_id: Option<&str>) -> Result<bool> {
-    let local = server_identity(app)?;
-    Ok(server_id.is_none_or(|destination| destination == local))
-}
-
 pub(super) async fn execute(
     app: &Arc<AppState>,
     caller: Option<&str>,
+    origin: &str,
     name: &str,
     input: Value,
     cancel: CancellationToken,
-    _updates: Option<mpsc::Sender<Value>>,
 ) -> Result<Value> {
-    if name == "list_hosts" {
-        return Ok(result(app.transport.hosts.list().await?));
-    }
-    let origin = server_identity(app)?;
     let destination = required(&input, "serverId")?;
     if destination == origin {
         return Err(super::input_error(
-            "Local host operations must use the local tool handler",
+            "Use a registered peer's hosts[].serverId, not self.serverId. This request was not executed locally.",
         ));
     }
     let notify = caller.is_some() && input.get("notifyOnFinish") != Some(&Value::Bool(false));
@@ -65,10 +61,9 @@ pub(super) async fn execute(
         let client = app.transport.hosts.tool_client(destination, cancel).await?;
         let operation = {
             let request = execute_remote(
-                app,
                 &client,
                 caller,
-                &origin,
+                origin,
                 name,
                 &input,
                 &mut prompt_submitted,
@@ -110,12 +105,13 @@ pub(super) async fn execute(
     match operation {
         Ok(mut structured) => {
             if name == "create_agent" && notify {
+                let child = required(&structured, "agentId")?;
                 let registered = app
                     .agents
                     .register_finish_subscription(
                         json!({
                             "callerAgentId": caller,
-                            "childAgentId": required(&structured, "agentId")?,
+                            "childAgentId": child,
                             "serverId": destination,
                             "requireParentOwnership": true,
                         }),
@@ -123,8 +119,13 @@ pub(super) async fn execute(
                     )
                     .await;
                 if let Err(error) = registered {
-                    return Ok(failure(destination, &error));
+                    return Ok(failure(destination, &anyhow!(
+                        "Remote child {child} was created, but its completion notification could not be registered: {error}. Inspect this child instead of creating another."
+                    )));
                 }
+                structured["guidance"] = json!("Remote child created. Keep the returned serverId and agentId for follow-ups. Its completion or permission request will be reported here; do not poll.");
+            } else if name == "create_agent" && caller.is_some() {
+                structured["guidance"] = json!("Completion notifications are off. Keep serverId and agentId for get_remote_agent_status or get_remote_agent_activity.");
             }
             structured
                 .as_object_mut()
@@ -218,7 +219,6 @@ fn entries(mut payload: Value) -> Result<Vec<Value>> {
 }
 
 async fn execute_remote(
-    app: &Arc<AppState>,
     client: &HostClient,
     caller: Option<&str>,
     origin: &str,
@@ -227,6 +227,8 @@ async fn execute_remote(
     prompt_submitted: &mut bool,
 ) -> Result<Value> {
     match name {
+        "list_remote_models" => remote_models::list(client, input).await,
+        n if super::workspace_tools::is_terminal(n) || n == "run_remote_command" => remote_terminals::execute(client, n, input).await,
         "create_agent" => create_agent(client, caller, origin, input).await,
         "send_agent_prompt" => {
             let agent_id = required(input, "agentId")?;
@@ -283,11 +285,13 @@ async fn execute_remote(
                 );
             }
             let mut receipt = json!({
-                "success":true, "status":agent["status"],
-                "guidance":if response.get("deliveryStatus").and_then(Value::as_str) == Some("queued") {
-                    "Queued for batched delivery. You will get notified when the prompted agent finishes, errors, or needs permission unless notifyOnFinish is false."
+                "success":true, "agentId":agent_id, "status":agent["status"],
+                "guidance":if caller.is_some() && input["notifyOnFinish"] != false {
+                    "Prompt accepted, not necessarily completed. Its completion or permission request will be reported here; do not poll."
+                } else if caller.is_some() {
+                    "Notifications are off. Use get_remote_agent_status or get_remote_agent_activity with this serverId and agentId when needed."
                 } else {
-                    "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs."
+                    "Prompt accepted, not necessarily completed. Check get_agent_status or get_agent_activity with this serverId and agentId."
                 },
             });
             copy_fields(
@@ -355,8 +359,7 @@ async fn execute_remote(
                 .map(str::trim)
                 .filter(|cwd| !cwd.is_empty())
             {
-                options["cwd"] =
-                    json!(super::workspace_tools::expand_path(app, cwd, None)?.to_string_lossy());
+                options["cwd"] = json!(cwd);
             }
             Ok(crate::activity::model::agent_list(
                 crate::agent::select_agent_list_items(agents, &options)?,

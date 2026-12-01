@@ -60,6 +60,14 @@ impl OutboundFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SourceProvenance {
+    Ordinary,
+    AuthenticatedOwner,
+    HostChannel,
+    LegacyHub,
+}
+
 pub(crate) struct Source {
     pub id: String,
     pub session_id: String,
@@ -72,7 +80,8 @@ pub(crate) struct Source {
     pub cancel: CancellationToken,
     pub modern: bool,
     pub routed: AtomicBool,
-    pub legacy_hub: AtomicBool,
+    // Provenance belongs to this source, never to its shared session or principal.
+    provenance: SourceProvenance,
     pub sender: mpsc::Sender<QueuedFrame>,
     pub queued: Arc<AtomicUsize>,
     /// Signalled whenever queued bytes are released (a writer batch reached the socket).
@@ -150,7 +159,29 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    #[cfg(test)]
     pub(crate) fn attach(config: SourceConfig) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        Self::attach_admitted(config, SourceProvenance::Ordinary)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_host_channel(
+        config: SourceConfig,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        Self::attach_admitted(config, SourceProvenance::HostChannel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_authenticated_owner(
+        config: SourceConfig,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        Self::attach_admitted(config, SourceProvenance::AuthenticatedOwner)
+    }
+
+    pub(super) fn attach_admitted(
+        config: SourceConfig,
+        provenance: SourceProvenance,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
         let SourceConfig {
             id,
             session_id,
@@ -174,7 +205,7 @@ impl RequestContext {
             cancel,
             modern,
             routed: AtomicBool::new(routed),
-            legacy_hub: AtomicBool::new(false),
+            provenance,
             app_version,
             activity: RwLock::new(Value::Null),
             sender,
@@ -247,6 +278,12 @@ impl RequestContext {
     }
     pub fn is_routed(&self) -> bool {
         self.source.routed.load(Ordering::Acquire)
+    }
+    pub(crate) fn is_host_channel(&self) -> bool {
+        self.source.provenance == SourceProvenance::HostChannel
+    }
+    pub(crate) fn is_authenticated_owner(&self) -> bool {
+        self.source.provenance == SourceProvenance::AuthenticatedOwner
     }
     pub fn buffered_amount(&self) -> usize {
         self.source.queued.load(Ordering::Acquire)
@@ -337,7 +374,7 @@ impl RequestContext {
             .await
     }
     fn encode_session(&self, message: Value) -> Result<String> {
-        if self.source.legacy_hub.load(Ordering::Acquire) {
+        if self.source.provenance == SourceProvenance::LegacyHub {
             Ok(serde_json::to_string(&message)?)
         } else {
             Ok(serde_json::to_string(

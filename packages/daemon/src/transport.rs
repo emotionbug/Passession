@@ -23,6 +23,7 @@ use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use context::SourceProvenance;
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::crypto::KeyPair;
 use rand::{RngCore, TryRngCore};
@@ -77,6 +78,12 @@ impl Admission {
                 .collect(),
         }
     }
+}
+
+enum ChannelAdmission {
+    Direct,
+    Ordinary(Option<Admission>),
+    HostChannel(Admission),
 }
 
 struct Session {
@@ -324,21 +331,46 @@ impl TransportService {
                     && bool::from(expected.as_bytes().ct_eq(candidate.as_bytes()))
             })
     }
-    async fn admit(&self, hello: &Value) -> std::result::Result<Admission, &'static str> {
-        let config = self.config_snapshot();
-        let Some(hash) = config["auth"]["password"]
-            .as_str()
-            .filter(|hash| !hash.is_empty())
-        else {
-            return Ok(Admission::owner());
+    async fn admit(
+        &self,
+        hello: &Value,
+        channel: ChannelAdmission,
+    ) -> std::result::Result<(Admission, SourceProvenance), &'static str> {
+        let direct = match channel {
+            ChannelAdmission::Direct => true,
+            ChannelAdmission::Ordinary(None) => false,
+            ChannelAdmission::Ordinary(Some(admission)) => {
+                return Ok((admission, SourceProvenance::Ordinary));
+            }
+            ChannelAdmission::HostChannel(admission) => {
+                return Ok((admission, SourceProvenance::HostChannel));
+            }
         };
-        let Some(auth) = hello.get("auth") else {
+        let config = self.config_snapshot();
+        let hash = config["auth"]["password"]
+            .as_str()
+            .filter(|hash| !hash.is_empty());
+        let auth = hello.get("auth");
+        let local_credential = (direct || hash.is_some())
+            && auth.is_some_and(|auth| {
+                auth["kind"] == "localCredential"
+                    && auth["token"]
+                        .as_str()
+                        .is_some_and(|token| self.matches_local_credential(token))
+            });
+        let provenance = if direct && local_credential && hello["routed"] != true {
+            SourceProvenance::AuthenticatedOwner
+        } else {
+            SourceProvenance::Ordinary
+        };
+        let Some(hash) = hash else {
+            return Ok((Admission::owner(), provenance));
+        };
+        let Some(auth) = auth else {
             return Err("password_required");
         };
         let accepted = match auth["kind"].as_str() {
-            Some("localCredential") => auth["token"]
-                .as_str()
-                .is_some_and(|token| self.matches_local_credential(token)),
+            Some("localCredential") => local_credential,
             Some("password") => {
                 let password = auth["password"].as_str().unwrap_or("").to_owned();
                 let hash = hash.to_owned();
@@ -351,7 +383,7 @@ impl TransportService {
             _ => false,
         };
         if accepted {
-            Ok(Admission::owner())
+            Ok((Admission::owner(), provenance))
         } else {
             Err("incorrect_password")
         }
@@ -394,8 +426,14 @@ impl TransportService {
             cancel.cancel();
             result
         };
+        // Only a direct WebSocket admits an owner using its own hello. Relay
+        // ingress also checks hello credentials, but has no owner provenance.
+        let channel = match admission {
+            None => ChannelAdmission::Direct,
+            Some(admission) => ChannelAdmission::Ordinary(Some(admission)),
+        };
         let (session, read, write) = tokio::join!(
-            self.run_channel(inbound, outbound, cancel.clone(), admission),
+            self.run_channel_with_admission(inbound, outbound, cancel.clone(), channel),
             reading,
             writing
         );
@@ -405,10 +443,25 @@ impl TransportService {
     }
     pub fn run_channel(
         &self,
-        mut inbound: mpsc::Receiver<OutboundFrame>,
+        inbound: mpsc::Receiver<OutboundFrame>,
         outbound: mpsc::Sender<OutboundFrame>,
         cancel: CancellationToken,
         admission: Option<Admission>,
+    ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        self.run_channel_with_admission(
+            inbound,
+            outbound,
+            cancel,
+            ChannelAdmission::Ordinary(admission),
+        )
+    }
+
+    fn run_channel_with_admission(
+        &self,
+        mut inbound: mpsc::Receiver<OutboundFrame>,
+        outbound: mpsc::Sender<OutboundFrame>,
+        cancel: CancellationToken,
+        channel: ChannelAdmission,
     ) -> futures_util::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let first = tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = self.cancel.cancelled() => return Ok(()),
@@ -446,15 +499,12 @@ impl TransportService {
                 reject_hello(&outbound, &hello, "incompatible_protocol").await;
                 return Ok(());
             }
-            let mut admission = match admission {
-                Some(a) => a,
-                None => match self.admit(&hello).await {
-                    Ok(a) => a,
-                    Err(reason) => {
-                        reject_hello(&outbound, &hello, reason).await;
-                        return Ok(());
-                    }
-                },
+            let (mut admission, provenance) = match self.admit(&hello, channel).await {
+                Ok(admission) => admission,
+                Err(reason) => {
+                    reject_hello(&outbound, &hello, reason).await;
+                    return Ok(());
+                }
             };
             if let Err(error) =
                 validate_hello_identity(&hello, admission.principal["pluginId"].as_str())
@@ -467,7 +517,7 @@ impl TransportService {
                     .permissions
                     .retain(|p| ceiling.iter().any(|v| v == p));
             }
-            self.run_admitted(inbound, outbound, cancel, admission, hello, false)
+            self.run_admitted(inbound, outbound, cancel, admission, hello, provenance)
                 .await
         })
     }
@@ -478,8 +528,9 @@ impl TransportService {
         cancel: CancellationToken,
         mut admission: Admission,
         hello: Value,
-        legacy_hub: bool,
+        provenance: SourceProvenance,
     ) -> Result<()> {
+        let legacy_hub = provenance == SourceProvenance::LegacyHub;
         let client_id = hello["clientId"].as_str().unwrap().trim().to_owned();
         let routed = hello["routed"].as_bool() == Some(true);
         let principal_id = admission.principal["id"]
@@ -553,21 +604,20 @@ impl TransportService {
                     .routed
                     .fetch_or(routed, std::sync::atomic::Ordering::AcqRel);
             }
-            let (context, output) = RequestContext::attach(SourceConfig {
-                id: uuid::Uuid::new_v4().to_string(),
-                session_id: session.id.clone(),
-                client_id,
-                capabilities: hello.get("capabilities").cloned().unwrap_or(Value::Null),
-                principal: admission.principal,
-                permissions: session.permissions.clone(),
-                routed,
-                app_version: hello["appVersion"].as_str().map(str::to_owned),
-                cancel: source_cancel,
-            });
-            context
-                .source
-                .legacy_hub
-                .store(legacy_hub, std::sync::atomic::Ordering::Release);
+            let (context, output) = RequestContext::attach_admitted(
+                SourceConfig {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    session_id: session.id.clone(),
+                    client_id,
+                    capabilities: hello.get("capabilities").cloned().unwrap_or(Value::Null),
+                    principal: admission.principal,
+                    permissions: session.permissions.clone(),
+                    routed,
+                    app_version: hello["appVersion"].as_str().map(str::to_owned),
+                    cancel: source_cancel,
+                },
+                provenance,
+            );
             session.sources.insert(
                 context.source_id().to_owned(),
                 Arc::downgrade(&context.source),
@@ -717,7 +767,12 @@ impl TransportService {
         tasks.retain(|task| !task.is_finished());
         tasks.push(tokio::spawn(async move {
             if let Err(error) = transport
-                .run_channel(inbound, outbound, cancel, Some(admission))
+                .run_channel_with_admission(
+                    inbound,
+                    outbound,
+                    cancel,
+                    ChannelAdmission::HostChannel(admission),
+                )
                 .await
             {
                 tracing::debug!(%error,"Host channel ended");
@@ -770,7 +825,7 @@ impl TransportService {
                 cancel,
                 admission,
                 json!({"clientId":principal_id,"clientType":"hub","protocolVersion":1}),
-                true,
+                SourceProvenance::LegacyHub,
             )
             .await
         }
@@ -1096,7 +1151,7 @@ impl TransportService {
             .ok_or_else(|| anyhow!("Daemon is shutting down"))?;
         let hoplite = app.providers.definition("hoplite").is_some();
         let maintenance = app.agents.update_admission.operation()?;
-        let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(&config,hoplite),"capabilities":{}}});
+        let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"os":std::env::consts::OS,"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(&config,hoplite),"capabilities":{}}});
         if let Some(endpoint) = self.local_http_endpoint() {
             message["payload"]["webUiUrl"] = json!(endpoint);
         }

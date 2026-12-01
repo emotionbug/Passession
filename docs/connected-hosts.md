@@ -1,8 +1,14 @@
 # Connected hosts
 
-A saved host belongs to the daemon that stores it. The app's saved connections remain a separate list.
-Connect A to B through `paseo --host A host` or `paseo.hosts`. Consumers select B by its learned `serverId`; management uses the stable
-`registrationId` created before B is reachable.
+A connected host is a daemon-to-daemon registration owned by the daemon that stores it. To let
+agents on A delegate to B, register B on A with `paseo --host A host add` or `paseo.hosts`.
+Management uses the stable `registrationId` created before B is reachable; delegation uses
+B's learned `serverId`.
+
+A direct host saved in the app lets that client connect to a daemon; it does not enroll a peer
+for the daemon that runs the agent. [Hub](hub.md) is a separate service for externally triggered
+workflows, with its own enrollment and grants. Neither an app connection nor Hub enrollment is
+required for a daemon peer or substitutes for registering one.
 
 ## Ownership and authority
 
@@ -31,14 +37,38 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 
 ## Delegating agents
 
-Agent MCP discovers destination IDs with `list_hosts`. `create_workspace`, `list_workspaces`,
-`create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents`
-accept `serverId`; omission selects the calling daemon. Remote creation requires a
-destination workspace and explicit provider/model. Caller filesystem defaults apply only on the
-calling daemon. Prompting a remote child acknowledges acceptance and uses the existing idle wait for
-finish notifications. Remote agent lists have no caller-directory default; pass `cwd` to filter them.
-Every host-tool result includes the destination `serverId`, local calls included. A failed call
-returns a tool error result carrying `{serverId, error}` rather than a protocol error.
+For work on the calling daemon, use the current provider's native subagent tools, if available.
+The injected MCP catalog and native tool manifest do not offer local Paseo agent creation,
+prompting, listing, or observation through these delegation tools. Human/unbound MCP clients
+retain `list_hosts`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`,
+and `list_agents`. The five session tools still accept an optional `serverId`; omission selects
+the calling daemon.
+
+For work on another daemon, use the agent-bound catalog:
+
+1. Call `list_connected_daemons` and take the destination's `serverId` from `hosts`, not `self`,
+   a display label, or a `registrationId`. Remote session operations and model discovery require
+   this non-local ID; there is no local fallback.
+2. To continue an existing conversation, use `list_remote_agents` (optionally with a destination
+   `cwd`) or a known destination `agentId`. Confirm the intended session with
+   `get_remote_agent_status` or `get_remote_agent_activity`, then use `send_remote_agent_prompt`
+   with `{serverId, agentId, prompt}`. Reusing a session does not change its parentage.
+3. To start a fresh child, call `list_remote_models` with that `serverId` and optionally search by
+   `query`. Copy the chosen row's `providerModel` into `create_remote_agent.provider`. Pass the
+   same `serverId`, an existing destination `cwd`, `title`, and `initialPrompt`. Save the returned
+   `{serverId, agentId}` for follow-ups. Remote lists do not default to the caller's directory;
+   local directory and provider settings are not inherited by a new child. Local provider, model,
+   and profile discovery tools are available to owner MCP clients, not to bound agents.
+
+Tool injection is off by default. Enabling it (and permitting the tool in the provider policy)
+exposes the interface; it does not grant destination access. Each operation still goes through
+the destination's normal RPC permission checks under the peer link's actual authority. The
+destination provider's mode and permission prompts are independent of those daemon grants.
+Remote creation and prompting return without waiting for work to finish. `notifyOnFinish`
+defaults to `true`; leave it on and await the notification rather than polling.
+
+Routed tool results include the destination `serverId`; destination failures surface as tool
+errors with `{serverId, error}` rather than protocol errors.
 
 The parent’s Subagents track shows qualified children across connected hosts. Opening a child uses
 the ordinary conversation on the destination's session. The runtime selects among that host's
@@ -66,12 +96,28 @@ failure even if the destination already created the child; inspect it before ret
 See [finish notification lifetime](agent-lifecycle.md#relationships) for registration, acknowledgment,
 and duplicate-delivery semantics. Concurrent prompts gain no turn attribution.
 
+## Running commands on a connected daemon
+
+Use `run_remote_command` for a bounded shell job and the terminal tools for a persistent PTY.
+Include the peer's `serverId` with every request; terminal IDs identify a resource only on that
+daemon. If the connection is unavailable or lost, never fall back to local execution.
+
+Remote list and capture retain ordinary workspace read authority. Workspace write authority
+allows a peer to request terminal creation, input, termination, or one-shot execution. It does
+not approve those operations. The destination's direct owner must review each exact request
+in a real TTY. A routed caller or Hub cannot review on the owner's behalf. Use the
+[MCP reference](../public-docs/mcp.md#terminals) for tool selection and CLI review steps.
+
 ## Connections and recovery
 
 The Rust connector in `packages/client` owns daemon target parsing and each connection attempt, including a fresh
 SSH process, and is shared by the daemon and Rust SDK. SSH reaches an already running daemon. The client connection lifecycle owns
 physical reconnect and keepalive; the registry retains configuration, identity acceptance, and recovery
-status. Unreachable registrations remain saved. Identity is pinned when discovered. Self and duplicate
+status. Unreachable registrations remain saved. Identity is pinned when discovered. The discovery
+directory exposes the calling daemon's OS as `self.os` and the reported peer OS as `hosts[].os`
+(e.g. `linux`, `macos`, `windows`). An offline entry shows the last verified connection's OS
+observation, or `null` when unavailable. Do not infer peer OS from the origin or the connection
+transport. Use the destination OS for shell syntax and filesystem paths. Self and duplicate
 registrations remain inspectable; a changed destination requires explicit identity replacement.
 
 Both daemons advertise `connectedHosts`; the shared link additionally requires `hostMultiplexing`.

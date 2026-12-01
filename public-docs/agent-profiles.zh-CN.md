@@ -1,6 +1,6 @@
 ---
 title: Agent 配置
-description: 保存 Agent 设置以便一键选择，并用说明指导 UI 工作、规划和审查的委派。
+description: 保存 Agent 设置以便一键选择，并注明适用场景。
 nav: Agent 配置
 ---
 
@@ -9,7 +9,6 @@ nav: Agent 配置
 把你常一起使用的设置保存为一个命名配置。创建 Agent 时选择 **UI 工作**、**规划**或**审查**，而不必每次都单独选择模型、思考级别和模式。
 
 - **对你来说**：一次选择即可应用保存的 Provider、模型、模式、思考级别和可用的功能设置。
-- **对负责编排的 Agent 来说**：配置说明解释了在委派工作时何时选择这些设置。
 
 ## 创建配置 {#create-a-profile}
 
@@ -27,9 +26,9 @@ nav: Agent 配置
 
 修改已保存的配置只影响之后的选择，不会更新你已经启动的 Agent。
 
-## 用说明指导委派 {#guide-delegation-with-notes}
+## 用说明辅助选择 {#guide-delegation-with-notes}
 
-**适用场景** 字段就是配置的说明。Paseo 通过它的工具公开这些说明，负责编排的 Agent 在决定如何启动执行者之前可以先读取它们。
+用 **适用场景** 记录每个配置适合处理的工作。应用和所有者 MCP 可以读取所在主机上保存的配置。绑定 Agent 的 Paseo 工具无法查询这些配置，Provider 原生子 Agent 则使用各自的设置。
 
 为每个配置设定清晰的专长：
 
@@ -41,12 +40,6 @@ nav: Agent 配置
 
 每个配置可以使用不同的 Provider 和模型，也可以对同一个模型使用不同的设置。
 
-[启用 Paseo 工具](/docs/orchestration#get-started)之后，你可以这样要求：
-
-> 查看我的 Paseo 配置及其说明。为设置页面的 UI 改动选择一个配置，然后用审查配置对 diff 做一次独立审查。
-
-编排者会读取配置，为每个任务选择设置，并启动执行者。说明用来指导这个选择；执行者的具体任务要写在它的任务提示词中。
-
-内置的 [Paseo 技能](/docs/skills#paseo-paseo-reference)会指示 Agent 在委派前查看配置并阅读其说明。如果没有合适的配置，它会引导 Agent 发现已配置的 Provider 和模型，并告诉你采用了哪个备选方案。
+[远程启动](/docs/orchestration-workflows#work-on-another-machine)时，请明确所需的设置，让 Agent 在目标端用 `list_remote_models` 确认模型。实际任务应写在提示词中，而不是配置的说明里。
 
 委派示例见[常用工作流](/docs/orchestration-workflows)，工具接口见 [MCP 参考](/docs/mcp#agent-profiles)。

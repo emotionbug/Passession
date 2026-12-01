@@ -122,6 +122,8 @@ Compose 和反向代理的示例见 [Docker](/docs/docker)。
 
 原生桌面客户端不包含 Electron 或 Chromium，Chromium 沙盒参数及辅助程序安装说明不适用。这并不隔离 Agent：Provider、脚本 PTY 和 **Terminal** shell 拥有 daemon 用户的文件系统与凭据访问权限。脚本显示只读日志；你在 **Terminal** 标签页中输入的内容会发送到 daemon 主机上的该 shell。
 
+已连接的 daemon 请求执行 shell 命令或改变终端状态时，目标 daemon 的所有者必须逐项审核。批准前请核对确切参数。操作以 daemon 用户的权限运行，批准不会隔离 shell。详见 [MCP 终端工具](/docs/mcp#terminals)。
+
 内置集成在 Rust 中运行。原生后端插件以 daemon 用户权限在独立进程中执行受信任代码。进程隔离不是安全沙盒，只安装可信插件。原生产品不包含可执行 React UI 插件或内嵌浏览器自动化。
 
 ## Agent 身份验证 {#agent-authentication}

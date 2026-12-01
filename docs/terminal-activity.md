@@ -14,6 +14,11 @@ Android input methods edit a hidden editor (`ImeBridge` in `features/terminal/in
 
 An interactive terminal leaves the daemon's list when its shell exits. Use **Terminate terminal** from the terminal header or the sidebar row's menu to stop the process and remove the terminal. Closing a live desktop terminal tab also asks for confirmation and terminates it; an exited terminal's tab closes without asking. Once the daemon confirms termination, all views of that terminal close and its row disappears without waiting for a list refresh. On failure, the client reports the error and keeps the terminal available. Compact Back, hiding a tab, and disconnecting only end observation.
 
+For a bounded shell command on a connected daemon, use `run_remote_command`. It waits for the
+process exit and captures stdout and stderr without allocating a PTY. There is no terminal ID,
+retained shell state, or terminal log to observe after the call. Remote execution and PTY writes
+both require [destination-owner review](connected-hosts.md#running-commands-on-a-connected-daemon).
+
 ## Scripts
 
 Activity and output have different meanings. Receiving bytes does not establish successful completion; silence does not establish that a command stopped. Preserve the script's running/completed/failed state and actual exit outcome, and present errors in the log surface. Agent hook activity must remain associated with the correct host/session rather than inferred from whichever tab is visible.

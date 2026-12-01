@@ -520,6 +520,15 @@ impl HostsService {
 
 type PendingRequests = HashMap<String, (String, oneshot::Sender<Result<Value>>)>;
 
+fn host_request_timeout(kind: Option<&str>) -> Option<Duration> {
+    match kind {
+        Some("agent.create.request" | "workspace.create.request" | "wait_for_finish_request") => None,
+        // Allow the destination's bounded review and command windows, plus teardown/delivery.
+        Some("terminal.peer.perform.request") => Some(Duration::from_secs(250)),
+        _ => Some(Duration::from_secs(60)),
+    }
+}
+
 pub struct HostClient {
     route: Arc<Route>,
     pending: Arc<Mutex<PendingRequests>>,
@@ -534,10 +543,7 @@ impl HostClient {
         &self.info["features"]
     }
     pub async fn request(&self, mut message: Value, response_type: &str) -> Result<Value> {
-        let unlimited = matches!(
-            message["type"].as_str(),
-            Some("agent.create.request" | "workspace.create.request" | "wait_for_finish_request")
-        );
+        let timeout = host_request_timeout(message["type"].as_str());
         let id = message["requestId"]
             .as_str()
             .map(str::to_owned)
@@ -551,8 +557,11 @@ impl HostClient {
         }
         let result=async{self.route.send(HostFrame::Text(serde_json::to_string(&json!({"type":"session","message":message}))?)).await.map_err(|e|anyhow!("Host send failed: {e}"))?;
             tokio::select!{_=self.route.cancel.cancelled()=>Err(anyhow!("Host transport closed")),result=async{
-                if unlimited {rx.await.map_err(|_|anyhow!("Host transport closed"))?}
-                else{tokio::time::timeout(Duration::from_secs(60),rx).await.map_err(|_|anyhow!("Timeout waiting for message"))?.map_err(|_|anyhow!("Host transport closed"))?}
+                if let Some(timeout) = timeout {
+                    tokio::time::timeout(timeout, rx).await.map_err(|_| anyhow!("Timeout waiting for message"))?.map_err(|_| anyhow!("Host transport closed"))?
+                } else {
+                    rx.await.map_err(|_| anyhow!("Host transport closed"))?
+                }
             }=>result}
         }.await;
         self.pending.lock().unwrap().remove(&id);
@@ -699,6 +708,23 @@ async fn emit_frame(owner: &OwnedSubscription, frame: HostFrame, limit: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_peer_terminal_perform_gets_the_review_and_command_deadline() {
+        assert_eq!(
+            host_request_timeout(Some("terminal.peer.perform.request")),
+            Some(Duration::from_secs(250))
+        );
+        assert_eq!(
+            host_request_timeout(Some("terminal.peer.review.request")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            host_request_timeout(Some("create_terminal_request")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(host_request_timeout(Some("agent.create.request")), None);
+    }
+
     fn context(source: &str) -> RequestContext {
         RequestContext::attach(crate::transport::SourceConfig {
             id: source.into(),

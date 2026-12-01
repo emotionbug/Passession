@@ -12,38 +12,33 @@ Paseo 让你的编程 Agent 协调其他 Agent，把工作分配到不同的 Pro
 
 ## 你的 Agent 能做什么 {#what-your-agents-can-do}
 
-- **选择 Provider 和模型**：使用主机上配置的任意 Provider 和模型启动其他 Agent。
-- **委派与并行**：把调研、实现和审查分给不同的 Agent，包括来自不同 Provider 的 Agent。
-- **相互通信**：Agent 可以[通过 ID 向其他 Agent 发送提示词](/docs/orchestration-workflows#send-a-prompt-to-another-agent)，用来提问、分享发现或请求协助。
-- **协调进行中的工作**：查看进度、停止任务并收集结果。
-- **选择工作目录**：为相互独立的改动在[现有目录中启动会话](/docs/workspaces)。
-- **跨机器工作**：使用 [CLI](/docs/cli#connecting-to-a-remote-daemon) 在另一台可访问的 Paseo 主机上启动和管理 Agent。
-- **按专长选择**：使用 [Agent 配置](/docs/agent-profiles)及其说明，为 UI 工作、规划或审查选择设置。
-- **创建定时任务**：在[指定时间](/docs/schedules)用新的 Agent 运行一段提示词。
-- **创建 heartbeat**：定期提示同一个 Agent，让它[继续它的任务](/docs/orchestration-workflows#keep-an-agent-working-with-a-heartbeat)。
+- **本地委派**：如果当前 Provider 支持原生子 Agent 工具，可以用它分配调研、实现和审查任务。执行者的模型、目录和后续控制由 Provider 决定。
+- **跨 daemon 工作**：在[已连接的 daemon](/docs/orchestration-workflows#work-on-another-machine) 上复用现有会话及其对话，或使用目标端可用的 Provider、模型和目录创建新的子 Agent。
+- **协调进行中的工作**：使用相应执行者提供的控制方式查看进度、发送后续提示词并收集结果。
+- **创建 heartbeat**：让 Agent [定期给自己发送提示词](/docs/orchestration-workflows#keep-an-agent-working-with-a-heartbeat)，在同一个对话中继续任务。
 
 ## 开始使用 {#get-started}
 
-使用内置的 Paseo 工具或 CLI。两者都能让 Agent 启动和协调执行者。
+本地委派时，请让 Agent 使用当前 Provider 的原生子 Agent 工具，无需注入 Paseo 工具。如果 Provider 不支持所需的工作流，你可以在应用或 CLI 中另开一个本地会话。
 
 ### 内置 Paseo 工具（MCP） {#built-in-paseo-tools-mcp}
 
-启用 Paseo 工具后，在 Paseo 中运行的 Agent 可以直接管理其主机上的会话和脚本。
+启用 Paseo 工具后，Agent 可以在已连接的 daemon 上委派工作、管理自己主机上已配置的脚本，以及为当前对话创建 heartbeat。只有在另一台 daemon 上工作时才需要注册目标。
 
-1. 打开 **设置 → 你的主机 → Agents**。
-2. 打开 **启用 Paseo tools**。工具注入默认关闭。
-3. 启动一个新的 Agent，或重新加载已有的 Agent，让它获得这些工具。
+1. [在运行 Agent 的 daemon 上注册目标 daemon](/docs/cli#connected-hosts)。
+2. 在运行 Agent 的主机上打开 **设置 → 你的主机 → Agents**，打开 **启用 Paseo tools**。工具注入默认关闭。
+3. 启动新 Agent，或重新加载已有 Agent，让它收到工具目录。
 4. 提出要求：
 
-> 用 Paseo 启动第二个 Agent 审查这个分支。让它在不修改文件的前提下报告潜在的 bug，然后总结它的发现。
+> 在已连接的构建 daemon 上继续现有的解析器审查。如果没有合适的会话，就在 /srv/checkouts/parser 中用目标端已配置的 codex/gpt-5.4 创建新的子 Agent。
 
-执行者会出现在 Composer 附近的 **Subagent** 面板中。打开它即可跟进对话。执行者完成时，主 Agent 会收到通知；在它工作期间，你可以继续对话。
+[跨 daemon 工作流](/docs/orchestration-workflows#work-on-another-machine)说明如何选择目标、复用会话或创建子 Agent。新建的子 Agent 会出现在 **Subagent** 面板中。默认会向调用方发送完成通知和权限请求通知。启用工具本身不会授予远程访问权限；对等连接和目标端必须允许该操作。
 
 工具配置和完整目录见 [MCP 参考](/docs/mcp)。[编排技能](/docs/skills)是可选的可复用工作流。
 
 ### CLI {#cli}
 
-有 shell 访问权限的 Agent 也可以使用 Paseo CLI。这种方式不需要启用工具注入。在已安装 Paseo、主机正在运行并且配置了 Codex 的情况下：
+从你自己的终端使用 CLI 启动和管理完整的 Paseo 会话，无需注入工具。在已安装 Paseo、daemon 正在运行并且配置了 Codex 的情况下：
 
 ```bash
 paseo run --provider codex --no-wait \
@@ -51,7 +46,7 @@ paseo run --provider codex --no-wait \
 paseo ls -a
 ```
 
-第一条命令在 shell 的当前目录中启动执行者并立即返回；第二条命令还会列出已归档和后台的 Agent。当 Paseo Agent 运行这条命令时，执行者会成为它的子 Agent。从你自己的终端运行时，它会启动顶层会话，不会创建目录或分支。
+第一条命令在 shell 的当前目录中启动顶层会话并立即返回；第二条命令还会列出已归档和后台会话。不创建目录或分支。
 
 后续提示词、输出、目录选择和远程主机的用法见 [CLI 参考](/docs/cli)。
 
@@ -59,7 +54,7 @@ paseo ls -a
 
 把 Provider、模型、思考级别、模式和可用的功能设置保存为一个 **Agent 配置**，创建 Agent 时一键选择。
 
-添加 **适用场景** 说明，让负责编排的 Agent 能为任务选择配置：UI 工作、规划或独立审查。[创建配置并编写委派说明](/docs/agent-profiles)。
+在 **适用场景** 中记录各配置的用途，例如 UI 工作、规划或独立审查。[创建 Agent 配置](/docs/agent-profiles)。
 
 ## 更进一步 {#go-further}
 

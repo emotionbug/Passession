@@ -455,6 +455,7 @@
                             "serverId": {
                               "type": "string"
                             },
+                            "os": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                             "label": {
                               "type": "string"
                             }
@@ -478,6 +479,7 @@
                                   "null"
                                 ]
                               },
+                              "os": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                               "label": {
                                 "type": [
                                   "string",
@@ -619,6 +621,7 @@
                             "serverId": {
                               "type": "string"
                             },
+                            "os": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                             "label": {
                               "type": "string"
                             }
@@ -642,6 +645,7 @@
                                   "null"
                                 ]
                               },
+                              "os": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                               "label": {
                                 "type": [
                                   "string",
@@ -783,6 +787,7 @@
                             "null"
                           ]
                         },
+                        "os": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                         "label": {
                           "type": [
                             "string",
@@ -917,6 +922,7 @@
                             "null"
                           ]
                         },
+                        "os": { "type": ["string", "null"], "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
                         "label": {
                           "type": [
                             "string",
@@ -12359,6 +12365,12 @@
                   "required": [
                     "status"
                   ],
+                  "if": { "properties": { "status": { "const": "server_info" } } },
+                  "then": {
+                    "properties": {
+                      "os": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" }
+                    }
+                  },
                   "additionalProperties": {}
                 }
               },
@@ -64963,6 +64975,115 @@
                 "type",
                 "payload"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": { "const": "terminal.peer.perform.response" },
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" }
+                  },
+                  "required": ["requestId", "result", "error"],
+                  "oneOf": [
+                    { "properties": { "result": { "type": "object" }, "error": { "type": "null" } } },
+                    { "properties": { "result": { "type": "null" }, "error": { "type": "string", "minLength": 1 } } }
+                  ]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": { "const": "terminal.peer.review.response" },
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" }
+                  },
+                  "required": ["requestId", "result", "error"],
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "error": { "type": "null" },
+                        "result": {
+                          "type": "object",
+                          "oneOf": [
+                            {
+                              "properties": {
+                                "accepted": false,
+                                "pending": {
+                                  "type": "array",
+                                  "maxItems": 32,
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" },
+                                      "source": { "type": "string", "minLength": 1 },
+                                      "action": {
+                                        "type": "object",
+                                        "oneOf": [
+                                          {
+                                            "properties": {
+                                              "kind": { "const": "create_terminal" },
+                                              "cwd": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" },
+                                              "name": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" }
+                                            },
+                                            "required": ["kind", "cwd"],
+                                            "additionalProperties": false
+                                          },
+                                          {
+                                            "properties": {
+                                              "kind": { "const": "send_terminal_keys" },
+                                              "terminalId": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
+                                              "keys": { "type": "string", "minLength": 1, "maxLength": 16384 },
+                                              "literal": { "type": "boolean" }
+                                            },
+                                            "required": ["kind", "terminalId", "keys"],
+                                            "additionalProperties": false
+                                          },
+                                          {
+                                            "properties": {
+                                              "kind": { "const": "kill_terminal" },
+                                              "terminalId": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" }
+                                            },
+                                            "required": ["kind", "terminalId"],
+                                            "additionalProperties": false
+                                          },
+                                          {
+                                            "properties": {
+                                              "kind": { "const": "run_command" },
+                                              "cwd": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" },
+                                              "command": { "type": "string", "minLength": 1, "maxLength": 32768, "pattern": "\\S" },
+                                              "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 120 }
+                                            },
+                                            "required": ["kind", "cwd", "command"],
+                                            "additionalProperties": false
+                                          }
+                                        ]
+                                      }
+                                    },
+                                    "required": ["id", "source", "action"]
+                                  }
+                                }
+                              },
+                              "required": ["pending"]
+                            },
+                            {
+                              "properties": { "accepted": { "const": true }, "pending": false },
+                              "required": ["accepted"]
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    { "properties": { "result": { "type": "null" }, "error": { "type": "string", "minLength": 1 } } }
+                  ]
+                }
+              },
+              "required": ["type", "payload"]
             },
             {
               "type": "object",

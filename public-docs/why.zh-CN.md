@@ -32,7 +32,7 @@ daemon 持有正在运行的会话。原生桌面/移动客户端与 Rust CLI �
 
 ## 自动化并扩展你的工作流 {#automate-and-extend-your-workflow}
 
-为 Agent 提供 [Paseo 工具](orchestration.zh-CN.md)，让它们在现有目录中启动其他会话、发送提示词并收集结果。使用 [CLI](cli.zh-CN.md) 或 [Rust SDK](sdk/index.zh-CN.md) 自动化会话和脚本操作。
+本地委派使用 Provider 原生子 Agent。[Paseo 工具](orchestration.zh-CN.md)让 Agent 在已连接的 daemon 上复用会话或启动新的子 Agent。使用 [CLI](cli.zh-CN.md) 或 [Rust SDK](sdk/index.zh-CN.md) 自动化会话和脚本操作。
 
 [后端插件](plugins/index.zh-CN.md)通过原生可执行文件与 Rust SDK 添加 Provider、RPC、生命周期行为和用量集成。内置集成使用 Rust，不支持可执行 React UI 插件。Paseo 运行时与构建工具不需要 Node、Electron 或 Chromium。[Hub](hub/index.zh-CN.md)将外部事件连接到你机器上的 Agent。
 

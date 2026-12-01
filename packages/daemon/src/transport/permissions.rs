@@ -121,6 +121,7 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "stash_pop_request"
         | "stash_save_request"
         | "terminal.rename.request"
+        | "terminal.peer.perform.request"
         | "terminal_input"
         | "update_agent_request"
         | "workspace.clear_attention.request"
@@ -250,9 +251,9 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         | "workspace.label.delete.request"
         | "workspace.label.update.request"
         | "workspace.pin.set.request" => Some(&["workspace.manage"]),
-        "daemon.get_pairing_offer.request" | "hub.management.daemon.permissions.update.request" => {
-            Some(&["access.manage"])
-        }
+        "daemon.get_pairing_offer.request"
+        | "hub.management.daemon.permissions.update.request"
+        | "terminal.peer.review.request" => Some(&["access.manage"]),
         "get_providers_snapshot_request" | "refresh_providers_snapshot_request" => {
             Some(&["daemon.read", "hub.execute"])
         }
@@ -436,6 +437,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "set_agent_thinking_response"
         | "start_workspace_script_response"
         | "terminal.rename.response"
+        | "terminal.peer.perform.response"
         | "update_agent_response"
         | "workspace.clear_attention.response"
         | "workspace.mark_unread.response"
@@ -492,7 +494,8 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "workspace.recovery.restore.response"
         | "workspace.title.set.response" => Some(&["workspace.manage", "hub.execute"]),
         "daemon.get_pairing_offer.response"
-        | "hub.management.daemon.permissions.update.response" => Some(&["access.manage"]),
+        | "hub.management.daemon.permissions.update.response"
+        | "terminal.peer.review.response" => Some(&["access.manage"]),
         "get_providers_snapshot_response"
         | "providers_snapshot_update"
         | "refresh_providers_snapshot_response" => Some(&["daemon.read", "hub.execute"]),

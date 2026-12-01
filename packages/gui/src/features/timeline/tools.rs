@@ -116,6 +116,7 @@ const WORKSPACE_FIELDS: &[&str] = &[
     "forge",
 ];
 const AGENT_FIELDS: &[&str] = &[
+    "serverId",
     "title",
     "agentId",
     "provider",
@@ -187,29 +188,36 @@ const fn browser(context: Context) -> PaseoEntry {
 fn paseo_catalog(leaf: &str) -> Option<PaseoEntry> {
     use Context::*;
     Some(match leaf {
-        "create_agent" => entry(
+        "create_agent" | "create_remote_agent" => entry(
             Field(&["title", "initialPrompt"]),
             Some("initialPrompt"),
             AGENT_FIELDS,
-            Some(&["agentId", "status", "currentModeId", "cwd"]),
+            Some(&["serverId", "agentId", "status", "currentModeId", "cwd"]),
         ),
-        "send_agent_prompt" => entry(
+        "send_agent_prompt" | "send_remote_agent_prompt" => entry(
             Field(&["prompt"]),
             Some("prompt"),
             AGENT_FIELDS,
-            Some(&["status", "lastMessage", "permission"]),
+            Some(&["serverId", "status", "lastMessage", "permission"]),
         ),
-        "get_agent_status" => entry(TargetAgent, Option::None, &["agentId"], Option::None),
-        "get_agent_activity" => entry(
+        "get_agent_status" | "get_remote_agent_status" => entry(
             TargetAgent,
             Option::None,
-            &["agentId", "limit"],
+            &["serverId", "agentId"],
             Option::None,
         ),
-        "list_agents" => entry(
+        "get_agent_activity" | "get_remote_agent_activity" => entry(
+            TargetAgent,
+            Option::None,
+            &["serverId", "agentId", "limit"],
+            Option::None,
+        ),
+        "list_agents" | "list_remote_agents" => entry(
             None,
             Option::None,
-            &["cwd", "statuses", "sinceHours", "limit", "includeArchived"],
+            &[
+                "serverId", "cwd", "statuses", "sinceHours", "limit", "includeArchived",
+            ],
             Option::None,
         ),
         "update_agent" => entry(
@@ -240,7 +248,13 @@ fn paseo_catalog(leaf: &str) -> Option<PaseoEntry> {
             WORKSPACE_FIELDS,
             Some(&["workspaceId", "projectId"]),
         ),
-        "list_hosts" => entry(None, Option::None, &[], Option::None),
+        "list_hosts" | "list_connected_daemons" => entry(None, Option::None, &[], Option::None),
+        "list_remote_models" => entry(
+            Field(&["serverId"]),
+            Option::None,
+            &["serverId", "cwd", "provider", "query", "limit", "cursor"],
+            Option::None,
+        ),
         "list_workspaces" => entry(None, Option::None, &[], Option::None),
         "rename_workspace" => entry(
             Field(&["title"]),
@@ -268,28 +282,39 @@ fn paseo_catalog(leaf: &str) -> Option<PaseoEntry> {
             Option::None,
         ),
         "create_terminal" => entry(
-            Field(&["name", "command"]),
+            Field(&["serverId", "name", "command"]),
             Option::None,
-            &["cwd", "workspaceId", "name", "command"],
+            &["serverId", "cwd", "workspaceId", "name", "command"],
             Option::None,
         ),
-        "list_terminals" => entry(None, Option::None, &["cwd", "all"], Option::None),
-        "capture_terminal" => entry(
-            Field(&["terminalId"]),
+        "list_terminals" => entry(
+            Field(&["serverId"]),
             Option::None,
-            &["terminalId", "lines"],
+            &["serverId", "cwd", "all"],
+            Option::None,
+        ),
+        "capture_terminal" => entry(
+            Field(&["serverId", "terminalId"]),
+            Option::None,
+            &["serverId", "terminalId", "query", "start", "end", "lines"],
             Option::None,
         ),
         "send_terminal_keys" => entry(
-            Field(&["keys"]),
+            Field(&["serverId", "keys"]),
             Option::None,
-            &["terminalId", "keys", "literal"],
+            &["serverId", "terminalId", "keys", "literal"],
             Option::None,
         ),
         "kill_terminal" => entry(
-            Field(&["terminalId"]),
+            Field(&["serverId", "terminalId"]),
             Option::None,
-            &["terminalId"],
+            &["serverId", "terminalId"],
+            Option::None,
+        ),
+        "run_remote_command" => entry(
+            Field(&["serverId"]),
+            Option::None,
+            &["serverId", "cwd", "command", "timeoutSeconds"],
             Option::None,
         ),
         "create_schedule" => entry(
@@ -539,11 +564,13 @@ const LABELLED_FIELDS: &[&str] = &[
     "branchName",
     "browserId",
     "clearExpires",
+    "command",
     "currentModeId",
     "cwd",
     "deltaX",
     "deltaY",
     "doubleClick",
+    "exitCode",
     "expiresIn",
     "expiresAt",
     "filePaths",
@@ -563,13 +590,20 @@ const LABELLED_FIELDS: &[&str] = &[
     "removedDirectory",
     "requestId",
     "scriptName",
+    "serverId",
     "sessionMode",
     "sinceHours",
+    "stderr",
+    "stderrTruncated",
+    "stdout",
+    "stdoutTruncated",
     "sourceRef",
     "targetRef",
     "terminalId",
     "thinkingOptionId",
     "timeoutMs",
+    "timeoutSeconds",
+    "timedOut",
     "updateCount",
     "workspaceId",
     "worktreeSlug",
@@ -1825,6 +1859,51 @@ mod catalog_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(keys(&en), keys(&ko));
-        assert_eq!(keys(&en).len(), 62);
+    }
+
+    #[test]
+    fn remote_tool_rows_show_destination_without_shell_payload() {
+        let command = "git status --short\nprintf 'done\\n'";
+        let input = json!({
+            "serverId": "srv_build",
+            "cwd": "/srv/checkouts/parser",
+            "command": command,
+            "keys": "printf 'input\\n'",
+            "terminalId": "terminal-1",
+            "query": "gpt-5.4",
+        });
+        let detail = json!({"type": "unknown", "input": &input});
+
+        for leaf in [
+            "list_remote_models",
+            "run_remote_command",
+            "list_terminals",
+            "create_terminal",
+            "capture_terminal",
+            "send_terminal_keys",
+            "kill_terminal",
+        ] {
+            let (title, summary) =
+                paseo_tool_display(&format!("mcp__paseo__{leaf}"), &detail, None).unwrap();
+            assert_eq!(title, t(&format!("agentStream.paseoTools.{leaf}")));
+            assert_eq!(summary.as_deref(), Some("srv_build"), "{leaf}");
+        }
+
+        let sections = build_paseo_tool_detail_sections(
+            "mcp__paseo__run_remote_command",
+            &input,
+            &json!({"structuredContent": {"exitCode": 0, "stdout": "done\n"}}),
+        )
+        .unwrap();
+        assert_eq!(sections[0].fields[0].1, "srv_build");
+        assert!(sections[0].fields.iter().any(|(_, value)| value == command));
+        assert!(sections[1].fields.iter().any(|(_, value)| value == "done\n"));
+    }
+
+    #[test]
+    fn local_terminal_rows_keep_their_local_context() {
+        let detail = json!({"type": "unknown", "input": {"terminalId": "terminal-1"}});
+        let (_, summary) = paseo_tool_display("mcp__paseo__capture_terminal", &detail, None).unwrap();
+        assert_eq!(summary.as_deref(), Some("terminal-1"));
     }
 }

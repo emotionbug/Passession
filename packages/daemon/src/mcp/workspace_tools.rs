@@ -11,75 +11,51 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{state::AppState, terminals::CreateTerminal};
 
-pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
+pub(super) fn is_terminal(name: &str) -> bool {
+    matches!(name, "list_terminals" | "create_terminal" | "capture_terminal" | "send_terminal_keys" | "kill_terminal")
+}
+
+pub(super) fn definitions() -> Vec<Value> {
     let string = || json!({"type":"string"});
     let boolean = || json!({"type":"boolean"});
+    let server = || json!({"type":"string","minLength":1,"description":"Omit for this daemon. For a registered peer pass its online hosts[].serverId (not registrationId or self.serverId). Keep this serverId with every returned terminal ID."});
     let definition = |name: &str,
                       title: &str,
                       description: &str,
                       properties: Value,
                       required: &[&str]| {
         json!({"name":name,"title":title,"description":description,"inputSchema":{
-            "type":"object","properties":properties,"required":required,"additionalProperties":true
+            "type":"object","properties":properties,"required":required,"additionalProperties":false
         }})
     };
     vec![
         definition(
-            "list_scripts",
-            "List scripts",
-            "List configured scripts for an agent's directory, including lifecycle, service port, proxy URL, health, and terminal ID.",
-            json!({"agentId":{"type":"string","description":"Agent whose directory owns the scripts. Defaults to the calling agent."}}),
-            if agent_scope { &[] } else { &["agentId"] },
-        ),
-        definition(
-            "start_script",
-            "Start script",
-            "Start a configured paseo.json script in an agent's directory.",
-            json!({"agentId":{"type":"string"},"scriptName":{"type":"string","minLength":1}}),
-            if agent_scope {
-                &["scriptName"]
-            } else {
-                &["agentId", "scriptName"]
-            },
-        ),
-        definition(
-            "stop_script",
-            "Stop script",
-            "Stop a configured script in an agent's directory.",
-            json!({"agentId":{"type":"string"},"scriptName":{"type":"string","minLength":1}}),
-            if agent_scope {
-                &["scriptName"]
-            } else {
-                &["agentId", "scriptName"]
-            },
-        ),
-        definition(
             "list_terminals",
-            "List terminals",
-            "List terminals for a working directory or across all working directories.",
-            json!({"cwd":{"type":"string","description":"Optional working directory. Defaults to your current working directory."},"all":{"type":"boolean","description":"List terminals across all working directories."}}),
+            "List terminals by daemon",
+            "Find persistent terminals in cwd, or use all:true to list every terminal on the selected daemon. A local agent defaults to its own cwd. On a peer, explicitly choose cwd or all:true.",
+            json!({"serverId":server(),"cwd":{"type":"string","minLength":1,"description":"Working directory on the selected daemon; use an absolute destination path on a peer."},"all":{"type":"boolean","description":"List across directories instead of selecting cwd."}}),
             &[],
         ),
         definition(
             "create_terminal",
-            "Create terminal",
-            "Create a terminal session for a working directory.",
-            json!({"cwd":{"type":"string","description":"Optional working directory. Defaults to your current working directory."},"name":{"type":"string","description":"Optional terminal name."}}),
+            "Open interactive terminal",
+            "Open a persistent shell for interactive work. Omit serverId for local. On a peer supply an existing absolute workspace cwd; the destination owner must review this operation. For a one-off command or multiline script use run_remote_command instead.",
+            json!({"serverId":server(),"cwd":{"type":"string","minLength":1,"description":"Working directory; only a local agent can default to its session directory."},"name":{"type":"string","minLength":1,"description":"Optional terminal name."}}),
             &[],
         ),
         definition(
             "kill_terminal",
-            "Kill terminal",
-            "Kill an existing terminal session.",
-            json!({"terminalId":string()}),
+            "Close terminal",
+            "Terminate this terminal on the selected daemon. Pass the same serverId used to find it. Remote closure requires destination owner review.",
+            json!({"serverId":server(),"terminalId":string()}),
             &["terminalId"],
         ),
         definition(
             "capture_terminal",
-            "Capture terminal",
-            "Capture terminal output. Omit query for unchanged, unfiltered lines. An explicit query selects case-insensitive literal matches (including newline-separated physical rows), with bounded context. This is a filtered snapshot, not a complete error audit; row indices can shift or reset after scrolling, resize, or terminal reset.",
+            "Read terminal output",
+            "Read a snapshot of terminal rows from the selected daemon; this does not wait for a command or report its exit code. Omit query for unfiltered lines, or search for a literal (including across rows) with context. Row indices may shift after scrolling or resizing.",
             json!({
-                "terminalId":string(),"start":{"type":"number"},"end":{"type":"number"},
+                "serverId":server(),"terminalId":string(),"start":{"type":"number","description":"Inclusive physical row; negative counts back from the end."},"end":{"type":"number","description":"Inclusive last physical row."},
                 "scrollback":boolean(),"stripAnsi":{"type":"boolean","default":true},
                 "query":{"type":"string","minLength":1,"description":"Case-insensitive literal text, not a regex. Unicode lowercasing is used; whitespace is significant. Matching is restricted to the captured start/end window."},
                 "contextLines":{"type":"integer","minimum":0,"maximum":20,"description":"Context rows on each side of selected matches, inside the captured window. Defaults to 2. Requires query."},
@@ -89,10 +65,17 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "send_terminal_keys",
-            "Send terminal keys",
-            "Send text or a key token: Enter, Tab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, or F1-F12. Combine C- (Ctrl), M- (Alt), and S- (Shift) prefixes, e.g. C-r, S-Tab, or C-M-Left. Set literal=true to send the text unchanged.",
-            json!({"terminalId":string(),"keys":string(),"literal":boolean()}),
+            "Send interactive terminal input",
+            "Write text or a single key token to an existing terminal. Enter, Tab, Escape, Space, BSpace, arrows, Home, End, Insert, Delete, PageUp, PageDown and F1–F12 accept C-/M-/S- modifiers. Set literal:true to preserve text. Each remote write requires destination owner review; use run_remote_command for a one-shot script and exit code.",
+            json!({"serverId":server(),"terminalId":string(),"keys":string(),"literal":boolean()}),
             &["terminalId", "keys"],
+        ),
+        definition(
+            "run_remote_command",
+            "Run one reviewed command on a peer",
+            "Run a one-off shell command or multiline script in an absolute directory on one registered peer. No PTY, stdin, or persistent session. Tell the destination owner to run `paseo terminal review` then `paseo terminal review ID` while this call waits. Returns exitCode, timedOut, stdout and stderr, with per-stream truncation flags. Nonzero exit is a command result, not a transport error. Never replay after a lost response.",
+            json!({"serverId":{"type":"string","minLength":1,"description":"Required online peer hosts[].serverId; never self.serverId or registrationId."},"cwd":{"type":"string","minLength":1,"description":"Existing absolute directory on the destination."},"command":{"type":"string","minLength":1,"maxLength":32768,"description":"Exact shell text, up to 32 KiB UTF-8; newlines are preserved. Unix uses /bin/sh, Windows uses Windows PowerShell. No custom environment."},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Execution deadline after approval, separate from the 120-second review window."}}),
+            &["serverId","cwd","command"],
         ),
     ]
 }
@@ -102,9 +85,12 @@ mod tool_contract_tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_exposes_session_scripts_without_workspace_lifecycle() {
-        let tools = definitions(true);
+    fn tool_catalog_omits_project_scripts_and_workspace_lifecycle() {
+        let tools = definitions();
         for retired in [
+            "list_scripts",
+            "start_script",
+            "stop_script",
             "create_workspace",
             "list_workspaces",
             "rename_workspace",
@@ -114,12 +100,6 @@ mod tool_contract_tests {
             "stop_workspace_script",
         ] {
             assert!(!tools.iter().any(|tool| tool["name"] == retired));
-        }
-        for name in ["list_scripts", "start_script", "stop_script"] {
-            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-            let properties = &tool["inputSchema"]["properties"];
-            assert!(properties.get("agentId").is_some());
-            assert!(properties.get("workspaceId").is_none());
         }
     }
 }
@@ -137,31 +117,6 @@ pub(crate) async fn execute(
         bail!("Tool call cancelled before execution");
     }
     let result = match name {
-        "list_scripts" | "start_script" | "stop_script" => {
-            if input.get("workspaceId").is_some() {
-                return Err(super::input_error(
-                    "Use agentId to select the script directory",
-                ));
-            }
-            let id = input
-                .get("agentId")
-                .and_then(Value::as_str)
-                .or(caller)
-                .ok_or_else(|| {
-                    super::input_error("agentId is required outside an agent-scoped session")
-                })?;
-            let agent = caller_agent(app, id).await?;
-            let owner = required(&agent, "workspaceId")?;
-            match name {
-                "list_scripts" => json!({"scripts":app.terminals.script_list(owner).await?}),
-                "start_script" => {
-                    json!({"script":app.terminals.script_start(owner, required(&input,"scriptName")?).await?})
-                }
-                _ => {
-                    json!({"script":app.terminals.script_stop(owner, required(&input,"scriptName")?).await?})
-                }
-            }
-        }
         "list_terminals" => {
             let cwd = if flag(&input, "all", false) {
                 None
@@ -260,14 +215,14 @@ pub(crate) async fn execute(
     Ok(json!({"content":[],"structuredContent":result,"isError":false}))
 }
 
-struct TerminalFilter<'a> {
+pub(super) struct TerminalFilter<'a> {
     query: &'a str,
     context_lines: usize,
     match_limit: usize,
 }
 
 impl<'a> TerminalFilter<'a> {
-    fn parse(input: &'a Value) -> Result<Option<Self>> {
+    pub(super) fn parse(input: &'a Value) -> Result<Option<Self>> {
         let Some(query) = input.get("query") else {
             if input.get("contextLines").is_some() || input.get("matchLimit").is_some() {
                 return Err(super::input_error(
@@ -298,7 +253,7 @@ impl<'a> TerminalFilter<'a> {
         }))
     }
 
-    fn capture(
+    pub(super) fn capture(
         &self,
         terminal_id: &str,
         lines: Vec<String>,
@@ -472,11 +427,11 @@ fn flag(value: &Value, key: &str, default: bool) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn terminal_summary(terminal: &Value) -> Value {
+pub(super) fn terminal_summary(terminal: &Value) -> Value {
     json!({"id":terminal["id"],"name":terminal["name"],"cwd":terminal["cwd"]})
 }
 
-fn encode_key<'a>(original: &'a str, preamble: &str) -> std::borrow::Cow<'a, str> {
+pub(crate) fn encode_key<'a>(original: &'a str, preamble: &str) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
     // JavaScript's source token regex is not dot-all: multiline text is literal.
     if original.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
@@ -696,7 +651,7 @@ mod tests {
             }))
             .is_ok()
         );
-        let definition = definitions(false)
+        let definition = definitions()
             .into_iter()
             .find(|tool| tool["name"] == "capture_terminal")
             .unwrap();

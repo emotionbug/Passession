@@ -13,15 +13,11 @@ Single agent. Reads the situation you're in. Gives a judgment. You decide what t
 
 ## Prerequisites
 
-Read the **paseo** skill. Call `list_profiles` before choosing the advisor. Do not create the advisor until you have read the configured profiles and their `notes`.
+Read the **paseo** skill. Use the current provider's native subagent tools for a local advisor. If the user directs the work to a connected daemon, follow the skill's remote flow. Don't use the CLI or human/unbound tools to create a local advisor.
 
 ## Picking the advisor
 
-1. **User named a profile** (`--profile UI Work`) → select it by name.
-2. **Otherwise** choose the profile whose `notes` best fit the question. Match the actual work: design and approach, audit and review, or research and root-cause analysis.
-3. **Contrast helps.** When several profiles fit, prefer a different provider family from your own so the second opinion is genuinely fresh.
-
-Materialize the selected profile into `create_agent` as described by the **paseo** skill. If no profile fits, use Paseo's provider discovery fallback.
+Match the advisor to the work: design and approach, audit and review, or research and root-cause analysis. Prefer a contrasting perspective where the runtime supports it. For local work use the provider's supported subagent settings. For remote work, confirm the desired model with `list_remote_models` on the destination. If `--profile` is specified, use its settings only if already supplied or known and supported there; the injected tools cannot look up saved Paseo profiles. Say when the requested choice cannot be used.
 
 ## The briefing
 
@@ -56,8 +52,8 @@ Pass through any remaining arguments after the skill name as the skill's own inp
 
 ## Launch and synthesize
 
-Create the advisor agent via Paseo with a `[Advisor] <topic>` title and the briefing as the initial prompt. Wait for it to finish. Read its response. Synthesize for the user — the advisor's verdict + your recommendation.
+Start an advisor with the briefing and a descriptive title such as `[Advisor] <topic>` where supported. If the user asks to continue an existing remote advisor, send the briefing with `send_remote_agent_prompt` rather than creating a duplicate. Use the provider's native completion mechanism locally or await the remote finish notification. Synthesize the advisor's verdict and your recommendation.
 
 ## Persistent advisor
 
-If the user wants ongoing input ("keep this advisor for the next few decisions"), don't archive after the first reply. Send follow-ups when you need another take. Archive when the user says they're done, or when the topic shifts and a fresh context would serve better.
+If the user wants ongoing input ("keep this advisor for the next few decisions"), keep its native child handle or qualified remote `{serverId, agentId}`. Use the provider's follow-up control or `send_remote_agent_prompt` as appropriate; if native follow-ups aren't supported, say so.

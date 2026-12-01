@@ -195,6 +195,9 @@ impl HostsService {
         };
         let mut loaded = rows;
         for row in &mut loaded {
+            if reported_os(&row["os"]).is_none() {
+                row["os"] = Value::Null;
+            }
             if row["enabled"] == true {
                 Target::parse(field(row, "connection")?)?;
             }
@@ -246,7 +249,7 @@ impl HostsService {
     pub async fn list(&self) -> Result<Value> {
         let identity = self.identity()?;
         Ok(
-            json!({"self":{"serverId":identity["serverId"],"label":identity["label"]},"hosts":self.inner.rows.read().unwrap().iter().map(summary).collect::<Vec<_>>()}),
+            json!({"self":{"serverId":identity["serverId"],"label":identity["label"],"os":std::env::consts::OS},"hosts":self.inner.rows.read().unwrap().iter().map(summary).collect::<Vec<_>>()}),
         )
     }
     async fn persist(&self, rows: &[Value]) -> Result<()> {
@@ -395,7 +398,7 @@ impl HostsService {
                 "Remove a host before adding another (limit 128)"
             )
         );
-        let row = json!({"registrationId":format!("hst_{}",uuid::Uuid::new_v4()),"serverId":null,"connection":input["connection"],"label":input["label"],"metadata":input.get("metadata").cloned().unwrap_or(json!({})),"source":{"id":actor,"key":key},"enabled":true,"status":"connecting","targetDescription":target.description,"lastOnlineAt":null,"nextRetryAt":null,"error":null});
+        let row = json!({"registrationId":format!("hst_{}",uuid::Uuid::new_v4()),"serverId":null,"os":null,"connection":input["connection"],"label":input["label"],"metadata":input.get("metadata").cloned().unwrap_or(json!({})),"source":{"id":actor,"key":key},"enabled":true,"status":"connecting","targetDescription":target.description,"lastOnlineAt":null,"nextRetryAt":null,"error":null});
         rows.push(row.clone());
         self.persist(&rows).await?;
         *self.inner.rows.write().unwrap() = rows;
@@ -440,6 +443,7 @@ impl HostsService {
         }
         if patch["replaceIdentity"] == true {
             row["serverId"] = Value::Null;
+            row["os"] = Value::Null;
         }
         let restart = patch.get("connection").is_some()
             || patch.get("enabled").is_some()
@@ -726,6 +730,7 @@ impl HostsService {
             )
         );
         rows[i]["status"] = json!("online");
+        rows[i]["os"] = json!(reported_os(&info["os"]));
         rows[i]["lastOnlineAt"] =
             json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         rows[i]["error"] = Value::Null;
@@ -759,6 +764,16 @@ impl HostsService {
         Ok(())
     }
 }
+// Accept future OS identifiers without treating arbitrary greeting text as an OS.
+fn reported_os(value: &Value) -> Option<&str> {
+    value.as_str().filter(|os| {
+        let bytes = os.as_bytes();
+        (1..=32).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    })
+}
+
 fn summary(row: &Value) -> Value {
     let mut value = row.clone();
     if let Some(object) = value.as_object_mut() {

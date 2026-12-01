@@ -31,10 +31,11 @@ Both run on a cadence you set. To start an agent from an external event instead 
 
 ## Ways to create one
 
-- **In the app** — open the Schedules view and create one with agent settings, a cron cadence, a repo, and a prompt. This is the main way to create and manage schedules.
-- **[From chat](/docs/schedules-chat)** — ask the agent in a chat and it sets the schedule up for you.
-- **[From the CLI](/docs/schedules-cli)** — `paseo schedule create`, for headless boxes and scripts.
-- **[Over MCP](/docs/mcp)** — agents create and manage schedules programmatically.
+- **In the app** — open the Schedules view and choose agent settings, a cron cadence, a repo, and a prompt.
+- **[From the CLI](/docs/schedules-cli)** — use `paseo schedule create` for headless boxes and scripts.
+- **[Over owner MCP](/docs/mcp#schedules-and-heartbeats)** — create and manage new-agent schedules programmatically.
+
+In an agent chat, [ask for a heartbeat](/docs/schedules-chat) to continue that conversation. The agent-bound MCP tools cannot manage schedules that start new agents.
 
 ## Keep run sessions
 

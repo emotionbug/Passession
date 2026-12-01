@@ -14,38 +14,41 @@ You can also supervise tasks in the native app: [run parallel tasks in existing 
 
 ## What your agents can do
 
-- **Choose providers and models:** launch other agents using any provider and model configured on the host.
-- **Delegate and parallelize:** split research, implementation, and review between agents, including agents from different providers.
-- **Communicate with each other:** agents can [send prompts to other agents by ID](/docs/orchestration-workflows#send-a-prompt-to-another-agent) to ask questions, share findings, or request work.
-- **Coordinate ongoing work:** check progress, stop tasks, and collect results.
-- **Choose working directories:** launch [sessions in existing directories](/docs/workspaces) for independent changes.
-- **Work across machines:** use the [CLI](/docs/cli#connecting-to-a-remote-daemon) to launch and manage agents on another reachable Paseo host.
-- **Choose by specialty:** use [agent profiles](/docs/agent-profiles) and their notes to select settings for UI work, planning, or reviews.
-- **Create schedules:** run a prompt in a new agent at [specified times](/docs/schedules).
-- **Create heartbeats:** prompt the same agent periodically to [continue its task](/docs/orchestration-workflows#keep-an-agent-working-with-a-heartbeat).
+- **Delegate locally:** split research, implementation, and review with your current provider's native subagent tools, when available. The provider controls worker models, directories, and follow-ups.
+- **Work across daemons:** on a [connected daemon](/docs/orchestration-workflows#work-on-another-machine), reuse a session and its conversation, or start a fresh child with a provider, model, and directory available there.
+- **Coordinate ongoing work:** check progress, send follow-ups, and collect results using the controls for that worker.
+- **Create a heartbeat:** have an agent [prompt itself periodically](/docs/orchestration-workflows#keep-an-agent-working-with-a-heartbeat) to continue work in the same conversation.
 
 ## Get started
 
-Use built-in Paseo tools or the CLI. Both let an agent launch and coordinate workers.
+For local delegation, ask your agent to use its provider's native subagent tools. This does not
+require Paseo tool injection. If the provider does not support the requested workflow, you can
+start a separate local session in the app or CLI.
 
 ### Built-in Paseo tools (MCP)
 
-Enable Paseo tools so agents running inside Paseo can manage sessions and scripts on their host directly.
+Enable Paseo tools for work on connected daemons, managing configured scripts on the agent's host,
+and creating a heartbeat for the current conversation. Register a destination only for work on
+another daemon.
 
-1. Open **Settings → your host → Agents**.
-2. Turn on **Enable Paseo tools**. Tool injection is off by default.
-3. Start a new agent, or reload an existing agent so it receives the tools.
+1. [Register the destination daemon on the agent's daemon](/docs/cli#connected-hosts).
+2. Open **Settings → your host → Agents** on the agent's daemon and turn on **Enable Paseo tools**. Injection is off by default.
+3. Start a new agent or reload an existing one so it receives the tools.
 4. Ask:
 
-> Use Paseo to launch a second agent to review this branch. Have it report potential bugs without changing files, then summarize its findings.
+> On the connected build daemon, continue the existing parser review. If there isn't a suitable session, start a fresh child in /srv/checkouts/parser with codex/gpt-5.4, which is configured there.
 
-The worker appears in the **Subagents track** near the composer. Open it to follow the conversation. Your main agent receives a notification when the worker finishes, and you can keep talking while it works.
+See the [remote workflow](/docs/orchestration-workflows#work-on-another-machine) for how the agent
+selects a destination, reuses a session, or starts a child. A new child appears in the
+**Subagents track**. The caller gets finish and permission notices by default. Enabling tools does
+not authorize the remote work: the peer link and destination permissions must allow it.
 
 See the [MCP reference](/docs/mcp) for tool configuration and the full catalog. [Orchestration skills](/docs/skills) are optional reusable workflows.
 
 ### CLI
 
-Agents with shell access can also use the Paseo CLI. This route does not require enabling tool injection. With Paseo installed, a running host, and Codex configured:
+Use the CLI from your own terminal to launch and manage full Paseo sessions independently of tool
+injection. With Paseo installed, a running host, and Codex configured:
 
 ```bash
 paseo run --provider codex --no-wait \
@@ -53,7 +56,8 @@ paseo run --provider codex --no-wait \
 paseo ls -a
 ```
 
-The first command starts a worker in the shell's current directory and returns immediately; the second lists archived and background agents as well. When a Paseo agent runs the command, the worker becomes its subagent. From your own terminal, it starts a top-level session. No directory or branch is created.
+The first command starts a top-level session in the shell's current directory and returns immediately;
+the second lists archived and background sessions as well. No directory or branch is created.
 
 See the [CLI reference](/docs/cli) for follow-ups, output, directory selection, and remote hosts.
 
@@ -61,7 +65,7 @@ See the [CLI reference](/docs/cli) for follow-ups, output, directory selection, 
 
 Save a provider, model, thinking level, mode, and available feature settings as an **agent profile**, then select it in one click when creating an agent.
 
-Add **When to use** notes so an orchestrating agent can choose a profile for the task: UI work, planning, or independent review. [Create profiles and write delegation notes](/docs/agent-profiles).
+Add **When to use** notes to record what each profile is for: UI work, planning, or independent review. [Create agent profiles](/docs/agent-profiles).
 
 ## Go further
 

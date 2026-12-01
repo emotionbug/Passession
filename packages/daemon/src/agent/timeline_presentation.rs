@@ -125,6 +125,14 @@ fn paseo_display(name: &str, input: &Value, target: Option<&Value>) -> (String, 
         "get_agent_status" => ("Check agent", &["agentId"]),
         "get_agent_activity" => ("Read agent activity", &["agentId"]),
         "list_agents" => ("List agents", &[]),
+        "list_connected_daemons" => ("List connected daemons", &[]),
+        "create_remote_agent" => ("Create remote agent", &["title", "initialPrompt"]),
+        "send_remote_agent_prompt" => ("Send message to remote agent", &["prompt"]),
+        "get_remote_agent_status" => ("Check remote agent", &["agentId"]),
+        "get_remote_agent_activity" => ("Read remote agent activity", &["agentId"]),
+        "list_remote_agents" => ("List remote agents", &["serverId"]),
+        "list_remote_models" => ("List remote models", &["serverId"]),
+        "run_remote_command" => ("Run remote command", &["serverId"]),
         "update_agent" => ("Update agent", &["name", "agentId"]),
         "set_agent_mode" => ("Set agent mode", &["modeId"]),
         "cancel_agent" => ("Cancel agent", &["agentId"]),
@@ -140,11 +148,11 @@ fn paseo_display(name: &str, input: &Value, target: Option<&Value>) -> (String, 
         "list_scripts" | "list_workspace_scripts" => ("List scripts", &[]),
         "start_script" | "start_workspace_script" => ("Start script", &["scriptName"]),
         "stop_script" | "stop_workspace_script" => ("Stop script", &["scriptName"]),
-        "create_terminal" => ("Create terminal", &["name", "command"]),
-        "list_terminals" => ("List terminals", &[]),
-        "capture_terminal" => ("Read terminal", &["terminalId"]),
-        "send_terminal_keys" => ("Send keys", &["keys"]),
-        "kill_terminal" => ("Kill terminal", &["terminalId"]),
+        "create_terminal" => ("Create terminal", &["serverId", "name", "command"]),
+        "list_terminals" => ("List terminals", &["serverId"]),
+        "capture_terminal" => ("Read terminal", &["serverId", "terminalId"]),
+        "send_terminal_keys" => ("Send keys", &["serverId", "keys"]),
+        "kill_terminal" => ("Kill terminal", &["serverId", "terminalId"]),
         "create_schedule" => ("Create schedule", &["name", "cron"]),
         "create_heartbeat" => ("Create heartbeat", &["name", "cron"]),
         "update_schedule" => ("Update schedule", &["name", "id"]),
@@ -293,4 +301,63 @@ pub fn tool_display(item: &Value) -> Value {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_discovery_and_command_rows_show_daemon_not_script() {
+        let input = json!({
+            "serverId":"srv_builder",
+            "cwd":"/project",
+            "query":"codex",
+            "command":"printf hello\nprintf world",
+        });
+        for (name, title) in [
+            ("mcp__paseo__list_remote_models", "List remote models"),
+            ("paseo.run_remote_command", "Run remote command"),
+        ] {
+            let item = json!({"name":name,"detail":{"type":"unknown","input":input}});
+            assert_eq!(
+                tool_display(&item),
+                json!({"displayName":title,"summary":"srv_builder"}),
+            );
+        }
+        let missing_server = json!({
+            "name":"paseo.run_remote_command",
+            "detail":{"type":"unknown","input":{"command":input["command"]}},
+        });
+        assert_eq!(
+            tool_display(&missing_server),
+            json!({"displayName":"Run remote command"}),
+        );
+    }
+
+    #[test]
+    fn terminal_rows_prefer_daemon_and_keep_local_context() {
+        for (name, title, local_context) in [
+            ("create_terminal", "Create terminal", Some("local shell")),
+            ("list_terminals", "List terminals", None),
+            ("capture_terminal", "Read terminal", Some("term_1")),
+            ("send_terminal_keys", "Send keys", Some("C-c")),
+            ("kill_terminal", "Kill terminal", Some("term_1")),
+        ] {
+            let mut item = json!({
+                "name":format!("mcp__paseo__{name}"),
+                "detail":{"type":"unknown","input":{
+                    "name":"local shell","terminalId":"term_1","keys":"C-c",
+                }},
+            });
+            let local = tool_display(&item);
+            assert_eq!(local["displayName"], title);
+            assert_eq!(local.get("summary").and_then(Value::as_str), local_context);
+            item["detail"]["input"]["serverId"] = json!("srv_builder");
+            assert_eq!(
+                tool_display(&item),
+                json!({"displayName":title,"summary":"srv_builder"}),
+            );
+        }
+    }
 }

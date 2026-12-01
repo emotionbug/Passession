@@ -60,7 +60,7 @@ async fn run_log(client: &DaemonClient, agent_id: &str) -> Result<()> {
 
 Capture is a point-in-time snapshot, not a wait for process exit. To wait for exit/output use `Arc<DaemonClient>::observe_terminal`, receive `TerminalEvent`, and release its subscription; see [reference](reference.md#terminals-and-files). Pass the session's internal `workspaceId` to disambiguate owners sharing a directory. `list_terminals` accepts the same context. Input is available through `TerminalStream::input`; command arguments are separate from the executable. Never interpolate untrusted text into shell commands.
 
-The native app opens interactive shells as **Terminal** tabs and shows script output as read-only logs. Start configured scripts explicitly; see [project scripts](../worktrees.md#scripts-and-services). Public MCP script tools use `agentId`; retained SDK script methods use `workspaceId` from the session snapshot.
+The native app opens interactive shells as **Terminal** tabs and shows script output as read-only logs. Start configured scripts explicitly; see [project scripts](../worktrees.md#scripts-and-services). SDK script methods use `workspaceId` from the session snapshot.
 
 ## Observe and archive sessions
 

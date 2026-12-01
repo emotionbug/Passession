@@ -1,4 +1,6 @@
 pub mod hooks;
+mod peer_command;
+mod peer_review;
 mod runtime;
 mod screen;
 pub(crate) mod scripts;
@@ -29,6 +31,7 @@ use tokio::sync::broadcast;
 struct TerminalTable {
     values: HashMap<String, Arc<Terminal>>,
     workspaces: HashMap<String, HashSet<String>>,
+    read_only: HashSet<String>,
 }
 impl std::ops::Deref for TerminalTable {
     type Target = HashMap<String, Arc<Terminal>>;
@@ -46,6 +49,7 @@ impl TerminalTable {
         self.values.insert(id, terminal);
     }
     fn remove(&mut self, id: &str) {
+        self.read_only.remove(id);
         if let Some(terminal) = self.values.remove(id)
             && let Some(ids) = self.workspaces.get_mut(&terminal.workspace_id)
         {
@@ -69,6 +73,7 @@ impl TerminalTable {
     fn clear(&mut self) {
         self.values.clear();
         self.workspaces.clear();
+        self.read_only.clear();
     }
 }
 
@@ -79,6 +84,7 @@ pub struct TerminalService {
     changed: broadcast::Sender<()>,
     streams: Arc<Mutex<HashMap<(String, u8), streams::Registration>>>,
     source_cleanup: Mutex<std::collections::HashSet<String>>,
+    peer_reviews: peer_review::Queue,
     pub(crate) scripts: scripts::Scripts,
     shutting_down: std::sync::atomic::AtomicBool,
 }
@@ -92,6 +98,7 @@ impl TerminalService {
             changed,
             streams: Arc::new(Mutex::new(HashMap::new())),
             source_cleanup: Mutex::new(std::collections::HashSet::new()),
+            peer_reviews: peer_review::Queue::default(),
             scripts: scripts::Scripts::new(app),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
@@ -141,8 +148,16 @@ impl TerminalService {
     // Interactive terminals retain their existing remove-on-exit behavior.
     async fn create_with_exit_retention(
         &self,
+        options: CreateTerminal,
+        retain_on_exit: bool,
+    ) -> Result<Arc<Terminal>> {
+        self.create_terminal(options, retain_on_exit, None).await
+    }
+    async fn create_terminal(
+        &self,
         mut options: CreateTerminal,
         retain_on_exit: bool,
+        reviewed: Option<&RequestContext>,
     ) -> Result<Arc<Terminal>> {
         if self
             .shutting_down
@@ -215,6 +230,15 @@ impl TerminalService {
         let mut random = [0u8; 32];
         rand::rng().fill_bytes(&mut random);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
+        if let Some(context) = reviewed {
+            let root = required(&workspace, "cwd")?;
+            let root = tokio::fs::canonicalize(root).await?;
+            options.cwd = peer_review::canonical_cwd(&options.cwd).await?;
+            if !options.cwd.starts_with(&root) {
+                bail!("Terminal cwd is no longer inside the destination workspace");
+            }
+            self.ensure_peer_perform(context)?;
+        }
         let terminal = Terminal::spawn(options, token, self.changed.clone()).await?;
         let admitted = {
             let mut terminals = self.terminals.write().unwrap();
@@ -225,6 +249,9 @@ impl TerminalService {
                 false
             } else {
                 terminals.insert(terminal.id.clone(), terminal.clone());
+                if retain_on_exit {
+                    terminals.read_only.insert(terminal.id.clone());
+                }
                 true
             }
         };
@@ -544,6 +571,9 @@ impl TerminalService {
         }
         let kind = message["type"].as_str().unwrap_or("");
         match kind {
+            "terminal.peer.perform.request" | "terminal.peer.review.request" => {
+                self.handle_peer_review(context).await?;
+            }
             "client_heartbeat" => {
                 if message["appVisible"].as_bool() == Some(true)
                     && let Some(id) = message["focusedTerminalId"]
@@ -573,7 +603,7 @@ impl TerminalService {
                     .await?;
             }
             "create_terminal_request" => {
-                let result = self.create_request(message).await;
+                let result = self.create_request(message, None).await;
                 let payload = match result {
                     Ok(terminal) => {
                         json!({"terminal":terminal.info(),"error":null,"requestId":message["requestId"]})
@@ -656,7 +686,11 @@ impl TerminalService {
         }
         Ok(true)
     }
-    async fn create_request(&self, message: &Value) -> Result<Arc<Terminal>> {
+    async fn create_request(
+        &self,
+        message: &Value,
+        reviewed: Option<&RequestContext>,
+    ) -> Result<Arc<Terminal>> {
         if let Some(id) = message["agentId"].as_str() {
             bail!("Agent-backed terminals are no longer supported for agent {id}");
         }
@@ -671,6 +705,11 @@ impl TerminalService {
             // `resolveLegacyTerminalWorkspaceId`: the first exact match, else the
             // first workspace at the deepest owning root.
             let mut owner: Option<(usize, String)> = None;
+            let reviewed_cwd = if reviewed.is_some() {
+                Some(peer_review::canonical_cwd(&cwd).await?)
+            } else {
+                None
+            };
             for workspace in app.projects.list_workspaces().await? {
                 if !workspace["archivedAt"].is_null() {
                     continue;
@@ -680,7 +719,17 @@ impl TerminalService {
                 else {
                     continue;
                 };
-                if cwd.starts_with(root)
+                let canonical_root;
+                let (target, root) = if let Some(target) = &reviewed_cwd {
+                    canonical_root = match tokio::fs::canonicalize(root).await {
+                        Ok(root) => root,
+                        Err(_) => continue,
+                    };
+                    (target.as_path(), canonical_root.as_os_str())
+                } else {
+                    (cwd.as_path(), std::ffi::OsStr::new(root))
+                };
+                if target.starts_with(root)
                     && owner
                         .as_ref()
                         .is_none_or(|(length, _)| root.len() > *length)
@@ -697,28 +746,32 @@ impl TerminalService {
         } else {
             (24, 80)
         };
-        self.create(CreateTerminal {
-            cwd,
-            workspace_id,
-            name: message["name"].as_str().map(str::to_owned),
-            command: message["command"].as_str().map(str::to_owned),
-            args: message["args"]
-                .as_array()
-                .map(|args| {
-                    args.iter()
-                        .map(|arg| {
-                            arg.as_str()
-                                .map(str::to_owned)
-                                .ok_or_else(|| anyhow!("Invalid terminal argument"))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default(),
-            env: BTreeMap::new(),
-            rows,
-            cols,
-        })
+        self.create_terminal(
+            CreateTerminal {
+                cwd,
+                workspace_id,
+                name: message["name"].as_str().map(str::to_owned),
+                command: message["command"].as_str().map(str::to_owned),
+                args: message["args"]
+                    .as_array()
+                    .map(|args| {
+                        args.iter()
+                            .map(|arg| {
+                                arg.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| anyhow!("Invalid terminal argument"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
+                env: BTreeMap::new(),
+                rows,
+                cols,
+            },
+            false,
+            reviewed,
+        )
         .await
     }
     async fn apply_input(
@@ -794,6 +847,7 @@ impl TerminalService {
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        self.peer_reviews.close();
         let mut error = self.scripts.shutdown().await.err();
         let terminals: Vec<_> = self.terminals.read().unwrap().values().cloned().collect();
         for terminal in terminals {

@@ -887,6 +887,179 @@ fn selected_commit_rpc_validates_session_and_websocket_boundaries() {
 }
 
 #[test]
+fn peer_terminal_requests_preserve_exact_actions_and_require_explicit_reviews() {
+    let actions = [
+        json!({"kind":"create_terminal","cwd":"/work/a\nb","name":"dev"}),
+        json!({"kind":"send_terminal_keys","terminalId":"t","keys":"echo hi\r","literal":true}),
+        json!({"kind":"send_terminal_keys","terminalId":"t","keys":" "}),
+        json!({"kind":"kill_terminal","terminalId":"t"}),
+        json!({"kind":"run_command","cwd":"/work","command":"printf '%s\\n' a\nprintf b\n"}),
+        json!({"kind":"run_command","cwd":"/work","command":"true","timeoutSeconds":120}),
+    ];
+    for action in actions {
+        let message = json!({"type":"terminal.peer.perform.request","requestId":"r","action":action,"extension":42});
+        assert_update_roundtrip(&message, Direction::Inbound, Some("r"));
+        assert_update_rejected(&message, Direction::Outbound);
+    }
+    for action in [
+        Value::Null,
+        json!({"kind":"run_command","cwd":"/work"}),
+        json!({"kind":"run_command","cwd":"/work","command":"\n \t"}),
+        json!({"kind":"run_command","cwd":"/work","command":"x".repeat(32769)}),
+        json!({"kind":"run_command","cwd":"/work","command":"true","timeoutSeconds":121}),
+        json!({"kind":"run_command","cwd":"/work","command":"true","timeoutSeconds":1.5}),
+        json!({"kind":"run_command","cwd":"/work","command":"true","timeoutSeconds":0}),
+        json!({"kind":"run_command","cwd":"/work","command":"true","timeoutSeconds":null}),
+        json!({"kind":"create_terminal","cwd":" "}),
+        json!({"kind":"create_terminal","cwd":"x".repeat(4097)}),
+        json!({"kind":"create_terminal","cwd":"/work","name":null}),
+        json!({"kind":"send_terminal_keys","terminalId":"t","keys":""}),
+        json!({"kind":"send_terminal_keys","terminalId":"t","keys":"x".repeat(16385)}),
+        json!({"kind":"send_terminal_keys","terminalId":"t","keys":["Enter"]}),
+        json!({"kind":"kill_terminal","terminalId":"t","keys":"Enter"}),
+        json!({"kind":"kill_terminal","terminalId":"t","additionalAction":{}}),
+    ] {
+        assert_update_rejected(
+            &json!({"type":"terminal.peer.perform.request","requestId":"r","action":action}),
+            Direction::Inbound,
+        );
+    }
+    for request in [
+        json!({"type":"terminal.peer.review.request","requestId":"r"}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":"pending","decision":"approve"}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":"pending","decision":"deny"}),
+    ] {
+        assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+    }
+    for request in [
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":"pending"}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","decision":"approve"}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":"pending","decision":"yes"}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":null,"decision":null}),
+        json!({"type":"terminal.peer.review.request","requestId":"r","id":"","decision":"deny"}),
+        json!({"type":"terminal.peer.review.request","requestId":"x".repeat(129)}),
+        json!({"type":"terminal.peer.review.request","requestId":"\n"}),
+        json!({"type":"terminal.peer.review.request"}),
+    ] {
+        assert_update_rejected(&request, Direction::Inbound);
+    }
+}
+
+#[test]
+fn peer_terminal_responses_require_exact_outcome_and_review_result_shapes() {
+    const PERFORM: &str = "terminal.peer.perform.response";
+    const REVIEW: &str = "terminal.peer.review.response";
+    let action = json!({"kind":"run_command","cwd":"/work","command":"printf hi\nprintf there"});
+    let entry = json!({"id":"pending","source":"peer","action":action});
+    for (kind, result, error) in [
+        (PERFORM, json!({"exitCode":0,"stdout":"hi\n"}), Value::Null),
+        (PERFORM, Value::Null, json!("Denied by destination operator")),
+        (REVIEW, json!({"pending":[entry.clone()]}), Value::Null),
+        (REVIEW, json!({"pending":[]}), Value::Null),
+        (REVIEW, json!({"accepted":true}), Value::Null),
+        (REVIEW, Value::Null, json!("Review expired")),
+    ] {
+        let message = json!({"type":kind,"payload":{"requestId":"r","result":result,"error":error}});
+        assert_update_roundtrip(&message, Direction::Outbound, Some("r"));
+        assert_update_rejected(&message, Direction::Inbound);
+    }
+    for kind in [PERFORM, REVIEW] {
+        for payload in [
+            json!({"requestId":"r","result":{},"error":"Both present"}),
+            json!({"requestId":"r","result":null,"error":null}),
+            json!({"requestId":"r","result":null,"error":""}),
+            json!({"requestId":"r","result":null,"error":{"message":"Wrong type"}}),
+            json!({"requestId":"r","result":null}),
+            json!({"requestId":"r","error":"No result field"}),
+            json!({"result":null,"error":"No request ID"}),
+        ] {
+            assert_update_rejected(&json!({"type":kind,"payload":payload}), Direction::Outbound);
+        }
+    }
+    for result in [
+        json!({}),
+        json!({"accepted":false}),
+        json!({"accepted":true,"pending":[]}),
+        json!({"pending":[{"id":"pending","source":"peer"}]}),
+        json!({"pending":[{"id":"pending","action":action}]}),
+        json!({"pending":[{"id":"pending","source":"peer","action":{"kind":"run_command","cwd":"/work","command":"true","unreviewed":true}}]}),
+        json!({"pending":vec![entry; 33]}),
+    ] {
+        assert_update_rejected(
+            &json!({"type":REVIEW,"payload":{"requestId":"r","result":result,"error":null}}),
+            Direction::Outbound,
+        );
+    }
+}
+
+#[test]
+fn peer_terminal_review_capability_is_optional_and_legacy_terminal_rpcs_still_validate() {
+    for features in [json!({"workspaceTerminals":true}), json!({"workspaceTerminals":true,"peerTerminalReview":true})] {
+        assert_update_roundtrip(
+            &json!({"type":"status","payload":{"status":"server_info","features":features}}),
+            Direction::Outbound,
+            None,
+        );
+    }
+    for request in [
+        json!({"type":"list_terminals_request","requestId":"r"}),
+        json!({"type":"capture_terminal_request","requestId":"r","terminalId":"t"}),
+        json!({"type":"create_terminal_request","requestId":"r","cwd":"/work"}),
+        json!({"type":"kill_terminal_request","requestId":"r","terminalId":"t"}),
+    ] {
+        assert_update_roundtrip(&request, Direction::Inbound, Some("r"));
+    }
+}
+
+#[test]
+fn reported_host_os_is_optional_and_scoped_to_host_identity() {
+    let server_info = json!({"type":"status","payload":{"status":"server_info","serverId":"self"}});
+    let row = json!({
+        "registrationId":"saved","serverId":"peer","label":"Peer",
+        "source":{"id":"peer","key":"key"},"metadata":{},"enabled":true,
+        "status":"online","targetDescription":"peer","lastOnlineAt":null,
+        "nextRetryAt":null,"error":null
+    });
+    let directory = json!({"self":{"serverId":"self","label":"Here"},"hosts":[row]});
+    let list = json!({"type":"hosts.list.response","payload":{"requestId":"r","directory":directory}});
+    let changed = json!({"type":"hosts.changed","payload":{"subscriptionId":"s","directory":directory}});
+    let add = json!({"type":"hosts.add.response","payload":{"requestId":"r","host":row}});
+    let update = json!({"type":"hosts.update.response","payload":{"requestId":"r","host":row}});
+    let cases = [
+        (&server_info, "/payload", None, false),
+        (&list, "/payload/directory/self", Some("r"), false),
+        (&changed, "/payload/directory/self", None, false),
+        (&list, "/payload/directory/hosts/0", Some("r"), true),
+        (&changed, "/payload/directory/hosts/0", None, true),
+        (&add, "/payload/host", Some("r"), true),
+        (&update, "/payload/host", Some("r"), true),
+    ];
+    for (legacy, path, request_id, nullable) in cases {
+        assert_update_roundtrip(legacy, Direction::Outbound, request_id);
+        let mut message = legacy.clone();
+        for os in ["linux", "macos", "windows", "new_os-2"] {
+            message.pointer_mut(path).unwrap()["os"] = json!(os);
+            assert_update_roundtrip(&message, Direction::Outbound, request_id);
+        }
+        message.pointer_mut(path).unwrap()["os"] = Value::Null;
+        if nullable {
+            assert_update_roundtrip(&message, Direction::Outbound, request_id);
+        } else {
+            assert_update_rejected(&message, Direction::Outbound);
+        }
+        for bad in [
+            json!(""), json!("Windows"), json!(" linux"), json!("1linux"), json!("a/b"),
+            json!("linux\n"), json!("a".repeat(33)), json!(false),
+        ] {
+            message.pointer_mut(path).unwrap()["os"] = bad;
+            assert_update_rejected(&message, Direction::Outbound);
+        }
+    }
+    let unrelated_extension = json!({"type":"status","payload":{"status":"future","os":{"retained":true}}});
+    assert_update_roundtrip(&unrelated_extension, Direction::Outbound, None);
+}
+
+#[test]
 fn retired_worktree_requests_and_refusals_remain_wire_compatible() {
     let request = json!({
         "type":"create_paseo_worktree_request","requestId":"old-client",

@@ -83,7 +83,13 @@ split-brain session.
 
 ## Relationships
 
-Agents can launch other agents via the agent-scoped `create_agent` MCP tool. Agent-scoped creation is always asynchronous and stamps `paseo.parent-agent-id`, pointing back at the caller. Omit `cwd` to use the caller's directory, or pass another existing host-side directory. Top-level MCP callers must provide `cwd`. Directory selection never changes parentage.
+For local delegation, agents use their provider's native subagent tools. To launch a managed child
+on a [connected daemon](connected-hosts.md#delegating-agents), an agent uses `create_remote_agent`
+with an explicit non-local `serverId`, destination `cwd`, and `provider/model` from the destination
+catalog. Creation is asynchronous and stamps `paseo.parent-agent-id` and
+`paseo.parent-server-id` to qualify the parent.
+Directory selection never changes parentage. Human/unbound MCP clients still use `create_agent`
+with an explicit `cwd`.
 
 - **Subagents** — exist as part of the creating agent's work, appear in that agent's subagent track, and are archived with it.
 - **Detached agents** — stand on their own after an explicit detach transition, do not appear in the former parent's subagent track, and are not archived with it.
@@ -106,7 +112,9 @@ Paseo does not create or remove worktrees, run worktree setup/teardown hooks, or
 
 Users can detach an existing subagent from the subagents track. Detach is a manual lifecycle gesture, not an agent-facing MCP tool. It removes parent and open-tab lifecycle labels without stopping, archiving, moving or restarting the agent. Its `cwd`, internal `workspaceId` and history remain unchanged; it then behaves like a root agent for tab close and future parent archive.
 
-`notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups because most delegated work needs to report back to the creating agent. Set it to `false` for explicit reporting or no completion callback.
+`notifyOnFinish` defaults to `true` for `create_remote_agent` and `send_remote_agent_prompt`.
+Set it to `false` for explicit reporting or no completion callback. Provider-native children
+report through their provider's own completion mechanisms.
 
 Agent-originated messages and automatic notifications share a recipient-daemon delivery module.
 A queued receipt waits only for durable pending-receipt storage and enqueue, not provider dispatch
@@ -161,7 +169,9 @@ notification. Clean shutdown can also flush an already queued callback while ret
 so that callback can repeat after restart. This is an at-least-once wakeup, without turn attribution or exactly-once delivery.
 
 Permission requests are notification checkpoints, not the end of that subscription. The caller is notified again after a permission response when the child finishes, errors, or requests another permission.
-The permission notification includes the normalized request plus the child and request IDs, so the caller can inspect it and respond without fetching agent status.
+The permission notification includes the normalized request plus the child and request IDs. Local
+permission tools address the calling daemon; for a remote request, use an authorized client on
+the destination to respond.
 A watched child that closes before its finish event also notifies the caller so delegated work cannot disappear silently during archive or daemon-owned cleanup.
 
 A plan approval may require a provider mode change before the approval can be sent. Keep the
@@ -169,7 +179,8 @@ permission pending if that prerequisite fails, so the user can retry or deny the
 
 ## Provider-owned child agents
 
-Provider-owned children are separate from managed agents created through `create_agent`.
+Provider-owned children are separate from managed Paseo agents, including those created through
+`create_remote_agent`.
 OMP reports them through `subagent_lifecycle`, `subagent_progress`, and `subagent_event`; Paseo stores
 their descriptors and timelines under the managed parent rather than creating another managed agent.
 Opening a child reads its transcript. It does not grant independent prompt, archive, or detach control.

@@ -12,7 +12,7 @@ The Rust Paseo CLI manages agents and daemon operations from your terminal. Thes
 
 Bare `paseo` opens CLI chat. Use `paseo onboard` for explicit setup, `paseo daemon start` to start a detached daemon, and `paseo daemon status` to see its state. The default home remains `~/.paseo`.
 
-> **Agent orchestration:** You can tell coding agents to use the Paseo CLI to spawn and manage other agents. Paseo recognizes the calling agent, so CLI-created workers get the same directory and parent defaults as MCP-created workers.
+> **Agent orchestration:** Local delegation uses the provider's native subagent tools. For an agent working across connected daemons, see the [remote workflow](/docs/orchestration-workflows#work-on-another-machine). The CLI remains available for direct session management and scripting.
 
 ## Quick reference
 
@@ -68,8 +68,9 @@ A completed query exits with status `0`, including when individual reports are u
 
 ## Connected hosts
 
-`--host` selects the daemon whose saved connections you manage. Registrations use their
-`registrationId`, not their label.
+`--host` selects the daemon whose peer registrations you manage. It does not change the app's
+saved connections or enroll a daemon with Hub. Manage a registration by `registrationId`; agents
+select the destination by its learned `serverId` through `list_connected_daemons`.
 
 ```sh
 paseo --host localhost:6767 host add 'ssh://deploy@build-box' --label build-box --meta team=infra
@@ -174,6 +175,20 @@ paseo terminal kill <terminal-id>
 `--agent <id>` selects the session's directory owner. Without it, creation uses `--cwd` or the current directory. `ls --all` lists every terminal on the host and cannot be combined with agent or directory filters.
 
 Use `--json` for structured output and the global `--host` option to target another daemon. Results retain internal `workspaceId` ownership fields for protocol compatibility; select sessions and directories rather than managing those IDs.
+
+### Review a request from a connected daemon
+
+Run these commands as the owner, connected directly to the **destination** daemon. Do not use a
+connected-host route to review. List pending terminal or command requests with:
+
+```bash
+paseo terminal review
+```
+
+Open one request with `paseo terminal review <id>` in a real TTY. Read the exact operation, target,
+and arguments, then answer yes or no. Approval applies only to that request. A pending request
+expires after 120 seconds. The requesting agent or MCP client cannot approve it for you. See
+[MCP terminal tools](/docs/mcp#terminals) for what requires review.
 
 ## Scripts
 
@@ -575,16 +590,13 @@ You can also set it once via `PASEO_HOST` instead of passing `--host` on every c
 
 ## Multi-agent workflows
 
-The CLI is designed to be used by agents themselves. You can instruct an agent to spawn sub-agents for parallel work:
+For automation from your own shell, launch a full session and keep its ID for follow-ups:
 
 ```bash
-# Agent A spawns Agent B and waits for it
 agent_id=$(paseo run --no-wait --quiet --title api-agent "implement the API")
 paseo wait "$agent_id"
 paseo logs "$agent_id" --tail 5
 ```
-
-Because Agent A's ID is present in the environment, Agent B is created as its subagent. It inherits the caller's directory unless `--cwd` is specified.
 
 Simple implement + verify loop:
 
@@ -601,7 +613,7 @@ while true; do
 done
 ```
 
-This pattern enables hierarchical task decomposition, a lead agent can break down work, delegate to specialists, and synthesize results.
+To delegate from a running agent instead, use [provider-native subagents or connected-daemon tools](/docs/orchestration).
 
 ## Output formats
 

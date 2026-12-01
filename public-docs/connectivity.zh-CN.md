@@ -10,7 +10,7 @@ nav: 连接
 
 在 daemon 主机使用 `paseo onboard` 显式设置，然后运行 `paseo daemon start` 和 `paseo daemon status`。直接运行 `paseo` 打开聊天。普通运行端口为 `6767`；仓库开发默认使用 `.dev/paseo-home` 和 `6768`。此次原生迁移尚未发布，本地构建说明见[更新](/docs/updates)。
 
-这里说的是客户端到 daemon 的传输。如果你要找的是由 GitHub、Slack 和 Discord 事件启动 Agent 的服务，那是 [Hub](/docs/hub)。
+应用保存的连接用于让客户端访问 daemon，不会为[跨 daemon 委派](/docs/cli#connected-hosts)注册对等连接。通过 GitHub、Slack 和 Discord 事件启动 Agent 的 [Hub](/docs/hub) 是另一项独立的服务。
 
 - [SSH](#ssh)
 - [Paseo 中继](#paseo-relay)

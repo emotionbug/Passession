@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fmt, io,
     path::PathBuf,
-    process::ExitStatus,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -166,11 +166,17 @@ pub struct ManagedProcess {
     stderr: Arc<StdMutex<Tail>>,
 }
 
+enum Pipes {
+    Provider,
+    CallerStderr,
+    Noninteractive,
+}
+
 impl ManagedProcess {
     /// On Linux, after [`enable_service_scopes`], the process runs in its own
     /// transient systemd scope.
     pub async fn spawn(spec: CommandSpec) -> Result<(Arc<Self>, ChildStdout)> {
-        let (process, stdout, _) = Self::spawn_inner(spec, false, true)?;
+        let (process, stdout, _) = Self::spawn_inner(spec, Pipes::Provider, true)?;
         Ok((process, stdout))
     }
 
@@ -180,13 +186,24 @@ impl ManagedProcess {
     pub async fn spawn_with_stderr(
         spec: CommandSpec,
     ) -> Result<(Arc<Self>, ChildStdout, ChildStderr)> {
-        let (process, stdout, stderr) = Self::spawn_inner(spec, true, true)?;
+        let (process, stdout, stderr) = Self::spawn_inner(spec, Pipes::CallerStderr, true)?;
+        Ok((process, stdout, stderr.expect("caller-owned stderr")))
+    }
+
+    /// Spawn a noninteractive command with an OS null stdin device.
+    /// The caller is responsible for applying its deadline.
+    /// The caller owns both output pipes and must drain them concurrently. As
+    /// in `run`, a short command does not get a separate systemd scope.
+    pub async fn spawn_with_null_stdin(
+        spec: CommandSpec,
+    ) -> Result<(Arc<Self>, ChildStdout, ChildStderr)> {
+        let (process, stdout, stderr) = Self::spawn_inner(spec, Pipes::Noninteractive, false)?;
         Ok((process, stdout, stderr.expect("caller-owned stderr")))
     }
 
     fn spawn_inner(
         spec: CommandSpec,
-        caller_stderr: bool,
+        pipes: Pipes,
         isolated: bool,
     ) -> Result<(Arc<Self>, ChildStdout, Option<ChildStderr>)> {
         // Require a runtime before creating a child and registering its owner.
@@ -200,14 +217,16 @@ impl ManagedProcess {
         let spec = isolated.then(|| scoped(&spec)).flatten().unwrap_or(spec);
         #[cfg(not(target_os = "linux"))]
         let _ = isolated;
-        let command = platform::command(&spec)?;
+        let mut command = platform::command(&spec)?;
+        if matches!(pipes, Pipes::Noninteractive) {
+            command.stdin(Stdio::null());
+        }
         let mut owner = platform::Owner::spawn(command).context("failed to spawn subprocess")?;
         let id = owner.id();
-        let stdin = owner
-            .child
-            .stdin
-            .take()
-            .context("subprocess stdin pipe missing")?;
+        let stdin = owner.child.stdin.take();
+        if stdin.is_none() && !matches!(pipes, Pipes::Noninteractive) {
+            bail!("subprocess stdin pipe missing");
+        }
         let stdout = owner
             .child
             .stdout
@@ -225,14 +244,14 @@ impl ManagedProcess {
         };
         let (finished, completion) = watch::channel(None);
         let tail = Arc::new(StdMutex::new(Tail::new(STDERR_LIMIT)));
-        let (reader, caller_pipe) = if caller_stderr {
-            (None, Some(stderr))
-        } else {
+        let (reader, caller_pipe) = if matches!(pipes, Pipes::Provider) {
             (Some(stderr), None)
+        } else {
+            (None, Some(stderr))
         };
         let process = Arc::new(Self {
             id,
-            stdin: Mutex::new(Some(stdin)),
+            stdin: Mutex::new(stdin),
             json_frame: Mutex::new(Vec::new()),
             control: control.clone(),
             completion,
@@ -720,7 +739,7 @@ pub async fn run(
     }
     // Bounded commands stay in the caller's cgroup: a scope per short command
     // would only add a service-manager round trip.
-    let (process, mut stdout, _) = ManagedProcess::spawn_inner(spec, false, false)?;
+    let (process, mut stdout, _) = ManagedProcess::spawn_inner(spec, Pipes::Provider, false)?;
     let operation = async {
         process.close_stdin().await?;
         let read = async {

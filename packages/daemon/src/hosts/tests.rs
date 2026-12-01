@@ -22,6 +22,7 @@ async fn registration_deduplicates_intent_and_preserves_ownership() {
     let same=service.add(&json!({"metadata":{"a":"first","z":"last"},"sourceKey":"device","connection":"127.0.0.1:6767"}),"owner-a").await.unwrap();
     assert_eq!(first["registrationId"], same["registrationId"]);
     assert!(first.get("connection").is_none());
+    assert_eq!(first.get("os"), Some(&Value::Null));
     let conflict = service
         .add(
             &json!({"connection":"127.0.0.1:6768","sourceKey":"device"}),
@@ -96,12 +97,14 @@ async fn updates_retain_unknown_fields_and_identity_until_explicit_replacement()
         let mut rows = service.inner.rows.write().unwrap();
         rows[0]["futureGrant"] = json!({"ceiling":["workspace.read"]});
         rows[0]["serverId"] = json!("srv_pinned");
+        rows[0]["os"] = json!("windows");
     }
     let changed = service
         .update(id, &json!({"connection":"127.0.0.1:6768"}), "owner", false)
         .await
         .unwrap();
     assert_eq!(changed["serverId"], "srv_pinned");
+    assert_eq!(changed["os"], "windows");
     assert_eq!(
         changed["futureGrant"],
         json!({"ceiling":["workspace.read"]})
@@ -122,6 +125,7 @@ async fn updates_retain_unknown_fields_and_identity_until_explicit_replacement()
         .await
         .unwrap();
     assert!(replaced["serverId"].is_null());
+    assert_eq!(replaced.get("os"), Some(&Value::Null));
     let saved: Value = serde_json::from_slice(
         &tokio::fs::read(directory.path().join("hosts.json"))
             .await

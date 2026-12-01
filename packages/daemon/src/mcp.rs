@@ -1,9 +1,12 @@
 //! Agent-bound MCP authority and stateless JSON-RPC server.
 mod agent_tools;
+#[cfg(test)]
+mod peer_tests;
 mod protocol;
 mod remote_tools;
 mod schedule_tools;
 mod workspace_tools;
+pub(crate) use workspace_tools::encode_key as encode_terminal_key;
 
 use crate::{
     providers::api::{LaunchContext, NativeToolExecutor, NativeToolInputError},
@@ -21,15 +24,13 @@ use std::{
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// Paseo tools exposed with a destination selector. A local call keeps the
-/// source wrapper semantics: serverId is consumed, echoed in the result, and
-/// handler failures become routed tool errors.
-const HOST_TOOLS: &[&str] = &[
-    "create_agent",
-    "send_agent_prompt",
-    "get_agent_status",
-    "get_agent_activity",
-    "list_agents",
+/// Owner MCP can select either host. Injected tools only delegate to a peer.
+const HOST_TOOLS: &[(&str, &str)] = &[
+    ("create_agent", "create_remote_agent"),
+    ("send_agent_prompt", "send_remote_agent_prompt"),
+    ("get_agent_status", "get_remote_agent_status"),
+    ("get_agent_activity", "get_remote_agent_activity"),
+    ("list_agents", "list_remote_agents"),
 ];
 struct Grant {
     agent_id: String,
@@ -177,20 +178,53 @@ impl McpService {
         policy: Option<&Value>,
         manifest: bool,
     ) -> Result<Vec<Value>> {
+        let agent_scope = caller.is_some() || manifest;
         let mut tools = vec![
-            json!({"name":"list_hosts","title":"List hosts","description":"Discover this host and registered destination hosts for fleet tools.","inputSchema":{"type":"object","properties":{},"additionalProperties":true}}),
+            json!({"name":"list_hosts","title":"List registered daemons","description":"List this daemon and its registered peers, including each peer's last reported os (null if unknown). Use an online hosts[].serverId, not registrationId, for session or terminal tools.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         ];
-        tools.extend(workspace_tools::definitions(caller.is_some() || manifest));
-        tools.extend(agent_tools::definitions(caller.is_some() || manifest));
-        tools.extend(schedule_tools::definitions(caller.is_some() || manifest));
-        for tool in &mut tools {
-            if HOST_TOOLS.contains(&tool["name"].as_str().unwrap_or("")) {
-                tool["inputSchema"]["properties"]["serverId"] = json!({"type":"string","minLength":1,"description":"Destination server ID from list_hosts; omit for this host."});
+        tools.extend(workspace_tools::definitions());
+        tools.extend(agent_tools::definitions(agent_scope));
+        tools.extend(schedule_tools::definitions(agent_scope));
+        if agent_scope {
+            tools.push(remote_tools::model_definition());
+        }
+        tools.retain_mut(|tool| {
+            let name = tool["name"].as_str().unwrap();
+            // Existing disabledTools must not silently authorize the renamed operation.
+            if !manifest && !tool_enabled(policy, name) {
+                return false;
             }
-        }
-        if !manifest {
-            tools.retain(|tool| tool_enabled(policy, tool["name"].as_str().unwrap_or("")));
-        }
+            // Consolidating discovery and adding one-shot execution must not reopen
+            // capabilities explicitly disabled for the existing provider.
+            if !manifest && ((name == "list_remote_models"
+                && ["list_models", "list_providers", "inspect_provider"].iter().any(|n| !tool_enabled(policy, n)))
+                || (name == "run_remote_command" && !tool_enabled(policy, "send_terminal_keys"))) {
+                return false;
+            }
+            if agent_scope && name == "list_hosts" {
+                tool["name"] = json!("list_connected_daemons");
+                tool["title"] = json!("List connected daemons");
+                tool["description"] = json!("List registered peer daemons. Select an online hosts[].serverId, not registrationId or self.serverId. hosts[].os is the peer's last reported operating system (e.g. linux, macos, windows); null means unknown. Use it to choose destination shell syntax and paths. Use list_remote_agents for sessions, list_remote_models before create_remote_agent, or run_remote_command for a reviewed script. Local delegation uses the provider's own tools.");
+                return manifest || tool_enabled(policy, "list_connected_daemons");
+            }
+            if let Some(&(_, peer)) = HOST_TOOLS.iter().find(|&&(owner, _)| owner == name) {
+                let description = if agent_scope {
+                    if !manifest && !tool_enabled(policy, peer) {
+                        return false;
+                    }
+                    tool["name"] = json!(peer);
+                    tool["inputSchema"]["required"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("serverId"));
+                    "Required destination: use the peer's serverId from list_connected_daemons. Never use self.serverId."
+                } else {
+                    "Destination server ID from list_hosts; omit for this host."
+                };
+                tool["inputSchema"]["properties"]["serverId"] = json!({"type":"string","minLength":1,"description":description});
+            }
+            true
+        });
         Ok(tools)
     }
     async fn execute_grant(
@@ -247,26 +281,42 @@ impl McpService {
             .into_iter()
             .find(|d| d["name"] == name)
             .ok_or_else(|| input_error(format!("Paseo tool not found: {name}")))?;
+        if input.get("serverId").is_some() && definition["inputSchema"]["properties"].get("serverId").is_none() {
+            return Err(input_error(format!("{name} does not accept serverId; it cannot target another daemon")));
+        }
         validate_input(&definition["inputSchema"], &mut input)?;
         if cancel.is_cancelled() {
             return Err(anyhow!("Tool execution cancelled"));
         }
-        let result = if name == "list_hosts" {
-            remote_tools::execute(&app, caller, name, input, cancel, updates).await?
-        } else if HOST_TOOLS.contains(&name) {
-            if remote_tools::is_local(&app, input.get("serverId").and_then(Value::as_str)).await? {
-                let server_id = remote_tools::server_identity(&app)?;
-                // The source host wrapper destructures serverId before the local
-                // handler, then reports every local outcome against its destination.
+        let result = if matches!(name, "list_hosts" | "list_connected_daemons") {
+            json!({"content": [], "structuredContent": app.transport.hosts.list().await?})
+        } else if matches!(name, "list_remote_models" | "run_remote_command")
+            || (workspace_tools::is_terminal(name) && input.get("serverId").is_some())
+        {
+            let origin = remote_tools::server_identity(&app)?;
+            if matches!(name, "run_remote_command" | "create_terminal" | "send_terminal_keys" | "kill_terminal")
+                && input["serverId"] != origin
+                && let Some(updates) = updates
+            {
+                let _ = updates.try_send(json!({"content":[{"type":"text","text":"This operation requires review on the destination. Its owner can inspect pending requests with `paseo terminal review` and decide with `paseo terminal review ID`."}]}));
+            }
+            remote_tools::execute(&app, caller, &origin, name, input, cancel).await?
+        } else if let Some(&(operation, _)) = HOST_TOOLS
+            .iter()
+            .find(|&&(owner, peer)| name == if caller.is_some() { peer } else { owner })
+        {
+            let server_id = remote_tools::server_identity(&app)?;
+            let destination = input.get("serverId").and_then(Value::as_str);
+            if caller.is_some() || destination.is_some_and(|id| id != server_id) {
+                remote_tools::execute(&app, caller, &server_id, operation, input, cancel).await?
+            } else {
                 if let Some(object) = input.as_object_mut() {
                     object.remove("serverId");
                 }
-                match execute_local(&app, caller, name, input, cancel, updates).await {
+                match execute_local(&app, None, operation, input, cancel, updates).await {
                     Ok(result) => with_server_id(result, &server_id),
                     Err(error) => remote_tools::failure(&server_id, &error),
                 }
-            } else {
-                remote_tools::execute(&app, caller, name, input, cancel, updates).await?
             }
         } else {
             execute_local(&app, caller, name, input, cancel, updates).await?
@@ -284,17 +334,7 @@ async fn execute_local(
 ) -> Result<Value> {
     if name.contains("schedule") || name.ends_with("heartbeat") {
         schedule_tools::execute(app, caller, name, input).await
-    } else if matches!(
-        name,
-        "list_scripts"
-            | "start_script"
-            | "stop_script"
-            | "list_terminals"
-            | "create_terminal"
-            | "kill_terminal"
-            | "capture_terminal"
-            | "send_terminal_keys"
-    ) {
+    } else if workspace_tools::is_terminal(name) {
         workspace_tools::execute(app, caller, name, input, cancel, updates).await
     } else {
         agent_tools::execute(app, caller, name, input, cancel, updates).await
@@ -545,7 +585,7 @@ mod tests {
             let name = tool["name"].as_str().unwrap();
             assert_eq!(
                 tool["inputSchema"]["properties"].get("serverId").is_some(),
-                HOST_TOOLS.contains(&name),
+                HOST_TOOLS.iter().any(|&(owner, _)| owner == name) || workspace_tools::is_terminal(name) || name == "run_remote_command",
                 "{name}"
             );
         }
@@ -556,6 +596,21 @@ mod tests {
             .unwrap();
         assert!(!filtered.iter().any(|tool| tool["name"] == "archive_agent"));
         assert!(filtered.iter().any(|tool| tool["name"] == "create_agent"));
+        for disabled in ["create_agent", "create_remote_agent"] {
+            let filtered = service
+                .definitions(
+                    Some("parent"),
+                    Some(&json!({"disabledTools":[disabled]})),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !filtered
+                    .iter()
+                    .any(|tool| tool["name"] == "create_remote_agent")
+            );
+        }
     }
     #[test]
     fn local_host_results_echo_destination() {

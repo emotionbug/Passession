@@ -1,23 +1,30 @@
 ---
 name: paseo
-description: Paseo reference for managing hosts, projects, local directories, scripts, agents, schedules, and heartbeats.
+description: Use Paseo tools for connected-daemon delegation, remote commands, terminals, scripts, local session controls, and heartbeats. Includes owner CLI examples for registrations, projects, and schedules.
 ---
 
-Paseo is a remote daemon that manages coding agents, terminals. Control it through MCP tools or the CLI.
+Paseo manages coding agents and terminals. Use the tools exposed to this session. Owner CLI examples are for helping the user operate Paseo.
+
+## Local delegation
+
+Use your provider's own subagent tools for same-daemon work. Use its native wait, status, and follow-up controls; not every provider exposes those controls or supports a different model or directory. If your provider lacks the requested capability, say so. Don't substitute Paseo CLI, SDK, or human/unbound MCP calls for the missing local delegation tools.
 
 ## Connected hosts
 
-Call `list_hosts` to discover the calling daemon (`self`) and its registered destinations (`hosts`). Use a destination's `serverId` for tool calls; labels are display names.
+When work should run on another daemon, call `list_connected_daemons`. Select a destination `serverId` from `hosts`, never `self.serverId`, a label, or a `registrationId`. A host saved in the app is a client connection; it is not a daemon peer registration. Hub runs externally triggered workflows and is not required for peer delegation.
 
-`create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
+Check that destination's `hosts[].os` when choosing shell syntax or paths (`linux`, `macos`, `windows`, etc.). `self.os` describes the calling daemon only. An offline peer shows the last verified connection's observation; `null` means the peer did not report an OS. If unknown, confirm it rather than assuming it matches the caller.
 
-Keep an agent's `{ serverId, agentId }` together. For example, call `send_agent_prompt` with:
+Each of these agent-bound tools requires the destination `serverId`:
 
-```json
-{ "serverId": "srv_build", "agentId": "agent_123", "prompt": "Continue", "notifyOnFinish": true }
-```
+1. **Reuse an existing session:** call `list_remote_agents` with `{ serverId, cwd? }` to find a candidate if you don't already know its `agentId`. `cwd` filters on the destination and never defaults to your directory. Verify the intended conversation with `get_remote_agent_status` or `get_remote_agent_activity` using `{ serverId, agentId }`. If it fits, call `send_remote_agent_prompt` with `{ serverId, agentId, prompt }`; the existing conversation continues without changing parentage.
+2. **Start a fresh child instead:** call `list_remote_models` with `{ serverId }` or, for example, `{ serverId, query: "gpt-5.4" }`. Pass the intended `cwd` there when model availability depends on the directory. Copy the desired result's `providerModel` into `create_remote_agent.provider`, not its display label. Call `create_remote_agent` with `{ serverId, cwd, provider, title, initialPrompt }` on the same destination, using an existing absolute path there. Local directory and provider settings are not inherited. If discovery is still `loading`, the result is incomplete. If the requested model is unavailable, report that rather than substituting one. Keep the returned `{ serverId, agentId }` for follow-ups.
 
-Remote paths and agent IDs belong to the destination. Remote `list_agents` has no caller-directory default; pass `cwd` to filter it.
+`create_remote_agent` and `send_remote_agent_prompt` default `notifyOnFinish` to `true`; they return before work finishes. Continue your work and wait for the notification rather than polling. `send_remote_agent_prompt` defaults `activeTurnBehavior` to `steer` (falls back to `interrupt` when steering is unavailable). Set `activeTurnBehavior` explicitly if needed.
+
+Paseo tool injection is off by default. Having a tool exposed does not grant access to a destination: the link's authority and the destination's RPC checks still apply. The destination provider can independently require approvals. A permission notice is not a finish notice; permission tools on the origin daemon do not act on the destination. Use an authorized client connected to the destination to respond.
+
+`list_hosts`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents` remain available to owner MCP clients, not to agents through Paseo's injected catalog. Bound agents also do not have local provider, model, or profile discovery tools.
 
 Manage registrations through the CLI; use the returned `registrationId` for updates and removal:
 
@@ -46,15 +53,7 @@ Start sessions in an existing directory on the selected daemon. Paseo does not c
 
 ## Scripts
 
-Configured `paseo.json` scripts use the same supervised lifecycle from tools and the CLI.
-
-**`list_scripts`** — `{ agentId? }`. Lists configured scripts with lifecycle, service port, proxy URLs, health, exit code, and terminal ID.
-
-**`start_script`** — `{ agentId?, scriptName }`. Starts one configured script and returns its status metadata.
-
-**`stop_script`** — `{ agentId?, scriptName }`. Stops a running script through its supervised terminal and returns the stopped status metadata.
-
-`agentId` defaults to the calling agent. Top-level callers must provide it. The CLI accepts a session ID or local directory:
+Manage configured `paseo.json` scripts in the app or with the CLI. The CLI accepts a session ID or local directory:
 
 ```bash
 paseo script ls [--cwd <path> | --agent <agent-id>]
@@ -62,75 +61,68 @@ paseo script start <name> [--cwd <path> | --agent <agent-id>]
 paseo script stop <name> [--cwd <path> | --agent <agent-id>]
 ```
 
+## Terminals and remote commands
+
+For a single command or multiline script on a connected daemon, make one `run_remote_command` call with the entire script. Use a `serverId` from `list_connected_daemons` and an existing absolute `cwd` in the destination's path syntax. Example for a Unix destination with `git` on its system `PATH`:
+
+```json
+{"serverId":"srv_build","cwd":"/srv/checkouts/parser","command":"git status --short","timeoutSeconds":15}
+```
+
+Replace the example ID and directory with the user's destination. Use POSIX shell syntax on Unix and Windows PowerShell syntax on Windows. Commands run non-interactively with the destination's system `PATH`. The execution deadline after approval defaults to 30 seconds and accepts 1–120. Check `exitCode`, `timedOut`, `stdout`, `stderr`, and both output truncation flags. This tool does not create a terminal or preserve shell state. Do not use it for background services or send a bounded job in fragments to a persistent shell and poll for the result.
+
+Use `list_terminals`, `create_terminal`, `capture_terminal`, `send_terminal_keys`, and `kill_terminal` for interactive shells and terminal programs. Omit `serverId` for the calling daemon. For a peer, pass its `serverId` on every call. `list_terminals` on a peer needs an absolute destination `cwd` or `all: true`; `create_terminal` needs an existing absolute workspace `cwd`. Keep the returned terminal ID paired with the host. Use `capture_terminal` for output (with `query` for a literal search), not to interact. Use `send_terminal_keys` with `literal: true` for text and, for example, `keys: "Enter"` for a separate key press.
+
+Arrange for the destination owner to review before submitting. Each remote command, terminal creation, input, and termination needs its own review. While the request waits, the owner runs `paseo terminal review` there for the pending ID, then `paseo terminal review <id>` in a real TTY to check the exact request and answer. Pending requests expire after 120 seconds. Do not approve on the owner's behalf, replay a mutation after a lost response, or fall back to local execution. Listing and capturing output do not need terminal review.
+
 ## Agents
 
-**`create_agent`** — required: `title`, `provider` (`claude/opus`, `codex/gpt-5.4`, …), `initialPrompt`, and `cwd` for top-level callers. Agent-scoped callers may omit `cwd` to inherit the caller's directory. Optional: `notifyOnFinish`, `settings`, `labels`. Returns `{ agentId, workspaceId, … }`; `workspaceId` is internal durable ownership metadata, not a product placement selector.
+For `create_remote_agent`, `workspaceId` in the result is internal ownership metadata, not a placement selector. Use `cwd` to choose an existing destination directory. Optional `settings` can set `modeId`, `thinkingOptionId`, and provider-specific `features` supported there; if omitted, the destination's defaults apply.
 
-Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, and provider-specific `features`. Agent profiles are the preferred source for these values. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }` when creating the agent.
+A newly created remote session is your managed child and appears in the Subagents track. Detach is a user gesture, not an agent tool. Reusing an existing session does not make it your child.
 
-Agent-scoped creation always creates your subagent. On another host, pass a `cwd` that exists on that host and its `serverId`. Placement never changes parentage.
+The following controls operate on the calling daemon only. For a remote session, direct the user to an authorized app or CLI connected to the destination.
 
-Detach is an explicit user action in the subagents track, not an agent tool. A child in another directory remains your subagent.
+**`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for known, supported runtime changes on an existing agent: `modeId`, model ID (`model`), `thinkingOptionId`, or provider-specific `features`. For example, `settings: { features: { "fast_mode": true } }` enables fast mode when supported by that agent's Codex configuration.
 
-Agent-scoped `create_agent` defaults `notifyOnFinish` to true. Set it to `false` when you want explicit reporting or no completion callback.
+**`set_agent_mode`** — `{ agentId, modeId }`. Use a mode ID supported by that agent's provider.
 
-**`send_agent_prompt`** — `{ agentId, prompt, activeTurnBehavior? }`. Use for follow-ups to an existing agent. Agent-scoped calls default to `steer`; top-level calls default to `interrupt`. Set `activeTurnBehavior` to `steer` or `interrupt` to override the default. Steering falls back to interruption when unavailable. CLI agent sends use the same defaults and accept `--behavior steer|interrupt`. Agent-scoped calls return a queued receipt immediately; messages to each recipient deliver after two quiet seconds. Top-level calls return after dispatch acknowledgement. Agent-scoped calls default `notifyOnFinish` to true; top-level calls have no parent callback.
+**`cancel_agent`** — `{ agentId }`. Stop the current turn without closing the agent.
 
-**`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for runtime changes on an existing agent: `modeId`, `model`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }`.
+**`kill_agent`** — `{ agentId }`. Close the runtime but keep the agent and its history for later resumption.
 
-**`list_agents`** — filter by `cwd`, `statuses`, `sinceHours`, `includeArchived`; `includeBackground: true` also includes agents whose retained internal ownership records are marked background.
+**`archive_agent`** — `{ agentId }`. Interrupt the agent if running and remove it from the active list.
 
-**`archive_agent`** — `{ agentId }`. Interrupts if running, removes from active list.
+## Permissions
 
-## Agent profiles and provider discovery
+Use `list_pending_permissions` to find pending requests on the calling daemon. Use `respond_to_permission` with the `agentId`, `requestId`, and authorized `response` for that exact request. A remote permission notice requires action on the destination; these tools cannot respond there.
 
-**`list_profiles`** — named launch bundles configured by the human. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. Pick a named profile the user requested, or the profile whose notes best match the work.
+## Observing remote sessions
 
-There is no `profile` parameter on `create_agent`. Materialize the selected profile into the call:
+`list_remote_agents` also accepts `statuses`, `sinceHours`, `includeArchived`, and `includeBackground`. Use `get_remote_agent_status` for current lifecycle, error, or permission status; use `get_remote_agent_activity` for retained timeline entries. For older activity pages, keep the same `serverId` and `agentId` and follow `nextCursor`. See the [MCP reference](https://paseo.sh/docs/mcp#reading-activity-and-details) for reading full fields or exact entries.
 
-- combine `provider` and `model` as the `provider/model` value for `create_agent.provider`
-- copy `modeId` to `settings.modeId`
-- copy `thinkingOptionId` to `settings.thinkingOptionId`
-- copy `featureValues` to `settings.features`
+## Heartbeats and schedules
 
-Omit absent values. Do not remember a selected profile or infer drift later; a profile is only launch configuration.
+Use `create_heartbeat` only for this conversation. It delivers the supplied `prompt` on a `cron` cadence and never starts a new agent. For example, to check CI every ten minutes for up to two hours:
 
-If no profile fits, or no profiles are configured, use the provider discovery tools below rather than guessing. Tell the user when you fall back because no configured profile fits.
+```json
+{"name":"ci-watch","cron":"*/10 * * * *","prompt":"Check the release CI run and report failures or completion. Delete this heartbeat when the run ends.","expiresIn":"2h"}
+```
 
-**`list_providers`** — compact provider availability and modes.
+Pass the returned `id` to `delete_heartbeat` to stop the recurrence. To replace a named, non-completed heartbeat, call `create_heartbeat` again with the same name and the desired settings. To change an unnamed one, delete it first. You can only delete heartbeats that belong to this conversation.
 
-**`list_models`** — paged selectable model IDs and labels for one `provider`. Search IDs/labels with `query`; `limit` is 1–100 (default 20). Follow `nextCursor` with identical provider/query arguments; restart if the catalog changes. Use exact `modelId` for full details, or `details: true` for detailed pages. Do not combine `modelId` with query/cursor. Detailed rows share options: resolve `thinkingOptionsRef` against that response's `thinkingOptionSets`; use the unchanged `defaultThinkingOptionId`. Raw SDK/UI catalogs are unaffected.
-
-**`inspect_provider`** — compact provider capability and feature inspection. Required: `provider`; pass `cwd` when you are not in an agent-scoped session. Optional: `settings` with draft `model`, `modeId`, `thinkingOptionId`, and `features`.
-
-Only set feature IDs returned by `inspect_provider`. For Codex fast mode, look for `fast_mode` and pass `settings: { features: { "fast_mode": true } }` to `create_agent` or `update_agent`.
-
-## Schedules and heartbeats
-
-**`create_schedule`** — starts a new agent on a cron cadence. Required: `prompt`, `cron`, `provider`. Optional: `timezone`, `name`, `cwd`, `maxRuns`, `expiresIn`. Use when the recurring work should live in fresh agents.
-
-**`create_heartbeat`** — sends you a prompt on a cron cadence. Required: `prompt`, `cron`. Optional: `timezone`, `name`, `maxRuns`, `expiresIn`. Use for reminders, PR/build babysitting, and status checks that should return to this conversation.
-
-**`delete_heartbeat`** stops it. MCP intentionally exposes no heartbeat update tool; delete and recreate when its task or cadence changes.
-
-Schedules have the full list/inspect/update/pause/resume/run-once/log/delete surface. Heartbeats deliberately do not.
-
-## Waiting
-
-When you create or prompt a subagent, `notifyOnFinish` defaults to `true` and reports completion, errors, or permission requests, including across hosts.
-Finish your turn and wait for that notification instead of polling.
-If you want an explicit reply with `send_agent_prompt`, have the sender check `list_hosts` for the recipient’s server before setting `notifyOnFinish: false`.
+To start a fresh agent each time, the user can set up a new-agent schedule in the app, the CLI, or owner MCP. The injected tools do not create or manage those schedules; do not use a heartbeat as a substitute.
 
 ## CLI semantics
 
-The CLI and tools use the same ownership semantics even where their syntax differs:
+Use CLI examples when helping a human manage their sessions and automation. They are not an agent's fallback for local delegation:
 
 ```bash
-paseo run --cwd /absolute/path/to/repository --provider codex/gpt-5.4 --mode full-access "<prompt>"
+paseo run --cwd /absolute/path/to/repository --provider codex/gpt-5.4 "<prompt>"
 paseo send <agent-id> "<follow-up>"
 paseo ls
-paseo schedule create --cron "*/15 * * * *" "ping main build"
-paseo heartbeat create --cron "*/15 * * * *" "check the build"
+paseo schedule create --cron "*/15 * * * *" --cwd /absolute/path/to/repository \
+  --provider codex/gpt-5.4 "Check CI and summarize its status"
 ```
 
 Discover with `paseo --help` and `paseo <cmd> --help`.

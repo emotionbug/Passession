@@ -125,6 +125,10 @@ See [Docker](/docs/docker) for Compose and reverse proxy examples.
 
 The native desktop client does not bundle Electron or Chromium. Chromium sandbox switches and helper-installation instructions do not apply. This does not sandbox agents: providers, script PTYs and **Terminal** shells run with the daemon user's filesystem and credential access. Script tasks show read-only logs; what you type in a **Terminal** tab goes to that shell on the daemon host.
 
+A connected peer's request to execute a shell command or modify a terminal requires the destination
+owner's per-operation review. Review the exact arguments before allowing it. Approval runs the
+operation with the daemon user's access; it does not sandbox the shell. See [MCP terminals](/docs/mcp#terminals).
+
 Built-in integrations run in Rust. Native backend plugins execute trusted code in separate processes with the daemon user's privileges. Process isolation is not a security sandbox; install only plugins you trust. Executable React UI plugins and embedded browser automation are not part of the native product.
 
 ## Agent authentication

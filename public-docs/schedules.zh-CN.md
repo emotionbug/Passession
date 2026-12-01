@@ -29,10 +29,11 @@ cron 是标准的节奏表示。CLI 接受 `5m` 或 `1h` 这样的简单预设�
 
 ## 创建方式 {#ways-to-create-one}
 
-- **在应用中**：打开定时任务视图，设置 Agent、cron 节奏、仓库和提示词来创建。这是创建和管理定时任务的主要方式。
-- **[在聊天中](/docs/schedules-chat)**：在聊天中告诉 Agent，它会为你创建定时任务。
-- **[通过 CLI](/docs/schedules-cli)**：`paseo schedule create`，适用于无界面的机器和脚本。
-- **[通过 MCP](/docs/mcp)**：Agent 以编程方式创建和管理定时任务。
+- **在应用中**：打开定时任务视图，设置 Agent、cron 节奏、仓库和提示词。
+- **[通过 CLI](/docs/schedules-cli)**：用 `paseo schedule create` 在无界面的机器上或脚本中创建。
+- **[通过所有者 MCP](/docs/mcp#schedules-and-heartbeats)**：以编程方式创建和管理会启动新 Agent 的定时任务。
+
+在 Agent 聊天中，可以[让 Agent 创建 heartbeat](/docs/schedules-chat)来继续当前对话。绑定 Agent 的 MCP 工具不能管理会启动新 Agent 的定时任务。
 
 ## 保留运行会话 {#keep-run-sessions}
 

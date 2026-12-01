@@ -34,7 +34,9 @@ Use Paseo on your laptop or connect to another machine. Android and iOS provide 
 
 ## Automate and extend your workflow
 
-Give agents [Paseo tools](orchestration.md) to launch other sessions in existing directories, send prompts, and collect results. Use the [CLI](cli.md) or [Rust SDK](sdk/index.md) to automate session and script operations.
+Use provider-native subagents for local work. Give agents [Paseo tools](orchestration.md) to reuse
+sessions or launch new children on connected daemons. Use the [CLI](cli.md) or [Rust SDK](sdk/index.md)
+to automate session and script operations.
 
 [Backend plugins](plugins/index.md) add providers, RPCs, lifecycle behavior and usage integrations through native executables and the Rust SDK. Built-ins run in Rust; executable React UI plugins are not supported. Paseo runtime/build tools require no Node, Electron or Chromium. [Hub](hub/index.md) connects external events to agents running on your machines.
 

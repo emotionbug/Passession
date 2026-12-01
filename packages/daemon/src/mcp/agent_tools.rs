@@ -9,7 +9,6 @@ use crate::state::AppState;
 
 mod model_catalog;
 
-const PROMPT_NOTIFICATION: &str = "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
 const DISPATCH_ACKNOWLEDGED: &str = "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
 
 pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
@@ -25,57 +24,63 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         "thinkingOptionId":{"type":["string","null"],"description":"Thinking option ID. Pass null to clear."},
         "features":features
     },"additionalProperties":false,"description":"Runtime settings to apply to the agent."});
-    let inspect_settings = json!({"type":"object","properties":{
-        "modeId":{"type":"string","description":"Draft session mode ID."},
-        "model":{"type":"string","description":"Draft model ID."},
-        "thinkingOptionId":{"type":"string","description":"Draft thinking option ID."},
-        "features":{"type":"object","additionalProperties":true,"description":"Draft provider feature values."}
-    },"additionalProperties":false,"description":"Draft provider settings used to compute available features."});
-    let id = json!({"agentId":{"type":"string"}});
-    let empty = json!({});
-    vec![
+    let id = json!({"agentId":{"type":"string","description":"ID of an agent on this daemon."}});
+    let finish_description = if agent_scope {
+        "Report completion, failure, or a pending permission request to this session. Defaults to true; set false to check results explicitly."
+    } else {
+        "Ignored for human/unbound calls; there is no completion callback."
+    };
+    let mut tools = vec![
         definition(
             "create_agent",
-            "Create agent",
-            "Create an agent in an existing local directory. Agent-scoped calls inherit your directory when cwd is omitted and create your subagent. Top-level calls require cwd. Requires provider/model and an initial prompt; call list_providers and list_models first if uncertain.",
+            if agent_scope { "Create remote agent" } else { "Create agent" },
+            if agent_scope {
+                "Start a new child session on a connected daemon and dispatch its initial prompt. Returns serverId and agentId for follow-up calls without waiting for completion. To continue a session instead, use send_remote_agent_prompt."
+            } else {
+                "Create an agent in an existing directory on the destination host. Requires provider/model and an initial prompt."
+            },
             json!({
                 "title":{"type":"string","x-trim":true,"minLength":1,"maxLength":60,"description":"Short descriptive title (<= 60 chars) summarizing the agent's focus."},
-                "provider":{"type":"string","x-trim":true,"description":"Required provider/model pair, for example codex/gpt-5.4."},
+                "provider":{"type":"string","x-trim":true,"description":if agent_scope { "Copy models[].providerModel unchanged from list_remote_models on the same serverId." } else { "Required provider/model pair, for example codex/gpt-5.4." }},
                 "labels":{"type":"object","additionalProperties":{"type":"string"},"description":"Labels to set on the agent"},
                 "settings":create_settings,
                 "initialPrompt":{"type":"string","x-trim":true,"minLength":1,"description":"Required first task to run immediately after creation."},
-                "cwd":{"type":"string","minLength":1,"description":"Existing local directory on the destination host. Defaults to the caller's directory for local agent-scoped calls; required for top-level or remote calls."},
-                "notifyOnFinish":{"type":"boolean","default":agent_scope,"description":if agent_scope { "Get notified when the created agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback." } else { "Agent-scoped only: get notified when the created agent finishes, errors, or needs permission." }}
+                "cwd":{"type":"string","minLength":1,"description":"Existing directory on the destination host. Use a path on that host, not the caller's directory."},
+                "notifyOnFinish":{"type":"boolean","default":agent_scope,"description":finish_description}
             }),
-            if agent_scope {
-                &["title", "provider", "initialPrompt"]
-            } else {
-                &["title", "provider", "initialPrompt", "cwd"]
-            },
+            &["title", "provider", "initialPrompt", "cwd"],
         ),
         definition(
             "send_agent_prompt",
-            "Send agent prompt",
-            "Send a task. Agent callers receive an immediate queued receipt; prompts are batched per recipient. Completion reports include the target’s last response by default. Paseo supplies caller identity.",
+            if agent_scope { "Send remote agent prompt" } else { "Send agent prompt" },
+            if agent_scope {
+                "Continue a session on a connected daemon without changing its parent. Use the serverId and an agents[].id from list_remote_agents. Returns a dispatch receipt, not the task result."
+            } else {
+                "Send a prompt to an agent on the destination host. Returns a dispatch receipt without waiting for completion."
+            },
             json!({
                 "agentId":{"type":"string"}, "prompt":{"type":"string"},
                 "sessionMode":{"type":"string","description":"Optional mode to set before running the prompt."},
                 "activeTurnBehavior":{"type":"string","enum":["interrupt","steer"],"description":"How to send into a running turn: \"steer\" joins it, falling back to interrupt when unavailable; \"interrupt\" replaces it. Defaults to steer for agent callers and interrupt otherwise."},
-                "notifyOnFinish":{"type":"boolean","default":agent_scope,"description":if agent_scope { "Get notified when the prompted agent finishes, errors, or needs permission. Set false for explicit reporting or no completion callback." } else { "Agent-scoped only: get notified when the prompted agent finishes, errors, or needs permission." }}
+                "notifyOnFinish":{"type":"boolean","default":agent_scope,"description":finish_description}
             }),
             &["agentId", "prompt"],
         ),
         definition(
             "get_agent_status",
-            "Get agent status",
-            "Return compact lifecycle, error and permission status. Full snapshot fields and every permission remain available via detail JSON-pointer reads in bounded chunks.",
+            if agent_scope { "Get remote agent status" } else { "Get agent status" },
+            "Return compact lifecycle, error, and permission status without resuming the agent. Use detail for exact snapshot fields or omitted permissions.",
             crate::activity::model::status_properties(),
             &["agentId"],
         ),
         definition(
             "list_agents",
-            "List agents",
-            "List recent agents with identity, lifecycle, location and attention metadata. Null fields and detailed model/timing settings are omitted; retrieve the full snapshot through get_agent_status detail.",
+            if agent_scope { "List remote agents" } else { "List agents" },
+            if agent_scope {
+                "Find existing sessions on a connected daemon. Returns agents[].id, lifecycle status, and destination serverId for follow-up status, activity, or prompts. Filter by a directory on that daemon with cwd."
+            } else {
+                "List recent sessions on the selected daemon with their IDs, locations, and lifecycle status."
+            },
             json!({
                 "includeBackground":{"type":"boolean","default":false}, "includeArchived":{"type":"boolean","default":false},
                 "cwd":{"type":"string"}, "sinceHours":{"type":"integer","minimum":1,"maximum":720,"default":48},
@@ -86,29 +91,29 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "cancel_agent",
-            "Cancel agent run",
-            "Abort the agent's current run but keep the agent alive for future tasks.",
+            if agent_scope { "Cancel local agent run" } else { "Cancel agent run" },
+            "Interrupt the current run of an agent on this daemon without closing its session. Returns success:false when there was no running turn.",
             id.clone(),
             &["agentId"],
         ),
         definition(
             "archive_agent",
-            "Archive agent",
-            "Archive an agent (soft-delete). The agent is interrupted if running and removed from the active list.",
+            if agent_scope { "Archive local agent" } else { "Archive agent" },
+            "Archive an agent on this daemon, interrupting its current run if needed. Removes it from the active list but retains its record and history.",
             id.clone(),
             &["agentId"],
         ),
         definition(
             "kill_agent",
-            "Kill agent",
-            "Close an agent's runtime while retaining its record and history. The agent can be resumed; this does not delete or archive it.",
+            if agent_scope { "Close local agent runtime" } else { "Kill agent" },
+            "Close the runtime of an agent on this daemon. Keeps its record and history resumable and does not archive the session.",
             id,
             &["agentId"],
         ),
         definition(
             "update_agent",
-            "Update agent",
-            "Update an agent name, labels, and/or runtime settings.",
+            if agent_scope { "Update local agent" } else { "Update agent" },
+            "Change the name, labels, or runtime settings of an agent on this daemon. Omit fields you do not want to change.",
             json!({
                 "agentId":{"type":"string"},"name":{"type":"string"},
                 "labels":{"type":"object","additionalProperties":{"type":"string"},"description":"Labels to set on the agent"},
@@ -117,61 +122,30 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
             &["agentId"],
         ),
         definition(
-            "list_providers",
-            "List providers",
-            "List configured agent providers, availability, and their modes.",
-            empty.clone(),
-            &[],
-        ),
-        definition(
-            "list_models",
-            "List models",
-            "Discover selectable models by ID/label with query and pagination. Use modelId for exact full details, or details:true for detailed pages. Detailed rows replace thinkingOptions with a zero-based thinkingOptionsRef into response-local thinkingOptionSets; absent options stay absent. Continue with nextCursor and the same provider/query; changed catalogs require restarting.",
-            model_catalog::properties(),
-            &["provider"],
-        ),
-        definition(
-            "list_profiles",
-            "List agent profiles",
-            "List agent profiles: named provider/model/mode bundles a human configured for specific kinds of work. Read each profile's `notes` to pick the one that fits the task you're delegating, then copy its `provider`, `model`, `modeId`, `thinkingOptionId`, and `featureValues` into create_agent (there is no `profile` parameter). Returns an empty list if none are configured.",
-            empty.clone(),
-            &[],
-        ),
-        definition(
-            "inspect_provider",
-            "Inspect provider",
-            "Inspect compact provider capabilities for orchestration, including modes and draft feature settings. Use list_models to discover models and inspect exact model details.",
-            json!({
-                "provider":{"type":"string","x-trim":true,"minLength":1,"description":"Provider ID, optionally with a model ID (for example codex or codex/gpt-5.4)."},
-                "cwd":{"type":"string","description":"Working directory used to resolve provider feature availability."},"settings":inspect_settings
-            }),
-            &["provider"],
-        ),
-        definition(
             "get_agent_activity",
-            "Get agent activity",
-            "Return a bounded recent canonical timeline page and compact agent status, without reasoning text. Follow nextCursor for older pages, or view=failures for bounded failure discovery. For exact item JSON, set detail to {epoch: coverage.epoch, seqStart: entry.seqStart, seqEnd: entry.seqEnd}, preserving page agentId/serverId. agentStatus.detail belongs to get_agent_status. Unrelated tail growth is allowed; changed requested rows or epochs explicitly invalidate continuations.",
+            if agent_scope { "Get remote agent activity" } else { "Get agent activity" },
+            "Read a bounded timeline page without loading the provider. Follow nextCursor for older pages, or use view=failures to filter each page. Use detail for exact retained items; preserve the page's agentId and serverId on subsequent requests.",
             crate::activity::model::activity_properties(),
             &["agentId"],
         ),
         definition(
             "set_agent_mode",
-            "Set agent session mode",
-            "Switch the agent's session mode (plan, bypassPermissions, read-only, auto, etc.).",
+            if agent_scope { "Set local agent session mode" } else { "Set agent session mode" },
+            "Switch an agent on this daemon to the specified provider-specific session mode. Returns the selected mode ID.",
             json!({"agentId":{"type":"string"},"modeId":{"type":"string"}}),
             &["agentId", "modeId"],
         ),
         definition(
             "list_pending_permissions",
-            "List pending permissions",
-            "Return all pending permission requests across all agents with the normalized payloads.",
-            empty,
+            if agent_scope { "List local pending permissions" } else { "List pending permissions" },
+            "List pending approval requests from live sessions on this daemon. For an authorized response, use the row's agentId and request.id with respond_to_permission.",
+            json!({}),
             &[],
         ),
         definition(
             "respond_to_permission",
-            "Respond to permission",
-            "Approve or deny a pending permission request with an AgentManager-compatible response payload.",
+            if agent_scope { "Respond to local permission" } else { "Respond to permission" },
+            "Approve or deny a pending request on this daemon. Use agentId and request.id from list_pending_permissions; cannot respond to requests on a connected daemon.",
             json!({
                 "agentId":{"type":"string"},"requestId":{"type":"string"},
                 "response":{"oneOf":[
@@ -180,6 +154,52 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
                 ]}
             }),
             &["agentId", "requestId", "response"],
+        ),
+    ];
+    if !agent_scope {
+        tools.extend(owner_catalog_definitions());
+    }
+    tools
+}
+
+fn owner_catalog_definitions() -> [Value; 4] {
+    let inspect_settings = json!({"type":"object","properties":{
+        "modeId":{"type":"string","description":"Draft session mode ID."},
+        "model":{"type":"string","description":"Draft model ID."},
+        "thinkingOptionId":{"type":"string","description":"Draft thinking option ID."},
+        "features":{"type":"object","additionalProperties":true,"description":"Draft provider feature values."}
+    },"additionalProperties":false,"description":"Draft provider settings used to compute available features."});
+    [
+        definition(
+            "list_providers",
+            "List providers",
+            "List providers configured on this daemon, including availability and session modes.",
+            json!({}),
+            &[],
+        ),
+        definition(
+            "list_models",
+            "List models",
+            "Discover selectable models for a provider on this daemon. Filter with query, use modelId for one exact model, or set details:true for a detailed page. A thinkingOptionsRef indexes thinkingOptionSets in the same result. Use nextCursor with the same provider and query; restart if the catalog changes.",
+            model_catalog::properties(),
+            &["provider"],
+        ),
+        definition(
+            "list_profiles",
+            "List agent profiles",
+            "List saved agent profiles on this daemon, including launch settings and selection notes. These profiles do not describe other daemons.",
+            json!({}),
+            &[],
+        ),
+        definition(
+            "inspect_provider",
+            "Inspect provider",
+            "Inspect a provider's available modes and features for draft settings and a working directory on this daemon. Use list_models for selectable models and model details.",
+            json!({
+                "provider":{"type":"string","x-trim":true,"minLength":1,"description":"Provider ID, optionally with a model ID (for example codex or codex/gpt-5.4)."},
+                "cwd":{"type":"string","description":"Working directory used to resolve provider feature availability."},"settings":inspect_settings
+            }),
+            &["provider"],
         ),
     ]
 }
@@ -244,61 +264,37 @@ pub(crate) async fn execute(
     let actor = actor(caller);
     let structured = match name {
         "create_agent" => {
-            prepare_create(&mut input, caller)?;
-            let input = resolve_create(app, caller, input).await?;
-            let notifying = caller.is_some() && input["notifyOnFinish"] == true;
+            prepare_create(&mut input)?;
+            let input = resolve_create(app, input)?;
             let created = app.agents.create(&actor, input).await?;
             let snapshot = created
                 .get("snapshot")
                 .ok_or_else(|| anyhow!("Agent creation returned no snapshot"))?;
             let live = created.get("liveSnapshot").unwrap_or(snapshot);
-            let guidance = if notifying && created["initialPromptStarted"] == true {
-                "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
-            } else {
-                "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs."
-            };
-            let response = json!({
+            json!({
                 "agentId":live["id"], "type":snapshot["provider"],
                 "status":live["status"], "cwd":live["cwd"],
                 "currentModeId":live["currentModeId"], "availableModes":live["availableModes"],
-                "guidance":guidance
-            });
-            response
+                "guidance":"Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs."
+            })
         }
         "send_agent_prompt" => {
             let id = string(&input, "agentId")?.to_owned();
-            let notifying = caller.is_some()
-                && input
-                    .get("notifyOnFinish")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
             // The source tool destructures these fields; MCP passthrough keys
             // must never become additional manager authority or run options.
             retain_fields(&mut input, &["prompt", "sessionMode", "activeTurnBehavior"]);
-            input["notifyOnFinish"] = json!(notifying);
+            input["notifyOnFinish"] = json!(false);
             if input.get("activeTurnBehavior").is_none() {
-                input["activeTurnBehavior"] = json!(if caller.is_some() {
-                    "steer"
-                } else {
-                    "interrupt"
-                });
+                input["activeTurnBehavior"] = json!("interrupt");
             }
             let receipt = app.agents.send(&actor, &id, input).await?;
-            if caller.is_some() {
-                json!({
-                    "success":true, "deliveryStatus":"queued",
-                    "messageId":receipt["messageId"], "status":receipt["status"],
-                    "guidance":if notifying { format!("Queued for batched delivery (2s quiet window, 10s batching cap). {PROMPT_NOTIFICATION}") } else { "Queued for batched delivery (2s quiet window, 10s batching cap); provider dispatch has not occurred.".to_owned() }
-                })
-            } else {
-                let snapshot = app.agents.observe_agent_snapshot(&id).await?;
-                let status = snapshot
-                    .as_ref()
-                    .and_then(|value| value.get("status"))
-                    .cloned()
-                    .unwrap_or(json!("idle"));
-                json!({"success":true,"disposition":receipt["disposition"],"status":status,"guidance":DISPATCH_ACKNOWLEDGED})
-            }
+            let snapshot = app.agents.observe_agent_snapshot(&id).await?;
+            let status = snapshot
+                .as_ref()
+                .and_then(|value| value.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("idle");
+            json!({"success":true,"disposition":receipt["disposition"],"status":status,"guidance":DISPATCH_ACKNOWLEDGED})
         }
         "get_agent_status" => {
             let id = string(&input, "agentId")?;
@@ -322,6 +318,19 @@ pub(crate) async fn execute(
                 ],
             );
             crate::activity::model::agent_list(app.agents.list_agents(&actor, input).await?)
+        }
+        "cancel_agent" => {
+            let id = string(&input, "agentId")?;
+            let outcome = app.agents.control(&actor, id, "cancel", json!({})).await?;
+            match outcome.get("status").and_then(Value::as_str) {
+                Some("settled") => json!({"success":true}),
+                Some("not_running") => json!({"success":false}),
+                Some("refused") => bail!(
+                    "Cannot stop agent {id} because its active run cancellation was not acknowledged"
+                ),
+                Some(status) => bail!("Agent cancellation did not settle: {status}"),
+                None => bail!("Agent cancellation returned no outcome"),
+            }
         }
         "archive_agent" | "kill_agent" => {
             let id = string(&input, "agentId")?;
@@ -391,10 +400,6 @@ pub(crate) async fn execute(
             }
             json!({"success":true})
         }
-        "list_profiles" => {
-            let mut config = app.config.mutable_snapshot();
-            json!({"profiles":config.get_mut("agentProfiles").map(Value::take).unwrap_or_else(|| json!([]))})
-        }
         "get_agent_activity" => {
             let id = string(&input, "agentId")?;
             let options = crate::activity::model::timeline_options(&input)?;
@@ -414,6 +419,9 @@ pub(crate) async fn execute(
                 .await?;
             json!({"success":true,"newMode":mode})
         }
+        "list_pending_permissions" => {
+            json!({"permissions":app.agents.pending_permissions().await?})
+        }
         "respond_to_permission" => {
             let id = string(&input, "agentId")?;
             app.agents
@@ -426,12 +434,13 @@ pub(crate) async fn execute(
                 .await?;
             json!({"success":true})
         }
-        _ => return execute_catalog_or_permissions(app, &actor, caller, name, input, cancel).await,
+        _ if caller.is_none() => return execute_owner_catalog(app, name, input, cancel).await,
+        _ => bail!("Unknown agent tool: {name}"),
     };
     Ok(result(structured))
 }
 
-fn prepare_create(input: &mut Value, caller: Option<&str>) -> Result<()> {
+fn prepare_create(input: &mut Value) -> Result<()> {
     strict_keys(
         input,
         &[
@@ -444,14 +453,8 @@ fn prepare_create(input: &mut Value, caller: Option<&str>) -> Result<()> {
             "cwd",
         ],
     )?;
-    if input
-        .get("cwd")
-        .is_some_and(|value| value.as_str().is_none_or(|cwd| cwd.trim().is_empty()))
-    {
+    if string(input, "cwd")?.trim().is_empty() {
         bail!("cwd must be a nonempty string");
-    }
-    if caller.is_none() && input.get("cwd").is_none() {
-        bail!("cwd is required outside an agent-scoped session");
     }
     for key in ["title", "provider", "initialPrompt"] {
         let trimmed = string(input, key)?.trim().to_owned();
@@ -464,94 +467,18 @@ fn prepare_create(input: &mut Value, caller: Option<&str>) -> Result<()> {
         input[key] = json!(trimmed);
     }
     provider_model(string(input, "provider")?, true)?;
-    let notifying = caller.is_some()
-        && input
-            .get("notifyOnFinish")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-    input["notifyOnFinish"] = json!(notifying);
+    input["notifyOnFinish"] = json!(false);
     input["kind"] = json!("mcp");
     input["promptFailure"] = json!("throw");
     Ok(())
 }
 
-async fn execute_catalog_or_permissions(
-    app: &Arc<AppState>,
-    actor: &Value,
-    caller: Option<&str>,
-    name: &str,
-    input: Value,
-    cancel: CancellationToken,
-) -> Result<Value> {
-    let structured = match name {
-        "cancel_agent" => {
-            let id = string(&input, "agentId")?;
-            let outcome = app.agents.control(actor, id, "cancel", json!({})).await?;
-            match outcome.get("status").and_then(Value::as_str) {
-                Some("settled") => json!({"success":true}),
-                Some("not_running") => json!({"success":false}),
-                Some("refused") => bail!(
-                    "Cannot stop agent {id} because its active run cancellation was not acknowledged"
-                ),
-                Some(status) => bail!("Agent cancellation did not settle: {status}"),
-                None => bail!("Agent cancellation returned no outcome"),
-            }
-        }
-        "list_pending_permissions" => {
-            json!({"permissions":app.agents.pending_permissions().await?})
-        }
-        _ => return execute_provider(app, caller, name, input, cancel).await,
-    };
-    Ok(result(structured))
-}
-
-async fn resolve_create(
-    app: &Arc<AppState>,
-    caller: Option<&str>,
-    mut input: Value,
-) -> Result<Value> {
-    let parent = match caller {
-        Some(id) => Some(
-            app.agents
-                .agent_snapshot(id)
-                .await?
-                .ok_or_else(|| anyhow!("Parent agent {id} not found"))?,
-        ),
-        None => None,
-    };
-    let cwd = super::workspace_tools::resolve_scoped_cwd(
-        app,
-        caller,
-        input.get("cwd").and_then(Value::as_str),
-    )
-    .await?;
-    let selected_provider = provider_model(string(&input, "provider")?, true)?.0;
-    let inherited = parent
-        .as_ref()
-        .filter(|value| value.get("provider").and_then(Value::as_str) == Some(selected_provider))
-        .and_then(|value| value.pointer("/config/providerOptions"))
-        .cloned();
+fn resolve_create(app: &AppState, mut input: Value) -> Result<Value> {
+    let cwd = super::workspace_tools::expand_path(app, string(&input, "cwd")?.trim(), None)?;
     let object = input
         .as_object_mut()
         .ok_or_else(|| anyhow!("Tool input must be an object"))?;
     object.insert("cwd".to_owned(), json!(cwd));
-    if input_directory_inherited(&parent, &object["cwd"])
-        && let Some(id) = parent.as_ref().and_then(|parent| parent.get("workspaceId"))
-    {
-        object.insert("workspaceId".to_owned(), id.clone());
-    }
-    if caller.is_some() {
-        let identity = app.transport.identity();
-        let server_id = string(&identity, "serverId")?;
-        let labels = object.entry("labels").or_insert_with(|| json!({}));
-        labels
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("labels must be an object"))?
-            .insert("paseo.parent-server-id".to_owned(), json!(server_id));
-    }
-    if let Some(options) = inherited {
-        object.insert("config".to_owned(), json!({"providerOptions":options}));
-    }
     if let Some(settings) = object.remove("settings") {
         for (key, target) in [
             ("modeId", "mode"),
@@ -568,10 +495,6 @@ async fn resolve_create(
     Ok(input)
 }
 
-fn input_directory_inherited(parent: &Option<Value>, cwd: &Value) -> bool {
-    parent.as_ref().is_some_and(|parent| parent["cwd"] == *cwd)
-}
-
 fn strict_keys(value: &Value, allowed: &[&str]) -> Result<()> {
     for key in value
         .as_object()
@@ -585,14 +508,17 @@ fn strict_keys(value: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-async fn execute_provider(
+async fn execute_owner_catalog(
     app: &Arc<AppState>,
-    caller: Option<&str>,
     name: &str,
     input: Value,
     cancel: CancellationToken,
 ) -> Result<Value> {
     let structured = match name {
+        "list_profiles" => {
+            let mut config = app.config.mutable_snapshot();
+            json!({"profiles":config.get_mut("agentProfiles").map(Value::take).unwrap_or_else(|| json!([]))})
+        }
         "list_providers" => {
             let entries = tokio::select! {
                 _ = cancel.cancelled() => bail!("Tool execution cancelled"),
@@ -632,7 +558,7 @@ async fn execute_provider(
             let (provider, model) = provider_model(string(&input, "provider")?, false)?;
             let cwd = super::workspace_tools::resolve_scoped_cwd(
                 app,
-                caller,
+                None,
                 input.get("cwd").and_then(Value::as_str),
             )
             .await?;
@@ -719,29 +645,53 @@ fn retain_fields(input: &mut Value, fields: &[&str]) {
 mod creation_tests {
     use super::*;
 
+    #[test]
+    fn local_provider_catalog_tools_are_owner_only() {
+        let owner = definitions(false);
+        let bound = definitions(true);
+        for name in [
+            "list_providers",
+            "list_models",
+            "list_profiles",
+            "inspect_provider",
+        ] {
+            assert!(owner.iter().any(|tool| tool["name"] == name), "{name}");
+            assert!(!bound.iter().any(|tool| tool["name"] == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn bound_create_references_the_remote_model_selection() {
+        let bound = definitions(true);
+        let create = bound
+            .iter()
+            .find(|tool| tool["name"] == "create_agent")
+            .unwrap();
+        let provider = create["inputSchema"]["properties"]["provider"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(provider.contains("models[].providerModel"));
+        assert!(provider.contains("list_remote_models"));
+        assert_eq!(
+            provider_model("openrouter/vendor/model", true).unwrap(),
+            ("openrouter", Some("vendor/model")),
+        );
+    }
+
     fn input() -> Value {
         json!({"title":"Task","provider":"codex/model","initialPrompt":"Do the task"})
     }
 
     #[test]
-    fn creation_uses_directory_or_inherits_calling_session() {
-        assert!(prepare_create(&mut input(), Some("parent")).is_ok());
-        assert!(prepare_create(&mut input(), None).is_err());
+    fn owner_creation_requires_a_destination_directory() {
+        assert!(prepare_create(&mut input()).is_err());
         let mut local = input();
         local["cwd"] = json!("/existing");
-        prepare_create(&mut local, None).unwrap();
-        assert_eq!(local["cwd"], "/existing");
+        prepare_create(&mut local.clone()).unwrap();
         for key in ["workspaceId", "workspace", "relationship", "worktree"] {
-            let mut retired = input();
+            let mut retired = local.clone();
             retired[key] = json!("old");
-            assert!(prepare_create(&mut retired, Some("parent")).is_err());
+            assert!(prepare_create(&mut retired).is_err());
         }
-    }
-
-    #[test]
-    fn directory_inheritance_never_rehomes_an_explicit_directory() {
-        let parent = Some(json!({"cwd":"/parent","workspaceId":"owner"}));
-        assert!(input_directory_inherited(&parent, &json!("/parent")));
-        assert!(!input_directory_inherited(&parent, &json!("/other")));
     }
 }

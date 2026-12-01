@@ -46,6 +46,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "terminal-input-mode-replay",
         "terminal-size-ownership",
         "workspaceTerminals",
+        "peerTerminalReview",
         "rewind",
         "agentTimelinePromptIndex",
         "agentHistorySearch",
@@ -116,6 +117,14 @@ mod tests {
     fn selected_commit_capability_is_advertised() {
         assert_eq!(
             super::features(&serde_json::json!({}), false)["gitSelectedCommit"],
+            true
+        );
+    }
+
+    #[test]
+    fn peer_terminal_review_capability_is_advertised() {
+        assert_eq!(
+            super::features(&serde_json::json!({}), false)["peerTerminalReview"],
             true
         );
     }

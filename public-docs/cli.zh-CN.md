@@ -10,7 +10,7 @@ Rust Paseo CLI 用于从终端管理 Agent 和 daemon。本文面向尚未发布
 
 直接运行 `paseo` 打开 CLI 聊天。显式设置使用 `paseo onboard`，托管运行使用 `paseo daemon start` 和 `paseo daemon status`。默认主目录仍为 `~/.paseo`。
 
-> **Agent 编排**：你可以让编程 Agent 使用 Paseo CLI 启动和管理其他 Agent。Paseo 会识别调用方，使 CLI 和 MCP 创建的执行者获得相同的目录与父级默认值。
+> **Agent 编排**：本地委派使用 Provider 原生子 Agent 工具。Agent 要跨已连接的 daemon 工作时，请参见[远程工作流](/docs/orchestration-workflows#work-on-another-machine)。CLI 仍可用于直接管理会话和编写脚本。
 
 ## 速查 {#quick-reference}
 
@@ -66,7 +66,7 @@ paseo usage ls --quiet
 
 ## 已连接的主机 {#connected-hosts}
 
-`--host` 选择要管理其已保存连接的 daemon。请用注册项的 `registrationId`，不要用标签。
+`--host` 选择要管理其对等注册的 daemon，不会修改应用中保存的连接，也不会向 Hub 注册 daemon。用 `registrationId` 管理注册项；Agent 则通过 `list_connected_daemons` 获取目标的 `serverId`。
 
 ```sh
 paseo --host localhost:6767 host add 'ssh://deploy@build-box' --label build-box --meta team=infra
@@ -171,6 +171,16 @@ paseo terminal kill <terminal-id>
 `--agent <id>` 选择会话的目录归属。不传它时，创建使用 `--cwd` 或当前目录。`ls --all` 列出主机上的所有终端，不能与 Agent 或目录过滤同时使用。
 
 使用 `--json` 获得结构化输出，用全局 `--host` 指定另一个 daemon。结果为协议兼容保留内部 `workspaceId`；请选择会话和目录，而不是管理这些 ID。
+
+### 审核已连接 daemon 的请求
+
+以所有者身份直连**目标** daemon，不要经由已连接主机的路由审核。列出待审核的终端或命令请求：
+
+```bash
+paseo terminal review
+```
+
+在真实 TTY 中用 `paseo terminal review <id>` 打开一项请求。核对确切的操作、目标和参数后，再回答 yes 或 no。批准仅适用于这一次请求。待审核请求在 120 秒后过期；发起请求的 Agent 或 MCP 客户端不能代替你批准。需要审核的操作见 [MCP 终端工具](/docs/mcp#terminals)。
 
 ## 脚本 {#scripts}
 

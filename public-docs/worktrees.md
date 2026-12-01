@@ -38,8 +38,6 @@ paseo script start web --agent <agent-id>
 paseo script stop web --agent <agent-id>
 ```
 
-The [MCP script tools](/docs/mcp#scripts) are `list_scripts`, `start_script` and `stop_script`. They accept `agentId`, defaulting to the calling agent; a top-level caller must provide it. Start and stop also require `scriptName`.
-
 ## Service ports
 
 Bind your service to `$PASEO_PORT`. An explicit script `port` wins; omit it to use dynamic allocation. By default the daemon asks the OS for an available ephemeral port.

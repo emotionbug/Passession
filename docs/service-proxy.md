@@ -31,12 +31,13 @@ Local and public routes use one combined leftmost label (`script--branch--projec
 Configured `paseo.json` scripts can be managed without addressing their backing terminal directly:
 
 ```bash
-paseo script ls [--cwd <path> | --workspace <workspace-id>]
-paseo script start <name> [--cwd <path> | --workspace <workspace-id>]
-paseo script stop <name> [--cwd <path> | --workspace <workspace-id>]
+paseo script ls [--cwd <path> | --agent <agent-id>]
+paseo script start <name> [--cwd <path> | --agent <agent-id>]
+paseo script stop <name> [--cwd <path> | --agent <agent-id>]
 ```
 
-The commands return the same script metadata shown by the workspace: lifecycle, service port, proxy URLs, health, exit code, and supervised terminal ID. `stop` terminates the managed terminal rather than only removing the proxy route, so normal script lifecycle cleanup remains authoritative. MCP exposes matching `list_workspace_scripts`, `start_workspace_script`, and `stop_workspace_script` tools; those require an explicit workspace ID.
+The commands return lifecycle, service port, proxy URLs, health, exit code, and supervised terminal
+ID. `stop` terminates the managed terminal rather than only removing the proxy route.
 
 ## Configuration
 

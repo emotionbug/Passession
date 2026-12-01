@@ -45,4 +45,4 @@ nav: 运行并行任务
 
 ## 让 Agent 协调这些任务 {#let-an-agent-coordinate-the-tasks}
 
-如果你想让 Agent 在现有目录中启动执行者并收集结果，请使用[编排](/docs/orchestration)。执行者会出现在 Paseo 中，你可以在它们工作时查看对话和改动。
+本地委派见[编排](/docs/orchestration)。只有 Provider 支持原生子 Agent 及目录选择时，才能把执行者分配到不同的检出目录；否则，请按上文自行打开并行会话。

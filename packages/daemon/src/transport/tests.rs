@@ -1,7 +1,7 @@
 use super::*;
 
-fn make_source(id: &str, modern: bool) -> (RequestContext, mpsc::Receiver<context::QueuedFrame>) {
-    RequestContext::attach(SourceConfig {
+fn source_config(id: &str, modern: bool) -> SourceConfig {
+    SourceConfig {
         id: id.into(),
         session_id: "same-session".into(),
         client_id: "same-client".into(),
@@ -16,7 +16,10 @@ fn make_source(id: &str, modern: bool) -> (RequestContext, mpsc::Receiver<contex
         routed: false,
         app_version: None,
         cancel: CancellationToken::new(),
-    })
+    }
+}
+fn make_source(id: &str, modern: bool) -> (RequestContext, mpsc::Receiver<context::QueuedFrame>) {
+    RequestContext::attach(source_config(id, modern))
 }
 fn make_request(source: &RequestContext, kind: &str, id: &str) -> RequestContext {
     source.for_request(json!({"type":kind,"requestId":id}))
@@ -26,6 +29,102 @@ fn json_frame(frame: &context::QueuedFrame) -> Value {
         panic!("expected text frame")
     };
     serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn source_provenance_is_not_shared_with_reconnected_or_routed_contexts() {
+    let (trusted, _) =
+        RequestContext::attach_test_authenticated_owner(source_config("trusted", true));
+    let mut ordinary = source_config("ordinary", true);
+    ordinary.permissions = trusted.source.permissions.clone();
+    ordinary.routed = true;
+    let (ordinary, _) = RequestContext::attach(ordinary);
+    assert_eq!(trusted.session_id(), ordinary.session_id());
+    assert_eq!(trusted.principal(), ordinary.principal());
+    assert_eq!(trusted.permissions(), ordinary.permissions());
+    assert!(trusted.is_authenticated_owner());
+    assert!(!trusted.is_host_channel());
+    assert!(ordinary.is_routed());
+    assert!(!ordinary.is_authenticated_owner());
+    assert!(!ordinary.is_host_channel());
+
+    let (host, _) = RequestContext::attach_test_host_channel(source_config("host", true));
+    let request = make_request(&host, "terminal.peer.perform.request", "one");
+    assert!(request.is_host_channel());
+    assert!(!request.is_authenticated_owner());
+}
+
+#[tokio::test]
+async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_host_channel() {
+    let transport = TransportService::new(Weak::new());
+    let credential = "a".repeat(43);
+    let local = json!({"auth":{"kind":"localCredential","token":credential}});
+    let ordinary = Value::Null;
+    let wrong = json!({"auth":{"kind":"localCredential","token":"wrong"}});
+    let mut routed = local.clone();
+    routed["routed"] = json!(true);
+    let (_, provenance) = transport.admit(&local, ChannelAdmission::Direct).await.unwrap();
+    assert_eq!(provenance, SourceProvenance::Ordinary);
+    *transport.local_credential.write().unwrap() = Some(credential);
+    for (hello, channel, expected) in [
+        (
+            &local,
+            ChannelAdmission::Direct,
+            SourceProvenance::AuthenticatedOwner,
+        ),
+        (
+            &ordinary,
+            ChannelAdmission::Direct,
+            SourceProvenance::Ordinary,
+        ),
+        (&wrong, ChannelAdmission::Direct, SourceProvenance::Ordinary),
+        (
+            &routed,
+            ChannelAdmission::Direct,
+            SourceProvenance::Ordinary,
+        ),
+        (
+            &local,
+            ChannelAdmission::Ordinary(None),
+            SourceProvenance::Ordinary,
+        ),
+        (
+            &local,
+            ChannelAdmission::Ordinary(Some(Admission::owner())),
+            SourceProvenance::Ordinary,
+        ),
+        (
+            &local,
+            ChannelAdmission::HostChannel(Admission::owner()),
+            SourceProvenance::HostChannel,
+        ),
+    ] {
+        let (admission, observed) = transport.admit(hello, channel).await.unwrap();
+        assert_eq!(admission.principal["kind"], "owner");
+        assert_eq!(observed, expected);
+    }
+
+    let hash = bcrypt::hash("configured", 4).unwrap();
+    transport.config.write().unwrap()["auth"] = json!({"password":hash});
+    let (_, provenance) = transport
+        .admit(&local, ChannelAdmission::Direct)
+        .await
+        .unwrap();
+    assert_eq!(provenance, SourceProvenance::AuthenticatedOwner);
+    let password = json!({"auth":{"kind":"password","password":"configured"}});
+    let (_, provenance) = transport
+        .admit(&password, ChannelAdmission::Direct)
+        .await
+        .unwrap();
+    assert_eq!(provenance, SourceProvenance::Ordinary);
+    assert_eq!(
+        transport.admit(&wrong, ChannelAdmission::Direct).await.err(),
+        Some("incorrect_password")
+    );
+    assert_eq!(
+        transport.admit(&ordinary, ChannelAdmission::Direct).await.err(),
+        Some("password_required")
+    );
 }
 
 #[test]
@@ -62,6 +161,18 @@ fn provider_task_stop_requires_workspace_write() {
         permissions::outbound("agent.provider_tasks.stop.response"),
         Some(&["workspace.write"][..])
     );
+}
+
+#[test]
+fn peer_terminal_submission_and_review_use_distinct_permissions() {
+    for (operation, required) in [("perform", "workspace.write"), ("review", "access.manage")] {
+        let request = json!({"type":format!("terminal.peer.{operation}.request")});
+        let response = json!({"type":format!("terminal.peer.{operation}.response")});
+        for grant in ["workspace.read", "workspace.write", "access.manage", "hub.execute"] {
+            assert_eq!(permissions::allows_inbound(&request, |p| p == grant), grant == required);
+            assert_eq!(permissions::allows_outbound(&response, |p| p == grant), grant == required);
+        }
+    }
 }
 
 #[test]

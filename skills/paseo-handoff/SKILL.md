@@ -6,23 +6,23 @@ user-invocable: true
 
 # Handoff Skill
 
-Transfer the current task — context, decisions, failed attempts, constraints — to a fresh agent. The receiving agent starts with **zero context**, so the handoff prompt must be a self-contained briefing.
+Transfer the current task — context, decisions, failed attempts, constraints — to another worker. A fresh worker starts with **zero context**, so the handoff prompt must be a self-contained briefing.
 
 **User's arguments:** $ARGUMENTS
 
 ## Prerequisites
 
-Read the **paseo** skill. Call `list_profiles` before choosing the receiving agent. Do not create it until you have read the configured profiles and their `notes`.
+Read the **paseo** skill. Use provider-native subagent tools for local work and the remote tools for a connected destination the user has selected. Don't use the CLI or human/unbound tools to create a local handoff.
 
 ## Parsing arguments
 
-1. **Agent profile** — explicit profile name first; otherwise choose the profile whose `notes` best match the work. Materialize it into `create_agent` as described by the **paseo** skill. If no profile fits, use Paseo's provider discovery fallback.
-2. **Directory** — use the requested existing directory on the selected host, or inherit the caller's directory. If the user requests a worktree, use an existing externally managed worktree path; Paseo does not provision one. Resolve the intended path before launching.
+1. **Agent settings** — use the requested provider-native settings for a local handoff. For a remote handoff, choose the model from `list_remote_models` on the destination. The injected tools cannot resolve a saved profile by name; use its settings only if supplied or already known and supported. Say when the requested selection isn't available.
+2. **Directory** — use the requested existing directory. Local placement follows the provider's rules; remote creation requires an explicit destination `cwd`. An externally managed Git worktree can be used if it already exists.
 3. **Task description** — anything else the user said.
 
 ## The handoff prompt
 
-The receiving agent has zero context. Include:
+Do not assume the receiving worker has your context. Include:
 
 ```
 ## Task
@@ -54,12 +54,8 @@ The receiving agent has zero context. Include:
 
 ## Launch
 
-Prepare the handoff as a fresh session:
+For a local handoff, give the briefing to a fresh provider-native child and report how the user can inspect its work. Don't represent a native child as an independent Paseo session. If the user needs a separate local conversation, give them the briefing to start it in the app.
 
-1. Select the existing local directory; preserve any directories and worktrees already in use.
-2. Call `create_agent` with a `[Handoff] <task>` title, the briefing as initial prompt, and `cwd` for explicit placement. An agent-scoped call may omit `cwd` to inherit the caller's directory.
-3. Return the agent and directory to the user, explaining that it remains in your subagent track until they detach it manually.
+For a new remote handoff, call `create_remote_agent` with the explicit destination `serverId`, an existing destination `cwd`, the chosen `providerModel` as `provider`, a `[Handoff] <task>` title, and the briefing as `initialPrompt`. Report the qualified `{serverId, agentId}` and directory. This managed child remains in the parent's Subagents track; detach is a user action. If the user instead asks to continue a specific existing remote session, reuse it via `send_remote_agent_prompt` without changing its parentage.
 
-Do not encode independence as a create mode and do not invoke CLI or wire-level detach operations. Detach is a user gesture in the subagents track.
-
-Do not wait or poll for the agent to finish.
+Report dispatch or creation, not completion. Do not poll for the handoff to finish.
