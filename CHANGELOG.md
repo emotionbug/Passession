@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Desktop: allow direct connections from other devices and set or change the local daemon’s password under **Settings → local host → Overview → Direct connections from other devices**. New installations still listen only on localhost. A running daemon keeps its previous settings until it restarts, and the page shows a restart notice until then.
+
 ## 0.13.54 - 2026-11-30
 
 ### Added

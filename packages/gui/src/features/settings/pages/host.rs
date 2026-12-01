@@ -367,7 +367,7 @@ pub fn draw_overview_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView)
 
     #[cfg(not(target_arch = "wasm32"))]
     if DESKTOP && host.local && platform::desktop_available() {
-        super::system::draw_local_daemon(ui, s, true);
+        super::system::draw_local_daemon(ui, s, Some(host));
     }
     super::daemon::draw_host_config(ui, s, host);
     draw_danger_zone(ui, s, host);
@@ -705,7 +705,9 @@ pub(super) fn restart(s: &mut Settings, env: &mut Env, server_id: String) {
     });
 }
 
-fn draw_restart_card(ui: &mut Ui, s: &Settings, host: &HostView) {
+/// The Restart button of `host`: asks first, and is disabled while the host is offline or
+/// already restarting.
+pub(super) fn restart_button(s: &Settings, host: &HostView, key: String) -> Ctl {
     let rt = |k: &str| t(&format!("settings.host.daemon.restart.{k}"));
     let restarting = s.restarting.get(&host.server_id).copied().unwrap_or(false);
     let id = host.server_id.clone();
@@ -726,15 +728,18 @@ fn draw_restart_card(ui: &mut Ui, s: &Settings, host: &HostView) {
             );
         })
     });
-    ui.card_begin();
     let label = rt(if restarting { "restarting" } else { "confirm" });
-    ui.row(
-        row(rt("title")).hint(rt("hint")).control(
-            button(format!("host.{}.restart", host.server_id), label, act)
-                .icon(Icon::RotateCw)
-                .ctl(),
-        ),
-    );
+    button(key, label, act).icon(Icon::RotateCw).ctl()
+}
+
+fn draw_restart_card(ui: &mut Ui, s: &Settings, host: &HostView) {
+    let rt = |k: &str| t(&format!("settings.host.daemon.restart.{k}"));
+    ui.card_begin();
+    ui.row(row(rt("title")).hint(rt("hint")).control(restart_button(
+        s,
+        host,
+        format!("host.{}.restart", host.server_id),
+    )));
     ui.card_end();
 }
 

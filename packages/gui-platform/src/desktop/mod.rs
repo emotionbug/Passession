@@ -662,6 +662,23 @@ async fn invoke_inner(
             }
             Ok(status)
         }
+        "desktop_daemon_direct_access_get" => {
+            if !args.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(PlatformError::invalid(
+                    "Expected empty direct access arguments.",
+                ));
+            }
+            daemon_service::direct_access(&desktop.daemon_runtime, &daemon_service::home()?, None)
+                .await
+        }
+        "desktop_daemon_direct_access_set" => {
+            daemon_service::direct_access(
+                &desktop.daemon_runtime,
+                &daemon_service::home()?,
+                Some(args),
+            )
+            .await
+        }
         "desktop_daemon_logs" => {
             let home = daemon_service::home()?;
             let status = daemon_service::status(&desktop.daemon_runtime, &home).await?;

@@ -70,7 +70,7 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, v: &View, section: &str) {
     }
     match section {
         #[cfg(not(target_arch = "wasm32"))]
-        "local-daemon" => system::draw_local_daemon(ui, s, v.hosts.iter().any(|host| host.local)),
+        "local-daemon" => system::draw_local_daemon(ui, s, v.hosts.iter().find(|host| host.local)),
         "notifications" => system::draw_notifications(ui, s),
         "diagnostics" => system::draw_diagnostics(ui, s),
         "about" => about::draw_about(ui, s, v),
@@ -169,6 +169,8 @@ pub fn sheet_head(s: &Settings, v: &View, sheet: &Sheet) -> SheetHead {
         SheetKind::UsageOptions { .. } => SheetHead::new(super::i18n::t("providerUsage.options")),
         SheetKind::ConfigReload(p) => daemon::config_reload_head(sheet.id, p),
         SheetKind::PluginLogs(p) => plugins::logs_head(sheet.id, p),
+        #[cfg(not(target_arch = "wasm32"))]
+        SheetKind::DaemonPassword(p) => system::password_head(sheet.id, p),
     }
 }
 
@@ -187,6 +189,8 @@ pub fn sheet_body(ui: &mut Ui, s: &Settings, v: &View, sheet: &Sheet) {
         SheetKind::UsageOptions { host } => usage::options_body(ui, s, v, host),
         SheetKind::ConfigReload(p) => daemon::config_reload_body(ui, p),
         SheetKind::PluginLogs(p) => plugins::logs_body(ui, p),
+        #[cfg(not(target_arch = "wasm32"))]
+        SheetKind::DaemonPassword(p) => system::password_body(ui, sheet.id, p),
     }
 }
 
@@ -199,6 +203,8 @@ pub fn sheet_busy(sheet: &Sheet) -> bool {
         SheetKind::Skills(p) => p.saving,
         SheetKind::AddModel(p) => p.saving,
         SheetKind::Profile(p) => p.form.submitting,
+        #[cfg(not(target_arch = "wasm32"))]
+        SheetKind::DaemonPassword(p) => p.saving(),
         _ => false,
     }
 }

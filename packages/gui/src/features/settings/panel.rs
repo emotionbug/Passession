@@ -450,6 +450,7 @@ impl SettingsPanel {
         let closed_editor = self.sheet_only && !self.overlay_open();
         let mut dirty = !self.sheet_only;
         let events = std::mem::take(&mut ui.events);
+        let hosts = host::hosts(&ui.state);
         for event in &events {
             match event {
                 paseo_gui_core::CoreEvent::Response {
@@ -481,7 +482,15 @@ impl SettingsPanel {
                 // connection re-reads config, provider snapshot, usage, plugins.
                 paseo_gui_core::CoreEvent::Connected { host_id, .. } if !closed_editor => {
                     let id = host_id.clone();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let local = self.st.local_daemon.loaded
+                        && hosts.iter().any(|h| h.local && h.server_id == id);
                     self.with_env(cx, ui, |s, env| {
+                        // The replacement may listen elsewhere or check another password.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if local {
+                            pages::system::refresh_local_daemon(s, env);
+                        }
                         pages::on_status_change(s, &id);
                         pages::profiles::on_reconnect(s, env, &id);
                     });
@@ -492,7 +501,6 @@ impl SettingsPanel {
         }
         ui.events = events;
         // Connection status changes reload host-bound flows.
-        let hosts = host::hosts(&ui.state);
         for h in &hosts {
             let previous = self.st.last_status.insert(h.server_id.clone(), h.status);
             if !closed_editor && previous.is_some() && previous != Some(h.status) {

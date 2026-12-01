@@ -15,7 +15,10 @@ use super::ui::overlay::{Confirm, Menu};
 
 pub enum SheetKind {
     Form(FormSheet),
-    Report { title: String, text: String },
+    Report {
+        title: String,
+        text: String,
+    },
     Confirm(Confirm),
     SystemPrompt(daemon::SystemPromptSheet),
     TerminalProfile(daemon::TerminalProfileSheet),
@@ -24,9 +27,13 @@ pub enum SheetKind {
     AddModel(providers::AddModelSheet),
     Diagnostic(providers::DiagnosticSheet),
     Profile(Box<profiles::ProfileSheet>),
-    UsageOptions { host: String },
+    UsageOptions {
+        host: String,
+    },
     PluginLogs(plugins::LogsSheet),
     ConfigReload(daemon::ConfigReloadSheet),
+    #[cfg(not(target_arch = "wasm32"))]
+    DaemonPassword(system::PasswordSheet),
 }
 
 pub struct Sheet {

@@ -1,15 +1,19 @@
-//! Starts the independent local daemon through the bundled CLI, never owning it.
+//! Manages the independent local daemon through the bundled CLI, never owning it.
 
 use crate::action::PlatformError;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
 
 /// Unpacked, platform-native release assets (never inside an archive).
 pub(super) struct DaemonRuntime {
@@ -230,6 +234,179 @@ fn arguments(command: &str, home: &Path, runtime: Option<&Path>) -> Vec<OsString
     args
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DirectAccessMode {
+    Unchanged,
+    Local,
+    Network,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectAccessPatch<'a> {
+    mode: DirectAccessMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<&'a str>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectAccessStatus<'a> {
+    #[serde(borrow)]
+    listen: Cow<'a, str>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    network: Option<bool>,
+    password_set: bool,
+    listen_overridden: bool,
+    password_overridden: bool,
+}
+
+pub(super) async fn direct_access(
+    cached: &OnceCell<DaemonRuntime>,
+    home: &Path,
+    patch: Option<&Value>,
+) -> Result<Value, PlatformError> {
+    let input = patch.map(direct_access_input).transpose()?;
+    run_direct_access(runtime(cached).await?, home, input).await
+}
+
+fn direct_access_input(value: &Value) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+    let patch = DirectAccessPatch::deserialize(value).map_err(|_| {
+        PlatformError::invalid("Expected a direct access mode and an optional password string.")
+    })?;
+    let mut input = Zeroizing::new(Vec::new());
+    serde_json::to_writer(&mut *input, &patch)
+        .map_err(|_| PlatformError::invalid("Could not encode the direct access settings."))?;
+    Ok(input)
+}
+
+async fn run_direct_access(
+    runtime: &DaemonRuntime,
+    home: &Path,
+    input: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Value, PlatformError> {
+    let mut args = arguments("direct-access", home, None);
+    if input.is_some() {
+        args.push("--apply-stdin".into());
+    }
+    let mut command = daemon_command(runtime, args);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|_| {
+        PlatformError::new(
+            "DAEMON_DIRECT_ACCESS_START",
+            "Could not start the bundled Paseo CLI for direct access settings.",
+        )
+    })?;
+    let stdout = child.stdout.take().ok_or_else(direct_access_io_error)?;
+    let stderr = child.stderr.take().ok_or_else(direct_access_io_error)?;
+    let stdin = child.stdin.take();
+    let write = async move {
+        // Dropping stdin signals EOF. Let a nonzero exit explain a broken pipe,
+        // since an older CLI can reject the command without reading any input.
+        Ok(match (input, stdin) {
+            (Some(input), Some(mut stdin)) => {
+                stdin.write_all(&input).await.is_ok() && stdin.shutdown().await.is_ok()
+            }
+            (None, _) => true,
+            _ => false,
+        })
+    };
+    let (written, status, stdout, stderr) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(
+            write,
+            child.wait(),
+            read_direct_access_output(stdout),
+            read_direct_access_output(stderr),
+        )
+    })
+    .await
+    .map_err(|_| {
+        PlatformError::new(
+            "DAEMON_TIMEOUT",
+            "The local daemon direct access command timed out.",
+        )
+    })?
+    .map_err(|_| direct_access_io_error())?;
+    if !status.success() {
+        return Err(direct_access_failure(&stderr));
+    }
+    if !written {
+        return Err(direct_access_io_error());
+    }
+    // Do not pass through any extra properties a CLI might have printed.
+    let status: DirectAccessStatus<'_> =
+        serde_json::from_slice(&stdout).map_err(|_| direct_access_output_error())?;
+    serde_json::to_value(status).map_err(|_| direct_access_output_error())
+}
+
+async fn read_direct_access_output(
+    pipe: impl AsyncRead + Unpin,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Zeroizing::new(Vec::new());
+    pipe.take((LIMIT + 1) as u64).read_to_end(&mut bytes).await?;
+    if bytes.len() > LIMIT {
+        return Err(std::io::Error::other("CLI output exceeded the capture limit"));
+    }
+    Ok(bytes)
+}
+
+fn direct_access_io_error() -> PlatformError {
+    PlatformError::new(
+        "DAEMON_DIRECT_ACCESS_IO",
+        "Could not communicate with the bundled Paseo CLI for direct access settings.",
+    )
+}
+
+fn direct_access_output_error() -> PlatformError {
+    PlatformError::new(
+        "DAEMON_DIRECT_ACCESS_OUTPUT",
+        "The bundled Paseo CLI returned an invalid direct access status.",
+    )
+}
+
+fn direct_access_failure(stderr: &[u8]) -> PlatformError {
+    if stderr.starts_with(b"error: unrecognized subcommand 'direct-access'")
+        || stderr.starts_with(b"error: unexpected argument '--apply-stdin' found")
+    {
+        return PlatformError::new(
+            "DAEMON_DIRECT_ACCESS_UNAVAILABLE",
+            "Update the local Paseo daemon to manage direct access settings.",
+        );
+    }
+    #[derive(Deserialize)]
+    struct ErrorResponse<'a> {
+        #[serde(borrow)]
+        error: ErrorCode<'a>,
+    }
+    #[derive(Deserialize)]
+    struct ErrorCode<'a> {
+        code: &'a str,
+    }
+    // CLI diagnostics may echo input. Only recognized codes choose fixed copy.
+    let code = serde_json::from_slice::<ErrorResponse<'_>>(stderr)
+        .map(|response| response.error.code)
+        .unwrap_or_default();
+    let message = match code {
+        "DIRECT_ACCESS_PASSWORD_REQUIRED" => "Set a password before allowing network connections.",
+        "DIRECT_ACCESS_LISTEN_OVERRIDDEN" => "The daemon's listen address is set outside these settings.",
+        "DIRECT_ACCESS_PASSWORD_OVERRIDDEN" => "The daemon's password is set outside these settings.",
+        "DIRECT_ACCESS_UNSUPPORTED_LISTEN" => "The daemon's listen address does not use TCP.",
+        "DIRECT_ACCESS_INVALID_PASSWORD" => "Enter a valid daemon password.",
+        _ => {
+            return PlatformError::new(
+                "DAEMON_DIRECT_ACCESS_FAILED",
+                "The bundled Paseo CLI could not manage direct access settings.",
+            );
+        }
+    };
+    PlatformError::new(code, message)
+}
+
 pub(super) async fn status(
     cached: &OnceCell<DaemonRuntime>,
     home: &Path,
@@ -313,6 +490,78 @@ async fn ensure_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_daemon_direct_access_uses_local_home_and_redacts_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("paseo");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+[ "$1" = daemon ] && [ "$2" = direct-access ] && [ "$3" = --home ] &&
+[ "$4" = "$PASEO_TEST_DIRECT_ACCESS_HOME" ] && [ "$5" = --json ] || exit 7
+if [ "$#" -eq 6 ] && [ "$6" = --apply-stdin ]; then
+    input=$(cat)
+    [ "$input" = '{"mode":"network","password":"example $password \"quoted\""}' ] || exit 8
+    printf '%s\n' '{"listen":"0.0.0.0:6767","network":true,"passwordSet":true,"listenOverridden":false,"passwordOverridden":false,"password":"example","hash":"secret"}'
+elif [ "$#" -eq 5 ]; then
+    [ -z "$(cat)" ] || exit 9
+    printf '%s\n' '{"listen":"/tmp/daemon.sock","network":null,"passwordSet":false,"listenOverridden":false,"passwordOverridden":false}'
+else
+    exit 10
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = directory.path().join("daemon home");
+        let runtime = DaemonRuntime {
+            executable,
+            working_directory: directory.path().to_owned(),
+            environment: HashMap::from([(
+                "PASEO_TEST_DIRECT_ACCESS_HOME".into(),
+                home.to_str().unwrap().into(),
+            )]),
+        };
+        let observed = run_direct_access(&runtime, &home, None).await.unwrap();
+        assert_eq!(
+            observed,
+            json!({"listen":"/tmp/daemon.sock","network":null,"passwordSet":false,"listenOverridden":false,"passwordOverridden":false})
+        );
+        let patch = json!({"mode":"network", "password":"example $password \"quoted\""});
+        let observed = run_direct_access(&runtime, &home, Some(direct_access_input(&patch).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            observed,
+            json!({"listen":"0.0.0.0:6767","network":true,"passwordSet":true,"listenOverridden":false,"passwordOverridden":false})
+        );
+    }
+
+    #[test]
+    fn desktop_daemon_direct_access_errors_never_echo_cli_diagnostics_or_input() {
+        let unsupported =
+            direct_access_failure(b"error: unrecognized subcommand 'direct-access'\n");
+        assert_eq!(unsupported.code, "DAEMON_DIRECT_ACCESS_UNAVAILABLE");
+
+        let overridden = direct_access_failure(
+            br#"{"error":{"code":"DIRECT_ACCESS_PASSWORD_OVERRIDDEN","message":"secret"}}"#,
+        );
+        assert_eq!(overridden.code, "DIRECT_ACCESS_PASSWORD_OVERRIDDEN");
+        assert!(!overridden.message.contains("secret"));
+
+        let unknown = direct_access_failure(br#"{"error":{"code":"secret","message":"secret"}}"#);
+        assert_eq!(unknown.code, "DAEMON_DIRECT_ACCESS_FAILED");
+        assert!(!unknown.message.contains("secret"));
+
+        let patch = json!({"mode":"secret"});
+        let invalid = direct_access_input(&patch).unwrap_err();
+        assert_eq!(invalid.code, "invalid");
+        assert!(!invalid.message.contains("secret"));
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

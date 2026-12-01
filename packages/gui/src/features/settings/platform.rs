@@ -236,10 +236,12 @@ pub(super) fn handle_event(s: &mut Settings, env: &mut Env, event: &Event) -> bo
                 action.downcast_ref::<PlatformAction>()
                 && let Some(then) = s.take_bridge_job(*request)
             {
-                let result = result
-                    .as_ref()
-                    .map(to_value)
-                    .map_err(|error| ReqError::msg(error_text(error)));
+                // Keep the code: a page picks its own wording for the failures it knows.
+                let result = result.as_ref().map(to_value).map_err(|error| ReqError {
+                    code: error.code.clone(),
+                    message: error_text(error),
+                    outcome_unknown: false,
+                });
                 then(s, env, result);
                 applied = true;
             }

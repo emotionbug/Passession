@@ -127,13 +127,17 @@ Legacy fields `log.level` and `log.format` are still supported and map to the ne
 
 You can require a password to connect to the daemon. When set, all HTTP and WebSocket clients must authenticate. Only the `/api/health` liveness endpoint is exempt, so that process supervisors and load balancers can probe without credentials.
 
-The easiest way to set a password is with the CLI:
+On the daemon computer, open **Settings → local host → Overview → Direct connections from other devices**. With no local host connected, open **Settings → Local daemon** instead. Leave **Allow connections from other devices** off to listen only on this computer. Turning it on selects all IPv4 interfaces on the existing port; if no password is set, the app asks for one first. **Password** sets or changes the password on its own. A running daemon keeps its previous settings until it restarts: the page shows **Restart to apply** until then. Turning the setting off again keeps the password. On another device, choose **Add host → Direct connection** and enter the address shown under **Address to connect to**, or the daemon computer’s VPN address and port, with the password. Use a trusted network or TLS; the password does not encrypt the connection.
+
+On a headless host, set the password from an interactive terminal:
 
 ```bash
 paseo daemon set-password
 ```
 
-This prompts for a password, writes the bcrypt hash to `config.json`, and tells you to restart the daemon. Authentication is a startup setting, so `paseo reload` will also report it as restart-required.
+`set-password` prompts without echoing your input and writes the bcrypt hash to `config.json`. Authentication is a startup setting; `paseo reload` reports that a restart is required.
+
+For direct access from another device, also select a reachable listen address before restarting. For example, `paseo daemon config set daemon.listen 192.168.1.10:6767` binds only to that LAN address; substitute the daemon computer’s own address. Use `0.0.0.0:6767` only if you intend to listen on every IPv4 interface.
 
 Alternatively, set the `PASEO_PASSWORD` environment variable (plaintext, hashed automatically at startup):
 

@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::features::settings::host::HostView;
 use crate::features::settings::host::Status;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::get;
@@ -14,6 +16,11 @@ use crate::features::settings::ui::draw::Icon;
 use crate::features::settings::ui::kit::{Ctl, Ui, Variant, button, row, switch};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod direct_access;
+#[cfg(not(target_arch = "wasm32"))]
+pub use direct_access::{PasswordSheet, password_body, password_head};
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct LocalDaemonState {
     pub settings: Value,
@@ -22,6 +29,7 @@ pub struct LocalDaemonState {
     pub(crate) loaded: bool,
     saving: bool,
     starting: bool,
+    access: direct_access::State,
     pub error: Option<String>,
 }
 
@@ -74,7 +82,7 @@ fn load_local_daemon(s: &mut Settings, env: &mut Env) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_local_daemon(s: &mut Settings, env: &mut Env) {
-    s.desktop(env, "desktop_daemon_status", json!({}), |s, _, result| {
+    s.desktop(env, "desktop_daemon_status", json!({}), |s, env, result| {
         let state = &mut s.local_daemon;
         state.loading = false;
         state.loaded = true;
@@ -82,6 +90,7 @@ pub(crate) fn refresh_local_daemon(s: &mut Settings, env: &mut Env) {
             Ok(daemon) => state.daemon = daemon,
             Err(error) => state.error = Some(error.text()),
         }
+        direct_access::load(s, env);
     });
 }
 
@@ -132,9 +141,12 @@ fn start_local_daemon(s: &mut Settings, env: &mut Env) {
     });
 }
 
+/// The local daemon's card and, under it, who may connect to it. `local` is its host entry
+/// when the app is connected to it.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, has_local_host: bool) {
+pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
     let state = &s.local_daemon;
+    let has_local_host = local.is_some();
     ui.section_title(&t("desktop.daemon.title"), None, None);
     if state.loading && !state.loaded {
         ui.card_begin();
@@ -234,6 +246,7 @@ pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, has_local_host: bool) {
     );
     ui.card_end();
     ui.gap(24.0);
+    direct_access::draw(ui, s, local);
 }
 
 // ------------------------------------------------------------ notifications
@@ -717,6 +730,14 @@ mod tests {
             json!({"status": "stopped", "owner": "detached"}),
         );
         assert!(s.local_daemon.loaded);
+        // The card under the status reads who may connect.
+        reply(
+            &mut s,
+            &mut env,
+            "desktop_daemon_direct_access_get",
+            json!({}),
+            json!({"listen": "127.0.0.1:6767", "network": false, "passwordSet": false}),
+        );
 
         let disabled = json!({"daemon": {"startDaemonIfNotRunning": false}});
         set_local_autostart(&mut s, &mut env, false);
