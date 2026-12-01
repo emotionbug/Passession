@@ -15,6 +15,7 @@ pub use context::{
     MAX_BUFFERED_BYTES, MAX_FRAME_BYTES, OutboundFrame, OwnedOperation, OwnedSubscription,
     RequestContext, has_capability, message_type, request_id,
 };
+pub(crate) use http::direct_access_tcp;
 pub(crate) use identity::ensure_server_id;
 pub use identity::{generate_local_pairing_offer, hash_daemon_password, offline_pairing_offer};
 

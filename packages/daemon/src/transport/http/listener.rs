@@ -56,6 +56,21 @@ fn parse(value: &str) -> Result<Target> {
     })
 }
 
+/// Inspect the configured target without resolving DNS or binding a listener.
+pub(crate) fn direct_access_tcp(value: &str) -> Result<Option<(u16, bool)>> {
+    Ok(match parse(value)? {
+        Target::Tcp { host, port } => {
+            let loopback = host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                    ip.is_loopback()
+                        || matches!(ip, std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback()))
+                });
+            Some((port, !loopback))
+        }
+        Target::Socket(_) | Target::Pipe(_) => None,
+    })
+}
+
 enum Bound {
     Tcp(TcpListener),
     #[cfg(unix)]

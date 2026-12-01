@@ -55,11 +55,6 @@ pub fn save(home: &Path, value: &Value) -> Result<()> {
 pub fn atomic_private_write(path: &Path, raw: &[u8]) -> Result<()> {
     let parent = path.parent().context("Configuration path has no parent")?;
     fs::create_dir_all(parent).context("[Config] Failed to create configuration directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
     // Preserve an existing symlink rather than replacing the user's link.
     let destination: PathBuf = match fs::canonicalize(path) {
         Ok(path) => path,
@@ -86,6 +81,11 @@ pub fn atomic_private_write(path: &Path, raw: &[u8]) -> Result<()> {
         .map_err(|error| error.error)
         .context("[Config] Failed to replace configuration")?;
     private_file(&destination);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
     Ok(())
 }
 

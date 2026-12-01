@@ -1,4 +1,5 @@
 //! Persisted daemon configuration and its serialized live-settings transaction.
+pub(crate) mod direct_access;
 mod resolve;
 mod schema;
 mod storage;

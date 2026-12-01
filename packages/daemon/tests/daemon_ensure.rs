@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -166,6 +167,288 @@ fn success(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("CLI output must be JSON")
 }
 
+fn direct_access(
+    fixture: &Fixture,
+    home: &Path,
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+) -> Output {
+    let mut command = fixture.cli();
+    command
+        .args(["daemon", "direct-access", "--json", "--home"])
+        .arg(home)
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(input) = input {
+        let mut child = command
+            .arg("--apply-stdin")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    } else {
+        command.output().unwrap()
+    }
+}
+
+fn direct_access_error(output: Output, code: &str) {
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], code, "{error}");
+}
+
+#[test]
+fn direct_access_fresh_home_stays_loopback_and_uninitialized() {
+    let fixture = Fixture::new(false);
+    let home = fixture.root.path().join("not-created");
+    let expected = json!({
+        "listen":"127.0.0.1:6767","network":false,"passwordSet":false,
+        "listenOverridden":false,"passwordOverridden":false
+    });
+    assert_eq!(success(direct_access(&fixture, &home, None, &[])), expected);
+    assert_eq!(
+        success(direct_access(
+            &fixture,
+            &home,
+            Some(br#"{"mode":"unchanged"}"#),
+            &[]
+        )),
+        expected
+    );
+    direct_access_error(
+        direct_access(&fixture, &home, Some(br#"{"mode":"network"}"#), &[]),
+        "DIRECT_ACCESS_PASSWORD_REQUIRED",
+    );
+    assert!(!home.exists());
+    direct_access_error(
+        fixture
+            .cli()
+            .args(["daemon", "direct-access", "--json", "--host", "127.0.0.1:1"])
+            .output()
+            .unwrap(),
+        "LOCAL_OPERATION",
+    );
+}
+
+#[test]
+fn direct_access_saves_both_fields_and_preserves_the_password_and_tcp_port() {
+    let fixture = Fixture::new(false);
+    let path = fixture.home.join("config.json");
+    let mut config = read_json(&path);
+    config["daemon"]["listen"] = json!("[::1]:7681");
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    assert_eq!(
+        success(direct_access(&fixture, &fixture.home, None, &[]))["network"],
+        false
+    );
+
+    let password = " meaningful 🥚 spaces ";
+    let input = serde_json::to_vec(&json!({"mode":"network","password":password})).unwrap();
+    let network = success(direct_access(&fixture, &fixture.home, Some(&input), &[]));
+    assert_eq!(
+        network,
+        json!({
+            "listen":"0.0.0.0:7681","network":true,"passwordSet":true,
+            "listenOverridden":false,"passwordOverridden":false
+        })
+    );
+    assert_eq!(
+        success(direct_access(&fixture, &fixture.home, None, &[])),
+        network
+    );
+    let saved = read_json(&path);
+    let hash = saved["daemon"]["auth"]["password"].as_str().unwrap();
+    assert!(bcrypt::verify(password, hash).unwrap());
+    assert_eq!(saved["daemon"]["mcp"], config["daemon"]["mcp"]);
+    assert!(!fs::read_to_string(&path).unwrap().contains(password));
+
+    let local = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"local"}"#),
+        &[],
+    ));
+    assert_eq!(local["listen"], "127.0.0.1:7681");
+    assert_eq!(local["network"], false);
+    assert_eq!(local["passwordSet"], true);
+    assert_eq!(read_json(&path)["daemon"]["auth"]["password"], hash);
+
+    let restored = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"network"}"#),
+        &[],
+    ));
+    assert_eq!(restored, network);
+    assert_eq!(read_json(&path)["daemon"]["auth"]["password"], hash);
+}
+
+#[test]
+fn direct_access_errors_leave_non_tcp_and_invalid_config_intact() {
+    let fixture = Fixture::new(false);
+    let path = fixture.home.join("config.json");
+    let persisted = br#"{"daemon":{"listen":"unix:///private/paseo:9876.sock"}}"#;
+    fs::write(&path, persisted).unwrap();
+    let read = success(direct_access(&fixture, &fixture.home, None, &[]));
+    assert_eq!(read["listen"], "unix:///private/paseo:9876.sock");
+    assert_eq!(read["network"], Value::Null);
+    for (input, code) in [
+        (
+            br#"{"mode":"network","password":"should-not-save"}"#.as_slice(),
+            "DIRECT_ACCESS_UNSUPPORTED_LISTEN",
+        ),
+        (
+            br#"{"mode":"local"}"#.as_slice(),
+            "DIRECT_ACCESS_UNSUPPORTED_LISTEN",
+        ),
+        (
+            br#"{"mode":"unchanged","password":null}"#.as_slice(),
+            "DIRECT_ACCESS_INPUT",
+        ),
+        (
+            br#"{"mode":"unchanged","password":"  \t"}"#.as_slice(),
+            "DIRECT_ACCESS_INVALID_PASSWORD",
+        ),
+        (
+            br#"{"mode":"unchanged","password":"sample\u0000value"}"#.as_slice(),
+            "DIRECT_ACCESS_INVALID_PASSWORD",
+        ),
+        (
+            br#"{"mode":"should-not-leak","password":"private-plaintext"}"#.as_slice(),
+            "DIRECT_ACCESS_INPUT",
+        ),
+    ] {
+        let output = direct_access(&fixture, &fixture.home, Some(input), &[]);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-plaintext"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("should-not-leak"));
+        direct_access_error(output, code);
+        assert_eq!(fs::read(&path).unwrap(), persisted.as_slice());
+    }
+    let too_long = serde_json::to_vec(&json!({"mode":"unchanged","password":"é".repeat(37)})).unwrap();
+    direct_access_error(
+        direct_access(&fixture, &fixture.home, Some(&too_long), &[]),
+        "DIRECT_ACCESS_INVALID_PASSWORD",
+    );
+    assert_eq!(fs::read(&path).unwrap(), persisted.as_slice());
+    let password_only = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"unchanged","password":"socket password"}"#),
+        &[],
+    ));
+    assert_eq!(password_only["listen"], read["listen"]);
+    assert_eq!(password_only["network"], Value::Null);
+    assert_eq!(password_only["passwordSet"], true);
+    assert_eq!(read_json(&path)["daemon"]["listen"], read["listen"]);
+
+    let invalid_cost = format!("$2b$00${}", ".".repeat(53));
+    let invalid_password = serde_json::to_vec(&json!({
+        "daemon":{"listen":"6767", "auth":{"password":invalid_cost}}
+    }))
+    .unwrap();
+    fs::write(&path, &invalid_password).unwrap();
+    direct_access_error(
+        direct_access(&fixture, &fixture.home, Some(br#"{"mode":"network"}"#), &[]),
+        "DIRECT_ACCESS_PASSWORD_REQUIRED",
+    );
+    assert_eq!(fs::read(&path).unwrap(), invalid_password);
+
+    let corrupt = br#"{"daemon":{"auth":{"password":"private-malformed-hash"}}}"#;
+    fs::write(&path, corrupt).unwrap();
+    let output = direct_access(&fixture, &fixture.home, None, &[]);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-malformed-hash"));
+    direct_access_error(output, "DIRECT_ACCESS_CONFIG");
+    assert_eq!(fs::read(&path).unwrap(), corrupt.as_slice());
+}
+
+#[test]
+fn direct_access_reports_overrides_without_saving_them_or_counting_env_auth_as_durable() {
+    let fixture = Fixture::new(false);
+    let path = fixture.home.join("config.json");
+    let persisted = br#"{"daemon":{}}"#;
+    fs::write(&path, persisted).unwrap();
+    let password_env = [("PASEO_PASSWORD", "env password"), ("PORT", "9091")];
+    let state = success(direct_access(&fixture, &fixture.home, None, &password_env));
+    assert_eq!(state["listen"], "127.0.0.1:9091");
+    assert_eq!(state["listenOverridden"], false); // PORT is a fallback, not an override.
+    assert_eq!(state["passwordSet"], true);
+    assert_eq!(state["passwordOverridden"], true);
+    direct_access_error(
+        direct_access(
+            &fixture,
+            &fixture.home,
+            Some(br#"{"mode":"network"}"#),
+            &password_env,
+        ),
+        "DIRECT_ACCESS_PASSWORD_REQUIRED",
+    );
+    direct_access_error(
+        direct_access(
+            &fixture,
+            &fixture.home,
+            Some(br#"{"mode":"unchanged","password":"new password"}"#),
+            &password_env,
+        ),
+        "DIRECT_ACCESS_PASSWORD_OVERRIDDEN",
+    );
+
+    let listen_env = [
+        ("PASEO_LISTEN", "desktop.example:9876"),
+        ("PASEO_PASSWORD", " \t"),
+    ];
+    let state = success(direct_access(&fixture, &fixture.home, None, &listen_env));
+    assert_eq!(state["listen"], "desktop.example:9876");
+    assert_eq!(state["network"], true);
+    assert_eq!(state["listenOverridden"], true);
+    assert_eq!(state["passwordOverridden"], false);
+    direct_access_error(
+        direct_access(
+            &fixture,
+            &fixture.home,
+            Some(br#"{"mode":"local"}"#),
+            &listen_env,
+        ),
+        "DIRECT_ACCESS_LISTEN_OVERRIDDEN",
+    );
+    assert_eq!(fs::read(&path).unwrap(), persisted.as_slice());
+    let local = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"local"}"#),
+        &password_env,
+    ));
+    assert_eq!(local["listen"], "127.0.0.1:9091");
+    let saved = read_json(&path);
+    assert_eq!(saved["daemon"]["listen"], local["listen"]);
+    assert!(saved["daemon"].get("auth").is_none());
+}
+
+#[test]
+fn direct_access_uses_the_live_service_environment_not_the_callers() {
+    let fixture = Fixture::new(true);
+    let path = fixture.home.join("config.json");
+    let before = fs::read(&path).unwrap();
+    success(
+        fixture
+            .ensure(true)
+            .env("PASEO_LISTEN", "localhost:0")
+            .output()
+            .unwrap(),
+    );
+    let status = success(direct_access(&fixture, &fixture.home, None, &[]));
+    assert_eq!(status["listen"], "localhost:0");
+    assert_eq!(status["network"], false);
+    assert_eq!(status["listenOverridden"], true);
+    direct_access_error(
+        direct_access(&fixture, &fixture.home, Some(br#"{"mode":"local"}"#), &[]),
+        "DIRECT_ACCESS_LISTEN_OVERRIDDEN",
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 #[test]
 fn running_unmanaged_daemon_is_not_adopted_or_changed() {
     let fixture = Fixture::new(true);
@@ -230,11 +513,16 @@ fn concurrent_first_ensures_share_one_detached_installation_and_restart_without_
 }
 
 #[test]
-fn fresh_systemd_install_enables_the_unit_and_restarts_through_it() {
+fn direct_access_saved_listen_is_used_on_managed_service_restart() {
     let fixture = Fixture::new(true);
+    let path = fixture.home.join("config.json");
+    let mut config = read_json(&path);
+    config["daemon"]["listen"] = json!("localhost:0");
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     let started = success(fixture.ensure(true).output().unwrap());
     assert_eq!(started["state"], "installed");
     assert_eq!(started["owner"], "systemd-user");
+    assert!(started["listen"].as_str().unwrap().starts_with("localhost:"));
     let unit = fixture.units().join("paseo.service");
     let content = fs::read_to_string(&unit).unwrap();
     let selection = fixture.selection();
@@ -242,9 +530,23 @@ fn fresh_systemd_install_enables_the_unit_and_restarts_through_it() {
     assert!(content.contains("__launcher --home"));
     assert!(fixture.root.path().join("enabled-paseo.service").exists());
     success(fixture.command("stop").output().unwrap());
+    let saved = success(direct_access(
+        &fixture,
+        &fixture.home,
+        Some(br#"{"mode":"local"}"#),
+        &[("PASEO_LISTEN", "192.0.2.1:1")],
+    ));
+    assert_eq!(saved["listen"], "127.0.0.1:0");
+    assert_eq!(saved["listenOverridden"], false);
     let restarted = success(fixture.ensure(false).output().unwrap());
     assert_eq!(restarted["state"], "started");
     assert_eq!(restarted["owner"], "systemd-user");
+    assert!(
+        restarted["listen"]
+            .as_str()
+            .unwrap()
+            .starts_with("127.0.0.1:")
+    );
     let calls = fs::read_to_string(fixture.root.path().join("calls")).unwrap();
     assert_eq!(
         calls

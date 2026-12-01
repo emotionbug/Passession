@@ -86,6 +86,11 @@ pub fn command() -> Command {
         .subcommand(Command::new("pair").arg(switch("relay", "relay")))
         .subcommand(Command::new("set-password"))
         .subcommand(
+            Command::new("direct-access")
+                .about("Inspect or save local daemon direct access settings")
+                .arg(switch("apply-stdin", "apply-stdin").help("Read a JSON change from stdin")),
+        )
+        .subcommand(
             Command::new("config")
                 .subcommand_required(true)
                 .subcommand(Command::new("get").arg(positional("path", false)))
@@ -298,10 +303,48 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
             Ok(Output::new(offer).human(text))
         }
         ["set-password"] => set_password(ctx).await,
+        ["direct-access"] => direct_access(flag(m, "apply-stdin"), ctx).await,
         ["config", action] => configuration(action, m, ctx).await,
         _ => bail!("Unknown daemon command"),
     }
 }
+async fn direct_access(apply: bool, ctx: &Context) -> Result<Output> {
+    use crate::config::direct_access;
+    use std::io::{IsTerminal, Read};
+
+    let home = ctx.local_home()?;
+    let request = if apply {
+        ensure!(
+            !std::io::stdin().is_terminal(),
+            error("DIRECT_ACCESS_INPUT", "Provide the direct access change via a pipe.")
+        );
+        let input = tokio::task::spawn_blocking(|| {
+            let mut input = zeroize::Zeroizing::new(Vec::new());
+            std::io::stdin()
+                .lock()
+                .take(direct_access::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut input)
+                .map_err(|_| error("DIRECT_ACCESS_INPUT", "Cannot read the direct access change."))?;
+            Ok::<_, anyhow::Error>(input)
+        })
+        .await??;
+        Some(direct_access::parse(&input)?)
+    } else {
+        None
+    };
+    let overrides = control::managed::direct_access_overrides(&home).await?;
+    let status = direct_access::configure(&home, overrides, request, &ctx.cancel).await?;
+    Ok(Output::new(serde_json::to_value(status)?)
+        .id("listen")
+        .columns(&[
+            ("LISTEN", "listen"),
+            ("NETWORK", "network"),
+            ("PASSWORD SET", "passwordSet"),
+            ("LISTEN OVERRIDDEN", "listenOverridden"),
+            ("PASSWORD OVERRIDDEN", "passwordOverridden"),
+        ]))
+}
+
 async fn set_password(ctx: &Context) -> Result<Output> {
     use std::io::IsTerminal;
     ensure!(

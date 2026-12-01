@@ -232,6 +232,83 @@ fn process_facts(pid: u32, with_environment: bool) -> Result<Option<ProcessFacts
     }))
 }
 
+/// The next worker inherits launch overrides from the pinned supervisor, not
+/// from the desktop process invoking the offline configuration command.
+pub(crate) async fn direct_access_overrides(
+    home: &Path,
+) -> Result<crate::config::direct_access::LaunchOverrides> {
+    use crate::config::direct_access::LaunchOverrides;
+
+    let home = home.to_owned();
+    let instance = read_daemon_instance(&home).await.map_err(|_| {
+        error("DIRECT_ACCESS_LAUNCH", "Cannot inspect the local daemon launch settings.")
+    })?;
+    blocking(move || {
+        let inspect = || -> Result<LaunchOverrides> {
+            if let Some(instance) = instance {
+                let verified = || -> Result<bool> {
+                    Ok(instance.uid == identity::uid()
+                        && instance.hostname == hostname::get()?.to_string_lossy()
+                        && identity::verified(&instance)?)
+                };
+                ensure!(verified()?, "Cannot verify the local daemon supervisor");
+                use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+                let pid = sysinfo::Pid::from_u32(instance.pid);
+                let mut system = sysinfo::System::new();
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+                );
+                let process = system.process(pid).context("Daemon supervisor is unavailable")?;
+                ensure!(verified()?, "Daemon supervisor changed during inspection");
+                let env = |key| {
+                    process.environ().iter().find_map(|entry| {
+                        let (name, value) = entry.to_str()?.split_once('=')?;
+                        (name == key).then_some(value)
+                    })
+                };
+                let options: Value = serde_json::from_str(
+                    env("PASEO_NATIVE_OPTIONS").context("Cannot inspect daemon launch options")?,
+                )?;
+                let listen = options
+                    .get("listen")
+                    .filter(|value| !value.is_null())
+                    .map(|value| value.as_str().context("Invalid daemon listen option"))
+                    .transpose()?
+                    .or_else(|| env("PASEO_LISTEN"));
+                return Ok(LaunchOverrides::new(
+                    listen.map(str::to_owned),
+                    env("PORT").map(str::to_owned),
+                    env("PASEO_PASSWORD"),
+                ));
+            }
+            if let Some(root) = read_pointer(&home)?
+                && let Some(selection) = Installation::at(root, home.canonicalize()?)?.load()?
+                && (selection.registration.is_some() || selection.service.is_some())
+            {
+                // Detached starts strip overrides; a stopped service has no
+                // observed launch environment. In neither case is the caller's
+                // current environment authoritative for the next launch.
+                return Ok(LaunchOverrides::default());
+            }
+            let password = std::env::var("PASEO_PASSWORD").ok().map(zeroize::Zeroizing::new);
+            Ok(LaunchOverrides::new(
+                std::env::var("PASEO_LISTEN").ok(),
+                std::env::var("PORT").ok(),
+                password.as_deref().map(String::as_str),
+            ))
+        };
+        inspect().map_err(|_| {
+            error(
+                "DIRECT_ACCESS_LAUNCH",
+                "Cannot inspect the local daemon launch settings.",
+            )
+        })
+    })
+    .await
+}
+
 /// Path of the image a process is executing. Linux reports the mapped inode's
 /// path and marks replaced images, which never match an expected runtime.
 fn image_path(pid: u32) -> Result<PathBuf> {

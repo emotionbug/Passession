@@ -4,6 +4,7 @@ mod policy;
 mod proxy;
 mod web;
 pub use listener::{HttpListener, bind};
+pub(crate) use listener::direct_access_tcp;
 
 use crate::{
     state::AppState,

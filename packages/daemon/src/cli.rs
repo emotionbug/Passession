@@ -338,7 +338,7 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
             path.as_slice(),
             ["start"]
                 | ["onboard"]
-                | ["daemon", "start" | "run" | "ensure" | "set-password"]
+                | ["daemon", "start" | "run" | "ensure" | "set-password" | "direct-access"]
                 | ["daemon", "config", ..]
         );
         let target = DaemonTarget::select(

@@ -52,6 +52,17 @@ fn present<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 fn string_at<'a>(value: &'a Value, path: &str) -> Option<&'a str> {
     present(value, path).and_then(Value::as_str)
 }
+
+pub(super) fn daemon_listen<'a>(
+    persisted: &'a Value,
+    listen: Option<&'a str>,
+    port: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    listen
+        .or_else(|| string_at(persisted, "/daemon/listen"))
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| format!("127.0.0.1:{}", port.unwrap_or("6767")).into())
+}
 fn pick(
     env: &BTreeMap<String, String>,
     key: &str,
@@ -74,7 +85,7 @@ fn boolean(value: Option<&str>) -> Option<bool> {
         _ => None,
     }
 }
-fn nonempty(value: Option<&str>) -> Option<&str> {
+pub(super) fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 // JavaScript Number accepts radix-prefixed strings as well as decimal exponents.
@@ -268,7 +279,7 @@ pub fn resolve_with_options(
         }
     }
     let mut resolved = json!({
-        "listen": present(cli, "/listen").cloned().unwrap_or_else(|| pick(env, "PASEO_LISTEN", persisted, "/daemon/listen", json!(format!("127.0.0.1:{}", ev(env,"PORT").unwrap_or("6767"))))),
+        "listen": present(cli, "/listen").cloned().unwrap_or_else(|| json!(daemon_listen(persisted, ev(env, "PASEO_LISTEN"), ev(env, "PORT")))),
         "tray": cli["tray"].as_bool().or_else(|| persisted.pointer("/daemon/tray").and_then(Value::as_bool)).unwrap_or(true),
         "paseoHome": home,
         "corsAllowedOrigins": cors(persisted, env),
