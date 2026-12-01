@@ -89,6 +89,8 @@ pub enum Icon {
     TestTube,
     Microscope,
     Eye,
+    // Only the local daemon's password sheet uses it, and the web build has none.
+    #[cfg(not(target_arch = "wasm32"))]
     EyeOff,
     Feather,
     Book,
@@ -172,6 +174,7 @@ impl Icon {
             TestTube => "test-tube",
             Microscope => "microscope",
             Eye => "eye",
+            #[cfg(not(target_arch = "wasm32"))]
             EyeOff => "eye-off",
             Feather => "feather",
             Book => "book-open",

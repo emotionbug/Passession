@@ -202,6 +202,7 @@ impl FieldHost {
 
     /// Masks or shows the text of a field already on screen. A spec's `password` only
     /// applies when the field is created: call this from the handler that flips it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_password(&mut self, cx: &mut Cx, id: &str, on: bool) {
         if let Some(entry) = self.entries.get(id) {
             entry.widget.as_text_input().set_is_password(cx, on);
