@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.13.56 - 2026-12-01
+
+### Added
+
+- Agents can discover connected daemons and their operating systems, choose a model on a peer, and start or continue a session there. Local delegation stays with the agent provider.
+- Run a one-off command or multiline script on a connected daemon and receive its exit code, stdout and stderr. Interactive terminal tools also accept a peer `serverId`. Remote commands and terminal changes require the destination owner to review the exact action with `paseo terminal review`.
+
+### Changed
+
+- The default agent catalog now has 22 tools. Peer model discovery replaces the four local provider tools; new-session schedules stay under user control, and configured project scripts remain available in the app and CLI instead of MCP. Agents can still schedule heartbeats for their own sessions.
+
 ## 0.13.55 - 2026-12-01
 
 ### Added

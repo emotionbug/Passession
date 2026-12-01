@@ -1,0 +1,4 @@
+New
+- See which connected daemon an agent is using in the session timeline. Updated daemons can report their OS, run remote sessions, and return output for one-off commands reviewed by the destination owner.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.56
