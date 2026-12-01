@@ -1,0 +1,4 @@
+New
+- Desktop only: Settings can allow direct connections from other devices and set the local daemon's password. Nothing changes on Android.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.55
