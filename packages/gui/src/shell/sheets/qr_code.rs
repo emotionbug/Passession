@@ -28,6 +28,24 @@ fn data_codewords(version: i32) -> i32 {
         - ECC_CODEWORDS_PER_BLOCK[version as usize] * NUM_ERROR_CORRECTION_BLOCKS[version as usize]
 }
 
+/// Visit each horizontal black run once, in module coordinates.
+pub(crate) fn dark_runs(modules: &[Vec<bool>], mut draw: impl FnMut(usize, usize, usize)) {
+    for (y, row) in modules.iter().enumerate() {
+        let mut x = 0;
+        while x < row.len() {
+            if !row[x] {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < row.len() && row[x] {
+                x += 1;
+            }
+            draw(start, y, x - start);
+        }
+    }
+}
+
 /// Modules (`[y][x]`, `true` = dark) of `text`, or an error when it does not fit version 40.
 pub fn encode(text: &str) -> Result<Vec<Vec<bool>>, String> {
     let bytes = text.as_bytes();

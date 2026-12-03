@@ -72,6 +72,7 @@ pub(super) struct ProviderSetup {
     target: Target,
     setup_id: Option<String>,
     phase: Phase,
+    qr: Option<Vec<Vec<bool>>>,
 }
 
 impl Drop for ProviderSetup {
@@ -90,6 +91,7 @@ impl ProviderSetup {
     fn fail(&mut self, error: String) {
         self.cancel();
         self.phase = Phase::Failed(error);
+        self.qr = None;
     }
 
     pub(super) fn invalidate(&mut self, available: bool, host: Option<&HostView>) -> bool {
@@ -108,6 +110,10 @@ impl ProviderSetup {
         if matches!(&self.phase, Phase::Step(current) if *current == step) {
             return false;
         }
+        self.qr = match &step.kind {
+            Kind::Verify { url, .. } => crate::shell::sheets::qr_code::encode(url.as_str()).ok(),
+            _ => None,
+        };
         self.phase = Phase::Step(step);
         true
     }
@@ -294,6 +300,7 @@ pub(super) fn start(s: &mut Settings, env: &mut Env, sheet: u64) {
         target: target.clone(),
         setup_id: None,
         phase: Phase::Waiting,
+        qr: None,
     });
     reset_step_view(s, env, sheet);
     request(s, env, sheet, flow, target, json!({"operation": "start"}));
@@ -632,6 +639,14 @@ pub(super) fn body(
                 .ctl(),
             );
             ui.gap(12.0);
+            let shown = p.qr.as_ref().is_some_and(|qr| ui.draw_qr(qr, url.as_str()));
+            ui.gap(8.0);
+            ui.para(
+                &text(if shown { "scanQr" } else { "qrUnavailable" }),
+                13.0,
+                ui.pal.muted,
+            );
+            ui.gap(8.0);
             ui.para(&text("waitingForVerification"), 12.0, ui.pal.muted);
         }
         Kind::Done { refresh_needed } => ui.para(

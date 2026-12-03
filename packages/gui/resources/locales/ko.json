@@ -3607,6 +3607,8 @@
         "waiting": "프로바이더 응답을 기다리는 중…",
         "verifySite": "인증 사이트: {{site}}",
         "openVerification": "인증 페이지 열기",
+        "scanQr": "다른 기기로 QR 코드를 스캔하면 같은 인증 페이지가 열립니다.",
+        "qrUnavailable": "이 링크는 QR 코드로 표시할 수 없습니다. 위 버튼으로 인증 페이지를 여세요.",
         "code": "인증 코드",
         "waitingForVerification": "브라우저에서 인증을 완료할 때까지 기다리는 중…",
         "completeTitle": "설정 완료",

@@ -463,6 +463,53 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
             .0
     }
 
+    /// Keep the entire symbol in one retained draw list, not a list per module.
+    pub fn draw_qr(&mut self, modules: &[Vec<bool>], url: &str) -> bool {
+        let count = modules.len() as f64 + 8.0; // Four white modules on every edge.
+        let dpi = self.cx.current_dpi_factor();
+        let pixels = (self.w.min(240.0) * dpi / count).floor();
+        if pixels < 1.0 {
+            return false;
+        }
+        let cell = pixels / dpi;
+        let side = count * cell;
+        let pos = dvec2(
+            ((self.x + (self.w - side) * 0.5) * dpi).round() / dpi,
+            (self.y * dpi).round() / dpi,
+        );
+        let tile = Rect {
+            pos,
+            size: dvec2(side, side),
+        };
+        let visible = self.in_view(self.y, side);
+        self.gap(side);
+        if visible {
+            let white = vec4(1.0, 1.0, 1.0, 1.0);
+            let black = vec4(0.0, 0.0, 0.0, 1.0);
+            let mut input = self.paint_input(8, tile, white);
+            input.text = url.into();
+            input.args[0] = dpi;
+            let Draws { rect, retained, .. } = self.d;
+            retained.paint(self.cx, self.depth, input, |cx| {
+                rect.paint(cx, tile, white, 0.0);
+                let area = rect.draw_vars.area;
+                crate::shell::sheets::qr_code::dark_runs(modules, |x, y, width| {
+                    rect.paint(
+                        cx,
+                        Rect {
+                            pos: pos + dvec2((x + 4) as f64 * cell, (y + 4) as f64 * cell),
+                            size: dvec2(width as f64 * cell, cell),
+                        },
+                        black,
+                        0.0,
+                    );
+                });
+                (area, tile.size)
+            });
+        }
+        true
+    }
+
     /// Top corners rounded, bottom square (compact bottom sheets): a rounded
     /// box plus a square box over its lower part. Only for opaque fills.
     pub fn rect_top(&mut self, r: Rect, fill: Vec4, radius: f64) {

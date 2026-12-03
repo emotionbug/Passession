@@ -2041,27 +2041,15 @@ impl PairingSheet {
                 let cell = inner.size.x / count;
                 let origin = dvec2(inner.pos.x + cell, inner.pos.y + cell);
                 let black = argb(0xff000000);
-                for (my, row) in modules.iter().enumerate() {
-                    let mut mx = 0;
-                    while mx < row.len() {
-                        if !row[mx] {
-                            mx += 1;
-                            continue;
-                        }
-                        // Runs of dark modules in a row draw as one rect.
-                        let run_start = mx;
-                        while mx < row.len() && row[mx] {
-                            mx += 1;
-                        }
-                        let r = rect(
-                            origin.x + run_start as f64 * cell,
-                            origin.y + my as f64 * cell,
-                            (mx - run_start) as f64 * cell + 0.5,
-                            cell + 0.5,
-                        );
-                        ui.fill(cx, r, black, 0.0);
-                    }
-                }
+                qr_code::dark_runs(modules, |x, y, width| {
+                    let r = rect(
+                        origin.x + x as f64 * cell,
+                        origin.y + y as f64 * cell,
+                        width as f64 * cell + 0.5,
+                        cell + 0.5,
+                    );
+                    ui.fill(cx, r, black, 0.0);
+                });
             }
             Some(Err(_)) => {
                 let text = tr("pairing.device.qrUnavailable");
