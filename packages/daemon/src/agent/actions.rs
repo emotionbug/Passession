@@ -1475,8 +1475,21 @@ impl AgentManager {
             self.publish_state(&snapshot);
             return Ok(snapshot);
         }
-        let cell = self.ensure_loaded(id).await?;
+        let configuration = input.get("config").unwrap_or(&input);
+        let model_change = match action {
+            "set_model" => input.get("model").or_else(|| input.get("modelId")),
+            "config_apply" => configuration
+                .get("modelId")
+                .or_else(|| configuration.get("model")),
+            _ => None,
+        };
+        let (cell, applied_at_start) = self
+            .load_for_control(id, model_change.and_then(Value::as_str))
+            .await?;
         let _mutation = cell.mutation.lock().await;
+        let applied_at_start = applied_at_start
+            && cell.data.lock().await.snapshot["config"]["model"].as_str()
+                == model_change.and_then(Value::as_str).map(str::trim);
         let session = cell
             .data
             .lock()
@@ -1552,13 +1565,16 @@ impl AgentManager {
                 Ok(json!({"agent":snapshot,"notice":notice}))
             }
             "set_model" => {
-                let snapshot = self
-                    .change_model(
+                let snapshot = if applied_at_start {
+                    cell.data.lock().await.snapshot.clone()
+                } else {
+                    self.change_model(
                         &cell,
                         session.as_ref(),
-                        text(&input, "model").or_else(|| text(&input, "modelId")),
+                        model_change.and_then(Value::as_str),
                     )
-                    .await?;
+                    .await?
+                };
                 Ok(json!({"agent":snapshot}))
             }
             "set_thinking" => {
@@ -1582,12 +1598,8 @@ impl AgentManager {
                 Ok(json!({"agent":snapshot}))
             }
             "config_apply" => {
-                let configuration = input.get("config").unwrap_or(&input);
                 let mut notice = None;
-                if let Some(model) = configuration
-                    .get("modelId")
-                    .or_else(|| configuration.get("model"))
-                {
+                if !applied_at_start && let Some(model) = model_change {
                     self.change_model(&cell, session.as_ref(), model.as_str())
                         .await?;
                 }

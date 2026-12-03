@@ -1020,6 +1020,35 @@ mod queue_recovery_tests {
     }
 
     #[test]
+    fn model_recovery_holds_unsent_prompts_for_explicit_delivery() {
+        let mut service = ComposerService::new();
+        let key = draft_key("host", "workspace", "agent");
+        let other = draft_key("host", "workspace", "other");
+        let other_host = draft_key("other-host", "workspace", "agent");
+        let first = json!({"state":"queued","messageId":"first","text":"first prompt"});
+        let second = json!({"state":"queued","messageId":"second","text":"second prompt"});
+        let uncertain = json!({"state":"unacknowledged","messageId":"uncertain"});
+        service.drafts.load(&json!({"drafts": {
+            (&key): {"text":"draft", "queue":[first, uncertain, second]},
+            (&other): {"queue":[first]},
+            (&other_host): {"queue":[first]}
+        }}));
+
+        service.hold_queue_for_model_recovery("host", "agent");
+        // A readiness check already in flight still cannot auto-drain.
+        service.drain_fetch_result("host", &key, Ok(json!({"agent":{"status":"idle"}})));
+        let draft = service.drafts.draft(&key);
+        assert_eq!(draft["text"], "draft");
+        assert_eq!(draft["queue"][1], uncertain);
+        for (index, original) in [(0, &first), (2, &second)] {
+            assert_eq!(draft["queue"][index]["state"], "blocked");
+            assert_eq!(draft["queue"][index]["text"], original["text"]);
+        }
+        assert_eq!(service.drafts.draft(&other)["queue"][0], first);
+        assert_eq!(service.drafts.draft(&other_host)["queue"][0], first);
+    }
+
+    #[test]
     fn overflow_wakes_pending_delivery_on_the_same_connection() {
         let dir = std::env::temp_dir().join(format!("paseo-delivery-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(

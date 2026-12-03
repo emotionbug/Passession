@@ -1,9 +1,5 @@
-//! Field model of an OMP `ask` form, mirroring OMP's `packages/tui/src/html-form/parse.ts`
-//! (`Rw`) and the dialog titles of `data.ts` (`Iu`).
-//!
-//! OMP's RPC host receives the form only as one dialog per field, so these rules predict the
-//! dialogs Paseo answers. The replay checks every dialog against them: a divergence falls back
-//! to answering step by step, never to a wrong answer.
+//! Field and card model of an OMP `ask` form. Older OMP releases need matching
+//! per-field dialog titles; newer releases send the entire form in one request.
 
 use super::dom::{Child, Dom, Element};
 use std::collections::{HashMap, HashSet};
@@ -79,10 +75,20 @@ pub(super) struct Choice {
     pub disabled: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct Card {
+    pub name: String,
+    pub question: String,
+    pub context: String,
+    pub yes: String,
+    pub no: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Form {
     pub sections: Vec<Section>,
     pub fields: Vec<Field>,
+    pub cards: Vec<Card>,
 }
 
 impl Form {
@@ -144,10 +150,11 @@ pub(super) fn parse(html: &str) -> Form {
         groups: HashMap::new(),
         form: Form {
             sections: vec![Section::default()],
-            fields: Vec::new(),
+            ..Form::default()
         },
         pending: String::new(),
         depth: 0,
+        in_card: false,
     };
     builder.children(root);
     builder.flush();
@@ -174,6 +181,7 @@ struct Builder<'a> {
     form: Form,
     pending: String,
     depth: usize,
+    in_card: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -188,15 +196,17 @@ impl<'a> Builder<'a> {
 
     fn visit(&mut self, el: Element<'a>) {
         let tag = el.name();
-        if SKIPPED.contains(&tag) {
+        if SKIPPED.contains(&tag) || self.in_card && CONTROLS.contains(&tag) {
             return;
         }
         match tag {
             "br" => self.pending.push('\n'),
             "hr" => self.flush(),
             "input" | "select" | "textarea" => self.field(el, None),
+            "label" if self.in_card => self.children(el),
             "label" => self.label(el),
             "fieldset" => self.fieldset(el),
+            "booldeck" if !self.in_card => self.deck(el),
             "legend" => {
                 self.flush();
                 self.children(el);
@@ -238,6 +248,71 @@ impl<'a> Builder<'a> {
             }
             _ => self.children(el),
         }
+    }
+
+    fn deck(&mut self, el: Element<'a>) {
+        self.flush();
+        let outer = std::mem::replace(&mut self.form.sections, vec![Section::default()]);
+        self.in_card = true;
+        let side = |node: Element<'a>, name| {
+            node.attr(name)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+        };
+        let yes = side(el, "yes").unwrap_or("Yes");
+        let no = side(el, "no").unwrap_or("No");
+        for card in el.descendants(&["card"]) {
+            self.children(card);
+            self.flush();
+            let blocks: Vec<_> = self
+                .form
+                .sections
+                .drain(..)
+                .flat_map(|section| {
+                    (!section.title.is_empty())
+                        .then_some(Block::Text(section.title))
+                        .into_iter()
+                        .chain(section.blocks)
+                })
+                .collect();
+            self.form.sections.push(Section::default());
+            let name = card.attr("name").unwrap_or("").to_owned();
+            let heading = blocks.iter().enumerate().find_map(|(index, block)| match block {
+                Block::Text(text) => Some((index, collapse(text))),
+                _ => None,
+            });
+            let (heading, question) = match heading {
+                Some((index, title)) => (Some(index), title),
+                None => (
+                    None,
+                    card.descendants(&["img", "svg"])
+                        .find_map(|image| {
+                            image.attr("alt").or_else(|| image.attr("aria-label"))
+                                .filter(|alt| !alt.trim().is_empty())
+                        })
+                        .map_or_else(|| name.clone(), collapse),
+                ),
+            };
+            let context = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, block)| match block {
+                    Block::Text(text) | Block::Other(text)
+                        if Some(index) != heading && !text.trim().is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.form.cards.push(Card {
+                name,
+                question,
+                context,
+                yes: side(card, "yes").unwrap_or(yes).to_owned(),
+                no: side(card, "no").unwrap_or(no).to_owned(),
+            });
+        }
+        self.in_card = false;
+        self.form.sections = outer;
     }
 
     fn flush(&mut self) {

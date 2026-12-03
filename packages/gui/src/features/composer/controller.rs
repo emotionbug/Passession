@@ -70,6 +70,11 @@ pub struct AgentSnapshot {
     pub has_pending_permissions: bool,
 }
 
+pub(in crate::features) fn can_recover_model(agent: &Value) -> bool {
+    let preparation = get(agent, "preparation");
+    get(preparation, "status") == "failed" && get(preparation, "recovery") == "select_model"
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerCommand {
     Focus,
@@ -322,6 +327,10 @@ impl Controller {
     /// ready agent.
     pub fn execution_blocked(&self) -> bool {
         !self.is_draft() && !self.agent.execution_authorized
+    }
+
+    pub(super) fn model_recovery(&self) -> bool {
+        self.execution_blocked() && can_recover_model(&self.agent.agent)
     }
 
     /// input/state.ts resolveActiveSendBehavior.
@@ -732,6 +741,10 @@ impl Controller {
         let mut remembered = preferences.clone();
         let mut requests: Vec<(&str, Value)> = Vec::new();
         let model = owned(get(&value, "model"));
+        let recovery = self.model_recovery();
+        if self.execution_blocked() && (!recovery || model.is_empty() || !self.connected()) {
+            return out;
+        }
         if get(&value, "model") != get(&previous, "model") {
             if !model.is_empty() {
                 remembered = merge_provider_preferences(
@@ -745,7 +758,7 @@ impl Controller {
             }
             requests.push(("set_agent_model", json!({"modelId": get(&value, "model")})));
         }
-        if get(&value, "modeId") != get(&previous, "modeId") {
+        if !recovery && get(&value, "modeId") != get(&previous, "modeId") {
             let mode = owned(get(&value, "modeId"));
             remembered = merge_provider_preferences(
                 &remembered,
@@ -757,7 +770,7 @@ impl Controller {
             );
             requests.push(("set_agent_mode", json!({"modeId": mode})));
         }
-        if get(&value, "thinkingOptionId") != get(&previous, "thinkingOptionId") {
+        if !recovery && get(&value, "thinkingOptionId") != get(&previous, "thinkingOptionId") {
             let thinking = owned(get(&value, "thinkingOptionId"));
             let runtime_model = owned(get(get(&self.agent.agent, "runtimeInfo"), "model"));
             let active_model = s_or(get(&value, "model"), &runtime_model).to_owned();
@@ -780,7 +793,7 @@ impl Controller {
             ));
         }
         let before = obj(get(&previous, "featureValues"));
-        if let Some(after) = get(&value, "featureValues").as_object() {
+        if let Some(after) = get(&value, "featureValues").as_object().filter(|_| !recovery) {
             for (id, feature_value) in after {
                 if before.get(id) == Some(feature_value) {
                     continue;
@@ -803,6 +816,9 @@ impl Controller {
         }
         if requests.is_empty() {
             return out;
+        }
+        if recovery {
+            service::with(|svc| svc.hold_queue_for_model_recovery(self.host(), &self.target.id));
         }
         self.remember_preferences(ui, remembered);
         for (kind, fields) in requests {
@@ -854,6 +870,9 @@ impl Controller {
             self.refresh_draft_features(ui, None);
             self.load_commands(ui);
             out.redraw = true;
+            return out;
+        }
+        if self.execution_blocked() {
             return out;
         }
         let provider = owned(get(&self.agent.agent, "provider"));

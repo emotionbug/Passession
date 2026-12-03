@@ -362,6 +362,7 @@
       "agentRunning": "Agent running · separate from pending delivery",
       "stateUnavailable": "Live agent state unavailable",
       "agentNotReady": "The agent isn't ready yet. Your message is kept in the composer.",
+      "modelRecoveryHeld": "Kept for review. Use Send now when the session is ready.",
       "queued": "Queued · the agent reads it after its current step"
     },
     "placeholders": {
@@ -663,6 +664,7 @@
       "timelineSyncRetrying": "Retrying…",
       "preparingAgent": "Starting agent. Saved messages stay readable; sending waits until it's ready.",
       "preparationFailed": "Couldn't start the agent. Saved messages stay readable.",
+      "modelRecovery": "The saved model is unavailable. Saved messages stay readable. Choose Select model to resume with a replacement.",
       "subagentRefreshing": "Refreshing this subagent's transcript. Saved messages stay readable.",
       "subagentRefreshFailed": "Couldn't refresh this subagent's transcript. Saved messages stay readable.",
       "archivingTitle": "Archiving agent...",

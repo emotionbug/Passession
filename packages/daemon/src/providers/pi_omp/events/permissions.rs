@@ -1,8 +1,8 @@
-use super::ask_form::{AskForm, Step, Submitted};
+use super::ask_form::{AskForm, RpcForm, Step, Submitted};
 use super::{array, first, put, string};
 use crate::providers::question_answers;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 const OTHER: &str = "Other (type your own)";
 const FREEFORM: &str = "✏️ Type custom response...";
 /// Shown on OMP form steps the replay could not predict.
@@ -17,6 +17,8 @@ pub struct Permissions {
     pi_pending: Option<(String, Option<String>)>,
     rpiv: Option<Rpiv>,
     form: Option<AskForm>,
+    rpc_forms: HashMap<String, RpcForm>,
+    rpc_forms_seen: bool,
     /// The agent's working directory: `ask` form image paths are relative to it.
     cwd: Option<std::path::PathBuf>,
     /// OMP takes a `form` dialog's answer as given, without enforcing the form's rules.
@@ -88,6 +90,7 @@ impl Permissions {
                 .collect();
             self.pending = None;
             if let Some(html) = args["html"].as_str()
+                && !self.rpc_forms_seen
                 && self.form.as_ref().is_none_or(|form| form.tool != id)
             {
                 self.form = AskForm::new(id, html).map(|form| form.with_cwd(self.cwd.clone()));
@@ -271,22 +274,26 @@ impl Permissions {
     /// OMP 19.1+ sends an `ask` form whole as one `form` dialog, answered with the form's data.
     fn form_dialog(&mut self, family: &str, provider: &str, event: &Value) -> Option<Value> {
         let id = string(&event["id"]);
-        let tool = self.form.take().map(|form| form.tool).unwrap_or_default();
-        let form = (family == "omp")
-            .then(|| AskForm::new(&tool, string(&event["html"])))
-            .flatten()
-            .map(|form| {
-                form.with_cwd(self.cwd.clone())
-                    .with_rules(!self.advisory_form_rules)
-            });
-        let Some(mut form) = form else {
+        self.form = None;
+        self.rpc_forms_seen = true;
+        let form = if family == "omp" {
+            RpcForm::new(
+                string(&event["html"]),
+                self.cwd.clone(),
+                !self.advisory_form_rules,
+                provider,
+                id,
+            )
+        } else {
+            None
+        };
+        let Some((form, request)) = form else {
             // OMP waits for an answer to every dialog; one Paseo cannot show is cancelled.
             tracing::warn!(family, "cancelling a form dialog Paseo cannot show");
             self.responses.push(frame(id, json!({"cancelled":true})));
             return None;
         };
-        let request = form.show(provider, id);
-        self.form = Some(form);
+        self.rpc_forms.insert(id.to_owned(), form);
         self.requests.push(request.clone());
         Some(request)
     }
@@ -332,18 +339,24 @@ impl Permissions {
             .ok_or_else(|| anyhow::anyhow!("No pending permission request with id '{id}'"))?;
         let req = self.requests.remove(pos);
         if req["metadata"]["ompAskForm"] == true {
-            let submitted = match self.form.as_mut() {
-                Some(form) if form.shows(id) => form.submit(response),
-                _ => Ok(Submitted::Cancelled),
+            let submitted = if let Some(form) = self.rpc_forms.get_mut(id) {
+                form.submit(response)
+            } else {
+                match self.form.as_mut() {
+                    Some(form) if form.shows(id) => form.submit(response),
+                    _ => Ok(Submitted::Cancelled),
+                }
             };
             return match submitted {
                 Ok(Submitted::Reply(body)) => Ok(frame(id, body)),
                 Ok(Submitted::Data(body)) => {
-                    self.form = None;
+                    self.rpc_forms.remove(id);
                     Ok(frame(id, body))
                 }
                 Ok(Submitted::Cancelled) => {
-                    self.form = None;
+                    if self.rpc_forms.remove(id).is_none() {
+                        self.form = None;
+                    }
                     Ok(frame(id, json!({"cancelled":true})))
                 }
                 Err(message) => {
@@ -449,6 +462,7 @@ impl Permissions {
         let target = event["targetId"].as_str()?;
         let index = self.requests.iter().position(|r| r["id"] == target)?;
         self.requests.remove(index);
+        self.rpc_forms.remove(target);
         if self.form.as_ref().is_some_and(|form| form.shows(target)) {
             self.form = None;
         }

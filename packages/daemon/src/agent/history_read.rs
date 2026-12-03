@@ -22,7 +22,7 @@ enum Flight {
     },
     /// The latest attempt failed; observations report it until a retry starts
     /// (or, for a parent, a live owner supersedes it).
-    Failed(String),
+    Failed(anyhow::Error),
     /// A child body was read in this daemon run. Live collection keeps it current.
     Done,
 }
@@ -100,7 +100,13 @@ impl Flights {
     fn status(&self, key: &str) -> Option<Value> {
         match self.entries().get(key)? {
             Flight::Running { .. } => Some(json!({"status":"preparing"})),
-            Flight::Failed(error) => Some(json!({"status":"failed","error":error})),
+            Flight::Failed(error) => {
+                let mut status = json!({"status":"failed","error":error.to_string()});
+                if error.is::<crate::providers::pi_omp::SavedModelUnavailable>() {
+                    status["recovery"] = json!("select_model");
+                }
+                Some(status)
+            }
             Flight::Done => None,
         }
     }
@@ -211,20 +217,15 @@ impl AgentManager {
             };
             let _resident = manager.keep_runtime(&key).await;
             manager.publish_preparation(&key).await;
-            let result = manager
-                .ensure_loaded(&key)
-                .await
-                .map(drop)
-                .map_err(|error| error.to_string());
+            let result = manager.ensure_loaded(&key).await.map(drop);
             if let Err(error) = &result {
                 tracing::warn!(agent_id = %key, %error, "Agent preparation failed; saved history remains readable");
             }
-            manager.preparations.settle(
-                &key,
-                generation,
-                result.as_ref().err().cloned().map(Flight::Failed),
-            );
-            let _ = sender.send(Some(result));
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            manager
+                .preparations
+                .settle(&key, generation, result.err().map(Flight::Failed));
+            let _ = sender.send(Some(outcome));
             manager.publish_preparation(&key).await;
         });
         self.preparations
@@ -269,11 +270,93 @@ impl AgentManager {
             page["historySource"] = json!("saved");
             return Ok(page);
         }
-        finished(self.prepare(id)?).await?;
+        if let Err(error) = finished(self.prepare(id)?).await {
+            if self
+                .preparations
+                .status(id)
+                .is_some_and(|s| s["recovery"] == "select_model")
+            {
+                return self.recover_omp_page(id, options).await;
+            }
+            return Err(error);
+        }
         self.projection_page(id, options)
             .await?
             .ok_or_else(|| anyhow!("Agent '{id}' closed before its history was read"))
     }
+    /// The native transcript may be the only copy of a conversation. Project
+    /// it without a model, tool grants, or an interactive OMP process. Holding
+    /// the lifecycle lane fences a simultaneous model selection or second reader.
+    async fn recover_omp_page(&self, id: &str, options: &Value) -> Result<Value> {
+        let lane = self.lane(id).await;
+        let _guard = lane.lock().await;
+        if let Some(page) = self.projection_page(id, options).await? {
+            return Ok(page);
+        }
+        if let Some(mut page) = self.read_checkpoint(id, options.clone()).await? {
+            page["historySource"] = json!("saved");
+            return Ok(page);
+        }
+        let record = self
+            .storage()?
+            .get(id)
+            .await?
+            .context("Missing saved agent")?;
+        let provider = required(&record, "provider")?;
+        let app = self.app()?;
+        anyhow::ensure!(
+            app.providers.entry(provider)?.spec.family == "omp",
+            "Expected an OMP transcript"
+        );
+        let handle = &record["persistence"];
+        let config = Self::stored_launch_config(&record, Some(handle), provider, &json!({}));
+        let context = self
+            .history_context(id, &config, record.get("workspaceId"))
+            .await?;
+        let (sink, _events) = EventSink::channel(1, context.cancel.child_token());
+        let session = app
+            .providers
+            .get(provider)?
+            .resume_session(
+                handle.clone(),
+                config,
+                context,
+                json!({"purpose":"history"}),
+                sink,
+            )
+            .await?;
+        let (sink, mut events) = EventSink::channel(128, app.cancel.child_token());
+        let stage = tokio::task::spawn_blocking(move || {
+            let mut stage = Timeline::history_stage()?;
+            while let Some(event) = events.blocking_recv() {
+                if event["type"] == "timeline" {
+                    for item in notifications::project_agent_messages(&event["item"]) {
+                        stage.append_history_item(item, &event)?;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(stage)
+        });
+        let (coverage, stage) = tokio::join!(session.stream_history(sink), stage);
+        session.close().await?;
+        let complete = coverage? == HistoryCoverage::Complete;
+        let mut stage = stage??;
+        let path = self.timeline_path(id)?;
+        let id = id.to_owned();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || {
+            // Never cache a partial scan as the only checkpoint. A later
+            // interactive replay will reconcile children and certify revision.
+            if complete {
+                stage.commit_history(&path, &id)?;
+            }
+            let mut page = stage.page(&options)?;
+            page["historySource"] = json!("saved");
+            Ok(page)
+        })
+        .await?
+    }
+
     /// The in-memory projection, labelled by whether a live owner serves it.
     async fn projection_page(&self, id: &str, options: &Value) -> Result<Option<Value>> {
         let Some(cell) = ({ self.agents.read().await.get(id).cloned() }) else {
@@ -851,7 +934,7 @@ fn settled_read(result: &Result<BodyRead, String>, running: bool) -> Option<Flig
     match result {
         Ok(BodyRead::Current) if !running => Some(Flight::Done),
         Ok(_) => None,
-        Err(error) => Some(Flight::Failed(error.clone())),
+        Err(error) => Some(Flight::Failed(anyhow!(error.clone()))),
     }
 }
 

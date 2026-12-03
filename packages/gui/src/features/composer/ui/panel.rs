@@ -1135,13 +1135,15 @@ impl ComposerPanel {
     }
 
     fn open_model_sheet(&mut self, cx: &mut Cx, ui: &mut UiContext, trigger: Item) {
-        let state = SheetState::new(self.ctl_ref().is_draft());
+        let state = SheetState::new(self.ctl_ref());
         self.st.cancel_gestures();
         self.st.sheet_trigger = (!ui.compact).then_some(trigger);
         self.st.sheet_keep = None;
         self.st.restore_input_focus = self.st.input_focused;
         self.ctl().refetch_if_loading(ui);
-        self.ctl().reload_daemon_config(ui);
+        if !self.model_recovery() {
+            self.ctl().reload_daemon_config(ui);
+        }
         if self.ctl_ref().is_draft() {
             self.ctl().refresh_draft_features(ui, None);
         }
@@ -1348,7 +1350,7 @@ impl ComposerPanel {
                 Outputs::default()
             }
             Item::Model | Item::Features => {
-                if self.controls_disabled() {
+                if self.controls_disabled() && !(item == Item::Model && self.model_recovery()) {
                     return;
                 }
                 self.open_model_sheet(cx, ui, item);
@@ -1535,6 +1537,11 @@ impl ComposerPanel {
     pub(super) fn controls_disabled(&self) -> bool {
         let ctl = self.ctl_ref();
         !ctl.initialized || (ctl.is_draft() && ctl.sending()) || ctl.execution_blocked()
+    }
+
+    pub(super) fn model_recovery(&self) -> bool {
+        let ctl = self.ctl_ref();
+        ctl.initialized && ctl.model_recovery() && ctl.connected()
     }
 
     fn queue_item(&self, id: &str) -> Option<Value> {

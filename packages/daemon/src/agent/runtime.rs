@@ -435,6 +435,16 @@ impl AgentManager {
                 let mut options = cell
                     .read_timeline(move |timeline| resume_options(history, timeline))
                     .await?;
+                // Only a caller's explicit replacement may override OMP's saved-model
+                // restore before RPC is ready. A stored setting or catalog default is not consent.
+                if !history
+                    && let Some(model) = text(&overrides, "model")
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty() && *model != "default")
+                    && app.providers.entry(&provider)?.spec.family == "omp"
+                {
+                    options["resumeModel"] = json!(model);
+                }
                 if force_history {
                     object(&mut options).remove("historyCheckpoint");
                 }
@@ -564,13 +574,48 @@ impl AgentManager {
     }
     pub(super) async fn ensure_loaded(&self, id: &str) -> Result<Arc<AgentCell>> {
         let _resident = self.keep_runtime(id).await;
+        Ok(self.load_for_control(id, None).await?.0)
+    }
+
+    /// The caller holds a runtime-use guard. A model change on a cold OMP session
+    /// must reach the launch command, not an RPC that requires a running session.
+    pub(super) async fn load_for_control(
+        &self,
+        id: &str,
+        model: Option<&str>,
+    ) -> Result<(Arc<AgentCell>, bool)> {
         if let Ok(cell) = self.cell(id).await
             && cell.data.lock().await.serves_runtime()
         {
-            return Ok(cell);
+            return Ok((cell, false));
         }
-        self.resume(id, json!({}), false).await?;
-        self.cell(id).await
+        let lane = self.lane(id).await;
+        let _lane = lane.lock().await;
+        if let Ok(cell) = self.cell(id).await
+            && cell.data.lock().await.serves_runtime()
+        {
+            return Ok((cell, false));
+        }
+        let mut overrides = json!({});
+        if let Some(model) = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            && let Some(record) = self.agent_snapshot(id).await?
+            && record["archivedAt"].is_null()
+            && record["persistence"].is_object()
+            && self
+                .app()?
+                .providers
+                .entry(required(&record, "provider")?)?
+                .spec
+                .family
+                == "omp"
+        {
+            overrides["model"] = json!(model);
+        }
+        let applied = overrides.get("model").is_some();
+        self.resume_unlocked(id, overrides, false, "resume").await?;
+        Ok((self.cell(id).await?, applied))
     }
     pub(super) async fn hydrate_history(
         &self,
@@ -2060,6 +2105,78 @@ pub(super) mod tests {
             .await?;
         let id = required(&imported, "id")?.to_owned();
         Ok((root, app, id))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_cold_model_recovery_preserves_history_and_the_explicit_choice() -> Result<()> {
+        let (root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let cell = manager.cell(&id).await?;
+        manager.close_cell(&id, &cell).await?;
+        let native = root.path().join("source.jsonl");
+        let original = tokio::fs::read(&native).await?;
+        tokio::fs::write(root.path().join("kiro-removed"), "").await?;
+
+        // Only the original OMP JSONL survives; no cached Passession timeline.
+        tokio::fs::remove_file(manager.timeline_path(&id)?).await?;
+        let mut events = manager.subscribe_events();
+        let page = manager.saved_timeline(&id, &json!({})).await?;
+        assert_eq!(page["historySource"], "saved");
+        assert!(
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["item"]["text"] == "previous question")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let preparation = &event["agent"]["preparation"];
+                if preparation["status"] == "failed" {
+                    assert_eq!(preparation["recovery"], "select_model");
+                    break;
+                }
+            }
+        })
+        .await?;
+        let owner = json!({"kind":"owner"});
+        assert!(
+            manager
+                .control(
+                    &owner,
+                    &id,
+                    "set_model",
+                    json!({"modelId":"unavailable/two"})
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&native).await?, original);
+        let selected = manager
+            .control(
+                &owner,
+                &id,
+                "set_model",
+                json!({"modelId":"replacement/one"}),
+            )
+            .await?;
+        assert_eq!(selected["agent"]["runtimeInfo"]["model"], "replacement/one");
+        assert_eq!(
+            selected["agent"]["persistence"]["nativeHandle"],
+            json!(native)
+        );
+        let cell = manager.cell(&id).await?;
+        manager.close_cell(&id, &cell).await?;
+        let resumed = manager.resume(&id, json!({}), false).await?;
+        assert_eq!(resumed["config"]["model"], "replacement/one");
+        assert!(tokio::fs::read(&native).await?.starts_with(&original));
+        let cell = manager.cell(&id).await?;
+        manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
     }
 
     #[cfg(unix)]

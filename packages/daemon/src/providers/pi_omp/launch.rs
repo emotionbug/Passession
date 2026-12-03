@@ -100,6 +100,7 @@ pub fn command(
     config: &Value,
     context: &LaunchContext,
     session: Option<&str>,
+    resume_model: Option<&str>,
     assets: Option<&Assets>,
 ) -> Result<CommandSpec> {
     validate_options(
@@ -109,6 +110,16 @@ pub fn command(
     let env = external_env(spec, context);
     let omp = spec.family == "omp";
     let mut argv = command_prefix(spec, &env);
+    if resume_model.is_some()
+        && argv.iter().skip(1).any(|arg| {
+            matches!(
+                arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
+                "--fork" | "--no-session"
+            )
+        })
+    {
+        bail!("The OMP command must open the original session for model recovery");
+    }
     if !argv
         .iter()
         .any(|arg| arg == "--mode" || arg.starts_with("--mode="))
@@ -135,11 +146,14 @@ pub fn command(
             }
         }
     }
-    // Resume follows the engine's stored model, then explicit overrides are applied
-    // with set_model after initialization (the original resume omits --model).
-    if session.is_none()
-        && let Some(model) = config["model"].as_str().filter(|v| !v.is_empty())
-    {
+    // A saved config model is not consent to override the native session's model.
+    // Only a model explicitly selected for this resume may bypass OMP's restore.
+    let model = if session.is_some() {
+        resume_model
+    } else {
+        config["model"].as_str().filter(|model| !model.is_empty())
+    };
+    if let Some(model) = model {
         argv.extend(["--model".into(), model.into()]);
     }
     if let Some(level) = config["thinkingOptionId"]
@@ -318,7 +332,7 @@ async fn extension_commands(
     probes: &CommandProbes,
 ) -> Result<Arc<[Value]>> {
     let probe_config = json!({"cwd":config["cwd"],"providerOptions":config["providerOptions"]});
-    let launch = command(spec, &probe_config, context, None, None)?;
+    let launch = command(spec, &probe_config, context, None, None, None)?;
     let key = probe_key(&launch).await;
     probes
         .get_or_load(key, &context.cancel, || async move {
@@ -472,7 +486,7 @@ pub fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_key, validate_options};
+    use super::{ProviderSpec, command, probe_key, validate_options};
     use paseo_client::process::CommandSpec;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::Path};
@@ -504,6 +518,54 @@ mod tests {
             }
         }
         assert!(validate_options("omp", &json!({"extensionTimeoutMs": 1})).is_err());
+    }
+
+    #[test]
+    fn omp_resume_launch_uses_the_original_file_and_only_an_explicit_model() {
+        let mut spec = ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: vec!["omp".into()],
+            env: BTreeMap::new(),
+            options: Value::Null,
+            defaults: Value::Null,
+            runtime_settings: Value::Null,
+            configured_models: vec![],
+        };
+        let context = super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        let config = json!({"cwd":".","model":"known/stale","modeId":"ask"});
+        let path = "path with spaces/original.jsonl";
+        let model = "native/router/model:free";
+        let implicit = command(&spec, &config, &context, Some(path), None, None).unwrap();
+        let chosen = command(&spec, &config, &context, Some(path), Some(model), None).unwrap();
+
+        assert!(!implicit.args.iter().any(|arg| arg == "--model"));
+        assert_eq!(
+            chosen.args,
+            [
+                "--mode",
+                "rpc-ui",
+                "--approval-mode",
+                "always-ask",
+                "--model",
+                model,
+                "--session",
+                path,
+            ]
+            .map(str::to_owned),
+        );
+        for flag in ["--fork=another.jsonl", "--no-session"] {
+            spec.command.push(flag.into());
+            assert!(command(&spec, &config, &context, Some(path), Some(model), None).is_err());
+            spec.command.pop();
+        }
+
+        spec.family = "pi".into();
+        let pi = command(&spec, &config, &context, Some(path), None, None).unwrap();
+        assert_eq!(
+            pi.args,
+            ["--mode", "rpc", "--session", path].map(str::to_owned),
+        );
     }
 
     fn launch(cwd: &Path, agent: &str, agent_dir: &Path) -> CommandSpec {

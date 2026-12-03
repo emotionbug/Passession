@@ -1294,6 +1294,32 @@ impl ComposerPanel {
 
     /// agent-controls/index.tsx: model trigger, thinking, mode and features.
     fn draw_agent_controls(&mut self, cx: &mut Cx2d, look: &Look, r: Rect) {
+        if self.model_recovery() {
+            let label = t("modelSelector.selectModel");
+            let body = TextSpec::new(Font::Regular, look.body(), look.p.muted);
+            let w = self
+                .trigger_width(cx, body, Some(&label), look.glyph(), !look.compact)
+                .min(r.size.x);
+            if w < 28.0 {
+                return;
+            }
+            let trigger = rect(r.pos.x, r.pos.y, w, 28.0);
+            self.icon_trigger(
+                cx,
+                look,
+                trigger,
+                Trigger {
+                    icon: "bot",
+                    tint: None,
+                    label: Some(&label),
+                    caret: !look.compact && w >= MODEL_MIN_WIDTH,
+                },
+                Item::Model,
+                false,
+            );
+            self.tip(trigger, label);
+            return;
+        }
         let p = look.p;
         let disabled = self.controls_disabled();
         let alpha = if disabled { 0.5 } else { 1.0 };

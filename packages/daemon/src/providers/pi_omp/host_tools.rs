@@ -46,6 +46,7 @@ impl Router {
         context: &LaunchContext,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+        command: &[String],
         session_options: &Value,
     ) -> Result<Arc<Self>> {
         let native = context
@@ -157,7 +158,7 @@ impl Router {
             if history_options["homeDir"].is_null() {
                 history_options["homeDir"] = json!(env.get("HOME"));
             }
-            let sessions = super::history::sessions_dir("omp", env, &history_options).await?;
+            let sessions = super::history::sessions_dir("omp", command, env, &history_options).await?;
             let roots = history::session_roots(env, cwd, sessions);
             let history = history::History::load(&context.home, roots).await;
             let observed = catalog.observed(&history);
@@ -643,7 +644,7 @@ mod tests {
                 cancel: cancel.clone(),
             };
             let options = json!({"homeDir":home.path(),"sessionDir":home.path().join("sessions")});
-            let register = Router::register(runtime.clone(), &context, home.path(), &env, &options);
+            let register = Router::register(runtime.clone(), &context, home.path(), &env, &[], &options);
             let capture = async {
                 // Both connections must initialize concurrently before either
                 // is released. Reverse which server reaches tools/list first.

@@ -44,6 +44,27 @@ fn fake_native_omp() {
     let mut provider = "kiro";
     let mut level = "low";
     let mut fast = false;
+    let removed_model = secondary && root.join("kiro-removed").is_file();
+    if removed_model {
+        assert_eq!(arg("--session").map(Path::new), Some(file.as_path()));
+        if let Some(requested) = arg("--model") {
+            if requested != "replacement/one" {
+                eprintln!("Unknown replacement model");
+                return;
+            }
+        } else if !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"model\":\"replacement/one\"")
+        {
+            println!(
+                "{}",
+                json!({"type":"notice","level":"error","source":"session-model-restore",
+                "message":"Could not restore model kiro/one"})
+            );
+            return;
+        }
+        provider = "replacement";
+    }
     if let Some(path) = arg("--session").filter(|path| path.ends_with("imported-fork.jsonl")) {
         assert_eq!(arg("--approval-mode"), Some("always-ask"));
         assert_eq!(arg("--thinking"), Some("low"));
@@ -146,6 +167,23 @@ fn fake_native_omp() {
                     );
                 }
                 respond(&q, json!({"models":models}));
+            }
+            "set_model" if removed_model => {
+                assert_eq!(q["provider"], "replacement");
+                assert_eq!(q["modelId"], "one");
+                use std::io::Write;
+                let mut saved = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap();
+                writeln!(
+                    saved,
+                    "{}",
+                    json!({"type":"model_change","id":"choice","parentId":"question",
+                    "model":"replacement/one","role":"default"})
+                )
+                .unwrap();
+                respond(&q, json!({"provider":provider,"id":"one"}));
             }
             "set_model" if native_id == "imported-fork" => {
                 assert_eq!(q["provider"], "kiro");

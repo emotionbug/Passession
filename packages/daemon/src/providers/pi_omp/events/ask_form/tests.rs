@@ -441,6 +441,84 @@ fn form_card(mapper: &mut Mapper, html: &str) -> Value {
 }
 
 #[test]
+fn omp_booldeck_answers_are_explicit_booleans_and_skips_are_absent() {
+    const HTML: &str = r#"<form><h2>Review changes</h2><booldeck yes="Keep" no="Drop">
+        <card name="refactor"><p>Include the refactor?</p><p>No behavior change.</p></card>
+        <card name="docs" no="Later"><p>Include the docs?</p></card>
+        <card name="fixture"><img src="preview.png" alt="Include the fixture?"></card>
+        </booldeck></form>"#;
+    let mut mapper = Mapper::new("omp", "omp");
+    let card = form_card(&mut mapper, HTML);
+    let questions = card["input"]["questions"].as_array().unwrap();
+    assert_eq!(questions.len(), 3);
+    assert!(card["input"]["html"].is_null());
+    assert_eq!(questions[0]["name"], "refactor");
+    assert_eq!(questions[0]["question"], "Review changes\n\nInclude the refactor?\n\nNo behavior change.");
+    assert_eq!(questions[1]["options"], json!([{"label":"Keep"},{"label":"Later"}]));
+    assert_eq!(questions[2]["header"], "Include the fixture?");
+    assert!(questions.iter().all(|q| q["allowEmpty"] == true
+        && q["options"].as_array().unwrap().iter().all(|option| option["default"].is_null())));
+    let invalid = json!({"behavior":"allow","updatedInput":{
+        "selections":{header(&card, 0):{"options":["Unexpected"]}}
+    }});
+    assert!(mapper.permission_response("form-1", &invalid).is_err());
+    let answer = json!({"behavior":"allow","updatedInput":{
+        "selections":{header(&card, 0):{"options":["Keep"]},header(&card, 1):{"options":["Later"]}}
+    }});
+    assert_eq!(mapper.permission_response("form-1", &answer).unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","data":{"refactor":true,"docs":false}}));
+    form_card(&mut mapper, HTML);
+    assert_eq!(mapper.permission_response("form-1", &json!({"behavior":"deny"})).unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","cancelled":true}));
+    let (_, record) = super::record(HTML, &[json!({"name":"refactor","answer":"Keep"})]).unwrap();
+    assert!(record.contains("No behavior change.\nKeep"));
+}
+
+#[test]
+fn omp_form_dialogs_keep_their_ids_across_parallel_tool_events() {
+    let mut mapper = Mapper::new("omp", "omp");
+    mapper.set_runtime_version(&semver::Version::new(19, 4, 2));
+    let first = "<form><label>Team<input name='team'></label></form>";
+    let second = "<form><label>Project<input name='project'></label></form>";
+    for (id, html) in [("ask-1", first), ("ask-2", second)] {
+        mapper.map(&json!({"type":"tool_execution_start","toolCallId":id,"toolName":"ask","args":{"html":html}}));
+    }
+    mapper.map(&form_dialog(first));
+    mapper.map(&json!({"type":"extension_ui_request","method":"select","id":"approval",
+        "title":"Allow tool: bash\nCommand: printf hello","options":["Approve Once","Deny"]}));
+    let mut next = form_dialog(second);
+    next["id"] = json!("form-2");
+    mapper.map(&next);
+    assert_eq!(mapper.pending_permissions().len(), 3);
+    assert_eq!(mapper.permission_response("form-1",
+        &json!({"behavior":"allow","updatedInput":{"answers":{"Team":"Platform"}}})).unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","data":{"team":"Platform"}}));
+    mapper.map(&json!({"type":"tool_execution_end","toolCallId":"ask-1","toolName":"ask",
+        "result":{"content":[],"details":{"answers":[]}},"isError":false}));
+    assert_eq!(mapper.permission_response("form-2",
+        &json!({"behavior":"allow","updatedInput":{"answers":{"Project":"Passession"}}})).unwrap(),
+        json!({"type":"extension_ui_response","id":"form-2","data":{"project":"Passession"}}));
+    assert_eq!(mapper.permission_response("approval", &json!({"behavior":"deny"})).unwrap(),
+        json!({"type":"extension_ui_response","id":"approval","value":"Deny"}));
+    assert!(mapper.pending_permissions().is_empty());
+}
+
+#[test]
+fn omp_malformed_booldecks_are_cancelled_without_guessing_answers() {
+    for html in [
+        "<form><booldeck><card>Missing name?</card></booldeck></form>",
+        "<form><booldeck><card name='dup'>First?</card><card name='dup'>Second?</card></booldeck></form>",
+        "<form><input name='extra'><booldeck><card name='first'>First?</card></booldeck></form>",
+    ] {
+        let mut mapper = Mapper::new("omp", "omp");
+        assert!(mapper.map(&form_dialog(html)).is_empty());
+        assert_eq!(mapper.drain_responses(), vec![
+            json!({"type":"extension_ui_response","id":"form-1","cancelled":true})
+        ]);
+    }
+}
+
+#[test]
 fn form_dialog_answers_with_the_data_the_replay_submits() {
     let recordings = recordings();
     for (name, response, steps) in recorded_cases() {

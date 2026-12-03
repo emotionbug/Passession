@@ -334,6 +334,39 @@ impl ComposerService {
         }
     }
 
+    /// A queued prompt was authorized before the user chose the replacement model. Keep it
+    /// available through the normal explicit send-now control, without auto-draining it.
+    pub(super) fn hold_queue_for_model_recovery(&mut self, host: &str, agent_id: &str) {
+        let mut held = false;
+        for key in self.drafts.agent_keys_for_server(host) {
+            if key_identity(&key).get(2).is_none_or(|id| id != agent_id) {
+                continue;
+            }
+            let mut queue = self.drafts.field(&key, "queue");
+            let Some(items) = queue.as_array_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            for item in items {
+                if get(item, "state") == "queued" {
+                    set(item, "state", json!("blocked"));
+                    set(item, "error", json!(t("composer.delivery.modelRecoveryHeld")));
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            let mut fields = json!({});
+            set(&mut fields, "queue", queue);
+            self.drafts.update(&key, fields);
+            held = true;
+        }
+        if held {
+            self.after_mutation();
+        }
+    }
+
     fn block_queue(&mut self, host: &str, key: &str, error: String) {
         let mut queue = maps(&self.drafts.field(key, "queue"));
         if let Some(first) = queue.first_mut() {

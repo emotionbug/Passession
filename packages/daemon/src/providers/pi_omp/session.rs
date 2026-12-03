@@ -983,6 +983,7 @@ impl Inner {
             &config,
             &self.context,
             path.as_deref(),
+            None,
             self.assets.lock().unwrap().as_ref(),
         )?;
         self.probe_runtime_version(&command);
@@ -1016,7 +1017,7 @@ impl Inner {
         let initialized = async {
             next.negotiate(launch::ready_timeout(&self.spec, &config))
                 .await?;
-            let (state, notice) = initialized_state(&next, &config, true, true).await?;
+            let (state, notice) = initialized_state(&next, &config, true, true, None).await?;
             configure_message_updates(&next).await?;
             let env = launch::external_env(&self.spec, &self.context);
             let router = Router::register(
@@ -1024,6 +1025,7 @@ impl Inner {
                 &self.context,
                 Path::new(config["cwd"].as_str().unwrap_or(".")),
                 &env,
+                &self.spec.command,
                 &config,
             )
             .await?;
@@ -1211,6 +1213,31 @@ async fn omp_subagent_roster(runtime: &Transport) -> Option<Vec<String>> {
         })
         .collect()
 }
+
+struct ExplicitResume<'a> {
+    selector: &'a str,
+    provider: &'a str,
+    model_id: &'a str,
+    file: &'a str,
+    session_id: String,
+}
+
+impl ExplicitResume<'_> {
+    fn verify(&self, state: &Value) -> Result<()> {
+        ensure!(
+            state["sessionId"] == self.session_id
+                && state["sessionFile"].as_str().map(Path::new) == Some(Path::new(self.file)),
+            "OMP did not reopen the original session file and id; refused to resume a different session"
+        );
+        ensure!(
+            state["model"]["provider"] == self.provider && state["model"]["id"] == self.model_id,
+            "OMP did not select the exact requested model {}. Select an available model to continue this same session.",
+            self.selector,
+        );
+        Ok(())
+    }
+}
+
 /// The runtime's state, plus a user-facing notice when the session's saved
 /// model could not be restored and OMP kept a different one.
 async fn initialized_state(
@@ -1218,10 +1245,22 @@ async fn initialized_state(
     config: &Value,
     resume: bool,
     omp: bool,
+    explicit_resume: Option<&ExplicitResume<'_>>,
 ) -> Result<(Value, Option<String>)> {
     let mut notice = None;
     let mut state = runtime.request(json!({"type":"get_state"})).await?;
-    if resume
+    if let Some(resume) = explicit_resume {
+        resume.verify(&state)?;
+        // --model bypasses restoration but does not record a model_change on an
+        // existing branch. The exact-match RPC records it even for the active model.
+        runtime
+            .request(json!({
+                "type":"set_model","provider":resume.provider,"modelId":resume.model_id,
+            }))
+            .await?;
+        state = runtime.request(json!({"type":"get_state"})).await?;
+        resume.verify(&state)?;
+    } else if resume
         && let Some((provider, id)) = config["model"]
             .as_str()
             .and_then(|model| model.split_once('/').or_else(|| model.split_once(':')))
@@ -1369,6 +1408,64 @@ impl Session {
         } else {
             None
         };
+        // Only the authenticated manager adds this option. Its value is an intent
+        // marker; the adapter must launch the normalized model from config.
+        let explicit_resume = if omp
+            && !history_only
+            && let Some((path, persistence)) = path.as_deref().zip(persistence.as_ref())
+            && options["resumeModel"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let (selector, (provider, model_id)) = config["model"]
+                .as_str()
+                .and_then(|s| s.split_once('/').map(|parts| (s, parts)))
+                .filter(|(_, (provider, id))| !provider.trim().is_empty() && !id.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("Select an exact OMP provider/model to continue this same session.")
+                })?;
+            ensure!(
+                config["internal"] != true
+                    && config["persistSession"] != false
+                    && options["persistSession"] != false
+                    && Path::new(path).is_absolute()
+                    && tokio::fs::metadata(path).await.is_ok_and(|meta| meta.is_file()),
+                "The original OMP session file is unavailable for model recovery"
+            );
+            let session_id = if let Some(id) = persistence["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && *id != path)
+            {
+                id.to_owned()
+            } else {
+                // Imported handles can use the path as sessionId. The native ID
+                // comes from that file, not from the runtime being admitted.
+                let descriptor;
+                let descriptor = match &loaded {
+                    Some(history) => &history.descriptor,
+                    None => {
+                        descriptor = history::describe("omp", Path::new(path)).await?;
+                        descriptor.as_ref().unwrap_or(&Value::Null)
+                    }
+                };
+                descriptor["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!("The original OMP session id is unavailable for model recovery")
+                    })?
+                    .to_owned()
+            };
+            Some(ExplicitResume {
+                selector,
+                provider,
+                model_id,
+                file: path,
+                session_id,
+            })
+        } else {
+            None
+        };
         let assets = if history_only {
             None
         } else if omp {
@@ -1387,6 +1484,7 @@ impl Session {
                 &config,
                 &context,
                 path.as_deref(),
+                explicit_resume.as_ref().map(|resume| resume.selector),
                 assets.as_ref(),
             )?)
         };
@@ -1479,12 +1577,26 @@ impl Session {
             )
             .await?;
             *inner.runtime.lock().unwrap() = Some(runtime.clone());
-            // Drain events before any control request: extensions may emit more than
-            // the bounded channel capacity during startup, while replies must flow.
-            inner.attach(receiver, 1);
-            let initialize=async {
-                if omp{runtime.negotiate(launch::ready_timeout(&inner.spec,&config)).await?;}
-                let (native,notice)=initialized_state(&runtime,&config,persistence.is_some(),omp).await?;
+            // The transport spools startup output while validating an explicit
+            // override, so a wrong model/session cannot publish startup events.
+            let deferred = if explicit_resume.is_some() {
+                Some(receiver)
+            } else {
+                inner.attach(receiver, 1);
+                None
+            };
+            let initialize = async {
+                if omp {
+                    runtime.negotiate(launch::ready_timeout(&inner.spec, &config)).await?;
+                }
+                let (native, notice) = initialized_state(
+                    &runtime,
+                    &config,
+                    persistence.is_some(),
+                    omp,
+                    explicit_resume.as_ref(),
+                )
+                .await?;
                 {
                     let mut state = inner.state.lock().unwrap();
                     if let Some(model) = catalog::model_id(&native["model"]) {
@@ -1496,13 +1608,16 @@ impl Session {
                     state.native = native;
                     state.update_features();
                 }
+                if let Some(receiver) = deferred {
+                    inner.attach(receiver, 1);
+                }
                 // Shown once the thread exists, after the provider has settled its state.
                 let mut warnings:Vec<String>=notice.into_iter().collect();
                 if omp {
                     configure_message_updates(&runtime).await?;
                     let cwd=config["cwd"].as_str().ok_or_else(||anyhow!("OMP requires cwd"))?;
                     let env=launch::external_env(&inner.spec,&inner.context);
-                    let router=Router::register(runtime.clone(),&inner.context,Path::new(cwd),&env,&config).await?;
+                    let router=Router::register(runtime.clone(),&inner.context,Path::new(cwd),&env,&inner.spec.command,&config).await?;
                     let identities=router.identities();
                     let unavailable=router.unavailable_servers().to_vec();
                     {let mut state=inner.state.lock().unwrap();state.bridged_tools=identities.clone();state.mapper.set_bridged_tools(&identities);}
@@ -2672,6 +2787,95 @@ mod message_update_tests {
             Ok(json!({"messageUpdates":"unexpected"})),
         ] {
             assert!(delta_updates_supported(result).is_err());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod resume_tests {
+    use super::*;
+    use paseo_client::process::CommandSpec;
+
+    async fn fixture(before: &Value, after: &Value) -> (Arc<Transport>, mpsc::Receiver<Value>) {
+        let script = format!(
+            r#"
+            state='{before}'
+            printf '%s\n' '{{"type":"ready"}}'
+            while IFS= read -r request; do
+                id=${{request#*'"id":"'}}
+                id=${{id%%'"'*}}
+                case "$request" in
+                    *'"type":"get_state"'*)
+                        printf '{{"type":"response","success":true,"id":"%s","data":%s}}\n' "$id" "$state"
+                        ;;
+                    *'"type":"set_model"'*)
+                        case "$request" in *'"provider":"native"'*) ;; *) exit 1 ;; esac
+                        case "$request" in *'"modelId":"router/model:free"'*) ;; *) exit 1 ;; esac
+                        [ "$id" = req_2 ] || exit 1
+                        state='{after}'
+                        printf '{{"type":"response","success":true,"id":"%s"}}\n' "$id"
+                        ;;
+                    *) exit 1 ;;
+                esac
+            done
+            "#
+        );
+        Transport::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: None,
+                env: Default::default(),
+                clear_env: false,
+            },
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn omp_resume_requires_exact_state_before_and_after_recording_model() {
+        let resume = ExplicitResume {
+            selector: "native/router/model:free",
+            provider: "native",
+            model_id: "router/model:free",
+            file: "/fixture/original.jsonl",
+            session_id: "original-id".into(),
+        };
+        let expected = json!({
+            "sessionFile": resume.file,
+            "sessionId": resume.session_id,
+            "model": {"provider": resume.provider, "id": resume.model_id},
+        });
+        let mut adjacent_model = expected.clone();
+        adjacent_model["model"]["id"] = json!("router/model");
+        let mut another_provider = expected.clone();
+        another_provider["model"]["provider"] = json!("another-provider");
+        let mut another_file = expected.clone();
+        another_file["sessionFile"] = json!("/fixture/continuation.jsonl");
+        let mut another_id = expected.clone();
+        another_id["sessionId"] = json!("fork-id");
+
+        for (before, after, error) in [
+            (&expected, &expected, None),
+            (&adjacent_model, &expected, Some("exact requested model")),
+            (&another_provider, &expected, Some("exact requested model")),
+            (&another_file, &expected, Some("original session file and id")),
+            (&another_id, &expected, Some("original session file and id")),
+            (&expected, &adjacent_model, Some("exact requested model")),
+            (&expected, &another_file, Some("original session file and id")),
+        ] {
+            let (runtime, _events) = fixture(before, after).await;
+            runtime.negotiate(Duration::from_secs(2)).await.unwrap();
+            let result = initialized_state(&runtime, &Value::Null, true, true, Some(&resume)).await;
+            runtime.close().await.unwrap();
+            if let Some(error) = error {
+                assert!(result.unwrap_err().to_string().contains(error));
+            } else {
+                assert_eq!(result.unwrap(), (expected.clone(), None));
+            }
         }
     }
 }

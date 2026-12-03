@@ -44,6 +44,7 @@ use crate::common::transition::{Intent, Transition, Visual};
 use crate::common::widgets::{PTextFieldWidgetRefExt, RowMetrics, agent_awaiting_background_work};
 use crate::common::{FileLinkIntent, PanelTarget, TabPlacement, UiContext, UiEffect};
 use crate::features::composer::ComposerPanelWidgetRefExt;
+use crate::features::composer::controller::can_recover_model;
 use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
 use serde_json::{Value, json};
@@ -1402,6 +1403,7 @@ impl ChatPanel {
                             || old.error != snap.error
                             || old.execution != snap.execution
                             || old.preparation_error != snap.preparation_error
+                            || can_recover_model(&old.agent) != can_recover_model(&snap.agent)
                             || old.preparation_retrying != snap.preparation_retrying
                             || old.child_refreshing != snap.child_refreshing
                             || old.child_refresh_error != snap.child_refresh_error
@@ -4536,6 +4538,7 @@ impl Widget for ChatPanel {
                 callouts.push(Callout::Preparation {
                     subagent: false,
                     failed: s.execution == ExecutionStatus::Failed,
+                    recover_model: self.composer_shown() && can_recover_model(&s.agent),
                     error: s.preparation_error.clone(),
                     retrying: s.preparation_retrying,
                 });
@@ -4544,6 +4547,7 @@ impl Widget for ChatPanel {
                 callouts.push(Callout::Preparation {
                     subagent: true,
                     failed: s.child_refresh_error.is_some(),
+                    recover_model: false,
                     error: s.child_refresh_error.clone(),
                     retrying: s.preparation_retrying,
                 });

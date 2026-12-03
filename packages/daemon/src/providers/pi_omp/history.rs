@@ -273,12 +273,49 @@ fn resolve_path(value: &str, base: &Path, home: &Path) -> PathBuf {
     normalized
 }
 
-fn profile(env: &BTreeMap<String, String>) -> Result<Option<String>> {
-    let value = env
-        .get("OMP_PROFILE")
-        .or_else(|| env.get("PI_PROFILE"))
-        .map(|s| s.trim())
-        .unwrap_or("");
+/// OMP resolves `--profile` before discovery and `--session-dir` overrides
+/// `PI_CODING_AGENT_SESSION_DIR`. Read these from the configured launcher,
+/// not from the daemon's own default profile.
+#[derive(Default)]
+struct StorageArgs<'a> {
+    profile: Option<&'a str>,
+    session_dir: Option<&'a str>,
+}
+
+impl<'a> StorageArgs<'a> {
+    fn parse(command: &'a [String]) -> Self {
+        let mut result = Self::default();
+        let mut args = command.iter().skip(1).map(String::as_str);
+        while let Some(arg) = args.next() {
+            let (flag, value) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg, None),
+            };
+            match flag {
+                "--" => break,
+                "--profile" => result.profile = value.or_else(|| args.next()),
+                "--session-dir" => result.session_dir = value.or_else(|| args.next()),
+                "--system-prompt" | "--append-system-prompt" | "--system-prompt-template"
+                    if value.is_none() =>
+                {
+                    args.next();
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+fn profile(env: &BTreeMap<String, String>, explicit: Option<&str>) -> Result<Option<String>> {
+    let value = explicit
+        .or_else(|| {
+            env.get("OMP_PROFILE")
+                .or_else(|| env.get("PI_PROFILE"))
+                .map(String::as_str)
+        })
+        .unwrap_or("")
+        .trim();
     if value.is_empty() || value == "default" {
         return Ok(None);
     }
@@ -310,6 +347,7 @@ async fn settings_dir(path: &Path) -> Option<String> {
 
 pub async fn sessions_dir(
     family: &str,
+    command: &[String],
     env: &BTreeMap<String, String>,
     options: &Value,
 ) -> Result<PathBuf> {
@@ -332,6 +370,13 @@ pub async fn sessions_dir(
     let base = options["cwd"].as_str().map(Path::new).unwrap_or(&cwd);
     let home = options["homeDir"]
         .as_str()
+        .or_else(|| {
+            (family == "omp")
+                .then(|| env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }))
+                .flatten()
+                .map(String::as_str)
+                .filter(|path| !path.is_empty())
+        })
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .ok_or_else(|| anyhow!("Home directory is unavailable"))?;
@@ -343,15 +388,24 @@ pub async fn sessions_dir(
     {
         return Ok(resolve_path(dir, base, &home));
     }
+    let storage = if family == "omp" {
+        StorageArgs::parse(command)
+    } else {
+        StorageArgs::default()
+    };
+    if let Some(dir) = storage.session_dir.filter(|dir| !dir.is_empty()) {
+        // OMP resolves a relative CLI directory from the launch directory.
+        return Ok(base.join(dir));
+    }
     let profile = if family == "omp" {
-        profile(&env)?
+        profile(&env, storage.profile)?
     } else {
         None
     };
     let agent = if profile.is_none() {
         env.get("PI_CODING_AGENT_DIR")
             .filter(|s| !s.trim().is_empty())
-            .map(|s| resolve_path(s, &cwd, &home))
+            .map(|s| resolve_path(s, if family == "omp" { base } else { &cwd }, &home))
     } else {
         None
     };
@@ -399,7 +453,7 @@ pub async fn sessions_dir(
                 .is_none_or(|s| s.trim().is_empty()))
         && let Some(xdg) = env.get("XDG_DATA_HOME").filter(|s| !s.is_empty())
     {
-        let mut root = Path::new(xdg).join("omp");
+        let mut root = base.join(xdg).join("omp");
         if let Some(profile) = &profile {
             root = root.join("profiles").join(profile);
         }
@@ -455,10 +509,11 @@ fn preview(value: &Value) -> Value {
 
 pub async fn discover(
     family: &str,
+    command: &[String],
     env: &BTreeMap<String, String>,
     options: &Value,
 ) -> Result<Vec<Value>> {
-    let root = sessions_dir(family, env, options).await?;
+    let root = sessions_dir(family, command, env, options).await?;
     let mut ranked = Vec::new();
     for file in files(&root).await {
         if let Ok(meta) = fs::metadata(&file).await
@@ -521,6 +576,7 @@ pub async fn discover(
 pub async fn resolve_session_file(
     family: &str,
     handle: &str,
+    command: &[String],
     env: &BTreeMap<String, String>,
     options: &Value,
 ) -> Result<Option<PathBuf>> {
@@ -538,7 +594,7 @@ pub async fn resolve_session_file(
     if family != "omp" {
         return Ok(None);
     }
-    let root = sessions_dir(family, env, options).await?;
+    let root = sessions_dir(family, command, env, options).await?;
     let mut files = files(&root).await;
     let suffix = format!("_{handle}.jsonl");
     files.sort_by_key(|p| {
@@ -761,6 +817,7 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
                 | "model_change"
                 | "thinking_level_change"
                 | "service_tier_change"
+                | "sampling_change"
                 | "mode_change"
                 | "credential_pin"
                 | "label"
@@ -1560,6 +1617,50 @@ fn normalize_comparison_path(value: &str, windows: bool) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn omp_discovery_follows_launchers_profile_and_session_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let options = json!({"cwd":home.path(),"env":{
+            "HOME":home.path(),"USERPROFILE":home.path(),"OMP_PROFILE":"personal",
+            "PI_CODING_AGENT_DIR":"other-agent","XDG_STATE_HOME":"state","XDG_DATA_HOME":"data"
+        }});
+        let profile = ["omp".to_owned(), "--profile=work".to_owned()];
+        let profile_root = home.path().join(".omp/profiles/work/agent/sessions");
+        assert_eq!(sessions_dir("omp", &profile, &BTreeMap::new(), &options).await.unwrap(),
+            profile_root);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let xdg = home.path().join("data/omp/profiles/work");
+            fs::create_dir_all(&xdg).await.unwrap();
+            assert_eq!(
+                sessions_dir("omp", &profile, &BTreeMap::new(), &options).await.unwrap(),
+                xdg.join("sessions")
+            );
+        }
+        let cli = ["omp", "--profile", "work", "--session-dir", "work sessions"].map(str::to_owned);
+        let options = json!({"cwd":home.path(),"env":{
+            "HOME":home.path(),"USERPROFILE":home.path(),"PI_CODING_AGENT_SESSION_DIR":"env-sessions"
+        }});
+        let session_file = home.path().join("work sessions/saved.jsonl");
+        fs::create_dir_all(session_file.parent().unwrap()).await.unwrap();
+        let fixture = [
+            json!({"type":"session","version":3,"id":"01938cfb-6153-7000-a6bd-6f07a3c7bc14","cwd":home.path()}),
+            json!({"type":"message","id":"hi","message":{"role":"user","content":"hello"}}),
+        ];
+        fs::write(&session_file, fixture.map(|line| line.to_string()).join("\n") + "\n")
+            .await.unwrap();
+        let found = discover("omp", &cli, &BTreeMap::new(), &options).await.unwrap();
+        assert_eq!(found[0]["providerHandleId"], json!(session_file));
+        assert_eq!(
+            resolve_session_file("omp", "01938cfb-6153-7000-a6bd-6f07a3c7bc14",
+                &cli, &BTreeMap::new(), &options).await.unwrap(),
+            Some(session_file)
+        );
+        let explicit = json!({"cwd":home.path(),"homeDir":home.path(),
+            "providerOptions":{"sessionDir":"import override"}});
+        assert_eq!(sessions_dir("omp", &cli, &BTreeMap::new(), &explicit).await.unwrap(),
+            home.path().join("import override"));
+    }
+
     fn text(value: &str) -> Value {
         json!([{"type":"text","text":value}])
     }
@@ -1787,6 +1888,7 @@ mod tests {
         );
         for kind in [
             "service_tier_change",
+            "sampling_change",
             "mode_change",
             "credential_pin",
             "label",

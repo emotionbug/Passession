@@ -128,6 +128,18 @@ impl std::fmt::Display for CommandError {
 }
 impl std::error::Error for CommandError {}
 
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("OMP: {detail}. Select an available model to continue this same session.")]
+pub(crate) struct SavedModelUnavailable {
+    detail: String,
+}
+
+#[derive(Clone)]
+enum StartupError {
+    SavedModel(SavedModelUnavailable),
+    Transport(String),
+}
+
 /// Transport failure evidence, not a provider acceptance/rejection. Once stdin
 /// I/O starts, retrying a mutation can execute it twice even if no ACK arrived.
 #[derive(Debug, thiserror::Error)]
@@ -169,7 +181,7 @@ pub struct Transport {
     sequence: AtomicU64,
     closed: AtomicBool,
     exited: AtomicBool,
-    ready: watch::Sender<Option<std::result::Result<Value, String>>>,
+    ready: watch::Sender<Option<std::result::Result<Value, StartupError>>>,
     cancel: CancellationToken,
     timeout: Duration,
     host_tools: Mutex<Weak<super::host_tools::Router>>,
@@ -219,7 +231,7 @@ impl Transport {
                         let message = format!("Invalid JSONL provider stdout frame: {error}");
                         reader.closed.store(true, Ordering::Release);
                         reader.fail(&message);
-                        reader.ready.send_replace(Some(Err(message.clone())));
+                        reader.finish_startup(|| Err(StartupError::Transport(message.clone())));
                         let _ = reader_done.send(Some(message));
                         drop(input);
                         let _ = reader.process.terminate(Duration::from_secs(2)).await;
@@ -237,7 +249,19 @@ impl Transport {
                 match decoded {
                     Ok(Some(mut frame)) => {
                         if frame["type"] == "ready" {
-                            reader.ready.send_replace(Some(Ok(frame.clone())));
+                            reader.finish_startup(|| Ok(frame.clone()));
+                        } else if frame["type"] == "notice"
+                            && frame["level"] == "error"
+                            && frame["source"] == "session-model-restore"
+                            && let Some(detail) = frame["message"].as_str().filter(|s| !s.is_empty())
+                        {
+                            // OMP emits this stdout frame and exits without `ready`.
+                            // Keep it ahead of generic exit/stderr shutdown evidence.
+                            reader.finish_startup(|| {
+                                Err(StartupError::SavedModel(SavedModelUnavailable {
+                                    detail: detail.to_owned(),
+                                }))
+                            });
                         }
                         let pending = if frame["type"] == "response" {
                             frame["id"]
@@ -304,14 +328,7 @@ impl Transport {
                 }
             };
             let message = drained.ok().flatten().unwrap_or(message);
-            waiter.ready.send_if_modified(|ready| {
-                if ready.is_none() {
-                    *ready = Some(Err(message.clone()));
-                    true
-                } else {
-                    false
-                }
-            });
+            waiter.finish_startup(|| Err(StartupError::Transport(message.clone())));
             waiter.fail(&message);
             let _ = exit_events
                 .send(json!({"type":"process_exit","error":message}))
@@ -338,6 +355,15 @@ impl Transport {
             let _ = reply.send(Err(anyhow!(error.to_owned())));
         }
     }
+    fn finish_startup(&self, outcome: impl FnOnce() -> std::result::Result<Value, StartupError>) {
+        self.ready.send_if_modified(|ready| {
+            if ready.is_some() {
+                return false;
+            }
+            *ready = Some(outcome());
+            true
+        });
+    }
     pub fn is_running(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
             && !self.exited.load(Ordering::Acquire)
@@ -348,7 +374,10 @@ impl Transport {
         let frame = tokio::time::timeout(timeout, async {
             loop {
                 if let Some(frame) = ready.borrow().clone() {
-                    return frame.map_err(anyhow::Error::msg);
+                    return frame.map_err(|error| match error {
+                        StartupError::SavedModel(error) => error.into(),
+                        StartupError::Transport(message) => anyhow::Error::msg(message),
+                    });
                 }
                 tokio::select! {
                     _ = self.cancel.cancelled() => bail!("OMP startup cancelled"),
@@ -690,6 +719,52 @@ mod request_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn omp_startup_preserves_typed_missing_saved_model_notice_through_exit() {
+        let (transport, _events) = fixture(
+            r#"printf '%s\n' '{"type":"notice","level":"error","source":"session-model-restore","message":"Could not restore model old/gone"}'; exit 1"#,
+        )
+        .await;
+        let error = transport
+            .negotiate(Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.is::<SavedModelUnavailable>());
+        assert!(error.to_string().contains("old/gone"));
+        assert!(
+            error
+                .to_string()
+                .contains("Select an available model to continue this same session")
+        );
+        transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn omp_startup_only_classifies_the_exact_pre_ready_error_notice() {
+        for notice in [
+            json!({"type":"notice","level":"error","source":"extension","message":"Could not restore model old/gone"}),
+            json!({"type":"notice","level":"warning","source":"session-model-restore","message":"Could not restore model old/gone"}),
+            json!({"type":"notice","level":"error","source":"session-model-restore"}),
+        ] {
+            let script = format!("printf '%s\\n' '{notice}'; exit 1");
+            let (transport, _events) = fixture(&script).await;
+            let error = transport
+                .negotiate(Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(!error.is::<SavedModelUnavailable>());
+            assert!(error.to_string().contains("JSONL process exited"));
+            transport.close().await.unwrap();
+        }
+
+        let (transport, _events) = fixture(
+            r#"printf '%s\n' '{"type":"ready"}' '{"type":"notice","level":"error","source":"session-model-restore","message":"Could not restore a switched session model"}'"#,
+        )
+        .await;
+        transport.negotiate(Duration::from_secs(2)).await.unwrap();
+        transport.close().await.unwrap();
     }
 
     #[tokio::test]

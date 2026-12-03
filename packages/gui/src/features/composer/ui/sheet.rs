@@ -183,11 +183,15 @@ struct RowFlags {
 }
 
 impl SheetState {
-    pub fn new(can_switch: bool) -> Self {
+    pub fn new(ctl: &Controller) -> Self {
         Self {
-            pages: vec![Page::Root],
+            pages: vec![if ctl.model_recovery() {
+                Page::Models
+            } else {
+                Page::Root
+            }],
             feature: None,
-            can_switch,
+            can_switch: ctl.is_draft(),
             config: None,
             rows: Vec::new(),
             expanded: HashMap::new(),
@@ -227,17 +231,9 @@ impl SheetState {
         .unwrap_or_else(|| ctl.modes())
     }
 
-    /// The one provider a running agent may use (its own, else the first listed); `None`
-    /// when any provider can be chosen.
-    fn scope(&self, ctl: &Controller, config: &Value) -> Option<String> {
-        if self.can_switch {
-            return None;
-        }
-        ctl.providers
-            .iter()
-            .find(|p| get(p, "provider") == get(config, "provider"))
-            .or_else(|| ctl.providers.first())
-            .map(|p| owned(get(p, "provider")))
+    /// An existing session can only select models from its own provider.
+    fn scope<'a>(&self, config: &'a Value) -> Option<&'a str> {
+        (!self.can_switch).then(|| s(get(config, "provider")))
     }
 
     /// Rebuild rows for the current page and query; returns the header/view facts.
@@ -248,6 +244,8 @@ impl SheetState {
         profiles_supported: bool,
         picks: &ModelPicks,
     ) -> SheetView {
+        let recovery = ctl.model_recovery();
+        let profiles_supported = profiles_supported && !recovery;
         let config = self.config(ctl);
         let features = ctl.features();
         let modes = self.modes(ctl, &config);
@@ -267,13 +265,16 @@ impl SheetState {
             extra_high: &extra_high,
         };
         let page = self.page();
-        let scope = self.scope(ctl, &config);
-        let scope = scope.as_deref();
+        let scope = self.scope(&config);
         let qualified = scope.is_none() && providers.len() > 1;
         // The model in use counts as recent, so the quick switch is never empty.
-        let current = model
-            .selected_model()
-            .map(|m| ModelRef::new(owned(get(&config, "provider")), owned(get(m, "id"))));
+        let current = if recovery {
+            None
+        } else {
+            model
+                .selected_model()
+                .map(|m| ModelRef::new(owned(get(&config, "provider")), owned(get(m, "id"))))
+        };
         let seeded = picks.clone().seeded(current.as_ref());
         let picks = &seeded;
         let rc = RowCtx {
@@ -286,6 +287,7 @@ impl SheetState {
         let mut view = SheetView {
             title: match page {
                 Page::Root => t("modelSelector.selectModel"),
+                Page::Models if recovery => t("modelSelector.selectModel"),
                 Page::Models => t("modelSelector.model"),
                 Page::Thinking => t("agentControls.thinking.title"),
                 Page::Mode => t("agentControls.mode.title"),
@@ -748,4 +750,59 @@ fn model_row(rc: &RowCtx, pick: &Pick, flags: RowFlags) -> Row {
         });
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::rc::Rc;
+
+    #[test]
+    fn model_recovery_lists_only_explicit_replacements_for_the_session_provider() {
+        let mut ctl = Controller::new(0);
+        ctl.agent.agent = json!({
+            "provider":"custom-omp",
+            "model":"removed/old",
+            "preparation":{"status":"failed","recovery":"select_model"},
+        })
+        .into();
+        ctl.providers_loaded = true;
+        let other = json!({"provider":"other","models":[{"id":"other/model"}]});
+        ctl.providers = Rc::from([
+            other.clone(),
+            json!({"provider":"custom-omp","models":[{"id":"new/replacement","isDefault":true}]}),
+        ]);
+
+        let mut sheet = SheetState::new(&ctl);
+        assert_eq!(sheet.page(), Page::Models);
+        let picks = ModelPicks::default();
+        let view = sheet.build(&ctl, "", true, &picks);
+        assert!(!view.back);
+        let choices: Vec<_> = sheet
+            .rows
+            .iter()
+            .filter_map(|row| match &row.action {
+                Some(RowAction::SelectModel { provider, model }) => {
+                    assert!(!row.selected);
+                    Some((provider.as_str(), model.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices, [("custom-omp", "new/replacement")]);
+
+        // When the daemon does not have a stored model ID, the catalog default
+        // is still just an option, not a selected replacement.
+        std::sync::Arc::make_mut(&mut ctl.agent.agent)["model"] = Value::Null;
+        sheet.build(&ctl, "", true, &picks);
+        assert!(sheet.rows.iter().all(|row| !row.selected));
+
+        ctl.providers = Rc::from([other]);
+        assert!(sheet.build(&ctl, "", true, &picks).empty.is_some());
+        assert!(sheet.rows.is_empty());
+
+        ctl.agent.agent = json!({"preparation":{"status":"failed"}}).into();
+        assert_eq!(SheetState::new(&ctl).page(), Page::Root);
+    }
 }

@@ -422,7 +422,7 @@ async fn resolved_provider_session_directory_participates_in_bootstrap() -> Resu
         "cwd":home.path(),"homeDir":home.path(),
         "providerOptions":{"sessionDir":sessions}
     });
-    let resolved = super::super::super::history::sessions_dir("omp", &env, &options).await?;
+    let resolved = super::super::super::history::sessions_dir("omp", &[], &env, &options).await?;
     let roots = session_roots(&env, home.path(), resolved);
     let history = History::settled(home.path(), roots).await;
     assert!(history.complete);

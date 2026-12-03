@@ -271,6 +271,7 @@ pub enum Callout {
     Preparation {
         subagent: bool,
         failed: bool,
+        recover_model: bool,
         error: Option<String>,
         retrying: bool,
     },
@@ -314,11 +315,13 @@ pub fn callout(cx: &mut Cx2d, d: &mut Draw, callout: &Callout, x: f64, y: f64, w
         Callout::Preparation {
             subagent,
             failed,
+            recover_model,
             error,
             retrying,
         } => {
             let key = match (*subagent, *failed) {
                 (false, false) => "agentPanel.states.preparingAgent",
+                (false, true) if *recover_model => "agentPanel.states.modelRecovery",
                 (false, true) => "agentPanel.states.preparationFailed",
                 (true, false) => "agentPanel.states.subagentRefreshing",
                 (true, true) => "agentPanel.states.subagentRefreshFailed",

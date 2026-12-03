@@ -415,13 +415,8 @@ Custom OMP profiles should extend `omp`. They inherit the OMP adapter's `rpc-ui`
       "omp-work": {
         "extends": "omp",
         "label": "Oh My Pi (Work)",
-        "command": ["omp"],
-        "env": {
-          "XDG_CONFIG_HOME": "~/.config/omp-work",
-          "XDG_STATE_HOME": "~/.local/state/omp-work"
-        },
+        "command": ["omp", "--profile", "work"],
         "options": {
-          "sessionDir": "~/.local/state/omp-work/omp/agent/sessions",
           "rpcTimeoutMs": 60000,
           "smolModel": "openai/gpt-5-mini",
           "slowModel": "anthropic/claude-opus-4-1",
@@ -433,7 +428,26 @@ Custom OMP profiles should extend `omp`. They inherit the OMP adapter's `rpc-ui`
 }
 ```
 
-`options.sessionDir` is used only for importing sessions that were started outside Paseo. If `command` or XDG env vars move OMP's state directory, set `options.sessionDir` to the resulting OMP JSONL session directory; launching and resuming still go through the configured command. OMP waits 20 seconds for its initial `ready` frame and 60 seconds for later control-plane RPCs by default. `options.rpcTimeoutMs` overrides both deadlines.
+`options.sessionDir` overrides where Passession looks for saved OMP JSONL files
+to import. It does not tell OMP where to write new sessions. Without the
+override, Passession follows the configured OMP `--session-dir` and
+`--profile` flags, including named profiles already migrated to
+`XDG_DATA_HOME/omp/profiles/<name>/sessions`. For a wrapper that chooses a
+directory itself, set `options.sessionDir` explicitly. Passession resumes saved
+agents by file, rather than asking OMP to pick a session by ID or create one.
+If the last model or its provider has been removed from OMP, Passession keeps
+the saved conversation and reports that it needs a model. Open that session's
+model picker and select an available replacement to continue the same history.
+Passession does not pick another provider or send a prompt on your behalf.
+
+OMP waits 20 seconds for its initial `ready` frame and 60 seconds for later
+control-plane RPCs by default. `options.rpcTimeoutMs` overrides both deadlines.
+Passession negotiates lossless RPC v2 when OMP advertises it.
+
+OMP 19.4 can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.4.2/docs/tools/ask.md)
+as well as HTML forms. Passession shows the deck's text and two choices per
+question. Any unanswered question is skipped; dismissing the dialog cancels
+the whole deck.
 
 OMP account usage comes from OMP itself. For each enabled, installed OMP
 provider (the built-in `omp` and custom profiles that extend it), the daemon runs
@@ -460,8 +474,9 @@ lets OMP's own account ranking choose again. The pin never affects other agents,
 and it can only change between turns. Passession loads a small bundled OMP
 extension for this. There is no picker when the OMP version lacks the needed
 account API, when the configured OMP command loads only trusted extensions
-(`--trusted-extension`) or disables extensions, or when it runs without
-extension UI (`--no-ui`).
+(`--trusted-extension`), disables extensions, runs without tools (`--no-tools`),
+or disables extension UI (`--no-ui`). In `rpc-ui`, `--no-ui` does not disable
+tool dialogs such as `ask`.
 
 Signing in or out inside an agent, and omp-kiro account or profile changes
 (`/kiro-accounts`, `/kiro-profile`, `/kiro-profiles`, `/kiro-model`), refresh the

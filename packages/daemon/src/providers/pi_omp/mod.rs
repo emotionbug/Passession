@@ -12,6 +12,7 @@ mod session;
 #[cfg(all(test, unix))]
 pub(crate) use session::omp_controls::tests::fixture_provider_spec;
 mod transport;
+pub(crate) use transport::SavedModelUnavailable;
 
 use crate::providers::api::{
     AgentProvider, AgentSession, EventSink, ImportedSession, LaunchContext, ProviderSpec,
@@ -94,7 +95,7 @@ impl JsonlProvider {
     ) -> Result<(Arc<transport::Transport>, tokio::task::JoinHandle<()>)> {
         let context = self.context(cancel);
         let (runtime, mut events) = transport::Transport::spawn(
-            launch::command(&self.spec, config, &context, None, None)?,
+            launch::command(&self.spec, config, &context, None, None, None)?,
             launch::timeout(&self.spec, config),
             context.cancel.child_token(),
         )
@@ -287,8 +288,13 @@ impl AgentProvider for JsonlProvider {
     async fn list_importable_sessions(&self, options: Value) -> Result<Vec<Value>> {
         let options = self.config(options);
         launch::validate_options(&self.spec.family, &options["providerOptions"])?;
-        let mut sessions =
-            history::discover(&self.spec.family, &self.environment(), &options).await?;
+        let mut sessions = history::discover(
+            &self.spec.family,
+            &self.spec.command,
+            &self.environment(),
+            &options,
+        )
+        .await?;
         for session in &mut sessions {
             session["provider"] = json!(self.spec.id);
         }
@@ -308,9 +314,15 @@ impl AgentProvider for JsonlProvider {
             .ok_or_else(|| anyhow!("Import requires providerHandleId"))?;
         let mut config = self.config(config);
         let environment = self.environment();
-        let path = history::resolve_session_file(&self.spec.family, handle, &environment, &config)
-            .await?
-            .ok_or_else(|| anyhow!("Native provider session not found"))?;
+        let path = history::resolve_session_file(
+            &self.spec.family,
+            handle,
+            &self.spec.command,
+            &environment,
+            &config,
+        )
+        .await?
+        .ok_or_else(|| anyhow!("Native provider session not found"))?;
         let descriptor = history::describe(&self.spec.family, &path)
             .await?
             .ok_or_else(|| anyhow!("Invalid provider session descriptor"))?;
@@ -467,6 +479,7 @@ impl AgentProvider for JsonlProvider {
         };
         let root = history::sessions_dir(
             &self.spec.family,
+            &self.spec.command,
             &self.environment(),
             &json!({"providerOptions":self.spec.options}),
         )

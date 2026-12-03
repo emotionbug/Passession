@@ -1888,16 +1888,21 @@ impl ComposerPanel {
                 model: model_id,
             } => {
                 let next = model.with_model(&provider, &model_id);
-                let previous = model
-                    .selected_model()
-                    .map(|m| ModelRef::new(owned(get(&config, "provider")), owned(get(&m, "id"))));
+                let recovery = self.ctl_ref().model_recovery();
+                let previous = if recovery {
+                    None
+                } else {
+                    model.selected_model().map(|m| {
+                        ModelRef::new(owned(get(&config, "provider")), owned(get(m, "id")))
+                    })
+                };
                 self.ctl_ref().record_recent_model(
                     ui,
                     previous.as_ref(),
                     &ModelRef::new(provider, model_id),
                 );
                 out = self.sheet_apply(ui, next);
-                if compact {
+                if compact && !recovery {
                     if let Some(Overlay::Sheet(state)) = self.st.overlay.as_mut() {
                         state.pages = vec![Page::Root];
                     }

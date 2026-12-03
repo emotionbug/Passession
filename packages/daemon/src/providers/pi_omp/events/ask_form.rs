@@ -29,6 +29,140 @@ const OTHER: &str = "Other (type your own)";
 const DONE: &str = " Done selecting";
 const HEADER_CHARS: usize = 24;
 
+/// Whole-form dialogs carry enough information to decode each reply without
+/// making assumptions about when individual tools start or finish.
+pub(super) enum RpcForm {
+    Fields(AskForm),
+    Deck(Deck),
+}
+
+pub(super) struct Deck {
+    title: String,
+    cards: Vec<parse::Card>,
+    headers: Vec<String>,
+}
+
+impl Deck {
+    fn new(mut form: parse::Form) -> Option<Self> {
+        let mut names = BTreeSet::new();
+        if form.fields.iter().any(|field| !field.name.is_empty())
+            || form
+                .cards
+                .iter()
+                .any(|card| card.name.is_empty() || !names.insert(&card.name))
+        {
+            return None;
+        }
+        let intro: Vec<_> = form
+            .sections
+            .iter()
+            .flat_map(|section| {
+                std::iter::once(section.title.as_str()).chain(
+                    section.blocks.iter().filter_map(|block| match block {
+                        Block::Text(text) | Block::Other(text) => Some(text.as_str()),
+                        Block::Field(_) => None,
+                    }),
+                )
+            })
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let title = intro
+            .first()
+            .copied()
+            .unwrap_or(&form.cards.first()?.question)
+            .to_owned();
+        let mut headers = Vec::with_capacity(form.cards.len());
+        for (i, card) in form.cards.iter_mut().enumerate() {
+            headers.push(unique(&short(&card.question), &headers));
+            if card.yes == card.no {
+                card.no.push_str(" (2)");
+            }
+            let context = if i == 0 { intro.as_slice() } else { &[] };
+            card.context = context
+                .iter()
+                .copied()
+                .chain([card.question.as_str(), card.context.as_str()])
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
+        Some(Self {
+            title,
+            cards: form.cards,
+            headers,
+        })
+    }
+
+    fn request(&self, provider: &str, id: &str) -> Value {
+        let questions: Vec<_> = self
+            .cards
+            .iter()
+            .zip(&self.headers)
+            .map(|(card, header)| {
+                json!({"name":card.name,"header":header,"question":card.context,
+                    "options":[{"label":card.yes},{"label":card.no}],
+                    "multiSelect":false,"allowEmpty":true,"allowOther":false})
+            })
+            .collect();
+        // A web view of the original <card> tags provides no answer controls.
+        json!({"id":id,"provider":provider,"name":"OMP ask","kind":"question","title":self.title,
+            "input":{"questions":questions},"metadata":{"ompAskForm":true,"formRulesAdvisory":true}})
+    }
+
+    fn submit(&self, response: &Value) -> Result<Submitted, String> {
+        if response["behavior"] != "allow" {
+            return Ok(Submitted::Cancelled);
+        }
+        let mut data = Map::new();
+        for (card, header) in self.cards.iter().zip(&self.headers) {
+            let labels = [card.yes.as_str(), card.no.as_str()];
+            if let Some(answer) = question_answers::read(response, header, &labels, false) {
+                match (answer.other, answer.options.as_slice()) {
+                    (None, []) => {}
+                    (None, [label]) if labels.contains(&label.as_str()) => {
+                        data.insert(card.name.clone(), json!(label == &card.yes));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Choose “{}” or “{}” for “{}”", card.yes, card.no, card.question
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Submitted::Data(json!({"data":data})))
+    }
+}
+
+impl RpcForm {
+    pub(super) fn new(
+        html: &str,
+        cwd: Option<PathBuf>,
+        enforced: bool,
+        provider: &str,
+        id: &str,
+    ) -> Option<(Self, Value)> {
+        let parsed = parse::parse(html);
+        if !parsed.cards.is_empty() {
+            let deck = Deck::new(parsed)?;
+            let request = deck.request(provider, id);
+            return Some((Self::Deck(deck), request));
+        }
+        let mut form = AskForm::from_parsed("", html, parsed)?
+            .with_cwd(cwd)
+            .with_rules(enforced);
+        let request = form.show(provider, id);
+        Some((Self::Fields(form), request))
+    }
+
+    pub(super) fn submit(&mut self, response: &Value) -> Result<Submitted, String> {
+        match self {
+            Self::Fields(form) => form.submit(response),
+            Self::Deck(deck) => deck.submit(response),
+        }
+    }
+}
+
 pub(super) struct AskForm {
     pub(super) tool: String,
     /// The form as OMP sent it, for clients that render HTML.
@@ -135,7 +269,6 @@ pub(super) enum Submitted {
 /// its answer once OMP reports one (`{name, question, answer}` per field), then the prose
 /// after the last field. `None` when the form has no named control.
 pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> {
-    let form = AskForm::new("", html)?;
     let answer = |entry: &Value| {
         entry["answer"]
             .as_str()
@@ -143,6 +276,20 @@ pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> 
             .unwrap_or("No selection")
             .to_owned()
     };
+    let parsed = parse::parse(html);
+    if !parsed.cards.is_empty() {
+        let deck = Deck::new(parsed)?;
+        let lines: Vec<_> = deck
+            .cards
+            .iter()
+            .map(|card| match answers.iter().find(|entry| entry["name"] == card.name) {
+                Some(entry) => format!("{}\n{}", card.context, answer(entry)),
+                None => card.context.clone(),
+            })
+            .collect();
+        return Some((deck.title, lines.join("\n\n")));
+    }
+    let form = AskForm::from_parsed("", html, parsed)?;
     let mut parts: Vec<String> = form
         .plans
         .iter()
@@ -175,7 +322,10 @@ pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> 
 impl AskForm {
     /// `None` when the form has no named control: OMP then returns without a dialog.
     pub(super) fn new(tool: &str, html: &str) -> Option<Self> {
-        let form = parse::parse(html);
+        Self::from_parsed(tool, html, parse::parse(html))
+    }
+
+    fn from_parsed(tool: &str, html: &str, form: parse::Form) -> Option<Self> {
         let titles = form.titles();
         let mut contexts: Vec<Vec<String>> = vec![Vec::new(); form.fields.len()];
         let mut pending: Vec<String> = Vec::new();
