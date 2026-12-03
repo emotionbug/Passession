@@ -33,6 +33,8 @@ pub struct HostView {
     pub label: String,
     pub status: Status,
     pub server_info: Value,
+    pub connection_generation: u64,
+    pub routed: bool,
     pub error: Option<String>,
     pub config: Value,
     pub connections: Vec<Value>,
@@ -118,6 +120,8 @@ pub fn hosts(state: &CoreState) -> Vec<HostView> {
             label,
             status: Status::parse(str_of(entry, "status")),
             server_info,
+            connection_generation: entry["connectionGeneration"].as_u64().unwrap_or_default(),
+            routed: entry["originServerId"].is_string(),
             error: error_text(get(entry, "error")),
             local: connections.iter().any(|config| {
                 config["localCredentialPath"]

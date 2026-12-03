@@ -546,7 +546,7 @@ impl SettingsPanel {
                 }
             }
         }
-        pages::providers::tick(&mut self.st);
+        self.with_env(cx, ui, |s, env| pages::providers::tick(s, env, &hosts));
         if self.sheet_only {
             return dirty;
         }

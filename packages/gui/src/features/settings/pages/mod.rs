@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod host;
 pub mod plugins;
 pub mod profiles;
+mod provider_setup;
 pub mod providers;
 pub mod shortcuts;
 pub mod system;

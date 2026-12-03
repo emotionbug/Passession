@@ -3602,6 +3602,24 @@
         "custom": "Custom models",
         "updated": "Updated {{time}}"
       },
+      "setup": {
+        "button": "Set up",
+        "title": "Provider setup",
+        "target": "{{provider}} on {{host}}",
+        "continue": "Continue",
+        "waiting": "Waiting for the provider…",
+        "verifySite": "Verification site: {{site}}",
+        "openVerification": "Open verification page",
+        "code": "Verification code",
+        "waitingForVerification": "Waiting for you to finish verification in your browser…",
+        "completeTitle": "Setup complete",
+        "failed": "Provider setup failed.",
+        "complete": "You can now refresh this provider’s model catalog.",
+        "refreshNeeded": "Setup succeeded, but the model catalog is not up to date. Refresh models to update it.",
+        "refreshModels": "Refresh models",
+        "requestFailed": "The provider setup request failed.",
+        "unavailable": "Setup is no longer available on this connection."
+      },
       "diagnostic": {
         "title": "Diagnostic",
         "button": "Diagnostic",

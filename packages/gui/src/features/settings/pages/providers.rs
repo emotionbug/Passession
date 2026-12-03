@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::View;
 use super::daemon::{self, data};
+use super::provider_setup::{self, ProviderSetup};
 use crate::features::settings::host::HostView;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{str_of, str_or};
@@ -476,6 +477,7 @@ pub struct ProviderSheet {
     pub deleting: Option<String>,
     pub refreshing: bool,
     pub cache: Option<DiscoveredCache>,
+    pub(super) setup: Option<ProviderSetup>,
 }
 
 pub fn open_provider_sheet(s: &mut Settings, host: &str, provider: &str) {
@@ -488,6 +490,7 @@ pub fn open_provider_sheet(s: &mut Settings, host: &str, provider: &str) {
             deleting: None,
             refreshing: false,
             cache: None,
+            setup: None,
         }),
         600.0,
     );
@@ -496,7 +499,7 @@ pub fn open_provider_sheet(s: &mut Settings, host: &str, provider: &str) {
 /// Stands in for a provider entry or host config that is not loaded.
 static NULL: Value = Value::Null;
 
-fn provider_entry<'a>(s: &'a Settings, host: &str, provider: &str) -> &'a Value {
+pub(super) fn provider_entry<'a>(s: &'a Settings, host: &str, provider: &str) -> &'a Value {
     data(s, host)
         .and_then(|d| {
             d.providers
@@ -506,7 +509,7 @@ fn provider_entry<'a>(s: &'a Settings, host: &str, provider: &str) -> &'a Value 
         .unwrap_or(&NULL)
 }
 
-fn refresh_sheet(s: &mut Settings, env: &mut Env, id: u64) {
+pub(super) fn refresh_sheet(s: &mut Settings, env: &mut Env, id: u64) {
     let Some(SheetKind::Provider(p)) = s.sheet_mut(id) else {
         return;
     };
@@ -567,6 +570,11 @@ fn delete_model(s: &mut Settings, env: &mut Env, id: u64, model: String) {
 
 pub fn provider_sheet_head(s: &Settings, v: &View, id: u64, p: &ProviderSheet) -> SheetHead {
     let entry = provider_entry(s, &p.host, &p.provider);
+    let refreshing = p.refreshing || str_of(entry, "status") == "loading";
+    let host_view = v.host(&p.host);
+    if let Some(setup) = &p.setup {
+        return provider_setup::head(id, setup, host_view, !refreshing);
+    }
     let mut head = SheetHead::new(str_or(entry, "label", &p.provider).to_string());
     head.search = Some((format!("sheet.{id}.search"), pt("models.searchPlaceholder")));
     let fetched = str_of(entry, "fetchedAt");
@@ -576,7 +584,6 @@ pub fn provider_sheet_head(s: &Settings, v: &View, id: u64, p: &ProviderSheet) -
             .unwrap_or_default(),
     );
     head.stack_compact = true;
-    let refreshing = p.refreshing || str_of(entry, "status") == "loading";
     // Flutter `onConfigure` is offered only when the connection may manage the daemon.
     let manage = s.daemon.contains_key(&p.host)
         && v.host(&p.host).map(HostView::can_manage).unwrap_or(false);
@@ -750,9 +757,25 @@ fn model_section(
     ui.gap(16.0);
 }
 
-pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, _v: &View, id: u64, p: &ProviderSheet) {
-    let pal = ui.pal;
+pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, v: &View, id: u64, p: &ProviderSheet) {
     let entry = provider_entry(s, &p.host, &p.provider);
+    if let Some(setup) = &p.setup {
+        provider_setup::body(ui, id, setup, v.host(&p.host), str_or(entry, "label", &p.provider));
+        return;
+    }
+    let pal = ui.pal;
+    if v.host(&p.host).is_some_and(|host| provider_setup::available(host, entry)) {
+        ui.place(
+            button(
+                format!("sheet.{id}.setup"),
+                pt("setup.button"),
+                Some(handler(move |s, env| provider_setup::start(s, env, id))),
+            )
+            .variant(Variant::Secondary)
+            .ctl(),
+        );
+        ui.gap(16.0);
+    }
     let config = data(s, &p.host).map_or(&NULL, |d| &d.config);
     let additional: Vec<&Value> = additional_models(config, &p.provider).iter().collect();
     let status = str_of(entry, "status");
@@ -851,21 +874,27 @@ pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, _v: &View, id: u64, p: &Pr
     }
 }
 
-/// Keeps each open provider sheet's discovered-model cache current.
-pub fn tick(s: &mut Settings) {
+/// Updates the model cache and invalidates setup bound to a departed connection.
+pub fn tick(s: &mut Settings, env: &mut Env, hosts: &[HostView]) {
     for index in 0..s.sheets.len() {
+        let sheet_id = s.sheets[index].id;
         let SheetKind::Provider(p) = &mut s.sheets[index].kind else {
             continue;
         };
         let (host, provider, mut cache) = (p.host.clone(), p.provider.clone(), p.cache.take());
-        remember_discovered(
-            &host,
-            &provider,
-            provider_entry(s, &host, &provider),
-            &mut cache,
-        );
+        let entry = provider_entry(s, &host, &provider);
+        let host_view = hosts.iter().find(|h| h.server_id == host);
+        let available = host_view.is_some_and(|h| provider_setup::available(h, entry));
+        remember_discovered(&host, &provider, entry, &mut cache);
         if let SheetKind::Provider(p) = &mut s.sheets[index].kind {
             p.cache = cache;
+            if p.setup
+                .as_mut()
+                .is_some_and(|setup| setup.invalidate(available, host_view))
+            {
+                env.fields.forget_prefix(env.cx, &format!("sheet.{sheet_id}.setup."));
+                s.sheets[index].scroll = 0.0;
+            }
         }
     }
 }
