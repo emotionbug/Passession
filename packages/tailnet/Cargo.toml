@@ -6,22 +6,25 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["node"]
+# GUI owners create the embedded node; SDK transports only consume its proxy.
+node = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:url", "dep:libloading", "dep:libc"]
 # Lets embedders construct an unconnected `Proxy` in their tests.
 test-support = []
 
 [dependencies]
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+anyhow = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }
-url = "2"
+url = { version = "2", optional = true }
 zeroize = "1"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
-libloading = "0.8"
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

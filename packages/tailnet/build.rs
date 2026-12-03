@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_NODE").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=PASEO_TAILSCALE_STATIC_DIR");
     let target = std::env::var("CARGO_CFG_TARGET_OS");
     if !matches!(target.as_deref(), Ok("macos" | "ios")) {

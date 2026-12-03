@@ -21,7 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 paseo-browser = { path = "../browser" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-paseo-tailnet = { path = "../tailnet" }
+paseo-tailnet = { path = "../tailnet", default-features = false }
 dirs = "6"
 futures-util = { version = "0.3", features = ["sink"] }
 http-body-util = "0.1"
