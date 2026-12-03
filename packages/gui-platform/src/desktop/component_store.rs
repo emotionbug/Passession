@@ -88,6 +88,16 @@ pub(super) fn target() -> Result<String> {
     };
     Ok(format!("{os}-{arch}"))
 }
+
+pub(super) fn validate_mac_tailnet_cohort(app: &ComponentRef, tailnet: &ComponentRef) -> Result<()> {
+    ensure!(
+        app.artifact == tailnet.artifact
+            && app.executable == tailnet.executable
+            && app.executable_sha256 == tailnet.executable_sha256,
+        "macOS Tailnet must be embedded in the same signed image as the selected app"
+    );
+    Ok(())
+}
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
@@ -531,6 +541,12 @@ impl Store {
             &self.target,
             REPOSITORY,
         )?;
+        if cfg!(target_os = "macos") {
+            let app = &installed[&ComponentId::App];
+            let tailnet = &installed[&ComponentId::Tailnet];
+            validate_mac_tailnet_cohort(&app.component, &tailnet.component)?;
+            ensure!(app.root == tailnet.root, "macOS app and Tailnet roots differ");
+        }
         for (id, reference) in installed {
             ensure!(
                 *id == reference.component.id,
@@ -716,8 +732,8 @@ pub(super) fn process_identity(pid: u32) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"pid":pid,"birthToken":birth}))
 }
 
-/// Before any threads or library load. Environment is only a binding hint;
-/// selection, root, image digest and lease are all independently checked.
+/// Before application threads or dynamic library selection. The environment is
+/// only a binding hint; selection, root, image digest and lease are checked.
 pub fn bootstrap_process(argv: &[String]) -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("--component-identity") {
         println!(
@@ -756,6 +772,12 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
             sha256_file(&image)? == probe.component.executable_sha256,
             "Probe image identity mismatch"
         );
+        #[cfg(target_os = "macos")]
+        ensure!(
+            canonical_path(std::env::current_exe()?)? == image,
+            "macOS Tailnet probe must run the verified candidate app"
+        );
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         unsafe {
             paseo_tailnet::select_validated_library(image)?;
         }
@@ -802,11 +824,14 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
         tailnet.component.identity.abi_version == 1,
         "Unsupported selected tailnet ABI"
     );
-    let library = store.image(tailnet)?;
-    // SAFETY: store binding, immutable image digest, ABI declaration and path were
-    // checked above, and this entry runs before any threads/native initialization.
-    unsafe {
-        paseo_tailnet::select_validated_library(library)?;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let library = store.image(tailnet)?;
+        // SAFETY: store binding, immutable image digest, ABI declaration and path
+        // were checked above, before application threads/native initialization.
+        unsafe {
+            paseo_tailnet::select_validated_library(library)?;
+        }
     }
     ensure!(
         app_identity() == serde_json::to_value(&selected[&ComponentId::App].component.identity)?,
@@ -1333,6 +1358,32 @@ mod selection_tests {
                 target,
             },
         )
+    }
+
+    #[test]
+    fn mac_tailnet_cohort_requires_the_exact_app_image_and_archive() {
+        let (_temp, store) = fixture();
+        let current = store.selection().unwrap().active;
+        let app = &current[&ComponentId::App].component;
+        let mut tailnet = app.clone();
+        tailnet.id = ComponentId::Tailnet;
+        assert!(validate_mac_tailnet_cohort(app, &tailnet).is_ok());
+        for candidate in [
+            ComponentRef {
+                executable: "different-image".into(),
+                ..tailnet.clone()
+            },
+            ComponentRef {
+                executable_sha256: "0".repeat(64),
+                ..tailnet.clone()
+            },
+            ComponentRef {
+                artifact: current[&ComponentId::Tailnet].component.artifact.clone(),
+                ..tailnet
+            },
+        ] {
+            assert!(validate_mac_tailnet_cohort(app, &candidate).is_err());
+        }
     }
     #[test]
     fn missing_established_selection_never_reverts_to_base() {

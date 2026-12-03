@@ -663,6 +663,25 @@ jobs:
           APPLE_TEAM_ID: ${{ matrix.platform == 'macos' && secrets.APPLE_TEAM_ID || '' }}
           WIN_CSC_LINK: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_LINK || '' }}
           WIN_CSC_KEY_PASSWORD: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+      - name: Probe Tailscale in the signed macOS release app
+        if: matrix.platform == 'macos' && (matrix.package || contains(matrix.components, 'app') || contains(matrix.components, 'tailnet'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$PWD/artifacts/native/.tailnet-probe.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          work=$(cd "$work" && pwd -P)
+          inventory="artifacts/native/components-$TARGET_ID.json"
+          archive="$work/cohort.tar.gz"
+          ln "artifacts/native/Paseo-Component-app-$RELEASE_VERSION-$TARGET_ID.tar.gz" "$archive"
+          mkdir "$work/image"
+          tar -xzf "$archive" -C "$work/image"
+          codesign --verify --deep --strict "$work/image/Passession.app"
+          jq -e --arg archive "$archive" --arg root "$work/image" \
+            '{component: .components.tailnet, archive: $archive, root: $root}' "$inventory" > "$work/probe.json"
+          "$work/image/$(jq -er '.components.app.executable' "$inventory")" \
+            --component-tailnet-probe "$work/probe.json"
       - name: Record exact source, run and artifact hashes
         run: cargo xtask release record
         env:

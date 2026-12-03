@@ -27,9 +27,8 @@ pub struct NativeBuild {
 pub fn library_name(platform: &str) -> Result<&'static str> {
     match platform {
         "linux" | "android" => Ok("libpaseo_tailscale.so"),
-        "macos" => Ok("libpaseo_tailscale.dylib"),
         "windows" => Ok("paseo_tailscale.dll"),
-        "ios" => Ok("libpaseo_tailscale.a"),
+        "macos" | "ios" => Ok("libpaseo_tailscale.a"),
         _ => bail!("Unsupported embedded Tailscale platform: {platform}"),
     }
 }
@@ -148,9 +147,6 @@ pub fn desktop(platform: &str, minimum: &str) -> Result<NativeBuild> {
             let flags = format!(" -mmacosx-version-min={minimum}");
             target.cflags.push_str(&flags);
             target.ldflags.push_str(&flags);
-            target
-                .ldflags
-                .push_str(" -Wl,-install_name,@rpath/libpaseo_tailscale.dylib");
         } else if platform == "linux" {
             target
                 .ldflags
@@ -168,7 +164,7 @@ pub fn desktop(platform: &str, minimum: &str) -> Result<NativeBuild> {
             quote(Path::new(&sdk))?
         );
         target.cflags.push_str(&format!(" {flags}"));
-        target.ldflags = format!("{flags} -Wl,-install_name,@rpath/libpaseo_tailscale.dylib");
+        target.ldflags = flags;
     } else {
         ensure!(
             matches!(platform, "linux" | "windows"),
@@ -399,9 +395,9 @@ fn build(target: Target) -> Result<NativeBuild> {
     // Go verifies downloaded module bytes against the committed go.sum; readonly
     // resolution cannot silently update dependency versions or checksums.
     // A shared library ships as built, so it drops the symbol table and DWARF.
-    // The iOS archive keeps them: Xcode links and strips the app, and its
-    // debug information belongs in the dSYM.
-    let (buildmode, strip) = if target.platform == "ios" {
+    // Apple platforms link the archive into the signed app image, so no separate
+    // image needs to pass library validation (ad-hoc signatures have no Team ID).
+    let (buildmode, strip) = if matches!(target.platform, "macos" | "ios") {
         ("-buildmode=c-archive", "")
     } else {
         ("-buildmode=c-shared", "-s -w ")
@@ -462,7 +458,9 @@ fn build(target: Target) -> Result<NativeBuild> {
         output.is_file() && fs::metadata(&output)?.len() > 0,
         "Go produced no embedded Tailscale library"
     );
-    if matches!(target.platform, "linux" | "macos" | "windows") {
+    // For static archives the app link and final executable architecture check
+    // validate the selected slice; an ar archive does not have a CPU header.
+    if matches!(target.platform, "linux" | "windows") {
         crate::build::assert_architecture(&output)?;
     }
     copy_tree(&output, &library)?;
@@ -479,6 +477,17 @@ fn build(target: Target) -> Result<NativeBuild> {
 }
 
 pub fn require_packaged(executable: &Path, platform: &str) -> Result<()> {
+    if platform == "macos" {
+        let legacy = executable.with_file_name("libpaseo_tailscale.dylib");
+        match fs::symlink_metadata(&legacy) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => bail!(
+                "Unexpected legacy Tailscale dylib: {}; rebuild with cargo xtask build-gui",
+                legacy.display()
+            ),
+        }
+    }
     let library = executable
         .parent()
         .context("Application executable has no directory")?
@@ -504,6 +513,19 @@ mod tests {
         assert!(require_packaged(&executable, "linux").is_err());
         fs::write(directory.path().join("libpaseo_tailscale.so"), b"library").unwrap();
         require_packaged(&executable, "linux").unwrap();
+    }
+
+    #[test]
+    fn macos_rejects_stale_dynamic_tailnet_builds() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("Passession");
+        require_packaged(&executable, "macos").unwrap();
+        fs::write(
+            directory.path().join("libpaseo_tailscale.dylib"),
+            b"old library",
+        )
+        .unwrap();
+        assert!(require_packaged(&executable, "macos").is_err());
     }
 
     #[test]

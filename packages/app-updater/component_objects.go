@@ -691,7 +691,8 @@ func validateComponentSignature(r componentRequest, id, stagedRoot string) error
 	if runtime.GOOS == "windows" {
 		return verifyPublisherContinuity(oldImage, newImage, "component", "installed component")
 	}
-	if id == "app" {
+	if id == "app" || id == "tailnet" {
+		// The request binds both descriptors to this exact signed app image.
 		bundle := func(p string) string {
 			for p != filepath.Dir(p) {
 				if strings.HasSuffix(p, ".app") {
@@ -705,7 +706,13 @@ func validateComponentSignature(r componentRequest, id, stagedRoot string) error
 		if oldBundle == "" || newBundle == "" {
 			return errors.New("macOS app is not an intact bundle")
 		}
-		return validateMacApp(oldBundle, newBundle, c.Component.Identity.Version)
+		// A package-only rebuild can preserve the compiled identity while
+		// advancing the bundle's authenticated delivery version.
+		version, err := componentOriginVersion(c.Component.Artifact.OriginTag)
+		if err != nil {
+			return err
+		}
+		return validateMacApp(oldBundle, newBundle, version)
 	}
 	// A separately selected native image must remain signed by the same team.
 	if err := exec.Command("/usr/bin/codesign", "--verify", "--strict", newImage).Run(); err != nil {

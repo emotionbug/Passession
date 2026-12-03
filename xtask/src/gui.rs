@@ -40,7 +40,7 @@ const ANDROID_NDK: &str = "28.2.13676358";
 const GRADLE_VERSION: &str = "9.9.0";
 const GRADLE_SHA256: &str = "0b00b0ffe07c4d4789c12d4935a44a7057d55774b7540bd4a3f76f336deb177a";
 const UPDATE_REPOSITORY: &str = "emotionbug/Passession";
-const MACOS_MINIMUM: &str = "13.0";
+pub(crate) const MACOS_MINIMUM: &str = "13.0";
 
 /// Installed client executable relative to the desktop bundle root. The daemon
 /// CLI (`paseo open`), shortcuts and the updater locate the client by these names.
@@ -490,13 +490,15 @@ fn build_desktop(target: &str, mode: &str, identity: &Identity, smoke: bool) -> 
     let tailnet = tailnet::desktop(target, MACOS_MINIMUM)?;
     let update_helper = crate::app_updater::desktop(target)?;
     build::build_native(mode, false)?;
-    let bundle = build_desktop_app(target, mode, identity, smoke)?;
+    let bundle = build_desktop_app(target, mode, identity, smoke, tailnet.library.parent())?;
     let executable = bundle.join(desktop_executable(target));
     let directory = executable.parent().context("Missing app directory")?;
-    copy_tree(
-        &tailnet.library,
-        &directory.join(tailnet::library_name(target)?),
-    )?;
+    if target != "macos" {
+        copy_tree(
+            &tailnet.library,
+            &directory.join(tailnet::library_name(target)?),
+        )?;
+    }
     copy_tree(
         &update_helper,
         &directory.join(crate::app_updater::executable_name(target)),
@@ -525,6 +527,7 @@ fn build_desktop_app(
     mode: &str,
     identity: &Identity,
     smoke: bool,
+    selected_tailnet: Option<&Path>,
 ) -> Result<PathBuf> {
     let selected = BuildTarget::current()?;
     ensure!(
@@ -550,7 +553,11 @@ fn build_desktop_app(
     if target == "macos" {
         cargo
             .env("MAKEPAD", "apple_bundle")
-            .env("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM);
+            .env("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM)
+            .env(
+                "PASEO_TAILSCALE_STATIC_DIR",
+                selected_tailnet.context("macOS requires the selected static Tailnet archive")?,
+            );
     }
     run(&mut cargo)?;
     let compiled = cargo_output(mode)?.join(format!(
@@ -1738,7 +1745,16 @@ pub fn build_gui(args: &[String]) -> Result<()> {
         _ => {
             let raw = cross.is_some() || build_target.is_cross()?;
             let bundle = if raw {
-                build_desktop_app(target, mode, &identity, smoke)?
+                let tailnet = (target == "macos")
+                    .then(|| tailnet::desktop(target, MACOS_MINIMUM))
+                    .transpose()?;
+                build_desktop_app(
+                    target,
+                    mode,
+                    &identity,
+                    smoke,
+                    tailnet.as_ref().and_then(|native| native.library.parent()),
+                )?
             } else {
                 build_desktop(target, mode, &identity, smoke)?
             };
@@ -1780,7 +1796,7 @@ pub(crate) fn component_compile(
     }
     match (target, id) {
         ("linux" | "macos" | "windows", ComponentId::App) => {
-            let bundle = build_desktop_app(target, "release", &identity, false)?;
+            let bundle = build_desktop_app(target, "release", &identity, false, selected_tailnet)?;
             copy_tree(
                 &bundle,
                 &if target == "macos" {

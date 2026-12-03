@@ -377,11 +377,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             if matches!(os, "linux" | "windows" | "macos") {
                 process.env("PASEO_BUILD_TARGET", &target.target);
             }
-            if os == "ios" && id == ComponentId::App {
+            if matches!(os, "macos" | "ios") && id == ComponentId::App {
                 process.arg(
                     objects
                         .get(&ComponentId::Tailnet)
-                        .context("iOS requires a staged tailnet component")?,
+                        .context("Apple GUI compilation requires the staged Tailnet archive")?,
                 );
             }
             crate::common::run(&mut process)?;
@@ -481,15 +481,7 @@ fn finalize_mac(
     }
     let app = cohort.join(gui::MACOS_BUNDLE);
     let bin = app.join("Contents/MacOS");
-    let native = objects
-        .get(&ComponentId::Tailnet)
-        .context("Missing selected tailnet object")?;
-    let native_image = if target.build.contains(&ComponentId::Tailnet) {
-        native.join(tailnet::library_name("macos")?)
-    } else {
-        native.join(&inventory.components[&ComponentId::Tailnet].executable)
-    };
-    copy_tree(&native_image, &bin.join(tailnet::library_name("macos")?))?;
+    tailnet::require_packaged(&app.join(gui::desktop_executable("macos")), "macos")?;
     let helper = objects
         .get(&ComponentId::UpdateHelper)
         .context("Missing bootstrap helper")?;
@@ -520,12 +512,7 @@ fn finalize_mac(
     )?;
     if target.build.contains(&ComponentId::Tailnet) {
         copy_tree(
-            &native.join("THIRD-PARTY-NOTICES.txt"),
-            &notices.join("tailnet.txt"),
-        )?;
-    } else {
-        copy_tree(
-            &native.join("Passession.app/Contents/Resources/component-notices/tailnet.txt"),
+            &objects[&ComponentId::Tailnet].join("THIRD-PARTY-NOTICES.txt"),
             &notices.join("tailnet.txt"),
         )?;
     }
@@ -636,7 +623,7 @@ pub(crate) fn compile(args: &[String]) -> Result<()> {
             copy_tree(&root()?.join("LICENSE"), &output.join("LICENSE"))?;
         }
         ComponentId::Tailnet if matches!(os, "linux" | "macos" | "windows") => {
-            let built = tailnet::desktop(os, "13.0")?;
+            let built = tailnet::desktop(os, gui::MACOS_MINIMUM)?;
             copy_tree(&built.library, &output.join(tailnet::library_name(os)?))?;
             text(
                 &output.join("THIRD-PARTY-NOTICES.txt"),
@@ -702,14 +689,9 @@ fn finish_image(root: &Path, image: &Path, os: &str, app: bool) -> Result<()> {
 fn image(id: ComponentId, target: &str) -> Result<String> {
     let (os, cpu) = target.split_once('-').context("Invalid target")?;
     Ok(match (id, os) {
-        (ComponentId::App, "macos") => {
+        (ComponentId::App | ComponentId::Tailnet, "macos") => {
             format!("{}/{}", gui::MACOS_BUNDLE, gui::desktop_executable(os))
         }
-        (ComponentId::Tailnet, "macos") => format!(
-            "{}/Contents/MacOS/{}",
-            gui::MACOS_BUNDLE,
-            tailnet::library_name(os)?
-        ),
         (ComponentId::App, "ios") => "Passession.app/paseo-sessions".into(),
         (ComponentId::App | ComponentId::Tailnet, "android") => format!(
             "jniLibs/{}/{}",
@@ -1182,6 +1164,16 @@ mod tests {
             package_input_hash: "0".repeat(64),
             atomic_groups: vec![],
             packages: vec![],
+        }
+    }
+
+    #[test]
+    fn macos_app_and_tailnet_describe_one_signed_image() {
+        for target in ["macos-arm64", "macos-x64"] {
+            assert_eq!(
+                image(ComponentId::App, target).unwrap(),
+                image(ComponentId::Tailnet, target).unwrap()
+            );
         }
     }
 

@@ -248,6 +248,17 @@ func validateComponentSet(set componentSet, r componentRequest) error {
 	}
 	return nil
 }
+
+func validateMacTailnetCohort(set componentSet) error {
+	app, tailnet := set["app"], set["tailnet"]
+	if app.Root != tailnet.Root || app.Component.Artifact != tailnet.Component.Artifact ||
+		app.Component.Executable != tailnet.Component.Executable ||
+		app.Component.ExecutableSHA256 != tailnet.Component.ExecutableSHA256 {
+		return errors.New("macOS Tailnet must share the signed app image")
+	}
+	return nil
+}
+
 func componentRoot(r componentRequest, c installedComponent) string {
 	if c.Root == "base" {
 		return r.BaseRoot
@@ -345,8 +356,13 @@ func validateComponentRequest(r componentRequest, requestPath string) error {
 	}
 	_, appStaged := r.Staged["app"]
 	_, tailnetStaged := r.Staged["tailnet"]
-	if runtime.GOOS == "darwin" && appStaged != tailnetStaged {
-		return errors.New("signed macOS app/tailnet cohort must change together")
+	if runtime.GOOS == "darwin" {
+		if appStaged != tailnetStaged {
+			return errors.New("signed macOS app/tailnet cohort must change together")
+		}
+		if appStaged {
+			return validateMacTailnetCohort(r.TargetComponents)
+		}
 	}
 	return nil
 }

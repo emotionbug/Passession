@@ -24,17 +24,17 @@ pub fn android_network_update(snapshot: &str) -> anyhow::Result<()> {
 /// The caller must validate installation binding, archive/image digest, publisher
 /// and store ownership, and call this before spawning threads. The Go runtime is
 /// never unloaded or replaced inside a process.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub unsafe fn select_validated_library(path: std::path::PathBuf) -> anyhow::Result<()> {
     unsafe { native::select_validated_library(path) }
 }
 
-/// Validates the selected library's actual C ABI without creating a node.
+/// Validates the native image's actual C ABI without creating a node.
 pub fn validate_native_abi() -> anyhow::Result<()> {
     native::Api::load().map(|_| ())
 }
 
-/// Reports compiled identity from the loaded Go image (not update metadata).
+/// Reports compiled identity from the native Go code (not update metadata).
 pub fn native_identity() -> anyhow::Result<serde_json::Value> {
     native::Api::load()?.identity()
 }

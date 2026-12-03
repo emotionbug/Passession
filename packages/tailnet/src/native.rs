@@ -4,8 +4,9 @@ use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::sync::LazyLock;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 static SELECTED_LIBRARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 static LOAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
@@ -27,7 +28,7 @@ fn android_network_monitor(enabled: bool) -> Result<()> {
 }
 
 /// The caller authenticates the immutable component-store image before startup.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) unsafe fn select_validated_library(path: std::path::PathBuf) -> Result<()> {
     anyhow::ensure!(
         !LOAD_STARTED.load(std::sync::atomic::Ordering::SeqCst),
@@ -69,11 +70,11 @@ pub(crate) struct Api {
     identity: unsafe extern "C" fn() -> *mut c_char,
     #[cfg(target_os = "android")]
     network_update: unsafe extern "C" fn(*const c_char) -> *mut c_char,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     _library: std::mem::ManuallyDrop<libloading::Library>,
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 unsafe extern "C" {
     fn PaseoAbiVersion() -> u32;
     fn PaseoIdentity() -> *mut c_char;
@@ -91,10 +92,11 @@ impl Api {
     }
 
     fn load_once() -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         LOAD_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         validate_abi(unsafe { PaseoAbiVersion() })?;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         let api = Self {
             new: PaseoNew,
             call: PaseoCall,
@@ -102,11 +104,11 @@ impl Api {
             free: PaseoFree,
             identity: PaseoIdentity,
         };
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         let api = unsafe {
             #[cfg(target_os = "android")]
             let path = std::path::PathBuf::from("libpaseo_tailscale.so");
-            #[cfg(not(target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let path = {
                 let exe = std::env::current_exe().context("locate app-owned Tailscale library")?;
                 let parent = exe
@@ -114,9 +116,7 @@ impl Api {
                     .context("application has no parent directory")?;
                 #[cfg(target_os = "windows")]
                 let name = "paseo_tailscale.dll";
-                #[cfg(target_os = "macos")]
-                let name = "libpaseo_tailscale.dylib";
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                #[cfg(target_os = "linux")]
                 let name = "libpaseo_tailscale.so";
                 SELECTED_LIBRARY
                     .get()

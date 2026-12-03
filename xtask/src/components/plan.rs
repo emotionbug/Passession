@@ -75,6 +75,12 @@ pub(crate) fn validate(plan: &Plan) -> Result<()> {
             built.len() == target.build.len(),
             "Duplicate component build"
         );
+        if target.target.starts_with("macos-") {
+            ensure!(
+                built.contains(&ComponentId::App) == built.contains(&ComponentId::Tailnet),
+                "macOS must compile or reuse App and embedded Tailnet together"
+            );
+        }
         ensure!(
             target.reuse.keys().all(|id| !built.contains(id)),
             "Ambiguous build/reuse decision"
@@ -196,6 +202,41 @@ fn fingerprint(root: &Path, paths: &BTreeSet<String>, context: &Value) -> Result
         hash.update(bytes);
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+fn bind_mac_cohort(target: &str, inputs: &mut BTreeMap<ComponentId, String>) {
+    if !target.starts_with("macos-") {
+        return;
+    }
+    // The two identities describe separate code, but the same linked image.
+    // Either compiler input closure changes that image, so reuse requires both.
+    let mut cohort = Sha256::new();
+    cohort.update(b"paseo-macos-static-tailnet-v1\0");
+    cohort.update(inputs[&ComponentId::App].as_bytes());
+    cohort.update(inputs[&ComponentId::Tailnet].as_bytes());
+    for id in [ComponentId::App, ComponentId::Tailnet] {
+        let mut hash = cohort.clone();
+        hash.update(id.as_str().as_bytes());
+        inputs.insert(id, hex::encode(hash.finalize()));
+    }
+}
+
+fn component_fingerprints(
+    root: &Path,
+    all: &[String],
+    web: &WebGraph,
+    target: &str,
+) -> Result<BTreeMap<ComponentId, String>> {
+    let graph = metadata(root, target)?;
+    let mut inputs = BTreeMap::new();
+    for id in supported(target) {
+        let resolved = compilation_features(root, &graph, id)?;
+        let (paths, context) =
+            component_inputs(root, all, &graph, web, target, id, resolved.as_ref())?;
+        inputs.insert(id, fingerprint(root, &paths, &context)?);
+    }
+    bind_mac_cohort(target, &mut inputs);
+    Ok(inputs)
 }
 fn closure<'a>(
     metadata: &'a Value,
@@ -699,6 +740,14 @@ pub(crate) fn decide(
             }
         }
     }
+    if target.starts_with("macos-")
+        && (build.contains(&ComponentId::App) || build.contains(&ComponentId::Tailnet))
+    {
+        for id in [ComponentId::App, ComponentId::Tailnet] {
+            build.insert(id);
+            reuse.remove(&id);
+        }
+    }
     if target.starts_with("ios-") && build.contains(&ComponentId::Tailnet) {
         build.insert(ComponentId::App);
         reuse.remove(&ComponentId::App);
@@ -742,14 +791,7 @@ pub(crate) fn create(
     let mut plans = Vec::new();
     let web = WebGraph::load(&root, true)?;
     for target in targets {
-        let graph = metadata(&root, target)?;
-        let mut inputs = BTreeMap::new();
-        for id in supported(target) {
-            let resolved = compilation_features(&root, &graph, id)?;
-            let (paths, context) =
-                component_inputs(&root, &all, &graph, &web, target, id, resolved.as_ref())?;
-            inputs.insert(id, fingerprint(&root, &paths, &context)?);
-        }
+        let inputs = component_fingerprints(&root, &all, &web, target)?;
         plans.push(decide(
             target,
             inputs,
@@ -791,22 +833,11 @@ pub(crate) fn validate_inputs(plan: &Plan, target: &TargetPlan) -> Result<()> {
         sha.trim() == plan.source_sha && common::version()? == plan.version,
         "Plan checkout/collection mismatch"
     );
-    let graph = metadata(&root, &target.target)?;
     let web = WebGraph::load(&root, true)?;
     let all = files(&root)?;
-    for id in supported(&target.target) {
-        let resolved = compilation_features(&root, &graph, id)?;
-        let (paths, context) = component_inputs(
-            &root,
-            &all,
-            &graph,
-            &web,
-            &target.target,
-            id,
-            resolved.as_ref(),
-        )?;
+    for (id, hash) in component_fingerprints(&root, &all, &web, &target.target)? {
         ensure!(
-            target.inputs.get(&id) == Some(&fingerprint(&root, &paths, &context)?),
+            target.inputs.get(&id) == Some(&hash),
             "Component build inputs changed: {id}"
         );
     }
@@ -1173,6 +1204,47 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn macos_rebuilds_linked_cohort_on_either_input_change_and_reuses_it_for_packaging() {
+        let (raw, mut prior) = fixture();
+        let target = "macos-arm64";
+        let ids = [ComponentId::App, ComponentId::Tailnet];
+        let mut inputs = raw.clone();
+        bind_mac_cohort(target, &mut inputs);
+        assert_ne!(inputs[&ids[0]], inputs[&ids[1]]);
+        for (id, reference) in &mut prior.components {
+            reference.identity.input_hash = inputs[id].clone();
+        }
+        let package_hash = "e".repeat(64);
+        for id in ids {
+            let mut changed = raw.clone();
+            changed.insert(id, "f".repeat(64));
+            bind_mac_cohort(target, &mut changed);
+            assert!(ids.iter().all(|id| changed[id] != inputs[id]));
+            let plan = decide(
+                target,
+                changed,
+                package_hash.clone(),
+                Some(&prior),
+                Some(&package_hash),
+            )
+            .unwrap();
+            assert_eq!(plan.build, ids);
+            assert!(plan.package);
+        }
+        let plan = decide(
+            target,
+            inputs,
+            "f".repeat(64),
+            Some(&prior),
+            Some(&package_hash),
+        )
+        .unwrap();
+        assert!(plan.package);
+        assert!(plan.build.is_empty());
+        assert_eq!(plan.reuse, prior.components);
     }
     #[test]
     fn documentation_only_needs_no_cargo_or_native_tools() {

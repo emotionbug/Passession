@@ -977,6 +977,36 @@ func TestComponentSignedCohortPreservesCompiledTailnetIdentity(t *testing.T) {
 	}
 }
 
+func TestMacTailnetCohortBindsBothDescriptorsToOneImage(t *testing.T) {
+	app := installedComponent{
+		Component: componentRef{
+			ID: "app", Executable: "Passession.app/Contents/MacOS/Passession",
+			Artifact: componentArtifact{SHA256: strings.Repeat("a", 64)},
+			ExecutableSHA256: strings.Repeat("b", 64),
+		},
+		Root: "objects/" + strings.Repeat("a", 64),
+	}
+	tailnet := app
+	tailnet.Component.ID = "tailnet"
+	set := componentSet{"app": app, "tailnet": tailnet}
+	if err := validateMacTailnetCohort(set); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*installedComponent){
+		func(c *installedComponent) { c.Root = "base" },
+		func(c *installedComponent) { c.Component.Artifact.OriginTag = "v2.0.0" },
+		func(c *installedComponent) { c.Component.Executable = "libpaseo_tailscale.dylib" },
+		func(c *installedComponent) { c.Component.ExecutableSHA256 = strings.Repeat("c", 64) },
+	} {
+		candidate := tailnet
+		mutate(&candidate)
+		set["tailnet"] = candidate
+		if err := validateMacTailnetCohort(set); err == nil {
+			t.Fatal("mismatched App/Tailnet binding was accepted")
+		}
+	}
+}
+
 func TestComponentArchivesRejectTraversalDuplicateAndEscapingLinks(t *testing.T) {
 	for _, kind := range []string{"traversal", "absolute", "backslash", "duplicate", "symlink"} {
 		t.Run(kind, func(t *testing.T) {

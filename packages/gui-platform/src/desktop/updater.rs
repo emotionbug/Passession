@@ -276,6 +276,13 @@ impl Updater {
             .get(&store.target)
             .ok_or_else(|| error("Collection target is missing"))?;
         let plan = plan_app_updates(&store.target, &current, available, selected)?;
+        if cfg!(target_os = "macos") {
+            component_store::validate_mac_tailnet_cohort(
+                &plan.components[&ComponentId::App],
+                &plan.components[&ComponentId::Tailnet],
+            )
+            .map_err(convert)?;
+        }
         let inventory_path = directory.join("inventory.json");
         write_private(&inventory_path, &release.bytes).await?;
         let mut target_components = selection.active.clone();
@@ -389,8 +396,15 @@ impl Updater {
                     &json!({"component":component,"archive":archive,"root":root}),
                 )
                 .await?;
+                // On macOS the candidate app is the Tailnet image. Other
+                // desktop apps probe the authenticated library via dlopen.
+                let host = if cfg!(target_os = "macos") {
+                    image
+                } else {
+                    std::env::current_exe()?
+                };
                 command_output(
-                    &std::env::current_exe()?,
+                    &host,
                     &["--component-tailnet-probe".as_ref(), probe.as_os_str()],
                 )
                 .await?;
