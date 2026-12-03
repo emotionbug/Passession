@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.13.57 - 2026-12-03
+
+**macOS upgrade:** If you're upgrading from 0.13.56 or an earlier build that shipped Tailnet as a separate library, quit Passession, extract the **entire macOS ZIP into a new directory**, and open `Passession.app` from there. The old updater cannot install this change. Keep your Tailscale state and Keychain entry. Subsequent updates can use the app updater again.
+
+### Added
+
+- Owners connected directly to a daemon can sign in to a supported provider under **Settings → Providers**, even before a model or session exists. Open the verification page on the same device or scan its QR code from another device. The separate device code stays out of the shared session.
+- Providers configured for manual model discovery can refresh their model list from Settings without starting a session.
+
+### Fixed
+
+- If the model saved in an OMP session is no longer available, select a replacement and continue the existing conversation without reinstalling the old provider.
+- On macOS, Tailnet is now part of the signed app instead of a separately loaded library, avoiding the library-signature failure when enabling Tailscale.
+
 ## 0.13.56 - 2026-12-01
 
 ### Added

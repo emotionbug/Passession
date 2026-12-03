@@ -1,0 +1,5 @@
+New
+- Sign in to a supported provider from Settings before creating a session. Open the verification link or scan its QR code on another device.
+- If a saved OMP model is no longer available, choose another model and continue the same conversation.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.57
