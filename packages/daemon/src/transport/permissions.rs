@@ -257,6 +257,7 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         "get_providers_snapshot_request" | "refresh_providers_snapshot_request" => {
             Some(&["daemon.read", "hub.execute"])
         }
+        "provider_setup_request" => Some(&["daemon.manage"]),
         "hub.execution.agent.create.request"
         | "hub.execution.agent.validate.request"
         | "hub.execution.control.request" => Some(&["hub.execute"]),
@@ -499,6 +500,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         "get_providers_snapshot_response"
         | "providers_snapshot_update"
         | "refresh_providers_snapshot_response" => Some(&["daemon.read", "hub.execute"]),
+        "provider_setup_response" => Some(&["daemon.manage"]),
         "hub.execution.agent.create.response"
         | "hub.execution.agent.stream"
         | "hub.execution.agent.update"

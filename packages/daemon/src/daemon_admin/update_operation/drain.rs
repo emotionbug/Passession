@@ -23,6 +23,8 @@ pub(crate) fn wire_admission(app: &AppState, message: &Value) -> Result<Option<W
             | "restart_server_request"
             | "shutdown_server_request"
     ) || kind.starts_with("daemon.update.")
+        || (kind == "provider_setup_request"
+            && matches!(message["operation"].as_str(), Some("poll" | "cancel")))
     {
         return Ok(None);
     }

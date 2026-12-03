@@ -4971,6 +4971,25 @@
             {
               "type": "object",
               "properties": {
+                "type": { "const": "provider_setup_request" },
+                "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "provider": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "operation": { "enum": ["start", "poll", "answer", "cancel"] },
+                "setupId": { "type": "string", "format": "uuid" },
+                "stepId": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,128}$" },
+                "value": { "type": "string", "maxLength": 4096 }
+              },
+              "required": ["type", "requestId", "provider", "operation"],
+              "additionalProperties": false,
+              "oneOf": [
+                { "properties": { "operation": { "const": "start" } }, "maxProperties": 4 },
+                { "properties": { "operation": { "enum": ["poll", "cancel"] } }, "required": ["setupId"], "maxProperties": 5 },
+                { "properties": { "operation": { "const": "answer" } }, "required": ["setupId", "stepId", "value"] }
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "refresh_providers_snapshot_request"

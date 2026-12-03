@@ -69,6 +69,9 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
         "resume" | "new" | "delete" | "branch" | "rewind" | "tree" => Some(
             "This OMP command can replace the conversation behind this agent. Open or import another Passession agent instead.",
         ),
+        "kiro-login" => Some(
+            "Sign in privately in Settings → Providers on a direct owner connection, or use /kiro-login in standalone OMP. Shared sessions cannot handle device codes.",
+        ),
         "fresh" => Some(
             "OMP /fresh changes the native session identity behind this agent. Use a new Passession agent instead.",
         ),
@@ -98,7 +101,7 @@ pub(super) fn is_control(name: &str, args: &str) -> bool {
 pub(super) fn refresh_after_command(name: &str, args: &str) -> bool {
     matches!(
         name,
-        "kiro-accounts" | "kiro-profile" | "kiro-profiles" | "kiro-model"
+        "kiro-accounts" | "kiro-profile" | "kiro-profiles" | "kiro-model" | "kiro-models"
     ) || name == "session" && args.split_whitespace().next() == Some("pin")
 }
 

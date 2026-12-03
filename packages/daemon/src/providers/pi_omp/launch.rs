@@ -3,10 +3,15 @@ use crate::providers::{
     api::{LaunchContext, ProviderSpec},
     registry::catalog::memo::{self, Loaded, Memo},
 };
-use anyhow::{Result, anyhow, bail};
-use paseo_client::process::CommandSpec;
+use anyhow::{Context, Result, anyhow, bail};
+use paseo_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Commands a Pi launch reports, shared across session opens of one provider
 /// instance. The MCP integration depends on which extension provides `mcp`.
@@ -18,9 +23,18 @@ pub struct Assets {
     pub account_command: Option<String>,
 }
 pub fn external_env(spec: &ProviderSpec, context: &LaunchContext) -> BTreeMap<String, String> {
+    provider_env(spec, Some(&context.env))
+}
+
+fn provider_env(
+    spec: &ProviderSpec,
+    context_env: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
     let mut env = std::env::vars().collect::<BTreeMap<_, _>>();
     env.extend(spec.env.clone());
-    env.extend(context.env.clone());
+    if let Some(context_env) = context_env {
+        env.extend(context_env.clone());
+    }
     for key in [
         "PASEO_NODE_ENV",
         "PASEO_DESKTOP_MANAGED",
@@ -255,9 +269,105 @@ pub fn ready_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
             .unwrap_or(20000),
     )
 }
+
+fn helper_argv<'a>(key: &str, value: &'a Value) -> Result<(&'a str, &'a [Value])> {
+    let (program, args) = value
+        .as_array()
+        .and_then(|values| values.split_first())
+        .and_then(|(program, args)| Some((program.as_str()?, args)))
+        .ok_or_else(|| anyhow!("{key} must be argv with an absolute executable path"))?;
+    let path = Path::new(program);
+    if !path.is_absolute() || program.contains('\0') {
+        bail!("{key} must start with an absolute executable path");
+    }
+    // On Windows the process API may implicitly invoke cmd.exe for batch files.
+    if cfg!(windows)
+        && !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        bail!("{key} must start with an .exe path on Windows");
+    }
+    if args
+        .iter()
+        .any(|arg| arg.as_str().is_none_or(|arg| arg.contains('\0')))
+    {
+        bail!("{key} arguments must be strings without NUL characters");
+    }
+    Ok((program, args))
+}
+
+pub(in crate::providers) fn validate_catalog_options(options: &Value) -> Result<()> {
+    if let Some(discovery) = options.get("catalogDiscovery")
+        && !matches!(discovery.as_str(), Some("auto" | "manual"))
+    {
+        bail!("catalogDiscovery must be 'auto' or 'manual'");
+    }
+    if let Some(value) = options.get("catalogRefreshCommand") {
+        if options["catalogDiscovery"] != "manual" {
+            bail!("catalogRefreshCommand requires catalogDiscovery 'manual'");
+        }
+        helper_argv("catalogRefreshCommand", value)?;
+    }
+    if let Some(value) = options.get("setupCommand") {
+        helper_argv("setupCommand", value)?;
+    }
+    Ok(())
+}
+
+pub(in crate::providers) fn omp_helper_command(
+    spec: &ProviderSpec,
+    cwd: &Path,
+    key: &str,
+) -> Result<Option<CommandSpec>> {
+    if spec.family != "omp" {
+        return Ok(None);
+    }
+    let Some(value) = spec.options.get(key) else {
+        return Ok(None);
+    };
+    let (program, args) = helper_argv(key, value)?;
+    Ok(Some(CommandSpec {
+        program: program.to_owned(),
+        args: args
+            .iter()
+            .map(|arg| arg.as_str().expect("validated helper argv").to_owned())
+            .collect(),
+        cwd: Some(cwd.to_path_buf()),
+        env: provider_env(spec, None),
+        clear_env: true,
+    }))
+}
+
+pub(super) async fn refresh_catalog(
+    spec: &ProviderSpec,
+    config: &Value,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<bool> {
+    let cwd = Path::new(config["cwd"].as_str().context("Catalog refresh requires cwd")?);
+    let Some(command) = omp_helper_command(spec, cwd, "catalogRefreshCommand")? else {
+        return Ok(true);
+    };
+    let output = process::run(command, 1024 * 1024, timeout(spec, config), cancel)
+        .await
+        .map_err(|_| anyhow!("OMP catalog refresh command did not complete"))?;
+    // stdout and stderr may contain credentials. Publish neither, and take
+    // model identities only from OMP's own registry.
+    if output.status != 0 {
+        bail!("OMP catalog refresh command exited with status {}", output.status);
+    }
+    let rows: Vec<serde::de::IgnoredAny> = serde_json::from_slice(&output.stdout)
+        .map_err(|_| anyhow!("OMP catalog refresh command must return a JSON array"))?;
+    Ok(!rows.is_empty())
+}
+
 pub fn validate_options(family: &str, options: &Value) -> Result<()> {
     if options.is_null() {
         return Ok(());
+    }
+    if family == "omp" {
+        validate_catalog_options(options)?;
     }
     let options = options
         .as_object()
@@ -279,6 +389,7 @@ pub fn validate_options(family: &str, options: &Value) -> Result<()> {
                     bail!("sessionDir must be nonempty");
                 }
             }
+            "catalogDiscovery" | "catalogRefreshCommand" | "setupCommand" if family == "omp" => {}
             "smolModel" | "slowModel" | "planModel" if family == "omp" => {
                 if value.as_str().is_none_or(|v| v.is_empty()) {
                     bail!("{key} must be nonempty");
@@ -518,6 +629,40 @@ mod tests {
             }
         }
         assert!(validate_options("omp", &json!({"extensionTimeoutMs": 1})).is_err());
+    }
+
+    #[test]
+    fn manual_omp_provider_commands_require_fixed_absolute_argv() {
+        let exe = if cfg!(windows) {
+            r"C:\pinned runtime\node.exe"
+        } else {
+            "/pinned runtime/node"
+        };
+        let settings = json!({
+            "catalogDiscovery": "manual",
+            "catalogRefreshCommand": [exe, "models", "--omp-json"],
+            "setupCommand": [exe, "setup"],
+        });
+        assert!(validate_options("omp", &settings).is_ok());
+        assert!(crate::providers::options::validate("profile", "omp", &settings).is_ok());
+        assert!(validate_options("pi", &settings).is_err());
+        assert!(validate_options("omp", &json!({"catalogDiscovery":"auto"})).is_ok());
+        assert!(validate_options("omp", &json!({"catalogDiscovery":"network"})).is_err());
+        assert!(
+            validate_options("omp", &json!({"catalogRefreshCommand":[exe,"models"]})).is_err()
+        );
+        for key in ["catalogRefreshCommand", "setupCommand"] {
+            for value in [
+                json!("not argv"),
+                json!([]),
+                json!(["relative.exe"]),
+                json!([exe, 1]),
+                json!([exe, "nul\u{0}arg"]),
+            ] {
+                let options = json!({"catalogDiscovery":"manual", key:value});
+                assert!(validate_options("omp", &options).is_err());
+            }
+        }
     }
 
     #[test]

@@ -358,8 +358,15 @@ impl TransportService {
                         .as_str()
                         .is_some_and(|token| self.matches_local_credential(token))
             });
+        let interactive = direct
+            && hello["routed"] != true
+            && matches!(hello["clientType"].as_str(), Some("browser" | "mobile"));
         let provenance = if direct && local_credential && hello["routed"] != true {
-            SourceProvenance::AuthenticatedOwner
+            if interactive {
+                SourceProvenance::InteractiveLocalOwner
+            } else {
+                SourceProvenance::AuthenticatedOwner
+            }
         } else {
             SourceProvenance::Ordinary
         };
@@ -383,6 +390,11 @@ impl TransportService {
             _ => false,
         };
         if accepted {
+            let provenance = if interactive && auth["kind"] == "password" {
+                SourceProvenance::InteractivePasswordOwner
+            } else {
+                provenance
+            };
             Ok((Admission::owner(), provenance))
         } else {
             Err("incorrect_password")
@@ -1152,6 +1164,9 @@ impl TransportService {
         let hoplite = app.providers.definition("hoplite").is_some();
         let maintenance = app.agents.update_admission.operation()?;
         let mut message = json!({"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":identity["serverId"],"hostname":identity["label"],"os":std::env::consts::OS,"version":crate::VERSION,"sourceId":context.actor_source_id(),"permissions":context.permissions(),"features":features::features(&config,hoplite),"capabilities":{}}});
+        if context.allows_provider_setup() {
+            message["payload"]["capabilities"]["provider_setup"] = json!(true);
+        }
         if let Some(endpoint) = self.local_http_endpoint() {
             message["payload"]["webUiUrl"] = json!(endpoint);
         }

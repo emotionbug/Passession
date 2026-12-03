@@ -22,6 +22,7 @@ use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 pub(super) use catalog::modes as omp_modes;
+pub(super) use launch::{omp_helper_command, validate_catalog_options};
 use paseo_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
 use session::Session;
@@ -223,9 +224,34 @@ impl AgentProvider for JsonlProvider {
         Ok(session)
     }
     async fn fetch_catalog(&self, options: Value, cancel: CancellationToken) -> Result<Value> {
-        let config = self.probe_config(&options);
-        let (runtime, drain) =
-            refresh_activity("runtime.start", self.probe(&config, cancel)).await?;
+        let manual = self.spec.family == "omp" && self.spec.options["catalogDiscovery"] == "manual";
+        let empty_catalog = || json!({"models": [], "modes": catalog::modes(true)});
+        if manual && options["force"] != true {
+            // Availability is checked separately; no OMP process (and thus
+            // no extension bootstrap or model discovery) is needed here.
+            return Ok(empty_catalog());
+        }
+        let mut config = self.probe_config(&options);
+        if manual {
+            config["persistSession"] = json!(false);
+            let has_models = refresh_activity(
+                "catalogRefreshCommand",
+                launch::refresh_catalog(&self.spec, &config, cancel.clone()),
+            )
+            .await?;
+            if !has_models {
+                return Ok(empty_catalog());
+            }
+        }
+        let (runtime, drain) = refresh_activity("runtime.start", self.probe(&config, cancel))
+            .await
+            .map_err(|error| {
+                if manual {
+                    anyhow!("OMP could not start to read its refreshed model catalog")
+                } else {
+                    error
+                }
+            })?;
         let result = async {
             let (_, available) = refresh_activity(
                 "get_available_models",
@@ -258,13 +284,15 @@ impl AgentProvider for JsonlProvider {
         .await;
         let close = runtime.close().await;
         drain.abort();
-        match result {
-            Ok(value) => {
-                close?;
-                Ok(value)
-            }
-            Err(error) => Err(error),
-        }
+        result
+            .and_then(|value| close.map(|()| value))
+            .map_err(|error| {
+                if manual {
+                    anyhow!("OMP could not read its refreshed model catalog")
+                } else {
+                    error
+                }
+            })
     }
     async fn list_features(&self, _config: &Value) -> Result<Vec<Value>> {
         Ok(vec![])

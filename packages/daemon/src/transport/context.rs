@@ -64,6 +64,8 @@ impl OutboundFrame {
 pub(super) enum SourceProvenance {
     Ordinary,
     AuthenticatedOwner,
+    InteractiveLocalOwner,
+    InteractivePasswordOwner,
     HostChannel,
     LegacyHub,
 }
@@ -178,6 +180,13 @@ impl RequestContext {
         Self::attach_admitted(config, SourceProvenance::AuthenticatedOwner)
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_test_interactive_owner(
+        config: SourceConfig,
+    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        Self::attach_admitted(config, SourceProvenance::InteractiveLocalOwner)
+    }
+
     pub(super) fn attach_admitted(
         config: SourceConfig,
         provenance: SourceProvenance,
@@ -283,7 +292,18 @@ impl RequestContext {
         self.source.provenance == SourceProvenance::HostChannel
     }
     pub(crate) fn is_authenticated_owner(&self) -> bool {
-        self.source.provenance == SourceProvenance::AuthenticatedOwner
+        matches!(
+            self.source.provenance,
+            SourceProvenance::AuthenticatedOwner | SourceProvenance::InteractiveLocalOwner
+        )
+    }
+    pub(crate) fn allows_provider_setup(&self) -> bool {
+        matches!(
+            self.source.provenance,
+            SourceProvenance::InteractiveLocalOwner | SourceProvenance::InteractivePasswordOwner
+        ) && !self.is_routed()
+            && self.is_live()
+            && self.allows("daemon.manage")
     }
     pub fn buffered_amount(&self) -> usize {
         self.source.queued.load(Ordering::Acquire)

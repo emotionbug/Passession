@@ -68,13 +68,22 @@ impl Binding {
 
 pub(super) struct Load {
     pub id: u64,
+    pub manual_refresh: Option<ManualRefresh>,
     pub done: watch::Receiver<bool>,
     pub cancel: CancellationToken,
+}
+
+pub(super) struct ManualRefresh {
+    pub cwd: String,
+    pub live_at_start: Option<Arc<SnapshotRecord>>,
 }
 
 #[derive(Default)]
 pub(super) struct Catalog {
     pub result: Option<Arc<SnapshotRecord>>,
+    // Passive availability cannot hide an explicit global catalog. A workspace
+    // refresh (including empty or error) must take precedence.
+    pub manual_result: bool,
     pub stale: bool,
     pub load: Option<Load>,
 }
@@ -113,11 +122,7 @@ impl Cache {
 
     pub fn target(&mut self, cwd: &str) -> &mut Target {
         if !self.targets.contains_key(cwd) {
-            let records = self
-                .order
-                .iter()
-                .map(|provider| self.providers[provider].initial.clone())
-                .collect();
+            let records = self.records(cwd, None);
             self.targets.insert(
                 cwd.to_owned(),
                 Target {
@@ -148,36 +153,58 @@ impl Cache {
         }
     }
 
+    pub fn bound_catalog(&self, target: &Target, provider: &str) -> Option<&Catalog> {
+        self.catalogs
+            .get(target.bindings.get(provider)?.key.as_ref()?)?
+            .get(provider)
+    }
+
+    fn records(&self, cwd: &str, target: Option<&Target>) -> Vec<Arc<SnapshotRecord>> {
+        self.order
+            .iter()
+            .map(|provider| {
+                let state = &self.providers[provider];
+                let local = target.and_then(|target| self.bound_catalog(target, provider));
+                let local_result = local.and_then(|catalog| catalog.result.as_ref());
+                let inherited = || {
+                    if cwd == GLOBAL
+                        || !state.entry.manual_catalog()
+                        || local.is_some_and(|catalog| catalog.manual_result)
+                        || local_result.is_some_and(|record| record.entry["status"] != "ready")
+                    {
+                        return None;
+                    }
+                    let global = self.bound_catalog(self.targets.get(GLOBAL)?, provider)?;
+                    global
+                        .result
+                        .as_ref()
+                        .filter(|record| global.manual_result && record.entry["status"] == "ready")
+                };
+                target
+                    .and_then(|target| {
+                        target
+                            .live
+                            .get(provider)
+                            .or_else(|| target.bindings.get(provider)?.failure.as_ref())
+                    })
+                    .or_else(inherited)
+                    .or(local_result)
+                    .unwrap_or(&state.initial)
+                    .clone()
+            })
+            .collect()
+    }
+
     pub fn publish(&mut self, cwds: &[String]) -> Vec<(Snapshot, Snapshot)> {
         if self.stopped {
             return Vec::new();
         }
         let mut transitions = Vec::new();
         for cwd in cwds {
-            let Some(target) = self.targets.get_mut(cwd) else {
+            let Some(target) = self.targets.get(cwd) else {
                 continue;
             };
-            let records = self
-                .order
-                .iter()
-                .map(|provider| {
-                    target
-                        .live
-                        .get(provider)
-                        .or_else(|| {
-                            let binding = target.bindings.get(provider)?;
-                            binding.failure.as_ref().or_else(|| {
-                                self.catalogs
-                                    .get(binding.key.as_ref()?)?
-                                    .get(provider)?
-                                    .result
-                                    .as_ref()
-                            })
-                        })
-                        .unwrap_or(&self.providers[provider].initial)
-                        .clone()
-                })
-                .collect::<Vec<_>>();
+            let records = self.records(cwd, Some(target));
             if same_records(&target.snapshot.records, &records) {
                 continue;
             }
@@ -185,6 +212,7 @@ impl Cache {
                 cwd: cwd.clone(),
                 records,
             };
+            let target = self.targets.get_mut(cwd).expect("existing snapshot target");
             let previous = std::mem::replace(&mut target.snapshot, current.clone());
             transitions.push((previous, current));
         }
@@ -220,6 +248,13 @@ pub(super) fn initial(entry: &ProviderEntry) -> Arc<SnapshotRecord> {
         if let Some(field_value) = entry.definition.get(field) {
             value[field] = field_value.clone();
         }
+    }
+    if entry.manual_catalog() {
+        value["catalogDiscovery"] = json!("manual");
+    }
+    if entry.enabled && entry.spec.family == "omp" && entry.spec.options.get("setupCommand").is_some()
+    {
+        value["setupAvailable"] = json!(true);
     }
     value["defaultModeId"] = entry
         .definition

@@ -232,3 +232,44 @@ fn record_equality_retains_order_and_missing_versus_null_freshness() {
         payload(&after, view, None)["snapshotHash"]
     );
 }
+
+#[test]
+fn manual_omp_refresh_requires_direct_owner_authority() {
+    use crate::transport::{RequestContext, SourceConfig};
+    use std::sync::RwLock;
+    use tokio_util::sync::CancellationToken;
+
+    let source = |kind: &str, routed: bool, manages: bool| SourceConfig {
+        id: "catalog-fixture".into(),
+        session_id: "session".into(),
+        client_id: "client".into(),
+        capabilities: json!({}),
+        principal: json!({"kind":kind}),
+        permissions: Arc::new(RwLock::new(
+            manages
+                .then(|| "daemon.manage".to_owned())
+                .into_iter()
+                .collect(),
+        )),
+        routed,
+        app_version: None,
+        cancel: CancellationToken::new(),
+    };
+    let allowed = super::can_refresh_manual;
+    assert!(allowed(
+        &RequestContext::attach_test_authenticated_owner(source("owner", false, true)).0
+    ));
+    assert!(!allowed(&RequestContext::attach(source("owner", false, true)).0));
+    assert!(!allowed(
+        &RequestContext::attach_test_host_channel(source("owner", false, true)).0
+    ));
+    for (kind, routed, manages) in [
+        ("owner", true, true),
+        ("owner", false, false),
+        ("agent", false, true),
+    ] {
+        assert!(!allowed(
+            &RequestContext::attach_test_authenticated_owner(source(kind, routed, manages)).0
+        ));
+    }
+}

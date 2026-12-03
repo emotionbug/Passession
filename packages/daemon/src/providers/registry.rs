@@ -30,6 +30,12 @@ pub(crate) struct ProviderEntry {
     pub identity: Value,
 }
 
+impl ProviderEntry {
+    fn manual_catalog(&self) -> bool {
+        self.spec.family == "omp" && self.spec.options["catalogDiscovery"] == "manual"
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     entries: Vec<Arc<ProviderEntry>>,
@@ -42,12 +48,14 @@ pub struct ProviderRegistry {
     state: RwLock<RegistryState>,
     transaction: Mutex<()>,
     pub(crate) catalogs: catalog::CatalogService,
+    setup: super::setup::SetupBroker,
 }
 
 impl ProviderRegistry {
     pub fn new(app: Weak<AppState>) -> Self {
         Self {
             catalogs: catalog::CatalogService::new(app.clone()),
+            setup: super::setup::SetupBroker::default(),
             app,
             state: RwLock::new(RegistryState::default()),
             transaction: Mutex::new(()),
@@ -161,6 +169,10 @@ impl ProviderRegistry {
         self.catalogs.list(cwd, wait).await
     }
     pub async fn handle(&self, context: &RequestContext, message: &Value) -> Result<bool> {
+        if message["type"] == "provider_setup_request" {
+            self.setup.handle(&self.app, context, message).await?;
+            return Ok(true);
+        }
         self.catalogs.handle(context, message).await
     }
 
@@ -239,6 +251,7 @@ impl ProviderRegistry {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.setup.shutdown().await;
         self.catalogs.shutdown().await;
         let clients = std::mem::take(&mut self.state.write().unwrap().owned);
         let results =

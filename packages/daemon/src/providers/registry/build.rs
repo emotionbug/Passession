@@ -406,6 +406,10 @@ fn instantiate(
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        if resolved.family == "omp" {
+            crate::providers::pi_omp::validate_catalog_options(&resolved.options)
+                .with_context(|| format!("Invalid provider options for '{id}'"))?;
+        }
         let identity = json!({"definition":resolved.definition,"family":resolved.family,"runtime":resolved.runtime,"options":resolved.options,"profile":resolved.profile,"additional":resolved.additional,"command":command,"external":resolved.external});
         if let Some(old) = previous
             .iter()

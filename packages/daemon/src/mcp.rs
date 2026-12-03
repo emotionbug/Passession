@@ -612,6 +612,21 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn provider_setup_is_not_an_mcp_tool_for_any_scope() {
+        let service = McpService::new(Weak::new());
+        for caller in [None, Some("bound-agent")] {
+            let tools = service.definitions(caller, None, false).await.unwrap();
+            assert!(tools.iter().all(|tool| {
+                !matches!(
+                    tool["name"].as_str(),
+                    Some("provider_setup" | "provider_setup_request" | "setup_provider")
+                )
+            }));
+        }
+    }
+
     #[test]
     fn local_host_results_echo_destination() {
         let result = with_server_id(

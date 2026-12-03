@@ -31,6 +31,63 @@ agent catalog during startup, raise the limit in milliseconds:
 The limit applies independently to every provider refresh and covers availability plus the entire
 catalog probe. `PASEO_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
 
+### OMP model discovery
+
+OMP providers discover models automatically by default. To defer discovery until someone
+explicitly refreshes the provider, set `"options": { "catalogDiscovery": "manual" }` on
+the OMP provider or a profile that extends it. Passession still checks whether the OMP
+executable is available and shows any configured models, but it does not start OMP to
+discover models in the background. A provider may be available and have no models.
+This setting does not change what OMP itself does when you launch a session.
+
+Models registered by an extension in a running OMP session still update that workspace's
+catalog. To refresh an extension that keeps its own discovery cache, set
+`options.catalogRefreshCommand` to a fixed argument array beginning with an absolute
+executable path (an `.exe` on Windows). Only an authenticated daemon owner can run this
+command by explicitly refreshing the provider. Passession runs it directly, with OMP's
+configured environment and working directory, and expects a JSON array on standard output.
+A successful empty array means no models are registered; a nonempty array tells
+Passession to read the updated catalog from OMP, not from the command's output.
+Workspaces without an explicit or live catalog can use a successful global refresh.
+An empty global catalog after sign-out replaces previously inherited models.
+A workspace's own refresh or live catalog takes precedence, even when empty.
+
+### Private setup before the first model
+
+An OMP extension that requires sign-in can provide a separate `setupCommand`. This
+is an administrator-configured executable, not an agent tool, shell, or slash
+command. For example, an installation under `/opt/omp-kiro` can configure:
+
+```json
+{
+  "extends": "omp",
+  "label": "Kiro HTTP",
+  "enabled": true,
+  "command": ["/usr/local/bin/omp", "--trusted-extension", "/opt/omp-kiro/index.js"],
+  "env": { "OMP_KIRO_TRANSPORT": "http", "OMP_KIRO_DISCOVERY": "manual" },
+  "options": {
+    "catalogDiscovery": "manual",
+    "setupCommand": ["/usr/bin/node", "/opt/omp-kiro/setup-device.mjs"],
+    "catalogRefreshCommand": ["/usr/bin/node", "/opt/omp-kiro/auth-cli.mjs", "models", "--omp-json"]
+  }
+}
+```
+
+Put the entry under `agents.providers`, point all paths at the trusted installation,
+and give the helper and OMP the same credential store and network settings.
+In **Settings → Providers**, a directly connected, authenticated owner can open
+setup even when the provider has no models. Closing setup cancels the helper.
+After signing in, choose **Refresh models**. In standalone OMP use `/kiro-login`;
+Passession does not run that command in a shared conversation.
+
+Setup programs write one JSON object per line to stdout. Every step has a unique
+`id`, `kind`, and public `label`. An `input` or `select` step receives one
+`{"id":"<step id>","value":"<answer>"}` line on stdin; `select` supplies an
+`options` array of `{ "value": ..., "label": ... }`. A `verify` step can show an
+HTTPS `url` and public user `code` while the helper waits for the identity provider.
+Finish with `done` (optionally `refreshNeeded: true`) or `error`. Do not output
+tokens, passwords or private device codes. The daemon never opens URLs for the user.
+
 ## Provider options
 
 Set provider defaults in `agents.providers.<id>.options`. At agent creation, use

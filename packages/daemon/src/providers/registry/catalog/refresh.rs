@@ -168,6 +168,7 @@ async fn assemble(
         .filter(|modes| !modes.is_empty());
     let mut catalog = if let (Some(replacement), Some(modes)) =
         (&state.replacement_models, static_modes)
+        && !(entry.manual_catalog() && options["force"] == true)
     {
         let models = replacement.as_ref().map_err(|error| anyhow!("{error}"))?;
         let cwd = if options["scope"] == "workspace" {
@@ -192,6 +193,9 @@ async fn assemble(
         let mut catalog = entry.client.fetch_catalog(options, cancel).await?;
         if let Some(replacement) = &state.replacement_models {
             catalog["models"] = json!(replacement.as_ref().map_err(|error| anyhow!("{error}"))?);
+            if let Some(modes) = static_modes {
+                catalog["modes"] = json!(modes);
+            }
         }
         catalog
     };

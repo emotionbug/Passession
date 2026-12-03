@@ -127,6 +127,45 @@ async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_
     );
 }
 
+#[tokio::test]
+async fn provider_setup_requires_direct_interactive_owner_hello() {
+    let transport = TransportService::new(Weak::new());
+    let credential = "a".repeat(43);
+    *transport.local_credential.write().unwrap() = Some(credential.clone());
+    let hello = json!({"clientType":"mobile","auth":{"kind":"localCredential","token":credential}});
+    let (admission, local) = transport.admit(&hello, ChannelAdmission::Direct).await.unwrap();
+    assert_eq!(admission.principal["kind"], "owner");
+    assert_eq!(local, SourceProvenance::InteractiveLocalOwner);
+
+    for channel in [
+        ChannelAdmission::Ordinary(None),
+        ChannelAdmission::Ordinary(Some(Admission::owner())),
+        ChannelAdmission::HostChannel(Admission::owner()),
+    ] {
+        let (_, provenance) = transport.admit(&hello, channel).await.unwrap();
+        let (context, _) = RequestContext::attach_admitted(source_config("not-direct", true), provenance);
+        assert!(!context.allows_provider_setup());
+    }
+    for (key, value) in [("clientType", json!("mcp")), ("routed", json!(true)), ("auth", Value::Null)] {
+        let mut denied = hello.clone();
+        denied[key] = value;
+        let (_, provenance) = transport.admit(&denied, ChannelAdmission::Direct).await.unwrap();
+        let (context, _) = RequestContext::attach_admitted(source_config("not-interactive", true), provenance);
+        assert!(!context.allows_provider_setup());
+    }
+
+    let hash = bcrypt::hash("configured", 4).unwrap();
+    transport.config.write().unwrap()["auth"] = json!({"password":hash});
+    let password = json!({"clientType":"browser","auth":{"kind":"password","password":"configured"}});
+    let (_, provenance) = transport.admit(&password, ChannelAdmission::Direct).await.unwrap();
+    assert_eq!(provenance, SourceProvenance::InteractivePasswordOwner);
+    let (context, _) = RequestContext::attach_admitted(source_config("interactive", true), provenance);
+    assert!(context.allows_provider_setup());
+    assert!(!context.is_authenticated_owner()); // no change to local-only peer authority
+    context.source.permissions.write().unwrap().remove("daemon.manage");
+    assert!(!context.allows_provider_setup());
+}
+
 #[test]
 fn permission_arrays_are_alternatives_and_unknown_operations_fail_closed() {
     let create = json!({"type":"agent.create.request"});

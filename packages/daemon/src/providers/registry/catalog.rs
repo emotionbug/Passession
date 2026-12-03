@@ -6,10 +6,10 @@ mod tests;
 
 use super::{client, wire};
 use crate::{state::AppState, transport::RequestContext};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 pub(crate) use refresh::refresh_activity;
 use serde_json::{Value, json};
-use state::{Binding, Cache, GLOBAL, Load, ProviderState, completed, initial};
+use state::{Binding, Cache, GLOBAL, Load, ManualRefresh, ProviderState, completed, initial};
 pub(crate) use state::{Snapshot, SnapshotRecord};
 use std::{
     collections::{HashMap, HashSet},
@@ -377,14 +377,29 @@ impl CatalogService {
         &self,
         cwd: Option<&Path>,
         providers: Option<&[String]>,
+        allow_manual: bool,
     ) -> Result<()> {
         let cwd = refresh::target(cwd)?;
         let (selected, targets) = {
             let mut cache = self.inner.cache.lock().unwrap();
             cache.target(&cwd);
-            let selected = cache.selected(providers);
+            let mut selected = cache.selected(providers);
+            if !allow_manual {
+                ensure!(
+                    providers.is_none_or(<[_]>::is_empty)
+                        || selected.iter().all(|id| !cache.providers[id].entry.manual_catalog()),
+                    "Manual catalog refresh requires an authenticated daemon owner with daemon.manage"
+                );
+                selected.retain(|id| !cache.providers[id].entry.manual_catalog());
+            }
             if cwd == GLOBAL {
-                let selected_set = selected.iter().map(String::as_str).collect::<HashSet<_>>();
+                // Manual observations are workspace-local. A global refresh
+                // must not overwrite them with a background availability read.
+                let selected_set = selected
+                    .iter()
+                    .filter(|id| !cache.providers[*id].entry.manual_catalog())
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>();
                 for catalogs in cache.catalogs.values_mut() {
                     for (provider, catalog) in catalogs {
                         if !selected_set.contains(provider.as_str()) {
@@ -408,6 +423,26 @@ impl CatalogService {
                 .flat_map(|target| self.begin_loads(&target, &selected, false))
                 .collect::<Vec<_>>();
             futures_util::future::join_all(pending.into_iter().map(completed)).await;
+        }
+        let cache = self.inner.cache.lock().unwrap();
+        if let Some(target) = cache.targets.get(&cwd) {
+            for id in selected.iter().filter(|id| {
+                cache
+                    .providers
+                    .get(*id)
+                    .is_some_and(|state| state.entry.manual_catalog())
+            }) {
+                let Some(binding) = target.bindings.get(id) else {
+                    continue;
+                };
+                let record = binding
+                    .failure
+                    .as_ref()
+                    .or_else(|| cache.bound_catalog(target, id)?.result.as_ref());
+                if let Some(error) = record.and_then(|record| record.entry["error"].as_str()) {
+                    return Err(anyhow!("{error}"));
+                }
+            }
         }
         Ok(())
     }
@@ -442,7 +477,9 @@ impl CatalogService {
                 return None;
             }
             let state = cache.providers.get(provider)?.clone();
-            if cache.target(cwd).live.contains_key(provider) {
+            if cache.target(cwd).live.contains_key(provider)
+                && !(force && state.entry.manual_catalog())
+            {
                 return None;
             }
             let id = cache.next_id();
@@ -523,6 +560,7 @@ impl CatalogService {
                             None => json!(["target", cwd]),
                         })
                         .expect("string cache keys are JSON representable");
+                        let manual_refresh = binding.force && state.entry.manual_catalog();
                         let current = cache
                             .targets
                             .get_mut(cwd)
@@ -539,13 +577,22 @@ impl CatalogService {
                             .or_default()
                             .entry(provider.to_owned())
                             .or_default();
-                        let reuse = catalog.reusable(binding.force);
+                        let reuse = catalog.reusable(binding.force)
+                            || manual_refresh
+                                && catalog
+                                    .load
+                                    .as_ref()
+                                    .is_some_and(|load| load.manual_refresh.is_some());
                         let wait_for = if reuse {
                             catalog.load.as_ref().map(|load| load.done.clone())
                         } else {
                             if let Some(load) = catalog.load.take() {
                                 load.cancel.cancel();
                             }
+                            let manual_refresh = manual_refresh.then(|| ManualRefresh {
+                                cwd: cwd.to_owned(),
+                                live_at_start: cache.targets[cwd].live.get(provider).cloned(),
+                            });
                             let (sender, done) = watch::channel(false);
                             let cancel = state.cancel.child_token();
                             let id = cache.next_id();
@@ -558,6 +605,7 @@ impl CatalogService {
                             catalog.stale = false;
                             catalog.load = Some(Load {
                                 id,
+                                manual_refresh,
                                 done: done.clone(),
                                 cancel: cancel.clone(),
                             });
@@ -615,30 +663,49 @@ impl CatalogService {
         else {
             return;
         };
-        if catalog.load.as_ref().is_none_or(|load| load.id != id) {
+        let Some(load) = catalog.load.take_if(|load| load.id == id) else {
             return;
-        }
+        };
         if result.entry["status"] == "error" {
             tracing::warn!(provider, error = ?result.entry["error"], "Failed to refresh provider snapshot");
         }
+        let ready = result.entry["status"] == "ready";
+        let refresh = load.manual_refresh;
+        let manual_global = refresh.as_ref().is_some_and(|refresh| refresh.cwd == GLOBAL);
+        catalog.manual_result = refresh.is_some();
         catalog.result = Some(result);
-        catalog.load = None;
+        // A successful explicit manual refresh supersedes an older live read,
+        // never a new registration published concurrently by the extension.
+        if ready
+            && let Some(ManualRefresh {
+                cwd,
+                live_at_start: Some(previous),
+            }) = refresh
+            && let Some(target) = cache.targets.get_mut(&cwd)
+            && target
+                .live
+                .get(provider)
+                .is_some_and(|record| Arc::ptr_eq(record, &previous))
+        {
+            target.live.remove(provider);
+        }
         let targets = cache
             .target_order
             .iter()
             .filter(|cwd| {
-                cache.targets[*cwd]
-                    .bindings
-                    .get(provider)
-                    .and_then(|binding| binding.key.as_deref())
-                    == Some(key)
+                manual_global
+                    || cache.targets[*cwd]
+                        .bindings
+                        .get(provider)
+                        .and_then(|binding| binding.key.as_deref())
+                        == Some(key)
             })
             .cloned()
             .collect::<Vec<_>>();
         self.publish(&mut cache, &targets);
     }
 
-    pub(super) async fn diagnostic(&self, provider: &str) -> Result<String> {
+    pub(super) async fn diagnostic(&self, provider: &str, allow_manual: bool) -> Result<String> {
         let state = self
             .inner
             .cache
@@ -670,7 +737,8 @@ impl CatalogService {
         };
         let snapshot = async {
             let providers = [provider.to_owned()];
-            let pending = self.begin_loads(GLOBAL, &providers, true);
+            let force = allow_manual || !state.entry.manual_catalog();
+            let pending = self.begin_loads(GLOBAL, &providers, force);
             futures_util::future::join_all(pending.into_iter().map(completed)).await;
             let mut cache = self.inner.cache.lock().unwrap();
             cache

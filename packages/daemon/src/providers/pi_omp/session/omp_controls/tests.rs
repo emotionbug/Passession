@@ -348,7 +348,7 @@ fn fake_native_omp() {
                                 json!({"type":"config_update","model":{"provider":provider,"id":"one"},"thinkingLevel":level})
                             );
                         }
-                        ("kiro-accounts", "") => {
+                        ("kiro-accounts" | "kiro-models", "") => {
                             models_changed = true;
                             println!(
                                 "{}",
@@ -1000,6 +1000,7 @@ async fn omp_native_controls_fork_runs_in_separate_session_and_blocks_identity_c
         "/session delete",
         "/session:delete",
         "/resume old",
+        "/kiro-login",
     ] {
         assert!(oob(&session, command).await.is_err(), "{command}");
     }
@@ -1026,7 +1027,7 @@ async fn omp_native_controls_fork_runs_in_separate_session_and_blocks_identity_c
 async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_editing() {
     let (_root, session, mut events) = open_fixture(false).await;
     session
-        .start_turn(json!("/kiro-accounts"), json!({}))
+        .start_turn(json!("/kiro-models"), json!({}))
         .await
         .unwrap();
     let added = until(&mut events, |e| e["type"] == "omp_catalog_changed").await;

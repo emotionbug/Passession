@@ -81,7 +81,11 @@ pub(super) async fn handle(
                 })
                 .transpose()?;
             service
-                .refresh(cwd.as_deref(), providers.as_deref())
+                .refresh(
+                    cwd.as_deref(),
+                    providers.as_deref(),
+                    can_refresh_manual(context),
+                )
                 .await?;
             reply(
                 context,
@@ -236,7 +240,7 @@ pub(super) async fn handle(
         }
         "provider_diagnostic_request" => {
             let provider = message["provider"].as_str().context("Missing provider")?;
-            match service.diagnostic(provider).await {
+            match service.diagnostic(provider, can_refresh_manual(context)).await {
                 Ok(diagnostic) => {
                     reply(
                         context,
@@ -257,6 +261,14 @@ pub(super) async fn handle(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+fn can_refresh_manual(context: &RequestContext) -> bool {
+    context.is_live()
+        && !context.is_routed()
+        && (context.is_authenticated_owner() || context.allows_provider_setup())
+        && context.principal()["kind"] == "owner"
+        && context.allows("daemon.manage")
 }
 
 async fn reply(
