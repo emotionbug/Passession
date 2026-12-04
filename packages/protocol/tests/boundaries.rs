@@ -4,6 +4,28 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 
 #[test]
+fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shapes() {
+    let mut reply = json!({"type":"provider_setup_response","payload":{
+        "requestId":"poll","setupId":"0f8b6c5e-2a71-4c5b-9a43-7f2a1d0c9e11","step":null
+    }});
+    for (step, valid) in [
+        (json!({"id":"legacy","kind":"input","label":"Enter"}), true),
+        (json!({"id":"input","kind":"input","label":"Region","masked":false}), true),
+        (json!({"id":"input","kind":"input","label":"Region","masked":"false"}), false),
+        (json!({"id":"input","kind":"input","label":"Region","reason":"network_error"}), false),
+        (json!({"id":"done","kind":"done","label":"Completed","refreshNeeded":true,"reason":"no_profiles"}), true),
+        (json!({"id":"error","kind":"error","label":"Failed","reason":"network_error"}), true),
+        (json!({"id":"error","kind":"error","label":"Failed","reason":"raw helper output"}), false),
+        (json!({"id":"error","kind":"error","label":"Failed","reason":"network_error","masked":false}), false),
+    ] {
+        reply["payload"]["step"] = step;
+        assert_eq!(validate_session(&reply, Direction::Outbound).is_ok(), valid);
+        let ws = serde_json::to_vec(&json!({"type":"session","message":reply})).unwrap();
+        assert_eq!(parse_envelope(&ws, Direction::Outbound).is_ok(), valid);
+    }
+}
+
+#[test]
 fn daemon_release_check_preserves_unknown_latest_and_rejects_path_pins() {
     let request = json!({"type":"daemon.update.check.request","requestId":"check"});
     let response = json!({"type":"daemon.update.check.response","payload":{

@@ -1,10 +1,14 @@
 //! Source-owned, model-free OMP provider setup. Only config supplies the child
 //! command; the wire can select a provider, inspect a step, answer it, or cancel.
-use crate::{state::AppState, transport::RequestContext};
+use crate::{
+    state::AppState,
+    transport::{RequestContext, has_capability},
+};
 use paseo_client::process::{CommandSpec, ManagedProcess};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -30,6 +34,8 @@ const TERMINAL_RETENTION: Duration = Duration::from_secs(60);
 const GONE: &str = "Provider setup is no longer active";
 const UNAVAILABLE: &str = "Setup is not available for this provider";
 const DENIED: &str = "Provider setup requires a directly connected authenticated owner";
+const UI_VERSION_ENV: &str = "PASSESSION_SETUP_UI_VERSION";
+const UI_V2_CAPABILITY: &str = "provider_setup_ui_v2";
 type RequestResult<T> = Result<T, &'static str>;
 
 #[derive(Default)]
@@ -109,7 +115,12 @@ impl SetupBroker {
         };
         let mut payload = json!({"requestId":request_id,"setupId":setup_id,"step":null});
         match result {
-            Ok(step) if context.allows_provider_setup() => payload["step"] = json!(step.as_deref()),
+            Ok(step) if context.allows_provider_setup() => {
+                if let Some(step) = step {
+                    let v2 = has_capability(context.capabilities(), UI_V2_CAPABILITY);
+                    payload["step"] = step.wire(v2);
+                }
+            }
             Ok(_) => payload["error"] = json!(DENIED),
             Err(error) => payload["error"] = json!(error),
         }
@@ -266,13 +277,18 @@ impl Session {
 
     async fn run(
         &self,
-        command: CommandSpec,
+        mut command: CommandSpec,
         answers: mpsc::Receiver<Zeroizing<Vec<u8>>>,
         shutdown: &CancellationToken,
     ) {
         if !self.valid(&self.state.lock().unwrap(), Instant::now()) {
             return;
         }
+        // The broker's parser version, never a value from the requesting client.
+        // Windows environment names are case-insensitive.
+        #[cfg(windows)]
+        command.env.retain(|key, _| !key.eq_ignore_ascii_case(UI_VERSION_ENV));
+        command.env.insert(UI_VERSION_ENV.into(), "2".into());
         let invalidated = self.invalidated(shutdown);
         tokio::pin!(invalidated);
         let launched = tokio::select! {
@@ -367,7 +383,12 @@ async fn read_step(stdout: &mut BufReader<impl AsyncRead + Unpin>, line: &mut Ve
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum Step {
     Select { id: String, label: String, options: Vec<Choice> },
-    Input { id: String, label: String },
+    Input {
+        id: String,
+        label: String,
+        #[serde(default, deserialize_with = "optional_metadata", skip_serializing_if = "Option::is_none")]
+        masked: Option<bool>,
+    },
     Verify {
         id: String,
         label: String,
@@ -380,8 +401,34 @@ enum Step {
         label: String,
         #[serde(default, rename = "refreshNeeded", skip_serializing_if = "std::ops::Not::not")]
         refresh_needed: bool,
+        #[serde(default, deserialize_with = "optional_reason", skip_serializing_if = "Option::is_none")]
+        reason: Option<Reason>,
     },
-    Error { id: String, label: String },
+    Error {
+        id: String,
+        label: String,
+        #[serde(default, deserialize_with = "optional_reason", skip_serializing_if = "Option::is_none")]
+        reason: Option<Reason>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    InvalidAccount,
+    InvalidStartUrl,
+    InvalidRegion,
+    AccessDenied,
+    Expired,
+    TlsError,
+    NetworkError,
+    RequestTimeout,
+    OidcRegistration,
+    OidcDevice,
+    OidcToken,
+    NoProfiles,
+    NoModels,
+    RefreshFailed,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -397,6 +444,37 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(decoder).map(Some)
+}
+
+// Metadata is additive. An unrecognized value is absent, not a malformed step,
+// and is never stored or forwarded as helper-provided text.
+fn optional_metadata<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Metadata<T> {
+        Known(T),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(match Metadata::deserialize(decoder)? {
+        Metadata::Known(value) => Some(value),
+        Metadata::Unknown(_) => None,
+    })
+}
+
+fn optional_reason<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Reason>, D::Error> {
+    use serde::de::value::{Error, StrDeserializer};
+
+    #[derive(Deserialize)]
+    struct Code<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    // Decode only strings; serde's unit enums also accept externally tagged objects.
+    Ok(optional_metadata(decoder)?.and_then(|Code(code)| {
+        Reason::deserialize(StrDeserializer::<Error>::new(&code)).ok()
+    }))
 }
 
 impl Step {
@@ -437,7 +515,7 @@ impl Step {
     }
 
     fn failed() -> Self {
-        Self::Error { id: "error".into(), label: "Provider setup failed".into() }
+        Self::Error { id: "error".into(), label: "Provider setup failed".into(), reason: None }
     }
 
     fn sanitize_terminal(&mut self) {
@@ -450,6 +528,19 @@ impl Step {
             Self::Error { label, .. } => *label = "Provider setup failed".into(),
             _ => {}
         }
+    }
+
+    fn wire(&self, include_metadata: bool) -> Value {
+        let mut step = json!(self);
+        if !include_metadata {
+            let field = match self {
+                Self::Input { .. } => "masked",
+                Self::Done { .. } | Self::Error { .. } => "reason",
+                _ => return step,
+            };
+            step.as_object_mut().expect("a setup step serializes as an object").remove(field);
+        }
+        step
     }
 }
 

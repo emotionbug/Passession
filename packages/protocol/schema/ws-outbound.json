@@ -63982,16 +63982,19 @@
                         },
                         "url": { "type": "string", "pattern": "^https://", "maxLength": 4096 },
                         "code": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "refreshNeeded": { "type": "boolean" }
+                        "refreshNeeded": { "type": "boolean" },
+                        "masked": { "type": "boolean" },
+                        "reason": { "enum": ["invalid_account", "invalid_start_url", "invalid_region", "access_denied", "expired", "tls_error", "network_error", "request_timeout", "oidc_registration", "oidc_device", "oidc_token", "no_profiles", "no_models", "refresh_failed"] }
                       },
                       "required": ["id", "kind", "label"],
                       "additionalProperties": false,
                       "oneOf": [
                         { "type": "null" },
                         { "type": "object", "properties": { "kind": { "const": "select" } }, "required": ["options"], "maxProperties": 4 },
-                        { "type": "object", "properties": { "kind": { "enum": ["input", "error"] } }, "maxProperties": 3 },
-                        { "type": "object", "properties": { "kind": { "const": "verify" } }, "required": ["url"], "not": { "anyOf": [{ "required": ["options"] }, { "required": ["refreshNeeded"] }] } },
-                        { "type": "object", "properties": { "kind": { "const": "done" } }, "not": { "anyOf": [{ "required": ["options"] }, { "required": ["url"] }, { "required": ["code"] }] } }
+                        { "type": "object", "properties": { "kind": { "const": "input" } }, "propertyNames": { "enum": ["id", "kind", "label", "masked"] } },
+                        { "type": "object", "properties": { "kind": { "const": "error" } }, "propertyNames": { "enum": ["id", "kind", "label", "reason"] } },
+                        { "type": "object", "properties": { "kind": { "const": "verify" } }, "required": ["url"], "propertyNames": { "enum": ["id", "kind", "label", "url", "code"] } },
+                        { "type": "object", "properties": { "kind": { "const": "done" } }, "propertyNames": { "enum": ["id", "kind", "label", "refreshNeeded", "reason"] } }
                       ]
                     },
                     "error": { "type": "string" }

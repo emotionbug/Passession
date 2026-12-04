@@ -104,7 +104,7 @@ impl ProviderSetup {
 
     fn apply_step(&mut self, step: Option<Step>) -> bool {
         let Some(step) = step else { return false };
-        if matches!(step.kind, Kind::Done { .. } | Kind::Error) {
+        if matches!(step.kind, Kind::Done { .. } | Kind::Error { .. }) {
             self.setup_id = None;
         }
         if matches!(&self.phase, Phase::Step(current) if *current == step) {
@@ -134,7 +134,7 @@ impl Phase {
         }
         match self {
             Self::Step(Step {
-                kind: Kind::Select(_) | Kind::Input,
+                kind: Kind::Select(_) | Kind::Input { .. },
                 ..
             }) => Some(5.0),
             _ => Some(POLL_SECONDS),
@@ -157,7 +157,7 @@ impl Phase {
                 self,
                 Self::Failed(_)
                     | Self::Step(Step {
-                        kind: Kind::Error,
+                        kind: Kind::Error { .. },
                         ..
                     })
             )
@@ -179,7 +179,7 @@ impl Phase {
             {
                 value
             }
-            (Kind::Input, Answer::Input) => read_input(),
+            (Kind::Input { .. }, Answer::Input) => read_input(),
             _ => return None,
         };
         *self = Self::Waiting;
@@ -197,10 +197,10 @@ struct Step {
 #[derive(PartialEq, Eq)]
 enum Kind {
     Select(Vec<Choice>),
-    Input,
+    Input { masked: bool },
     Verify { url: Url, code: Option<String> },
-    Done { refresh_needed: bool },
-    Error,
+    Done { refresh_needed: bool, detail: Option<&'static str> },
+    Error { detail: Option<&'static str> },
 }
 
 #[derive(PartialEq, Eq)]
@@ -222,13 +222,33 @@ fn verify_url(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
+fn terminal_detail(reason: &Value, signed_in: bool) -> Option<&'static str> {
+    Some(match (signed_in, reason.as_str()?) {
+        (false, "invalid_account") => "reason.invalidAccount",
+        (false, "invalid_start_url") => "reason.invalidStartUrl",
+        (false, "invalid_region") => "reason.invalidRegion",
+        (false, "access_denied") => "reason.accessDenied",
+        (false, "expired") => "reason.expired",
+        (false, "tls_error") => "reason.tlsError",
+        (false, "network_error") => "reason.networkError",
+        (false, "request_timeout") => "reason.requestTimeout",
+        (false, "oidc_registration") => "reason.oidcRegistration",
+        (false, "oidc_device") => "reason.oidcDevice",
+        (false, "oidc_token") => "reason.oidcToken",
+        (true, "no_profiles") => "reason.noProfiles",
+        (true, "no_models") => "reason.noModels",
+        (true, "refresh_failed") => "reason.refreshFailed",
+        _ => return None,
+    })
+}
+
 /// A null step is a successful, nonterminal response; missing or malformed is not.
 fn decode_step(value: &Value) -> Option<Option<Step>> {
     if value.is_null() {
         return Some(None);
     }
     let id = nonempty(&value["id"])?.to_owned();
-    let label = nonempty(&value["label"])?.to_owned();
+    let label = nonempty(&value["label"])?;
     let kind = match value["kind"].as_str()? {
         "select" => {
             let options = value["options"].as_array()?;
@@ -247,16 +267,23 @@ fn decode_step(value: &Value) -> Option<Option<Step>> {
                     .collect::<Option<_>>()?,
             )
         }
-        "input" => Kind::Input,
+        "input" => Kind::Input { masked: value["masked"].as_bool() != Some(false) },
         "verify" => Kind::Verify {
             url: verify_url(nonempty(&value["url"])?)?,
             code: nonempty(&value["code"]).map(str::to_owned),
         },
         "done" => Kind::Done {
             refresh_needed: value["refreshNeeded"] == true,
+            detail: terminal_detail(&value["reason"], true),
         },
-        "error" => Kind::Error,
+        "error" => Kind::Error { detail: terminal_detail(&value["reason"], false) },
         _ => return None,
+    };
+    // A terminal message only uses locally rendered text, never the helper label.
+    let label = if matches!(kind, Kind::Done { .. } | Kind::Error { .. }) {
+        String::new()
+    } else {
+        label.to_owned()
     };
     Some(Some(Step { id, label, kind }))
 }
@@ -553,7 +580,7 @@ pub(super) fn body(
     };
     let flow = p.flow;
     match step.kind {
-        Kind::Error => ui.para(&text("failed"), 14.0, ui.pal.danger),
+        Kind::Error { .. } => ui.para(&text("failed"), 14.0, ui.pal.danger),
         Kind::Done { .. } => ui.para(&text("completeTitle"), 14.0, ui.pal.foreground),
         _ => ui.para(&step.label, 14.0, ui.pal.foreground),
     }
@@ -577,13 +604,13 @@ pub(super) fn body(
                 ui.gap(8.0);
             }
         }
-        Kind::Input => {
+        Kind::Input { masked } => {
             let step_id = step.id.clone();
             let submit =
                 handler(move |s, env| answer(s, env, sheet, flow, &step_id, Answer::Input));
             ui.place(Ctl::Field {
                 spec: FieldSpec::new(input_id(sheet), "")
-                    .password(true)
+                    .password(*masked)
                     .on_submit(submit.clone()),
                 w: ui.w,
                 h: 40.0,
@@ -649,16 +676,16 @@ pub(super) fn body(
             ui.gap(8.0);
             ui.para(&text("waitingForVerification"), 12.0, ui.pal.muted);
         }
-        Kind::Done { refresh_needed } => ui.para(
-            &text(if *refresh_needed {
-                "refreshNeeded"
-            } else {
-                "complete"
-            }),
+        Kind::Done { refresh_needed, detail } => ui.para(
+            &text(detail.unwrap_or(if *refresh_needed { "refreshNeeded" } else { "complete" })),
             14.0,
             ui.pal.muted,
         ),
-        Kind::Error => {}
+        Kind::Error { detail } => {
+            if let Some(detail) = detail {
+                ui.para(&text(detail), 14.0, ui.pal.muted);
+            }
+        }
     }
 }
 
@@ -778,7 +805,8 @@ mod tests {
             done,
             Phase::Step(Step {
                 kind: Kind::Done {
-                    refresh_needed: true
+                    refresh_needed: true,
+                    detail: None,
                 },
                 ..
             })
@@ -790,5 +818,47 @@ mod tests {
             decode_step(&json!({"id":"bad","kind":"select","label":"Choose","options":[]}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn provider_setup_only_explicit_false_unmasks_an_input() {
+        let mut input = json!({"id":"input","kind":"input","label":"Enter"});
+        let masked = |input: &Value| {
+            matches!(decode_step(input), Some(Some(Step { kind: Kind::Input { masked: true }, .. })))
+        };
+        assert!(masked(&input));
+        for value in [Value::Null, json!(true), json!("false"), json!(0), json!({})] {
+            input["masked"] = value;
+            assert!(masked(&input));
+        }
+        input["masked"] = json!(false);
+        assert!(matches!(
+            decode_step(&input),
+            Some(Some(Step { kind: Kind::Input { masked: false }, .. }))
+        ));
+    }
+
+    #[test]
+    fn provider_setup_terminal_details_are_allowlisted_and_use_the_outcome() {
+        for (reason, key) in [
+            ("no_profiles", "reason.noProfiles"),
+            ("no_models", "reason.noModels"),
+            ("refresh_failed", "reason.refreshFailed"),
+        ] {
+            let Phase::Step(step) = phase(json!({
+                "id":"done","kind":"done","label":"helper label","reason":reason,"refreshNeeded":true,
+            })) else { unreachable!() };
+            assert!(step.label.is_empty());
+            assert!(matches!(step.kind, Kind::Done { refresh_needed: true, detail: Some(detail) } if detail == key));
+            assert_eq!(terminal_detail(&json!(reason), false), None);
+        }
+        let mut error = json!({"id":"error","kind":"error","label":"helper label","reason":"tls_error"});
+        let Phase::Step(step) = phase(error.clone()) else { unreachable!() };
+        assert!(step.label.is_empty());
+        assert!(matches!(step.kind, Kind::Error { detail: Some("reason.tlsError") }));
+        for reason in [Value::Null, json!("secret text"), json!({"code":"tls_error"})] {
+            error["reason"] = reason;
+            assert!(matches!(phase(error.clone()), Phase::Step(Step { kind: Kind::Error { detail: None }, .. })));
+        }
     }
 }

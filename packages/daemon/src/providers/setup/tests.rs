@@ -45,7 +45,9 @@ fn provider_setup_decode_rejects_extra_fields_and_unbounded_answers() {
 #[tokio::test]
 async fn provider_setup_rejects_owner_looking_mcp_before_resolving_any_config() {
     let broker = SetupBroker::default();
-    let (ordinary, mut output) = RequestContext::attach(config());
+    let mut config = config();
+    config.capabilities[UI_V2_CAPABILITY] = true.into();
+    let (ordinary, mut output) = RequestContext::attach(config);
     let message = json!({"type":"provider_setup_request","requestId":"mcp","provider":"omp","operation":"start"});
     broker.handle(&Weak::new(), &ordinary.for_request(message.clone()), &message).await.unwrap();
     let frame = output.recv().await.unwrap();
@@ -81,6 +83,26 @@ async fn provider_setup_validates_the_line_limit_step_shapes_and_https_authority
     assert!(read_step(&mut BufReader::new(exact.as_slice()), &mut Vec::new()).await.is_some());
     exact.insert(MAX_LINE - 1, b' ');
     assert!(read_step(&mut BufReader::new(exact.as_slice()), &mut Vec::new()).await.is_none());
+}
+
+#[tokio::test]
+async fn provider_setup_drops_unrecognized_helper_metadata_without_dropping_the_step() {
+    for metadata in [Value::Null, json!("secret text"), json!(0), json!({"tls_error":null})] {
+        for (kind, field, label) in [
+            ("input", "masked", "Enter a value"),
+            ("done", "reason", "Provider setup completed"),
+            ("error", "reason", "Provider setup failed"),
+        ] {
+            let mut row = json!({"kind":kind,"id":"step","label":"Enter a value"});
+            row[field] = metadata.clone();
+            let line = format!("{row}\n");
+            let mut step = read_step(&mut BufReader::new(line.as_bytes()), &mut Vec::new())
+                .await
+                .expect("metadata must not invalidate a known step");
+            step.sanitize_terminal();
+            assert_eq!(step.wire(true), json!({"kind":kind,"id":"step","label":label}));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -145,6 +167,51 @@ mod process_tests {
         assert_eq!(terminal["kind"], "done");
         assert_eq!(terminal["refreshNeeded"], true);
         assert!(!terminal.to_string().contains("secret input"));
+        broker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn provider_setup_v2_metadata_reaches_only_opted_in_direct_owners() {
+        use paseo_protocol::wire::{Direction, parse_envelope, validate_session};
+
+        let script = r#"
+            echo '{"kind":"input","id":"region","label":"Region","masked":false}'
+            IFS= read -r answer
+            echo '{"kind":"done","id":"finished","label":"https://example.org/secret","reason":"no_models"}'
+        "#;
+        let broker = SetupBroker::default();
+        for v2 in [false, true] {
+            let mut config = config();
+            if v2 {
+                config.capabilities[UI_V2_CAPABILITY] = true.into();
+            }
+            let (source, mut output) = RequestContext::attach_test_interactive_owner(config);
+            let id = broker.start(&source, "omp", command(script), || true).unwrap();
+            let session = broker.owned(&source, "omp", id).unwrap();
+            let message = json!({"type":"provider_setup_request","requestId":"poll","provider":"omp","operation":"poll","setupId":id});
+            for expected in [
+                json!({"kind":"input","id":"region","label":"Region"}),
+                json!({"kind":"done","id":"finished","label":"Provider setup completed"}),
+            ] {
+                step(&session).await;
+                broker.handle(&Weak::new(), &source.for_request(message.clone()), &message).await.unwrap();
+                let frame = output.recv().await.unwrap();
+                let OutboundFrame::Text(text) = &frame.frame else { panic!("expected response"); };
+                let response: Value = serde_json::from_str(text).unwrap();
+                validate_session(&response["message"], Direction::Outbound).unwrap();
+                parse_envelope(text.as_bytes(), Direction::Outbound).unwrap();
+                let mut expected = expected;
+                if expected["kind"] == "input" {
+                    if v2 {
+                        expected["masked"] = false.into();
+                    }
+                    session.answer("region", "us-east-1").unwrap();
+                } else if v2 {
+                    expected["reason"] = "no_models".into();
+                }
+                assert_eq!(response["message"]["payload"]["step"], expected);
+            }
+        }
         broker.shutdown().await;
     }
 
@@ -220,11 +287,11 @@ mod process_tests {
             trusted_home.clone(),
             std::env::current_exe().unwrap(),
         );
-        let command = format!("test \"$PWD\" = \"$SETUP_HOME\" || exit 1\n{VERIFY}");
+        let command = format!("test \"$PWD\" = \"$SETUP_HOME\" && test \"$PASSESSION_SETUP_UI_VERSION\" = 2 || exit 1\n{VERIFY}");
         let mut daemon_config = json!({"providerOverrides":{"omp":{
             "enabled":false,
             "command":["/missing/omp-fixture"],
-            "env":{"SETUP_HOME":trusted_home},
+            "env":{"SETUP_HOME":trusted_home, "PASSESSION_SETUP_UI_VERSION":"1"},
             "options":{"catalogDiscovery":"manual","setupCommand":["/bin/sh","-c",command]}
         }}});
         let (source, _) = RequestContext::attach_test_interactive_owner(config());

@@ -88,6 +88,24 @@ HTTPS `url` and public user `code` while the helper waits for the identity provi
 Finish with `done` (optionally `refreshNeeded: true`) or `error`. Do not output
 tokens, passwords or private device codes. The daemon never opens URLs for the user.
 
+Passession sets `PASSESSION_SETUP_UI_VERSION=2` in the setup helper’s environment.
+Only when it equals `2` may the helper use these additional fields:
+
+- `input` can include `masked: false` for explicitly non-secret values such as a
+  region. Inputs are otherwise masked, including in older clients.
+- `error` may include a fixed `reason` code: `invalid_account`, `invalid_start_url`,
+  `invalid_region`, `access_denied`, `expired`, `tls_error`, `network_error`,
+  `request_timeout`, `oidc_registration`, `oidc_device`, or `oidc_token`.
+- Use `done` with `reason: "no_profiles"`, `"no_models"`, or `"refresh_failed"`
+  when sign-in was saved but model discovery was empty or failed. Set
+  `refreshNeeded: true` if the catalog couldn’t be updated.
+
+The daemon replaces terminal labels and drops unrecognized reasons. Never put raw
+errors, entered values, URLs, or credentials in terminal steps. Clients advertise
+`provider_setup_ui_v2` in their hello to receive these optional fields; older
+clients get the original step shapes. Helpers must also use the original step
+shapes when the environment variable is unset or is not `2`.
+
 ## Provider options
 
 Set provider defaults in `agents.providers.<id>.options`. At agent creation, use

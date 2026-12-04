@@ -42,9 +42,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{CoreError, host_config};
 
-/// Hello capabilities of the Flutter client (`client.dart` hello + `AppStore._newClient`).
-/// Consumers are ported from that client, so the daemon must produce the same shapes.
-const CAPABILITIES: [&str; 14] = [
+/// Hello capabilities of the Flutter client plus extensions handled by the native UI.
+/// Shared consumers are ported from that client and keep the same message shapes.
+const CAPABILITIES: [&str; 15] = [
     "hello_rejection",
     "owned_subscriptions",
     "selective_agent_timeline",
@@ -59,6 +59,7 @@ const CAPABILITIES: [&str; 14] = [
     "timeline_notifications",
     "workspace_setup_observation",
     "checkout_observation",
+    "provider_setup_ui_v2",
 ];
 
 pub(crate) const CLIENT_TYPE: &str = "mobile";
