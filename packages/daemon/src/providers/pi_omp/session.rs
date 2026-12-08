@@ -45,6 +45,7 @@ struct State {
     features: Arc<[Value]>,
     account: Option<(String, Value)>,
     account_command_available: bool,
+    catalog_command_available: bool,
     models: Option<Vec<Value>>,
     auto_retry: Option<bool>,
     refresh_after_prompt: bool,
@@ -95,6 +96,7 @@ struct Inner {
     state: Mutex<State>,
     runtime: Mutex<Option<Arc<Transport>>>,
     assets: Mutex<Option<launch::Assets>>,
+    catalog_command: Option<String>,
     host_tools: Mutex<Option<Arc<Router>>>,
     sink: EventSink,
     /// Live rows of a child whose in-stream replay is being decided.
@@ -978,7 +980,7 @@ impl Inner {
             )
         };
         config["modeId"] = json!(mode);
-        let command = launch::command(
+        let mut command = launch::command(
             &self.spec,
             &config,
             &self.context,
@@ -987,6 +989,9 @@ impl Inner {
             self.assets.lock().unwrap().as_ref(),
         )?;
         self.probe_runtime_version(&command);
+        if let Some(name) = &self.catalog_command {
+            command.env.insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
+        }
         let (next, mut receiver) = Transport::spawn(
             command,
             launch::timeout(&self.spec, &config),
@@ -1068,6 +1073,7 @@ impl Inner {
             data.native = state;
             data.account = None;
             data.account_command_available = false;
+            data.catalog_command_available = false;
             data.auto_retry = None;
             data.refresh_after_prompt = false;
             data.shown_queue = None;
@@ -1510,6 +1516,8 @@ impl Session {
             .map(|env| launch::command_prefix(&spec, env))
             .unwrap_or_default();
         let usage_env = json!(usage_env);
+        let catalog_command = (!history_only && omp && spec.options["catalogDiscovery"] == "manual")
+            .then(|| format!("paseo-catalog-{}", uuid::Uuid::new_v4().simple()));
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 config: config.clone(),
@@ -1525,6 +1533,7 @@ impl Session {
                 features: Arc::from([]),
                 account: None,
                 account_command_available: false,
+                catalog_command_available: false,
                 models: None,
                 auto_retry: None,
                 refresh_after_prompt: false,
@@ -1550,6 +1559,7 @@ impl Session {
             context,
             runtime: Mutex::new(None),
             assets: Mutex::new(assets),
+            catalog_command,
             host_tools: Mutex::new(None),
             sink,
             holds: Default::default(),
@@ -1568,8 +1578,11 @@ impl Session {
             usage_env,
             usage_command,
         });
-        if let Some(command) = launch_command {
+        if let Some(mut command) = launch_command {
             inner.probe_runtime_version(&command);
+            if let Some(name) = &inner.catalog_command {
+                command.env.insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
+            }
             let (runtime, receiver) = Transport::spawn(
                 command,
                 launch::timeout(&inner.spec, &config),
@@ -2423,11 +2436,25 @@ impl AgentSession for Session {
             .filter(|(p, i)| !p.is_empty() && !i.is_empty())
             .ok_or_else(|| anyhow!("Model id must include a provider: {model}"))?;
         let _gate = self.inner.lock_operation().await?;
-        let result = self
-            .inner
-            .runtime()?
-            .request(json!({"type":"set_model","provider":provider,"modelId":id}))
-            .await?;
+        let runtime = self.inner.runtime()?;
+        let command = || json!({"type":"set_model","provider":provider,"modelId":id});
+        let result = match runtime.request(command()).await {
+            Err(error)
+                if self.inner.spec.family == "omp"
+                    && error.downcast_ref::<CommandError>().is_some_and(|error| {
+                        error.0.strip_prefix("Model not found: ")
+                            .and_then(|selector| selector.split_once('/'))
+                            == Some((provider, id))
+                    }) =>
+            {
+                // This exact rejection happens before native selection, so a retry is safe.
+                if !self.inner.sync_manual_model_catalog(provider, id).await {
+                    return Err(error);
+                }
+                runtime.request(command()).await?
+            }
+            result => result?,
+        };
         if self.inner.spec.family == "omp" {
             self.inner.refresh_control_state().await?;
         } else {

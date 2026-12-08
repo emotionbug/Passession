@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
+const MODEL_SWITCH_FIXTURE: &str = "--paseo-model-switch-fixture";
 
 #[test]
 #[ignore = "subprocess protocol fixture"]
@@ -39,9 +40,13 @@ fn fake_native_omp() {
                 .map(str::to_owned)
         })
         .filter(|_| std::env::var_os("PASEO_FAKE_OMP_NO_ACCOUNTS").is_none());
+    let model_switch = args.lines().any(|arg| arg == MODEL_SWITCH_FIXTURE);
+    let catalog_bridge = model_switch.then(|| std::env::var(launch::CATALOG_COMMAND_ENV).unwrap());
+    let mut cached_model_loaded = false;
+    let mut absent_model_requests = 0;
     let mut native_id = "source";
     let mut file = root.join("source.jsonl");
-    let mut provider = "kiro";
+    let mut provider = if model_switch { "kiro-http" } else { "kiro" };
     let mut level = "low";
     let mut fast = false;
     let removed_model = secondary && root.join("kiro-removed").is_file();
@@ -107,6 +112,9 @@ fn fake_native_omp() {
         if let Some(bridge) = &bridge {
             commands.push(json!({"name":bridge,"source":"extension"}));
         }
+        if let Some(catalog_bridge) = &catalog_bridge {
+            commands.push(json!({"name":catalog_bridge,"source":"extension"}));
+        }
         commands
     };
     println!("{}", json!({"type":"ready"}));
@@ -161,6 +169,9 @@ fn fake_native_omp() {
                 if native_id == "imported-fork" {
                     models.push(json!({"provider":"kiro","id":"one","name":"Inherited"}));
                 }
+                if model_switch && provider != "kiro-existing-team" {
+                    models.push(json!({"provider":"kiro-existing-team","id":"one","name":"Existing pin"}));
+                }
                 if models_changed {
                     models.push(
                         json!({"provider":"kiro-work-team","id":"two","name":"Pinned model"}),
@@ -190,6 +201,29 @@ fn fake_native_omp() {
                 assert_eq!(q["modelId"], "one");
                 provider = "kiro";
                 respond(&q, Value::Null);
+            }
+            "set_model" if model_switch => {
+                assert_eq!(q["modelId"], "one");
+                match q["provider"].as_str().unwrap() {
+                    "kiro-existing-team" => provider = "kiro-existing-team",
+                    "kiro-work-team" if cached_model_loaded => provider = "kiro-work-team",
+                    "kiro-work-team" => {
+                        error(&q, "Model not found: kiro-work-team/one");
+                        continue;
+                    }
+                    "kiro-absent-team" => {
+                        absent_model_requests += 1;
+                        assert_eq!(absent_model_requests, 1, "unsupported refresh must not retry");
+                        error(&q, "Model not found: kiro-absent-team/one");
+                        continue;
+                    }
+                    "kiro-denied-team" => {
+                        error(&q, "No API key for kiro-denied-team/one");
+                        continue;
+                    }
+                    _ => panic!("unexpected model switch: {q}"),
+                }
+                respond(&q, json!({"provider":provider,"id":"one"}));
             }
             "set_fast_mode" if native_id == "imported-fork" => {
                 assert_eq!(q["enabled"], true);
@@ -314,7 +348,22 @@ fn fake_native_omp() {
             "prompt" => {
                 let (name, args) = slash(q["message"].as_str().unwrap()).unwrap();
                 respond(&q, Value::Null);
-                if bridge.as_deref() == Some(name) {
+                if catalog_bridge.as_deref() == Some(name) {
+                    let payload: Value =
+                        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
+                    assert_eq!(payload["modelId"], "one");
+                    let refreshed = match payload["provider"].as_str().unwrap() {
+                        "kiro-work-team" => {
+                            assert!(!cached_model_loaded);
+                            cached_model_loaded = root.join("named-account-cache").is_file();
+                            cached_model_loaded
+                        }
+                        "kiro-absent-team" => false,
+                        _ => panic!("unexpected catalog refresh: {payload}"),
+                    };
+                    let result = json!({"requestId":payload["requestId"],"result":{"refreshed":refreshed}});
+                    println!("{}", notice("catalog", format!("PASEO_COMMAND_RESULT {result}")));
+                } else if bridge.as_deref() == Some(name) {
                     let payload: Value =
                         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
                     assert_eq!(payload["provider"], provider);
@@ -539,6 +588,9 @@ async fn open_fixture_with_args(
     let mut spec = fixture_provider_spec(root.path());
     spec.command
         .extend(args.iter().map(|arg| (*arg).to_owned()));
+    if args.contains(&MODEL_SWITCH_FIXTURE) {
+        spec.options["catalogDiscovery"] = json!("manual");
+    }
     if hide_accounts {
         spec.env
             .insert("PASEO_FAKE_OMP_NO_ACCOUNTS".into(), "1".into());
@@ -1078,6 +1130,40 @@ async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_e
     let edit = until(&mut events, |e| e["item"]["type"] == "todo").await;
     assert_eq!(edit["item"]["items"][0]["text"], "verify redacted login");
     assert_eq!(edit["item"]["items"][0]["status"], "pending");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
+    let (root, session, mut events) = open_fixture_with_args(
+        false,
+        &[MODEL_SWITCH_FIXTURE, "--trusted-extension", "fake-kiro-entry"],
+    )
+    .await;
+    assert!(session.inner.assets.lock().unwrap().is_none());
+    let catalog_command = session.inner.catalog_command.as_deref().unwrap();
+    assert!(session.list_commands().await.unwrap().iter().all(|command| command["name"] != catalog_command));
+    assert!(identity_block(catalog_command, "").is_some());
+
+    session.set_model(Some("kiro-existing-team/one")).await.unwrap();
+    until(&mut events, |e| e["model"] == "kiro-existing-team/one").await;
+    tokio::fs::write(root.path().join("named-account-cache"), "")
+        .await
+        .unwrap();
+    session.set_model(Some("kiro-work-team/one")).await.unwrap();
+    let switched = until(&mut events, |e| e["model"] == "kiro-work-team/one").await;
+    assert_eq!(switched["runtimeInfo"]["sessionId"], "source");
+    for (model, error) in [
+        ("kiro-absent-team/one", "Model not found: kiro-absent-team/one"),
+        ("kiro-denied-team/one", "No API key for kiro-denied-team/one"),
+    ] {
+        assert_eq!(
+            session.set_model(Some(model)).await.unwrap_err().to_string(),
+            error,
+        );
+    }
+    assert_eq!(session.native_id().as_deref(), Some("source"));
+    assert_eq!(session.runtime_info().await.unwrap()["model"], "kiro-work-team/one");
     session.close().await.unwrap();
 }
 

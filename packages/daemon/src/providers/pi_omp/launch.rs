@@ -17,6 +17,8 @@ use std::{
 /// instance. The MCP integration depends on which extension provides `mcp`.
 pub type CommandProbes = Memo<Arc<[Value]>>;
 
+pub(super) const CATALOG_COMMAND_ENV: &str = "PASEO_OMP_CATALOG_COMMAND";
+
 pub struct Assets {
     pub directory: tempfile::TempDir,
     pub mcp: bool,
@@ -42,6 +44,7 @@ fn provider_env(
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",
+        CATALOG_COMMAND_ENV,
     ] {
         env.remove(key);
     }

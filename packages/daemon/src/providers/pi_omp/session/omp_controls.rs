@@ -81,7 +81,7 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
                 "Use /session info or the Account picker. Replacing or deleting the native OMP session here is unsafe.",
             )
         }
-        name if name.starts_with("paseo-account-") => {
+        name if name.starts_with("paseo-account-") || name.starts_with("paseo-catalog-") => {
             Some("This is an internal Passession command.")
         }
         _ => None,
@@ -148,16 +148,22 @@ impl Inner {
     pub(super) fn record_omp_commands(&self, commands: &[Value]) {
         let account_command = self.account_command();
         let mut state = self.state.lock().unwrap();
-        state.account_command_available = account_command.as_ref().is_some_and(|name| {
-            commands
-                .iter()
-                .any(|c| c["source"] == "extension" && c["name"] == name.as_str())
-        });
+        let advertised = |name: Option<&str>| {
+            name.is_some_and(|name| {
+                commands
+                    .iter()
+                    .any(|c| c["source"] == "extension" && c["name"] == name)
+            })
+        };
+        state.account_command_available = advertised(account_command.as_deref());
+        state.catalog_command_available = advertised(self.catalog_command.as_deref());
         state.commands = Some(catalog::commands(commands, true));
     }
 
     pub(super) async fn discover_account_bridge(&self) {
-        if self.state.lock().unwrap().native["model"]["provider"].is_null() {
+        if self.catalog_command.is_none()
+            && self.state.lock().unwrap().native["model"]["provider"].is_null()
+        {
             return;
         }
         let result = async {
@@ -252,6 +258,29 @@ impl Inner {
             );
         }
         self.refresh_account(Some(value)).await
+    }
+
+    // Called under the operation gate. A probe can see rows written by another process;
+    // only an opted-in extension can import them into this running OMP catalog.
+    pub(super) async fn sync_manual_model_catalog(&self, provider: &str, model_id: &str) -> bool {
+        let Some(command) = self.catalog_command.as_deref() else {
+            return false;
+        };
+        if !self.state.lock().unwrap().catalog_command_available {
+            return false;
+        }
+        let Ok(native) = self.refresh().await else {
+            return false;
+        };
+        if self.require_idle(&native, "refreshing models").is_err() {
+            return false;
+        }
+        self.extension(
+            command,
+            json!({"provider":provider,"modelId":model_id}),
+        )
+        .await
+        .is_ok_and(|reply| reply["result"]["refreshed"] == true)
     }
 
     pub(super) async fn refresh_control_state(&self) -> Result<Value> {
