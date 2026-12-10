@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- After a desktop app update on Windows, the restarted Passession window appears. It had kept running with no window.
+- Installing a full Passession package over an app that has been updated in place starts the installed version. Before, it showed **Passession component recovery required** with "Bootstrap reference differs from installed inventory".
+
 ## 0.13.62 - 2026-12-11
 
 ### Fixed

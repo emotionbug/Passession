@@ -216,8 +216,12 @@ func replaceFile(source, destination string) error {
 // MoveFileEx WRITE_THROUGH and File.Sync provide Windows durability; opening
 // directories for FlushFileBuffers is not supported on all target filesystems.
 func syncDirectory(path string) error { return nil }
+
+// detach starts the relaunched GUI. HideWindow would pass SW_HIDE in
+// STARTUPINFO, which Windows applies to the app's first ShowWindow call, so the
+// updated app would run with no visible window.
 func detach(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x8 | 0x200}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x8 | 0x200}
 }
 func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}

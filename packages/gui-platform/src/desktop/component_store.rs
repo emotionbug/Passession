@@ -320,7 +320,19 @@ impl Store {
             });
         }
         private(&self.directory)?;
-        let selection: Selection = read_json(&path, true)?;
+        let mut selection = self.read_selection()?;
+        if self.base_replaced(&selection)
+            && let Some(adopted) = self.adopt_installed_base()?
+        {
+            selection = adopted;
+        }
+        self.validate_map(&selection.active)?;
+        // Orphan trials are ignored before touching their possibly interrupted
+        // objects. Corrupt active state is never permission to run stale base.
+        Ok(selection)
+    }
+    fn read_selection(&self) -> Result<Selection> {
+        let selection: Selection = read_json(&self.directory.join("selection.json"), true)?;
         ensure!(
             selection.schema_version == 1
                 && selection.installation_id == self.installation_id
@@ -328,10 +340,72 @@ impl Store {
                 && selection.target == self.target,
             "Component selection installation binding mismatch"
         );
-        self.validate_map(&selection.active)?;
-        // Orphan trials are ignored before touching their possibly interrupted
-        // objects. Corrupt active state is never permission to run stale base.
         Ok(selection)
+    }
+    /// Whether the selection names a base component that the installed manifest
+    /// no longer lists, as after a native installer upgraded the base in place.
+    /// Reads only the manifest; images are verified once adoption is considered.
+    fn base_replaced(&self, selection: &Selection) -> bool {
+        let mut base = selection
+            .active
+            .iter()
+            .filter(|(_, reference)| {
+                reference.root == "base" || reference.root.starts_with("base/")
+            })
+            .peekable();
+        if base.peek().is_none() {
+            return false;
+        }
+        let Ok(manifest) = read_json::<Bootstrap>(&self.base_root.join("components.json"), false)
+        else {
+            return false;
+        };
+        base.any(|(id, reference)| {
+            let listed = manifest.roots.get(id).map(|root| {
+                if root == "." {
+                    "base".to_owned()
+                } else {
+                    format!("base/{root}")
+                }
+            });
+            manifest.components.get(id) != Some(&reference.component)
+                || listed.as_deref() != Some(reference.root.as_str())
+        })
+    }
+    /// A native installer replaces the base and leaves this store alone, so base
+    /// references in the selection name files that are gone. When the installed
+    /// package verifies as a complete set, it becomes the next generation. A base
+    /// that fails its own manifest still fails closed, and a helper holding the
+    /// store lease keeps ownership of the selection.
+    fn adopt_installed_base(&self) -> Result<Option<Selection>> {
+        let Ok(installed) = self.bootstrap() else {
+            return Ok(None);
+        };
+        let lease = open_private(&self.directory.join("lease"), false)?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let current = self.read_selection()?;
+        if !self.base_replaced(&current) {
+            return Ok(Some(current));
+        }
+        let adopted = Selection {
+            schema_version: 1,
+            installation_id: self.installation_id.clone(),
+            base_root: self.base_root.clone(),
+            target: self.target.clone(),
+            generation: current
+                .generation
+                .checked_add(1)
+                .context("Component selection generation overflow")?,
+            active: installed,
+            previous: None,
+            trial: None,
+        };
+        atomic_sync(&self.directory.join("selection.json"), &adopted)?;
+        Ok(Some(adopted))
     }
     pub fn runnable(&self, selection: &Selection) -> Result<Installed> {
         if let Some(trial) = &selection.trial
@@ -1170,6 +1244,11 @@ fn create_private(path: &Path) -> Result<()> {
 }
 fn atomic_sync(path: &Path, value: &impl Serialize) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    // An elevated process would otherwise make Administrators the owner, and
+    // the store then refuses its own file as not private to this user.
+    #[cfg(windows)]
+    let mut file = paseo_client::windows_security::create_private_file(&temporary)?;
+    #[cfg(not(windows))]
     let mut file = open_private(&temporary, true)?;
     serde_json::to_writer(&mut file, value)?;
     file.flush()?;
@@ -1432,6 +1511,36 @@ mod selection_tests {
         atomic_sync(&store.directory.join("selection.json"), &selection).unwrap();
         std::fs::write(store.base_root.join("daemon"), b"corrupt").unwrap();
         assert!(store.selection().is_err());
+    }
+    #[test]
+    fn installed_package_replacing_the_base_becomes_the_next_generation() {
+        let (_temp, store) = fixture();
+        let selection = store.selection().unwrap();
+        atomic_sync(&store.directory.join("selection.json"), &selection).unwrap();
+        atomic_sync(
+            &store.directory.join("established"),
+            &serde_json::json!({"schemaVersion":1,"installationId":store.installation_id}),
+        )
+        .unwrap();
+        let manifest_path = store.base_root.join("components.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        let installed = format!("{:x}", Sha256::digest(b"upgraded app"));
+        manifest["components"]["app"]["executableSha256"] = serde_json::json!(installed);
+        atomic_sync(&manifest_path, &manifest).unwrap();
+        // A manifest the installed images do not match is not a package to adopt.
+        assert!(store.selection().is_err());
+        std::fs::write(store.base_root.join("app"), b"upgraded app").unwrap();
+        let adopted = store.selection().unwrap();
+        assert_eq!(adopted.generation, 1);
+        assert!(adopted.trial.is_none());
+        assert_eq!(
+            adopted.active[&ComponentId::App]
+                .component
+                .executable_sha256,
+            installed
+        );
+        assert_eq!(store.selection().unwrap().generation, 1);
     }
     #[test]
     fn unsafe_selected_root_cannot_choose_arbitrary_executable() {
