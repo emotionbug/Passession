@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.61 - 2026-12-11
+
 ### Changed
 
 - Remote terminal operations and one-shot commands from a connected daemon now run without a confirmation on the destination. A daemon link still needs workspace access. `paseo terminal review` is removed.

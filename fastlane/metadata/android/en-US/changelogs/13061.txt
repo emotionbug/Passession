@@ -1,0 +1,4 @@
+- Remote terminal commands from a connected daemon run without a confirmation on the destination.
+- Selecting a connected daemon by its registration ID works again.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.61
