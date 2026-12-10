@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `paseo --host <registration ID>` and SDK clients that select a connected daemon by its registration or server ID reach it through the local daemon again. They had failed with "Unknown registration".
+
 ## 0.13.60 - 2026-12-11
 
 ### Added

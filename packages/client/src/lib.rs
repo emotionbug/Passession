@@ -575,7 +575,7 @@ impl DaemonClient {
         let result=async {
             local.require_feature("hostMultiplexing","Update the host to use connected hosts.")?;
             let hosts=local.request(json!({"type":"hosts.list.request"}),"hosts.list.response",options.timeout).await?;
-            let row=hosts["hosts"].as_array().and_then(|rows|rows.iter().find(|r|r["registrationId"]==host || r["serverId"]==host)).ok_or_else(||ClientError::new("host_unknown",format!("Unknown registration {host}")))?;
+            let row=hosts["directory"]["hosts"].as_array().and_then(|rows|rows.iter().find(|r|r["registrationId"]==host || r["serverId"]==host)).ok_or_else(||ClientError::new("host_unknown",format!("Unknown registration {host}")))?;
             ensure!(row["enabled"]==true,"Host registration is disabled");
             let server_id=row["serverId"].as_str().ok_or_else(||anyhow!("Host has not established its identity"))?;
             let mut events=local.subscribe();
