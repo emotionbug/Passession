@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.13.58 - 2026-12-10
+
 ### Fixed
 
 - If Pi or OMP exits partway through a reply, Passession now reports the process exit status when available, including Windows exception codes. It does not replay the interrupted request.
+- Provider sign-in now shows ordinary fields such as an account name, SSO portal URL and issuer region while keeping secret fields masked. It distinguishes sign-in failures from a saved login with no profiles or models.
+- An open OMP session can refresh its model list when an account model has just become available.
 
 ## 0.13.57 - 2026-12-03
 

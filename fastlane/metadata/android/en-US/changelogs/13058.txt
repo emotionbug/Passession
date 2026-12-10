@@ -1,0 +1,6 @@
+Fixed
+- If Pi or OMP stops mid-reply, Passession reports its exit status when available. It does not resend the request.
+- Provider sign-in keeps secrets masked and distinguishes login failure from a saved login without models.
+- Open OMP sessions can refresh newly available account models.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.58
