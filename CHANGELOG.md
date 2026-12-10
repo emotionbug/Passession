@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- If Pi or OMP exits partway through a reply, Passession now reports the process exit status when available, including Windows exception codes. It does not replay the interrupted request.
+
 ## 0.13.57 - 2026-12-03
 
 **macOS upgrade:** If you're upgrading from 0.13.56 or an earlier build that shipped Tailnet as a separate library, quit Passession, extract the **entire macOS ZIP into a new directory**, and open `Passession.app` from there. The old updater cannot install this change. Keep your Tailscale state and Keychain entry. Subsequent updates can use the app updater again.
