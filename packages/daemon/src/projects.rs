@@ -184,6 +184,12 @@ impl ProjectService {
     pub async fn list_workspaces(&self) -> Result<Vec<Value>> {
         Ok(self.storage().await?.list_workspaces().await)
     }
+    pub(crate) async fn subscribe_checkout_changes(&self) -> Result<tokio::sync::watch::Receiver<()>> {
+        Ok(self.storage().await?.subscribe_checkout_changes())
+    }
+    pub(crate) async fn active_checkout_paths(&self) -> Result<std::collections::HashSet<PathBuf>> {
+        Ok(self.storage().await?.active_checkout_paths().await)
+    }
     pub async fn list_projects(&self) -> Result<Vec<Value>> {
         Ok(self.storage().await?.list_projects().await)
     }
@@ -674,6 +680,7 @@ impl ProjectService {
         }
     }
     async fn publish_project(&self, project: &Value) -> Result<()> {
+        self.directory_state.invalidate();
         let app = self.app()?;
         self.sync_project_watches().await?;
         let mut project = project.clone();
@@ -687,6 +694,7 @@ impl ProjectService {
             .await
     }
     pub async fn publish_workspace(&self, id: &str) -> Result<()> {
+        self.directory_state.invalidate();
         // Runtime directory subscriptions obtain their status from the same composed snapshot.
         let app = self.app()?;
         let workspace = self.workspace(id).await?;

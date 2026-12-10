@@ -12,6 +12,22 @@ fn interleaved() -> Timeline {
     timeline.append(tool("completed"), &options());
     timeline
 }
+
+#[test]
+fn tool_text_truncation_preserves_utf16_boundaries() {
+    for (text, limit, expected) in [
+        ("abcd", 4, "abcd"),
+        ("ééé", 3, "ééé"),
+        ("😀😀", 4, "😀😀"),
+        ("abc😀 x", 5, "abc…"),
+        ("abcdef", 4, "abc…"),
+    ] {
+        let mut item = json!({"output":text});
+        truncate_field(&mut item, "output", limit, "…");
+        assert_eq!(item["output"], expected);
+    }
+}
+
 #[test]
 fn noncontiguous_tool_ranges_do_not_skip_after_pages() {
     let timeline = interleaved();

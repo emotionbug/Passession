@@ -55,12 +55,27 @@ pub(super) fn command_prefix(spec: &ProviderSpec, env: &BTreeMap<String, String>
     if !spec.command.is_empty() {
         return spec.command.clone();
     }
+    vec![default_program(spec, env).to_owned()]
+}
+
+fn default_program<'a>(spec: &'a ProviderSpec, env: &'a BTreeMap<String, String>) -> &'a str {
     let omp = spec.family == "omp";
-    let program = env
-        .get(if omp { "OMP_COMMAND" } else { "PI_COMMAND" })
+    env.get(if omp { "OMP_COMMAND" } else { "PI_COMMAND" })
         .or_else(|| (!omp).then(|| env.get("PI_ACP_PI_COMMAND")).flatten())
-        .unwrap_or(&spec.family);
-    vec![program.clone()]
+        .unwrap_or(&spec.family)
+}
+
+pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSpec {
+    let env = provider_env(spec, None);
+    let program = spec.command.first().map(String::as_str)
+        .unwrap_or_else(|| default_program(spec, &env));
+    CommandSpec {
+        program: program.to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        env,
+        clear_env: true,
+    }
 }
 
 /// Whether the session may load Passession's OMP extension (the Account picker's bridge).
@@ -74,6 +89,27 @@ pub(super) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
             "--trusted-extension" | "--no-extensions" | "--no-ui" | "--no-tools"
         )
     })
+}
+
+/// OMP treats `--session-id` as a one-shot selector. It can open a session on
+/// startup, but cannot be combined with `--session` when reopening by file.
+pub(super) fn strip_omp_session_id(args: &mut Vec<String>) {
+    let mut literal = false;
+    let mut take_value = false;
+    args.retain(|arg| {
+        if literal || arg == "--" {
+            literal = true;
+            return true;
+        }
+        if std::mem::take(&mut take_value) && !arg.starts_with('-') {
+            return false;
+        }
+        if arg == "--session-id" {
+            take_value = true;
+            return false;
+        }
+        !arg.starts_with("--session-id=")
+    });
 }
 
 /// `--version` for the command behind `launch`, with the configured command's own arguments.
@@ -127,8 +163,13 @@ pub fn command(
     let env = external_env(spec, context);
     let omp = spec.family == "omp";
     let mut argv = command_prefix(spec, &env);
+    let program = argv.remove(0);
+    if omp && (session.is_some() || config["internal"] == true || config["persistSession"] == false)
+    {
+        strip_omp_session_id(&mut argv);
+    }
     if resume_model.is_some()
-        && argv.iter().skip(1).any(|arg| {
+        && argv.iter().any(|arg| {
             matches!(
                 arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
                 "--fork" | "--no-session"
@@ -205,7 +246,6 @@ pub fn command(
                 .into_owned(),
         ]);
     }
-    let program = argv.remove(0);
     Ok(CommandSpec {
         program,
         args: argv,
@@ -316,6 +356,11 @@ pub(in crate::providers) fn validate_catalog_options(options: &Value) -> Result<
     if let Some(value) = options.get("setupCommand") {
         helper_argv("setupCommand", value)?;
     }
+    if let Some(mode) = options.get("toolUpdate")
+        && !matches!(mode.as_str(), Some("self" | "off"))
+    {
+        bail!("toolUpdate must be 'self' or 'off'");
+    }
     Ok(())
 }
 
@@ -392,7 +437,8 @@ pub fn validate_options(family: &str, options: &Value) -> Result<()> {
                     bail!("sessionDir must be nonempty");
                 }
             }
-            "catalogDiscovery" | "catalogRefreshCommand" | "setupCommand" if family == "omp" => {}
+            "catalogDiscovery" | "catalogRefreshCommand" | "setupCommand" | "toolUpdate"
+                if family == "omp" => {}
             "smolModel" | "slowModel" | "planModel" if family == "omp" => {
                 if value.as_str().is_none_or(|v| v.is_empty()) {
                     bail!("{key} must be nonempty");
@@ -714,6 +760,81 @@ mod tests {
             pi.args,
             ["--mode", "rpc", "--session", path].map(str::to_owned),
         );
+    }
+
+    #[test]
+    fn omp_session_id_selector_is_not_reused_to_reopen_a_saved_session() {
+        let uuid = "019a9796-217f-7000-8000-ac4deb3aae4d";
+        let mut spec = ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: vec![],
+            env: BTreeMap::new(),
+            options: Value::Null,
+            defaults: Value::Null,
+            runtime_settings: Value::Null,
+            configured_models: vec![],
+        };
+        let context = super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        let config = json!({"cwd":".","modeId":"ask"});
+        let path = "workspace sessions/saved.jsonl";
+        for selector in [
+            vec![format!("--session-id={uuid}")],
+            vec!["--session-id".into(), uuid.into()],
+        ] {
+            spec.command = ["omp", "--profile", "work", "--offline"]
+                .map(str::to_owned)
+                .to_vec();
+            spec.command.extend(selector.iter().cloned());
+            let fresh = command(&spec, &config, &context, None, None, None).unwrap();
+            assert_eq!(&fresh.args[3..3 + selector.len()], selector.as_slice());
+
+            let resumed = command(&spec, &config, &context, Some(path), None, None).unwrap();
+            assert_eq!(resumed.program, "omp");
+            assert_eq!(
+                resumed.args,
+                [
+                    "--profile",
+                    "work",
+                    "--offline",
+                    "--mode",
+                    "rpc-ui",
+                    "--approval-mode",
+                    "always-ask",
+                    "--session",
+                    path,
+                ],
+            );
+
+            let internal = command(
+                &spec,
+                &json!({"cwd":".","internal":true}),
+                &context,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(internal.args.iter().all(|arg| !selector.contains(arg)));
+            assert_eq!(
+                internal.args.last().map(String::as_str),
+                Some("--no-session")
+            );
+        }
+    }
+
+    #[test]
+    fn omp_session_id_stripping_preserves_arguments_after_the_separator() {
+        let mut args = [
+            "--session-id=019a9796-217f-7000-8000-ac4deb3aae4d",
+            "--",
+            "--session-id",
+            "literal",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        super::strip_omp_session_id(&mut args);
+        assert_eq!(args, ["--", "--session-id", "literal"]);
     }
 
     fn launch(cwd: &Path, agent: &str, agent_dir: &Path) -> CommandSpec {

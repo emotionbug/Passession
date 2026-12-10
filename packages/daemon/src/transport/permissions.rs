@@ -26,6 +26,12 @@ pub fn allows_inbound(message: &Value, allows: impl Fn(&str) -> bool) -> bool {
         })
 }
 
+// This request reports denial in its own reply shape. The broker still checks
+// daemon.manage and source ownership before looking up the provider or acting.
+pub(super) fn dispatches_inbound(message: &Value, allows: impl Fn(&str) -> bool) -> bool {
+    message["type"] == "provider_update_request" || allows_inbound(message, allows)
+}
+
 pub fn allows_outbound(message: &Value, allows: impl Fn(&str) -> bool) -> bool {
     if message["type"] == "status"
         && matches!(
@@ -34,6 +40,12 @@ pub fn allows_outbound(message: &Value, allows: impl Fn(&str) -> bool) -> bool {
         )
     {
         return allows("workspace.write") || allows("hub.execute");
+    }
+    if message["type"] == "provider_update_response"
+        && message["payload"].get("update") == Some(&Value::Null)
+        && message["payload"]["error"]["code"] == "permission_denied"
+    {
+        return true;
     }
     message
         .get("type")
@@ -257,7 +269,7 @@ pub fn inbound(operation: &str) -> Option<&'static [&'static str]> {
         "get_providers_snapshot_request" | "refresh_providers_snapshot_request" => {
             Some(&["daemon.read", "hub.execute"])
         }
-        "provider_setup_request" => Some(&["daemon.manage"]),
+        "provider_setup_request" | "provider_update_request" => Some(&["daemon.manage"]),
         "hub.execution.agent.create.request"
         | "hub.execution.agent.validate.request"
         | "hub.execution.control.request" => Some(&["hub.execute"]),
@@ -500,7 +512,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         "get_providers_snapshot_response"
         | "providers_snapshot_update"
         | "refresh_providers_snapshot_response" => Some(&["daemon.read", "hub.execute"]),
-        "provider_setup_response" => Some(&["daemon.manage"]),
+        "provider_setup_response" | "provider_update_response" => Some(&["daemon.manage"]),
         "hub.execution.agent.create.response"
         | "hub.execution.agent.stream"
         | "hub.execution.agent.update"

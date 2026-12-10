@@ -12368,6 +12368,9 @@
                   "if": { "properties": { "status": { "const": "server_info" } } },
                   "then": {
                     "properties": {
+                      "features": {
+                        "properties": { "providerUpdates": { "const": true } }
+                      },
                       "os": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" }
                     }
                   },
@@ -63180,6 +63183,7 @@
                           "provider": {
                             "type": "string"
                           },
+                          "updateSupported": { "const": true },
                           "status": {
                             "type": "string",
                             "enum": [
@@ -63347,6 +63351,7 @@
                               "provider": {
                                 "type": "string"
                               },
+                              "updateSupported": { "const": true },
                               "status": {
                                 "type": "string",
                                 "enum": [
@@ -63582,6 +63587,7 @@
                           "provider": {
                             "type": "string"
                           },
+                          "updateSupported": { "const": true },
                           "status": {
                             "type": "string",
                             "enum": [
@@ -63749,6 +63755,7 @@
                               "provider": {
                                 "type": "string"
                               },
+                              "updateSupported": { "const": true },
                               "status": {
                                 "type": "string",
                                 "enum": [
@@ -63952,6 +63959,50 @@
                 "type",
                 "payload"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": { "const": "provider_update_response" },
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "update": {
+                      "type": ["object", "null"],
+                      "properties": {
+                        "state": { "enum": ["unknown", "checking", "current", "available", "updating", "updated", "failed", "external"] },
+                        "installedVersion": { "type": ["string", "null"] },
+                        "latestVersion": { "type": ["string", "null"] },
+                        "checkedAt": { "type": ["string", "null"], "format": "date-time" },
+                        "activeSessions": { "type": "integer", "minimum": 0 },
+                        "detail": { "type": ["string", "null"] },
+                        "log": { "type": "array", "maxItems": 40, "items": { "type": "string", "maxLength": 200 } }
+                      },
+                      "required": ["state", "installedVersion", "latestVersion", "checkedAt", "activeSessions", "detail", "log"],
+                      "additionalProperties": false
+                    },
+                    "error": {
+                      "type": ["object", "null"],
+                      "properties": {
+                        "code": { "enum": ["permission_denied", "unsupported", "busy", "invalid_request"] },
+                        "message": { "type": "string" }
+                      },
+                      "required": ["code", "message"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["requestId", "provider", "update", "error"],
+                  "oneOf": [
+                    { "properties": { "update": { "type": "object" }, "error": { "type": "null" } } },
+                    { "properties": { "update": { "type": "null" }, "error": { "type": "object" } } }
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["type", "payload"],
+              "additionalProperties": false
             },
             {
               "type": "object",

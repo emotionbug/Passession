@@ -211,7 +211,7 @@ impl Transport {
         // Cancellation means "stop the process", never "discard its output": the
         // reader drains stdout to EOF and the event queue delivers every accepted
         // frame, then the waiter's terminal process_exit.
-        let (events, receiver) = super::event_queue::channel(&transport);
+        let (events, receiver) = super::event_queue::channel(Arc::downgrade(&transport));
         let reader = transport.clone();
         let exit_events = events.clone();
         let stop_reading = CancellationToken::new();

@@ -3700,6 +3700,7 @@ dependencies = [
  "jsonschema",
  "ksni",
  "libc",
+ "memchr",
  "mime_guess",
  "nix",
  "node-semver",

@@ -141,10 +141,23 @@ fn start_local_daemon(s: &mut Settings, env: &mut Env) {
     });
 }
 
-/// The local daemon's card and, under it, who may connect to it. `local` is its host entry
-/// when the app is connected to it.
+/// The local daemon's card and, under it, who may connect to it (the page shown while the
+/// app has no local host). `local` is its host entry when the app is connected to it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
+    draw_local_daemon_card(ui, s, local);
+    draw_direct_access(ui, s, local);
+}
+
+/// Whether other devices may connect to the local daemon directly, and its password.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn draw_direct_access(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
+    direct_access::draw(ui, s, local);
+}
+
+/// Whether the local daemon runs, who starts it and where its log is.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn draw_local_daemon_card(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
     let state = &s.local_daemon;
     let has_local_host = local.is_some();
     ui.section_title(&t("desktop.daemon.title"), None, None);
@@ -246,7 +259,6 @@ pub fn draw_local_daemon(ui: &mut Ui, s: &Settings, local: Option<&HostView>) {
     );
     ui.card_end();
     ui.gap(24.0);
-    direct_access::draw(ui, s, local);
 }
 
 // ------------------------------------------------------------ notifications

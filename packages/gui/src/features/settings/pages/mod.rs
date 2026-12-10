@@ -6,9 +6,11 @@ pub mod app;
 pub mod appearance;
 pub mod daemon;
 pub mod host;
+pub mod peers;
 pub mod plugins;
 pub mod profiles;
 mod provider_setup;
+pub mod provider_update;
 pub mod providers;
 pub mod shortcuts;
 pub mod system;
@@ -57,14 +59,19 @@ pub fn draw_section(ui: &mut Ui, s: &Settings, v: &View, section: &str) {
             "projects" => {
                 host::draw_projects(ui, s, host);
             }
+            "server" => host::draw_server_page(ui, s, v, host),
             "connections" => host::draw_connections_page(ui, s, v, host),
+            "peers" => peers::draw_page(ui, s, v, host),
             "agents" => daemon::draw_agents(ui, s, v, host),
             "metadata" => profiles::draw_metadata_page(ui, s, host),
             "providers" => providers::draw_providers(ui, s, v, host),
             "usage" => usage::draw_usage(ui, s, v, host),
             "terminals" => daemon::draw_terminals(ui, s, host),
             "plugins" => plugins::draw_plugins(ui, s, host),
-            "version" => host::draw_version_page(ui, s, host),
+            "version" => {
+                host::draw_version_page(ui, s, host);
+                provider_update::draw_section(ui, s, v, host);
+            }
             _ => {}
         }
         return;
@@ -96,17 +103,22 @@ pub fn ensure(s: &mut Settings, env: &mut Env, v: &View) {
             return;
         };
         match host_section {
-            "host" => {
+            // The overview only names how many daemons are linked.
+            "host" => peers::ensure(s, env, &host),
+            "server" => {
                 daemon::ensure_daemon(s, env, &host);
                 #[cfg(not(target_arch = "wasm32"))]
                 if host.local && super::platform::DESKTOP {
                     system::ensure_local_daemon(s, env);
                 }
             }
-            "version" => host::ensure_version_page(s, env, &host),
-            "connections" => {
+            "version" => {
+                host::ensure_version_page(s, env, &host);
                 daemon::ensure_daemon(s, env, &host);
-                daemon::ensure_connected_hosts(s, env, &host);
+                provider_update::ensure(s, env, &host);
+            }
+            "peers" => {
+                peers::ensure(s, env, &host);
                 daemon::ensure_hub(s, env, &host);
             }
             "agents" => {
@@ -152,6 +164,7 @@ pub fn on_status_change(s: &mut Settings, host_id: &str) {
     plugins::reset(s, host_id);
     profiles::reset(s, host_id);
     host::reset_version_check(s, host_id);
+    provider_update::reset(s, host_id);
 }
 
 pub fn sheet_head(s: &Settings, v: &View, sheet: &Sheet) -> SheetHead {
@@ -170,6 +183,7 @@ pub fn sheet_head(s: &Settings, v: &View, sheet: &Sheet) -> SheetHead {
         SheetKind::UsageOptions { .. } => SheetHead::new(super::i18n::t("providerUsage.options")),
         SheetKind::ConfigReload(p) => daemon::config_reload_head(sheet.id, p),
         SheetKind::PluginLogs(p) => plugins::logs_head(sheet.id, p),
+        SheetKind::Peer(p) => peers::head(sheet.id, p),
         #[cfg(not(target_arch = "wasm32"))]
         SheetKind::DaemonPassword(p) => system::password_head(sheet.id, p),
     }
@@ -190,6 +204,7 @@ pub fn sheet_body(ui: &mut Ui, s: &Settings, v: &View, sheet: &Sheet) {
         SheetKind::UsageOptions { host } => usage::options_body(ui, s, v, host),
         SheetKind::ConfigReload(p) => daemon::config_reload_body(ui, p),
         SheetKind::PluginLogs(p) => plugins::logs_body(ui, p),
+        SheetKind::Peer(p) => peers::body(ui, sheet.id, p),
         #[cfg(not(target_arch = "wasm32"))]
         SheetKind::DaemonPassword(p) => system::password_body(ui, sheet.id, p),
     }
@@ -204,6 +219,7 @@ pub fn sheet_busy(sheet: &Sheet) -> bool {
         SheetKind::Skills(p) => p.saving,
         SheetKind::AddModel(p) => p.saving,
         SheetKind::Profile(p) => p.form.submitting,
+        SheetKind::Peer(p) => p.saving(),
         #[cfg(not(target_arch = "wasm32"))]
         SheetKind::DaemonPassword(p) => p.saving(),
         _ => false,

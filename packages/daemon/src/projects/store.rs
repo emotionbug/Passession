@@ -3,13 +3,13 @@ use chrono::{SecondsFormat, Utc};
 use rand::{RngCore, TryRngCore};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 use tokio::{
     fs,
     io::AsyncWriteExt,
-    sync::{Mutex, broadcast},
+    sync::{Mutex, broadcast, watch},
 };
 
 /// Errors whose codes are part of the workspace-label wire contract.
@@ -32,6 +32,7 @@ fn uncertain() -> anyhow::Error {
 pub struct Store {
     root: PathBuf,
     state: Mutex<State>,
+    checkout_changes: watch::Sender<()>,
 }
 struct State {
     projects: Map<String, Value>,
@@ -44,6 +45,14 @@ struct State {
     events: broadcast::Sender<Value>,
 }
 
+fn active_checkout_path(record: &Value) -> Option<&str> {
+    if record["archivedAt"].is_null() {
+        record["cwd"].as_str()
+    } else {
+        None
+    }
+}
+
 impl Store {
     pub async fn load(home: &Path) -> Result<Self> {
         let root = home.join("projects");
@@ -52,6 +61,7 @@ impl Store {
         let (events, _) = broadcast::channel(256);
         let store = Self {
             root,
+            checkout_changes: watch::Sender::new(()),
             state: Mutex::new(State {
                 projects,
                 workspaces,
@@ -85,6 +95,19 @@ impl Store {
             .cloned()
             .collect()
     }
+    pub(super) fn subscribe_checkout_changes(&self) -> watch::Receiver<()> {
+        self.checkout_changes.subscribe()
+    }
+    pub(super) async fn active_checkout_paths(&self) -> HashSet<PathBuf> {
+        self.state
+            .lock()
+            .await
+            .workspaces
+            .values()
+            .filter_map(active_checkout_path)
+            .map(PathBuf::from)
+            .collect()
+    }
     pub async fn get_project(&self, id: &str) -> Option<Value> {
         self.state.lock().await.projects.get(id).cloned()
     }
@@ -105,7 +128,13 @@ impl Store {
         check_workspace_mutation(&state, workspace)?;
         self.persist_change(records(&state, workspace), workspace, &id, Some(&record))
             .await?;
+        let checkout_changed = workspace
+            && records(&state, workspace).get(&id).and_then(active_checkout_path)
+                != active_checkout_path(&record);
         records_mut(&mut state, workspace).insert(id, record);
+        if checkout_changed {
+            self.checkout_changes.send_replace(());
+        }
         Ok(())
     }
     pub async fn update_project<F>(&self, id: &str, updater: F) -> Result<Option<Value>>
@@ -132,7 +161,12 @@ impl Store {
         let next = validate_record(updater(existing)?, workspace)?;
         self.persist_change(records(&state, workspace), workspace, id, Some(&next))
             .await?;
+        let checkout_changed =
+            workspace && active_checkout_path(existing) != active_checkout_path(&next);
         records_mut(&mut state, workspace).insert(id.into(), next.clone());
+        if checkout_changed {
+            self.checkout_changes.send_replace(());
+        }
         Ok(Some(next))
     }
     pub async fn remove_project(&self, id: &str) -> Result<Option<Value>> {
@@ -149,7 +183,11 @@ impl Store {
         }
         self.persist_change(records(&state, workspace), workspace, id, None)
             .await?;
-        Ok(records_mut(&mut state, workspace).shift_remove(id))
+        let removed = records_mut(&mut state, workspace).shift_remove(id);
+        if workspace && removed.as_ref().and_then(active_checkout_path).is_some() {
+            self.checkout_changes.send_replace(());
+        }
+        Ok(removed)
     }
     pub async fn archive_workspace(
         &self,
@@ -1275,6 +1313,41 @@ mod tests {
     fn workspace(id: &str) -> Value {
         create_workspace(json!({"workspaceId":id,"projectId":"prj_test","cwd":"/repo","kind":"local_checkout",
             "displayName":"main","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn checkout_changes_track_only_committed_active_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::load(dir.path()).await?;
+        let mut changes = store.subscribe_checkout_changes();
+
+        store.upsert_project(project("prj_test")).await?;
+        assert!(!changes.has_changed()?);
+        store.upsert_workspace(workspace("wks_test")).await?;
+        assert!(changes.has_changed()?);
+        changes.borrow_and_update();
+        assert_eq!(
+            store.active_checkout_paths().await,
+            HashSet::from([PathBuf::from("/repo")]),
+        );
+
+        store
+            .update_workspace("wks_test", |old| {
+                let mut next = old.clone();
+                next["title"] = json!("renamed");
+                Ok(next)
+            })
+            .await?;
+        assert!(!changes.has_changed()?);
+        store
+            .archive_workspace("wks_test", "2026-02-01T00:00:00.000Z", None)
+            .await?;
+        assert!(changes.has_changed()?);
+        assert!(store.active_checkout_paths().await.is_empty());
+        changes.borrow_and_update();
+        store.remove_workspace("wks_test").await?;
+        assert!(!changes.has_changed()?);
+        Ok(())
     }
     #[tokio::test]
     async fn defaults_archived_identity_and_serialized_updates_survive_reload() -> Result<()> {

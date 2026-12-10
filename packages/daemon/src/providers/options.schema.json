@@ -808,6 +808,9 @@
           "type": "string"
         }
       },
+      "toolUpdate": {
+        "enum": ["self", "off"]
+      },
       "setupCommand": {
         "type": "array",
         "minItems": 1,

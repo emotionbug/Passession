@@ -231,6 +231,10 @@ impl Mapper {
     pub fn drain_child_sessions(&mut self) -> Vec<Value> {
         self.extensions.drain_children()
     }
+    pub fn has_pending_poll(&self) -> bool {
+        self.extensions.has_pending_poll() || self.card_updates.values().any(|(_, dirty)| *dirty)
+    }
+
     pub fn poll(&mut self) -> Vec<Value> {
         let events = self.extensions.poll();
         let mut out = self.subagents(events);
@@ -727,6 +731,10 @@ impl Mapper {
         }
         out
     }
+    pub fn has_running_omp_children(&self) -> bool {
+        self.extensions.has_running_omp_children()
+    }
+
     pub fn running_omp_children(&self) -> Vec<String> {
         self.extensions.running_omp_children()
     }
@@ -1162,8 +1170,10 @@ mod tests {
             &json!({"type":"tool_execution_start","toolCallId":"spawn","toolName":"subagent",
             "args":{"agent":"scout","task":"Inspect","async":true}}),
         );
+        assert!(!mapper.has_pending_poll()); // The start frame has no status file.
         mapper.map(&json!({"type":"tool_execution_end","toolCallId":"spawn","toolName":"subagent",
             "result":{"details":{"mode":"parallel","results":[],"asyncId":"bg","asyncDir":dir.path()}}}));
+        assert!(mapper.has_pending_poll());
         let mut snapshot = json!({"state":"running","steps":[
             {"agent":"scout","status":"running","sessionFile":"/tmp/scout.jsonl"},
             {"agent":"worker","status":"running"}
@@ -1192,6 +1202,7 @@ mod tests {
         assert_eq!(changed[0]["event"]["id"], "spawn:0");
         assert_eq!(changed[0]["event"]["status"], "completed");
         assert!(mapper.poll().is_empty()); // The silent sibling stays running while its owner lives.
+        assert!(mapper.has_pending_poll());
         let exited = mapper.map(&json!({"type":"process_exit"}));
         let children: Vec<_> = exited
             .iter()
@@ -1200,6 +1211,7 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert_eq!(children[0]["event"]["id"], "spawn:1");
         assert_eq!(children[0]["event"]["status"], "canceled");
+        assert!(!mapper.has_pending_poll());
         assert!(
             mapper.poll().is_empty(),
             "the abandoned file is no longer watched"
@@ -1207,14 +1219,50 @@ mod tests {
     }
 
     #[test]
+    fn omp_mapper_needs_a_poll_only_for_a_dirty_task_card() {
+        use std::time::{Duration, Instant};
+
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.map(&json!({"type":"tool_execution_start","toolCallId":"spawn",
+            "toolName":"task","args":{}}));
+        mapper.map(&json!({"type":"subagent_lifecycle","payload":{
+            "id":"child","status":"started","parentToolCallId":"spawn"
+        }}));
+        assert!(
+            !mapper.has_pending_poll(),
+            "initial card was emitted immediately"
+        );
+
+        let throttle = &mut mapper.card_updates.get_mut("spawn").unwrap().0;
+        // Force a recent prior emission without relying on the test's wall time.
+        *throttle = Instant::now() + Duration::from_secs(60);
+        mapper.map(&json!({"type":"subagent_progress","payload":{
+            "parentToolCallId":"spawn",
+            "progress":{"id":"child","status":"running","recentOutput":["new output"]}
+        }}));
+        assert!(mapper.has_pending_poll());
+        mapper.card_updates.get_mut("spawn").unwrap().0 =
+            Instant::now() - Duration::from_millis(500);
+        assert!(
+            mapper
+                .poll()
+                .iter()
+                .any(|event| event["item"]["callId"] == "spawn")
+        );
+        assert!(!mapper.has_pending_poll());
+    }
+
+    #[test]
     fn subagent_omp_roster_preserves_quiet_children_and_settles_only_missing_ones() {
         let mut mapper = Mapper::new("omp", "omp");
+        assert!(!mapper.has_running_omp_children());
         for id in ["stale", "quiet"] {
             let started = json!({"type":"subagent_lifecycle",
                 "payload":{"id":id,"status":"started","agent":"scout"}});
             assert_eq!(mapper.map(&started).len(), 1);
             assert!(mapper.map(&started).is_empty());
         }
+        assert!(mapper.has_running_omp_children());
         let progress = json!({"type":"subagent_progress","payload":{
             "progress":{"id":"stale","status":"running","recentOutput":["unchanged descriptor"]}
         }});

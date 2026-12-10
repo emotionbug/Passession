@@ -188,6 +188,24 @@ pub(crate) fn serialize_stream_event(event: &Value) -> Option<Value> {
     Some(projected)
 }
 
+pub(in crate::agent) fn stream_message(output: &Value) -> Option<Value> {
+    let event = serialize_stream_event(&output["event"])?;
+    let mut payload = json!({"agentId":output["agentId"].as_str().unwrap_or_default()});
+    payload["event"] = event;
+    payload["timestamp"] = output
+        .get("timestamp")
+        .cloned()
+        .unwrap_or_else(|| json!(super::super::now()));
+    for key in ["seq", "epoch"] {
+        if let Some(value) = output.get(key) {
+            payload[key] = value.clone();
+        }
+    }
+    let mut message = json!({"type":"agent_stream"});
+    message["payload"] = payload;
+    Some(message)
+}
+
 pub(crate) fn project_legacy_event(
     context: &crate::transport::RequestContext,
     message: &Value,
@@ -318,5 +336,33 @@ mod tests {
         let event = serialize_stream_event(&json!({"type":"turn_completed","provider":"claude","turnId":"turn","timestamp":"internal","usage":{"inputTokens":1}})).unwrap();
         assert!(event.get("timestamp").is_none());
         assert_eq!(event["usage"]["inputTokens"], 1);
+    }
+
+    #[test]
+    fn stream_message_preserves_cursor_bytes_and_projects_private_event_fields() {
+        let output = json!({
+            "type":"agent_stream","agentId":"a","seq":17,"epoch":"epoch",
+            "timestamp":"2026-01-01T00:00:00.000Z",
+            "event":{"type":"timeline","provider":"omp","turnId":"turn","internal":true,
+                "item":{"type":"assistant_message","text":"hello"}}
+        });
+        let actual = stream_message(&output).unwrap();
+        let expected = json!({"type":"agent_stream","payload":{
+            "agentId":"a","event":{"type":"timeline","provider":"omp",
+                "item":{"type":"assistant_message","text":"hello"},"turnId":"turn"},
+            "timestamp":"2026-01-01T00:00:00.000Z","seq":17,"epoch":"epoch"
+        }});
+        assert_eq!(
+            serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        let thread = stream_message(&json!({
+            "agentId":"a","event":{"type":"thread_started","provider":"omp","sessionId":"s"}
+        }))
+        .unwrap();
+        let timestamp = thread["payload"]["timestamp"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok());
+        assert!(thread["payload"].get("seq").is_none());
+        assert!(stream_message(&json!({"event":{"type":"runtime_info"}})).is_none());
     }
 }

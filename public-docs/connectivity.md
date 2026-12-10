@@ -61,7 +61,7 @@ Relay is disabled until you enable it.
 
 ### Enable relay from Paseo Desktop
 
-1. Open **Settings → your host → Pair a device**.
+1. Open **Settings → your host → Daemon server** and select **Show QR code** under **Pairing and relay**.
 2. Select **Enable relay**.
 3. Scan the QR code with Paseo on your phone, or copy the pairing link and paste it into the phone app.
 
@@ -115,7 +115,7 @@ Restart the daemon:
 paseo daemon restart
 ```
 
-If Paseo Desktop manages the daemon, use **Settings → your host → Overview → Restart daemon**.
+If Paseo Desktop manages the daemon, use **Settings → your host → Daemon server → Restart daemon**.
 
 ### 3. Connect the phone app
 

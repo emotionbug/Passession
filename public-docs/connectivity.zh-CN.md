@@ -57,7 +57,7 @@ paseo --host 'ssh://user@host?daemonPort=7777' ls -a
 
 ### 在 Paseo 桌面端启用中继 {#enable-relay-from-paseo-desktop}
 
-1. 打开 **设置 → 你的主机 → 配对设备**。
+1. 打开 **设置 → 你的主机 → Daemon 服务器**，在 **配对与中继** 下选择 **显示二维码**。
 2. 选择 **启用中继**。
 3. 用手机上的 Paseo 扫描二维码，或者复制配对链接并粘贴到手机应用中。
 
@@ -109,7 +109,7 @@ tailscale ip -4
 paseo daemon restart
 ```
 
-如果 daemon 由 Paseo 桌面端管理，请使用 **设置 → 你的主机 → 概览 → 重启 Daemon**。
+如果 daemon 由 Paseo 桌面端管理，请使用 **设置 → 你的主机 → Daemon 服务器 → 重启 Daemon**。
 
 ### 3. 连接手机应用 {#3-connect-the-phone-app}
 

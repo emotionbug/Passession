@@ -24,6 +24,7 @@ pub(crate) struct ProviderEntry {
     pub client: Arc<dyn AgentProvider>,
     pub enabled: bool,
     pub source: &'static str,
+    pub update_supported: bool,
     pub profile_models: Vec<Value>,
     pub additional_models: Vec<Value>,
     pub profile_models_are_additive: bool,
@@ -49,6 +50,7 @@ pub struct ProviderRegistry {
     transaction: Mutex<()>,
     pub(crate) catalogs: catalog::CatalogService,
     setup: super::setup::SetupBroker,
+    updates: super::update::UpdateBroker,
 }
 
 impl ProviderRegistry {
@@ -56,6 +58,7 @@ impl ProviderRegistry {
         Self {
             catalogs: catalog::CatalogService::new(app.clone()),
             setup: super::setup::SetupBroker::default(),
+            updates: super::update::UpdateBroker::default(),
             app,
             state: RwLock::new(RegistryState::default()),
             transaction: Mutex::new(()),
@@ -168,9 +171,22 @@ impl ProviderRegistry {
     pub async fn list(&self, cwd: Option<&Path>, wait: bool) -> Result<Vec<Value>> {
         self.catalogs.list(cwd, wait).await
     }
+
+    pub(super) async fn refresh_after_update(&self, entry: &Arc<ProviderEntry>) -> Result<()> {
+        if self.entry(&entry.spec.id).is_ok_and(|current| Arc::ptr_eq(&current, entry)) {
+            self.catalogs
+                .refresh(None, Some(std::slice::from_ref(&entry.spec.id)), true)
+                .await?;
+        }
+        Ok(())
+    }
     pub async fn handle(&self, context: &RequestContext, message: &Value) -> Result<bool> {
         if message["type"] == "provider_setup_request" {
             self.setup.handle(&self.app, context, message).await?;
+            return Ok(true);
+        }
+        if message["type"] == "provider_update_request" {
+            self.updates.handle(&self.app, context, message).await?;
             return Ok(true);
         }
         self.catalogs.handle(context, message).await
@@ -252,6 +268,7 @@ impl ProviderRegistry {
 
     pub async fn shutdown(&self) -> Result<()> {
         self.setup.shutdown().await;
+        self.updates.shutdown().await;
         self.catalogs.shutdown().await;
         let clients = std::mem::take(&mut self.state.write().unwrap().owned);
         let results =

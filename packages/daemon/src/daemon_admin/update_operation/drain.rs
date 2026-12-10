@@ -22,6 +22,7 @@ pub(crate) fn wire_admission(app: &AppState, message: &Value) -> Result<Option<W
             | "agent_permission_response"
             | "restart_server_request"
             | "shutdown_server_request"
+            | "provider_update_request" // Its background job holds admission itself.
     ) || kind.starts_with("daemon.update.")
         || (kind == "provider_setup_request"
             && matches!(message["operation"].as_str(), Some("poll" | "cancel")))

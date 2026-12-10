@@ -256,6 +256,9 @@ pub(super) fn initial(entry: &ProviderEntry) -> Arc<SnapshotRecord> {
     {
         value["setupAvailable"] = json!(true);
     }
+    if entry.update_supported {
+        value["updateSupported"] = json!(true);
+    }
     value["defaultModeId"] = entry
         .definition
         .get("defaultModeId")

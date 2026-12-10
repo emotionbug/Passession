@@ -532,19 +532,153 @@ fn report_request(
     );
 }
 
-/// Host configuration and diagnostics rows (part of the host overview page).
-pub fn draw_host_config(ui: &mut Ui, s: &Settings, host: &HostView) {
-    if !host.connected() {
-        return;
+/// Whether the daemon configuration is loaded, so the server rows can be drawn. Otherwise the
+/// loading or failed state is drawn in their place (nothing for a host that is not connected).
+pub fn config_ready(ui: &mut Ui, s: &Settings, host: &HostView) -> bool {
+    host.connected() && !draw_state(ui, s, host)
+}
+
+/// Relay rows of the open card: pairing links only work while the relay is on.
+pub fn draw_relay_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
+    let d = data(s, &host.server_id).expect("drawn after load");
+    let relay_off = SwitchConfirm {
+        when: false,
+        title: t("settingsNative.relayOffTitle"),
+        message: t("settingsNative.relayOffMessage"),
+        action: t("settingsNative.relayOffAction"),
+    };
+    toggle(
+        ui,
+        s,
+        host,
+        ConfigSwitch {
+            group: Some("relay"),
+            key: "enabled",
+            fallback: false,
+            confirm: Some(relay_off),
+        },
+        t("settingsNative.relayEnabled"),
+        Some(t("settingsNative.relayEnabledHint")),
+    );
+    if obj(&d.config, "relay").contains_key("requireProtectedSecurity") {
+        let protect_on = SwitchConfirm {
+            when: true,
+            title: t("settingsNative.requireProtectedTitle"),
+            message: t("settingsNative.requireProtectedMessage"),
+            action: t("settingsNative.requireProtectedAction"),
+        };
+        toggle(
+            ui,
+            s,
+            host,
+            ConfigSwitch {
+                group: Some("relay"),
+                key: "requireProtectedSecurity",
+                fallback: false,
+                confirm: Some(protect_on),
+            },
+            t("settingsNative.requireProtectedRelay"),
+            Some(t("settingsNative.requireProtectedRelayHint")),
+        );
     }
-    if draw_state(ui, s, host) {
-        return;
-    }
+}
+
+/// Web UI, limits and the configuration file: rows of the open card.
+pub fn draw_advanced_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
     let d = data(s, &host.server_id).expect("drawn after load");
     let busy = d.busy;
     let manage = host.can_manage();
     let id = host.server_id.clone();
-    ui.section_title(&t("settingsNative.hostConfiguration"), None, None);
+    if let Some(on) = d.config["web"]["enabled"].as_bool() {
+        let hint = on.then(|| match host.server_info["webUiUrl"].as_str() {
+            Some(url) => ta("settings.host.daemon.webUi.listenUrl", &[("url", url)]),
+            None => t("settings.host.daemon.webUi.noHttpListener"),
+        });
+        toggle(
+            ui,
+            s,
+            host,
+            ConfigSwitch {
+                group: Some("web"),
+                key: "enabled",
+                fallback: false,
+                confirm: None,
+            },
+            t("settings.host.daemon.webUi.enable"),
+            hint,
+        );
+    }
+    let limits_id = id.clone();
+    let limits =
+        (manage && !busy).then(|| handler(move |s, env| edit_network_limits(s, env, &limits_id)));
+    ui.row(
+        row(t("settingsNative.networkLimits"))
+            .hint(t("settingsNative.networkLimitsHint"))
+            .control(
+                button(
+                    format!("daemon.{id}.limits"),
+                    t("settings.host.orchestration.systemPrompt.edit"),
+                    limits,
+                )
+                .ctl(),
+            ),
+    );
+    let reload_id = id.clone();
+    let reload = (manage && !busy).then(|| {
+        handler(move |s, env| {
+            if let Some(d) = s.daemon.get_mut(&reload_id) {
+                d.busy = true;
+            }
+            let host_id = reload_id.clone();
+            s.request(
+                env,
+                &reload_id,
+                "daemon.config.reload.request",
+                json!({}),
+                "daemon.config.reload.response",
+                move |s, env, result| {
+                    if let Some(d) = s.daemon.get_mut(&host_id) {
+                        d.busy = false;
+                    }
+                    match result {
+                        Ok(report) => {
+                            let sheet = s.next_id();
+                            s.push_sheet(
+                                sheet,
+                                SheetKind::ConfigReload(ConfigReloadSheet::new(&host_id, &report)),
+                                560.0,
+                            );
+                            if let Some(host) = env.host(&host_id) {
+                                load(s, env, &host);
+                            }
+                        }
+                        Err(error) => env.error(&error),
+                    }
+                },
+            );
+        })
+    });
+    ui.row(
+        row(t("settingsNative.reloadConfig"))
+            .hint(t("settingsNative.reloadConfigHint"))
+            .control(
+                button(
+                    format!("daemon.{id}.reload"),
+                    t("common.actions.reload"),
+                    reload,
+                )
+                .ctl(),
+            ),
+    );
+}
+
+/// The daemon's identity and the reports it can produce.
+pub fn draw_diagnostics(ui: &mut Ui, s: &Settings, host: &HostView) {
+    let d = data(s, &host.server_id).expect("drawn after load");
+    let busy = d.busy;
+    let manage = host.can_manage();
+    let id = host.server_id.clone();
+    ui.section_title(&t("settings.sections.diagnostics"), None, None);
     ui.card_begin();
     let mut hint = vec![host.server_id.clone()];
     if let Some(perms) = host
@@ -626,127 +760,6 @@ pub fn draw_host_config(ui: &mut Ui, s: &Settings, host: &HostView) {
             )
             .ctl(),
         ),
-    );
-    let relay_off = SwitchConfirm {
-        when: false,
-        title: t("settingsNative.relayOffTitle"),
-        message: t("settingsNative.relayOffMessage"),
-        action: t("settingsNative.relayOffAction"),
-    };
-    toggle(
-        ui,
-        s,
-        host,
-        ConfigSwitch {
-            group: Some("relay"),
-            key: "enabled",
-            fallback: false,
-            confirm: Some(relay_off),
-        },
-        t("settingsNative.relayEnabled"),
-        Some(t("settingsNative.relayEnabledHint")),
-    );
-    if obj(&d.config, "relay").contains_key("requireProtectedSecurity") {
-        let protect_on = SwitchConfirm {
-            when: true,
-            title: t("settingsNative.requireProtectedTitle"),
-            message: t("settingsNative.requireProtectedMessage"),
-            action: t("settingsNative.requireProtectedAction"),
-        };
-        toggle(
-            ui,
-            s,
-            host,
-            ConfigSwitch {
-                group: Some("relay"),
-                key: "requireProtectedSecurity",
-                fallback: false,
-                confirm: Some(protect_on),
-            },
-            t("settingsNative.requireProtectedRelay"),
-            Some(t("settingsNative.requireProtectedRelayHint")),
-        );
-    }
-    if let Some(on) = d.config["web"]["enabled"].as_bool() {
-        let hint = on.then(|| match host.server_info["webUiUrl"].as_str() {
-            Some(url) => ta("settings.host.daemon.webUi.listenUrl", &[("url", url)]),
-            None => t("settings.host.daemon.webUi.noHttpListener"),
-        });
-        toggle(
-            ui,
-            s,
-            host,
-            ConfigSwitch {
-                group: Some("web"),
-                key: "enabled",
-                fallback: false,
-                confirm: None,
-            },
-            t("settings.host.daemon.webUi.enable"),
-            hint,
-        );
-    }
-    let limits_id = id.clone();
-    let limits =
-        (manage && !busy).then(|| handler(move |s, env| edit_network_limits(s, env, &limits_id)));
-    ui.row(
-        row(t("settingsNative.networkLimits"))
-            .hint(t("settingsNative.networkLimitsHint"))
-            .control(
-                button(
-                    format!("daemon.{id}.limits"),
-                    t("settings.host.orchestration.systemPrompt.edit"),
-                    limits,
-                )
-                .ctl(),
-            ),
-    );
-    let reload_id = id.clone();
-    let reload = (manage && !busy).then(|| {
-        handler(move |s, env| {
-            if let Some(d) = s.daemon.get_mut(&reload_id) {
-                d.busy = true;
-            }
-            let host_id = reload_id.clone();
-            s.request(
-                env,
-                &reload_id,
-                "daemon.config.reload.request",
-                json!({}),
-                "daemon.config.reload.response",
-                move |s, env, result| {
-                    if let Some(d) = s.daemon.get_mut(&host_id) {
-                        d.busy = false;
-                    }
-                    match result {
-                        Ok(report) => {
-                            let sheet = s.next_id();
-                            s.push_sheet(
-                                sheet,
-                                SheetKind::ConfigReload(ConfigReloadSheet::new(&host_id, &report)),
-                                560.0,
-                            );
-                            if let Some(host) = env.host(&host_id) {
-                                load(s, env, &host);
-                            }
-                        }
-                        Err(error) => env.error(&error),
-                    }
-                },
-            );
-        })
-    });
-    ui.row(
-        row(t("settingsNative.reloadConfig"))
-            .hint(t("settingsNative.reloadConfigHint"))
-            .control(
-                button(
-                    format!("daemon.{id}.reload"),
-                    t("common.actions.reload"),
-                    reload,
-                )
-                .ctl(),
-            ),
     );
     ui.card_end();
     ui.gap(24.0);
@@ -1517,273 +1530,6 @@ pub fn terminal_profile_body(ui: &mut Ui, id: u64, p: &TerminalProfileSheet) {
     ui.gap(8.0);
 }
 
-// ------------------------------------------------------------ daemon-connected hosts
-
-#[derive(Default)]
-pub struct ConnectedHostsState {
-    pub hosts: Vec<Value>,
-    pub error: Option<String>,
-    pub loading: bool,
-    pub loaded: bool,
-}
-
-pub fn ensure_connected_hosts(s: &mut Settings, env: &mut Env, host: &HostView) {
-    if !host.connected() || !host.feature("connectedHosts") {
-        return;
-    }
-    if s.connected_hosts
-        .get(&host.server_id)
-        .map(|c| c.loaded || c.loading)
-        .unwrap_or(false)
-    {
-        return;
-    }
-    load_connected_hosts(s, env, &host.server_id);
-}
-
-fn load_connected_hosts(s: &mut Settings, env: &mut Env, host: &str) {
-    s.connected_hosts
-        .entry(host.to_string())
-        .or_default()
-        .loading = true;
-    let host_id = host.to_string();
-    s.request(
-        env,
-        host,
-        "hosts.list.request",
-        json!({}),
-        "hosts.list.response",
-        move |s, _, result| {
-            let state = s.connected_hosts.entry(host_id).or_default();
-            state.loading = false;
-            state.loaded = true;
-            match result {
-                Ok(r) => {
-                    state.hosts = arr(get(&r, "directory"), "hosts").to_vec();
-                    state.error = None;
-                }
-                Err(error) => state.error = Some(error.text()),
-            }
-        },
-    );
-}
-
-fn edit_connected_host(s: &mut Settings, host: &str, existing: Option<Value>) {
-    let editing = existing.is_some();
-    let current = existing.clone().unwrap_or(Value::Null);
-    let mut fields = vec![SettingField::text(
-        "label",
-        t("settingsNative.label"),
-        str_of(&current, "label"),
-    )];
-    let mut connection = SettingField::text(
-        "connection",
-        t(if editing {
-            "settingsNative.connectionLinkKeep"
-        } else {
-            "settingsNative.connectionLink"
-        }),
-        "",
-    )
-    .secret();
-    if !editing {
-        connection = connection.required();
-    }
-    fields.push(connection);
-    if editing {
-        fields.push(SettingField::toggle(
-            "enabled",
-            t("settingsNative.enabled"),
-            current.get("enabled").and_then(Value::as_bool) != Some(false),
-        ));
-        fields.push(SettingField::toggle(
-            "replaceIdentity",
-            t("settingsNative.replaceIdentity"),
-            false,
-        ));
-    }
-    fields.push(
-        SettingField::text(
-            "metadata",
-            t("settingsNative.metadataLines"),
-            pairs_text(obj(&current, "metadata")),
-        )
-        .multiline()
-        .parse(Parse::KeyPairs),
-    );
-    let host_id = host.to_string();
-    let save: FormSave = Rc::new(move |s, env, sheet, mut v| {
-        if v.get("connection")
-            .and_then(Value::as_str)
-            .map(str::is_empty)
-            .unwrap_or(true)
-        {
-            v.remove("connection");
-        }
-        let (kind, response, fields) = match &existing {
-            None => (
-                "hosts.add.request",
-                "hosts.add.response",
-                json!({"input": Value::Object(v)}),
-            ),
-            Some(entry) => (
-                "hosts.update.request",
-                "hosts.update.response",
-                json!({"registrationId": get(entry, "registrationId"), "patch": Value::Object(v)}),
-            ),
-        };
-        let host = host_id.clone();
-        s.request(
-            env,
-            &host_id,
-            kind,
-            fields,
-            response,
-            move |s, env, result| match result {
-                Ok(_) => {
-                    s.form_done(env, sheet, Ok(()));
-                    load_connected_hosts(s, env, &host);
-                }
-                Err(error) => s.form_done(env, sheet, Err(error)),
-            },
-        );
-    });
-    let sheet = s.next_id();
-    let form = FormSheet::new(
-        sheet,
-        t(if editing {
-            "settingsNative.editConnectedHost"
-        } else {
-            "settingsNative.registerConnectedHost"
-        }),
-        fields,
-        save,
-    )
-    .describe(t("settingsNative.connectedHostsDescription"));
-    s.push_sheet(sheet, SheetKind::Form(form), 600.0);
-}
-
-pub fn draw_connected_hosts(ui: &mut Ui, s: &Settings, host: &HostView) {
-    let id = host.server_id.clone();
-    let state = s.connected_hosts.get(&id);
-    let loading = state.map(|c| c.loading).unwrap_or(true);
-    let info = t("settingsNative.connectedHostsInfo");
-    let refresh_id = id.clone();
-    let refresh =
-        (!loading).then(|| handler(move |s, env| load_connected_hosts(s, env, &refresh_id)));
-    let add_id = id.clone();
-    let add = handler(move |s, _| edit_connected_host(s, &add_id, None));
-    let trailing = Ctl::Row(
-        vec![
-            icon_button(
-                format!("chosts.{id}.refresh"),
-                Icon::RotateCw,
-                refresh.clone(),
-            )
-            .tipped(t("usage.refresh")),
-            icon_button(format!("chosts.{id}.add"), Icon::Plus, Some(add))
-                .tipped(t("settingsNative.registerConnectedHost")),
-        ],
-        0.0,
-    );
-    ui.section_title(
-        &t("settingsNative.connectedHosts"),
-        Some((format!("chosts.{id}.info"), info)),
-        Some(trailing),
-    );
-    match state {
-        Some(ConnectedHostsState {
-            error: Some(error), ..
-        }) => ui.alert(
-            false,
-            &t("settings.host.connections.connectedHostsLoadFailed"),
-            Some(error.as_str()),
-            Some(
-                button(
-                    format!("chosts.{id}.retry"),
-                    t("common.actions.retry"),
-                    refresh,
-                )
-                .icon(Icon::RotateCw)
-                .ctl(),
-            ),
-        ),
-        Some(state) if !state.hosts.is_empty() => {
-            ui.card_begin();
-            for (i, entry) in state.hosts.iter().enumerate() {
-                let label = str_or(
-                    entry,
-                    "label",
-                    str_or(entry, "serverId", str_of(entry, "registrationId")),
-                )
-                .to_string();
-                let mut hint = vec![format!(
-                    "{} · {}",
-                    scalar_text(get(entry, "status")),
-                    scalar_text(get(entry, "targetDescription"))
-                )];
-                if let Some(message) = get(entry, "error").get("message").and_then(Value::as_str) {
-                    hint.push(message.to_string());
-                }
-                let edit_id = id.clone();
-                let edit_entry = entry.clone();
-                let edit =
-                    handler(move |s, _| edit_connected_host(s, &edit_id, Some(edit_entry.clone())));
-                let remove_id = id.clone();
-                let registration = get(entry, "registrationId").clone();
-                let remove = handler(move |s, _| {
-                    let host = remove_id.clone();
-                    let registration = registration.clone();
-                    let go = handler(move |s, env| {
-                        let host2 = host.clone();
-                        s.request(
-                            env,
-                            &host,
-                            "hosts.remove.request",
-                            json!({"registrationId": registration}),
-                            "hosts.remove.response",
-                            move |s, env, result| match result {
-                                Ok(_) => load_connected_hosts(s, env, &host2),
-                                Err(error) => env.error(&error),
-                            },
-                        );
-                    });
-                    s.confirm(
-                        t("settingsNative.removeConnectedHostTitle"),
-                        t("settingsNative.removeConnectedHostMessage"),
-                        t("settings.host.connections.removeAction"),
-                        true,
-                        go,
-                    );
-                });
-                ui.row(
-                    row(label)
-                        .hint(hint.join("\n"))
-                        .tap(format!("chosts.{id}.{i}.row"), edit)
-                        .control(
-                            danger_icon_button(
-                                format!("chosts.{id}.{i}.remove"),
-                                Icon::Trash,
-                                Some(remove),
-                            )
-                            .tipped(t("settings.host.connections.removeAction")),
-                        ),
-                );
-            }
-            ui.card_end();
-        }
-        _ => {
-            let text = if loading {
-                t("settings.providers.loading")
-            } else {
-                t("settingsNative.noConnectedHosts")
-            };
-            ui.empty_card(&text, None, false);
-        }
-    }
-    ui.gap(24.0);
-}
-
 // ------------------------------------------------------------ hub access
 
 #[derive(Default)]
@@ -1885,7 +1631,7 @@ pub fn draw_hub(ui: &mut Ui, s: &Settings, host: &HostView) {
         handler(move |s, env| hub_request(s, env, &refresh_id, "get_status", json!({}), None));
     ui.section_title(
         &t("settingsNative.hubAccess"),
-        None,
+        Some((format!("hub.{id}.about"), t("settingsNative.hubAbout"))),
         Some(
             icon_button(format!("hub.{id}.refresh"), Icon::RotateCw, Some(refresh))
                 .tipped(t("usage.refresh")),
@@ -1932,43 +1678,52 @@ pub fn draw_hub(ui: &mut Ui, s: &Settings, host: &HostView) {
             );
         })
     });
-    let controls = Ctl::Row(
-        vec![
+    // A live relationship is ended before another hub is connected.
+    let live = matches!(
+        str_of(&status, "state"),
+        "pending" | "connecting" | "connected" | "reconnecting" | "active"
+    );
+    let mut controls = Vec::new();
+    if !live {
+        controls.push(
             button(
                 format!("hub.{id}.connect"),
                 t("settingsNative.connectHub"),
                 Some(connect),
             )
             .ctl(),
+        );
+    }
+    if editable {
+        controls.push(
             button(
                 format!("hub.{id}.disconnect"),
                 t("settingsNative.disconnect"),
                 disconnect,
             )
             .ctl(),
-        ],
-        8.0,
-    );
+        );
+    }
+    let controls = Ctl::Row(controls, 8.0);
     ui.row(
         row(t("settingsNative.relationship"))
             .hint(hint.join("\n"))
             .error(problem)
             .control(controls),
     );
+    // Grants only exist for a hub relationship: without one there is nothing to tick.
     let granted = arr(&status, "permissions").to_vec();
-    for permission in DAEMON_PERMISSIONS {
+    for permission in DAEMON_PERMISSIONS.iter().copied().filter(|_| editable) {
         let on = granted.iter().any(|p| p.as_str() == Some(permission));
         let perm_id = id.clone();
-        let act = editable.then(|| {
-            handler(move |s, env| {
-                let fields = if on {
-                    json!({"revoke": [permission]})
-                } else {
-                    json!({"grant": [permission]})
-                };
-                hub_request(s, env, &perm_id, "permissions.update", fields, None);
-            })
-        });
+        let act = Some(handler(move |s, env| {
+            let fields = if on {
+                json!({"revoke": [permission]})
+            } else {
+                json!({"grant": [permission]})
+            };
+            hub_request(s, env, &perm_id, "permissions.update", fields, None);
+        }));
         checkbox_row(
             ui,
             &format!("hub.{id}.{permission}"),

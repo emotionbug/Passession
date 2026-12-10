@@ -4971,6 +4971,17 @@
             {
               "type": "object",
               "properties": {
+                "type": { "const": "provider_update_request" },
+                "requestId": { "type": "string" },
+                "provider": { "type": "string" },
+                "operation": { "enum": ["status", "check", "start", "cancel"] }
+              },
+              "required": ["type", "requestId", "provider", "operation"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": { "const": "provider_setup_request" },
                 "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
                 "provider": { "type": "string", "minLength": 1, "maxLength": 128 },

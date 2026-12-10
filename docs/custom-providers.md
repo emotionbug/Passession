@@ -31,6 +31,19 @@ agent catalog during startup, raise the limit in milliseconds:
 The limit applies independently to every provider refresh and covers availability plus the entire
 catalog probe. `PASEO_PROVIDER_REFRESH_TIMEOUT_MS` sets it when the config field is absent.
 
+### Updating provider tools
+
+Daemon owners can check for a newer version of OMP and select **Update** under
+**Settings → your host → Version → Agent tools**, or in the provider's sheet under
+**Settings → your host → Providers**. Passession runs OMP's own updater on the daemon host.
+Existing sessions are not restarted; new sessions use the updated tool. If OMP
+reports that another manager owns the install, update it through that manager instead.
+
+An OMP profile that inherits its launch command can update the same tool as its base.
+A profile with its own `command` must set `"options": { "toolUpdate": "self" }` to
+opt in. The chosen installation must also resolve as `omp` for OMP's own updater.
+Set `"options": { "toolUpdate": "off" }` to hide updates for a provider or pinned install.
+
 ### OMP model discovery
 
 OMP providers discover models automatically by default. To defer discovery until someone
@@ -510,6 +523,8 @@ override, Passession follows the configured OMP `--session-dir` and
 `XDG_DATA_HOME/omp/profiles/<name>/sessions`. For a wrapper that chooses a
 directory itself, set `options.sessionDir` explicitly. Passession resumes saved
 agents by file, rather than asking OMP to pick a session by ID or create one.
+If you include OMP's `--session-id` in the configured command, it applies to
+the initial launch, not to catalog probes or reopenings of a saved agent.
 If the last model or its provider has been removed from OMP, Passession keeps
 the saved conversation and reports that it needs a model. Open that session's
 model picker and select an available replacement to continue the same history.

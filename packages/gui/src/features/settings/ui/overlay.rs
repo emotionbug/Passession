@@ -1237,10 +1237,6 @@ fn save_form(s: &mut Settings, env: &mut crate::features::settings::rpc::Env, id
 
 pub fn form_body(ui: &mut Ui, form: &FormSheet) {
     let pal = ui.pal;
-    if let Some(description) = &form.description {
-        ui.para(description, 14.0, pal.muted);
-        ui.gap(16.0);
-    }
     for field in &form.fields {
         let id = form.field_id(&field.key);
         let error = form.errors.get(&field.key).map(String::as_str);

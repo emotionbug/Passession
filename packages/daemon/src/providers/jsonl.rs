@@ -49,9 +49,7 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
                 };
             }
             let remaining = limit - self.line.len();
-            let newline = available[..available.len().min(remaining)]
-                .iter()
-                .position(|byte| *byte == b'\n');
+            let newline = memchr::memchr(b'\n', &available[..available.len().min(remaining)]);
             let count = match newline {
                 Some(index) => index + 1,
                 None if available.len() < remaining => available.len(),

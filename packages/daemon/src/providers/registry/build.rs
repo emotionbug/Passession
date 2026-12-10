@@ -19,6 +19,7 @@ struct Resolved {
     enabled: bool,
     source: &'static str,
     external: Option<String>,
+    own_profile_command: bool,
 }
 
 fn override_runtime(value: &Value) -> Value {
@@ -104,6 +105,7 @@ fn registered(
         enabled,
         source,
         external,
+        own_profile_command: source == "custom" && overrides.get("command").is_some(),
     }
 }
 fn supports_exact(family: &str) -> bool {
@@ -410,7 +412,13 @@ fn instantiate(
             crate::providers::pi_omp::validate_catalog_options(&resolved.options)
                 .with_context(|| format!("Invalid provider options for '{id}'"))?;
         }
-        let identity = json!({"definition":resolved.definition,"family":resolved.family,"runtime":resolved.runtime,"options":resolved.options,"profile":resolved.profile,"additional":resolved.additional,"command":command,"external":resolved.external});
+        let update_supported = super::super::update::supported(
+            &resolved.family,
+            resolved.enabled,
+            resolved.own_profile_command,
+            &resolved.options,
+        );
+        let identity = json!({"definition":resolved.definition,"family":resolved.family,"runtime":resolved.runtime,"options":resolved.options,"profile":resolved.profile,"additional":resolved.additional,"command":command,"external":resolved.external,"updateSupported":update_supported});
         if let Some(old) = previous
             .iter()
             .find(|entry| entry.spec.id == id && entry.identity == identity)
@@ -479,6 +487,7 @@ fn instantiate(
             client: wrapped,
             enabled: resolved.enabled,
             source: resolved.source,
+            update_supported,
             profile_models: resolved.profile,
             additional_models: resolved.additional,
             profile_models_are_additive: false,

@@ -29,14 +29,14 @@ use paseo_protocol::crypto::KeyPair;
 use rand::{RngCore, TryRngCore};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -97,7 +97,40 @@ struct Session {
 #[derive(Default)]
 struct Sessions {
     sessions: HashMap<String, Session>,
+    expirations: BTreeSet<(Instant, String)>,
     principal_grants: HashMap<String, Vec<String>>,
+}
+
+impl Sessions {
+    fn expire(&mut self, now: Instant) -> Option<Instant> {
+        while let Some((until, _)) = self.expirations.first() {
+            if *until > now {
+                return Some(*until);
+            }
+            let (_, key) = self.expirations.pop_first().unwrap();
+            self.sessions.remove(&key);
+        }
+        None
+    }
+
+    fn clear_expiration(&mut self, key: &str) {
+        if let Some(until) = self.sessions.get_mut(key).and_then(|s| s.retained_until.take()) {
+            // The key is indexed only while this session has no sources.
+            self.expirations.remove(&(until, key.to_owned()));
+        }
+    }
+
+    fn retain_disconnected(&mut self, key: &str, until: Instant) {
+        self.sessions.get_mut(key).unwrap().retained_until = Some(until);
+        self.expirations.insert((until, key.to_owned()));
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 pub struct TransportService {
@@ -114,6 +147,8 @@ pub struct TransportService {
     listener: AsyncMutex<Option<http::HttpListener>>,
     lifecycle: AsyncMutex<()>,
     sessions: Mutex<Sessions>,
+    expiration_changed: watch::Sender<()>,
+    checkout_permission_changed: watch::Sender<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cancel: CancellationToken,
 }
@@ -161,6 +196,8 @@ impl TransportService {
             listener: AsyncMutex::new(None),
             lifecycle: AsyncMutex::new(()),
             sessions: Mutex::new(Sessions::default()),
+            expiration_changed: watch::Sender::new(()),
+            checkout_permission_changed: watch::Sender::new(()),
             tasks: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
         }
@@ -256,14 +293,29 @@ impl TransportService {
             }
         }));
         let weak = self.app.clone();
+        let app_cancel = self
+            .app
+            .upgrade()
+            .context("Daemon is shutting down")?
+            .cancel
+            .clone();
         let cancel = self.cancel.clone();
+        let mut expiration_changed = self.expiration_changed.subscribe();
         self.tasks.lock().unwrap().push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            loop { tokio::select! { _ = cancel.cancelled() => break, _ = interval.tick() => {
-                let Some(app) = weak.upgrade() else { break; }; let transport = app.transport.clone(); let app_cancel = app.cancel.clone(); drop(app);
-                if app_cancel.is_cancelled() { cancel.cancel(); break; }
-                transport.sessions.lock().unwrap().sessions.retain(|_, s| s.retained_until.is_none_or(|until| until > Instant::now()));
-            } } }
+            loop {
+                let deadline = {
+                    let Some(app) = weak.upgrade() else { break };
+                    let mut sessions = app.transport.sessions.lock().unwrap();
+                    sessions.expire(Instant::now())
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = app_cancel.cancelled() => { cancel.cancel(); break; }
+                    result = expiration_changed.changed() => if result.is_err() { break; },
+                    _ = wait_for_deadline(deadline) => {},
+                }
+            }
         }));
         Ok(())
     }
@@ -583,9 +635,8 @@ impl TransportService {
         let source_cancel = cancel.child_token();
         let (context, mut output) = {
             let mut registry = self.sessions.lock().unwrap();
-            registry
-                .sessions
-                .retain(|_, s| s.retained_until.is_none_or(|until| until > Instant::now()));
+            registry.expire(Instant::now());
+            registry.clear_expiration(&key);
             if let Some(current) = registry.principal_grants.get(&principal_id) {
                 admission.permissions.retain(|p| current.contains(p));
             }
@@ -607,8 +658,14 @@ impl TransportService {
                     .map(str::to_owned)
                     .collect()
             });
-            *session.permissions.write().unwrap() = admission.permissions.into_iter().collect();
-            session.retained_until = None;
+            {
+                let mut permissions = session.permissions.write().unwrap();
+                let had_checkout_read = permissions.contains("workspace.read");
+                *permissions = admission.permissions.into_iter().collect();
+                if !session.sources.is_empty() && had_checkout_read != permissions.contains("workspace.read") {
+                    self.checkout_permission_changed.send_replace(());
+                }
+            }
             session.ephemeral = ephemeral;
             // A later direct hello must not turn an existing routed physical source into a second-hop producer.
             for source in session.sources.values().filter_map(Weak::upgrade) {
@@ -713,12 +770,12 @@ impl TransportService {
                             let kind = match message_type(&message) { Ok(kind) => kind, Err(_) => { context.protocol_failure(&message,"invalid_message","Message type is required").await?; continue; } };
                             if permissions::inbound(kind).is_none() { context.protocol_failure(&message,"unknown_schema","Unknown session message").await?; continue; }
                             if let Err(error) = validate_control_message(&message) { context.protocol_failure(&message,"invalid_message",&error.to_string()).await?; continue; }
-                            if !permissions::allows_inbound(&message, |p| context.allows(p)) { context.protocol_failure(&message,if kind.starts_with("hosts.") {"permission_denied"} else {"access_denied"},&format!("Session is not authorized for {kind}")).await?; continue; }
+                            if !permissions::dispatches_inbound(&message, |p| context.allows(p)) { context.protocol_failure(&message,if kind.starts_with("hosts.") {"permission_denied"} else {"access_denied"},&format!("Session is not authorized for {kind}")).await?; continue; }
                             if requests.len() >= 128 { context.protocol_failure(&message,"handler_error","Too many active requests").await?; continue; }
                             let starts_upload = kind == "file.upload.request";
                             let request = context.for_request(message); let weak = self.app.clone();
                             let dispatch = async move {
-                                let result = if !request.is_live() || !permissions::allows_inbound(request.request().unwrap(), |p| request.allows(p)) { Err(anyhow!("Request source authority was revoked")) }
+                                let result = if !request.is_live() || !permissions::dispatches_inbound(request.request().unwrap(), |p| request.allows(p)) { Err(anyhow!("Request source authority was revoked")) }
                                     else if let Some(app) = weak.upgrade() { app.dispatch(&request,request.request().unwrap()).await } else { Err(anyhow!("Daemon is shutting down")) };
                                 if let Err(error) = result { let _ = request.protocol_failure(request.request().unwrap(),"handler_error",&error.to_string()).await; }
                                 request.finish_request();
@@ -862,7 +919,9 @@ impl TransportService {
                 if pair.0 != principal_id {
                     continue;
                 }
-                let previous_execute = session.permissions.read().unwrap().contains("hub.execute");
+                let mut permissions = session.permissions.write().unwrap();
+                let previous_execute = permissions.contains("hub.execute");
+                let previous_checkout_read = permissions.contains("workspace.read");
                 let effective: HashSet<_> = grants
                     .iter()
                     .filter(|p| {
@@ -874,7 +933,12 @@ impl TransportService {
                     .cloned()
                     .collect();
                 let now_execute = effective.contains("hub.execute");
-                *session.permissions.write().unwrap() = effective;
+                let checkout_read_changed = previous_checkout_read != effective.contains("workspace.read");
+                *permissions = effective;
+                drop(permissions);
+                if checkout_read_changed && !session.sources.is_empty() {
+                    self.checkout_permission_changed.send_replace(());
+                }
                 sources.extend(session.sources.keys().cloned());
                 if !previous_execute && now_execute {
                     replay.extend(
@@ -985,6 +1049,13 @@ impl TransportService {
         Ok(true)
     }
     pub async fn publish_event(&self, message: Value) -> Result<()> {
+        if matches!(
+            message["type"].as_str(),
+            Some("checkout_status_update" | "script_status_update" | "workspace_setup_progress")
+        ) && let Some(app) = self.app.upgrade()
+        {
+            app.projects.directory_state.invalidate();
+        }
         let sources = self.live_sources();
         let subagent_timeline = message["type"] == "agent.provider_subagents.update"
             && message["payload"]["kind"] == "timeline";
@@ -1100,6 +1171,9 @@ impl TransportService {
     pub fn has_event_demand(&self, event: &str) -> bool {
         !self.event_sources(event).is_empty()
     }
+    pub(crate) fn subscribe_checkout_permission_changes(&self) -> watch::Receiver<()> {
+        self.checkout_permission_changed.subscribe()
+    }
     pub fn runtime_metrics(&self) -> Value {
         let registry = self.sessions.lock().unwrap();
         json!({"sessionCount":registry.sessions.len(),"socketCount":registry.sessions.values().map(|s|s.sources.len()).sum::<usize>(),"retainedSessionCount":registry.sessions.values().filter(|s|s.retained_until.is_some()).count()})
@@ -1121,7 +1195,8 @@ impl TransportService {
             if session.ephemeral {
                 registry.sessions.remove(key);
             } else {
-                session.retained_until = Some(Instant::now() + Duration::from_secs(90));
+                registry.retain_disconnected(key, Instant::now() + Duration::from_secs(90));
+                self.expiration_changed.send_replace(());
             }
         }
     }

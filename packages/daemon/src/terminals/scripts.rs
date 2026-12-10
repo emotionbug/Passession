@@ -14,11 +14,25 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::{
+    sync::{Notify, broadcast},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 pub(crate) mod config;
+
+const PROBE_GRACE: Duration = Duration::from_secs(6);
+const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+const PROBE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+
+async fn wait_for_probe(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
 
 #[derive(Clone)]
 struct Runtime {
@@ -31,11 +45,14 @@ struct Runtime {
     health: Option<&'static str>,
     failures: u32,
     registered: Instant,
+    probe_interval: Duration,
+    probe_reset: Option<Arc<Notify>>,
     cancel: CancellationToken,
 }
 impl Runtime {
     fn record_probe(&mut self, healthy: bool) -> bool {
         let previous = self.health;
+        let missed = self.failures;
         if healthy {
             self.failures = 0;
             self.health = Some("healthy");
@@ -45,6 +62,15 @@ impl Runtime {
                 self.health = Some("unhealthy");
             }
         }
+        self.probe_interval = if previous != self.health
+            || self.health.is_none()
+            || (!healthy && self.health == Some("healthy"))
+            || (healthy && missed > 0)
+        {
+            PROBE_INTERVAL
+        } else {
+            (self.probe_interval * 2).min(PROBE_MAX_INTERVAL)
+        };
         previous != self.health
     }
 }
@@ -392,6 +418,8 @@ impl Scripts {
         if let Some(previous) = existing {
             previous.cancel.cancel();
         }
+        let registered = Instant::now();
+        let probe_reset = script.service.then(|| Arc::new(Notify::new()));
         self.inner.entries.lock().unwrap().insert(
             key.clone(),
             Runtime {
@@ -403,16 +431,17 @@ impl Scripts {
                 route,
                 health: None,
                 failures: 0,
-                registered: Instant::now(),
+                registered,
+                probe_interval: PROBE_INTERVAL,
+                probe_reset: probe_reset.clone(),
                 cancel: cancel.clone(),
             },
         );
         let this = self.clone();
-        let service = script.service;
         let terminal_for_events = terminal.clone();
         let event_key = key.clone();
         tokio::spawn(async move {
-            let mut health_tick = tokio::time::interval(Duration::from_secs(3));
+            let mut health_at = probe_reset.as_ref().map(|_| registered + PROBE_GRACE);
             loop {
                 tokio::select! {
                     _=cancel.cancelled()=>break,
@@ -427,7 +456,13 @@ impl Scripts {
                         }
                         _=>{}
                     },
-                    _=health_tick.tick(),if service=>this.probe(&event_key,generation).await,
+                    _ = async {
+                        match &probe_reset {
+                            Some(reset) => reset.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => health_at = Some(Instant::now() + PROBE_GRACE),
+                    _ = wait_for_probe(health_at) => health_at = this.probe(&event_key, generation).await,
                 }
             }
         });
@@ -459,21 +494,16 @@ impl Scripts {
             self.publish(&key.0).await;
         }
     }
-    async fn probe(&self, key: &(String, String), generation: uuid::Uuid) {
-        let target = self
-            .inner
-            .entries
-            .lock()
-            .unwrap()
-            .get(key)
-            .filter(|r| {
-                r.generation == generation
-                    && r.running
-                    && r.registered.elapsed() >= Duration::from_secs(5)
-            })
-            .and_then(|r| r.route.as_ref())
-            .map(|r| port(&r["port"]));
-        let Some(target) = target else { return };
+    async fn probe(&self, key: &(String, String), generation: uuid::Uuid) -> Option<Instant> {
+        let (target, registered) = {
+            let entries = self.inner.entries.lock().unwrap();
+            let runtime = entries.get(key).filter(|r| r.generation == generation && r.running)?;
+            let ready_at = runtime.registered + PROBE_GRACE;
+            if ready_at > Instant::now() {
+                return Some(ready_at);
+            }
+            (port(&runtime.route.as_ref()?["port"]), runtime.registered)
+        };
         let healthy = if let Some(port) = target {
             tokio::time::timeout(Duration::from_millis(500), async {
                 if tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -490,16 +520,20 @@ impl Scripts {
         } else {
             false
         };
-        let changed = {
+        let (changed, interval) = {
             let mut entries = self.inner.entries.lock().unwrap();
-            entries
+            let runtime = entries
                 .get_mut(key)
-                .filter(|r| r.generation == generation && r.running)
-                .is_some_and(|runtime| runtime.record_probe(healthy))
+                .filter(|r| r.generation == generation && r.running)?;
+            if runtime.registered != registered {
+                return Some(runtime.registered + PROBE_GRACE);
+            }
+            (runtime.record_probe(healthy), runtime.probe_interval)
         };
         if changed {
             self.publish(&key.0).await;
         }
+        Some(Instant::now() + interval)
     }
     pub async fn stop(&self, id: &str, name: &str) -> Result<Value> {
         let _admission = self.inner.admission.lock().await;
@@ -664,6 +698,10 @@ impl Scripts {
                 runtime.health = None;
                 runtime.failures = 0;
                 runtime.registered = Instant::now();
+                runtime.probe_interval = PROBE_INTERVAL;
+                if let Some(reset) = &runtime.probe_reset {
+                    reset.notify_one();
+                }
             }
         }
         self.publish(id).await;
@@ -918,6 +956,8 @@ mod tests {
                 health: None,
                 failures: 0,
                 registered: Instant::now(),
+                probe_interval: PROBE_INTERVAL,
+                probe_reset: None,
                 cancel: CancellationToken::new(),
             },
         );
@@ -971,17 +1011,42 @@ mod tests {
             health: None,
             failures: 0,
             registered: Instant::now(),
+            probe_interval: PROBE_INTERVAL,
+            probe_reset: None,
             cancel: CancellationToken::new(),
         };
         assert!(!runtime.record_probe(false));
         assert_eq!(runtime.health, None);
         assert!(runtime.record_probe(false));
         assert_eq!(runtime.health, Some("unhealthy"));
+        assert_eq!(runtime.probe_interval, PROBE_INTERVAL);
+        for _ in 0..4 {
+            assert!(!runtime.record_probe(false));
+        }
+        assert_eq!(runtime.probe_interval, PROBE_MAX_INTERVAL);
         assert!(runtime.record_probe(true));
         assert_eq!(runtime.health, Some("healthy"));
+        assert_eq!(runtime.probe_interval, PROBE_INTERVAL);
+        for _ in 0..4 {
+            assert!(!runtime.record_probe(true));
+        }
+        assert_eq!(runtime.probe_interval, PROBE_MAX_INTERVAL);
         assert!(!runtime.record_probe(false));
         assert_eq!(runtime.health, Some("healthy"));
+        assert_eq!(runtime.probe_interval, PROBE_INTERVAL);
         assert!(runtime.record_probe(false));
         assert_eq!(runtime.health, Some("unhealthy"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_services_arm_a_grace_period_but_plain_scripts_never_tick() {
+        let start = Instant::now();
+        wait_for_probe(Some(start + PROBE_GRACE)).await;
+        assert_eq!(start.elapsed(), PROBE_GRACE);
+        assert!(
+            tokio::time::timeout(PROBE_MAX_INTERVAL, wait_for_probe(None))
+                .await
+                .is_err()
+        );
     }
 }

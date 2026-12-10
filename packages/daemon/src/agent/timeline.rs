@@ -346,8 +346,8 @@ impl Timeline {
     }
     /// The source row for the next sequence number; it is not yet applied.
     fn source_row(&self, item: Value, options: &Value) -> Value {
-        let item = limit_item_content(item);
-        let mut row = json!({"seq":self.next_seq,"timestamp":options["timestamp"].as_str().map(str::to_owned).unwrap_or_else(now),"item":item});
+        let mut row = json!({"seq":self.next_seq,"timestamp":options["timestamp"].as_str().map(str::to_owned).unwrap_or_else(now)});
+        row["item"] = limit_item_content(item);
         for field in ["turnId", "providerMessageId"] {
             if let Some(value) = options[field].as_str().filter(|s| !s.is_empty()) {
                 row[field] = json!(value);
@@ -743,7 +743,7 @@ pub fn limit_item_content(mut item: Value) -> Value {
 fn truncate_field(value: &mut Value, key: &str, limit: usize, suffix: &str) {
     if let Some(text) = value[key]
         .as_str()
-        .filter(|s| s.encode_utf16().count() > limit)
+        .filter(|s| s.len() > limit && s.encode_utf16().nth(limit).is_some())
     {
         let shortened =
             crate::activity::utf16_prefix(text, limit - suffix.encode_utf16().count()) + suffix;

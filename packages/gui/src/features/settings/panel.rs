@@ -110,17 +110,23 @@ const APP_SECTIONS: &[(&str, &str, Icon, bool)] = &[
 ];
 
 const HOST_SECTIONS: &[(&str, &str, Icon)] = &[
-    ("host", "settings.hostSections.host", Icon::Server),
+    (
+        "host",
+        "settings.hostSections.host",
+        Icon::LayoutDashboard,
+    ),
     (
         "projects",
         "settings.hostSections.projects",
         Icon::FolderGit,
     ),
+    ("server", "settings.hostSections.server", Icon::Server),
     (
         "connections",
         "settings.hostSections.connections",
-        Icon::Network,
+        Icon::Cable,
     ),
+    ("peers", "settings.hostSections.peers", Icon::Waypoints),
     ("agents", "settings.hostSections.agents", Icon::Bot),
     ("metadata", "settings.hostSections.metadata", Icon::Sparkles),
     ("providers", "settings.hostSections.providers", Icon::Boxes),
@@ -879,6 +885,16 @@ impl Widget for SettingsPanel {
             _ => {}
         }
         if dirty {
+            // A tap may have opened a provider sheet: start its loads.
+            if self
+                .st
+                .sheets
+                .iter()
+                .any(|sheet| matches!(sheet.kind, SheetKind::Provider(_)))
+            {
+                let hosts = host::hosts(&ui.state);
+                self.with_env(cx, ui, |s, env| pages::providers::tick(s, env, &hosts));
+            }
             // A tap may have opened another section or host: start its loads.
             if !self.sheet_only {
                 let view = self.view(ui);

@@ -18,18 +18,63 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 pub(super) mod omp_controls;
+
+const MAPPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const RPC_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
+const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
+
+fn next_settle_retry(delay: Duration) -> Duration {
+    (delay * 2).min(RPC_POLL_INTERVAL)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcPollKind {
+    Usage,
+    Roster {
+        generation: u64,
+        prompt_epoch: u64,
+        child_epoch: u64,
+    },
+}
+
+struct RpcPoll {
+    kind: RpcPollKind,
+    due: Instant,
+    interval: Duration,
+}
+
+impl RpcPoll {
+    fn new(kind: RpcPollKind, now: Instant) -> Self {
+        Self {
+            kind,
+            due: now + RPC_POLL_INTERVAL,
+            interval: RPC_POLL_INTERVAL,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        // Native lifecycle events cover normal exits. The roster is a
+        // bounded fallback for missed exits or session-local registry resets.
+        if matches!(self.kind, RpcPollKind::Roster { .. }) {
+            self.interval = (self.interval * 2).min(MAX_ROSTER_POLL_INTERVAL);
+        }
+        self.due = now + self.interval;
+    }
+}
 
 struct State {
     config: Value,
@@ -86,6 +131,14 @@ impl State {
         }
     }
 
+    fn set_native(&mut self, native: Value) {
+        if self.native["sessionId"] != native["sessionId"] {
+            self.account = None;
+        }
+        self.native = native;
+        self.update_features();
+    }
+
     fn info(&self, provider: &str) -> Value {
         json!({"provider":provider,"sessionId":self.native["sessionId"],"model":catalog::model_id(&self.native["model"]).or_else(||self.config["model"].as_str().map(str::to_owned)),"thinkingOptionId":self.native["thinkingLevel"],"modeId":self.mode,"features":self.features.as_ref()})
     }
@@ -107,6 +160,9 @@ struct Inner {
     generation: AtomicU64,
     /// Apply roster observations in the same order as native child frames.
     frame_gate: tokio::sync::Mutex<()>,
+    maintenance_wake: Arc<Notify>,
+    // Ordered frame hints for the active settle waiter (or its invalidation).
+    settle_changed: watch::Sender<()>,
     operation: tokio::sync::Mutex<()>,
     manual_compaction: AtomicBool,
     compaction_started: AtomicBool,
@@ -184,12 +240,7 @@ impl Inner {
     }
     async fn refresh(&self) -> Result<Value> {
         let state = self.runtime()?.request(json!({"type":"get_state"})).await?;
-        let mut data = self.state.lock().unwrap();
-        if data.native["sessionId"] != state["sessionId"] {
-            data.account = None;
-        }
-        data.native = state.clone();
-        data.update_features();
+        self.state.lock().unwrap().set_native(state.clone());
         Ok(state)
     }
     /// Whether the run of `turn` waits for outside work before its next model loop.
@@ -218,13 +269,16 @@ impl Inner {
             });
         self.holds.emit(&self.sink, event).await?;
         if let Some((key, terminal)) = descriptor {
-            self.child_status.send_if_modified(|statuses| {
+            let changed = self.child_status.send_if_modified(|statuses| {
                 if statuses.get(&key) == Some(&terminal) {
                     return false;
                 }
                 statuses.insert(key, terminal);
                 true
             });
+            if changed && self.spec.family == "omp" {
+                self.maintenance_wake.notify_one();
+            }
         }
         if session_ended {
             self.child_status.send_modify(|statuses| {
@@ -259,8 +313,11 @@ impl Inner {
                 state.prompt_id = None;
                 state.prompt_results.clear();
                 state.prompt_epoch += 1;
-                state.settling = false;
+                if std::mem::take(&mut state.settling) {
+                    self.settle_changed.send_replace(());
+                }
                 state.awaiting_work = false;
+                self.maintenance_wake.notify_one();
             }
             self.emit(event).await?;
         }
@@ -270,12 +327,15 @@ impl Inner {
     /// change re-checks this runtime generation and turn after each await.
     async fn settle(
         self: Arc<Self>,
+        runtime: Arc<Transport>,
         frame: Value,
         generation: u64,
         turn: Option<String>,
         epoch: u64,
+        mut changed: watch::Receiver<()>,
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let mut delay = FIRST_SETTLE_RETRY;
         let owned = |inner: &Self, state: &State| {
             !inner.closed.load(Ordering::Acquire)
                 && inner.generation.load(Ordering::Acquire) == generation
@@ -288,11 +348,18 @@ impl Inner {
             if !owned(self.as_ref(), &self.state.lock().unwrap()) {
                 return;
             }
-            let refreshed = tokio::select! {
-                _ = self.context.cancel.cancelled() => return,
-                result = tokio::time::timeout_at(deadline, self.refresh()) => result.ok(),
+            let refreshed = if Instant::now() >= deadline {
+                None
+            } else {
+                tokio::select! {
+                    _ = self.context.cancel.cancelled() => return,
+                    result = tokio::time::timeout_at(
+                        deadline,
+                        runtime.request(json!({"type":"get_state"})),
+                    ) => result.ok(),
+                }
             };
-            if tokio::time::Instant::now() >= deadline && refreshed.is_none() {
+            if refreshed.is_none() {
                 let _frames = self.frame_gate.lock().await;
                 {
                     let mut state = self.state.lock().unwrap();
@@ -306,10 +373,12 @@ impl Inner {
                 let _=self.accept_events(vec![json!({"type":"turn_failed","provider":self.spec.id,"turnId":turn,"error":"OMP provider idle deadline exceeded"})]).await;
                 return;
             }
-            if let Some(Ok(state)) = refreshed
-                && state["isStreaming"] != true
-                && state["isCompacting"] != true
-                && state.get("isSettled").is_none_or(|settled| settled == true)
+            if let Some(Ok(native)) = refreshed
+                && native["isStreaming"] != true
+                && native["isCompacting"] != true
+                && native
+                    .get("isSettled")
+                    .is_none_or(|settled| settled == true)
             {
                 let frames = self.frame_gate.lock().await;
                 let (events, refresh_controls) = {
@@ -318,6 +387,8 @@ impl Inner {
                         return;
                     }
                     state.settling = false;
+                    self.maintenance_wake.notify_one();
+                    state.set_native(native);
                     (
                         state.mapper.map(&frame),
                         std::mem::take(&mut state.refresh_after_prompt),
@@ -331,7 +402,14 @@ impl Inner {
                 self.poll_usage(turn).await;
                 return;
             }
-            tokio::select! {_ = self.context.cancel.cancelled()=>return,_=tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)))=>{}}
+            // Recent OMP emits an ordered session_settled hint. Older
+            // runtimes may omit it, so keep a bounded, backed-off state check.
+            tokio::select! {
+                _ = self.context.cancel.cancelled() => return,
+                _ = changed.changed() => {},
+                _ = tokio::time::sleep_until(deadline.min(Instant::now() + delay)) => {},
+            }
+            delay = next_settle_retry(delay);
         }
     }
     fn no_turn(self: &Arc<Self>, mut frame: Value, delay: Duration) {
@@ -409,25 +487,123 @@ impl Inner {
         };
         let _ = self.accept_events(events).await;
     }
+    async fn maintain(
+        weak: Weak<Self>,
+        wake: Arc<Notify>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let mut mapper_due = None;
+        let mut rpc: Option<RpcPoll> = None;
+        loop {
+            let Some(inner) = weak.upgrade() else {
+                return Ok(());
+            };
+            let (mapper_ready, rpc_kind) = {
+                let state = inner.state.lock().unwrap();
+                if state.dead || inner.closed.load(Ordering::Acquire) {
+                    (false, None)
+                } else {
+                    let kind = if state.active.is_some() {
+                        Some(RpcPollKind::Usage)
+                    } else if inner.spec.family == "omp"
+                        && !state.settling
+                        && state.mapper.has_running_omp_children()
+                    {
+                        Some(RpcPollKind::Roster {
+                            generation: inner.generation.load(Ordering::Acquire),
+                            prompt_epoch: state.prompt_epoch,
+                            child_epoch: state.omp_child_start_epoch,
+                        })
+                    } else {
+                        None
+                    };
+                    (state.mapper.has_pending_poll(), kind)
+                }
+            };
+            let now = Instant::now();
+            if mapper_ready {
+                mapper_due.get_or_insert(now + MAPPER_POLL_INTERVAL);
+            } else {
+                mapper_due = None;
+            }
+            if rpc.as_ref().map(|poll| poll.kind) != rpc_kind {
+                rpc = rpc_kind.map(|kind| RpcPoll::new(kind, now));
+            }
+            if mapper_due.is_some_and(|due| due <= now) {
+                inner.poll_mapper().await?;
+                mapper_due = Some(Instant::now() + MAPPER_POLL_INTERVAL);
+                continue;
+            }
+            if let Some(poll) = rpc.as_mut().filter(|poll| poll.due <= now) {
+                match poll.kind {
+                    RpcPollKind::Usage => inner.poll_usage(None).await,
+                    RpcPollKind::Roster { .. } => inner.reconcile_omp_children().await?,
+                }
+                poll.advance(Instant::now());
+                continue;
+            }
+            let next = mapper_due
+                .into_iter()
+                .chain(rpc.as_ref().map(|poll| poll.due))
+                .min();
+            // No timer and no strong reference while an idle session waits for work.
+            drop(inner);
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = wake.notified() => {},
+                _ = async {
+                    if let Some(next) = next {
+                        tokio::time::sleep_until(next).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
+            }
+        }
+    }
+
+    async fn poll_mapper(self: &Arc<Self>) -> Result<()> {
+        let _frames = self.frame_gate.lock().await;
+        let (events, children) = {
+            let mut state = self.state.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) || state.dead {
+                return Ok(());
+            }
+            (state.mapper.poll(), state.mapper.drain_child_sessions())
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        for child in children {
+            self.follow_child(child, generation);
+        }
+        self.accept_events(events).await
+    }
+
     /// Read OMP's session-scoped roster only while we have children to reconcile.
     /// Elapsed time is not liveness: a quiet child on the roster stays running.
     async fn reconcile_omp_children(&self) -> Result<()> {
-        let (generation, epoch, child_epoch, candidates) = {
-            let state = self.state.lock().unwrap();
-            if state.active.is_some() || state.settling || state.dead {
+        let (generation, epoch, child_epoch, candidates, runtime) = {
+            let _frames = self.frame_gate.lock().await;
+            let (generation, epoch, child_epoch, candidates) = {
+                let state = self.state.lock().unwrap();
+                if state.active.is_some()
+                    || state.settling
+                    || state.dead
+                    || self.closed.load(Ordering::Acquire)
+                {
+                    return Ok(());
+                }
+                (
+                    self.generation.load(Ordering::Acquire),
+                    state.prompt_epoch,
+                    state.omp_child_start_epoch,
+                    state.mapper.running_omp_children(),
+                )
+            };
+            if candidates.is_empty() {
                 return Ok(());
             }
-            (
-                self.generation.load(Ordering::Acquire),
-                state.prompt_epoch,
-                state.omp_child_start_epoch,
-                state.mapper.running_omp_children(),
-            )
+            (generation, epoch, child_epoch, candidates, self.runtime()?)
         };
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let runtime = self.runtime()?;
         let Some(roster) = omp_subagent_roster(&runtime).await else {
             return Ok(());
         };
@@ -460,6 +636,12 @@ impl Inner {
         }
         if self.spec.family == "omp" && frame["type"] == "manual_compaction_end" {
             self.compaction_ends.send_modify(|ends| *ends += 1);
+        }
+        if self.spec.family == "omp" && frame["type"] == "session_settled" {
+            if self.state.lock().unwrap().settling {
+                self.settle_changed.send_replace(());
+            }
+            return Ok(());
         }
         // Output of an internal bridge command never belongs to the conversation. The
         // command runs under the operation gate while idle, and its reply closes the
@@ -540,6 +722,13 @@ impl Inner {
             {
                 return Ok(());
             }
+            if state.settling
+                && matches!(frame["type"].as_str(), Some("agent_start" | "turn_start"))
+            {
+                state.settling = false;
+                self.settle_changed.send_replace(());
+                self.maintenance_wake.notify_one();
+            }
             if frame["type"] == "turn_start" {
                 state.turn_started = true;
                 state.prompt_epoch += 1;
@@ -567,7 +756,10 @@ impl Inner {
                 // deadline from an earlier run in this session stretch.
                 let changed = {
                     let mut state = self.state.lock().unwrap();
-                    state.settling = false;
+                    if std::mem::take(&mut state.settling) {
+                        self.settle_changed.send_replace(());
+                        self.maintenance_wake.notify_one();
+                    }
                     let awaiting = frame["awaitingAsyncWork"] == true;
                     (state.awaiting_work != awaiting).then(|| {
                         state.awaiting_work = awaiting;
@@ -584,11 +776,22 @@ impl Inner {
                 if state.settling && frame["isTerminal"] != true {
                     return Ok(());
                 }
-                state.settling = true;
+                if std::mem::replace(&mut state.settling, true) {
+                    self.settle_changed.send_replace(());
+                }
                 state.settle_epoch += 1;
                 (state.active.clone(), state.settle_epoch)
             };
-            tokio::spawn(self.clone().settle(frame, generation, turn, epoch));
+            let changed = self.settle_changed.subscribe();
+            tokio::spawn(self.clone().settle(
+                self.runtime()?,
+                frame,
+                generation,
+                turn,
+                epoch,
+                changed,
+            ));
+            self.maintenance_wake.notify_one();
             return Ok(());
         }
         if frame["type"] == "agent_start" {
@@ -610,6 +813,7 @@ impl Inner {
                     return Ok(());
                 }
                 state.dead = true;
+                self.settle_changed.send_replace(());
                 state.native["isStreaming"] = json!(false);
                 state.native["isCompacting"] = json!(false);
                 for (_, reply) in state.extension_results.drain() {
@@ -692,15 +896,30 @@ impl Inner {
         }
         let (events, responses, children) = {
             let mut state = self.state.lock().unwrap();
-            if frame["type"] == "subagent_lifecycle"
-                && matches!(
-                    frame["payload"]["status"].as_str(),
-                    Some("started" | "running")
-                )
+            let kind = frame["type"].as_str().unwrap_or_default();
+            let may_start_poll = matches!(
+                (self.spec.family.as_str(), kind),
+                ("pi", "tool_execution_end") | ("omp", "subagent_lifecycle" | "subagent_progress")
+            ) && !state.mapper.has_pending_poll();
+            let events = state.mapper.map(&frame);
+            if may_start_poll && state.mapper.has_pending_poll() {
+                self.maintenance_wake.notify_one();
+            }
+            if self.spec.family == "omp"
+                && (kind == "subagent_lifecycle"
+                    && matches!(
+                        frame["payload"]["status"].as_str(),
+                        Some("started" | "running")
+                    )
+                    || kind == "tool_execution_end"
+                        && events.iter().any(|event| {
+                            event["type"] == "provider_subagent"
+                                && event["event"]["status"] == "running"
+                        }))
             {
                 state.omp_child_start_epoch = state.omp_child_start_epoch.wrapping_add(1);
+                self.maintenance_wake.notify_one();
             }
-            let events = state.mapper.map(&frame);
             if self.login_active.load(Ordering::Acquire)
                 && frame["type"] == "extension_ui_request"
                 && frame["method"] == "input"
@@ -1084,6 +1303,9 @@ impl Inner {
             data.prompt_results.clear();
             data.prompt_epoch += 1;
             data.live = false;
+            data.settling = false;
+            self.settle_changed.send_replace(());
+            self.maintenance_wake.notify_one();
             data.bridged_tools = identities.clone();
             data.mapper.set_bridged_tools(&identities);
             ended_children
@@ -1568,6 +1790,8 @@ impl Session {
             closed: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             frame_gate: tokio::sync::Mutex::new(()),
+            maintenance_wake: Arc::new(Notify::new()),
+            settle_changed: watch::channel(()).0,
             operation: tokio::sync::Mutex::new(()),
             manual_compaction: AtomicBool::new(false),
             compaction_started: AtomicBool::new(false),
@@ -1684,41 +1908,11 @@ impl Session {
                 runtime.close().await.ok();
                 return Err(error);
             }
-            let weak = Arc::downgrade(&inner);
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(250));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut count = 0u32;
-                loop {
-                    interval.tick().await;
-                    let Some(inner) = weak.upgrade() else {
-                        break;
-                    };
-                    if inner.closed.load(Ordering::Acquire) || inner.state.lock().unwrap().dead {
-                        break;
-                    }
-                    let generation = inner.generation.load(Ordering::Acquire);
-                    let (events, children) = {
-                        let mut state = inner.state.lock().unwrap();
-                        (state.mapper.poll(), state.mapper.drain_child_sessions())
-                    };
-                    for child in children {
-                        inner.follow_child(child, generation);
-                    }
-                    if inner.accept_events(events).await.is_err() {
-                        break;
-                    }
-                    count = count.wrapping_add(1);
-                    let active = inner.state.lock().unwrap().active.is_some();
-                    if count.is_multiple_of(12) {
-                        if active {
-                            inner.poll_usage(None).await;
-                        } else if omp && inner.reconcile_omp_children().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            });
+            tokio::spawn(Inner::maintain(
+                Arc::downgrade(&inner),
+                inner.maintenance_wake.clone(),
+                inner.context.cancel.clone(),
+            ));
         }
         Ok(Arc::new(Self {
             persistence_enabled: config["internal"] != true
@@ -1809,7 +2003,9 @@ impl Session {
             state.turn_started = false;
             state.turn_has_user = false;
             state.live = true;
-            state.settling = false;
+            if std::mem::take(&mut state.settling) {
+                self.inner.settle_changed.send_replace(());
+            }
             state.acknowledgement = Some((turn.clone(), acknowledgement));
             state.mapper.begin_turn(&turn);
             state.mapper.queue_client_message(
@@ -1817,6 +2013,7 @@ impl Session {
                 options["clientMessageId"].as_str(),
             );
         }
+        self.inner.maintenance_wake.notify_one();
         if behavior.is_some() {
             let event = self.inner.state.lock().unwrap().mapper.announce_turn();
             self.inner.emit(event).await?;
@@ -2716,6 +2913,50 @@ impl AgentSession for Session {
                 .as_str()
                 .and_then(omp_controls::slash)
                 .is_some_and(|(name, args)| name.eq_ignore_ascii_case("clear") && args.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_roster_is_checked_four_times_per_minute_instead_of_twenty() {
+        let start = Instant::now();
+        let mut roster = RpcPoll::new(
+            RpcPollKind::Roster {
+                generation: 1,
+                prompt_epoch: 1,
+                child_epoch: 1,
+            },
+            start,
+        );
+        let mut checks = Vec::new();
+        while roster.due <= start + Duration::from_secs(60) {
+            checks.push((roster.due - start).as_secs());
+            roster.advance(roster.due);
+        }
+        assert_eq!(checks, [3, 9, 21, 45]);
+        assert_eq!(roster.due - start, Duration::from_secs(69));
+
+        let mut usage = RpcPoll::new(RpcPollKind::Usage, start);
+        for second in (3..=60).step_by(3) {
+            assert_eq!(usage.due - start, Duration::from_secs(second));
+            usage.advance(usage.due);
+        }
+    }
+
+    #[test]
+    fn settle_fallback_checks_fourteen_instead_of_three_hundred_one_times_in_thirty_seconds() {
+        let mut elapsed = Duration::ZERO;
+        let mut delay = FIRST_SETTLE_RETRY;
+        let mut checks = 0;
+        while elapsed <= Duration::from_secs(30) {
+            checks += 1;
+            elapsed += delay;
+            delay = next_settle_retry(delay);
+        }
+        assert_eq!(checks, 14); // 0, 0.1, 0.3, 0.7, 1.5, 3.1, then every 3 s.
     }
 }
 

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Settings can check for and install OMP updates on a host, under **Settings → your host → Version → Agent tools** and in the provider's own sheet. Passession runs OMP's own updater on the daemon's computer and shows the installed and available versions. Sessions that are running keep their version until they restart. A provider profile with its own command opts in with `options.toolUpdate: "self"`; `"off"` hides the update. Installations managed by another package manager are reported as such and not changed.
+
+### Changed
+
+- Host settings are split by what you are connecting. **Daemon server** holds the local daemon's start and status, direct connections from other devices and their password, pairing and relay, web UI, restart and diagnostics. **App connections** lists how this app reaches the host. **Connected daemons** holds daemon-to-daemon connections and the hub. The overview links to all three.
+- A daemon-to-daemon connection can be entered as an address, port and password, as well as a pairing link. The list shows each connection's state, and the page says how another daemon connects to this one.
+- Idle Pi and OMP sessions no longer wake four times a second to check for updates. OMP uses its turn-complete notification when available. Large provider replies and streaming updates cost less CPU to deliver.
+- Reduced daemon CPU usage while streaming agent replies and tool output, especially with multiple connected clients.
+- Reduced CPU use for idle terminals and workspace subscriptions, with bounded refresh intervals for quiet or degraded watches.
+
+### Fixed
+
+- An OMP provider configured with `--session-id` can reopen its saved conversation on OMP 19.4.11 without trying to create a new session.
+
 ## 0.13.58 - 2026-12-10
 
 ### Fixed

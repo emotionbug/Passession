@@ -1,15 +1,39 @@
 use super::fs;
 use anyhow::Result;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::{
+    sync::{Mutex, mpsc, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
+
+const FALLBACK_MIN: Duration = Duration::from_secs(5);
+const FALLBACK_MAX: Duration = Duration::from_secs(30);
+
+async fn wait_for_fallback(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn next_fallback(current: Duration, polled: bool, changed: bool) -> Duration {
+    if changed || !polled {
+        FALLBACK_MIN
+    } else {
+        (current * 2).min(FALLBACK_MAX)
+    }
+}
 
 pub struct Observers {
     targets: Mutex<HashMap<PathBuf, Weak<Target>>>,
@@ -53,24 +77,29 @@ impl Observers {
                 receiver: shared.sender.subscribe(),
             });
         }
-        let (events, mut event_rx) = mpsc::channel::<bool>(1);
+        let (events, mut event_rx) = mpsc::channel::<()>(1);
         let watched = target.clone();
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let parent = watched.parent().unwrap_or(&watched).to_owned();
+        let failed = Arc::new(AtomicBool::new(false));
         let failure = failed.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let relevant = match &event {
+                match event {
                     Ok(event) => {
-                        event.paths.is_empty() || event.paths.iter().any(|path| path == &watched)
+                        if event.need_rescan()
+                            || (matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)))
+                                && event.paths.contains(&parent))
+                        {
+                            failure.store(true, Ordering::Release);
+                        } else if matches!(event.kind, EventKind::Access(_))
+                            || (!event.paths.is_empty() && !event.paths.contains(&watched))
+                        {
+                            return;
+                        }
                     }
-                    Err(_) => true,
-                };
-                if event.is_err() {
-                    failure.store(true, std::sync::atomic::Ordering::Release);
+                    Err(_) => failure.store(true, Ordering::Release),
                 }
-                if relevant {
-                    let _ = events.try_send(event.is_err());
-                }
+                let _ = events.try_send(());
             })
             .ok();
         if watcher.as_mut().is_some_and(|watcher| {
@@ -93,24 +122,36 @@ impl Observers {
         let cancel = self.cancel.child_token();
         tokio::spawn(async move {
             let mut watcher: Option<RecommendedWatcher> = watcher;
-            let mut fallback = tokio::time::interval(Duration::from_secs(5));
-            fallback.tick().await;
+            let mut delay = FALLBACK_MIN;
+            let mut fallback = watcher.is_none().then(|| Instant::now() + delay);
             loop {
-                tokio::select! {biased;
-                    _=cancel.cancelled()=>break,
-                    _=sender.closed()=>break,
-                    event=event_rx.recv(),if watcher.is_some()=>{
-                        if failed.load(std::sync::atomic::Ordering::Acquire){watcher=None;continue;}
-                        match event {Some(true)|None=>{watcher=None;continue;},Some(false)=>{}}
-                        loop {tokio::select!{biased;
-                            _=cancel.cancelled()=>return,
-                            _=sender.closed()=>return,
-                            event=event_rx.recv()=>{if event!=Some(false){watcher=None;break;}},
-                            _=tokio::time::sleep(Duration::from_millis(50))=>break,
-                        }}
-                    },
-                    _=fallback.tick(),if watcher.is_none()=>{},
-                }
+                let polled = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = sender.closed() => break,
+                    event = event_rx.recv(), if watcher.is_some() => {
+                        if event.is_none() || failed.load(Ordering::Acquire) {
+                            watcher = None;
+                        } else {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    _ = sender.closed() => return,
+                                    event = event_rx.recv() => {
+                                        if event.is_none() || failed.load(Ordering::Acquire) {
+                                            watcher = None;
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => break,
+                                }
+                            }
+                        }
+                        false
+                    }
+                    _ = wait_for_fallback(fallback) => true,
+                };
                 let (c, p, h) = (cwd.clone(), path.clone(), home.clone());
                 let version =
                     match tokio::task::spawn_blocking(move || fs::version(&c, &p, &h)).await {
@@ -119,10 +160,14 @@ impl Observers {
                     };
                 let changed = {
                     let prior = sender.borrow();
-                    fingerprint(&prior) != fingerprint(&version)
+                    !same_version(&prior, &version)
                 };
                 if changed && sender.send(version).is_err() {
                     break;
+                }
+                if watcher.is_none() {
+                    delay = next_fallback(delay, polled, changed);
+                    fallback = Some(Instant::now() + delay);
                 }
             }
         });
@@ -132,17 +177,31 @@ impl Observers {
         })
     }
 }
-fn fingerprint(value: &Value) -> String {
-    if value["status"] == "ready" {
-        format!("ready:{}", value["revision"])
-    } else {
-        value["status"].to_string()
-    }
+fn same_version(left: &Value, right: &Value) -> bool {
+    left["status"] == right["status"]
+        && (left["status"] != "ready" || left["revision"] == right["revision"])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn file_watch_fallback_never_catches_up_and_backs_off_only_when_unchanged() {
+        assert!(
+            tokio::time::timeout(FALLBACK_MAX, wait_for_fallback(None))
+                .await
+                .is_err()
+        );
+        let mut delay = next_fallback(FALLBACK_MAX, false, false);
+        for expected in [5, 10, 20, 30, 30] {
+            let now = Instant::now();
+            wait_for_fallback(Some(now + delay)).await;
+            assert_eq!(now.elapsed(), Duration::from_secs(expected));
+            delay = next_fallback(delay, true, false);
+        }
+        assert_eq!(next_fallback(delay, true, true), FALLBACK_MIN);
+    }
     #[tokio::test]
     async fn replacement_missing_and_last_release() {
         let dir = tempfile::tempdir().unwrap();

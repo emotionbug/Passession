@@ -2839,7 +2839,9 @@
     },
     "hostSections": {
       "projects": "Projects",
-      "connections": "Connections",
+      "connections": "App connections",
+      "server": "Daemon server",
+      "peers": "Connected daemons",
       "agents": "Agents",
       "metadata": "Metadata",
       "workspaces": "Workspaces",

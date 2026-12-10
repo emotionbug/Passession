@@ -11,14 +11,16 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct State {
-    stage: EventStage,
-    pending: bool,
+    stage: Option<EventStage>,
+    // Includes the batch the pump has taken out of `stage` but not yet delivered.
+    pumping: bool,
     failure: Option<String>,
 }
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
     writers: AtomicUsize,
+    direct: mpsc::WeakSender<Value>,
     consumer_gone: CancellationToken,
     runtime: Weak<Transport>,
 }
@@ -44,7 +46,30 @@ impl Sender {
         if let Some(error) = &state.failure {
             return Err(anyhow!(error.clone()));
         }
-        if let Err(error) = state.stage.push(event).await {
+        let event = if state.pumping {
+            event
+        } else {
+            let Some(output) = self.0.direct.upgrade() else {
+                bail!("Provider event consumer closed");
+            };
+            match output.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("Provider event consumer closed")
+                }
+                Err(mpsc::error::TrySendError::Full(event)) => {
+                    state.pumping = true;
+                    self.0.changed.notify_one();
+                    event
+                }
+            }
+        };
+        if let Err(error) = state
+            .stage
+            .get_or_insert_with(EventStage::default)
+            .push(event)
+            .await
+        {
             let message = format!("Provider event spool failed: {error}");
             state.failure = Some(message.clone());
             drop(state);
@@ -54,9 +79,6 @@ impl Sender {
             }
             return Err(anyhow!(message));
         }
-        state.pending = true;
-        drop(state);
-        self.0.changed.notify_one();
         Ok(())
     }
 }
@@ -69,16 +91,17 @@ impl Sender {
 /// never abandons accepted frames. The pump ends only after every writer (the
 /// stdout reader and the exit waiter, whose process_exit is terminal) is gone
 /// and the spool is drained, or after the consumer closes.
-pub(super) fn channel(runtime: &Arc<Transport>) -> (Sender, mpsc::Receiver<Value>) {
+pub(super) fn channel(runtime: Weak<Transport>) -> (Sender, mpsc::Receiver<Value>) {
+    // The spool, not another large frame-count-only queue, owns the backlog.
+    let (output, receiver) = mpsc::channel(1);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
         changed: Notify::new(),
         writers: AtomicUsize::new(1),
+        direct: output.downgrade(),
         consumer_gone: CancellationToken::new(),
-        runtime: Arc::downgrade(runtime),
+        runtime,
     });
-    // The spool, not another large frame-count-only queue, owns the backlog.
-    let (output, receiver) = mpsc::channel(1);
     let delivery = shared.clone();
     tokio::spawn(async move {
         let _consumer = delivery.consumer_gone.clone().drop_guard();
@@ -104,10 +127,10 @@ async fn pump(shared: &Shared, output: &mpsc::Sender<Value>) -> Result<()> {
             if let Some(error) = &state.failure {
                 return Err(anyhow!(error.clone()));
             }
-            if state.pending {
-                state.pending = false;
-                Some(std::mem::take(&mut state.stage))
+            if let Some(stage) = state.stage.take() {
+                Some(stage)
             } else {
+                state.pumping = false;
                 if shared.writers.load(Ordering::Acquire) == 0 {
                     return Ok(());
                 }
@@ -130,5 +153,26 @@ async fn pump(shared: &Shared, output: &mpsc::Sender<Value>) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_events_cannot_overtake_a_batch_waiting_for_receiver_space() {
+        let (tx, mut rx) = channel(Weak::new());
+        for n in 0..3 {
+            tx.send(json!(n)).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(rx.recv().await.unwrap(), 0);
+        tx.send(json!(3)).await.unwrap();
+        drop(tx);
+        for n in 1..4 {
+            assert_eq!(rx.recv().await.unwrap(), n);
+        }
+        assert!(rx.recv().await.is_none());
     }
 }

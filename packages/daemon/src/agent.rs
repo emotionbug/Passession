@@ -419,6 +419,18 @@ impl AgentManager {
             None => None,
         })
     }
+    pub(crate) async fn active_provider_sessions(&self, provider: &str) -> usize {
+        let cells: Vec<_> = self.agents.read().await.values().cloned().collect();
+        let mut active = 0;
+        for cell in cells {
+            let data = cell.data.lock().await;
+            if data.session.is_some() && !data.owner_ended && data.snapshot["provider"] == provider {
+                active += 1;
+            }
+        }
+        active
+    }
+
     /// Authoritative state for ownership checks and mutations, including internal
     /// agents which have no persisted fallback. Never substitute a read-only view.
     pub async fn agent_snapshot(&self, id: &str) -> Result<Option<Value>> {

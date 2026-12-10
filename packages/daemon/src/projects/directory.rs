@@ -3,14 +3,21 @@ use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{Notify, broadcast, watch},
+    time::Instant,
+};
 
 use crate::{agent::AgentManager, state::AppState};
 
@@ -24,9 +31,8 @@ pub struct DirectoryRequestError {
 #[derive(Default)]
 pub struct DirectoryState {
     state: Mutex<ProjectionState>,
-    /// The shared workspace observer's channel; the observer task owns the only
-    /// strong reference, so subscribers see it close when the observer stops.
-    observer: Mutex<Weak<ObservationSender>>,
+    /// The task owns the observer; subscriptions only keep channel receivers.
+    observer: Mutex<Weak<WorkspaceObserver>>,
 }
 
 #[derive(Default)]
@@ -36,11 +42,24 @@ struct ProjectionState {
 }
 
 impl DirectoryState {
+    pub(crate) fn invalidate(&self) {
+        if let Some(observer) = self
+            .observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade()
+        {
+            observer.wake.notify_one();
+        }
+    }
+
     pub fn mark_archiving(&self, ids: &[String], at: &str) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for id in ids {
             state.archiving.insert(id.clone(), at.to_owned());
         }
+        drop(state);
+        self.invalidate();
     }
 
     pub fn clear_archiving(&self, ids: &[String]) {
@@ -48,6 +67,8 @@ impl DirectoryState {
         for id in ids {
             state.archiving.remove(id);
         }
+        drop(state);
+        self.invalidate();
     }
 }
 
@@ -532,7 +553,11 @@ async fn build_entries_ref(
             &now,
         );
         let archiving = state.archiving.get(id).map_or(Value::Null, |at| json!(at));
-        if let Some(at) = &at {
+        if let Some(at) = &at
+            && !state.buckets.get(id).is_some_and(|old| {
+                old.0 == contribution.bucket && old.1.as_str() == at.as_str()
+            })
+        {
             state
                 .buckets
                 .insert(id.to_owned(), (contribution.bucket, at.clone()));
@@ -547,7 +572,56 @@ async fn build_entries_ref(
     Ok(entries)
 }
 
-type ObservationSender = watch::Sender<Option<Arc<Observation>>>;
+const WORKSPACE_REFRESH_MIN: Duration = Duration::from_secs(1);
+const WORKSPACE_REFRESH_MAX: Duration = Duration::from_secs(8);
+
+struct WorkspaceObserver {
+    sender: watch::Sender<Option<Arc<Observation>>>,
+    wake: Notify,
+    joined: AtomicBool,
+}
+
+impl WorkspaceObserver {
+    fn publish(&self, observation: Observation, joined: bool) -> bool {
+        self.sender.send_if_modified(|current| {
+            if !joined
+                && current.as_ref().is_some_and(|value| value.same_records(&observation))
+            {
+                return false;
+            }
+            *current = Some(Arc::new(observation));
+            true
+        })
+    }
+
+    async fn wait(
+        &self,
+        agents: &mut broadcast::Receiver<Arc<Value>>,
+        earliest: Instant,
+        fallback: Instant,
+    ) -> bool {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.sender.closed() => return false,
+                _ = tokio::time::sleep_until(fallback) => return true,
+                _ = self.wake.notified() => break,
+                event = agents.recv() => match event {
+                    Ok(event) if matches!(event["type"].as_str(), Some("agent_state" | "agent_deleted"))
+                        || event["type"] == "provider_subagent" && event["event"]["type"] != "timeline" => break,
+                    Ok(_) => {},
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return false,
+                },
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = self.sender.closed() => false,
+            _ = tokio::time::sleep_until(earliest) => true,
+        }
+    }
+}
 
 /// One rebuild of the workspace directory, shared by every `fetch_workspaces`
 /// subscription. Each subscriber applies its own filter to the same result.
@@ -594,6 +668,11 @@ impl Observation {
         let entries = build_entries_ref(app, &records, &projects, None).await?;
         Ok(Self::new(started, entries, records, projects))
     }
+    fn same_records(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.records == other.records
+            && self.projects == other.projects
+    }
 
     pub(super) fn started(&self) -> Instant {
         self.started
@@ -627,33 +706,63 @@ pub(super) fn observe_workspaces(app: &Arc<AppState>) -> watch::Receiver<Option<
         .unwrap_or_else(|error| error.into_inner());
     // Receivers are only added under this lock, so a sender with no receivers
     // belongs to an observer that is stopping and must not be rejoined.
-    if let Some(sender) = observer.upgrade()
-        && sender.receiver_count() > 0
+    if let Some(observer) = observer.upgrade()
+        && observer.sender.receiver_count() > 0
     {
-        return sender.subscribe();
+        let receiver = observer.sender.subscribe();
+        observer.joined.store(true, AtomicOrdering::Release);
+        observer.wake.notify_one();
+        return receiver;
     }
     let (sender, receiver) = watch::channel(None);
-    let sender = Arc::new(sender);
-    *observer = Arc::downgrade(&sender);
-    tokio::spawn(run_observer(Arc::downgrade(app), sender));
+    let task = Arc::new(WorkspaceObserver {
+        sender,
+        wake: Notify::new(),
+        joined: AtomicBool::new(false),
+    });
+    *observer = Arc::downgrade(&task);
+    tokio::spawn(run_observer(
+        Arc::downgrade(app),
+        task,
+        app.agents.subscribe_events(),
+    ));
     receiver
 }
 
-async fn run_observer(weak: Weak<AppState>, sender: Arc<ObservationSender>) {
-    let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = sender.closed() => break,
-            _ = timer.tick() => {}
-        }
+async fn run_observer(
+    weak: Weak<AppState>,
+    observer: Arc<WorkspaceObserver>,
+    mut agents: broadcast::Receiver<Arc<Value>>,
+) {
+    let mut fallback = WORKSPACE_REFRESH_MIN;
+    while observer.sender.receiver_count() > 0 {
+        // A joining subscriber may have seen an intermediate value that has
+        // since reverted to the last shared value; give it a fresh baseline.
+        let joined = observer.joined.swap(false, AtomicOrdering::AcqRel);
         let Some(app) = weak.upgrade() else { break };
         match Observation::build(&app).await {
             Ok(observation) => {
-                sender.send_replace(Some(Arc::new(observation)));
+                fallback = if observer.publish(observation, joined) {
+                    WORKSPACE_REFRESH_MIN
+                } else {
+                    (fallback * 2).min(WORKSPACE_REFRESH_MAX)
+                };
             }
-            Err(error) => tracing::warn!(%error, "Workspace subscription observation failed"),
+            Err(error) => {
+                tracing::warn!(%error, "Workspace subscription observation failed");
+                if joined {
+                    observer.joined.store(true, AtomicOrdering::Release);
+                }
+                fallback = (fallback * 2).min(WORKSPACE_REFRESH_MAX);
+            }
+        }
+        drop(app);
+        let now = Instant::now();
+        if !observer
+            .wait(&mut agents, now + WORKSPACE_REFRESH_MIN, now + fallback)
+            .await
+        {
+            break;
         }
     }
 }
@@ -1057,6 +1166,58 @@ pub fn paginate(request: &Value, entries: Vec<Value>, projects: &[Value]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn workspace_observer_wakes_on_relevant_changes_or_bounded_fallback() {
+        let (sender, receiver) = watch::channel(None);
+        let observer = WorkspaceObserver {
+            sender,
+            wake: Notify::new(),
+            joined: AtomicBool::new(false),
+        };
+        let (agent_tx, mut agents) = broadcast::channel(4);
+        let deadlines = |now| (now + WORKSPACE_REFRESH_MIN, now + WORKSPACE_REFRESH_MAX);
+        let start = Instant::now();
+        let (earliest, fallback) = deadlines(start);
+        agent_tx
+            .send(Arc::new(json!({"type":"provider_subagent","event":{"type":"timeline"}})))
+            .unwrap();
+        assert!(observer.wait(&mut agents, earliest, fallback).await);
+        assert_eq!(start.elapsed(), WORKSPACE_REFRESH_MAX);
+
+        let (earliest, fallback) = deadlines(Instant::now());
+        agent_tx.send(Arc::new(json!({"type":"agent_state"}))).unwrap();
+        assert!(observer.wait(&mut agents, earliest, fallback).await);
+        assert_eq!(Instant::now(), earliest);
+
+        let (earliest, fallback) = deadlines(Instant::now());
+        observer.wake.notify_one();
+        assert!(observer.wait(&mut agents, earliest, fallback).await);
+        assert_eq!(Instant::now(), earliest);
+
+        drop(receiver);
+        let (earliest, fallback) = deadlines(Instant::now());
+        assert!(!observer.wait(&mut agents, earliest, fallback).await);
+        assert!(Instant::now() < earliest);
+    }
+
+    #[test]
+    fn workspace_observer_only_publishes_equal_state_for_a_joiner() {
+        let (sender, mut receiver) = watch::channel(None);
+        let observer = WorkspaceObserver {
+            sender,
+            wake: Notify::new(),
+            joined: AtomicBool::new(false),
+        };
+        let snapshot = || Observation::new(Instant::now(), Vec::new(), Vec::new(), Vec::new());
+        assert!(observer.publish(snapshot(), false));
+        assert!(receiver.has_changed().unwrap());
+        receiver.borrow_and_update();
+        assert!(!observer.publish(snapshot(), false));
+        assert!(!receiver.has_changed().unwrap());
+        assert!(observer.publish(snapshot(), true));
+        assert!(receiver.has_changed().unwrap());
+    }
 
     #[test]
     fn source_attention_priority_and_terminal_states() {

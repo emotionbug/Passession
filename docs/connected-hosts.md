@@ -1,7 +1,8 @@
 # Connected hosts
 
 A connected host is a daemon-to-daemon registration owned by the daemon that stores it. To let
-agents on A delegate to B, register B on A with `paseo --host A host add` or `paseo.hosts`.
+agents on A delegate to B, register B on A with `paseo --host A host add`, `paseo.hosts`, or in the
+app under **Settings → host A → Connected daemons**.
 Management uses the stable `registrationId` created before B is reachable; delegation uses
 B's learned `serverId`.
 

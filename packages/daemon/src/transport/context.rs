@@ -390,16 +390,23 @@ impl RequestContext {
         } else {
             legacy_message(&mut message);
         }
-        self.queue(OutboundFrame::Text(self.encode_session(message)?))
+        self.queue(OutboundFrame::Text(self.encode_session(&message)?))
             .await
     }
-    fn encode_session(&self, message: Value) -> Result<String> {
+    fn encode_session(&self, message: &Value) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct SessionFrame<'a> {
+            r#type: &'static str,
+            message: &'a Value,
+        }
+
         if self.source.provenance == SourceProvenance::LegacyHub {
-            Ok(serde_json::to_string(&message)?)
+            Ok(serde_json::to_string(message)?)
         } else {
-            Ok(serde_json::to_string(
-                &json!({"type":"session","message":message}),
-            )?)
+            Ok(serde_json::to_string(&SessionFrame {
+                r#type: "session",
+                message,
+            })?)
         }
     }
     pub async fn send_flushed(&self, message: Value) -> Result<()> {
@@ -821,7 +828,7 @@ impl RequestContext {
             }
             None => json!({"type":"status","payload":{"status":"error","message":error}}),
         };
-        self.queue(OutboundFrame::Text(self.encode_session(reply)?))
+        self.queue(OutboundFrame::Text(self.encode_session(&reply)?))
             .await
     }
     pub(crate) fn register_events(
@@ -980,7 +987,7 @@ impl RequestContext {
                         projected["payload"]["shouldNotify"] = Value::Bool(should_notify);
                     }
                     legacy_message(&mut projected);
-                    let text = self.encode_session(projected)?;
+                    let text = self.encode_session(&projected)?;
                     *cached = Some(text.clone());
                     text
                 };
@@ -1000,7 +1007,7 @@ impl RequestContext {
             self.ensure_outbound(&message)?;
             let mut message = message;
             legacy_message(&mut message);
-            self.queue(OutboundFrame::Text(self.encode_session(message)?))
+            self.queue(OutboundFrame::Text(self.encode_session(&message)?))
                 .await?;
         }
         Ok(())
@@ -1053,7 +1060,7 @@ impl OwnedSubscription {
         } else {
             legacy_message(&mut message);
         }
-        let frame = OutboundFrame::Text(self.context.encode_session(message)?);
+        let frame = OutboundFrame::Text(self.context.encode_session(&message)?);
         self.deliver(frame).await
     }
     pub async fn emit_binary(&self, bytes: Bytes) -> Result<()> {
@@ -1285,5 +1292,52 @@ fn legacy_wants_event(event: &str, capabilities: &Value) -> bool {
         // Opt-in only: legacy clients do not understand receipt or maintenance updates.
         "agent.message_receipt.update" | "daemon.update.maintenance" => false,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_frame_matches_session_and_legacy_hub_wire_bytes() {
+        let message = json!({"type":"agent_stream","payload":{
+            "agentId":"agent","seq":1,"event":{"type":"timeline","item":{"text":"\"💡\"\n"}}
+        }});
+        for provenance in [SourceProvenance::Ordinary, SourceProvenance::LegacyHub] {
+            let (context, mut receiver) = RequestContext::attach_admitted(
+                SourceConfig {
+                    id: "source".into(),
+                    session_id: "session".into(),
+                    client_id: "client".into(),
+                    capabilities: json!({"owned_subscriptions":true}),
+                    principal: json!({}),
+                    permissions: Arc::new(RwLock::new(HashSet::from(["workspace.read".into()]))),
+                    routed: false,
+                    app_version: None,
+                    cancel: CancellationToken::new(),
+                },
+                provenance,
+            );
+            let owner = context
+                .for_request(json!({"type":"agent.timeline.set_subscription.request","requestId":"r"}))
+                .begin_subscription("timelines", None, None)
+                .unwrap();
+            owner.emit(message.clone()).await.unwrap();
+            assert!(receiver.try_recv().is_err());
+            owner.activate().await.unwrap();
+            let queued = receiver.try_recv().unwrap();
+            let OutboundFrame::Text(actual) = &queued.frame else {
+                panic!("expected a text frame");
+            };
+            let mut tagged = message.clone();
+            tagged["payload"]["subscriptionId"] = json!(owner.response_id());
+            let expected = if provenance == SourceProvenance::LegacyHub {
+                tagged
+            } else {
+                json!({"type":"session","message":tagged})
+            };
+            assert_eq!(actual, &serde_json::to_string(&expected).unwrap());
+        }
     }
 }

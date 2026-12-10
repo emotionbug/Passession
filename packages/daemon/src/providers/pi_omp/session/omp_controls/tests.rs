@@ -88,6 +88,7 @@ fn fake_native_omp() {
     let mut todo_phases = json!([]);
     let mut is_settled = Some(true);
     let mut terminal_polls = None;
+    let mut fixture_usage = None;
     let notice =
         |id, text| json!({"type":"extension_ui_request","method":"notify","id":id,"message":text});
     let respond = |q: &Value, data: Value| {
@@ -161,6 +162,11 @@ fn fake_native_omp() {
                     state["fastModeActive"] = json!(fast);
                 }
                 respond(&q, state);
+            }
+            "get_session_stats" if fixture_usage.is_some() => {
+                let input = fixture_usage.as_mut().unwrap();
+                *input += 1;
+                respond(&q, json!({"tokens":{"input":input,"output":2}}));
             }
             "set_event_filter" => respond(&q, json!({"messageUpdates":"delta"})),
             "get_available_commands" => respond(&q, json!({"commands":command_list()})),
@@ -308,6 +314,17 @@ fn fake_native_omp() {
             "fixture_settle" => {
                 terminal_polls = None;
                 is_settled = Some(true);
+                fixture_usage = Some(4u32);
+                println!("{}", json!({"type":"session_settled"}));
+                respond(&q, Value::Null);
+            }
+            "fixture_start_children" => {
+                for id in ["child-42", "missing-child"] {
+                    println!(
+                        "{}",
+                        json!({"type":"subagent_lifecycle","payload":{"id":id,"status":"started"}})
+                    );
+                }
                 respond(&q, Value::Null);
             }
             "prompt"
@@ -724,6 +741,8 @@ async fn omp_terminal_agent_end_waits_for_settlement_but_legacy_end_still_comple
     let completed = until(&mut events, terminal_event).await;
     assert_eq!(completed["type"], "turn_completed");
     assert_eq!(completed["turnId"], paused["turnId"]);
+    let usage = until(&mut events, |event| event["type"] == "usage_updated").await;
+    assert_eq!(usage["turnId"], paused["turnId"]);
 
     let legacy = session
         .start_turn(json!("legacy fixture"), json!({}))
@@ -733,6 +752,35 @@ async fn omp_terminal_agent_end_waits_for_settlement_but_legacy_end_still_comple
     assert_eq!(completed["type"], "turn_completed");
     assert_eq!(completed["turnId"], legacy["turnId"]);
     assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| terminal_event(&event)));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_idle_roster_reconciles_missing_children_after_mapper_wakes_it() {
+    let (_root, session, mut events) = open_fixture(true).await;
+    session
+        .inner
+        .runtime()
+        .unwrap()
+        .request(json!({"type":"fixture_start_children"}))
+        .await
+        .unwrap();
+    for id in ["child-42", "missing-child"] {
+        until(&mut events, |event| {
+            event["event"]["id"] == id && event["event"]["status"] == "running"
+        })
+        .await;
+    }
+    let missing = until(&mut events, |event| event["event"]["status"] == "canceled").await;
+    assert_eq!(missing["event"]["id"], "missing-child");
+    let running = session
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .mapper
+        .running_omp_children();
+    assert_eq!(running, ["child-42"]);
     session.close().await.unwrap();
 }
 

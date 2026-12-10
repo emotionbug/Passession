@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::View;
 use super::daemon::{self, data};
 use super::provider_setup::{self, ProviderSetup};
+use super::provider_update;
 use crate::features::settings::host::HostView;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{str_of, str_or};
@@ -764,6 +765,22 @@ pub fn provider_sheet_body(ui: &mut Ui, s: &Settings, v: &View, id: u64, p: &Pro
         return;
     }
     let pal = ui.pal;
+    if let Some(host) = v
+        .host(&p.host)
+        .filter(|host| host.connected() && provider_update::supported(host, entry))
+    {
+        ui.card_begin();
+        provider_update::draw_row(
+            ui,
+            s,
+            host,
+            entry,
+            t("settingsNative.toolUpdate.rowTitle"),
+            &format!("sheet.{id}.tool"),
+        );
+        ui.card_end();
+        ui.gap(16.0);
+    }
     if v.host(&p.host).is_some_and(|host| provider_setup::available(host, entry)) {
         ui.place(
             button(
@@ -885,6 +902,8 @@ pub fn tick(s: &mut Settings, env: &mut Env, hosts: &[HostView]) {
         let entry = provider_entry(s, &host, &provider);
         let host_view = hosts.iter().find(|h| h.server_id == host);
         let available = host_view.is_some_and(|h| provider_setup::available(h, entry));
+        let updatable =
+            host_view.is_some_and(|h| h.connected() && provider_update::supported(h, entry));
         remember_discovered(&host, &provider, entry, &mut cache);
         if let SheetKind::Provider(p) = &mut s.sheets[index].kind {
             p.cache = cache;
@@ -895,6 +914,9 @@ pub fn tick(s: &mut Settings, env: &mut Env, hosts: &[HostView]) {
                 env.fields.forget_prefix(env.cx, &format!("sheet.{sheet_id}.setup."));
                 s.sheets[index].scroll = 0.0;
             }
+        }
+        if updatable {
+            provider_update::ensure_one(s, env, &host, &provider);
         }
     }
 }

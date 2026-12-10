@@ -81,10 +81,9 @@ pub(super) async fn handle(
                             if !owner.context().is_modern() && !supports(owner.context(),"selective_agent_timeline") { return Ok(()); }
                             if event["event"]["type"] == "attention_required" && (owner.context().is_modern() || supports(owner.context(),"selective_agent_timeline")) { return Ok(()); }
                             if event["event"]["type"] == "timeline" && !supports_item(owner.context(),&event["event"]["item"]) { return Ok(()); }
-                            let Some(stream) = serialize_stream_event(&event["event"]) else {return Ok(());};
-                            let mut payload = json!({"agentId":id,"event":stream,"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
-                            for field in ["seq","epoch","timestamp"] { if let Some(value) = event.get(field) { payload[field] = value.clone(); } }
-                            owner.emit(json!({"type":"agent_stream","payload":payload})).await?;
+                            if let Some(message) = stream_message(&event) {
+                                owner.emit(message).await?;
+                            }
                         } else if event["type"] == "timeline_replacement" {
                             if owner.context().is_modern() || supports(owner.context(),"timeline_replacement_invalidation") {
                                 if !owner.context().is_modern() && event["initiatingSourceId"].as_str() == Some(owner.source_id()) {return Ok(());}

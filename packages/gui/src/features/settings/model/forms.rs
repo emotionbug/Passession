@@ -26,8 +26,6 @@ pub enum Parse {
     LinesOrWildcard,
     /// `NAME=value` lines.
     EnvPairs,
-    /// `key=value` lines.
-    KeyPairs,
     PositiveInt,
 }
 
@@ -120,7 +118,6 @@ pub fn parse_value(parse: Parse, text: &str) -> Result<Value, String> {
             }
         }
         Parse::EnvPairs => Value::Object(parse_pairs(text, &t("settingsNative.useNameValue"))?),
-        Parse::KeyPairs => Value::Object(parse_pairs(text, &t("settingsNative.useKeyValue"))?),
         Parse::PositiveInt => Value::from(positive_integer(text)?),
     })
 }
@@ -132,7 +129,6 @@ pub type FormSave = Rc<dyn Fn(&mut Settings, &mut Env, u64, Map<String, Value>)>
 pub struct FormSheet {
     pub id: u64,
     pub title: String,
-    pub description: Option<String>,
     pub fields: Vec<SettingField>,
     pub bools: HashMap<String, bool>,
     pub errors: HashMap<String, String>,
@@ -152,7 +148,6 @@ impl FormSheet {
         Self {
             id,
             title,
-            description: None,
             fields,
             bools,
             errors: HashMap::new(),
@@ -160,11 +155,6 @@ impl FormSheet {
             error: None,
             on_save,
         }
-    }
-
-    pub fn describe(mut self, description: String) -> Self {
-        self.description = Some(description);
-        self
     }
 
     pub fn field_id(&self, key: &str) -> String {

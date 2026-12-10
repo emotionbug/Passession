@@ -89,8 +89,6 @@ pub enum Icon {
     TestTube,
     Microscope,
     Eye,
-    // Only the local daemon's password sheet uses it, and the web build has none.
-    #[cfg(not(target_arch = "wasm32"))]
     EyeOff,
     Feather,
     Book,
@@ -104,6 +102,9 @@ pub enum Icon {
     Compass,
     Brain,
     Shield,
+    LayoutDashboard,
+    Cable,
+    Waypoints,
 }
 
 impl Icon {
@@ -174,7 +175,6 @@ impl Icon {
             TestTube => "test-tube",
             Microscope => "microscope",
             Eye => "eye",
-            #[cfg(not(target_arch = "wasm32"))]
             EyeOff => "eye-off",
             Feather => "feather",
             Book => "book-open",
@@ -188,6 +188,9 @@ impl Icon {
             Compass => "compass",
             Brain => "brain",
             Shield => "shield",
+            LayoutDashboard => "layout-dashboard",
+            Cable => "cable",
+            Waypoints => "waypoints",
         }
     }
 }

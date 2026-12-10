@@ -8,7 +8,8 @@ use serde_json::Value;
 use super::host::Status;
 use super::model::forms::FormSheet;
 use super::pages::{
-    about, daemon, host as host_page, plugins, profiles, providers, shortcuts, system, usage,
+    about, daemon, host as host_page, peers, plugins, profiles, provider_update, providers,
+    shortcuts, system, usage,
 };
 use super::rpc::{Env, Handler, Later, ReqError, Then, check_response, message};
 use super::ui::overlay::{Confirm, Menu};
@@ -32,6 +33,7 @@ pub enum SheetKind {
     },
     PluginLogs(plugins::LogsSheet),
     ConfigReload(daemon::ConfigReloadSheet),
+    Peer(peers::PeerSheet),
     #[cfg(not(target_arch = "wasm32"))]
     DaemonPassword(system::PasswordSheet),
 }
@@ -82,7 +84,8 @@ pub struct Settings {
     pub daemon: HashMap<String, daemon::DaemonData>,
     pub skills: HashMap<String, daemon::SkillsState>,
     pub hub: HashMap<String, daemon::HubState>,
-    pub connected_hosts: HashMap<String, daemon::ConnectedHostsState>,
+    pub connected_hosts: HashMap<String, peers::ConnectedHostsState>,
+    pub tool_updates: provider_update::ToolUpdates,
     pub providers_ui: HashMap<String, providers::ProvidersUi>,
     pub metadata: HashMap<String, profiles::MetadataState>,
     pub usage: HashMap<String, usage::UsageState>,

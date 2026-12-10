@@ -1,5 +1,43 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn retained_session_expiration_arms_only_the_earliest_disconnected_session() {
+    let mut registry = Sessions::default();
+    let start = Instant::now();
+    for key in ["old", "reconnected", "later", "connected"] {
+        registry.sessions.insert(
+            key.into(),
+            Session {
+                id: key.into(),
+                permissions: Arc::new(RwLock::new(HashSet::new())),
+                sources: HashMap::new(),
+                retained_until: None,
+                ephemeral: false,
+                permission_ceiling: None,
+            },
+        );
+    }
+    assert_eq!(registry.expire(start), None);
+    let early = start + Duration::from_secs(90);
+    let later = early + Duration::from_secs(10);
+    registry.retain_disconnected("old", early);
+    registry.retain_disconnected("reconnected", early);
+    registry.retain_disconnected("later", later);
+    registry.clear_expiration("reconnected");
+
+    let deadline = registry.expire(Instant::now());
+    assert_eq!(deadline, Some(early));
+    wait_for_deadline(deadline).await;
+    assert_eq!(registry.expire(Instant::now()), Some(later));
+    assert!(!registry.sessions.contains_key("old"));
+    assert!(registry.sessions.contains_key("reconnected"));
+    wait_for_deadline(Some(later)).await;
+    assert_eq!(registry.expire(Instant::now()), None);
+    assert!(registry.sessions.contains_key("connected"));
+    assert!(!registry.sessions.contains_key("later"));
+    assert!(tokio::time::timeout(Duration::from_secs(10), wait_for_deadline(None)).await.is_err());
+}
+
 fn source_config(id: &str, modern: bool) -> SourceConfig {
     SourceConfig {
         id: id.into(),

@@ -109,6 +109,10 @@ pub(super) async fn discover(
     match outcome {
         Ok(None) => {
             entry["status"] = json!("unavailable");
+            entry
+                .as_object_mut()
+                .expect("snapshot entry is an object")
+                .shift_remove("updateSupported");
         }
         Ok(Some(mut catalog)) => {
             let catalog = catalog

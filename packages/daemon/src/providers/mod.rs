@@ -17,3 +17,4 @@ pub mod prompt;
 pub mod question_answers;
 pub mod registry;
 mod setup;
+mod update;

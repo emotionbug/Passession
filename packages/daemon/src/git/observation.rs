@@ -34,6 +34,15 @@ const POLL_MAX: Duration = Duration::from_secs(60);
 const RECOVERY_BASE: Duration = Duration::from_secs(30);
 const RECOVERY_MAX: Duration = Duration::from_secs(300);
 const RELEASE_GRACE: Duration = Duration::from_secs(30);
+const LEGACY_RETRY_MIN: Duration = Duration::from_secs(1);
+const LEGACY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+async fn wait_for_legacy_retry(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
 
 fn setup_limit() -> &'static Semaphore {
     static LIMIT: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
@@ -218,33 +227,44 @@ impl GitService {
         let weak = self.app.clone();
         tokio::spawn(async move {
             let cancel = context.cancellation();
-            let mut held = HashSet::new();
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tick.tick() => {}
-                }
-                let Some(app) = weak.upgrade() else { break };
-                let workspaces = if context.allows("workspace.read") {
-                    match app.projects.list_workspaces().await {
-                        Ok(workspaces) => workspaces,
-                        Err(error) => {
-                            tracing::debug!(%error, "Legacy checkout demand unavailable");
-                            continue;
-                        }
+            let (mut checkouts, mut permissions) = {
+                let Some(app) = weak.upgrade() else { return };
+                let checkouts = match app.projects.subscribe_checkout_changes().await {
+                    Ok(changes) => changes,
+                    Err(error) => {
+                        tracing::debug!(%error, "Legacy checkout demand unavailable");
+                        return;
                     }
-                } else {
-                    Vec::new()
                 };
-                let desired: HashSet<PathBuf> = workspaces
-                    .iter()
-                    .filter(|workspace| workspace["archivedAt"].is_null())
-                    .filter_map(|workspace| workspace["cwd"].as_str().map(PathBuf::from))
-                    .collect();
+                (checkouts, app.transport.subscribe_checkout_permission_changes())
+            };
+            let mut held = HashSet::new();
+            let mut desired = HashSet::new();
+            let mut allowed = false;
+            let mut refresh = true;
+            let mut retry = LEGACY_RETRY_MIN;
+            'observe: while !cancel.is_cancelled() {
+                let Some(app) = weak.upgrade() else { break };
+                let can_read = context.allows("workspace.read");
+                if refresh || allowed != can_read {
+                    allowed = can_read;
+                    refresh = false;
+                    retry = LEGACY_RETRY_MIN;
+                    desired = if allowed {
+                        match app.projects.active_checkout_paths().await {
+                            Ok(paths) => paths,
+                            Err(error) => {
+                                tracing::debug!(%error, "Legacy checkout demand unavailable");
+                                break;
+                            }
+                        }
+                    } else {
+                        HashSet::new()
+                    };
+                }
                 let added: Vec<_> = desired.difference(&held).cloned().collect();
                 for cwd in added {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || !context.allows("workspace.read") {
                         break;
                     }
                     if let Err(error) = app.git.retain_observation(&cwd).await {
@@ -259,6 +279,26 @@ impl GitService {
                     app.git.release_legacy_shortstat(&cwd).await;
                     let _ = app.git.release_observation(&cwd).await;
                     held.remove(&cwd);
+                }
+                drop(app);
+                let deadline = (held.len() < desired.len()).then(|| Instant::now() + retry);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break 'observe,
+                        result = permissions.changed() => {
+                            if result.is_err() { break 'observe; }
+                            if allowed != context.allows("workspace.read") { break; }
+                        }
+                        result = checkouts.changed() => {
+                            if result.is_err() { break 'observe; }
+                            if allowed { refresh = true; break; }
+                        }
+                        _ = wait_for_legacy_retry(deadline) => {
+                            retry = (retry * 2).min(LEGACY_RETRY_MAX);
+                            break;
+                        }
+                    }
                 }
             }
             if let Some(app) = weak.upgrade() {
@@ -2141,6 +2181,18 @@ async fn forge_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_checkout_retry_only_arms_with_failed_demand() {
+        assert!(
+            tokio::time::timeout(LEGACY_RETRY_MAX, wait_for_legacy_retry(None))
+                .await
+                .is_err()
+        );
+        let start = Instant::now();
+        wait_for_legacy_retry(Some(start + LEGACY_RETRY_MIN)).await;
+        assert_eq!(start.elapsed(), LEGACY_RETRY_MIN);
+    }
     #[test]
     fn metadata_filters_ignore_object_noise_and_route_worktree_owners() {
         for noise in [

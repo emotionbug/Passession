@@ -3673,6 +3673,8 @@ fn host_menu(
         ("refresh", "sidebar.host.actions.reconnect"),
         ("edit", "sidebar.host.actions.edit"),
         ("connections", "settings.hostSections.connections"),
+        ("server", "settings.hostSections.server"),
+        ("peers", "settings.hostSections.peers"),
         ("pair", "settings.host.pairDevices.rowTitle"),
         ("up", "settings.appearance.sidebar.moveUp"),
         ("down", "settings.appearance.sidebar.moveDown"),
@@ -3745,6 +3747,8 @@ fn host_action(
                     host_id.to_string(),
                 )));
         }
+        "server" => open_settings(shell, cx, Some(host_id.to_string()), "host/server"),
+        "peers" => open_settings(shell, cx, Some(host_id.to_string()), "host/peers"),
         "pair" => {
             shell
                 .data

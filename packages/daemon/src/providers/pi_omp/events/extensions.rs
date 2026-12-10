@@ -282,6 +282,10 @@ impl Extensions {
             Some(Vec::new())
         }
     }
+    pub fn has_pending_poll(&self) -> bool {
+        self.async_runs.values().any(|run| !run.finished)
+    }
+
     pub fn poll(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         for run in self.async_runs.values_mut().filter(|run| !run.finished) {
@@ -391,6 +395,12 @@ impl Extensions {
         }
         out
     }
+    pub fn has_running_omp_children(&self) -> bool {
+        self.states
+            .values()
+            .any(|state| state["status"] == "running")
+    }
+
     pub fn running_omp_children(&self) -> Vec<String> {
         self.states
             .iter()

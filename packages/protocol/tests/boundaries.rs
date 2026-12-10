@@ -25,6 +25,78 @@ fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shap
     }
 }
 
+fn provider_update_boundary(message: &Value, direction: Direction, valid: bool) {
+    assert_eq!(validate_session(message, direction).is_ok(), valid, "{message}");
+    let ws = serde_json::to_vec(&json!({"type":"session","message":message})).unwrap();
+    assert_eq!(parse_envelope(&ws, direction).is_ok(), valid, "{message}");
+}
+
+#[test]
+fn provider_update_request_schema_only_accepts_fixed_operations() {
+    let mut request = json!({"type":"provider_update_request","requestId":"1","provider":"omp","operation":"status"});
+    for operation in ["status", "check", "start", "cancel"] {
+        request["operation"] = json!(operation);
+        provider_update_boundary(&request, Direction::Inbound, true);
+    }
+    request["operation"] = json!("poll");
+    provider_update_boundary(&request, Direction::Inbound, false);
+    request["operation"] = json!("start");
+    request["argv"] = json!(["/bin/sh"]);
+    provider_update_boundary(&request, Direction::Inbound, false);
+    request.as_object_mut().unwrap().remove("argv");
+    request.as_object_mut().unwrap().remove("provider");
+    provider_update_boundary(&request, Direction::Inbound, false);
+}
+
+#[test]
+fn provider_update_response_schema_requires_exact_nullable_fields() {
+    let mut reply = json!({"type":"provider_update_response","payload":{
+        "requestId":"1","provider":"omp","error":null,"update":{
+            "state":"available","installedVersion":"1.0.0","latestVersion":"2.0.0",
+            "checkedAt":"2026-11-18T16:37:00Z","activeSessions":3,"detail":null,"log":[]
+        }
+    }});
+    provider_update_boundary(&reply, Direction::Outbound, true);
+    for (key, invalid) in [
+        ("state", json!("completed")), ("activeSessions", json!(-1)),
+        ("checkedAt", json!("last Tuesday")), ("detail", json!([])),
+        ("log", json!(vec!["progress"; 41])), ("log", json!(["x".repeat(201)])),
+    ] {
+        let mut malformed = reply.clone();
+        malformed["payload"]["update"][key] = invalid;
+        provider_update_boundary(&malformed, Direction::Outbound, false);
+    }
+    let mut malformed = reply.clone();
+    malformed["payload"]["update"]["env"] = json!({});
+    provider_update_boundary(&malformed, Direction::Outbound, false);
+    malformed["payload"]["update"].as_object_mut().unwrap().remove("env");
+    malformed["payload"]["update"].as_object_mut().unwrap().remove("detail");
+    provider_update_boundary(&malformed, Direction::Outbound, false);
+    reply["payload"]["error"] = json!({"code":"permission_denied","message":"Requires daemon.manage"});
+    provider_update_boundary(&reply, Direction::Outbound, false);
+    reply["payload"]["update"] = Value::Null;
+    provider_update_boundary(&reply, Direction::Outbound, true);
+    reply["payload"]["error"]["code"] = json!("access_denied");
+    provider_update_boundary(&reply, Direction::Outbound, false);
+    reply["payload"]["error"] = Value::Null;
+    provider_update_boundary(&reply, Direction::Outbound, false);
+}
+
+#[test]
+fn provider_update_snapshot_support_is_optional_in_full_and_compact_entries() {
+    let entry = json!({"provider":"omp","status":"loading"});
+    let mut reply = json!({"type":"get_providers_snapshot_response","payload":{
+        "requestId":"1","generatedAt":"2026-11-18T16:37:00Z","entries":[entry],
+        "compactSnapshot":{"entries":[entry],"thinkingSets":[]}
+    }});
+    provider_update_boundary(&reply, Direction::Outbound, true);
+    reply["payload"]["entries"][0]["updateSupported"] = json!(true);
+    reply["payload"]["compactSnapshot"]["entries"][0]["updateSupported"] = json!(true);
+    provider_update_boundary(&reply, Direction::Outbound, true);
+    reply["payload"]["compactSnapshot"]["entries"][0]["updateSupported"] = json!(false);
+    provider_update_boundary(&reply, Direction::Outbound, false);
+}
+
 #[test]
 fn daemon_release_check_preserves_unknown_latest_and_rejects_path_pins() {
     let request = json!({"type":"daemon.update.check.request","requestId":"check"});

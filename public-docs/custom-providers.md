@@ -154,6 +154,20 @@ Create as many entries as you want against the same first-class provider. Each o
 }
 ```
 
+## Updating provider tools
+
+Daemon owners can check for a newer version of OMP and select **Update** under
+**Settings → your host → Version → Agent tools**, or in the provider's sheet under
+**Settings → your host → Providers**. This runs OMP's updater on the daemon host.
+Existing sessions are not restarted.
+If OMP reports that another manager owns the installation, update it there instead.
+
+OMP profiles that inherit their launch command can update the same tool as their
+base. A profile with its own `command` must opt in with
+`"options": { "toolUpdate": "self" }`. The chosen installation must also resolve
+as `omp` for OMP's own updater. Use `"options": { "toolUpdate": "off" }` to hide
+updates for a provider or pinned install.
+
 ## ACP providers
 
 Any agent that speaks [ACP](https://agentclientprotocol.com) over stdio can be added with `extends: "acp"` and a `command`. Paseo spawns the process, sends an `initialize` JSON-RPC request, and the agent reports its capabilities, modes, and models at runtime.

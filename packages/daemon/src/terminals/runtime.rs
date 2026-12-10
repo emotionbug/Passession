@@ -218,8 +218,10 @@ impl Terminal {
             let status=runtime.block_on(owner.run()).map_err(|error|error.to_string());
             let signal=owner.exit_signal;
             // All terminal bytes already in the kernel are parsed before publishing exit.
+            let readiness = owner.readiness.clone();
             drop(owner);
             io_finished.store(true,Ordering::Release);
+            readiness.finish();
             let(tx,_)=oneshot::channel();let _=input_shutdown.blocking_send((Vec::new(),tx));
             let _=writer_thread.join();
             let _=read_done_rx.recv();
@@ -777,6 +779,10 @@ fn raw_exit_lines(bytes: &[u8]) -> Vec<String> {
 struct IoReadiness {
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    wake_read: std::os::unix::net::UnixStream,
+    #[cfg(unix)]
+    wake_write: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
 impl IoReadiness {
     fn new(master: &dyn MasterPty) -> Result<Self> {
@@ -790,9 +796,7 @@ impl IoReadiness {
             if duplicate < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            Ok(Self {
-                fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) },
-            })
+            Ok(Self::from_fd(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) })?)
         }
         #[cfg(windows)]
         {
@@ -800,16 +804,39 @@ impl IoReadiness {
             Ok(Self {})
         }
     }
+
+    #[cfg(unix)]
+    fn from_fd(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
+        let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair()?;
+        Ok(Self {
+            fd,
+            wake_read,
+            wake_write: Mutex::new(Some(wake_write)),
+        })
+    }
+
+    fn finish(&self) {
+        // EOF remains readable for both pumps without either consuming the wakeup.
+        #[cfg(unix)]
+        drop(self.wake_write.lock().unwrap().take());
+    }
     fn wait(&self, write: bool) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let mut poll = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: if write { libc::POLLOUT } else { libc::POLLIN },
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 100) } < 0 {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: if write { libc::POLLOUT } else { libc::POLLIN },
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake_read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.kind() != std::io::ErrorKind::Interrupted {
                     return Err(error);
@@ -821,6 +848,36 @@ impl IoReadiness {
             let _ = write;
             std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn pty_readiness_wakes_for_data_and_stays_signaled_after_finish() -> Result<()> {
+        let (mut reader, mut data) = UnixStream::pair()?;
+        let readiness = Arc::new(IoReadiness::from_fd(reader.try_clone()?.into())?);
+        let worker_ready = readiness.clone();
+        let (events, observed) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || -> Result<()> {
+            worker_ready.wait(false)?;
+            let mut byte = [0];
+            reader.read_exact(&mut byte)?;
+            events.send(Some(byte[0]))?;
+            worker_ready.wait(false)?;
+            worker_ready.wait(false)?;
+            events.send(None)?;
+            Ok(())
+        });
+        data.write_all(&[42])?;
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1))?, Some(42));
+        readiness.finish();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1))?, None);
+        task.join().unwrap()?;
         Ok(())
     }
 }

@@ -22,7 +22,7 @@ use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 pub(super) use catalog::modes as omp_modes;
-pub(super) use launch::{omp_helper_command, validate_catalog_options};
+pub(super) use launch::{omp_helper_command, omp_update_command, validate_catalog_options};
 use paseo_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
 use session::Session;
@@ -95,8 +95,13 @@ impl JsonlProvider {
         cancel: CancellationToken,
     ) -> Result<(Arc<transport::Transport>, tokio::task::JoinHandle<()>)> {
         let context = self.context(cancel);
+        let mut command = launch::command(&self.spec, config, &context, None, None, None)?;
+        if self.spec.family == "omp" {
+            // A catalog/command probe must not open or lease the configured conversation.
+            launch::strip_omp_session_id(&mut command.args);
+        }
         let (runtime, mut events) = transport::Transport::spawn(
-            launch::command(&self.spec, config, &context, None, None, None)?,
+            command,
             launch::timeout(&self.spec, config),
             context.cancel.child_token(),
         )

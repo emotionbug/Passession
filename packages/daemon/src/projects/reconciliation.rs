@@ -1,14 +1,43 @@
 use super::*;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Interval};
 use tokio_util::sync::CancellationToken;
+
+const RECONCILE_FALLBACK: Duration = Duration::from_secs(300);
+const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(100);
+
+async fn next_reconciliation(
+    cancel: &CancellationToken,
+    timer: &mut Interval,
+    changes: &mut watch::Receiver<u64>,
+) -> Option<bool> {
+    let full = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        _ = timer.tick() => true,
+        result = changes.changed() => {
+            result.ok()?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                _ = timer.tick() => true,
+                _ = tokio::time::sleep(RECONCILE_DEBOUNCE) => false,
+            }
+        }
+    };
+    // Events before the scan starts belong to this pass, not a duplicate pass
+    // after it. Events arriving during the scan still schedule another pass.
+    changes.borrow_and_update();
+    Some(full)
+}
 
 pub(super) struct Reconciliation {
     started: AtomicBool,
@@ -60,12 +89,11 @@ impl ProjectService {
         let mut changes = self.reconciliation.changes.subscribe();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval_at(
-                tokio::time::Instant::now() + std::time::Duration::from_secs(300),
-                std::time::Duration::from_secs(300),
+                tokio::time::Instant::now() + RECONCILE_FALLBACK,
+                RECONCILE_FALLBACK,
             );
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                let full = tokio::select! {_=cancel.cancelled()=>break,_=timer.tick()=>true,result=changes.changed()=>{if result.is_err(){break}tokio::select!{_=cancel.cancelled()=>break,_=tokio::time::sleep(std::time::Duration::from_millis(100))=>{}}false}};
+            while let Some(full) = next_reconciliation(&cancel, &mut timer, &mut changes).await {
                 let Some(app) = weak.upgrade() else { break };
                 let service = app.projects.clone();
                 drop(app);
@@ -113,10 +141,11 @@ impl ProjectService {
             let watcher = notify::recommended_watcher(
                 move |event: notify::Result<notify::Event>| match event {
                     Ok(event)
-                        if event.paths.is_empty()
-                            || event.paths.iter().any(|path| {
-                                path.file_name().is_some_and(|name| name == ".git")
-                            }) =>
+                        if !matches!(event.kind, EventKind::Access(_))
+                            && (event.paths.is_empty()
+                                || event.paths.iter().any(|path| {
+                                    path.file_name().is_some_and(|name| name == ".git")
+                                })) =>
                     {
                         tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                     }
@@ -143,11 +172,18 @@ impl ProjectService {
         let app = self.app()?;
         let projects = self.list_projects().await?;
         let workspaces = self.list_workspaces().await?;
-        let mut workspace_states = Vec::new();
-        for workspace in &workspaces {
-            if workspace["archivedAt"].is_null() {
-                workspace_states
-                    .push((workspace, inspect(Path::new(text(workspace, "cwd")?)).await));
+        let mut present = HashMap::<&str, Vec<&Value>>::new();
+        let mut missing = Vec::new();
+        for workspace in workspaces.iter().filter(|w| w["archivedAt"].is_null()) {
+            match inspect(Path::new(text(workspace, "cwd")?)).await {
+                DirectoryObservation::Present => {
+                    present
+                        .entry(text(workspace, "projectId")?)
+                        .or_default()
+                        .push(workspace);
+                }
+                DirectoryObservation::Missing if full => missing.push(workspace),
+                _ => {}
             }
         }
         // Observe project reachability after its workspaces. A volume disappearing mid-pass can only suppress archival.
@@ -160,24 +196,20 @@ impl ProjectService {
                 reachable.insert(text(project, "projectId")?.to_owned());
             }
         }
-        if full {
-            for (workspace, state) in &workspace_states {
-                if *state == DirectoryObservation::Missing
-                    && reachable.contains(text(workspace, "projectId")?)
-                {
-                    let id = text(workspace, "workspaceId")?;
-                    self.storage()
-                        .await?
-                        .archive_workspace(id, &now(), None)
-                        .await?;
-                    if let Some(archived) = self.workspace(id).await? {
-                        self.emit_workspace_hook("workspace.archived", &archived)
-                            .await;
-                    }
-                    app.terminals.remove_workspace_runtime(id);
-                    self.runtime_ports.release_plan(id);
-                    self.publish_workspace(id).await?;
+        for workspace in missing {
+            if reachable.contains(text(workspace, "projectId")?) {
+                let id = text(workspace, "workspaceId")?;
+                self.storage()
+                    .await?
+                    .archive_workspace(id, &now(), None)
+                    .await?;
+                if let Some(archived) = self.workspace(id).await? {
+                    self.emit_workspace_hook("workspace.archived", &archived)
+                        .await;
                 }
+                app.terminals.remove_workspace_runtime(id);
+                self.runtime_ports.release_plan(id);
+                self.publish_workspace(id).await?;
             }
         }
         let identity = app.transport.identity();
@@ -241,10 +273,7 @@ impl ProjectService {
             {
                 self.publish_project(&updated).await?;
             }
-            for (workspace, state) in &workspace_states {
-                if workspace["projectId"] != project_id || *state != DirectoryObservation::Present {
-                    continue;
-                }
+            for workspace in present.remove(project_id).into_iter().flatten() {
                 let id = text(workspace, "workspaceId")?;
                 let cwd = text(workspace, "cwd")?;
                 if !checkouts.contains_key(cwd) {
@@ -299,6 +328,33 @@ impl ProjectService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_coalesces_notifications_before_scan_but_keeps_fallback() {
+        let start = tokio::time::Instant::now();
+        let mut timer = tokio::time::interval_at(start + RECONCILE_FALLBACK, RECONCILE_FALLBACK);
+        let cancel = CancellationToken::new();
+        let (sender, mut changes) = watch::channel(0);
+        sender.send_replace(1);
+        let extra = tokio::spawn(async move {
+            tokio::time::sleep(RECONCILE_DEBOUNCE / 2).await;
+            sender.send_replace(2);
+            sender
+        });
+        assert_eq!(
+            next_reconciliation(&cancel, &mut timer, &mut changes).await,
+            Some(false),
+        );
+        assert_eq!(start.elapsed(), RECONCILE_DEBOUNCE);
+        let _sender = extra.await.unwrap();
+        assert_eq!(
+            next_reconciliation(&cancel, &mut timer, &mut changes).await,
+            Some(true),
+        );
+        assert_eq!(start.elapsed(), RECONCILE_FALLBACK);
+        cancel.cancel();
+        assert_eq!(next_reconciliation(&cancel, &mut timer, &mut changes).await, None);
+    }
     #[tokio::test]
     async fn missing_observation_differs_from_present_file() {
         let temp = tempfile::tempdir().unwrap();

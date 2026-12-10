@@ -43,7 +43,7 @@ fn worker_identity(home: &Path) -> Result<DaemonInstance> {
         bail!("Supervisor ownership could not be verified");
     }
     #[cfg(unix)]
-    if unsafe { libc::getppid() } != actual.pid as i32 {
+    if !supervisor_is_parent(actual.pid) {
         bail!("Worker parent is not the lock owner");
     }
     #[cfg(windows)]
@@ -53,9 +53,32 @@ fn worker_identity(home: &Path) -> Result<DaemonInstance> {
     Ok(actual)
 }
 
+#[cfg(unix)]
+fn supervisor_is_parent(pid: u32) -> bool {
+    // The startup check authenticates the actual parent and its birth identity.
+    // Reparenting can move us to a surviving ancestor/init, never to a recycled PID.
+    unsafe { libc::getppid() as u32 == pid }
+}
+
+fn heartbeat_line(token: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"type":"paseo:supervisor-heartbeat","token":token})
+    )
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn supervisor_periodic_check_requires_the_actual_parent() {
+    let parent = unsafe { libc::getppid() } as u32;
+    assert!(supervisor_is_parent(parent));
+    assert!(!supervisor_is_parent(std::process::id()));
+}
+
 pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
     let owner = worker_identity(&app.home)?;
     let token = std::env::var("PASEO_NATIVE_TOKEN").context("Missing supervisor channel token")?;
+    let heartbeat = heartbeat_line(&token);
     let app = Arc::downgrade(app);
     let lost = CancellationToken::new();
     let shutdown = CancellationToken::new();
@@ -79,6 +102,9 @@ pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
                         return;
                     }
                     Ok(_) if line.len() <= 4096 => {
+                        if line.as_slice() == heartbeat.as_bytes() {
+                            continue;
+                        }
                         let Ok(value) = serde_json::from_slice::<Value>(&line) else {
                             continue;
                         };
@@ -104,8 +130,14 @@ pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
                 _=lost.cancelled()=>{parent_lost(&app).await;return},
                 _=shutdown.cancelled()=>{if let Some(app)=app.upgrade(){app.request_shutdown(false);}return},
                 _=interval.tick()=>{
-                    let check=owner.clone();
-                    if !matches!(tokio::task::spawn_blocking(move||identity::verified(&check)).await,Ok(Ok(true))){parent_lost(&app).await;return}
+                    #[cfg(unix)]
+                    let verified = supervisor_is_parent(owner.pid);
+                    #[cfg(windows)]
+                    let verified = {
+                        let check = owner.clone();
+                        matches!(tokio::task::spawn_blocking(move || identity::verified(&check)).await, Ok(Ok(true)))
+                    };
+                    if !verified { parent_lost(&app).await; return; }
                 }
             }
         }
@@ -478,6 +510,7 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
         loop{
             if stop.is_cancelled(){return Ok(0)}
             let token=uuid::Uuid::new_v4().to_string();
+            let heartbeat_bytes = heartbeat_line(&token);
             let mut command=Command::new(&executable);
             command.arg("__worker").arg("--home").arg(home).env("PASEO_NATIVE_OPTIONS",serde_json::to_string(&options)?).env("PASEO_NATIVE_SUPERVISOR",serde_json::to_string(&lock.instance)?).env("PASEO_NATIVE_TOKEN",&token).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
             // Updates may rename/remove the installation root; never inherit its
@@ -522,8 +555,7 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
                         if deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline){force_worker(&mut child,&worker).await?;}
                         if last_refresh.elapsed()>=Duration::from_secs(30){if let Err(error)=lock.refresh(){tracing::error!(%error,"Supervisor PID lock ownership lost");stop.cancel();}last_refresh=tokio::time::Instant::now();}
                         if !stopping&&control_open{
-                            let bytes=format!("{}\n",json!({"type":"paseo:supervisor-heartbeat","token":token}));
-                            if !matches!(tokio::time::timeout(Duration::from_secs(1),input.write_all(bytes.as_bytes())).await,Ok(Ok(()))){
+                            if !matches!(tokio::time::timeout(Duration::from_secs(1),input.write_all(heartbeat_bytes.as_bytes())).await,Ok(Ok(()))){
                                 tracing::warn!("Worker control channel unavailable");
                                 control_open=false;
                                 deadline.get_or_insert(tokio::time::Instant::now()+Duration::from_secs(10));

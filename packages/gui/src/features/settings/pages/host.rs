@@ -1,5 +1,5 @@
-//! Host settings: overview, projects, connections, and the explicit Version
-//! page. Durable updates use the daemon's persisted operation executor.
+//! Host settings: overview, daemon server, projects, app connections, and the explicit
+//! Version page. Durable updates use the daemon's persisted operation executor.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -41,27 +41,63 @@ pub fn draw_no_host(ui: &mut Ui) {
     ui.gap(24.0);
 }
 
-/// Pairing row on the Connections page (desktop only: a phone shows the QR to nobody).
-fn draw_pair_device(ui: &mut Ui, host: &HostView) {
-    ui.section_title(&t("settings.host.pairDevices.title"), None, None);
+/// Pairing a phone or another daemon, and the relay a pairing link travels through. The QR
+/// row is desktop only (a phone shows the QR to nobody); `relay` adds the daemon's relay
+/// switches once its configuration is loaded.
+fn draw_pairing(ui: &mut Ui, s: &Settings, host: &HostView, relay: bool) {
+    if MOBILE && !relay {
+        return;
+    }
+    ui.section_title(&t("settingsNative.server.pairing"), None, None);
     ui.card_begin();
-    let id = host.server_id.clone();
-    let pair = handler(move |_, env| {
-        env.ctx.effects.push(UiEffect::OpenHostPairing {
-            host_id: id.clone(),
-        })
-    });
-    ui.row(
-        row(t("settings.host.pairDevices.rowTitle"))
-            .hint(t("settings.host.pairDevices.rowHint"))
-            .control(
-                button("pair.open", t("settingsNative.showQrCode"), Some(pair))
-                    .icon(Icon::Smartphone)
-                    .ctl(),
-            ),
-    );
+    if !MOBILE {
+        let id = host.server_id.clone();
+        let pair = handler(move |_, env| {
+            env.ctx.effects.push(UiEffect::OpenHostPairing {
+                host_id: id.clone(),
+            })
+        });
+        ui.row(
+            row(t("settings.host.pairDevices.rowTitle"))
+                .hint(t("settings.host.pairDevices.rowHint"))
+                .control(
+                    button("pair.open", t("settingsNative.showQrCode"), Some(pair))
+                        .icon(Icon::Smartphone)
+                        .ctl(),
+                ),
+        );
+    }
+    if relay {
+        super::daemon::draw_relay_rows(ui, s, host);
+    }
     ui.card_end();
     ui.gap(24.0);
+}
+
+/// A row that opens another settings page of this host.
+fn link_row(ui: &mut Ui, host: &HostView, section: &'static str, icon: Icon, hint: String) {
+    let pal = ui.pal;
+    let key = format!("host.{}.open.{section}", host.server_id);
+    let (hovered, _) = ui.state(&key);
+    let open = handler(move |s, env| {
+        let page = format!("host/{section}");
+        s.section = Some(page.clone());
+        s.project_root = None;
+        s.scroll = 0.0;
+        s.route_seen = Some((s.host.clone(), page.clone()));
+        env.navigate(Route::Settings {
+            host_id: s.host.clone(),
+            page,
+        });
+    });
+    let chevron = if hovered { pal.foreground } else { pal.muted };
+    ui.row(
+        row(t(&format!("settings.hostSections.{section}")))
+            .hint(hint)
+            .leading(Ctl::Glyph(icon, 16.0, pal.muted))
+            .control(Ctl::Glyph(Icon::ChevronRight, 16.0, chevron))
+            .tap(key, open),
+    );
 }
 
 // ------------------------------------------------------------ projects
@@ -365,18 +401,110 @@ pub fn draw_overview_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView)
     ui.card_end();
     ui.gap(24.0);
 
+    draw_shortcuts(ui, s, host);
+    draw_remove_host(ui, host);
+}
+
+/// Where the rest of this host's setup lives, with what is set there now.
+fn draw_shortcuts(ui: &mut Ui, s: &Settings, host: &HostView) {
+    ui.section_title(&t("settingsNative.overview.setup"), None, None);
+    ui.card_begin();
+    let server = if host.local && DESKTOP {
+        "settingsNative.overview.serverLocal"
+    } else {
+        "settingsNative.overview.serverRemote"
+    };
+    link_row(ui, host, "server", Icon::Server, t(server));
+    let active = connection_label(&host.config);
+    let saved = host.connections.len().to_string();
+    let connections = if host.connections.len() > 1 {
+        ta(
+            "settingsNative.overview.connectionsMany",
+            &[("connection", &active), ("count", &saved)],
+        )
+    } else {
+        ta(
+            "settingsNative.overview.connections",
+            &[("connection", &active)],
+        )
+    };
+    link_row(ui, host, "connections", Icon::Cable, connections);
+    let peers = match super::peers::count(s, host) {
+        Some(0) | None => t("settingsNative.overview.peers"),
+        Some(count) => ta(
+            "settingsNative.overview.peersCount",
+            &[("count", &count.to_string())],
+        ),
+    };
+    link_row(ui, host, "peers", Icon::Waypoints, peers);
+    ui.card_end();
+    ui.gap(24.0);
+}
+
+// ------------------------------------------------------------ daemon server
+
+/// The daemon as a server: whether it runs, who may connect to it and how, its limits and
+/// its reports. What only the daemon's own computer can change is drawn only there.
+pub fn draw_server_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
+    draw_connection_error(ui, host);
     #[cfg(not(target_arch = "wasm32"))]
-    if DESKTOP && host.local && platform::desktop_available() {
-        super::system::draw_local_daemon(ui, s, Some(host));
+    let on_this_computer = DESKTOP && host.local && platform::desktop_available();
+    #[cfg(target_arch = "wasm32")]
+    let on_this_computer = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if on_this_computer {
+        super::system::draw_local_daemon_card(ui, s, Some(host));
+        super::system::draw_direct_access(ui, s, Some(host));
     }
-    super::daemon::draw_host_config(ui, s, host);
-    draw_danger_zone(ui, s, host);
+    if !on_this_computer {
+        ui.section_title(&t("settingsNative.server.direct"), None, None);
+        ui.card_begin();
+        ui.row(
+            row(t("settingsNative.server.directElsewhere"))
+                .hint(t("settingsNative.server.directElsewhereHint")),
+        );
+        ui.card_end();
+        ui.gap(24.0);
+    }
+    if !host.connected() {
+        ui.empty_card(&t("settingsNative.server.needsConnection"), None, false);
+        ui.gap(24.0);
+        return;
+    }
+    if !super::daemon::config_ready(ui, s, host) {
+        return;
+    }
+    draw_pairing(ui, s, host, true);
+    ui.section_title(&t("settingsNative.server.advanced"), None, None);
+    ui.card_begin();
+    super::daemon::draw_advanced_rows(ui, s, host);
+    let rt = |k: &str| t(&format!("settings.host.daemon.restart.{k}"));
+    ui.row(row(rt("title")).hint(rt("hint")).control(restart_button(
+        s,
+        host,
+        format!("host.{}.restart", host.server_id),
+    )));
+    ui.card_end();
+    ui.gap(24.0);
+    super::daemon::draw_diagnostics(ui, s, host);
 }
 
 // ------------------------------------------------------------ connections
 
-pub fn draw_connections_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostView) {
+/// How this app reaches the host. Other devices and other daemons are set up elsewhere, so
+/// the page ends with where.
+pub fn draw_connections_page(ui: &mut Ui, _s: &Settings, _v: &View, host: &HostView) {
     draw_connection_error(ui, host);
+    let muted = ui.pal.muted;
+    ui.para(
+        &ta(
+            "settingsNative.connectionsIntro",
+            &[("name", &host.label)],
+        ),
+        14.0,
+        muted,
+    );
+    ui.gap(24.0);
     ui.section_title(&t("settings.host.connections.title"), None, None);
     ui.card_begin();
     let active = str_of(&host.config, "id").to_string();
@@ -489,15 +617,24 @@ pub fn draw_connections_page(ui: &mut Ui, s: &Settings, _v: &View, host: &HostVi
     );
     ui.card_end();
     ui.gap(24.0);
-    if !MOBILE {
-        draw_pair_device(ui, host);
-    }
-    if host.connected() {
-        if host.feature("connectedHosts") {
-            super::daemon::draw_connected_hosts(ui, s, host);
-        }
-        super::daemon::draw_hub(ui, s, host);
-    }
+    ui.section_title(&t("settingsNative.related.title"), None, None);
+    ui.card_begin();
+    link_row(
+        ui,
+        host,
+        "server",
+        Icon::Server,
+        t("settingsNative.related.server"),
+    );
+    link_row(
+        ui,
+        host,
+        "peers",
+        Icon::Waypoints,
+        t("settingsNative.related.peers"),
+    );
+    ui.card_end();
+    ui.gap(24.0);
 }
 
 // ------------------------------------------------------------ danger zone
@@ -546,10 +683,8 @@ fn remove_host_handler(host: &HostView) -> crate::features::settings::rpc::Handl
     })
 }
 
-fn draw_danger_zone(ui: &mut Ui, s: &Settings, host: &HostView) {
+fn draw_remove_host(ui: &mut Ui, host: &HostView) {
     ui.section_title(&t("settings.host.daemon.dangerZone"), None, None);
-    draw_restart_card(ui, s, host);
-    ui.gap(12.0);
     ui.card_begin();
     let (title, hint) = if host.local {
         (
@@ -730,17 +865,6 @@ pub(super) fn restart_button(s: &Settings, host: &HostView, key: String) -> Ctl 
     });
     let label = rt(if restarting { "restarting" } else { "confirm" });
     button(key, label, act).icon(Icon::RotateCw).ctl()
-}
-
-fn draw_restart_card(ui: &mut Ui, s: &Settings, host: &HostView) {
-    let rt = |k: &str| t(&format!("settings.host.daemon.restart.{k}"));
-    ui.card_begin();
-    ui.row(row(rt("title")).hint(rt("hint")).control(restart_button(
-        s,
-        host,
-        format!("host.{}.restart", host.server_id),
-    )));
-    ui.card_end();
 }
 
 // ------------------------------------------------------------ update card

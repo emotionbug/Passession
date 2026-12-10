@@ -839,8 +839,8 @@ impl AgentManager {
             }
         }
         let entries = events
-            .iter()
-            .map(|event| (event["item"].clone(), event.clone()))
+            .iter_mut()
+            .map(|event| (event["item"].take(), event.clone()))
             .collect();
         let timeline = cell.timeline.clone();
         let path = self.timeline_path(id)?;
@@ -868,7 +868,9 @@ impl AgentManager {
         cell.replace_snapshot(&mut *cell.data.lock().await, &snapshot);
         if ready {
             self.publish_state(&snapshot);
-            for (event, row) in events.into_iter().zip(rows) {
+            for (mut event, mut row) in events.into_iter().zip(rows) {
+                // Append returns the original source row, not the merged projection.
+                event["item"] = row["item"].take();
                 self.publish_stream(id, cell, event, Some(row)).await?;
             }
         }
@@ -1695,7 +1697,8 @@ impl AgentManager {
         if event["type"] == "timeline" {
             event["item"] = timeline::limit_item_content(event["item"].take());
         }
-        let mut output = json!({"type":"agent_stream","agentId":id,"event":event});
+        let mut output = json!({"type":"agent_stream","agentId":id});
+        output["event"] = event;
         if let Some(row) = row {
             output["seq"] = row["seq"].clone();
             output["timestamp"] = row["timestamp"].clone();
@@ -1708,32 +1711,46 @@ impl AgentManager {
         }
         let output = Arc::new(output);
         let _ = self.events.send(output.clone());
-        let snapshot = cell.data.lock().await.snapshot.clone();
-        if snapshot["internal"] == true {
-            return Ok(());
-        }
+        let event = &output["event"];
+        let (hook, attention_snapshot) = {
+            let data = cell.data.lock().await;
+            if data.snapshot["internal"] == true {
+                return Ok(());
+            }
+            (
+                hook_stream(&data.snapshot, event),
+                (event["type"] == "attention_required").then(|| data.snapshot.clone()),
+            )
+        };
         let app = self.app()?;
-        if let Some((name, payload)) = hook_stream(&snapshot, &event) {
+        if let Some((name, payload)) = hook {
             let _ = app.plugins.emit(name, payload).await;
         }
-        if let Some(serialized) =
-            serialize_stream_event(&event).filter(|_| event["type"] != "attention_required")
-        {
-            let mut payload = json!({"agentId":id,"event":serialized,"timestamp":output.get("timestamp").cloned().unwrap_or(json!(now()))});
-            for key in ["seq", "epoch"] {
-                if let Some(value) = output.get(key) {
-                    payload[key] = value.clone();
-                }
-            }
-            app.transport
-                .publish_event(json!({"type":"agent_stream","payload":payload}))
-                .await?;
+        if let Some(snapshot) = attention_snapshot {
+            return self
+                .notifications
+                .attention(
+                    &snapshot,
+                    required(event, "reason")?,
+                    required(event, "timestamp")?,
+                )
+                .await;
         }
-        match text(&event,"type"){
-            Some("permission_requested")=>app.transport.publish_event(json!({"type":"agent_permission_request","payload":{"agentId":id,"request":event["request"]}})).await?,
-            Some("permission_resolved")=>app.transport.publish_event(json!({"type":"agent_permission_resolved","payload":{"agentId":id,"requestId":event["requestId"],"resolution":event["resolution"]}})).await?,
-            Some("attention_required")=>self.notifications.attention(&snapshot,required(&event,"reason")?,required(&event,"timestamp")?).await?,
-            _=>{}
+        if let Some(message) = wire::stream_message(&output) {
+            app.transport.publish_event(message).await?;
+        }
+        match text(event, "type") {
+            Some("permission_requested") => {
+                app.transport
+                    .publish_event(json!({"type":"agent_permission_request","payload":{"agentId":id,"request":event["request"]}}))
+                    .await?;
+            }
+            Some("permission_resolved") => {
+                app.transport
+                    .publish_event(json!({"type":"agent_permission_resolved","payload":{"agentId":id,"requestId":event["requestId"],"resolution":event["resolution"]}}))
+                    .await?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1925,15 +1942,15 @@ pub(super) fn hook_agent(snapshot: &Value) -> Value {
     json!({"id":snapshot["id"],"workspaceId":snapshot["workspaceId"],"parentAgentId":snapshot["labels"]["paseo.parent-agent-id"],"provider":snapshot["provider"],"cwd":snapshot["cwd"],"title":snapshot["title"]})
 }
 fn hook_stream(snapshot: &Value, event: &Value) -> Option<(&'static str, Value)> {
-    let agent = hook_agent(snapshot);
+    let agent = || hook_agent(snapshot);
     Some(match text(event, "type")? {
         "turn_started" => (
             "agent.turn_started",
-            json!({"agent":agent,"turnId":event["turnId"]}),
+            json!({"agent":agent(),"turnId":event["turnId"]}),
         ),
         "turn_completed" => (
             "agent.turn_ended",
-            json!({"agent":agent,"turnId":event["turnId"],"timeline":[],"outcome":{"kind":"completed"}}),
+            json!({"agent":agent(),"turnId":event["turnId"],"timeline":[],"outcome":{"kind":"completed"}}),
         ),
         "turn_failed" => {
             let mut outcome = json!({"kind":"failed","error":{"message":event["error"]}});
@@ -1942,7 +1959,7 @@ fn hook_stream(snapshot: &Value, event: &Value) -> Option<(&'static str, Value)>
             }
             (
                 "agent.turn_ended",
-                json!({"agent":agent,"turnId":event["turnId"],"timeline":[],"outcome":outcome}),
+                json!({"agent":agent(),"turnId":event["turnId"],"timeline":[],"outcome":outcome}),
             )
         }
         "turn_canceled" => {
@@ -1952,16 +1969,16 @@ fn hook_stream(snapshot: &Value, event: &Value) -> Option<(&'static str, Value)>
             }
             (
                 "agent.turn_ended",
-                json!({"agent":agent,"turnId":event["turnId"],"timeline":[],"outcome":outcome}),
+                json!({"agent":agent(),"turnId":event["turnId"],"timeline":[],"outcome":outcome}),
             )
         }
         "permission_requested" => (
             "agent.permission_requested",
-            json!({"agent":agent,"request":event["request"]}),
+            json!({"agent":agent(),"request":event["request"]}),
         ),
         "permission_resolved" => (
             "agent.permission_resolved",
-            json!({"agent":agent,"requestId":event["requestId"],"resolution":event["resolution"]}),
+            json!({"agent":agent(),"requestId":event["requestId"],"resolution":event["resolution"]}),
         ),
         _ => return None,
     })
@@ -2062,6 +2079,106 @@ pub(super) mod tests {
     use crate::providers::api::{AgentProvider, LaunchContext, ProviderSpec};
     use crate::providers::pi_omp::JsonlProvider;
     use crate::transport::{OutboundFrame, RequestContext};
+
+    #[test]
+    fn stream_hooks_keep_lifecycle_and_permission_payloads() {
+        let snapshot = json!({
+            "id":"a","workspaceId":"w","provider":"omp","cwd":"/work","title":"Title",
+            "labels":{"paseo.parent-agent-id":"parent"},"config":{"systemPrompt":"private"}
+        });
+        let agent = json!({
+            "id":"a","workspaceId":"w","parentAgentId":"parent","provider":"omp",
+            "cwd":"/work","title":"Title"
+        });
+        assert!(hook_stream(&snapshot, &json!({"type":"timeline"})).is_none());
+        assert_eq!(
+            hook_stream(
+                &snapshot,
+                &json!({"type":"turn_failed","turnId":"turn","error":"failed","code":"fatal"}),
+            ),
+            Some((
+                "agent.turn_ended",
+                json!({"agent":agent,"turnId":"turn","timeline":[],
+                    "outcome":{"kind":"failed","error":{"message":"failed","code":"fatal"}}}),
+            ))
+        );
+        assert_eq!(
+            hook_stream(
+                &snapshot,
+                &json!({"type":"permission_resolved","requestId":"r","resolution":{"behavior":"deny"}}),
+            ),
+            Some((
+                "agent.permission_resolved",
+                json!({"agent":agent,"requestId":"r","resolution":{"behavior":"deny"}}),
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_timeline_publishes_source_items_and_persists_coalesced_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let app = AppState::new(home.clone(), root.path().into(), std::env::current_exe()?);
+        let manager = &app.agents;
+        manager
+            .storage
+            .get_or_init(|| async { AgentStorage::new(home) })
+            .await;
+        let id = "00000000-0000-4000-8000-000000000094";
+        let timestamp = "2026-01-01T00:00:00.000Z";
+        let (cell, _receiver) = manager
+            .make_cell(
+                id,
+                json!({
+                    "id":id,"provider":"omp","cwd":root.path(),"config":{},
+                    "createdAt":timestamp,"updatedAt":timestamp
+                }),
+                true,
+            )
+            .await?;
+        {
+            let mut data = cell.data.lock().await;
+            data.ready = true;
+            data.snapshot["lifecycle"] = json!("running");
+            data.snapshot["activeTurnId"] = json!("turn");
+        }
+        let mut observed = manager.subscribe_events();
+        let items = [
+            json!({"type":"assistant_message","text":"first "}),
+            json!({"type":"assistant_message","text":"second"}),
+            json!({"type":"tool_call","callId":"job","name":"bash","status":"running",
+                "detail":{"type":"plain_text","text":"x".repeat(65_537)}}),
+            json!({"type":"tool_call","callId":"job","name":"bash","status":"completed"}),
+        ];
+        let events = items
+            .iter()
+            .map(|item| json!({"type":"timeline","provider":"omp","item":item,"timestamp":timestamp}))
+            .collect();
+        manager.apply_timeline_batch(id, &cell, events).await?;
+        assert_eq!(observed.try_recv()?["type"], "agent_state");
+        let mut contents = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
+            let message = observed.try_recv()?;
+            let item = timeline::limit_item_content(item);
+            assert_eq!(message["type"], "agent_stream");
+            assert_eq!(message["seq"], json!(index + 1));
+            assert_eq!(message["timestamp"], timestamp);
+            assert_eq!(message["event"], json!({
+                "type":"timeline","provider":"omp","item":item,"timestamp":timestamp,"turnId":"turn"
+            }));
+            contents.push(item);
+        }
+        assert!(observed.try_recv().is_err());
+        let disk = Timeline::load(&manager.timeline_path(id)?, id)?;
+        let rows = disk.all_rows()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["item"]["text"], "first second");
+        assert_eq!(rows[0]["seqEnd"], 2);
+        assert_eq!(rows[1]["item"]["status"], "completed");
+        assert_eq!(rows[1]["item"]["detail"], contents[2]["detail"]);
+        assert_eq!(rows[1]["seqEnd"], 4);
+        Ok(())
+    }
 
     #[cfg(unix)]
     async fn omp_control_fixture(
