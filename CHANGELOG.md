@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.63 - 2026-12-11
+
 ### Fixed
 
 - After a desktop app update on Windows, the restarted Passession window appears. It had kept running with no window.

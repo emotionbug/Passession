@@ -1,0 +1,4 @@
+- After a desktop app update on Windows, the restarted window appears.
+- Installing a full desktop package over an app that was updated in place starts the installed version.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.63
