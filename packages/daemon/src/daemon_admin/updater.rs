@@ -846,7 +846,7 @@ async fn verify_inventory_publication(
             verify_publication_run(client, repository, target_run, false).await?;
         }
     }
-    verify_source_commit(client, repository, tag, &inventory.source_sha).await
+    verify_source_commit(client, repository, &inventory.source_sha).await
 }
 async fn discover_from_list(
     client: &impl MetadataSource,
@@ -984,48 +984,18 @@ async fn verify_release(
 async fn verify_source_commit(
     client: &impl MetadataSource,
     repository: &str,
-    tag: &str,
     source_sha: &str,
 ) -> Result<()> {
-    let mut object: Value = serde_json::from_slice(
-        &json_bytes(
-            client,
-            Url::parse(&format!(
-                "https://api.github.com/repos/{repository}/git/ref/tags/{}",
-                tag
-            ))?,
-        )
-        .await?,
-    )?;
-    for _ in 0..8 {
-        let sha = object["object"]["sha"]
-            .as_str()
-            .context("Release tag has no source object")?;
-        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("Invalid release tag object identity")
-        }
-        match object["object"]["type"].as_str() {
-            Some("commit") => {
-                if !sha.eq_ignore_ascii_case(source_sha) {
-                    bail!("Release tag commit does not match native source provenance")
-                }
-                return Ok(());
-            }
-            Some("tag") => {
-                object = serde_json::from_slice(
-                    &json_bytes(
-                        client,
-                        Url::parse(&format!(
-                            "https://api.github.com/repos/{repository}/git/tags/{sha}"
-                        ))?,
-                    )
-                    .await?,
-                )?;
-            }
-            _ => bail!("Release tag does not resolve to a source commit"),
-        }
-    }
-    bail!("Release annotated-tag chain exceeds the provenance bound")
+    // The version tag can predate the checkout used by the release workflow.
+    let url = Url::parse(&format!(
+        "https://api.github.com/repos/{repository}/git/commits/{source_sha}"
+    ))?;
+    let commit: Value = serde_json::from_slice(&json_bytes(client, url).await?)?;
+    anyhow::ensure!(
+        commit["sha"] == source_sha,
+        "Repository commit does not match the published build source"
+    );
+    Ok(())
 }
 pub(crate) fn executable_name(platform: &str) -> &'static str {
     if platform == "windows" {

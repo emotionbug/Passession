@@ -56,7 +56,6 @@ impl GitHub {
         let tag = format!("v{version}");
         let base = format!("{DOWNLOAD}/{tag}");
         let source = format!("{run:040x}");
-        let tag_object = format!("{:040x}", run + 1000);
         let channel = if version.contains('-') {
             "beta"
         } else {
@@ -109,14 +108,12 @@ impl GitHub {
             "path":".github/workflows/desktop-release.yml","event":"workflow_dispatch",
             "status":"completed","conclusion":"success","head_repository":{"full_name":REPOSITORY}
         }));
+        // The version tag names an earlier commit than the one actually built.
         self.json(
             format!("{API}/git/ref/tags/{tag}"),
-            &json!({"object":{"type":"tag","sha":tag_object}}),
+            &json!({"object":{"type":"commit","sha":"e".repeat(40)}}),
         );
-        self.json(
-            format!("{API}/git/tags/{tag_object}"),
-            &json!({"object":{"type":"commit","sha":source}}),
-        );
+        self.json(format!("{API}/git/commits/{source}"), &json!({"sha":source}));
         self.responses
             .insert(format!("{base}/{inventory_name}"), Metadata::Bytes(bytes));
         self.responses.insert(
@@ -152,6 +149,7 @@ async fn release_discovery_stable_cache_measures_rest_calls_and_reverifies_chang
     github.publish("2.0.0", "linux-x64", 42, None, b"");
     github.latest("2.0.0");
     let first = github.check(home.path(), "stable").await.unwrap();
+    assert_eq!(first.source_sha, format!("{:040x}", 42));
     let cold = github.take_requests();
     // Fresh transport and the same home prove the second check uses disk, not memory.
     let mut github = GitHub {
@@ -165,7 +163,7 @@ async fn release_discovery_stable_cache_measures_rest_calls_and_reverifies_chang
         rest_calls(&cold),
         rest_calls(&warm)
     );
-    assert_eq!(rest_calls(&cold), 4, "{cold:?}");
+    assert_eq!(rest_calls(&cold), 3, "{cold:?}");
     assert_eq!(rest_calls(&warm), 0, "{warm:?}");
     assert_eq!(
         warm,
@@ -178,7 +176,7 @@ async fn release_discovery_stable_cache_measures_rest_calls_and_reverifies_chang
     github.publish("2.0.0", "linux-x64", 42, None, b"\n");
     let changed = github.check(home.path(), "stable").await.unwrap();
     assert_ne!(changed.identity(), first.identity());
-    assert_eq!(rest_calls(&github.take_requests()), 4);
+    assert_eq!(rest_calls(&github.take_requests()), 3);
     assert_eq!(github.check(home.path(), "stable").await.unwrap(), changed);
     assert_eq!(rest_calls(&github.take_requests()), 0);
 
@@ -189,7 +187,7 @@ async fn release_discovery_stable_cache_measures_rest_calls_and_reverifies_chang
     )
     .unwrap();
     assert_eq!(github.check(home.path(), "stable").await.unwrap(), changed);
-    assert_eq!(rest_calls(&github.take_requests()), 4);
+    assert_eq!(rest_calls(&github.take_requests()), 3);
     assert_eq!(github.check(home.path(), "stable").await.unwrap(), changed);
     assert_eq!(rest_calls(&github.take_requests()), 0);
 }
@@ -201,27 +199,18 @@ async fn release_discovery_carries_forward_only_verified_origins() {
     let (_, origin) = github.publish("1.0.0", "linux-x64", 41, None, b"");
     github.publish("2.0.0", "linux-x64", 42, Some(&origin), b"");
     github.latest("2.0.0");
-    let origin_commit = format!("{API}/git/tags/{:040x}", 1041);
+    let origin_commit = format!("{API}/git/commits/{:040x}", 41);
     let valid = github.responses.remove(&origin_commit).unwrap();
-    github.json(
-        origin_commit.clone(),
-        &json!({"object":{"type":"commit","sha":"f".repeat(40)}}),
-    );
-    let error = github.check(home.path(), "stable").await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Release tag commit does not match")
-    );
+    github.json(origin_commit.clone(), &json!({"sha":"f".repeat(40)}));
+    assert!(github.check(home.path(), "stable").await.is_err());
     assert!(cache::entries(home.path()).await.is_empty());
-    assert_eq!(rest_calls(&github.take_requests()), 8);
+    assert_eq!(rest_calls(&github.take_requests()), 6);
 
     github.responses.insert(origin_commit, valid);
-    assert_eq!(
-        github.check(home.path(), "stable").await.unwrap().version,
-        "1.0.0"
-    );
-    assert_eq!(rest_calls(&github.take_requests()), 8);
+    let selected = github.check(home.path(), "stable").await.unwrap();
+    assert_eq!(selected.version, "1.0.0");
+    assert_eq!(selected.source_sha, format!("{:040x}", 41));
+    assert_eq!(rest_calls(&github.take_requests()), 6);
     assert_eq!(
         github.check(home.path(), "stable").await.unwrap().version,
         "1.0.0"
@@ -257,7 +246,7 @@ async fn release_discovery_beta_and_missing_target_fall_back_to_list() {
         fallback.iter().find(|url| url.starts_with(API)).unwrap(),
         LIST
     );
-    assert_eq!(rest_calls(&fallback), 4);
+    assert_eq!(rest_calls(&fallback), 3);
     github.check(home.path(), "stable").await.unwrap();
     assert_eq!(rest_calls(&github.take_requests()), 1);
 
@@ -314,7 +303,7 @@ async fn release_discovery_concurrent_callers_share_one_flight() {
         checks.flight(home.path(), start)
     );
     assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
-    assert_eq!(rest_calls(&github.take_requests()), 4);
+    assert_eq!(rest_calls(&github.take_requests()), 3);
     checks.flight(home.path(), start).await.unwrap();
     assert_eq!(
         github.take_requests().len(),

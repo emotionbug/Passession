@@ -149,9 +149,9 @@ fn classify_source(source: &Path) -> Result<(PathBuf, Option<&'static str>)> {
 
 /// Download, verify and stage the newest official release into `destination`.
 ///
-/// Repository, tag, source commit, manifest/asset digest, signature continuity
-/// and strictly-newer semver rules are unchanged. The caller verifies the
-/// running standalone or independently installed bootstrap runtime.
+/// Requires a trusted release of a newer version, verified build source and
+/// archive digests, and signature continuity. The caller verifies the running
+/// standalone or independently installed bootstrap runtime.
 pub async fn prepare_release(
     home: &Path,
     current_executable: &Path,
