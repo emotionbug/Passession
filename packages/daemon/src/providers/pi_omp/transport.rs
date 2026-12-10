@@ -1,4 +1,4 @@
-use crate::providers::jsonl::LineReader;
+use crate::providers::jsonl::{LineError, LineReader};
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use paseo_client::process::{CommandSpec, ManagedProcess, WriteError};
@@ -228,13 +228,29 @@ impl Transport {
                 match result {
                     Ok(false) => break,
                     Err(error) => {
-                        let message = format!("Invalid JSONL provider stdout frame: {error}");
                         reader.closed.store(true, Ordering::Release);
+                        drop(input);
+                        // A crashing provider can close stdout before the supervisor
+                        // observes its exit. Do not replace its native status with
+                        // our own termination signal or expose the partial payload.
+                        let (message, stop) = if matches!(error, LineError::Unterminated) {
+                            match tokio::time::timeout(STDOUT_DRAIN_GRACE, reader.process.wait_status()).await {
+                                Ok(Ok(status)) => (format!("Pi/OMP exited mid-message ({status}); the incomplete output was discarded."), false),
+                                Ok(Err(_)) => ("Pi/OMP output closed mid-message; process exit status unavailable.".into(), true),
+                                Err(_) => ("Pi/OMP output closed mid-message without a timely exit status; stopping the provider.".into(), true),
+                            }
+                        } else {
+                            (
+                                format!("Invalid JSONL provider stdout frame: {error}"),
+                                true,
+                            )
+                        };
                         reader.fail(&message);
                         reader.finish_startup(|| Err(StartupError::Transport(message.clone())));
                         let _ = reader_done.send(Some(message));
-                        drop(input);
-                        let _ = reader.process.terminate(Duration::from_secs(2)).await;
+                        if stop {
+                            let _ = reader.process.terminate(Duration::from_secs(2)).await;
+                        }
                         return;
                     }
                     Ok(true) => {}
@@ -253,7 +269,8 @@ impl Transport {
                         } else if frame["type"] == "notice"
                             && frame["level"] == "error"
                             && frame["source"] == "session-model-restore"
-                            && let Some(detail) = frame["message"].as_str().filter(|s| !s.is_empty())
+                            && let Some(detail) =
+                                frame["message"].as_str().filter(|s| !s.is_empty())
                         {
                             // OMP emits this stdout frame and exits without `ready`.
                             // Keep it ahead of generic exit/stderr shutdown evidence.
@@ -547,6 +564,61 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mid_request_exit_preserves_the_provider_status_not_the_partial_reply() {
+        #[cfg(unix)]
+        let (program, args) = (
+            "/bin/sh",
+            vec![
+                "-c",
+                r#"read -r request; printf '%s\n' '{"type":"row"}'; printf '%s' '{"type":"response","id":"req_1","data":"private'; exec 1>&-; sleep 0.1; exit 23"#,
+            ],
+        );
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell.exe",
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"$null = [Console]::ReadLine(); [Console]::WriteLine('{"type":"row"}'); [Console]::Write('{"type":"response","id":"req_1","data":"private'); exit 23"#,
+            ],
+        );
+        let (transport, mut events) = Transport::spawn(
+            CommandSpec {
+                program: program.into(),
+                args: args.into_iter().map(String::from).collect(),
+                cwd: None,
+                env: Default::default(),
+                clear_env: false,
+            },
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let error = transport
+            .request(json!({"type":"get_state"}))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<RequestError>()
+                .unwrap()
+                .may_have_been_sent
+        );
+        let expected = transport.process.wait_status().await.unwrap();
+        assert_eq!(expected.code(), Some(23));
+        assert_eq!(events.recv().await.unwrap()["type"], "row");
+        let terminal = events.recv().await.unwrap();
+        assert_eq!(terminal["type"], "process_exit");
+        let diagnostic = terminal["error"].as_str().unwrap();
+        assert!(diagnostic.contains(&expected.to_string()));
+        assert!(error.to_string().contains(diagnostic));
+        assert!(!diagnostic.contains("private"));
+        assert!(events.recv().await.is_none());
+    }
 
     #[tokio::test]
     async fn legacy_large_then_small_lines_preserve_payloads() {
@@ -982,8 +1054,24 @@ mod request_tests {
             .negotiate(Duration::from_secs(5))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("unterminated frame"));
+        assert_eq!(
+            transport.process.wait_status().await.unwrap().code(),
+            Some(0)
+        );
         assert_eq!(next(&mut events).await.unwrap()["index"], 1);
+        let terminal = next(&mut events).await.unwrap();
+        assert_eq!(terminal["type"], "process_exit");
+        assert_eq!(terminal["error"], error.to_string());
+        assert!(next(&mut events).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_stdout_closed_by_a_live_provider_does_not_stall_the_session() {
+        let (transport, mut events) = fixture("printf partial; exec 1>&-; exec sleep 30").await;
+        let error = transport
+            .negotiate(Duration::from_secs(8))
+            .await
+            .unwrap_err();
         let terminal = next(&mut events).await.unwrap();
         assert_eq!(terminal["type"], "process_exit");
         assert_eq!(terminal["error"], error.to_string());
