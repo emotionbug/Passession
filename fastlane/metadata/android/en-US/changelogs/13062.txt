@@ -1,0 +1,4 @@
+- Desktop app updates on Windows finish instead of stopping before or after the restart.
+- Programs run from remote commands on a connected Windows computer return their output.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.62

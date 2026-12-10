@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.62 - 2026-12-11
+
 ### Fixed
 
 - Desktop updates on Windows no longer fail with "Component helper exited before authenticated readiness" when the user profile also grants another group access, as the Codex sandbox does. The updater keeps its lock folder private to the user and repairs one an earlier version created.
