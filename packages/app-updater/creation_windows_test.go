@@ -100,6 +100,36 @@ func TestWindowsUpdaterOwnsNewOutputs(t *testing.T) {
 	}
 }
 
+func TestWindowsInstallationLeaseRestrictsInheritedLockDirectory(t *testing.T) {
+	sid, err := currentSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := canonicalTemp(t)
+	t.Setenv("LocalAppData", cache)
+	// Helpers through 0.13.61 left the directory to the cache's inherited DACL,
+	// which a profile can extend to another principal.
+	shared, err := securityDescriptor("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")(A;OICI;FR;;;WD)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := filepath.Join(cache, "passession-update-locks")
+	if err = mkdirWithDescriptor(locks, shared); err != nil {
+		t.Fatal(err)
+	}
+	if privatePath(locks, true) == nil {
+		t.Fatal("fixture lock directory is already private")
+	}
+	lease, err := acquireInstallationLease(filepath.Join(cache, "installed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Close()
+	if err = privatePath(locks, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowsUpdaterRejectsComponentLinks(t *testing.T) {
 	var contents bytes.Buffer
 	z := zip.NewWriter(&contents)

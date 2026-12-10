@@ -111,6 +111,14 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+/// Joins a `/`-separated store path one segment at a time. A string join keeps
+/// `/` on Windows, and a mixed-separator path never compares equal to the
+/// canonical path, so the selected image would be refused.
+pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_owned(), |path, segment| path.join(segment))
+}
 fn canonical(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute() && same_path(&canonical_path(path)?, path),
@@ -470,13 +478,13 @@ impl Store {
             self.base_root.clone()
         } else if let Some(relative) = reference.root.strip_prefix("base/") {
             components::validate_relative_image(relative)?;
-            self.base_root.join(relative)
+            join_relative(&self.base_root, relative)
         } else {
             ensure!(
                 reference.root == format!("objects/{}", reference.component.artifact.sha256),
                 "Invalid immutable object root"
             );
-            self.directory.join(&reference.root)
+            join_relative(&self.directory, &reference.root)
         };
         canonical(&root)?;
         if reference.root.starts_with("objects/") {
@@ -522,7 +530,7 @@ impl Store {
                 "Bootstrap reference differs from installed inventory"
             );
         }
-        let image = root.join(&reference.component.executable);
+        let image = join_relative(&root, &reference.component.executable);
         canonical(&image)?;
         ensure!(
             image.is_file() && sha256_file(&image)? == reference.component.executable_sha256,
@@ -766,7 +774,7 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
             sha256_file(&probe.archive)? == probe.component.artifact.sha256,
             "Probe archive identity mismatch"
         );
-        let image = probe.root.join(&probe.component.executable);
+        let image = join_relative(&probe.root, &probe.component.executable);
         canonical(&image)?;
         ensure!(
             sha256_file(&image)? == probe.component.executable_sha256,

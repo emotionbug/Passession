@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Desktop updates on Windows no longer fail with "Component helper exited before authenticated readiness" when the user profile also grants another group access, as the Codex sandbox does. The updater keeps its lock folder private to the user and repairs one an earlier version created.
+- A desktop app update on Windows now finishes once the new version starts. The new version had refused its own files with "Noncanonical component path", showed **Passession component recovery required**, and the update stopped until recovery.
+- One-shot commands sent to a connected Windows daemon run programs such as `icacls.exe` to completion and return their output and exit code. Before, they started in the background with no output.
+
 ## 0.13.61 - 2026-12-11
 
 ### Changed

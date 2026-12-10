@@ -53,7 +53,22 @@ func createOwnedFile(path string, access int, mode os.FileMode) (*os.File, error
 }
 func createOwnedTemp(directory string) (*os.File, error) { return os.CreateTemp(directory, ".write-") }
 func mkdirOwned(path string) error                       { return os.Mkdir(path, 0700) }
+func mkdirPrivate(path string) error                     { return os.Mkdir(path, 0700) }
 func mkdirAllOwned(path string) error                    { return os.MkdirAll(path, 0700) }
+
+func restrictDirectory(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return errors.New("invalid private path type")
+	}
+	if err = ownedPath(path); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0700)
+}
 
 func acquireLease(path string) (*os.File, error) {
 	if _, err := os.Lstat(path); err == nil {

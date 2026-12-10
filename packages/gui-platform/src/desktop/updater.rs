@@ -354,7 +354,7 @@ impl Updater {
         archive: &Path,
         directory: &Path,
     ) -> Result<(), PlatformError> {
-        let image = root.join(&component.executable);
+        let image = component_store::join_relative(root, &component.executable);
         if !image.is_file()
             || !component_store::same_path(
                 &component_store::canonical_path(&image).map_err(convert)?,

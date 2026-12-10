@@ -114,6 +114,26 @@ func TestExclusiveLeaseAndRelease(t *testing.T) {
 	}
 	next.Close()
 }
+func TestInstallationLeaseRestrictsSharedLockDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("XDG_CACHE_HOME redirects the user cache only on Linux")
+	}
+	cache := canonicalTemp(t)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	locks := filepath.Join(cache, "passession-update-locks")
+	mustMkdir(t, locks)
+	if err := os.Chmod(locks, 0755); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := acquireInstallationLease(filepath.Join(cache, "installed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Close()
+	if err = privatePath(locks, true); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestDigestAndSymlinkSafety(t *testing.T) {
 	root := canonicalTemp(t)
 	file := filepath.Join(root, "artifact")

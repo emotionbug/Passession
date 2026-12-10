@@ -187,8 +187,15 @@ fn shell(cwd: &Path, command: &str) -> Result<CommandSpec> {
             STANDARD.encode(utf16),
         ],
         cwd: Some(cwd.to_owned()),
+        // PowerShell runs a file as a program, waiting for it and capturing its
+        // output and exit code, only when PATHEXT lists its extension; otherwise it
+        // opens the file through the shell and returns at once.
         env: [
             ("Path".into(), path),
+            (
+                "PATHEXT".into(),
+                ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC".into(),
+            ),
             ("SystemRoot".into(), root.clone()),
             ("WINDIR".into(), root),
         ]

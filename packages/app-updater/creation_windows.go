@@ -13,6 +13,8 @@ import (
 )
 
 var convertSecurityDescriptor = advapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+var getSecurityDescriptorDacl = advapi32.NewProc("GetSecurityDescriptorDacl")
+var setNamedSecurityInfo = advapi32.NewProc("SetNamedSecurityInfoW")
 
 // Set the owner when creating the object. An elevated token may default to
 // Administrators, not TokenUser. Leave the DACL to ordinary inheritance from the
@@ -23,6 +25,16 @@ var creationDescriptor = sync.OnceValues(func() ([]byte, error) {
 		return nil, err
 	}
 	return securityDescriptor("O:" + sid)
+})
+
+// A directory under a shared parent, such as the user cache, cannot rely on
+// inheritance: profiles can grant other principals read access there.
+var privateDescriptor = sync.OnceValues(func() ([]byte, error) {
+	sid, err := currentSID()
+	if err != nil {
+		return nil, err
+	}
+	return securityDescriptor("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")")
 })
 
 func securityDescriptor(sddl string) ([]byte, error) {
@@ -88,6 +100,53 @@ func mkdirOwned(path string) error {
 		return err
 	}
 	return mkdirWithDescriptor(path, descriptor)
+}
+
+func mkdirPrivate(path string) error {
+	descriptor, err := privateDescriptor()
+	if err != nil {
+		return err
+	}
+	return mkdirWithDescriptor(path, descriptor)
+}
+
+// Replace the DACL of an existing directory owned by the current user with the
+// protected private one; inherited entries on its children follow.
+func restrictDirectory(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return errors.New("invalid private path type")
+	}
+	if err = ownedPath(path); err != nil {
+		return err
+	}
+	descriptor, err := privateDescriptor()
+	if err != nil {
+		return err
+	}
+	var present, defaulted int32
+	var dacl uintptr
+	ok, _, e := getSecurityDescriptorDacl.Call(uintptr(unsafe.Pointer(&descriptor[0])), uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted)))
+	if ok == 0 {
+		return e
+	}
+	if present == 0 || dacl == 0 {
+		return errors.New("private descriptor has no DACL")
+	}
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	// SE_FILE_OBJECT; DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION.
+	result, _, _ := setNamedSecurityInfo.Call(uintptr(unsafe.Pointer(name)), 1, 0x4|0x80000000, 0, 0, dacl, 0)
+	runtime.KeepAlive(descriptor)
+	if result != 0 {
+		return &os.PathError{Op: "restrict", Path: path, Err: syscall.Errno(result)}
+	}
+	return nil
 }
 
 func mkdirWithDescriptor(path string, descriptor []byte) error {

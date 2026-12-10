@@ -25,11 +25,18 @@ func acquireInstallationLease(root string) (*os.File, error) {
 		return nil, err
 	}
 	directory := filepath.Join(cache, "passession-update-locks")
-	if err = mkdirOwned(directory); err != nil && !errors.Is(err, os.ErrExist) {
+	if err = mkdirPrivate(directory); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
 	if err = privatePath(directory, true); err != nil {
-		return nil, err
+		// Helpers through 0.13.61 left this directory to the cache's inherited
+		// DACL, which can grant another principal read access and fail every update.
+		if err = restrictDirectory(directory); err != nil {
+			return nil, err
+		}
+		if err = privatePath(directory, true); err != nil {
+			return nil, err
+		}
 	}
 	if runtime.GOOS == "windows" {
 		root = strings.ToLower(normalizedWindowsPath(root))
