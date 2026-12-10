@@ -1,0 +1,5 @@
+- Check and update Oh My Pi under Settings → your host → Version → Agent tools.
+- Find daemon server settings, this app's connections, and connected daemons on separate pages. Add a peer by address and password or pairing link.
+- Lower daemon CPU use during streaming and while idle. OMP can reopen a saved conversation started with a fixed session ID.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.59

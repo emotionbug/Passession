@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.59 - 2026-12-10
+
 ### Added
 
 - Settings can check for and install OMP updates on a host, under **Settings → your host → Version → Agent tools** and in the provider's own sheet. Passession runs OMP's own updater on the daemon's computer and shows the installed and available versions. Sessions that are running keep their version until they restart. A provider profile with its own command opts in with `options.toolUpdate: "self"`; `"off"` hides the update. Installations managed by another package manager are reported as such and not changed.
