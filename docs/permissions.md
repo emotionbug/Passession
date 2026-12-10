@@ -31,9 +31,8 @@ A pairing invitation is neither. It is an expiring, single-use exchange that cre
 
 Agents and terminals use workspace authority. Both can execute code and mutate the workspace, so separate write permissions would claim an isolation boundary the daemon cannot enforce.
 
-For connected-host terminal writes and one-shot commands, workspace authority permits a request;
-the destination owner must approve each operation directly. See
-[Connected hosts](connected-hosts.md#running-commands-on-a-connected-daemon).
+See [Connected hosts](connected-hosts.md#running-commands-on-a-connected-daemon) for
+how workspace authority applies across a daemon link.
 
 File RPCs use `cwd` as the base for relative paths, not as a filesystem sandbox.
 Authenticated principals with `workspace.read` or `workspace.write` can use the corresponding

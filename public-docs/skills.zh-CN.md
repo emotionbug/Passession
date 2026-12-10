@@ -25,7 +25,7 @@ nav: 技能
 
 ## `/paseo`：Paseo 参考 {#paseo-paseo-reference}
 
-基础工具参考，说明如何复用已连接 daemon 上的会话、为新的子 Agent 查找模型，或请目标 daemon 的所有者审核远程命令。
+基础工具参考，说明如何复用已连接 daemon 上的会话、为新的子 Agent 查找模型，或在该 daemon 上执行单次命令。
 
 > /paseo 告诉我如何复用已连接的构建 daemon 上的审查会话
 

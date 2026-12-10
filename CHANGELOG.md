@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Remote terminal operations and one-shot commands from a connected daemon now run without a confirmation on the destination. A daemon link still needs workspace access. `paseo terminal review` is removed.
+
 ### Fixed
 
 - `paseo --host <registration ID>` and SDK clients that select a connected daemon by its registration or server ID reach it through the local daemon again. They had failed with "Unknown registration".

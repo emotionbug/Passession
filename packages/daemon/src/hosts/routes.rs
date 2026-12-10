@@ -523,7 +523,7 @@ type PendingRequests = HashMap<String, (String, oneshot::Sender<Result<Value>>)>
 fn host_request_timeout(kind: Option<&str>) -> Option<Duration> {
     match kind {
         Some("agent.create.request" | "workspace.create.request" | "wait_for_finish_request") => None,
-        // Allow the destination's bounded review and command windows, plus teardown/delivery.
+        // Older destinations still wait for review before starting the command window.
         Some("terminal.peer.perform.request") => Some(Duration::from_secs(250)),
         _ => Some(Duration::from_secs(60)),
     }
@@ -713,10 +713,6 @@ mod tests {
         assert_eq!(
             host_request_timeout(Some("terminal.peer.perform.request")),
             Some(Duration::from_secs(250))
-        );
-        assert_eq!(
-            host_request_timeout(Some("terminal.peer.review.request")),
-            Some(Duration::from_secs(60))
         );
         assert_eq!(
             host_request_timeout(Some("create_terminal_request")),

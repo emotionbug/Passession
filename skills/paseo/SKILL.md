@@ -69,11 +69,11 @@ For a single command or multiline script on a connected daemon, make one `run_re
 {"serverId":"srv_build","cwd":"/srv/checkouts/parser","command":"git status --short","timeoutSeconds":15}
 ```
 
-Replace the example ID and directory with the user's destination. Use POSIX shell syntax on Unix and Windows PowerShell syntax on Windows. Commands run non-interactively with the destination's system `PATH`. The execution deadline after approval defaults to 30 seconds and accepts 1–120. Check `exitCode`, `timedOut`, `stdout`, `stderr`, and both output truncation flags. This tool does not create a terminal or preserve shell state. Do not use it for background services or send a bounded job in fragments to a persistent shell and poll for the result.
+Replace the example ID and directory with the user's destination. Use POSIX shell syntax on Unix and Windows PowerShell syntax on Windows. Commands run non-interactively with the destination's system `PATH`. The execution deadline defaults to 30 seconds and accepts 1–120. Check `exitCode`, `timedOut`, `stdout`, `stderr`, and both output truncation flags. This tool does not create a terminal or preserve shell state. Do not use it for background services or send a bounded job in fragments to a persistent shell and poll for the result.
 
 Use `list_terminals`, `create_terminal`, `capture_terminal`, `send_terminal_keys`, and `kill_terminal` for interactive shells and terminal programs. Omit `serverId` for the calling daemon. For a peer, pass its `serverId` on every call. `list_terminals` on a peer needs an absolute destination `cwd` or `all: true`; `create_terminal` needs an existing absolute workspace `cwd`. Keep the returned terminal ID paired with the host. Use `capture_terminal` for output (with `query` for a literal search), not to interact. Use `send_terminal_keys` with `literal: true` for text and, for example, `keys: "Enter"` for a separate key press.
 
-Arrange for the destination owner to review before submitting. Each remote command, terminal creation, input, and termination needs its own review. While the request waits, the owner runs `paseo terminal review` there for the pending ID, then `paseo terminal review <id>` in a real TTY to check the exact request and answer. Pending requests expire after 120 seconds. Do not approve on the owner's behalf, replay a mutation after a lost response, or fall back to local execution. Listing and capturing output do not need terminal review.
+Remote terminal creation, input, termination, and one-shot commands run on the destination without confirmation there when the daemon link has `workspace.write`. Never replay a mutation after a lost response or fall back to local execution. Listing terminals and capturing output are read-only.
 
 ## Agents
 

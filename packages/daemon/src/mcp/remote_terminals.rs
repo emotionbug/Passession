@@ -91,7 +91,7 @@ pub(super) async fn execute(client: &HostClient, name: &str, input: &Value) -> R
             require_feature(
                 client,
                 "peerTerminalReview",
-                "Update the destination daemon to support reviewed terminal operations. No command was sent.",
+                "Update the destination daemon to support remote terminal operations. No command was sent.",
             )?;
             let (kind, fields): (&str, &[&str]) = match name {
                 "create_terminal" => (name, &["cwd", "name"]),
@@ -102,7 +102,7 @@ pub(super) async fn execute(client: &HostClient, name: &str, input: &Value) -> R
             if matches!(kind, "create_terminal" | "run_command") {
                 super::required(input, "cwd")?;
             }
-            // Construct only the reviewed action; never relay caller-supplied RPCs or replay on errors.
+            // Send only known action fields; never relay caller-supplied RPCs or replay on errors.
             let mut action = json!({"kind":kind});
             for &field in fields {
                 if let Some(v) = input.get(field) {
@@ -119,7 +119,7 @@ pub(super) async fn execute(client: &HostClient, name: &str, input: &Value) -> R
             let value = p["result"].take();
             ensure!(
                 value.is_object(),
-                "No reviewed terminal result from destination"
+                "No terminal result from destination"
             );
             Ok(value)
         }

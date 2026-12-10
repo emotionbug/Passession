@@ -16,8 +16,8 @@ An interactive terminal leaves the daemon's list when its shell exits. Use **Ter
 
 For a bounded shell command on a connected daemon, use `run_remote_command`. It waits for the
 process exit and captures stdout and stderr without allocating a PTY. There is no terminal ID,
-retained shell state, or terminal log to observe after the call. Remote execution and PTY writes
-both require [destination-owner review](connected-hosts.md#running-commands-on-a-connected-daemon).
+retained shell state, or terminal log to observe after the call. See
+[Connected hosts](connected-hosts.md#running-commands-on-a-connected-daemon) for remote authority.
 
 ## Scripts
 

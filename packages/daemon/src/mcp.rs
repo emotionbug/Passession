@@ -204,7 +204,7 @@ impl McpService {
             if agent_scope && name == "list_hosts" {
                 tool["name"] = json!("list_connected_daemons");
                 tool["title"] = json!("List connected daemons");
-                tool["description"] = json!("List registered peer daemons. Select an online hosts[].serverId, not registrationId or self.serverId. hosts[].os is the peer's last reported operating system (e.g. linux, macos, windows); null means unknown. Use it to choose destination shell syntax and paths. Use list_remote_agents for sessions, list_remote_models before create_remote_agent, or run_remote_command for a reviewed script. Local delegation uses the provider's own tools.");
+                tool["description"] = json!("List registered peer daemons. Select an online hosts[].serverId, not registrationId or self.serverId. hosts[].os is the peer's last reported operating system (e.g. linux, macos, windows); null means unknown. Use it to choose destination shell syntax and paths. Use list_remote_agents for sessions, list_remote_models before create_remote_agent, or run_remote_command for a one-shot script. Local delegation uses the provider's own tools.");
                 return manifest || tool_enabled(policy, "list_connected_daemons");
             }
             if let Some(&(_, peer)) = HOST_TOOLS.iter().find(|&&(owner, _)| owner == name) {
@@ -294,12 +294,6 @@ impl McpService {
             || (workspace_tools::is_terminal(name) && input.get("serverId").is_some())
         {
             let origin = remote_tools::server_identity(&app)?;
-            if matches!(name, "run_remote_command" | "create_terminal" | "send_terminal_keys" | "kill_terminal")
-                && input["serverId"] != origin
-                && let Some(updates) = updates
-            {
-                let _ = updates.try_send(json!({"content":[{"type":"text","text":"This operation requires review on the destination. Its owner can inspect pending requests with `paseo terminal review` and decide with `paseo terminal review ID`."}]}));
-            }
             remote_tools::execute(&app, caller, &origin, name, input, cancel).await?
         } else if let Some(&(operation, _)) = HOST_TOOLS
             .iter()

@@ -22,25 +22,6 @@ impl ConnectOptions {
     }
 }
 pub async fn connect(options: ConnectOptions, cancel: CancellationToken) -> Result<DaemonClient> {
-    connect_with_policy(options, cancel, false).await
-}
-
-pub(crate) async fn connect_local_owner(
-    options: ConnectOptions,
-    cancel: CancellationToken,
-) -> Result<DaemonClient> {
-    anyhow::ensure!(
-        matches!(&options.target, DaemonTarget::Instance { .. }),
-        "Terminal review must connect to the local daemon instance; use --home, not --host."
-    );
-    connect_with_policy(options, cancel, true).await
-}
-
-async fn connect_with_policy(
-    options: ConnectOptions,
-    cancel: CancellationToken,
-    require_local_credential: bool,
-) -> Result<DaemonClient> {
     let mut shared = paseo_client::ConnectOptions::new(options.target.clone());
     shared.timeout = options.timeout;
     shared.client_type = options.client_type;
@@ -58,15 +39,6 @@ async fn connect_with_policy(
                 "Daemon has not published a listening address",
             )
         })?;
-        if require_local_credential {
-            shared.local_credential = Some(
-                paseo_client::read_local_credential_for_target(home, &host)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Terminal review requires the local daemon credential.")
-                    })?,
-            );
-        }
         shared.target = DaemonTarget::Endpoint { host };
         shared.home = Some(home.clone());
     }

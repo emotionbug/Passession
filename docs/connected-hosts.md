@@ -103,11 +103,10 @@ Use `run_remote_command` for a bounded shell job and the terminal tools for a pe
 Include the peer's `serverId` with every request; terminal IDs identify a resource only on that
 daemon. If the connection is unavailable or lost, never fall back to local execution.
 
-Remote list and capture retain ordinary workspace read authority. Workspace write authority
-allows a peer to request terminal creation, input, termination, or one-shot execution. It does
-not approve those operations. The destination's direct owner must review each exact request
-in a real TTY. A routed caller or Hub cannot review on the owner's behalf. Use the
-[MCP reference](../public-docs/mcp.md#terminals) for tool selection and CLI review steps.
+Listing terminals and capturing output use ordinary workspace read authority. With
+`workspace.write` on the daemon link, terminal creation, input, termination, and one-shot
+commands run on the destination without waiting for confirmation there. Never replay a
+mutation after a lost response. See the [MCP reference](../public-docs/mcp.md#terminals).
 
 ## Connections and recovery
 

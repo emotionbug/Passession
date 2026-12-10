@@ -176,19 +176,8 @@ paseo terminal kill <terminal-id>
 
 Use `--json` for structured output and the global `--host` option to target another daemon. Results retain internal `workspaceId` ownership fields for protocol compatibility; select sessions and directories rather than managing those IDs.
 
-### Review a request from a connected daemon
-
-Run these commands as the owner, connected directly to the **destination** daemon. Do not use a
-connected-host route to review. List pending terminal or command requests with:
-
-```bash
-paseo terminal review
-```
-
-Open one request with `paseo terminal review <id>` in a real TTY. Read the exact operation, target,
-and arguments, then answer yes or no. Approval applies only to that request. A pending request
-expires after 120 seconds. The requesting agent or MCP client cannot approve it for you. See
-[MCP terminal tools](/docs/mcp#terminals) for what requires review.
+For terminal operations and one-shot commands from a connected daemon, see
+[MCP terminal tools](/docs/mcp#terminals).
 
 ## Scripts
 

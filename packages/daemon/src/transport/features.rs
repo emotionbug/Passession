@@ -46,6 +46,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "terminal-input-mode-replay",
         "terminal-size-ownership",
         "workspaceTerminals",
+        // Historical name: accepts terminal.peer.perform.request without destination review.
         "peerTerminalReview",
         "rewind",
         "agentTimelinePromptIndex",

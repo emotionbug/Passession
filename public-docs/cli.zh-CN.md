@@ -172,15 +172,7 @@ paseo terminal kill <terminal-id>
 
 使用 `--json` 获得结构化输出，用全局 `--host` 指定另一个 daemon。结果为协议兼容保留内部 `workspaceId`；请选择会话和目录，而不是管理这些 ID。
 
-### 审核已连接 daemon 的请求
-
-以所有者身份直连**目标** daemon，不要经由已连接主机的路由审核。列出待审核的终端或命令请求：
-
-```bash
-paseo terminal review
-```
-
-在真实 TTY 中用 `paseo terminal review <id>` 打开一项请求。核对确切的操作、目标和参数后，再回答 yes 或 no。批准仅适用于这一次请求。待审核请求在 120 秒后过期；发起请求的 Agent 或 MCP 客户端不能代替你批准。需要审核的操作见 [MCP 终端工具](/docs/mcp#terminals)。
+从已连接的 daemon 发起终端操作或运行单次命令，见 [MCP 终端工具](/docs/mcp#terminals)。
 
 ## 脚本 {#scripts}
 

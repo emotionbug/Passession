@@ -143,11 +143,11 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 {"serverId":"srv_build","cwd":"/srv/checkouts/parser","command":"git status --short","timeoutSeconds":15}
 ```
 
-`timeoutSeconds` 默认为 30，范围为 1–120 秒，从批准后开始计算执行时间。工具会等待审核和执行，返回 `serverId`、`exitCode`（超时或未正常退出时为 `null`）、`timedOut`，以及 `stdout` 和 `stderr` 各自的前 64 KiB 和截断标记 `stdoutTruncated`、`stderrTruncated`。输出按 UTF-8 解码，无效字节会被替换。非零退出码是命令结果，不是传输失败。使用输出前，先检查退出状态和两个截断标记。
+`timeoutSeconds` 默认为 30，执行时限为 1–120 秒。工具等待命令结束，返回 `serverId`、`exitCode`（超时或未正常退出时为 `null`）、`timedOut`，以及 `stdout` 和 `stderr` 各自的前 64 KiB 和截断标记 `stdoutTruncated`、`stderrTruncated`。输出按 UTF-8 解码，无效字节会被替换。非零退出码是命令结果，不是传输失败。使用输出前，先检查退出状态和两个截断标记。
 
 Unix 使用 POSIX shell（`/bin/sh`）语法，Windows 使用 Windows PowerShell 语法。执行不接受交互式输入，使用干净的系统 `PATH`，不继承 daemon 的自定义环境或凭据，但仍以 daemon 用户的系统权限运行。需要持久 shell 或终端程序时使用交互式终端；服务应使用已配置的脚本。不要用 `run_remote_command` 启动后台服务，也不要把有明确结束的任务输入持久 shell 后反复抓取输出。
 
-发出请求前，请与所有者约定在请求等待期间审核。每次远程创建、输入、终止终端或单次执行命令，都需要由目标 daemon 的所有者直接审核。在目标端运行 [`paseo terminal review`](/docs/cli#terminals) 查找待审核请求的 ID，然后在真实 TTY 中运行 `paseo terminal review <id>`。核对确切操作后再回答 yes 或 no。请求 120 秒后过期；不支持 Hub 审核、自动批准或重放。不要只因响应丢失就重试会改变状态的操作。远程列出终端和抓取输出是只读的，单次命令要求目标端声明支持 `peerTerminalReview`。
+daemon 连接具备 `workspace.write` 时，创建终端、发送输入、终止终端和单次命令直接在目标端执行，无需在目标端确认。远程列出终端和抓取输出仍是只读操作。丢失响应后，不要重放会改变状态的请求；目标不可用时，不要改为在本地执行。
 
 #### 读取终端输出
 

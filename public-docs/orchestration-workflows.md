@@ -102,7 +102,6 @@ to the calling daemon.
 
 If you only need the result of a shell command on the other daemon, use
 [`run_remote_command`](/docs/mcp#terminals) instead of creating a child or typing into a PTY.
-The destination owner reviews the exact command before it runs.
 
 ## Keep an agent working with a heartbeat
 

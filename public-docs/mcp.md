@@ -269,9 +269,9 @@ destination and a `git` installation available on its system `PATH`:
 {"serverId":"srv_build","cwd":"/srv/checkouts/parser","command":"git status --short","timeoutSeconds":15}
 ```
 
-`timeoutSeconds` defaults to 30 and accepts 1–120 seconds for execution after approval. The tool
-waits for review and execution. It returns `serverId`, `exitCode` (`null` on timeout or other
-non-normal exit), `timedOut`, and the first 64 KiB each of `stdout` and `stderr` (decoded as UTF-8,
+`timeoutSeconds` defaults to 30 and accepts 1–120 seconds of execution time. The tool waits for
+execution and returns `serverId`, `exitCode` (`null` on timeout or other non-normal exit),
+`timedOut`, and the first 64 KiB each of `stdout` and `stderr` (decoded as UTF-8,
 replacing invalid bytes), with `stdoutTruncated` and `stderrTruncated` flags. A nonzero exit code
 is a command result, not a transport failure. Check the exit outcome and both flags before relying
 on the output.
@@ -283,14 +283,10 @@ for a persistent shell or terminal program, and configured scripts for services.
 background services through `run_remote_command` or submit a bounded job via persistent terminal input
 and poll its output.
 
-Arrange for the owner to review while the request is waiting. Every remote create, input,
-termination, and one-shot command requires its own direct-owner
-review on the destination. On that daemon, run [`paseo terminal review`](/docs/cli#terminals) to
-find the pending ID, then `paseo terminal review <id>` in a real TTY. Check the exact operation
-before answering yes or no. Requests expire after 120 seconds; there is no Hub approval,
-auto-approval, or replay. Never retry a mutation solely because its response was lost.
-Remote list and capture are read-only. One-shot execution requires the destination to advertise
-`peerTerminalReview`.
+Remote terminal creation, input, termination, and one-shot commands run on the destination
+without confirmation there when the daemon link has `workspace.write`. Remote listing and
+capture remain read-only. Never replay a mutation after a lost response or fall back to
+local execution when the destination is unavailable.
 
 #### Read terminal output
 

@@ -339,7 +339,6 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
             ["start"]
                 | ["onboard"]
                 | ["daemon", "start" | "run" | "ensure" | "set-password" | "direct-access"]
-                | ["terminal", "review"]
                 | ["daemon", "config", ..]
         );
         let target = DaemonTarget::select(

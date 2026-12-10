@@ -1,6 +1,6 @@
 pub mod hooks;
 mod peer_command;
-mod peer_review;
+mod peer_actions;
 mod runtime;
 mod screen;
 pub(crate) mod scripts;
@@ -84,7 +84,6 @@ pub struct TerminalService {
     changed: broadcast::Sender<()>,
     streams: Arc<Mutex<HashMap<(String, u8), streams::Registration>>>,
     source_cleanup: Mutex<std::collections::HashSet<String>>,
-    peer_reviews: peer_review::Queue,
     pub(crate) scripts: scripts::Scripts,
     shutting_down: std::sync::atomic::AtomicBool,
 }
@@ -98,7 +97,6 @@ impl TerminalService {
             changed,
             streams: Arc::new(Mutex::new(HashMap::new())),
             source_cleanup: Mutex::new(std::collections::HashSet::new()),
-            peer_reviews: peer_review::Queue::default(),
             scripts: scripts::Scripts::new(app),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
@@ -157,7 +155,7 @@ impl TerminalService {
         &self,
         mut options: CreateTerminal,
         retain_on_exit: bool,
-        reviewed: Option<&RequestContext>,
+        peer: Option<&RequestContext>,
     ) -> Result<Arc<Terminal>> {
         if self
             .shutting_down
@@ -230,10 +228,10 @@ impl TerminalService {
         let mut random = [0u8; 32];
         rand::rng().fill_bytes(&mut random);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
-        if let Some(context) = reviewed {
+        if let Some(context) = peer {
             let root = required(&workspace, "cwd")?;
             let root = tokio::fs::canonicalize(root).await?;
-            options.cwd = peer_review::canonical_cwd(&options.cwd).await?;
+            options.cwd = peer_actions::canonical_cwd(&options.cwd).await?;
             if !options.cwd.starts_with(&root) {
                 bail!("Terminal cwd is no longer inside the destination workspace");
             }
@@ -572,7 +570,7 @@ impl TerminalService {
         let kind = message["type"].as_str().unwrap_or("");
         match kind {
             "terminal.peer.perform.request" | "terminal.peer.review.request" => {
-                self.handle_peer_review(context).await?;
+                self.handle_peer_request(context).await?;
             }
             "client_heartbeat" => {
                 if message["appVisible"].as_bool() == Some(true)
@@ -689,7 +687,7 @@ impl TerminalService {
     async fn create_request(
         &self,
         message: &Value,
-        reviewed: Option<&RequestContext>,
+        peer: Option<&RequestContext>,
     ) -> Result<Arc<Terminal>> {
         if let Some(id) = message["agentId"].as_str() {
             bail!("Agent-backed terminals are no longer supported for agent {id}");
@@ -705,8 +703,8 @@ impl TerminalService {
             // `resolveLegacyTerminalWorkspaceId`: the first exact match, else the
             // first workspace at the deepest owning root.
             let mut owner: Option<(usize, String)> = None;
-            let reviewed_cwd = if reviewed.is_some() {
-                Some(peer_review::canonical_cwd(&cwd).await?)
+            let peer_cwd = if peer.is_some() {
+                Some(peer_actions::canonical_cwd(&cwd).await?)
             } else {
                 None
             };
@@ -720,7 +718,7 @@ impl TerminalService {
                     continue;
                 };
                 let canonical_root;
-                let (target, root) = if let Some(target) = &reviewed_cwd {
+                let (target, root) = if let Some(target) = &peer_cwd {
                     canonical_root = match tokio::fs::canonicalize(root).await {
                         Ok(root) => root,
                         Err(_) => continue,
@@ -770,7 +768,7 @@ impl TerminalService {
                 cols,
             },
             false,
-            reviewed,
+            peer,
         )
         .await
     }
@@ -847,7 +845,6 @@ impl TerminalService {
     pub async fn shutdown(&self) -> Result<()> {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
-        self.peer_reviews.close();
         let mut error = self.scripts.shutdown().await.err();
         let terminals: Vec<_> = self.terminals.read().unwrap().values().cloned().collect();
         for terminal in terminals {

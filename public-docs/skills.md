@@ -29,7 +29,7 @@ Use the same settings card to update or uninstall skills. The host also refreshe
 ## `/paseo`, Paseo Reference
 
 The foundational tool reference. It explains how to reuse a session on a connected daemon,
-find a model for a new child there, or ask the destination owner to review a remote command.
+find a model for a new child there, or run a one-shot command on that daemon.
 
 > /paseo show me how to reuse a review session on the connected build daemon
 

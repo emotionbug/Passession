@@ -74,7 +74,7 @@ nav: 常用工作流
 
 两种操作都会在工作完成之前返回。保留 `notifyOnFinish` 的默认设置，等待通知即可，不必轮询。目标端仍会检查访问权限；权限请求不是完成通知。如果目标不可用，两种操作都不会退回到调用方的 daemon。
 
-如果只需要另一台 daemon 上一条 shell 命令的结果，请用 [`run_remote_command`](/docs/mcp#terminals)，无需创建子 Agent 或向 PTY 输入命令。目标 daemon 的所有者会在执行前审核确切的命令。
+如果只需要另一台 daemon 上一条 shell 命令的结果，请用 [`run_remote_command`](/docs/mcp#terminals)，无需创建子 Agent 或向 PTY 输入命令。
 
 ## 用 heartbeat 让 Agent 持续工作 {#keep-an-agent-working-with-a-heartbeat}
 

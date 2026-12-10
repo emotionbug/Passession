@@ -228,37 +228,6 @@ fn tool_error(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
 
-// The operator and both daemons exist only inside this test's private directory.
-async fn reviewed_call(
-    bound: &Mcp<'_>,
-    operator: &DaemonClient,
-    name: &str,
-    arguments: Value,
-    expected_action: Value,
-    decision: &str,
-) -> Result<Value> {
-    let review = async {
-        let id = timeout(DEADLINE, async {
-            loop {
-                let page = operator.request(json!({"type":"terminal.peer.review.request"}),
-                    "terminal.peer.review.response", DEADLINE).await?;
-                ensure!(page["error"].is_null(), "Operator listing failed: {page}");
-                if let Some(row) = page["result"]["pending"].as_array().context("Missing review list")?.first() {
-                    ensure!(row["action"] == expected_action, "Action differs from operator review: {row}");
-                    return Ok::<_, anyhow::Error>(row["id"].as_str().context("Missing review ID")?.to_owned());
-                }
-                sleep(Duration::from_millis(15)).await;
-            }
-        }).await??;
-        let reply = operator.request(json!({"type":"terminal.peer.review.request","id":id,"decision":decision}),
-            "terminal.peer.review.response", DEADLINE).await?;
-        ensure!(reply["result"]["accepted"] == true, "Review failed: {reply}");
-        Ok(())
-    };
-    let (reply, ()) = tokio::try_join!(bound.call(name, arguments), review)?;
-    Ok(reply)
-}
-
 #[tokio::test]
 #[ignore = "run by registered_peer_mcp_preserves_owner_tools_and_routes_bound_tools"]
 async fn peer_fixture() -> Result<()> {
@@ -314,7 +283,7 @@ async fn peer_fixture() -> Result<()> {
         }
     }
     assert!(tool_error(&bound.call("create_heartbeat", json!({"serverId":local_id})).await?).contains("serverId"));
-    for name in ["create_schedule", "list_models", "terminal.peer.review.request"] {
+    for name in ["create_schedule", "list_models", "terminal.peer.review.request", "terminal.peer.perform.request"] {
         assert!(tool_error(&bound.call(name, json!({})).await?).contains("not found"));
     }
     assert!(tool_error(&bound.call("run_remote_command", json!({"cwd":"/","command":"pwd"})).await?).contains("serverId"));
@@ -408,58 +377,55 @@ async fn peer_fixture() -> Result<()> {
     assert_eq!(model_page["serverId"], server_id);
     assert!(model_page["models"].as_array().unwrap().iter().any(|row| row["providerModel"] == MODEL), "{model_page}");
 
-    // An unauthenticated connection cannot inspect pending commands even on a passwordless test daemon.
+    // A direct unauthenticated connection cannot use the legacy review RPC.
     let mut opts = ConnectOptions::new(DaemonTarget::Endpoint { host: peer.transport.listen_string().unwrap() });
-    opts.client_id = Some("review-fixture".into());
+    opts.client_id = Some("terminal-fixture".into());
     opts.home = Some(peer.home.clone());
     let anonymous = DaemonClient::connect(opts.clone(), CancellationToken::new()).await?;
     let denied = anonymous.request(json!({"type":"terminal.peer.review.request"}), "terminal.peer.review.response", DEADLINE).await;
     assert!(denied.is_err() || denied.unwrap()["error"].is_string());
     anonymous.close().await;
-    opts.local_credential = crate::transport::read_daemon_credential(&peer.home.join("local-credential")).await?;
-    let operator = DaemonClient::connect(opts, CancellationToken::new()).await?;
     let cwd = json!(peer.user_home);
     let cmd = if cfg!(windows) {
-        "[Console]::WriteLine((Get-Location).Path)\n[Console]::Error.Write('review fixture')\nexit 7"
+        "[Console]::WriteLine((Get-Location).Path)\n[Console]::Error.Write('peer fixture')\nexit 7"
     } else {
-        "pwd\nprintf 'review fixture' >&2\nexit 7"
+        "pwd\nprintf 'peer fixture' >&2\nexit 7"
     };
-    let args = json!({"serverId":server_id,"cwd":cwd,"command":cmd,"timeoutSeconds":5});
-    let action = json!({"kind":"run_command","cwd":cwd,"command":cmd,"timeoutSeconds":5});
-    let refused = reviewed_call(&bound, &operator, "run_remote_command", args.clone(), action.clone(), "deny").await?;
-    assert_eq!(refused["isError"], true);
-    let reply = reviewed_call(&bound, &operator, "run_remote_command", args, action, "approve").await?;
-    let ran = &reply["structuredContent"];
+    let ran = bound.success("run_remote_command",
+        json!({"serverId":server_id,"cwd":cwd,"command":cmd,"timeoutSeconds":5})).await?;
     assert_eq!(ran["serverId"], server_id);
-    assert_eq!(ran["exitCode"], 7, "{reply}");
-    assert_eq!(ran["stderr"], "review fixture");
+    assert_eq!(ran["exitCode"], 7, "{ran}");
+    assert_eq!(ran["stderr"], "peer fixture");
     assert_eq!(ran["stdout"].as_str().unwrap().trim(), cwd.as_str().unwrap());
     assert_eq!(ran["timedOut"], false);
-    let reply = reviewed_call(&bound, &operator, "create_terminal",
-        json!({"serverId":server_id,"cwd":cwd,"name":"peer fixture"}),
-        json!({"kind":"create_terminal","cwd":cwd,"name":"peer fixture"}), "approve").await?;
-    let term = reply["structuredContent"]["id"].as_str().with_context(|| format!("No peer terminal: {reply}"))?;
+    let created = bound.success("create_terminal",
+        json!({"serverId":server_id,"cwd":cwd,"name":"peer fixture"})).await?;
+    let term = created["id"].as_str().with_context(|| format!("No peer terminal: {created}"))?;
     assert!(origin.terminals.get(term).await.is_err());
     let directory = bound.success("list_terminals", json!({"serverId":server_id,"cwd":cwd})).await?;
     assert!(directory["terminals"].as_array().unwrap().iter().any(|row| row["id"] == term));
-    let write = json!({"terminalId":term,"keys":"reviewed-input","literal":true});
-    let mut args = write.clone();
-    args["serverId"] = json!(server_id);
-    let mut action = write;
-    action["kind"] = json!("send_terminal_keys");
-    let reply = reviewed_call(&bound, &operator, "send_terminal_keys", args, action, "approve").await?;
-    assert_eq!(reply["structuredContent"]["success"], true, "{reply}");
+    let sent = bound.success("send_terminal_keys",
+        json!({"serverId":server_id,"terminalId":term,"keys":"peer-input","literal":true})).await?;
+    assert_eq!(sent["success"], true, "{sent}");
     timeout(DEADLINE, async {
         loop {
-            let output = bound.success("capture_terminal", json!({"serverId":server_id,"terminalId":term,"query":"reviewed-input","scrollback":true})).await?;
+            let output = bound.success("capture_terminal", json!({"serverId":server_id,"terminalId":term,"query":"peer-input","scrollback":true})).await?;
             if output["totalMatches"].as_u64().unwrap_or(0) > 0 { return Ok::<_, anyhow::Error>(()); }
             sleep(Duration::from_millis(20)).await;
         }
-    }).await.context("Reviewed input never appeared in peer terminal")??;
-    let reply = reviewed_call(&bound, &operator, "kill_terminal",
-        json!({"serverId":server_id,"terminalId":term}), json!({"kind":"kill_terminal","terminalId":term}), "approve").await?;
-    assert_eq!(reply["structuredContent"]["success"], true, "{reply}");
+    }).await.context("Input never appeared in peer terminal")??;
+    let killed = bound.success("kill_terminal", json!({"serverId":server_id,"terminalId":term})).await?;
+    assert_eq!(killed["success"], true, "{killed}");
     assert_eq!(bound.call("capture_terminal", json!({"serverId":server_id,"terminalId":term})).await?["isError"], true);
+    opts.local_credential = crate::transport::read_daemon_credential(&peer.home.join("local-credential")).await?;
+    let operator = DaemonClient::connect(opts, CancellationToken::new()).await?;
+    let listing = operator.request(json!({"type":"terminal.peer.review.request"}),
+        "terminal.peer.review.response", DEADLINE).await?;
+    assert_eq!(listing["result"], json!({"pending":[]}));
+    assert!(listing["error"].is_null());
+    let decision = operator.request(json!({"type":"terminal.peer.review.request",
+        "id":uuid::Uuid::new_v4(),"decision":"approve"}), "terminal.peer.review.response", DEADLINE).await;
+    assert_eq!(decision.unwrap_err().to_string(), "Remote terminal requests no longer wait for review");
     operator.close().await;
 
     let existing_target = json!({"serverId":server_id,"agentId":existing_id});

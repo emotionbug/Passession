@@ -1,6 +1,6 @@
-//! One noninteractive command, only after the destination operator approved
-//! the exact action. This is not a sandbox: the shell has the daemon's OS
-//! permissions, and Unix ownership covers descendants that stay in its group.
+//! One noninteractive command on behalf of a connected daemon. The shell has
+//! the daemon's OS permissions, and Unix ownership covers descendants that
+//! stay in its process group.
 
 use anyhow::{Context, Result, anyhow, bail};
 use paseo_client::process::{CommandSpec, ManagedProcess};
@@ -28,17 +28,17 @@ pub(super) async fn run(
     cancel: CancellationToken,
 ) -> Result<Value> {
     if !cwd.is_absolute() {
-        bail!("reviewed command requires an absolute working directory");
+        bail!("Remote command requires an absolute working directory");
     }
     if command.contains('\0') {
-        bail!("reviewed command contains a NUL character");
+        bail!("Remote command contains a NUL character");
     }
     if !(1..=120).contains(&timeout_seconds) {
-        bail!("reviewed command timeout must be between 1 and 120 seconds");
+        bail!("Remote command timeout must be between 1 and 120 seconds");
     }
     let spec = shell(cwd, command)?;
     if cancel.is_cancelled() {
-        bail!("reviewed command cancelled before spawn");
+        bail!("Remote command cancelled before spawn");
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let (process, stdout, stderr) = ManagedProcess::spawn_with_null_stdin(spec).await?;
@@ -56,7 +56,7 @@ pub(super) async fn run(
         tokio::pin!(operation);
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(anyhow!("reviewed command cancelled")),
+            _ = cancel.cancelled() => Err(anyhow!("Remote command cancelled")),
             _ = sleep_until(deadline) => {
                 // Terminate and continue draining together. Even a writer
                 // outside the owned tree cannot hold this request open forever.
@@ -64,7 +64,7 @@ pub(super) async fn run(
                     process.terminate(Duration::ZERO),
                     timeout(PIPE_CLEANUP_LIMIT, &mut operation),
                 );
-                stopped.context("cleaning up timed-out reviewed command")?;
+                stopped.context("cleaning up timed-out remote command")?;
                 if let Ok(drained) = drained {
                     drained?;
                 }
@@ -77,13 +77,13 @@ pub(super) async fn run(
         Ok(status) => status,
         Err(error) => {
             if let Err(cleanup) = process.terminate(Duration::ZERO).await {
-                return Err(error.context(format!("reviewed command cleanup failed: {cleanup:#}")));
+                return Err(error.context(format!("Remote command cleanup failed: {cleanup:#}")));
             }
             return Err(error);
         }
     };
     if cancel.is_cancelled() {
-        bail!("reviewed command cancelled");
+        bail!("Remote command cancelled");
     }
     let (stdout, stdout_truncated) = output.finish();
     let (stderr, stderr_truncated) = errors.finish();
@@ -175,7 +175,7 @@ fn shell(cwd: &Path, command: &str) -> Result<CommandSpec> {
     let root = text(root.as_os_str().to_owned())?;
     let path = text(std::env::join_paths([system.as_path(), powershell.as_path()])?)?;
     // Windows PowerShell takes -EncodedCommand in UTF-16LE. Encoding passes
-    // the reviewed string without argv quoting or joining rewriting its text.
+    // the supplied script without argv quoting or joining rewriting its text.
     let utf16: Vec<_> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
     Ok(CommandSpec {
         program: text(powershell.join("powershell.exe").into_os_string())?,
@@ -206,7 +206,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path().join("with spaces");
         std::fs::create_dir(&cwd).unwrap();
-        std::fs::write(cwd.join("marker.txt"), "reviewed\n").unwrap();
+        std::fs::write(cwd.join("marker.txt"), "fixture\n").unwrap();
         #[cfg(unix)]
         let command = r#"if IFS= read -r line; then exit 99; fi
 IFS= read -r marker < marker.txt || exit 98
@@ -224,7 +224,7 @@ exit 7"#;
         assert_eq!(
             result,
             json!({
-                "exitCode": 7, "stdout": "reviewed", "stderr": "separate",
+                "exitCode": 7, "stdout": "fixture", "stderr": "separate",
                 "stdoutTruncated": false, "stderrTruncated": false, "timedOut": false,
             })
         );
@@ -285,7 +285,7 @@ exit 7"#;
         ready.unwrap();
         assert_eq!(
             result.unwrap_err().to_string(),
-            "reviewed command cancelled"
+            "Remote command cancelled"
         );
     }
 

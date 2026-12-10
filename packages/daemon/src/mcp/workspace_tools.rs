@@ -39,14 +39,14 @@ pub(super) fn definitions() -> Vec<Value> {
         definition(
             "create_terminal",
             "Open interactive terminal",
-            "Open a persistent shell for interactive work. Omit serverId for local. On a peer supply an existing absolute workspace cwd; the destination owner must review this operation. For a one-off command or multiline script use run_remote_command instead.",
+            "Open a persistent shell for interactive work. Omit serverId for local. On a peer supply an existing absolute workspace cwd. For a one-off command or multiline script use run_remote_command instead.",
             json!({"serverId":server(),"cwd":{"type":"string","minLength":1,"description":"Working directory; only a local agent can default to its session directory."},"name":{"type":"string","minLength":1,"description":"Optional terminal name."}}),
             &[],
         ),
         definition(
             "kill_terminal",
             "Close terminal",
-            "Terminate this terminal on the selected daemon. Pass the same serverId used to find it. Remote closure requires destination owner review.",
+            "Terminate this terminal on the selected daemon. Pass the same serverId used to find it.",
             json!({"serverId":server(),"terminalId":string()}),
             &["terminalId"],
         ),
@@ -66,15 +66,15 @@ pub(super) fn definitions() -> Vec<Value> {
         definition(
             "send_terminal_keys",
             "Send interactive terminal input",
-            "Write text or a single key token to an existing terminal. Enter, Tab, Escape, Space, BSpace, arrows, Home, End, Insert, Delete, PageUp, PageDown and F1–F12 accept C-/M-/S- modifiers. Set literal:true to preserve text. Each remote write requires destination owner review; use run_remote_command for a one-shot script and exit code.",
+            "Write text or a single key token to an existing terminal. Enter, Tab, Escape, Space, BSpace, arrows, Home, End, Insert, Delete, PageUp, PageDown and F1–F12 accept C-/M-/S- modifiers. Set literal:true to preserve text. Use run_remote_command for a one-shot script and exit code.",
             json!({"serverId":server(),"terminalId":string(),"keys":string(),"literal":boolean()}),
             &["terminalId", "keys"],
         ),
         definition(
             "run_remote_command",
-            "Run one reviewed command on a peer",
-            "Run a one-off shell command or multiline script in an absolute directory on one registered peer. No PTY, stdin, or persistent session. Tell the destination owner to run `paseo terminal review` then `paseo terminal review ID` while this call waits. Returns exitCode, timedOut, stdout and stderr, with per-stream truncation flags. Nonzero exit is a command result, not a transport error. Never replay after a lost response.",
-            json!({"serverId":{"type":"string","minLength":1,"description":"Required online peer hosts[].serverId; never self.serverId or registrationId."},"cwd":{"type":"string","minLength":1,"description":"Existing absolute directory on the destination."},"command":{"type":"string","minLength":1,"maxLength":32768,"description":"Exact shell text, up to 32 KiB UTF-8; newlines are preserved. Unix uses /bin/sh, Windows uses Windows PowerShell. No custom environment."},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Execution deadline after approval, separate from the 120-second review window."}}),
+            "Run one command on a peer",
+            "Run a one-off shell command or multiline script in an absolute directory on one registered peer. The daemon link needs workspace.write. No PTY, stdin, or persistent session. Returns exitCode, timedOut, stdout and stderr, with per-stream truncation flags. Nonzero exit is a command result, not a transport error. Never replay after a lost response.",
+            json!({"serverId":{"type":"string","minLength":1,"description":"Required online peer hosts[].serverId; never self.serverId or registrationId."},"cwd":{"type":"string","minLength":1,"description":"Existing absolute directory on the destination."},"command":{"type":"string","minLength":1,"maxLength":32768,"description":"Exact shell text, up to 32 KiB UTF-8; newlines are preserved. Unix uses /bin/sh, Windows uses Windows PowerShell. No custom environment."},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Command execution deadline in seconds."}}),
             &["serverId","cwd","command"],
         ),
     ]
