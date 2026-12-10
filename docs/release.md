@@ -1,6 +1,6 @@
 # Release
 
-The checkout version is **0.13.59**. Normal CI runs tests on one Ubuntu x64 runner. Building, packaging and publishing artifacts require an explicit manual workflow dispatch; commit and tag pushes do not start those operations.
+The checkout version is **0.13.60**. Normal CI runs tests on one Ubuntu x64 runner. Building, packaging and publishing artifacts require an explicit manual workflow dispatch; commit and tag pushes do not start those operations.
 
 ## Distribution requirements
 
@@ -180,13 +180,15 @@ Manual inputs include `tag`, `mode` (`build` or `publish-only`), `recovery_run_i
 
 Dispatch recurring release builds from `main` after integration so they can reuse its native dependency caches. GitHub Actions caches are scoped to the workflow ref: an identical cache key on an unrelated feature branch is not available to the first `main` build, and `checkout_ref` does not change that scope. Compare timings for the same target/profile and distinguish cold-cache runs from restored-cache runs; do not weaken provenance checks or release optimization to improve a benchmark.
 
-The source commit must carry the same `.github/workflows/` files as the default branch until publication finishes. Publication creates and updates the release with the workflow's `GITHUB_TOKEN`, and GitHub refuses both (`403 Resource not accessible by integration`, or 404) when the target commit adds or modifies workflow files relative to the default branch; that token cannot be granted workflow authorization ([releases API](https://docs.github.com/en/rest/releases/releases)). So land workflow changes on `main` before tagging, do not push workflow changes to `main` while a release is running, and if a workflow fix is needed after tagging an unpublished version, move that tag to the fixed `main` commit and rebuild rather than publishing artifacts from the older commit.
+The build commit must carry the same `.github/workflows/` files as the default branch until publication finishes. GitHub can refuse release creation or updates (`403 Resource not accessible by integration`, or 404) when the target commit changes workflow files relative to the default branch; the workflow's `GITHUB_TOKEN` cannot be granted workflow authorization ([releases API](https://docs.github.com/en/rest/releases/releases)). Land workflow fixes on `main`, rebuild from that commit with `checkout_ref`, and do not change workflow files on `main` during publication.
 
 `publish-only` consumes an exact prior completed canonical workflow run and its persisted component plan. Recovery requires complete, unique, unexpired planned outputs plus authenticated unchanged references; an omitted target must not disappear from the collection. `cargo xtask release recovery`, `record`, `verify`, `manifests` and `publish` own integrity, feeds and publication. The publication repository is `emotionbug/Passession`; manual `gh` commands must name it explicitly. Desktop rollout defaults to 36 hours; rollout changes require publication authorization.
 
 Publication retains the numeric release ID returned by draft creation and uses that ID for post-upload verification. Draft tag aliases can change during metadata updates; they are not a stable release identity. Metadata updates and final publication explicitly bind the canonical version tag.
 
-`checkout_ref` may pin a packaging correction without moving an existing source tag if its collection version still matches the tag. Newly produced artifacts bind the exact resolved checkout and their component inputs. Unchanged images may retain older source identities only when the plan authenticates their original artifacts and provenance; arbitrary old outputs must not be relabeled or mixed into the publication. Published notes identify the collection build source when it differs from the tag.
+The tag identifies the collection version and channel. To build from a different commit, set `checkout_ref` to the reviewed commit with that same collection version; leave the tag in place. The release's `target_commitish`, collection inventory and provenance record the actual build SHA. Unchanged components keep their verified origin and digests. The release notes link to the build commit.
+
+Standalone daemons before 0.13.60 also checked the commit behind the Git tag. Update those daemons to the matching-tag 0.13.60 release first, or install the official package manually if they reject a later release built from a different commit.
 
 `.github/workflows/docker.yml`, `desktop-packages.yml`, and `release-notes-sync.yml` are also manual-only, alongside relay deployment and rollout. Docker publication requires `publish=true` and an explicit matching source version, including when the selected ref is a tag. These workflows do not establish a completed release or remove the distribution requirements above.
 

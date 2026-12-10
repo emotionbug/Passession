@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.13.59 - 2026-12-10
+## 0.13.60 - 2026-12-11
 
 ### Added
 
@@ -19,6 +19,7 @@
 ### Fixed
 
 - An OMP provider configured with `--session-id` can reopen its saved conversation on OMP 19.4.11 without trying to create a new session.
+- Standalone daemons can update from an official build made after its version was tagged. They verify the published build commit and artifact hashes rather than requiring the tag to point to that commit.
 
 ## 0.13.58 - 2026-12-10
 
