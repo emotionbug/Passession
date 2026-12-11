@@ -578,20 +578,6 @@ impl Mapper {
     pub fn map(&mut self, frame: &Value) -> Vec<Value> {
         let mut out = Vec::new();
         let kind = string(&frame["type"]);
-        if self.family == "omp" {
-            if let Some(items) = self.compaction(frame) {
-                out.extend(
-                    items.into_iter().map(
-                        |item| json!({"type":"timeline","provider":self.provider,"item":item}),
-                    ),
-                );
-                return out;
-            }
-            if let Some(item) = notices::runtime(frame) {
-                out.push(json!({"type":"timeline","provider":self.provider,"item":item}));
-                return out;
-            }
-        }
         match kind{
             "command_output" if self.turn.is_some()=>{
                 let ansi=cached_regex!(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))");
@@ -612,8 +598,7 @@ impl Mapper {
                 if frame.get("message").is_some_and(|m|!m.is_null()&&m["role"]!="assistant"){return out;}
                 if self.family == "omp" {
                     let items = self.omp_streams.update(frame);
-                    out.extend(self.stream_events(items));
-                    return out;
+                    return self.stream_events(items);
                 }
                 if frame["message"]["role"]=="assistant" && frame["message"]["content"].is_array() {
                     // Snapshots may already include deltas still queued for delivery.
@@ -704,6 +689,16 @@ impl Mapper {
                 if e["type"]!="turn_completed"{out.extend(self.cancel_work());}self.end_turn();out.push(e);
             }
             "process_exit"=>{let mut e=self.event("turn_failed");e["sessionEnded"]=json!(true);e["error"]=json!(frame["error"].as_str().unwrap_or("Provider process exited"));out.extend(self.close_work());self.end_turn();out.push(e);},
+            _ if self.family == "omp" => {
+                // These are OMP-only event types, not modifiers of ordinary RPC frames.
+                if let Some(items) = self.compaction(frame) {
+                    out.extend(items.into_iter().map(|item| {
+                        json!({"type":"timeline","provider":self.provider,"item":item})
+                    }));
+                } else if let Some(item) = notices::runtime(frame) {
+                    out.push(json!({"type":"timeline","provider":self.provider,"item":item}));
+                }
+            }
             _=>{}
         }
         out

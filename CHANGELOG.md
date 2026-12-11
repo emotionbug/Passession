@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- An interrupted desktop download no longer poisons retries with a partial component archive. A damaged component that was already installed is still rejected.
+- Desktop updates recognize a helper that finished after its app stopped waiting. If an update failed, installing and starting a newer complete desktop package can clear the recovery block without deleting the failed operation or repeating it.
+- Update status polling no longer rechecks every installed file on every poll. If the helper exits before reporting its status, its exit code and diagnostic are available on the host PC.
+- Beta and fallback update checks skip older release inventories that cannot win for this device. The desktop update helper now accepts valid beta releases and verifies that it is activating the exact inventory approved by the app.
+- Opening an older page of saved chat no longer builds a copy of the whole timeline. Long runs of whitespace in streamed OMP reasoning no longer slow down each successive update.
+- The first protocol message no longer waits for unrelated message schemas to compile.
+
 ## 0.13.63 - 2026-12-11
 
 ### Fixed

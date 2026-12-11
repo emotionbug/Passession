@@ -46,10 +46,10 @@ const PAGE: u64 = 200;
 
 #[derive(Default)]
 pub(crate) struct Directory {
-    projects: Arc<Vec<Arc<Value>>>,
-    workspaces: Arc<Vec<Arc<Value>>>,
+    projects: IndexedRows,
+    workspaces: IndexedRows,
     agents: DirectoryAgents,
-    agent_ids: HashMap<Value, AgentSlots>,
+    agent_ids: HashMap<Value, RowSlots>,
     cached_at: Option<String>,
     /// Identity of the rows and `cached_at` above, renewed by every change of them; 0 is the
     /// empty directory. Published as `directoryRevision` and used to persist only changed
@@ -71,17 +71,28 @@ pub(crate) struct Directory {
     pub maintenance: Option<String>,
 }
 
-enum AgentSlots {
+enum RowSlots {
     One(usize),
-    // Replicas retain duplicate IDs: updating uses the first match; removing clears all.
+    // A baseline may contain duplicate IDs. Upserts use the first; removals clear all.
     Several(Vec<usize>),
 }
 
-impl AgentSlots {
+impl RowSlots {
     fn first(&self) -> usize {
+        self.as_slice()[0]
+    }
+
+    fn as_slice(&self) -> &[usize] {
         match self {
-            Self::One(slot) => *slot,
-            Self::Several(slots) => slots[0],
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Several(slots) => slots,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        match self {
+            Self::One(slot) => std::slice::from_mut(slot),
+            Self::Several(slots) => slots,
         }
     }
 
@@ -93,6 +104,93 @@ impl AgentSlots {
     }
 }
 
+/// An index into the ordered, snapshot-shared project or workspace list.
+#[derive(Default)]
+struct IndexedRows {
+    rows: Arc<Vec<Arc<Value>>>,
+    slots: HashMap<Value, RowSlots>,
+}
+
+impl IndexedRows {
+    fn replace(&mut self, rows: Vec<Value>, key: &str) {
+        self.slots.clear();
+        self.slots.reserve(rows.len());
+        self.rows = Arc::new(
+            rows.into_iter()
+                .enumerate()
+                .map(|(slot, row)| {
+                    self.slots
+                        .entry(row[key].clone())
+                        .and_modify(|slots| slots.push(slot))
+                        .or_insert(RowSlots::One(slot));
+                    Arc::new(row)
+                })
+                .collect(),
+        );
+    }
+
+    fn upsert(&mut self, row: &Value, key: &str) -> bool {
+        let id = &row[key];
+        if !row.is_object() || id.is_null() {
+            return false;
+        }
+        if let Some(slots) = self.slots.get(id) {
+            let slot = slots.first();
+            if *self.rows[slot] == *row {
+                return false;
+            }
+            Arc::make_mut(&mut self.rows)[slot] = Arc::new(row.clone());
+        } else {
+            self.slots.insert(id.clone(), RowSlots::One(self.rows.len()));
+            Arc::make_mut(&mut self.rows).push(Arc::new(row.clone()));
+        }
+        true
+    }
+
+    fn remove(&mut self, id: &Value) -> bool {
+        let Some(removed) = self.slots.remove(id) else {
+            return false;
+        };
+        let removed = removed.as_slice();
+        let rows = Arc::make_mut(&mut self.rows);
+        if let [slot] = removed {
+            rows.remove(*slot);
+        } else {
+            let mut pending = removed.iter().copied().peekable();
+            let mut slot = 0;
+            rows.retain(|_| {
+                let keep = pending.next_if_eq(&slot).is_none();
+                slot += 1;
+                keep
+            });
+        }
+        // The published Vec stays dense and ordered. Correct the surviving positions without
+        // re-reading their IDs or rebuilding the index. A tail removal shifts nothing.
+        if removed[0] < rows.len() {
+            for slots in self.slots.values_mut() {
+                for slot in slots.as_mut_slice() {
+                    *slot -= removed.partition_point(|&removed| removed < *slot);
+                }
+            }
+        }
+        true
+    }
+
+    fn set_scripts(&mut self, id: &Value, scripts: &Value) -> bool {
+        let Some(slots) = self.slots.get(id) else {
+            return false;
+        };
+        let mut changed = false;
+        for &slot in slots.as_slice() {
+            if self.rows[slot]["scripts"] != *scripts {
+                Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[slot])["scripts"] = scripts.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// Process-wide, so two equal revisions are the same rows even across replaced hosts.
 pub(super) fn next_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -101,19 +199,19 @@ pub(super) fn next_revision() -> u64 {
 
 impl Directory {
     pub fn apply_replica(&mut self, replica: Replica) {
-        self.projects = Arc::new(replica.projects.into_iter().map(Arc::new).collect());
-        self.workspaces = Arc::new(replica.workspaces.into_iter().map(Arc::new).collect());
+        self.projects.replace(replica.projects, "projectId");
+        self.workspaces.replace(replica.workspaces, "id");
         self.replace_agents(replica.agents.into_iter().map(Arc::new).collect());
         self.cached_at = replica.cached_at;
         self.changed();
     }
 
     pub fn projects(&self) -> &[Arc<Value>] {
-        &self.projects
+        &self.projects.rows
     }
 
     pub fn workspaces(&self) -> &[Arc<Value>] {
-        &self.workspaces
+        &self.workspaces.rows
     }
 
     pub fn agents(&self) -> impl Iterator<Item = &Arc<Value>> {
@@ -127,7 +225,7 @@ impl Directory {
             self.agent_ids
                 .entry(row["id"].clone())
                 .and_modify(|slots| slots.push(slot))
-                .or_insert(AgentSlots::One(slot));
+                .or_insert(RowSlots::One(slot));
         }
         self.agents = agents;
     }
@@ -153,7 +251,7 @@ impl Directory {
         } else {
             let id = row["id"].clone();
             let slot = self.agents.push(Arc::new(row));
-            self.agent_ids.insert(id, AgentSlots::One(slot));
+            self.agent_ids.insert(id, RowSlots::One(slot));
         }
         true
     }
@@ -173,8 +271,8 @@ impl Directory {
 
     fn remove_agent(&mut self, id: &Value) -> bool {
         match self.agent_ids.remove(id) {
-            Some(AgentSlots::One(slot)) => self.agents.remove_at(slot),
-            Some(AgentSlots::Several(slots)) => {
+            Some(RowSlots::One(slot)) => self.agents.remove_at(slot),
+            Some(RowSlots::Several(slots)) => {
                 for slot in slots {
                     self.agents.remove_at(slot);
                 }
@@ -206,8 +304,8 @@ impl Directory {
             self.snapshot = Some(Arc::new(DirectorySnapshot {
                 revision: self.revision,
                 cached_at: self.cached_at.clone(),
-                projects: self.projects.clone(),
-                workspaces: self.workspaces.clone(),
+                projects: self.projects.rows.clone(),
+                workspaces: self.workspaces.rows.clone(),
                 agents: self.agents.clone(),
             }));
         }
@@ -218,7 +316,7 @@ impl Directory {
     }
 
     pub fn has_rows(&self) -> bool {
-        !self.projects.is_empty() || !self.workspaces.is_empty() || !self.agents.is_empty()
+        !self.projects.rows.is_empty() || !self.workspaces.rows.is_empty() || !self.agents.is_empty()
     }
 
     fn changed(&mut self) {
@@ -436,7 +534,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         if current() {
             let rows = rows(&snapshot["projects"]);
             let mut dir = host.dir.borrow_mut();
-            dir.projects = Arc::new(rows.into_iter().map(Arc::new).collect());
+            dir.projects.replace(rows, "projectId");
             dir.changed();
             cursor(&mut dir, "project", &snapshot);
         }
@@ -457,7 +555,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         .await?;
         if let Some(rows) = rows {
             let mut dir = host.dir.borrow_mut();
-            dir.workspaces = Arc::new(rows.into_iter().map(Arc::new).collect());
+            dir.workspaces.replace(rows, "id");
             dir.changed();
         }
         Ok(())
@@ -823,31 +921,23 @@ fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
             }
             "workspace_update" => {
                 if payload["kind"] == "remove" {
-                    let mut changed = remove(&mut dir.workspaces, |w| w["id"] == payload["id"]);
+                    let mut changed = dir.workspaces.remove(&payload["id"]);
                     if payload["emptyProject"].is_object() {
-                        changed |= upsert(
-                            &mut dir.projects,
-                            payload["emptyProject"].clone(),
-                            "projectId",
-                        );
+                        changed |= dir.projects.upsert(&payload["emptyProject"], "projectId");
                     }
                     if !payload["removedProjectId"].is_null() {
-                        changed |= remove(&mut dir.projects, |p| {
-                            p["projectId"] == payload["removedProjectId"]
-                        });
+                        changed |= dir.projects.remove(&payload["removedProjectId"]);
                     }
                     changed
                 } else {
-                    upsert(&mut dir.workspaces, payload["workspace"].clone(), "id")
+                    dir.workspaces.upsert(&payload["workspace"], "id")
                 }
             }
             "project.update" => {
                 if payload["kind"] == "remove" {
-                    remove(&mut dir.projects, |p| {
-                        p["projectId"] == payload["projectId"]
-                    })
+                    dir.projects.remove(&payload["projectId"])
                 } else {
-                    upsert(&mut dir.projects, payload["project"].clone(), "projectId")
+                    dir.projects.upsert(&payload["project"], "projectId")
                 }
             }
             // The list rows carry `pendingPermissions` (sidebar status, attention, badges); the
@@ -858,24 +948,9 @@ fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
             "agent_permission_resolved" => dir.update_agent(&payload["agentId"], |agent| {
                 remove_permission(agent, &payload["requestId"])
             }),
-            "script_status_update" => {
-                let id = &payload["workspaceId"];
-                let scripts = &payload["scripts"];
-                let differs = |workspace: &Arc<Value>| {
-                    workspace["id"] == *id && workspace["scripts"] != *scripts
-                };
-                if dir.workspaces.iter().any(differs) {
-                    for workspace in Arc::make_mut(&mut dir.workspaces)
-                        .iter_mut()
-                        .filter(|workspace| differs(workspace))
-                    {
-                        Arc::make_mut(workspace)["scripts"] = scripts.clone();
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            "script_status_update" => dir
+                .workspaces
+                .set_scripts(&payload["workspaceId"], &payload["scripts"]),
             _ => false,
         }
     };
@@ -887,14 +962,6 @@ fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
     host.dir.borrow_mut().mark_cached();
     store::schedule_save(core);
     core.touch();
-}
-
-fn remove(rows: &mut Arc<Vec<Arc<Value>>>, test: impl Fn(&Value) -> bool) -> bool {
-    if !rows.iter().any(|row| test(row)) {
-        return false;
-    }
-    Arc::make_mut(rows).retain(|row| !test(row));
-    true
 }
 
 /// Adds a live permission request to an agent row; false when it is already pending.
@@ -930,19 +997,6 @@ fn remove_permission(agent: &mut Arc<Value>, request_id: &Value) -> bool {
         .as_array_mut()
         .expect("existing permissions")
         .retain(|entry| entry["id"] != *request_id);
-    true
-}
-
-/// Inserts or replaces `row`; false when an equal row is already there.
-fn upsert(rows: &mut Arc<Vec<Arc<Value>>>, row: Value, key: &str) -> bool {
-    if !row.is_object() || row[key].is_null() {
-        return false;
-    }
-    match rows.iter().position(|item| item[key] == row[key]) {
-        None => Arc::make_mut(rows).push(Arc::new(row)),
-        Some(index) if *rows[index] == row => return false,
-        Some(index) => Arc::make_mut(rows)[index] = Arc::new(row),
-    }
     true
 }
 
@@ -1044,17 +1098,228 @@ fn mark_child_tabs(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>) {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_host() -> (Rc<Core>, Rc<Host>) {
+        let core = Core::new(
+            crate::CoreConfig {
+                state_dir: std::env::temp_dir(),
+                daemon_home: None,
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(crate::events::EventQueue::new(Arc::new(|| {}))),
+        );
+        let config = json!({"id":"host"});
+        let host = Host::new(1, config.clone(), "host".into(), None, vec![config], None);
+        core.hosts.borrow_mut().push(host.clone());
+        (core, host)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    #[ignore = "timing probe"]
+    async fn large_directory_event_burst_probe() {
+        const ROWS: usize = 8192;
+        const CHANGES: usize = 32;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let events: Vec<_> = (ROWS - CHANGES..ROWS)
+                    .flat_map(|slot| {
+                        let id = format!("id-{slot}");
+                        let scripts = json!([{"name":"build","status":"running"}]);
+                        let script = json!({"type":"script_status_update","payload":{
+                            "workspaceId":id,"scripts":scripts
+                        }});
+                        [
+                            json!({"type":"project.update","payload":{
+                                "project":{"projectId":id,"name":"updated"}
+                            }}),
+                            json!({"type":"workspace_update","payload":{
+                                "workspace":{"id":id,"name":"updated"}
+                            }}),
+                            script.clone(),
+                            script,
+                        ]
+                    })
+                    .collect();
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    let (core, host) = test_host();
+                    let projects = (0..ROWS)
+                        .map(|slot| json!({"projectId":format!("id-{slot}"),"name":"original"}))
+                        .collect();
+                    let workspaces = (0..ROWS)
+                        .map(|slot| json!({"id":format!("id-{slot}"),"name":"original"}))
+                        .collect();
+                    host.dir.borrow_mut().apply_replica(Replica {
+                        projects,
+                        workspaces,
+                        agents: Vec::new(),
+                        cached_at: None,
+                    });
+                    let before = host.dir.borrow_mut().snapshot();
+                    let start = std::time::Instant::now();
+                    for event in &events {
+                        directory_event(&core, &host, event);
+                    }
+                    let after = host.dir.borrow_mut().snapshot();
+                    samples.push(start.elapsed());
+
+                    assert_ne!(after.revision, before.revision);
+                    assert!(after.cached_at.is_some());
+                    assert_eq!(after.projects.len(), ROWS);
+                    assert_eq!(after.workspaces.len(), ROWS);
+                    for slot in 0..ROWS {
+                        if slot < ROWS - CHANGES {
+                            assert!(Arc::ptr_eq(&before.projects[slot], &after.projects[slot]));
+                            assert!(Arc::ptr_eq(&before.workspaces[slot], &after.workspaces[slot]));
+                        } else {
+                            let id = format!("id-{slot}");
+                            assert_eq!(
+                                *after.projects[slot],
+                                json!({"projectId":id,"name":"updated"})
+                            );
+                            assert_eq!(
+                                *after.workspaces[slot],
+                                json!({"id":id,"name":"updated","scripts":[
+                                    {"name":"build","status":"running"}
+                                ]})
+                            );
+                            assert_eq!(before.projects[slot]["name"], "original");
+                            assert_eq!(before.workspaces[slot]["name"], "original");
+                        }
+                    }
+                }
+                eprintln!("directory event burst ({ROWS} projects/workspaces): {samples:?}");
+            })
+            .await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn indexed_directory_events_preserve_exact_matches_order_and_snapshots() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (core, host) = test_host();
+                host.dir.borrow_mut().apply_replica(Replica {
+                    projects: vec![
+                        json!({"projectId":"old","name":"first"}),
+                        json!({"projectId":7}),
+                        json!({"projectId":"old","name":"duplicate"}),
+                        json!({"projectId":"7"}),
+                        json!({"name":"no project ID"}),
+                    ],
+                    workspaces: vec![
+                        json!({"id":"shared"}),
+                        json!({"id":7}),
+                        json!({"id":"shared","scripts":["running"]}),
+                        json!({"id":"7"}),
+                        json!({"id":{"opaque":[true,7]}}),
+                        json!({"name":"no workspace ID"}),
+                    ],
+                    agents: Vec::new(),
+                    cached_at: None,
+                });
+                let snapshot = || host.dir.borrow_mut().snapshot();
+                let send = |kind, payload| {
+                    directory_event(&core, &host, &json!({"type":kind,"payload":payload}));
+                };
+                let before = snapshot();
+                send("project.update", json!({"project":{"projectId":7}}));
+                send("project.update", json!({"project":{"projectId":null}}));
+                send("workspace_update", json!({"kind":"remove","id":"absent"}));
+                send(
+                    "script_status_update",
+                    json!({"workspaceId":"absent","scripts":["running"]}),
+                );
+                assert!(Arc::ptr_eq(&before, &snapshot()));
+
+                send(
+                    "script_status_update",
+                    json!({"workspaceId":"shared","scripts":["running"]}),
+                );
+                let scripted = snapshot();
+                assert_eq!(scripted.workspaces[0]["scripts"], json!(["running"]));
+                assert!(before.workspaces[0]["scripts"].is_null());
+                assert!(Arc::ptr_eq(&before.workspaces[2], &scripted.workspaces[2]));
+                send(
+                    "workspace_update",
+                    json!({"workspace":{"id":"shared","name":"changed"}}),
+                );
+                send(
+                    "project.update",
+                    json!({"project":{"projectId":"old","name":"changed"}}),
+                );
+                let replaced = snapshot();
+                assert_eq!(replaced.workspaces[0]["name"], "changed");
+                assert!(Arc::ptr_eq(&scripted.workspaces[2], &replaced.workspaces[2]));
+                assert_eq!(replaced.projects[0]["name"], "changed");
+                assert_eq!(replaced.projects[2]["name"], "duplicate");
+
+                send(
+                    "workspace_update",
+                    json!({"kind":"remove","id":"shared","emptyProject":{"projectId":"new"},
+                        "removedProjectId":"old"}),
+                );
+                send(
+                    "workspace_update",
+                    json!({"workspace":{"id":"shared","name":"reinserted"}}),
+                );
+                send(
+                    "project.update",
+                    json!({"project":{"projectId":7,"name":"numeric"}}),
+                );
+                send(
+                    "script_status_update",
+                    json!({"workspaceId":{"opaque":[true,7]},"scripts":["running"]}),
+                );
+                send("script_status_update", json!({"scripts":["unusual"]}));
+                let removed = snapshot();
+                let projects: Vec<_> = removed.projects.iter().map(Arc::as_ref).collect();
+                assert_eq!(
+                    projects,
+                    [
+                        &json!({"projectId":7,"name":"numeric"}),
+                        &json!({"projectId":"7"}),
+                        &json!({"name":"no project ID"}),
+                        &json!({"projectId":"new"}),
+                    ]
+                );
+                let workspaces: Vec<_> = removed.workspaces.iter().map(Arc::as_ref).collect();
+                assert_eq!(
+                    workspaces,
+                    [
+                        &json!({"id":7}),
+                        &json!({"id":"7"}),
+                        &json!({"id":{"opaque":[true,7]},"scripts":["running"]}),
+                        &json!({"name":"no workspace ID","scripts":["unusual"]}),
+                        &json!({"id":"shared","name":"reinserted"}),
+                    ]
+                );
+                send("project.update", json!({"kind":"remove"}));
+                send("workspace_update", json!({"kind":"remove","id":null}));
+                let after = snapshot();
+                assert_eq!(after.workspaces.len(), 4);
+                assert_eq!(after.workspaces[3]["id"], "shared");
+                assert_eq!(after.projects.len(), 3);
+                assert_eq!(after.projects[2]["projectId"], "new");
+                assert_eq!(replaced.projects[2]["name"], "duplicate");
+            })
+            .await;
+    }
+
     #[test]
     fn upserts_report_only_real_changes() {
-        let mut rows = Arc::new(vec![Arc::new(json!({"id":"a","v":1}))]);
-        assert!(!upsert(&mut rows, json!({"id":"a","v":1}), "id"));
-        assert!(upsert(&mut rows, json!({"id":"a","v":2}), "id"));
-        assert!(upsert(&mut rows, json!({"id":"b"}), "id"));
-        assert!(!upsert(&mut rows, json!({"v":3}), "id"));
-        assert!(remove(&mut rows, |r| r["id"] == "b"));
-        assert_eq!(*rows[0], json!({"id":"a","v":2}));
+        let mut rows = IndexedRows::default();
+        rows.replace(vec![json!({"id":"a","v":1})], "id");
+        assert!(!rows.upsert(&json!({"id":"a","v":1}), "id"));
+        assert!(rows.upsert(&json!({"id":"a","v":2}), "id"));
+        assert!(rows.upsert(&json!({"id":"b"}), "id"));
+        assert!(!rows.upsert(&json!({"v":3}), "id"));
+        assert!(rows.remove(&json!("b")));
+        assert_eq!(*rows.rows[0], json!({"id":"a","v":2}));
         let mut directory = Directory::default();
-        directory.replace_agents(rows.iter().cloned().collect());
+        directory.replace_agents(rows.rows.iter().cloned().collect());
         let mut other = Directory::default();
         let before = directory.snapshot();
         let other_before = other.snapshot();

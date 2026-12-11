@@ -96,9 +96,17 @@ func syncDirectory(path string) error {
 	defer f.Close()
 	return f.Sync()
 }
+
 func replaceFile(source, destination string) error { return os.Rename(source, destination) }
-func detach(cmd *exec.Cmd)                         { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
-func hideWindow(cmd *exec.Cmd)                     {}
+func replaceComponentArchive(source, destination string, previous os.FileInfo) error {
+	if previous != nil && previous.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errors.New("retained archive has other hard links")
+	}
+	return replaceFile(source, destination)
+}
+
+func detach(cmd *exec.Cmd)     { cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} }
+func hideWindow(cmd *exec.Cmd) {}
 func exited(p processIdentity) bool {
 	if p.PID <= 1 || p.BirthToken == "" {
 		return false

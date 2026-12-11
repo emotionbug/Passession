@@ -6,7 +6,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
-use paseo_protocol::components::{ComponentId, ComponentRef, ReleaseInventory, parse_inventory};
+use paseo_protocol::components::{
+    ComponentId, ComponentRef, ReleaseInventory, parse_inventory, rank_release_page,
+};
 use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
@@ -360,6 +362,10 @@ struct DiscoveryTarget<'a> {
     arch: &'a str,
 }
 
+fn matches_collection(inventory: &ReleaseInventory, channel: &str, tag: &str) -> bool {
+    inventory.channel == channel && inventory.version == tag.strip_prefix('v').unwrap_or(tag)
+}
+
 fn has_daemon(inventory: &ReleaseInventory, target: &str) -> bool {
     inventory
         .targets
@@ -448,9 +454,7 @@ async fn discover(
         let inventory = parse_inventory(&bytes, repository)?;
         let tag = redirected_tag.unwrap_or_else(|| format!("v{}", inventory.version));
         anyhow::ensure!(
-            inventory.channel == channel
-                && (tag == inventory.version
-                    || tag.strip_prefix('v') == Some(inventory.version.as_str())),
+            matches_collection(&inventory, channel, &tag),
             "Latest component inventory collection identity mismatch"
         );
         if has_daemon(&inventory, &target) {
@@ -543,8 +547,7 @@ pub(super) fn validate_component_release(
         .as_str()
         .context("Missing release tag")?;
     anyhow::ensure!(
-        inventory.channel == channel
-            && (tag == format!("v{}", inventory.version) || tag == inventory.version)
+        matches_collection(inventory, channel, tag)
             && published["draft"] != true
             && (channel != "stable" || published["prerelease"] != true),
         "Component inventory collection identity mismatch"
@@ -872,41 +875,40 @@ async fn discover_from_list(
             )
             .await?,
         )?;
-        let values = values
-            .as_array()
-            .context("GitHub did not return a release list")?;
-        for release in values {
-            if release["draft"] == true || (channel == "stable" && release["prerelease"] == true) {
-                continue;
-            }
-            if !release["assets"]
-                .as_array()
-                .is_some_and(|assets| assets.iter().any(|a| a["name"] == name))
-            {
-                continue;
-            }
-            let asset = unique_asset(release, name)?;
+        let Value::Array(mut releases) = values else {
+            bail!("GitHub did not return a release list");
+        };
+        let last_page = releases.len() < 100;
+        rank_release_page(
+            &mut releases,
+            channel,
+            name,
+            newest
+                .as_ref()
+                .map(|(selected, _, _, _)| selected.collection_version.as_str()),
+        )?;
+        for release in releases {
+            let asset = unique_asset(&release, name)?;
             let tag = release["tag_name"]
                 .as_str()
                 .context("Missing release tag")?;
             let url = asset_url(asset, repository, tag, name)?;
             let bytes = json_bytes(client, url).await?;
-            let digest = STANDARD.encode(Sha512::digest(&bytes));
             let inventory = parse_inventory(&bytes, repository)?;
+            anyhow::ensure!(
+                matches_collection(&inventory, channel, tag),
+                "Component inventory collection identity mismatch"
+            );
             if !has_daemon(&inventory, target) {
                 continue;
             }
-            let candidate = validate_component_release(
-                &inventory, release, repository, channel, platform, arch, digest,
-            )?;
-            if newest.as_ref().is_none_or(|(old, _, _, _)| {
-                semver::Version::parse(&candidate.collection_version).unwrap()
-                    > semver::Version::parse(&old.collection_version).unwrap()
-            }) {
-                newest = Some((candidate, inventory, release.clone(), bytes))
-            }
+            let digest = STANDARD.encode(Sha512::digest(&bytes));
+            let selected = select_daemon(&inventory, platform, arch, target, digest)?;
+            newest = Some((selected, inventory, release, bytes));
+            break;
         }
-        if values.len() < 100 {
+        // Publication order need not match SemVer order, even across pages.
+        if last_page {
             break;
         }
     }

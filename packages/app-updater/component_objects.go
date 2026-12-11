@@ -27,6 +27,11 @@ const componentExpandedLimit int64 = 16 << 30
 const componentEntryLimit = 200000
 const componentInventoryLimit = 2 << 20
 
+var (
+	errComponentInventoryLimit  = errors.New("component inventory exceeds limit")
+	errComponentInventoryDigest = errors.New("release inventory digest changed")
+)
+
 type componentReceipt struct {
 	SchemaVersion int                     `json:"schemaVersion"`
 	Components    map[string]componentRef `json:"components"`
@@ -49,22 +54,38 @@ func componentFileHash(path string) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
-func readComponentInventory(path string) (componentInventory, error) {
+func readPinnedComponentInventory(r componentRequest) (componentInventory, error) {
 	var v componentInventory
-	if err := regular(path); err != nil {
+	if err := privatePath(r.InventoryPath, false); err != nil {
 		return v, err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(r.InventoryPath)
 	if err != nil {
 		return v, err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return v, err
+	}
+	if !st.Mode().IsRegular() {
+		return v, errors.New("expected a regular file")
+	}
+	if st.Size() > componentInventoryLimit {
+		return v, errComponentInventoryLimit
+	}
+	// Bound the read even if the file grows after stat. Only decode the
+	// exact byte snapshot whose digest matches the transaction.
 	b, err := io.ReadAll(io.LimitReader(f, componentInventoryLimit+1))
 	if err != nil {
 		return v, err
 	}
 	if len(b) > componentInventoryLimit {
-		return v, errors.New("component inventory exceeds limit")
+		return v, errComponentInventoryLimit
+	}
+	actual := sha512.Sum512(b)
+	if hex.EncodeToString(actual[:]) != r.ManifestSHA512 {
+		return v, errComponentInventoryDigest
 	}
 	if err = unambiguousJSON(b); err != nil {
 		return v, err
@@ -79,50 +100,48 @@ func readComponentInventory(path string) (componentInventory, error) {
 	}
 	return v, nil
 }
-func validatePinnedInventory(r componentRequest) error {
-	actual, err := digest(r.InventoryPath)
+func validatePinnedInventory(r componentRequest) (componentTarget, error) {
+	inventory, err := readPinnedComponentInventory(r)
 	if err != nil {
-		return err
+		return componentTarget{}, err
 	}
-	if actual != r.ManifestSHA512 {
-		return errors.New("release inventory digest changed")
+	versionWithoutBuild, _, _ := strings.Cut(inventory.Version, "+")
+	channel := "stable"
+	if strings.Contains(versionWithoutBuild, "-") {
+		channel = "beta"
 	}
-	inventory, err := readComponentInventory(r.InventoryPath)
-	if err != nil {
-		return err
-	}
-	if inventory.SchemaVersion != 1 || !validComponentVersion(inventory.Version) || !sourcePattern.MatchString(inventory.SourceSHA) || (inventory.Channel != "stable" && inventory.Channel != "canary") {
-		return errors.New("invalid release inventory identity")
+	if inventory.SchemaVersion != 1 || !validComponentVersion(inventory.Version) || !sourcePattern.MatchString(inventory.SourceSHA) || inventory.Channel != channel {
+		return componentTarget{}, errors.New("invalid release inventory identity")
 	}
 	target, ok := inventory.Targets[r.Target]
 	if !ok || len(target.Components) != len(componentIDs) {
-		return errors.New("inventory omits target component set")
+		return componentTarget{}, errors.New("inventory omits target component set")
 	}
 	if err = validateComponentOrigins(target, r.Target, inventory.Version, inventory.SourceSHA); err != nil {
-		return err
+		return componentTarget{}, err
 	}
 	changed := make(map[string]bool)
 	for _, id := range componentIDs {
 		c := target.Components[id]
 		if err = validateComponentRef(c, id, r.Target); err != nil {
-			return err
+			return componentTarget{}, err
 		}
 		if !reflect.DeepEqual(r.Current[id], r.TargetComponents[id]) {
 			changed[id] = true
 			if !reflect.DeepEqual(r.TargetComponents[id].Component, c) {
-				return errors.New("target component differs from pinned inventory")
+				return componentTarget{}, errors.New("target component differs from pinned inventory")
 			}
 		}
 	}
 	for _, group := range target.AtomicGroups {
 		if len(group) < 2 || len(group) > 4 {
-			return errors.New("invalid inventory atomic group")
+			return componentTarget{}, errors.New("invalid inventory atomic group")
 		}
 		seen := make(map[string]bool)
 		selected := false
 		for _, id := range group {
 			if !validComponentID(id) || seen[id] {
-				return errors.New("invalid atomic group member")
+				return componentTarget{}, errors.New("invalid atomic group member")
 			}
 			seen[id] = true
 			selected = selected || changed[id]
@@ -130,12 +149,12 @@ func validatePinnedInventory(r componentRequest) error {
 		if selected {
 			for _, id := range group {
 				if !changed[id] {
-					return errors.New("incomplete atomic component selection")
+					return componentTarget{}, errors.New("incomplete atomic component selection")
 				}
 			}
 		}
 	}
-	return nil
+	return target, nil
 }
 func verifyBootstrapComponent(r componentRequest, c installedComponent) error {
 	var b bootstrapComponents
@@ -213,20 +232,26 @@ func verifyObject(r componentRequest, c installedComponent) error {
 	}
 	return verifyComponentImage(r, c)
 }
+
+var (
+	errComponentArchiveSize   = errors.New("component archive size mismatch")
+	errComponentArchiveDigest = errors.New("component archive digest mismatch")
+)
+
 func verifyComponentArchive(p string, a componentArtifact) error {
 	st, err := os.Lstat(p)
 	if err != nil {
 		return err
 	}
 	if st.Size() < 0 || uint64(st.Size()) != a.Size {
-		return errors.New("component archive size mismatch")
+		return errComponentArchiveSize
 	}
 	actual, err := componentFileHash(p)
 	if err != nil {
 		return err
 	}
 	if actual != a.SHA256 {
-		return errors.New("component archive digest mismatch")
+		return errComponentArchiveDigest
 	}
 	return nil
 }
@@ -493,7 +518,68 @@ func extractComponent(archive, format, root string) error {
 	_, err := componentTreeDigest(root, false)
 	return err
 }
-func (o *componentOperation) stageObjects() error {
+
+// The caller has verified staged and holds the store lease. A digest-named
+// object still absent from objects/ must stay absent until its archive and
+// receipt are durable. Only a byte mismatch in a private archive is repairable.
+func retainComponentArchive(staged, retained string, artifact componentArtifact) (err error) {
+	directory := filepath.Dir(retained)
+	previous, err := os.Lstat(retained)
+	if err == nil {
+		if err = privatePath(retained, false); err != nil {
+			return err
+		}
+		err = verifyComponentArchive(retained, artifact)
+		if err == nil {
+			return syncDirectory(directory)
+		}
+		if !errors.Is(err, errComponentArchiveSize) && !errors.Is(err, errComponentArchiveDigest) {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	in, err := os.Open(staged)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := createOwnedTemp(directory)
+	if err != nil {
+		return err
+	}
+	temporary := out.Name()
+	published := false
+	defer func() {
+		if !published {
+			if removeErr := os.Remove(temporary); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+	if _, err = io.Copy(out, io.LimitReader(in, int64(artifact.Size)+1)); err == nil {
+		err = out.Chmod(0400)
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = verifyComponentArchive(temporary, artifact); err != nil {
+		return err
+	}
+	if err = replaceComponentArchive(temporary, retained, previous); err != nil {
+		return err
+	}
+	published = true
+	return syncDirectory(directory)
+}
+
+func (o *componentOperation) stageObjects(packages []componentPackage) error {
 	r := o.request
 	for _, name := range []string{"objects", "archives", "receipts"} {
 		p := filepath.Join(r.StoreDirectory, name)
@@ -503,6 +589,9 @@ func (o *componentOperation) stageObjects() error {
 		if err := privatePath(p, true); err != nil {
 			return err
 		}
+	}
+	if err := syncDirectory(r.StoreDirectory); err != nil {
+		return err
 	}
 	for _, id := range componentIDs {
 		c := r.TargetComponents[id]
@@ -525,19 +614,16 @@ func (o *componentOperation) stageObjects() error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		// Every temporary path belongs only to this operation. Interrupted payloads
-		// are retained, never mistaken for completed immutable objects or deleted.
-		temp := filepath.Join(r.StoreDirectory, "objects", ".stage-"+r.OperationID+"-"+id)
-		retained := filepath.Join(r.StoreDirectory, "archives", c.Component.Artifact.SHA256)
-		if _, err := os.Lstat(retained); errors.Is(err, os.ErrNotExist) {
-			if err = copyFile(archive, retained, 0400); err != nil {
-				return err
-			}
-		} else if err != nil {
+		receiptPath := filepath.Join(r.StoreDirectory, "receipts", c.Component.Artifact.SHA256+".json")
+		if err := privatePath(receiptPath, false); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := verifyComponentArchive(retained, c.Component.Artifact); err != nil {
-			return err
+		// Interrupted extraction trees belong to their operations; they are
+		// neither published objects nor safe to reuse on the next attempt.
+		temp := filepath.Join(r.StoreDirectory, "objects", ".stage-"+r.OperationID+"-"+id)
+		retained := filepath.Join(r.StoreDirectory, "archives", c.Component.Artifact.SHA256)
+		if err := retainComponentArchive(archive, retained, c.Component.Artifact); err != nil {
+			return fmt.Errorf("retain %s archive: %w", id, err)
 		}
 		if err := extractComponent(retained, c.Component.Artifact.Format, temp); err != nil {
 			return err
@@ -576,21 +662,17 @@ func (o *componentOperation) stageObjects() error {
 				receipt.Components[member] = selected.Component
 			}
 		}
-		inventory, err := readComponentInventory(r.InventoryPath)
-		if err != nil {
-			return err
-		}
-		for _, pkg := range inventory.Targets[r.Target].Packages {
+		for _, pkg := range packages {
 			if reflect.DeepEqual(pkg.Artifact, c.Component.Artifact) {
 				receipt.Packages = append(receipt.Packages, pkg)
 			}
 		}
-		if err = atomicJSON(filepath.Join(r.StoreDirectory, "receipts", c.Component.Artifact.SHA256+".json"), receipt); err != nil {
+		if err = atomicJSON(receiptPath, receipt); err != nil {
 			return err
 		}
 		// Publish the fully verified payload last: an interrupted receipt write
 		// cannot leave a visible object that lacks its authenticated descriptor.
-		if err = os.Rename(temp, root); err != nil {
+		if err = replaceFile(temp, root); err != nil {
 			return err
 		}
 		if err = syncDirectory(filepath.Dir(root)); err != nil {

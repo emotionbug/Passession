@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use paseo_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ struct CommandEnvironment<'a> {
 #[derive(Default)]
 struct Output {
     head: Vec<u8>,
-    tail: Vec<u8>,
+    tail: VecDeque<u8>,
     truncated: bool,
 }
 impl Output {
@@ -40,29 +40,33 @@ impl Output {
             if self.head.len() <= LIMIT {
                 return;
             }
-            self.tail = self.head[self.head.len() - tail_budget..].to_vec();
+            self.tail.extend(&self.head[self.head.len() - tail_budget..]);
             self.head.truncate(head_budget);
             self.truncated = true;
         } else if chunk.len() >= tail_budget {
             self.tail.clear();
-            self.tail
-                .extend_from_slice(&chunk[chunk.len() - tail_budget..]);
+            self.tail.extend(&chunk[chunk.len() - tail_budget..]);
         } else {
             let remove = (self.tail.len() + chunk.len()).saturating_sub(tail_budget);
             self.tail.drain(..remove);
-            self.tail.extend_from_slice(chunk);
+            self.tail.extend(chunk);
         }
     }
-    fn render(&self) -> String {
-        if !self.truncated {
-            return carriage_returns(&String::from_utf8_lossy(&self.head));
+    fn render(&mut self) -> String {
+        let text = if self.truncated {
+            let mut text = String::with_capacity(LIMIT);
+            text.push_str(&String::from_utf8_lossy(&self.head));
+            text.push_str(MARKER);
+            text.push_str(&String::from_utf8_lossy(self.tail.make_contiguous()));
+            std::borrow::Cow::Owned(text)
+        } else {
+            String::from_utf8_lossy(&self.head)
+        };
+        if memchr::memchr(b'\r', text.as_bytes()).is_some() {
+            carriage_returns(&text)
+        } else {
+            text.into_owned()
         }
-        carriage_returns(&format!(
-            "{}{}{}",
-            String::from_utf8_lossy(&self.head),
-            MARKER,
-            String::from_utf8_lossy(&self.tail)
-        ))
     }
 }
 fn carriage_returns(text: &str) -> String {
@@ -96,7 +100,10 @@ struct AnsiFilter {
     state: u8,
 }
 impl AnsiFilter {
-    fn strip(&mut self, bytes: &[u8], clean: &mut Vec<u8>) {
+    fn strip<'a>(&mut self, bytes: &'a [u8], clean: &'a mut Vec<u8>) -> &'a [u8] {
+        if self.state == 0 && memchr::memchr(0x1b, bytes).is_none() {
+            return bytes;
+        }
         clean.clear();
         for &byte in bytes {
             self.state = match (self.state, byte) {
@@ -119,6 +126,7 @@ impl AnsiFilter {
                 _ => 0,
             };
         }
+        clean
     }
 }
 struct Run {
@@ -436,27 +444,50 @@ impl Setup {
             let mut cancelled = false;
             let mut drain_deadline = None;
             let mut exit = None;
-            loop {
-                if !out_open && !err_open && exit.is_some() {
-                    break;
+            let drained: Result<()> = async {
+                while out_open || err_open || exit.is_none() {
+                    tokio::select! {
+                        _ = cancel.cancelled(), if !cancelled => {
+                            cancelled = true;
+                            process.terminate(Duration::from_secs(1)).await?;
+                            drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                        }
+                        result = process.wait_status(), if exit.is_none() => {
+                            exit = Some(result?.code());
+                            drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                        }
+                        _ = async {
+                            if let Some(deadline) = drain_deadline { tokio::time::sleep_until(deadline).await; }
+                            else { std::future::pending::<()>().await; }
+                        }, if out_open || err_open => { out_open = false; err_open = false; }
+                        read = stdout.read(&mut out_buf), if out_open => {
+                            let n = read?;
+                            out_open = n > 0;
+                            if out_open { output.append(out_filter.strip(&out_buf[..n], &mut clean)); }
+                        }
+                        read = error_stream.read(&mut err_buf), if err_open => {
+                            let n = read?;
+                            err_open = n > 0;
+                            if err_open {
+                                let bytes = err_filter.strip(&err_buf[..n], &mut clean);
+                                output.append(bytes);
+                                stderr.append(bytes);
+                            }
+                        }
+                    }
+                    if let Some((id, workspace)) = observation {
+                        commands[index]["log"] = output.render().into();
+                        *truncated |= output.truncated;
+                        self.publish(id, snapshot(workspace, "running", commands.clone(), None, *truncated)).await;
+                    }
                 }
-                tokio::select! {
-                    _ = cancel.cancelled(), if !cancelled => { cancelled = true; process.terminate(Duration::from_secs(1)).await?; drain_deadline = Some(tokio::time::Instant::now()+Duration::from_secs(2)); }
-                    result = process.wait_status(), if exit.is_none() => { exit = Some(result?.code()); drain_deadline = Some(tokio::time::Instant::now()+Duration::from_secs(2)); }
-                    _ = async { if let Some(deadline) = drain_deadline { tokio::time::sleep_until(deadline).await; } else { std::future::pending::<()>().await; } }, if out_open || err_open => { out_open=false;err_open=false; }
-                    read = stdout.read(&mut out_buf), if out_open => { let n=read?; if n==0 {out_open=false;} else {out_filter.strip(&out_buf[..n],&mut clean);output.append(&clean);} }
-                    read = error_stream.read(&mut err_buf), if err_open => { let n=read?; if n==0 {err_open=false;} else {err_filter.strip(&err_buf[..n],&mut clean);output.append(&clean);stderr.append(&clean);} }
-                }
+                Ok(())
+            }.await;
+            if observation.is_none() {
                 commands[index]["log"] = output.render().into();
                 *truncated |= output.truncated;
-                if let Some((id, workspace)) = observation {
-                    self.publish(
-                        id,
-                        snapshot(workspace, "running", commands.clone(), None, *truncated),
-                    )
-                    .await;
-                }
             }
+            drained?;
             let code = exit.unwrap();
             commands[index]["exitCode"] = json!(code);
             // Source detail derives command status solely from nullable exitCode;
@@ -645,12 +676,10 @@ mod tests {
     fn ansi_control_sequences_split_across_chunks_are_removed() {
         let mut filter = AnsiFilter::default();
         let mut clean = Vec::new();
-        filter.strip(b"before\x1b[3", &mut clean);
-        assert_eq!(clean, b"before");
-        filter.strip(b"1mred\x1b]title", &mut clean);
-        assert_eq!(clean, b"red");
-        filter.strip(b"\x1b\\after", &mut clean);
-        assert_eq!(clean, b"after");
+        assert_eq!(filter.strip(b"before\x1b[3", &mut clean), b"before");
+        assert_eq!(filter.strip(b"1mred\x1b]title", &mut clean), b"red");
+        assert_eq!(filter.strip(b"\x1b\\after", &mut clean), b"after");
+        assert_eq!(filter.strip(b"plain", &mut clean), b"plain");
     }
     #[test]
     fn empty_setup_does_not_publish_a_directory_status_but_failures_do() {
@@ -681,6 +710,43 @@ mod tests {
         assert_eq!(running["detail"]["commands"][0]["log"], "live");
         assert_eq!(running["detail"]["worktreePath"], "/root");
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "workspace command log timing in a disposable directory"]
+    async fn perf_workspace_command_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut bytes = b"build: compiled source file\n".repeat(20_000);
+        bytes.extend_from_slice("완료\n".as_bytes());
+        std::fs::write(directory.path().join("build.log"), &bytes).unwrap();
+        let workspace = json!({"cwd":directory.path()});
+        for _ in 0..5 {
+            for observed in [false, true] {
+                let setup = Setup::new(Weak::new());
+                let mut commands = Vec::new();
+                let mut truncated = false;
+                let env = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+                let start = Instant::now();
+                setup.execute_commands(
+                    CommandEnvironment {
+                        observation: observed.then_some(("fixture", &workspace)),
+                        directory: directory.path(),
+                        env,
+                        kind: if observed { "setup" } else { "teardown" },
+                    },
+                    vec!["cat build.log".into()], &CancellationToken::new(),
+                    &mut commands, &mut truncated,
+                ).await.unwrap();
+                eprintln!("workspace command logs observed={observed}: {:?}", start.elapsed());
+                let output = commands[0]["log"].as_str().unwrap();
+                assert!(truncated && output.contains(MARKER) && output.ends_with("완료\n"));
+                assert_eq!(commands[0]["exitCode"], 0);
+                if observed {
+                    assert_eq!(setup.cached("fixture").unwrap()["detail"]["commands"][0]["log"], output);
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn path_only_executor_streams_both_pipes_and_stops_at_first_failure() {

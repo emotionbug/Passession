@@ -256,6 +256,114 @@ async fn release_discovery_beta_and_missing_target_fall_back_to_list() {
 }
 
 #[tokio::test]
+async fn release_discovery_list_ranks_unordered_pages_and_bounds_inventory_fetches() {
+    let home = tempfile::tempdir().unwrap();
+    let mut github = GitHub::default();
+    let (_, origin) = github.publish("1.0.0-beta.1", "linux-x64", 40, None, b"");
+    let (older, _) = github.publish("2.0.0-beta.1", "linux-x64", 41, None, b"");
+    let (first, _) = github.publish("3.0.0-beta.9", "linux-x64", 42, Some(&origin), b"");
+    let (same_precedence, _) = github.publish("3.0.0-beta.9+later", "linux-x64", 43, None, b"");
+    let (newest, _) = github.publish("3.0.0-beta.10", "linux-x64", 44, None, b"");
+    let list_prefix = format!("{API}/releases?per_page=100&page=");
+    let page2 = format!("{list_prefix}2");
+    let page3 = format!("{list_prefix}3");
+    let mut first_page = vec![older.clone(), first];
+    first_page.resize(100, json!({"draft":true}));
+    github.json(LIST.into(), &json!(first_page));
+    let mut second_page = vec![older, same_precedence];
+    second_page.resize(100, json!({"draft":true}));
+    github.json(page2.clone(), &json!(second_page));
+    github.json(page3.clone(), &json!([newest]));
+
+    let selected = github.check(home.path(), "beta").await.unwrap();
+    assert_eq!(selected.version, "3.0.0-beta.10");
+    let requests = github.take_requests();
+    assert_eq!(rest_calls(&requests), 5, "{requests:?}");
+    let discovery_requests: Vec<_> = requests
+        .into_iter()
+        .filter(|url| url.starts_with(&list_prefix) || url.ends_with("/components-beta.json"))
+        .collect();
+    assert_eq!(
+        discovery_requests,
+        [
+            LIST.to_owned(),
+            format!("{DOWNLOAD}/v3.0.0-beta.9/components-beta.json"),
+            page2,
+            page3,
+            format!("{DOWNLOAD}/v3.0.0-beta.10/components-beta.json")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn release_discovery_list_checks_missing_target_inventory_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let mut github = GitHub::default();
+    let (newest, _) = github.publish("3.0.0-beta.1", "linux-arm64", 43, None, b"");
+    let (older, _) = github.publish("2.0.0-beta.1", "linux-x64", 42, None, b"");
+    github.publish("4.0.0-beta.1", "linux-arm64", 44, None, b"");
+    github.publish("5.0.0", "linux-arm64", 45, None, b"");
+    github.json(LIST.into(), &json!([older, newest]));
+    let newest_url = format!("{DOWNLOAD}/v3.0.0-beta.1/components-beta.json");
+
+    assert_eq!(
+        github.check(home.path(), "beta").await.unwrap().version,
+        "2.0.0-beta.1"
+    );
+    github.take_requests();
+
+    for mismatched in [
+        format!("{DOWNLOAD}/v4.0.0-beta.1/components-beta.json"),
+        format!("{DOWNLOAD}/v5.0.0/components-stable.json"),
+    ] {
+        let bytes = github.responses.remove(&mismatched).unwrap();
+        github.responses.insert(newest_url.clone(), bytes);
+        let error = github.check(home.path(), "beta").await.unwrap_err();
+        assert!(
+            error.to_string().contains("collection identity mismatch"),
+            "{error:#}"
+        );
+        assert_eq!(github.take_requests(), [LIST.to_owned(), newest_url.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn release_discovery_list_does_not_downgrade_after_newer_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let mut github = GitHub::default();
+    let (older, _) = github.publish("2.0.0-beta.1", "linux-x64", 42, None, b"");
+    let (mut newest, _) = github.publish("3.0.0-beta.1", "linux-x64", 43, None, b"");
+    let mut first_page = vec![older];
+    first_page.resize(100, json!({"draft":true}));
+    github.json(LIST.into(), &json!(first_page));
+    let page2 = format!("{API}/releases?per_page=100&page=2");
+    github.json(page2.clone(), &json!([newest]));
+    let newest_url = format!("{DOWNLOAD}/v3.0.0-beta.1/components-beta.json");
+    let valid = github
+        .responses
+        .insert(newest_url.clone(), Metadata::NotFound)
+        .unwrap();
+    let error = github.check(home.path(), "beta").await.unwrap_err();
+    assert!(
+        error.to_string().contains("Release metadata not found"),
+        "{error:#}"
+    );
+    assert!(cache::entries(home.path()).await.is_empty());
+
+    github.responses.insert(newest_url, valid);
+    newest["author"]["login"] = json!("untrusted-publisher");
+    github.json(page2, &json!([newest]));
+    let error = github.check(home.path(), "beta").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("publisher or release source is not trusted"),
+        "{error:#}"
+    );
+    assert!(cache::entries(home.path()).await.is_empty());
+}
+
+#[tokio::test]
 async fn release_discovery_rejects_inventory_that_disagrees_with_alias_tag() {
     let home = tempfile::tempdir().unwrap();
     let mut github = GitHub::default();

@@ -21,6 +21,38 @@ pub(super) fn now() -> String {
 fn num(row: &Value, key: &str) -> i64 {
     row[key].as_i64().unwrap_or(0)
 }
+fn before_end(max: i64, cursor: Option<i64>) -> i64 {
+    cursor.map_or(max, |seq| max.min(seq.saturating_sub(1)))
+}
+fn after_start(min: i64, cursor: Option<i64>) -> i64 {
+    cursor.map_or(min, |seq| min.max(seq.saturating_add(1)))
+}
+fn after_key(ranges: &Value, start: i64, max: i64) -> Option<i64> {
+    // Array order, not the minimum of qualifying sequence numbers.
+    ranges.as_array()?.iter().find_map(|range| {
+        let first = num(range, "startSeq").max(start);
+        (first <= num(range, "endSeq").min(max)).then_some(first)
+    })
+}
+fn after_end<'a>(selected: impl IntoIterator<Item = &'a Value>, start: i64, max: i64) -> Option<i64> {
+    let mut ranges: Vec<(i64, i64)> = selected
+        .into_iter()
+        .flat_map(|row| row["sourceSeqRanges"].as_array().into_iter().flatten())
+        .map(|range| (num(range, "startSeq"), num(range, "endSeq")))
+        .collect();
+    ranges.sort_unstable();
+    let mut end = start - 1;
+    for (a, b) in ranges {
+        if b <= end {
+            continue;
+        }
+        if a > end + 1 {
+            break;
+        }
+        end = b.min(max);
+    }
+    (end >= start).then_some(end)
+}
 fn kind(item: &Value) -> &str {
     item["type"].as_str().unwrap_or("")
 }
@@ -305,6 +337,7 @@ impl Timeline {
     pub fn next_seq(&self) -> i64 {
         self.next_seq
     }
+    /// Number of projected items, not the latest source sequence (rows can merge).
     fn len(&self) -> usize {
         self.base + self.rows.len()
     }
@@ -470,20 +503,29 @@ impl Timeline {
         let min = self.min_seq;
         let (rows, start, end, older, newer) =
             self.select_page(request.mode, request.cursor, request.limit, min, max);
-        self.page_response(&request, rows, start, end, older, newer)
+        self.page_response(
+            &request,
+            rows.into_iter().cloned().collect(),
+            start,
+            end,
+            older,
+            newer,
+        )
     }
 
     fn page_response(
         &self,
         request: &PageRequest<'_>,
-        rows: Vec<&Value>,
+        rows: Vec<Value>,
         start: Option<i64>,
         end: Option<i64>,
         older: bool,
         newer: bool,
     ) -> Value {
-        json!({"epoch":self.epoch,"direction":request.direction,"reset":request.stale||request.gap,"staleCursor":request.stale,"gap":request.gap,
-            "window":{"minSeq":self.min_seq,"maxSeq":self.next_seq-1,"nextSeq":self.next_seq},"hasOlder":older,"hasNewer":newer,"startSeq":start,"endSeq":end,"rows":rows})
+        let mut page = json!({"epoch":self.epoch,"direction":request.direction,"reset":request.stale||request.gap,"staleCursor":request.stale,"gap":request.gap,
+            "window":{"minSeq":self.min_seq,"maxSeq":self.next_seq-1,"nextSeq":self.next_seq},"hasOlder":older,"hasNewer":newer,"startSeq":start,"endSeq":end});
+        page["rows"] = Value::Array(rows);
+        page
     }
     /// The page answered by resident rows alone, when no stored row can be
     /// selected or change its bounds; otherwise `None`.
@@ -496,14 +538,14 @@ impl Timeline {
         let tail = match request.mode {
             "after" => {
                 // A stored row is eligible only through a range reaching `start`.
-                let start = min.max(request.cursor.unwrap_or(min - 1) + 1);
+                let start = after_start(min, request.cursor);
                 if self.evicted_seq_end >= start {
                     return None;
                 }
                 false
             }
             "before" => {
-                let end = max.min(request.cursor.unwrap_or(max + 1) - 1);
+                let end = before_end(max, request.cursor);
                 if end >= min {
                     // Stored rows precede every resident row; more resident
                     // candidates than the limit leave them unselected.
@@ -564,41 +606,20 @@ impl Timeline {
             return (vec![], None, None, older, newer);
         }
         if direction == "after" {
-            let start = min.max(cursor.unwrap_or(min - 1) + 1);
+            let start = after_start(min, cursor);
             let mut eligible: Vec<(usize, i64)> = self
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(index, row)| {
-                    row["sourceSeqRanges"].as_array()?.iter().find_map(|r| {
-                        let first = num(r, "startSeq").max(start);
-                        (first <= num(r, "endSeq").min(max)).then_some((index, first))
-                    })
-                })
+                .filter_map(|(i, row)| after_key(&row["sourceSeqRanges"], start, max).map(|s| (i, s)))
                 .collect();
-            eligible.sort_by_key(|&(i, s)| (s, i));
+            eligible.sort_unstable_by_key(|&(i, s)| (s, i));
             if limit > 0 {
                 eligible.truncate(limit);
             }
-            eligible.sort_by_key(|&(i, _)| i);
+            eligible.sort_unstable_by_key(|&(i, _)| i);
             let selected: Vec<&Value> = eligible.iter().map(|&(i, _)| &self.rows[i]).collect();
-            let mut ranges: Vec<(i64, i64)> = selected
-                .iter()
-                .flat_map(|r| r["sourceSeqRanges"].as_array().into_iter().flatten())
-                .map(|r| (num(r, "startSeq"), num(r, "endSeq")))
-                .collect();
-            ranges.sort_unstable();
-            let mut end = start - 1;
-            for (a, b) in ranges {
-                if b <= end {
-                    continue;
-                }
-                if a > end + 1 {
-                    break;
-                }
-                end = b.min(max);
-            }
-            let end = (end >= start).then_some(end);
+            let end = after_end(selected.iter().copied(), start, max);
             return (
                 selected,
                 end.map(|_| start),
@@ -608,7 +629,7 @@ impl Timeline {
             );
         }
         if direction == "before" {
-            let end = max.min(cursor.unwrap_or(max + 1) - 1);
+            let end = before_end(max, cursor);
             if end < min {
                 return (vec![], None, None, false, end < max);
             }

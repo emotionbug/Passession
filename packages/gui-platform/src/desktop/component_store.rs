@@ -71,6 +71,15 @@ pub(super) struct Store {
     pub target: String,
 }
 
+/// Held until the desktop durably records that the failed operation no longer
+/// blocks admission. Neither the failed request nor its selection is replayed.
+pub(super) struct InstalledRepair {
+    _operation_lease: File,
+    _store_lease: File,
+    pub helper: PathBuf,
+    pub expected: serde_json::Value,
+}
+
 pub(super) fn target() -> Result<String> {
     let os = if cfg!(windows) {
         "windows"
@@ -155,9 +164,19 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     is_private: bool,
 ) -> Result<T> {
-    canonical(path)?;
+    let bytes = metadata_bytes(path, is_private, MAX_JSON)?;
+    Ok(serde_json::from_value(strict_json(&bytes)?)?)
+}
+
+pub(super) fn read_private_journal(path: &Path, limit: u64) -> Result<serde_json::Value> {
+    strict_json(&metadata_bytes(path, true, limit)?)
+}
+
+fn metadata_bytes(path: &Path, is_private: bool, limit: u64) -> Result<Vec<u8>> {
     if is_private {
         private(path)?;
+    } else {
+        canonical(path)?;
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -167,17 +186,18 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= MAX_JSON,
+        metadata.is_file() && metadata.len() <= limit,
         "Invalid component metadata size/type"
     );
     let mut bytes = Vec::new();
-    file.take(MAX_JSON + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= MAX_JSON,
+        bytes.len() as u64 <= limit,
         "Component metadata grew beyond limit"
     );
-    Ok(serde_json::from_value(strict_json(&bytes)?)?)
+    Ok(bytes)
 }
 fn base_directory(executable: &Path) -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
@@ -261,17 +281,17 @@ impl Store {
         let selection = store.selection()?;
         let selected = store.runnable(&selection)?;
         let selected_app = store.image(&selected[&ComponentId::App])?;
-        let base_app = store
-            .bootstrap()
-            .ok()
-            .and_then(|s| store.image(&s[&ComponentId::App]).ok());
-        let mounted = appimage_payload(&executable)?
-            .is_some_and(|(image, _)| image == store.base_root)
-            && sha256_file(&executable)? == selected[&ComponentId::App].component.executable_sha256;
-        ensure!(
-            executable == selected_app || base_app.as_ref() == Some(&executable) || mounted,
-            "Running GUI does not belong to this installation"
-        );
+        if executable != selected_app {
+            let mounted = appimage_payload(&executable)?
+                .is_some_and(|(image, _)| image == store.base_root)
+                && sha256_file(&executable)? == selected[&ComponentId::App].component.executable_sha256;
+            ensure!(
+                mounted || store.bootstrap()
+                    .and_then(|s| store.image(&s[&ComponentId::App]))
+                    .is_ok_and(|base_app| executable == base_app),
+                "Running GUI does not belong to this installation"
+            );
+        }
         Ok(Some(store))
     }
     fn bootstrap(&self) -> Result<Installed> {
@@ -378,9 +398,6 @@ impl Store {
     /// that fails its own manifest still fails closed, and a helper holding the
     /// store lease keeps ownership of the selection.
     fn adopt_installed_base(&self) -> Result<Option<Selection>> {
-        let Ok(installed) = self.bootstrap() else {
-            return Ok(None);
-        };
         let lease = open_private(&self.directory.join("lease"), false)?;
         match lease.try_lock() {
             Ok(()) => {}
@@ -391,6 +408,9 @@ impl Store {
         if !self.base_replaced(&current) {
             return Ok(Some(current));
         }
+        let Ok(installed) = self.bootstrap() else {
+            return Ok(None);
+        };
         let adopted = Selection {
             schema_version: 1,
             installation_id: self.installation_id.clone(),
@@ -406,6 +426,78 @@ impl Store {
         };
         atomic_sync(&self.directory.join("selection.json"), &adopted)?;
         Ok(Some(adopted))
+    }
+
+    /// Only a newer, fully verified native installation can supersede an
+    /// unresolved helper failure here. An orphan trial still belongs to the
+    /// helper; merely reopening the app is not evidence of a rollback.
+    pub(super) fn installed_repair(
+        &self,
+        directory: &Path,
+        operation: &serde_json::Value,
+        executable: &Path,
+    ) -> Result<Option<InstalledRepair>> {
+        use serde_json::json;
+        private(directory)?;
+        let Some(operation_lease) = try_existing_lease(directory)? else {
+            return Ok(None);
+        };
+        let Some(store_lease) = try_existing_lease(&self.directory)? else {
+            return Ok(None);
+        };
+        let selection = self.read_selection()?;
+        if selection.trial.is_some() || selection.generation == 0
+            || !selection.active.values().all(|r| r.root == "base" || r.root.starts_with("base/"))
+        {
+            return Ok(None);
+        }
+        let raw = metadata_bytes(&directory.join("request.json"), true, 64 * 1024)?;
+        let request = strict_json(&raw)?;
+        let generation = request["currentGeneration"].as_u64().context("Missing request generation")?;
+        let id = operation["operationId"].as_str().context("Missing failed operation ID")?;
+        ensure!(
+            request["schemaVersion"] == 2 && request["mode"] == "componentTransaction"
+                && directory.file_name().and_then(|n| n.to_str()) == Some(id)
+                && request["operationId"] == id
+                && request["operationDirectory"] == json!(directory)
+                && request["storeDirectory"] == json!(self.directory)
+                && request["installationId"] == self.installation_id
+                && request["baseRoot"] == json!(self.base_root)
+                && request["target"] == self.target
+                && request["restartGroup"] == operation["restartGroup"],
+            "Failed request is not bound to this installation"
+        );
+        if selection.generation <= generation {
+            return Ok(None);
+        }
+        let journal: serde_json::Value = read_json(&directory.join("journal.json"), true)?;
+        let status = &journal["status"];
+        let target = Installed::deserialize(&request["targetComponents"])?;
+        ensure!(
+            journal["schemaVersion"] == 2 && journal["requestDigest"] == format!("{:x}", Sha512::digest(&raw))
+                && status["schemaVersion"] == 2 && status["operationId"] == request["operationId"]
+                && status["restartGroup"] == request["restartGroup"]
+                && target.len() == 4 && target.iter().all(|(id, r)| *id == r.component.id)
+                && status["expectedComponents"] == json!(identities(&target))
+                && status["expectedComponents"] == operation["targetComponents"],
+            "Failed helper journal does not match its request"
+        );
+        if journal["launchPending"] != false || !process_exited(&status["helperProcess"])?
+            || (journal["launched"] != json!({"pid":0,"birthToken":""})
+                && !process_exited(&journal["launched"])?)
+        {
+            return Ok(None);
+        }
+        self.validate_map(&selection.active)?;
+        if !same_path(executable, &self.image(&selection.active[&ComponentId::App])?) {
+            return Ok(None);
+        }
+        Ok(Some(InstalledRepair {
+            _operation_lease: operation_lease,
+            _store_lease: store_lease,
+            helper: self.image(&selection.active[&ComponentId::UpdateHelper])?,
+            expected: json!(app_identities(&selection.active)),
+        }))
     }
     pub fn runnable(&self, selection: &Selection) -> Result<Installed> {
         if let Some(trial) = &selection.trial
@@ -460,7 +552,8 @@ impl Store {
             return Ok(false);
         }
         let request_path = operation.join("request.json");
-        let request: serde_json::Value = read_json(&request_path, true)?;
+        let raw = metadata_bytes(&request_path, true, 64 * 1024)?;
+        let request = strict_json(&raw)?;
         ensure!(
             request["schemaVersion"] == 2
                 && request["mode"] == "componentTransaction"
@@ -477,10 +570,8 @@ impl Store {
             "Component trial differs from its authenticated request"
         );
         let journal: serde_json::Value = read_json(&operation.join("journal.json"), true)?;
-        let raw = std::fs::read(&request_path)?;
         ensure!(
-            raw.len() <= 64 * 1024
-                && journal["schemaVersion"] == 2
+            journal["schemaVersion"] == 2
                 && journal["requestDigest"] == format!("{:x}", Sha512::digest(&raw))
                 && journal["original"]["active"] == serde_json::to_value(&selection.active)?
                 && journal["original"]["generation"] == selection.generation
@@ -774,10 +865,52 @@ pub(super) fn app_identities(installed: &Installed) -> BTreeMap<ComponentId, Com
         .collect()
 }
 
+fn try_existing_lease(directory: &Path) -> Result<Option<File>> {
+    let path = directory.join("lease");
+    if !entry_exists(&path)? {
+        return Ok(None);
+    }
+    private(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    ensure!(file.metadata()?.is_file(), "Invalid component lease");
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub(super) fn process_exited(process: &serde_json::Value) -> Result<bool> {
+    let pid = process["pid"].as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| *p > 1 && *p <= i32::MAX as u32)
+        .context("Invalid process PID")?;
+    ensure!(
+        process["birthToken"].as_str().is_some_and(|s| !s.is_empty()),
+        "Missing process birth token"
+    );
+    Ok(live_identity(pid)?.is_none_or(|live| live["birthToken"] != process["birthToken"]))
+}
+
 pub(super) fn process_identity(pid: u32) -> Result<serde_json::Value> {
+    live_identity(pid)?.context("Process has exited")
+}
+
+fn live_identity(pid: u32) -> Result<Option<serde_json::Value>> {
     #[cfg(target_os = "linux")]
     let birth = {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         stat.rsplit_once(')')
             .and_then(|(_, s)| s.split_whitespace().nth(19))
             .context("Missing process birth token")?
@@ -789,6 +922,14 @@ pub(super) fn process_identity(pid: u32) -> Result<serde_json::Value> {
             .env("LC_ALL", "C")
             .args(["-p", &pid.to_string(), "-o", "lstart="])
             .output()?;
+        if !output.status.success() {
+            // ps also fails for reasons other than process exit.
+            if unsafe { libc::kill(i32::try_from(pid)?, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(None);
+            }
+        }
         ensure!(output.status.success(), "Cannot identify process");
         String::from_utf8(output.stdout)?.trim().to_owned()
     };
@@ -798,7 +939,11 @@ pub(super) fn process_identity(pid: u32) -> Result<serde_json::Value> {
             Foundation::{CloseHandle, FILETIME},
             System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         };
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => handle,
+            Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let (mut c, mut e, mut k, mut u) = (
             FILETIME::default(),
             FILETIME::default(),
@@ -811,7 +956,7 @@ pub(super) fn process_identity(pid: u32) -> Result<serde_json::Value> {
         (((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64).to_string()
     };
     ensure!(!birth.is_empty(), "Empty process birth token");
-    Ok(serde_json::json!({"pid":pid,"birthToken":birth}))
+    Ok(Some(serde_json::json!({"pid":pid,"birthToken":birth})))
 }
 
 /// Before application threads or dynamic library selection. The environment is
@@ -1541,6 +1686,66 @@ mod selection_tests {
             installed
         );
         assert_eq!(store.selection().unwrap().generation, 1);
+    }
+    #[test]
+    fn failed_operation_needs_an_idle_verified_new_installation() {
+        use serde_json::json;
+        let (temp, store) = fixture();
+        let id = uuid::Uuid::new_v4().to_string();
+        let directory = temp.path().join(&id);
+        create_private(&directory).unwrap();
+        open_private(&directory.join("lease"), true).unwrap();
+        open_private(&store.directory.join("lease"), true).unwrap();
+        let mut selection = store.selection().unwrap();
+        let image = store.image(&selection.active[&ComponentId::App]).unwrap();
+        let operation = json!({"operationId":id,"restartGroup":"gui","targetComponents":identities(&selection.active)});
+        let request = directory.join("request.json");
+        atomic_sync(&request, &json!({
+            "schemaVersion":2,"mode":"componentTransaction","operationId":id,"restartGroup":"gui",
+            "installationId":store.installation_id,"target":store.target,"storeDirectory":store.directory,
+            "operationDirectory":directory,"baseRoot":store.base_root,"currentGeneration":0,
+            "targetComponents":selection.active
+        })).unwrap();
+        let mut child = Command::new("/bin/cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let child_identity = process_identity(child.id()).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let journal_path = directory.join("journal.json");
+        let mut journal = json!({"schemaVersion":2,"launchPending":false,"launched":child_identity,
+            "requestDigest":format!("{:x}",Sha512::digest(std::fs::read(&request).unwrap())),
+            "status":{"schemaVersion":2,"operationId":id,"restartGroup":"gui","helperProcess":child_identity,
+                "expectedComponents":operation["targetComponents"]}
+        });
+        atomic_sync(&journal_path, &journal).unwrap();
+        let selection_path = store.directory.join("selection.json");
+        let proof = || store.installed_repair(&directory, &operation, &image);
+        atomic_sync(&selection_path, &selection).unwrap();
+        assert!(proof().unwrap().is_none(), "the old generation cannot clear its own failure");
+        selection.generation += 1;
+        selection.trial = Some(Trial { operation_id: id.clone(), components: selection.active.clone() });
+        atomic_sync(&selection_path, &selection).unwrap();
+        assert!(proof().unwrap().is_none());
+        selection.trial = None;
+        atomic_sync(&selection_path, &selection).unwrap();
+        let lease = try_existing_lease(&store.directory).unwrap().unwrap();
+        assert!(proof().unwrap().is_none());
+        drop(lease);
+        journal["launched"] = process_identity(std::process::id()).unwrap();
+        atomic_sync(&journal_path, &journal).unwrap();
+        assert!(proof().unwrap().is_none(), "do not retire a live trial");
+        journal["launched"] = child_identity;
+        journal["launchPending"] = json!(true);
+        atomic_sync(&journal_path, &journal).unwrap();
+        assert!(proof().unwrap().is_none(), "an unrecorded launch is ambiguous");
+        journal["launchPending"] = json!(false);
+        atomic_sync(&journal_path, &journal).unwrap();
+        let repair = proof().unwrap().unwrap();
+        assert_eq!(repair.expected, json!(app_identities(&selection.active)));
+        assert!(try_existing_lease(&directory).unwrap().is_none());
+        assert!(try_existing_lease(&store.directory).unwrap().is_none());
+        drop(repair);
+        std::fs::write(&image, b"damaged installation").unwrap();
+        assert!(proof().is_err());
     }
     #[test]
     fn unsafe_selected_root_cannot_choose_arbitrary_executable() {

@@ -1225,7 +1225,7 @@ impl AgentManager {
             let cell = self.cell(&id).await?;
             self.hydrate_history(&id, &cell, false).await?;
             Ok::<_, anyhow::Error>(
-                json!({"snapshot":snapshot,"timelineSize":self.timeline_items(&id).await?.len()}),
+                json!({"snapshot":snapshot,"timelineSize":self.timeline_size(&id).await?}),
             )
         }
         .await;
@@ -1288,7 +1288,7 @@ impl AgentManager {
                 .await?
             };
             return Ok(
-                json!({"snapshot":snapshot,"timelineSize":self.timeline_items(id).await?.len()}),
+                json!({"snapshot":snapshot,"timelineSize":self.timeline_size(id).await?}),
             );
         }
         if action == "archive" {

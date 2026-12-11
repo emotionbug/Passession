@@ -4,7 +4,7 @@ The native `paseo-protocol` crate owns shared wire schemas, JSON validation, bin
 
 ## Runtime Path
 
-The public boundary is [`packages/protocol/src/wire.rs`](../packages/protocol/src/wire.rs). Session schemas are compiled lazily into a discriminator-indexed catalog with the native `jsonschema` library. Envelope, terminal snapshot and daemon configuration validators use their maintained schemas. Compilation is offline; validation does not retrieve remote schemas.
+The public boundary is [`packages/protocol/src/wire.rs`](../packages/protocol/src/wire.rs). Cargo indexes the checked-in message schemas by their required, unique `type`. The build rejects a WebSocket `session.message` union that differs from the standalone session schema. The native `jsonschema` validator compiles each selected branch once per process. A type lookup alone validates a branch only when its entire checked-in schema requires that tag and nothing else (currently `ping` and `pong`). Terminal snapshots and daemon configuration still use their own schemas. Validation is offline.
 
 - `validate_session(&value, Direction)` checks a session message and cross-field semantics.
 - `SessionMessage::parse(value, Direction)` validates and retains a lossless JSON object. Unknown extension fields are not stripped or normalized away.

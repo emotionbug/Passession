@@ -3,7 +3,7 @@
 use crate::{MAX_WEBSOCKET_MESSAGE_BYTES, ProtocolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::HashMap, sync::LazyLock};
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -26,63 +26,60 @@ fn compile(schema: &Value) -> jsonschema::Validator {
         .build(schema)
         .expect("embedded protocol schema must be valid")
 }
-fn catalog(text: &str) -> HashMap<String, jsonschema::Validator> {
-    let root: Value = serde_json::from_str(text).expect("embedded protocol JSON");
-    root["oneOf"]
-        .as_array()
-        .or_else(|| root["anyOf"].as_array())
-        .expect("message union")
-        .iter()
-        .map(|branch| {
-            let mut branch = branch.clone();
-            if let Some(defs) = root.get("$defs") {
-                branch["$defs"] = defs.clone();
-            }
-            (
-                branch["properties"]["type"]["const"]
-                    .as_str()
-                    .expect("message discriminator")
-                    .to_owned(),
-                compile(&branch),
-            )
-        })
-        .collect()
+struct SchemaEntry {
+    tag: &'static str,
+    schema: Option<&'static str>,
+    validator: OnceLock<jsonschema::Validator>,
 }
-static INBOUND: LazyLock<HashMap<String, jsonschema::Validator>> =
-    LazyLock::new(|| catalog(SESSION_INBOUND_SCHEMA));
-static OUTBOUND: LazyLock<HashMap<String, jsonschema::Validator>> =
-    LazyLock::new(|| catalog(SESSION_OUTBOUND_SCHEMA));
-static WS_IN: LazyLock<HashMap<String, jsonschema::Validator>> =
-    LazyLock::new(|| catalog(WS_INBOUND_SCHEMA));
-static WS_OUT: LazyLock<HashMap<String, jsonschema::Validator>> =
-    LazyLock::new(|| catalog(WS_OUTBOUND_SCHEMA));
+
+impl SchemaEntry {
+    const fn new(tag: &'static str, schema: Option<&'static str>) -> Self {
+        Self {
+            tag,
+            schema,
+            validator: OnceLock::new(),
+        }
+    }
+
+    fn validate(&self, value: &Value) -> Result<(), ProtocolError> {
+        let Some(schema) = self.schema else {
+            return Ok(()); // Dispatch checked the complete schema for this entry.
+        };
+        self.validator
+            .get_or_init(|| compile(&serde_json::from_str(schema).expect("embedded protocol JSON")))
+            .validate(value)
+            .map_err(|e| ProtocolError::Schema(e.instance_path().to_string()))
+    }
+}
+
+// Sorted, disjoint branches of the checked-in schemas; no runtime schema discovery.
+include!(concat!(env!("OUT_DIR"), "/schema_catalogs.rs"));
+
+fn session_catalog(direction: Direction) -> &'static [SchemaEntry] {
+    match direction {
+        Direction::Inbound => &INBOUND,
+        Direction::Outbound => &OUTBOUND,
+    }
+}
+
 static TERMINAL: LazyLock<jsonschema::Validator> =
     LazyLock::new(|| compile(&serde_json::from_str(TERMINAL_STATE_SCHEMA).unwrap()));
 static CONFIG: LazyLock<jsonschema::Validator> =
     LazyLock::new(|| compile(&serde_json::from_str(PASEO_CONFIG_SCHEMA).unwrap()));
 
-fn validate(
-    catalog: &HashMap<String, jsonschema::Validator>,
-    value: &Value,
-) -> Result<(), ProtocolError> {
+fn validate_structure(catalog: &[SchemaEntry], value: &Value) -> Result<(), ProtocolError> {
     let kind = value
         .get("type")
         .and_then(Value::as_str)
         .ok_or(ProtocolError::Invalid("type"))?;
-    let validator = catalog.get(kind).ok_or(ProtocolError::UnknownMessage)?;
-    validator
-        .validate(value)
-        .map_err(|e| ProtocolError::Schema(e.instance_path().to_string()))?;
-    validate_semantics(value)
+    let index = catalog
+        .binary_search_by(|entry| entry.tag.cmp(kind))
+        .map_err(|_| ProtocolError::UnknownMessage)?;
+    catalog[index].validate(value)
 }
 pub fn validate_session(value: &Value, direction: Direction) -> Result<(), ProtocolError> {
-    validate(
-        match direction {
-            Direction::Inbound => &INBOUND,
-            Direction::Outbound => &OUTBOUND,
-        },
-        value,
-    )
+    validate_structure(session_catalog(direction), value)?;
+    validate_semantics(value)
 }
 pub fn validate_terminal_snapshot(value: &Value) -> Result<(), ProtocolError> {
     TERMINAL
@@ -96,11 +93,7 @@ pub fn validate_config(value: &Value) -> Result<(), ProtocolError> {
         .map_err(|e| ProtocolError::Schema(e.instance_path().to_string()))
 }
 pub fn message_types(direction: Direction) -> impl Iterator<Item = &'static str> {
-    let catalog = match direction {
-        Direction::Inbound => &*INBOUND,
-        Direction::Outbound => &*OUTBOUND,
-    };
-    catalog.keys().map(String::as_str)
+    session_catalog(direction).iter().map(|entry| entry.tag)
 }
 
 /// Every session RPC/event is representable without guessing an incomplete enum.
@@ -234,21 +227,29 @@ impl std::fmt::Debug for Authentication {
         f.write_str("Authentication([redacted])")
     }
 }
+fn validate_envelope(value: &Value, direction: Direction) -> Result<(), ProtocolError> {
+    let catalog: &[SchemaEntry] = match direction {
+        Direction::Inbound => &WS_IN,
+        Direction::Outbound => &WS_OUT,
+    };
+    validate_structure(catalog, value)?;
+    if let Some(message) = value.get("message") {
+        if value["type"] == "session" {
+            // build.rs verifies this is the wrapper's exact nested oneOf.
+            validate_structure(session_catalog(direction), message)
+                .map_err(|_| ProtocolError::Schema("/message".into()))?;
+        }
+        validate_semantics(message)?;
+    }
+    Ok(())
+}
+
 pub fn parse_envelope(bytes: &[u8], direction: Direction) -> Result<Envelope, ProtocolError> {
     if bytes.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
         return Err(ProtocolError::WireLimit);
     }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| ProtocolError::Json)?;
-    validate(
-        match direction {
-            Direction::Inbound => &WS_IN,
-            Direction::Outbound => &WS_OUT,
-        },
-        &value,
-    )?;
-    if let Some(message) = value.get("message") {
-        validate_semantics(message)?;
-    }
+    validate_envelope(&value, direction)?;
     serde_json::from_value(value).map_err(|_| ProtocolError::Json)
 }
 pub fn encode_envelope(
@@ -256,16 +257,7 @@ pub fn encode_envelope(
     direction: Direction,
 ) -> Result<Vec<u8>, ProtocolError> {
     let value = serde_json::to_value(envelope).map_err(|_| ProtocolError::Json)?;
-    validate(
-        match direction {
-            Direction::Inbound => &WS_IN,
-            Direction::Outbound => &WS_OUT,
-        },
-        &value,
-    )?;
-    if let Some(message) = value.get("message") {
-        validate_semantics(message)?;
-    }
+    validate_envelope(&value, direction)?;
     let bytes = serde_json::to_vec(&value).map_err(|_| ProtocolError::Json)?;
     if bytes.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
         return Err(ProtocolError::WireLimit);

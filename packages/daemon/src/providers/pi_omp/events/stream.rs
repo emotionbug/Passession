@@ -14,6 +14,12 @@ pub(super) struct Streams {
 struct Message {
     id: String,
     blocks: BTreeMap<usize, Block>,
+    // A lower bound for the next drain: all earlier blocks are settled. A late
+    // update can insert a block into a hole or reopen a previously settled one.
+    first_pending: Option<usize>,
+    last_emitted: Option<usize>,
+    // Conflicts are sticky until the full authoritative body replaces the stream.
+    conflicts: BTreeMap<usize, Value>,
 }
 
 #[derive(Default)]
@@ -21,9 +27,10 @@ struct Block {
     text: String,
     thinking: bool,
     emitted: usize,
+    // Publishable byte end without authority, never below `emitted`.
+    speculative_end: usize,
     closed: bool,
     authoritative: bool,
-    conflict: Option<Value>,
 }
 
 impl Message {
@@ -33,6 +40,9 @@ impl Message {
                 .map(str::to_owned)
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             blocks: BTreeMap::new(),
+            first_pending: None,
+            last_emitted: None,
+            conflicts: BTreeMap::new(),
         }
     }
 
@@ -48,37 +58,45 @@ impl Message {
             } else {
                 "block_type_changed"
             };
-            block.mismatch(&self.id, index, reason, None);
+            block.record_conflict(&mut self.conflicts, &self.id, index, reason, None);
             return Vec::new();
         }
         block.thinking = thinking;
-        block.text.push_str(text);
+        block.push_text(text);
         block.authoritative = false;
+        let has_suffix = block.speculative_end > block.emitted;
+        self.note_pending(index);
+        if !has_suffix {
+            return Vec::new();
+        }
         self.drain()
     }
 
     fn later_emitted(&self, index: usize) -> bool {
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.blocks
-            .range((Excluded(index), Unbounded))
-            .any(|(_, block)| block.emitted != 0)
+        self.last_emitted.is_some_and(|last| last > index)
+    }
+
+    fn note_pending(&mut self, index: usize) {
+        if self.first_pending.is_none_or(|first| index < first) {
+            self.first_pending = Some(index);
+        }
     }
 
     fn drain(&mut self) -> Vec<Value> {
         // A contradictory speculative prefix cannot be repaired by appending.
         // Freeze this message until its complete authoritative body can replace it.
-        if self.blocks.values().any(|block| block.conflict.is_some()) {
+        if !self.conflicts.is_empty() {
             return Vec::new();
         }
+        let Some(first) = self.first_pending.take() else {
+            return Vec::new();
+        };
         let mut items = Vec::new();
-        for block in self.blocks.values_mut() {
-            // OMP streams summary separators that its final thinking body trims.
-            // Keep that tail unpublished until it becomes internal whitespace or
-            // an authoritative body confirms it, rather than altering its bytes.
-            let end = if block.thinking && !block.authoritative {
-                block.text.trim_end().len()
-            } else {
+        for (&index, block) in self.blocks.range_mut(first..) {
+            let end = if block.authoritative {
                 block.text.len()
+            } else {
+                block.speculative_end
             };
             if block.emitted < end {
                 items.push(text_item(
@@ -87,18 +105,31 @@ impl Message {
                     &block.text[block.emitted..end],
                 ));
                 block.emitted = end;
+                block.speculative_end = end;
+                self.last_emitted = self.last_emitted.max(Some(index));
             }
             // A later content block cannot overtake an unfinished earlier block.
-            if !block.closed || block.emitted < block.text.len() {
+            if block.is_pending() {
+                self.first_pending = Some(index);
                 break;
             }
         }
         items
     }
 
-    fn reconcile(&mut self, index: usize, thinking: bool, text: &str, authoritative: bool) {
+    fn reconcile(
+        &mut self,
+        index: usize,
+        thinking: bool,
+        text: &str,
+        authoritative: bool,
+        closed: Option<bool>,
+    ) {
         let later_emitted = self.later_emitted(index);
         let block = self.blocks.entry(index).or_default();
+        if let Some(closed) = closed {
+            block.closed = closed;
+        }
         if authoritative {
             let reason = if !text.starts_with(&block.text[..block.emitted]) {
                 Some("published_prefix_changed")
@@ -110,41 +141,48 @@ impl Message {
                 None
             };
             if let Some(reason) = reason {
-                block.mismatch(&self.id, index, reason, Some(text));
-                block.text.truncate(block.emitted);
+                block.record_conflict(&mut self.conflicts, &self.id, index, reason, Some(text));
+                block.discard_unpublished_text();
                 return;
             }
             // Only published bytes constrain reconciliation. Buffered later blocks
             // can still be replaced by their authoritative content without loss.
             block.thinking = thinking;
-            block.text.truncate(block.emitted);
-            block.text.push_str(&text[block.emitted..]);
+            block.discard_unpublished_text();
+            block.push_text(&text[block.emitted..]);
             block.authoritative = true;
         } else if let Some(suffix) = text.strip_prefix(block.text.as_str())
             && !later_emitted
             && (block.text.is_empty() || block.thinking == thinking)
         {
             block.thinking = thinking;
-            block.text.push_str(suffix);
+            block.push_text(suffix);
             if !suffix.is_empty() {
                 block.authoritative = false;
             }
         }
+        if block.is_pending() {
+            self.note_pending(index);
+        }
     }
 
     fn snapshot(&mut self, message: &Value, authoritative: bool) -> Vec<Value> {
-        for (index, block) in array(&message["content"]).iter().enumerate() {
+        let content = array(&message["content"]);
+        for (index, block) in content.iter().enumerate() {
             let (thinking, text) = match string(&block["type"]) {
                 "text" => (false, string(&block["text"])),
                 "thinking" => (true, string(&block["thinking"])),
                 _ => continue,
             };
-            self.reconcile(index, thinking, text, authoritative);
-            self.blocks.get_mut(&index).unwrap().closed =
-                authoritative || index + 1 < array(&message["content"]).len();
+            self.reconcile(
+                index,
+                thinking,
+                text,
+                authoritative,
+                Some(authoritative || index + 1 < content.len()),
+            );
         }
         if authoritative {
-            let content = array(&message["content"]);
             for (&index, block) in &mut self.blocks {
                 if !block.text.is_empty()
                     && content.get(index).is_none_or(|value| {
@@ -152,9 +190,15 @@ impl Message {
                     })
                 {
                     if block.emitted != 0 {
-                        block.mismatch(&self.id, index, "published_block_missing", None);
+                        block.record_conflict(
+                            &mut self.conflicts,
+                            &self.id,
+                            index,
+                            "published_block_missing",
+                            None,
+                        );
                     }
-                    block.text.truncate(block.emitted);
+                    block.discard_unpublished_text();
                     block.closed = true;
                 }
             }
@@ -176,14 +220,39 @@ fn text_item(id: &str, thinking: bool, text: &str) -> Value {
 }
 
 impl Block {
-    fn mismatch(
-        &mut self,
+    fn is_pending(&self) -> bool {
+        !self.closed || self.emitted < self.text.len()
+    }
+
+    fn push_text(&mut self, text: &str) {
+        // A non-whitespace addition makes any earlier separators internal.
+        // A whitespace-only addition leaves the old boundary untouched, even
+        // if the block had authority while it was buffered.
+        let publishable = if self.thinking {
+            text.trim_end().len()
+        } else {
+            text.len()
+        };
+        if publishable != 0 {
+            self.speculative_end = self.text.len() + publishable;
+        }
+        self.text.push_str(text);
+    }
+
+    fn discard_unpublished_text(&mut self) {
+        self.text.truncate(self.emitted);
+        self.speculative_end = self.emitted;
+    }
+
+    fn record_conflict(
+        &self,
+        conflicts: &mut BTreeMap<usize, Value>,
         message: &str,
         index: usize,
         reason: &'static str,
         authority: Option<&str>,
     ) {
-        if self.conflict.is_none() {
+        conflicts.entry(index).or_insert_with(|| {
             let emitted = &self.text[..self.emitted];
             let first_difference = authority.map(|text| {
                 emitted
@@ -199,8 +268,8 @@ impl Block {
             tracing::warn!(message_id=message, block=index, reason,
                 emitted_bytes=self.emitted, authoritative_bytes=?authority.map(str::len),
                 first_difference, "OMP stream conflict awaits authoritative message reconciliation");
-            self.conflict = Some(diagnostic);
-        }
+            diagnostic
+        });
     }
 }
 
@@ -270,10 +339,8 @@ impl Streams {
                     thinking,
                     text.unwrap_or_default(),
                     complete && text.is_some(),
+                    complete.then_some(true),
                 );
-                if complete {
-                    message.blocks.get_mut(&index).unwrap().closed = true;
-                }
                 message.drain()
             }
         }
@@ -282,11 +349,7 @@ impl Streams {
     pub(super) fn finish(&mut self, frame: &Value) -> Vec<Value> {
         let message = self.message(frame);
         let mut items = message.snapshot(&frame["message"], true);
-        if message
-            .blocks
-            .values()
-            .any(|block| block.conflict.is_some())
-        {
+        if !message.conflicts.is_empty() {
             let content = frame["message"]["content"].as_array();
             let valid = content.is_some_and(|blocks| {
                 blocks.iter().all(|block| match string(&block["type"]) {
@@ -308,12 +371,7 @@ impl Streams {
                         (!text.is_empty()).then(|| text_item(&message.id, thinking, text))
                     })
                     .collect();
-                let conflicts: Vec<_> = message
-                    .blocks
-                    .values()
-                    .filter_map(|block| block.conflict.as_ref())
-                    .take(8)
-                    .collect();
+                let conflicts: Vec<_> = message.conflicts.values().take(8).collect();
                 items.push(json!({
                     "type":"omp_authoritative_message", "messageId":message.id,
                     "items":authoritative,
@@ -360,6 +418,207 @@ mod tests {
             .filter(|event| event["item"]["type"] == kind)
             .filter_map(|event| event["item"]["text"].as_str())
             .collect()
+    }
+
+    #[test]
+    #[ignore = "explicit OMP stream timing"]
+    fn perf_omp_pending_separators() {
+        let separator = " \t\n\u{2003}".repeat(12);
+        let frame = update("s", 0, "thinking_delta", &separator);
+        let expected = format!("{}x", separator.repeat(512));
+        for _ in 0..5 {
+            let mut mapper = Mapper::new("omp", "omp");
+            mapper.begin_turn("turn");
+            mapper.map(&start("s", json!([])));
+            let start = std::time::Instant::now();
+            for _ in 0..512 {
+                assert!(mapper.map(&frame).is_empty());
+            }
+            let flush = mapper.map(&update("s", 0, "thinking_delta", "x"));
+            eprintln!("OMP 512 pending separators: {:?}", start.elapsed());
+            assert_eq!(rendered(&flush, "reasoning"), expected);
+            let final_events = mapper.map(&end("s", json!([{"type":"thinking","thinking":expected}])));
+            assert!(rendered(&final_events, "reasoning").is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit OMP stream timing"]
+    fn perf_omp_deltas_after_completed_blocks() {
+        const PREFIX: usize = 768;
+        const DELTAS: usize = 512;
+        let mut content: Vec<_> = (0..PREFIX)
+            .map(|index| {
+                if index % 2 == 0 {
+                    json!({"type":"text","text":format!("text {index}")})
+                } else {
+                    json!({"type":"thinking","thinking":format!("thought {index}")})
+                }
+            })
+            .collect();
+        content.push(json!({"type":"thinking","thinking":""}));
+        let prefill = json!({"type":"message_update","messageId":"s",
+            "message":{"role":"assistant","content":content}});
+        let thought = update("s", PREFIX, "thinking_delta", "x");
+        let thought_body = "x".repeat(DELTAS);
+        let thought_end = update("s", PREFIX, "thinking_end", &thought_body);
+        let text = update("s", PREFIX + 1, "text_delta", "y");
+        content[PREFIX]["thinking"] = json!(thought_body);
+        content.push(json!({"type":"text","text":format!("{}!", "y".repeat(DELTAS))}));
+        for _ in 0..5 {
+            let mut mapper = Mapper::new("omp", "omp");
+            mapper.begin_turn("turn");
+            assert!(mapper.map(&start("s", json!([]))).is_empty());
+            let prefix = mapper.map(&prefill);
+            assert_eq!(prefix.len(), PREFIX);
+            let mut events = Vec::with_capacity(2 * DELTAS);
+            let now = std::time::Instant::now();
+            for _ in 0..DELTAS {
+                events.extend(mapper.map(&thought));
+            }
+            let boundary = mapper.map(&thought_end);
+            for _ in 0..DELTAS {
+                events.extend(mapper.map(&text));
+            }
+            eprintln!(
+                "OMP {PREFIX} completed blocks, {} short deltas: {:?}",
+                2 * DELTAS,
+                now.elapsed()
+            );
+            assert!(boundary.is_empty());
+            assert_eq!(events.len(), 2 * DELTAS);
+            let tail = mapper.map(&end("s", json!(content)));
+            assert_eq!(tail.len(), 1);
+            let marker = &prefix[0]["item"]["messageId"];
+            let expected = content[..PREFIX]
+                .iter()
+                .map(|block| match block["type"].as_str() {
+                    Some("text") => ("assistant_message", block["text"].as_str().unwrap()),
+                    _ => ("reasoning", block["thinking"].as_str().unwrap()),
+                })
+                .chain(std::iter::repeat_n(("reasoning", "x"), DELTAS))
+                .chain(std::iter::repeat_n(("assistant_message", "y"), DELTAS))
+                .chain([("assistant_message", "!")]);
+            for (event, (kind, text)) in prefix.iter().chain(&events).chain(&tail).zip(expected) {
+                let item = &event["item"];
+                assert_eq!(event["type"], "timeline");
+                assert_eq!(item["type"], kind);
+                assert_eq!(item["text"], text);
+                assert_eq!(item["metadata"]["ompStreamMessageId"], *marker);
+                if kind == "assistant_message" {
+                    assert_eq!(item["messageId"], *marker);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn omp_drain_frontier_rewinds_for_short_snapshots_and_late_holes() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let id = "s";
+        let mut events = mapper.map(&update(id, 0, "text_end", "first"));
+        events.extend(mapper.map(&update(id, 2, "thinking_end", "thought")));
+        let delayed_start = start(id, json!([{"type":"text","text":"stale clone"}]));
+        for _ in 0..2 {
+            assert!(mapper.map(&delayed_start).is_empty());
+        }
+
+        // A full update ending at index 0 reopens it, without unpublishing index 2.
+        let short_snapshot = json!({"type":"message_update","messageId":id,
+            "message":{"role":"assistant","content":[{"type":"text","text":"first"}]}});
+        assert!(mapper.map(&short_snapshot).is_empty());
+        assert!(mapper.map(&update(id, 3, "text_delta", "next")).is_empty());
+        events.extend(mapper.map(&update(id, 0, "text_end", "first")));
+        assert_eq!(events.len(), 3);
+
+        // An empty late start can still insert an unfinished block into a hole.
+        assert!(
+            mapper
+                .map(&update(id, 1, "text_start", ""))
+                .is_empty()
+        );
+        assert!(mapper.map(&update(id, 3, "text_delta", " more")).is_empty());
+        assert!(
+            mapper
+                .map(&update(id, 2, "thinking_end", "thought"))
+                .is_empty()
+        );
+        events.extend(mapper.map(&update(id, 1, "text_end", "")));
+        let final_content = json!([
+            {"type":"text","text":"first"},
+            {"type":"text","text":""},
+            {"type":"thinking","thinking":"thought"},
+            {"type":"text","text":"next more!"}
+        ]);
+        events.extend(mapper.map(&end(id, final_content)));
+        let chunks: Vec<_> = events
+            .iter()
+            .map(|event| event["item"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(chunks, ["first", "thought", "next", " more", "!"]);
+        let marker = &events[0]["item"]["messageId"];
+        assert!(
+            events
+                .iter()
+                .all(|event| event["item"]["metadata"]["ompStreamMessageId"] == *marker)
+        );
+    }
+
+    #[test]
+    fn omp_drain_frontier_freezes_on_late_prior_block_conflicts() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let id = "s";
+        let first = mapper.map(&update(id, 0, "text_end", "first"));
+        mapper.map(&update(id, 2, "thinking_end", "thought"));
+        let current = mapper.map(&update(id, 3, "text_delta", "partial"));
+        assert_eq!(rendered(&current, "assistant_message"), "partial");
+        assert!(mapper.map(&update(id, 1, "text_delta", "late")).is_empty());
+        assert!(
+            mapper
+                .map(&update(id, 0, "text_end", "first revised"))
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .map(&update(id, 3, "text_delta", " buffered"))
+                .is_empty()
+        );
+        let content = json!([
+            {"type":"text","text":"first"},
+            {"type":"text","text":""},
+            {"type":"thinking","thinking":"thought"},
+            {"type":"text","text":"partial authoritative"}
+        ]);
+        let snapshot = json!({"type":"message_update","messageId":id,
+            "message":{"role":"assistant","content":content}});
+        assert!(mapper.map(&snapshot).is_empty());
+        let finished = mapper.map(&end(id, content));
+        assert_eq!(finished.len(), 1);
+        let repair = &finished[0];
+        assert_eq!(repair["type"], "timeline_reconcile");
+        let marker = &first[0]["item"]["messageId"];
+        assert_eq!(repair["messageId"], *marker);
+        let items = repair["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (
+                    item["type"].as_str().unwrap(),
+                    item["text"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("assistant_message", "first"),
+                ("reasoning", "thought"),
+                ("assistant_message", "partial authoritative")
+            ]
+        );
+        let conflicts = repair["diagnostic"]["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[0]["block"], 0);
+        assert_eq!(conflicts[0]["reason"], "later_block_overtaken");
+        assert_eq!(conflicts[1]["block"], 1);
+        assert_eq!(conflicts[1]["reason"], "append_after_later_block");
     }
 
     #[test]
@@ -789,6 +1048,69 @@ mod tests {
             events
                 .iter()
                 .all(|event| event["item"]["type"] == "reasoning")
+        );
+    }
+
+    #[test]
+    fn omp_thinking_end_replaces_pending_whitespace_before_late_deltas() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let id = "msg-2";
+        let first = mapper.map(&update(id, 0, "thinking_delta", "첫🙂"));
+        assert_eq!(rendered(&first, "reasoning"), "첫🙂");
+        for separator in ["\u{2003}", "\r\n", "\u{3000}"] {
+            assert!(
+                mapper
+                    .map(&update(id, 0, "thinking_delta", separator))
+                    .is_empty()
+            );
+        }
+        let closed = mapper.map(&update(id, 0, "thinking_end", "첫🙂\u{a0}"));
+        assert_eq!(rendered(&closed, "reasoning"), "\u{a0}");
+        for separator in ["\t", "\u{2003}"] {
+            assert!(
+                mapper
+                    .map(&update(id, 0, "thinking_delta", separator))
+                    .is_empty()
+            );
+        }
+        let flushed = mapper.map(&update(id, 0, "thinking_delta", "다음\u{200b}\u{3000}"));
+        assert_eq!(rendered(&flushed, "reasoning"), "\t\u{2003}다음\u{200b}");
+        assert!(
+            mapper
+                .map(&end(
+                    id,
+                    json!([{"type":"thinking","thinking":"첫🙂\u{a0}\t\u{2003}다음\u{200b}"}])
+                ))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn omp_buffered_thinking_end_then_late_delta_keeps_whitespace_pending() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let id = "msg-2";
+        let first = mapper.map(&update(id, 0, "text_delta", "앞"));
+        assert_eq!(rendered(&first, "assistant_message"), "앞");
+        for (kind, text) in [
+            ("thinking_delta", "unpublished\u{3000}"),
+            ("thinking_end", "\u{a0}"),
+            ("thinking_delta", "\u{2003}"),
+        ] {
+            assert!(mapper.map(&update(id, 1, kind, text)).is_empty());
+        }
+        assert!(mapper.map(&update(id, 0, "text_end", "앞")).is_empty());
+        let flushed = mapper.map(&update(id, 1, "thinking_delta", "뒤🙂"));
+        assert_eq!(rendered(&flushed, "reasoning"), "\u{a0}\u{2003}뒤🙂");
+        assert!(
+            mapper
+                .map(&end(
+                    id,
+                    json!([
+                        {"type":"text","text":"앞"},
+                        {"type":"thinking","thinking":"\u{a0}\u{2003}뒤🙂"}
+                    ])
+                ))
+                .is_empty()
         );
     }
 

@@ -213,6 +213,58 @@ func replaceFile(source, destination string) error {
 	return nil
 }
 
+func setReplacingArchiveMode(path string, previous os.FileInfo, mode os.FileMode) error {
+	if err := privatePath(path, false); err != nil {
+		return err
+	}
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	const fileReadAttributes = 0x80
+	h, err := syscall.CreateFile(name, fileReadAttributes|syscall.FILE_WRITE_ATTRIBUTES,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil,
+		syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	var info syscall.ByHandleFileInformation
+	if err = syscall.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.NumberOfLinks != 1 || info.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("retained archive has a hard link or reparse point")
+	}
+	observed, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !observed.Mode().IsRegular() || !os.SameFile(previous, observed) {
+		return errors.New("retained archive changed before replacement")
+	}
+	return f.Chmod(mode)
+}
+
+func replaceComponentArchive(source, destination string, previous os.FileInfo) error {
+	if previous == nil {
+		return replaceFile(source, destination)
+	}
+	// MoveFileEx cannot replace a read-only destination. Change only the
+	// bound, unshared archive; the synced replacement is already read-only.
+	if err := setReplacingArchiveMode(destination, previous, 0600); err != nil {
+		return err
+	}
+	if err := replaceFile(source, destination); err != nil {
+		if previous.Mode().Perm()&0200 == 0 {
+			return errors.Join(err, setReplacingArchiveMode(destination, previous, 0400))
+		}
+		return err
+	}
+	return nil
+}
+
 // MoveFileEx WRITE_THROUGH and File.Sync provide Windows durability; opening
 // directories for FlushFileBuffers is not supported on all target filesystems.
 func syncDirectory(path string) error { return nil }

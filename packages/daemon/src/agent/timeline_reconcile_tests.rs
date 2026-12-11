@@ -133,6 +133,91 @@ fn omp_message_reconcile_reorders_changes_and_drops_blocks_preserving_neighbors(
 }
 
 #[test]
+#[ignore = "timing probe for in-memory OMP message reconciliation"]
+fn omp_message_reconcile_many_interleaved_blocks_timing() {
+    use std::time::Instant;
+
+    const BLOCKS: usize = 2_048;
+    let kinds = ["reasoning", "assistant_message"];
+    let user = json!({"type":"user_message","text":"question","clientMessageId":"question"});
+    let tool = json!({"type":"tool_call","callId":"tool","status":"completed"});
+    let mut incoming = Vec::new();
+    let mut source = Vec::with_capacity(BLOCKS);
+    for index in 0..BLOCKS {
+        let mut old = item("message", kinds[index % 2], "streamed");
+        old["messageId"] = json!(format!("durable-{index}"));
+        old["clientMessageId"] = json!(format!("client-{index}"));
+        source.push((
+            old,
+            json!({
+                "turnId":"turn",
+                "timestamp":format!("2026-11-14T01:{:02}:{:02}.000Z", index / 60, index % 60),
+                "providerMessageId":format!("native-{index}")
+            }),
+        ));
+
+        let ty = kinds[1 - index % 2];
+        incoming.push(item("message", ty, &format!("final {index}")));
+        if index % 8 == 0 {
+            incoming.push(item("message", ty, "🙂"));
+        }
+    }
+    let event = authority("message", incoming);
+
+    let mut samples = [std::time::Duration::ZERO; 5];
+    for sample in &mut samples {
+        let mut timeline = Timeline::new();
+        timeline.append(user.clone(), &options());
+        for (old, opts) in &source {
+            timeline.append(old.clone(), opts);
+        }
+        timeline.append(tool.clone(), &options());
+        let old_epoch = timeline.epoch().to_owned();
+
+        let start = Instant::now();
+        let result = timeline.reconcile_message(&event, None);
+        *sample = start.elapsed();
+
+        let epoch = result.unwrap().unwrap();
+        assert_ne!(epoch, old_epoch);
+        let rows = timeline.rows();
+        assert_eq!(rows.len(), BLOCKS + 2);
+        assert_eq!(rows[0]["item"], user);
+        assert_eq!(rows[BLOCKS + 1]["item"], tool);
+        for (index, row) in rows[1..=BLOCKS].iter().enumerate() {
+            let (old, opts) = &source[index ^ 1];
+            let seq = index + 2;
+            let text = if index % 8 == 0 {
+                format!("final {index}🙂")
+            } else {
+                format!("final {index}")
+            };
+            assert_eq!(
+                *row,
+                json!({
+                    "seq":seq, "seqStart":seq, "seqEnd":seq,
+                    "sourceSeqRanges":[{"startSeq":seq,"endSeq":seq}], "collapsed":[],
+                    "timestamp":opts["timestamp"], "turnId":"turn",
+                    "providerMessageId":opts["providerMessageId"],
+                    "item": {
+                        "type":old["type"], "text":text, "metadata":{"ompStreamMessageId":"message"},
+                        "messageId":old["messageId"], "clientMessageId":old["clientMessageId"]
+                    }
+                })
+            );
+        }
+        assert_eq!(timeline.next_seq(), BLOCKS as i64 + 3);
+        assert_eq!(timeline.reconcile_message(&event, None).unwrap(), None);
+        assert_eq!(timeline.epoch(), epoch);
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "OMP reconciliation, {BLOCKS} blocks: {samples:?} (median {:?})",
+        samples[2]
+    );
+}
+
+#[test]
 fn omp_message_reconcile_marker_boundaries_and_adjacent_blocks() {
     for ty in ["reasoning", "assistant_message"] {
         let mut timeline = Timeline::new();
@@ -151,6 +236,121 @@ fn omp_message_reconcile_marker_boundaries_and_adjacent_blocks() {
         assert_eq!(timeline.items()[2]["text"], "unmarked tail");
         assert!(timeline.reconcile_message(&event, None).unwrap().is_none());
     }
+}
+
+#[test]
+fn omp_message_reconcile_reserves_same_kind_before_filling_leftover_slots() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    let user = json!({"type":"user_message","text":"question","clientMessageId":"question"});
+    timeline.append(user.clone(), &options());
+    for (index, ty) in [
+        "reasoning",
+        "assistant_message",
+        "reasoning",
+        "assistant_message",
+        "reasoning",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut old = item("message", ty, "streamed");
+        old["messageId"] = json!(format!("durable-{index}"));
+        old["clientMessageId"] = json!(format!("client-{index}"));
+        timeline.append(
+            old,
+            &json!({
+                "turnId":"turn",
+                "timestamp":format!("row-time-{index}"),
+                "providerMessageId":format!("native-{index}")
+            }),
+        );
+    }
+    // Force the message and its preceding neighbor out of the resident tail.
+    for index in 0..super::super::RESIDENT_ROWS {
+        timeline.append(
+            json!({"type":"user_message","text":format!("later {index}")}),
+            &options(),
+        );
+    }
+    timeline.persist(&path, "agent").unwrap();
+    let mut loaded = Timeline::load(&path, "agent").unwrap();
+    let before = loaded.all_rows().unwrap();
+
+    // Two assistant slots change kind. The first of those slots precedes the
+    // reasoning slot, but must not take the reasoning slot's same-kind source.
+    let order = [1, 3, 2, 0, 4, 5];
+    let corrected = order
+        .map(|index| {
+            let ty = if index == 0 {
+                "reasoning"
+            } else {
+                "assistant_message"
+            };
+            let mut next = item("message", ty, "corrected");
+            next["messageId"] = json!(format!("durable-{index}"));
+            next
+        })
+        .into();
+    let event = authority("message", corrected);
+    for field in ["messageId", "clientMessageId"] {
+        let mut conflict = event.clone();
+        conflict["items"][2][field] = json!("not-the-durable-id");
+        let previous_epoch = loaded.epoch().to_owned();
+        let error = loaded
+            .reconcile_message(&conflict, Some((&path, "agent")))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Authoritative message changes an existing durable identity"
+        );
+        assert_eq!(loaded.epoch(), previous_epoch);
+        assert_eq!(loaded.all_rows().unwrap(), before);
+        assert_eq!(
+            Timeline::load(&path, "agent").unwrap().all_rows().unwrap(),
+            before
+        );
+    }
+
+    let epoch = loaded
+        .reconcile_message(&event, Some((&path, "agent")))
+        .unwrap()
+        .unwrap();
+    let after = loaded.all_rows().unwrap();
+    assert_eq!(
+        loaded.submitted_user_message("question").unwrap().unwrap()["item"],
+        user
+    );
+    for (row, index) in after[1..=order.len()].iter().zip(order) {
+        assert_eq!(row["item"]["messageId"], format!("durable-{index}"));
+        assert_eq!(row["item"]["text"], "corrected");
+        assert_eq!(row["turnId"], "turn");
+        if index == 5 {
+            assert_eq!(row["timestamp"], "row-time-0");
+            assert!(row.get("providerMessageId").is_none());
+            assert!(row["item"].get("clientMessageId").is_none());
+        } else {
+            assert_eq!(row["timestamp"], format!("row-time-{index}"));
+            assert_eq!(row["providerMessageId"], format!("native-{index}"));
+            assert_eq!(row["item"]["clientMessageId"], format!("client-{index}"));
+        }
+    }
+    for (row, previous) in after[1 + order.len()..].iter().zip(&before[6..]) {
+        assert_eq!(row["item"], previous["item"]);
+    }
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(
+        Timeline::load(&path, "agent").unwrap().all_rows().unwrap(),
+        after
+    );
+    assert_eq!(
+        loaded
+            .reconcile_message(&event, Some((&path, "agent")))
+            .unwrap(),
+        None
+    );
+    assert_eq!(loaded.epoch(), epoch);
 }
 
 #[test]

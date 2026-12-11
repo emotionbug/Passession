@@ -508,7 +508,7 @@ impl AgentManager {
             let mut last_response = String::new();
             let mut validation_errors = Vec::new();
             for attempt in 0..=2 {
-                let before = self.timeline_items(&id).await?.len();
+                let before = self.timeline_size(&id).await?;
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(StructuredGenerationCancelled.into()),
@@ -532,10 +532,10 @@ impl AgentManager {
                 }
                 // Use only this turn's messages. A repair producing no assistant
                 // output must not accidentally reuse the prior invalid response.
-                let timeline = self.timeline_items(&id).await?;
-                last_response = timeline.get(before..).unwrap_or_default().iter().rev()
-                    .find(|item| item["type"] == "assistant_message")
-                    .and_then(|item| item["text"].as_str()).unwrap_or("").to_owned();
+                last_response = self.read_item_view(&id, move |timeline| {
+                    timeline.checked_len()?;
+                    timeline.last_assistant_message_from(before)
+                }).await?.unwrap_or_default();
                 match validate_response(&last_response, &validator) {
                     Ok(value) => return Ok(value),
                     Err(errors) => validation_errors = errors,

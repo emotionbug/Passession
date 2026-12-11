@@ -686,6 +686,88 @@ fn routed_frames_have_exact_lengths_and_preserve_nested_payloads() {
 }
 
 #[test]
+#[ignore = "run alone in a fresh process for cold validator timing"]
+fn perf_wire_startup_and_session_frames() {
+    let start = std::time::Instant::now();
+    assert_eq!(parse_envelope(br#"{"type":"pong"}"#, Direction::Outbound).unwrap(), Envelope::Pong);
+    eprintln!("wire first pong: {:?}", start.elapsed());
+
+    let data = br#"{"type":"session","message":{"type":"terminal_stream_exit","payload":{"terminalId":"t"}}}"#;
+    let first_session = std::time::Instant::now();
+    let first = parse_envelope(data, Direction::Outbound).unwrap();
+    eprintln!("wire first session after pong: {:?}", first_session.elapsed());
+    let start = std::time::Instant::now();
+    for _ in 0..128 {
+        assert_eq!(parse_envelope(std::hint::black_box(data), Direction::Outbound).unwrap(), first);
+    }
+    eprintln!("wire 128 warm frames: {:?}", start.elapsed());
+}
+
+#[test]
+fn every_declared_session_type_matches_the_checked_in_union() {
+    for (direction, document) in [
+        (Direction::Inbound, SESSION_INBOUND_SCHEMA),
+        (Direction::Outbound, SESSION_OUTBOUND_SCHEMA),
+    ] {
+        let schema: Value = serde_json::from_str(document).unwrap();
+        let reference = jsonschema::options()
+            .should_validate_formats(true)
+            .should_ignore_unknown_formats(true)
+            .offline()
+            .build(&schema)
+            .unwrap();
+        for branch in schema["oneOf"].as_array().unwrap() {
+            let kind = branch["properties"]["type"]["const"].as_str().unwrap();
+            let message = json!({"type":kind});
+            let result = validate_session(&message, direction);
+            assert_ne!(result, Err(paseo_protocol::ProtocolError::UnknownMessage), "{kind}");
+            assert_eq!(result.is_ok(), reference.is_valid(&message), "{kind}");
+        }
+    }
+}
+
+#[test]
+fn control_envelopes_match_their_schema_in_both_directions() {
+    for (direction, schema, tag, other) in [
+        (Direction::Inbound, WS_INBOUND_SCHEMA, "ping", "pong"),
+        (Direction::Outbound, WS_OUTBOUND_SCHEMA, "pong", "ping"),
+    ] {
+        let document: Value = serde_json::from_str(schema).unwrap();
+        let branch = document["oneOf"].as_array().unwrap().iter()
+            .find(|branch| branch["properties"]["type"]["const"] == tag).unwrap();
+        let reference = jsonschema::options().offline().build(branch).unwrap();
+        for value in [
+            json!({"type":tag}), json!({"type":tag,"extension":[1,2]}),
+            json!({"type":other}), json!({"type":[tag]}), json!([tag]), json!({}),
+        ] {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            assert_eq!(parse_envelope(&bytes, direction).is_ok(), reference.is_valid(&value));
+        }
+    }
+}
+
+#[test]
+fn indexed_session_envelopes_preserve_structural_errors() {
+    let schema: Value = serde_json::from_str(WS_OUTBOUND_SCHEMA).unwrap();
+    let wrapper = schema["oneOf"].as_array().unwrap().iter()
+        .find(|branch| branch["properties"]["type"]["const"] == "session").unwrap();
+    let reference = jsonschema::options().should_validate_formats(true)
+        .should_ignore_unknown_formats(true).offline().build(wrapper).unwrap();
+    for message in [
+        json!(null),
+        json!({"type":"not_a_message"}),
+        json!({"type":"terminal_stream_exit","payload":{"terminalId":"t","exitCode":"invalid"}}),
+    ] {
+        let envelope = json!({"type":"session","message":message});
+        let error = reference.validate(&envelope).unwrap_err();
+        assert_eq!(
+            parse_envelope(&serde_json::to_vec(&envelope).unwrap(), Direction::Outbound).unwrap_err(),
+            paseo_protocol::ProtocolError::Schema(error.instance_path().to_string())
+        );
+    }
+}
+
+#[test]
 fn full_schema_catalog_retains_extensions_and_rejects_nested_errors() {
     assert!(message_types(Direction::Inbound).count() > 200);
     assert!(message_types(Direction::Outbound).count() > 200);

@@ -24,6 +24,9 @@ pub struct Opened {
     pub metadata: Metadata,
     pub kind: &'static str,
     pub mime: &'static str,
+    // A density-based binary guess and an otherwise valid UTF-8 prefix can both
+    // change with more bytes. Only an extension, NUL or invalid sequence is final.
+    conclusive_type: bool,
 }
 
 pub fn expand(path: &str, home: &Path) -> PathBuf {
@@ -251,37 +254,43 @@ fn binary_mime(ext: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn suspicious(bytes: &[u8]) -> bool {
-    bytes.contains(&0)
-        || bytes
-            .iter()
-            .filter(|&&b| (b < 32 && !matches!(b, 9 | 10 | 13)) || b == 127)
-            .count() as f64
-            > bytes.len() as f64 * 0.3
+// A NUL is conclusive. Other control bytes count only as a proportion of
+// the full file; count them in the same pass as the NUL check.
+fn control_count(bytes: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    for &b in bytes {
+        if b == 0 {
+            return None;
+        }
+        if (b < 32 && !matches!(b, 9 | 10 | 13)) || b == 127 {
+            count += 1;
+        }
+    }
+    Some(count)
 }
-fn classify(ext: &str, bytes: &[u8], prefix: bool) -> (&'static str, &'static str) {
+fn suspicious(bytes: &[u8]) -> bool {
+    control_count(bytes).is_none_or(|count| count as f64 > bytes.len() as f64 * 0.3)
+}
+fn text_mime(ext: &str) -> &'static str {
+    if ext == "json" { "application/json" } else { "text/plain" }
+}
+fn classify(ext: &str, bytes: &[u8], prefix: bool) -> (&'static str, &'static str, bool) {
     if let Some(mime) = image_mime(ext) {
-        return ("image", mime);
+        return ("image", mime, true);
     }
-    let utf8 = match std::str::from_utf8(bytes) {
-        Ok(_) => true,
-        Err(error) => prefix && error.error_len().is_none(),
+    if let Some(mime) = binary_mime(ext) {
+        return ("binary", mime, true);
+    }
+    let Some(controls) = control_count(bytes) else {
+        return ("binary", "application/octet-stream", true);
     };
-    if binary_mime(ext).is_some() || suspicious(bytes) || !utf8 {
-        (
-            "binary",
-            binary_mime(ext).unwrap_or("application/octet-stream"),
-        )
-    } else {
-        (
-            "text",
-            if ext == "json" {
-                "application/json"
-            } else {
-                "text/plain"
-            },
-        )
+    if std::str::from_utf8(bytes).is_err_and(|error| !prefix || error.error_len().is_some()) {
+        return ("binary", "application/octet-stream", true);
     }
+    if controls as f64 > bytes.len() as f64 * 0.3 {
+        return ("binary", "application/octet-stream", !prefix);
+    }
+    ("text", text_mime(ext), !prefix)
 }
 pub fn open(root: &str, path: &str, home: &Path) -> Result<Opened> {
     let scope = scoped(root, path, home)?;
@@ -291,13 +300,14 @@ pub fn open(root: &str, path: &str, home: &Path) -> Result<Opened> {
     let mut sample = [0u8; 8192];
     let count = file.read(&mut sample)?;
     file.rewind()?;
-    let (kind, mime) = classify(&extension(&scope.resolved), &sample[..count], true);
+    let (kind, mime, conclusive_type) = classify(&extension(&scope.resolved), &sample[..count], true);
     Ok(Opened {
         scope,
         file,
         metadata,
         kind,
         mime,
+        conclusive_type,
     })
 }
 pub fn version(root: &str, path: &str, home: &Path) -> Value {
@@ -379,20 +389,32 @@ pub fn read(
         ensure!(file.metadata.len() <= max, "File is too large to display");
     }
     let mut bytes = Vec::new();
-    let mut block = vec![0; CHUNK];
-    loop {
-        ensure!(!cancel.is_cancelled(), "File request cancelled");
-        let n = file.file.read(&mut block)?;
-        if n == 0 {
-            break;
+    ensure!(!cancel.is_cancelled(), "File request cancelled");
+    if !(file.conclusive_type && file.kind == "binary") {
+        let mut block = vec![0; CHUNK];
+        loop {
+            let n = file.file.read(&mut block)?;
+            ensure!(!cancel.is_cancelled(), "File request cancelled");
+            if n == 0 {
+                break;
+            }
+            if file.kind != "image" && memchr::memchr(0, &block[..n]).is_some() {
+                file.kind = "binary";
+                file.mime = "application/octet-stream";
+                file.conclusive_type = true;
+                break;
+            }
+            bytes.extend_from_slice(&block[..n]);
         }
-        bytes.extend_from_slice(&block[..n]);
+        if !file.conclusive_type {
+            (file.kind, file.mime, _) = classify(&extension(&file.scope.resolved), &bytes, false);
+        }
     }
     ensure!(
         revision(&file.file, &file.file.metadata()?)? == initial_revision,
         "File changed during transfer"
     );
-    let (kind, mime) = classify(&extension(&file.scope.resolved), &bytes, false);
+    let (kind, mime) = (file.kind, file.mime);
     let mut result = json!({"path":file.scope.relative,"kind":kind,"encoding":match kind {"image"=>"base64","binary"=>"none",_=>"utf-8"},"mimeType":mime,"size":file.metadata.len(),"modifiedAt":modified(&file.metadata)?,"revision":initial_revision});
     if kind == "image" {
         result["content"] = Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -401,7 +423,7 @@ pub fn read(
     }
     Ok(result)
 }
-/// Classify the full stream without allocating the whole file. UTF-8 tails span chunks.
+/// Inspect only as much of the stream as needed to classify it, then rewind.
 pub fn stream_open(
     root: &str,
     path: &str,
@@ -414,24 +436,37 @@ pub fn stream_open(
     if let Some(max) = max.filter(|m| *m > 0) {
         ensure!(file.metadata.len() <= max, "File is too large to display");
     }
-    let ext = extension(&file.scope.resolved);
-    if image_mime(&ext).is_none() && binary_mime(&ext).is_none() {
+    ensure!(!cancel.is_cancelled(), "File request cancelled");
+    if !file.conclusive_type {
         let mut block = vec![0; CHUNK + 4];
         let mut tail = 0;
         let mut total = 0u64;
         let mut controls = 0u64;
         let mut binary = false;
+        let control_budget = file.metadata.len() as f64 * 0.3;
         while total < file.metadata.len() {
             ensure!(!cancel.is_cancelled(), "File request cancelled");
             let length = (file.metadata.len() - total).min(CHUNK as u64) as usize;
             let n = file.file.read(&mut block[tail..tail + length])?;
             ensure!(n > 0, "File changed during transfer");
-            for &b in &block[tail..tail + n] {
-                if b == 0 {
+            let fresh = &block[tail..tail + n];
+            let remaining = file.metadata.len() - total;
+            if (controls + remaining) as f64 <= control_budget {
+                // Even an all-control suffix cannot cross the density limit.
+                // A NUL or malformed UTF-8 must still be detected through EOF.
+                if memchr::memchr(0, fresh).is_some() {
                     binary = true;
+                    break;
                 }
-                if (b < 32 && !matches!(b, 9 | 10 | 13)) || b == 127 {
-                    controls += 1;
+            } else {
+                let Some(count) = control_count(fresh) else {
+                    binary = true;
+                    break;
+                };
+                controls += count as u64;
+                if controls as f64 > control_budget {
+                    binary = true;
+                    break;
                 }
             }
             total += n as u64;
@@ -441,7 +476,7 @@ pub fn stream_open(
                 Err(e) => {
                     if e.error_len().is_some() {
                         binary = true;
-                        tail = 0;
+                        break;
                     } else {
                         tail = used - e.valid_up_to();
                         block.copy_within(e.valid_up_to()..used, 0);
@@ -453,10 +488,8 @@ pub fn stream_open(
         file.kind = if binary { "binary" } else { "text" };
         file.mime = if binary {
             "application/octet-stream"
-        } else if ext == "json" {
-            "application/json"
         } else {
-            "text/plain"
+            text_mime(&extension(&file.scope.resolved))
         };
         file.file.seek(SeekFrom::Start(0))?;
     }
@@ -1380,6 +1413,75 @@ mod tests {
         assert!(external.join("new.txt").exists());
         assert!(workspace.is_dir());
     }
+    #[test]
+    #[ignore = "file explorer classification timing; excludes network transfer"]
+    fn perf_file_explorer_preflight() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let cwd = home.to_str().unwrap();
+        let cancel = CancellationToken::new();
+        let mut bytes = vec![b'x'; 4 * 1024 * 1024];
+        fs::write(home.join("source"), &bytes).unwrap();
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        fs::write(home.join("catalog"), &bytes).unwrap();
+        for _ in 0..5 {
+            for (path, kind) in [("catalog", "binary"), ("source", "text")] {
+                let start = std::time::Instant::now();
+                let mut opened = stream_open(cwd, path, home, None, &cancel).unwrap();
+                eprintln!("explorer 4 MiB {kind} preflight: {:?}", start.elapsed());
+                assert_eq!(opened.kind, kind);
+                assert_eq!(opened.file.stream_position().unwrap(), 0);
+                assert_eq!(opened.metadata.len(), bytes.len() as u64);
+            }
+            let start = std::time::Instant::now();
+            let info = read(cwd, "catalog", home, None, &cancel).unwrap();
+            eprintln!("explorer 4 MiB binary metadata response: {:?}", start.elapsed());
+            assert_eq!(info["encoding"], "none");
+            assert_eq!(info["size"], bytes.len());
+            assert!(info.get("content").is_none());
+        }
+    }
+
+    #[test]
+    fn explorer_binary_proofs_do_not_hide_text_images_or_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.to_str().unwrap();
+        let cancel = CancellationToken::new();
+        let mut diluted = vec![1; 8192];
+        diluted.extend_from_slice(&vec![b'a'; 32768]);
+        let mut boundary = vec![b'a'; 8191];
+        boundary.extend_from_slice("문서".as_bytes());
+        for (name, bytes, kind, mime) in [
+            ("controls", diluted.as_slice(), "text", "text/plain"),
+            ("utf8", boundary.as_slice(), "text", "text/plain"),
+            ("text.json", b"{}".as_slice(), "text", "application/json"),
+            ("threshold", b"\x01\x02\x03abcdefg".as_slice(), "text", "text/plain"),
+            ("above", b"\x01\x02\x03\x04abcdef".as_slice(), "binary", "application/octet-stream"),
+            ("image.png", b"\0\xff".as_slice(), "image", "image/png"),
+            ("archive.zip", b"ascii".as_slice(), "binary", "application/zip"),
+            ("invalid", b"a\xff".as_slice(), "binary", "application/octet-stream"),
+            ("cut", b"a\xe3".as_slice(), "binary", "application/octet-stream"),
+        ] {
+            fs::write(root.join(name), bytes).unwrap();
+            let inline = read(cwd, name, root, None, &cancel).unwrap();
+            let opened = stream_open(cwd, name, root, None, &cancel).unwrap();
+            assert_eq!((opened.kind, opened.mime), (kind, mime), "{name}");
+            assert_eq!(inline["kind"], kind);
+            assert_eq!(inline["mimeType"], mime);
+            match kind {
+                "text" => assert_eq!(inline["content"], std::str::from_utf8(bytes).unwrap()),
+                "image" => assert_eq!(inline["content"], "AP8="),
+                _ => assert!(inline.get("content").is_none()),
+            }
+        }
+        assert!(read(cwd, "archive.zip", root, Some(1), &cancel).is_err());
+        assert!(stream_open(cwd, "archive.zip", root, Some(1), &cancel).is_err());
+        cancel.cancel();
+        assert!(read(cwd, "invalid", root, None, &cancel).is_err());
+        assert!(stream_open(cwd, "invalid", root, None, &cancel).is_err());
+    }
+
     #[test]
     fn classification_checks_beyond_sample_and_utf8_chunk_boundaries() {
         let dir = tempfile::tempdir().unwrap();

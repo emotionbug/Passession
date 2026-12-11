@@ -286,6 +286,7 @@ impl Updater {
         let inventory_path = directory.join("inventory.json");
         write_private(&inventory_path, &release.bytes).await?;
         let mut target_components = selection.active.clone();
+        let current_app = &selection.active[&ComponentId::App];
         let mut staged = BTreeMap::new();
         let mut archives = BTreeMap::<String, PathBuf>::new();
         let mut expanded = BTreeMap::<String, PathBuf>::new();
@@ -296,22 +297,7 @@ impl Updater {
                 path.clone()
             } else {
                 let path = directory.join(format!("{digest}.{}", component.artifact.format));
-                let cached = store.directory.join("archives").join(digest);
-                if cached.try_exists()? {
-                    store
-                        .image(&InstalledRef {
-                            component: component.clone(),
-                            root: format!("objects/{digest}"),
-                        })
-                        .map_err(convert)?;
-                    copy_private(&cached, &path, false).await?;
-                } else {
-                    self.download(&component.artifact.url, &path, component.artifact.size)
-                        .await?;
-                }
-                if component_store::sha256_file(&path).map_err(convert)? != *digest {
-                    return Err(error("Downloaded component archive digest differs"));
-                }
+                self.stage_archive(&store, component, &path).await?;
                 archives.insert(digest.clone(), path.clone());
                 path
             };
@@ -331,7 +317,7 @@ impl Updater {
                 expanded.insert(digest.clone(), root.clone());
                 root
             };
-            self.validate_staged(&store, component, &root, &archive, directory)
+            self.validate_staged(&store, current_app, component, &root, &archive, directory)
                 .await?;
             target_components.insert(
                 *id,
@@ -346,9 +332,42 @@ impl Updater {
             json!({"schemaVersion":2,"mode":"componentTransaction","operationId":operation,"operationDirectory":directory,"storeDirectory":store.directory,"baseRoot":store.base_root,"installationId":store.installation_id,"target":store.target,"inventoryPath":inventory_path,"manifestSha512":format!("{:x}",release.manifest_sha512),"currentGeneration":selection.generation,"current":selection.active,"targetComponents":target_components,"staged":staged,"restartGroup":plan.restart_group,"currentExecutable":component_store::canonical_path(std::env::current_exe()?).map_err(convert)?,"parentProcess":component_store::process_identity(std::process::id()).map_err(convert)?}),
         )
     }
+    async fn stage_archive(
+        &self,
+        store: &Store,
+        component: &ComponentRef,
+        path: &Path,
+    ) -> Result<(), PlatformError> {
+        let digest = &component.artifact.sha256;
+        let object = store.directory.join("objects").join(digest);
+        // Archives and receipts can be written before the object is published.
+        match tokio::fs::symlink_metadata(&object).await {
+            Ok(_) => {
+                store
+                    .image(&InstalledRef {
+                        component: component.clone(),
+                        root: format!("objects/{digest}"),
+                    })
+                    .map_err(convert)?;
+                let cached = store.directory.join("archives").join(digest);
+                copy_private(&cached, path, false).await?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.download(&component.artifact.url, path, component.artifact.size)
+                    .await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if component_store::sha256_file(path).map_err(convert)? != *digest {
+            return Err(error("Downloaded component archive digest differs"));
+        }
+        Ok(())
+    }
+
     async fn validate_staged(
         &self,
         store: &Store,
+        current_app: &InstalledRef,
         component: &ComponentRef,
         root: &Path,
         archive: &Path,
@@ -367,14 +386,8 @@ impl Updater {
         if component.identity.abi_version != component.id.initial_abi_version() {
             return Err(error("Unsupported component ABI"));
         }
-        validate_publisher(
-            &store
-                .image(&store.selected().map_err(convert)?[&ComponentId::App])
-                .map_err(convert)?,
-            &image,
-            component.id,
-        )
-        .await?;
+        let current_image = store.image(current_app).map_err(convert)?;
+        validate_publisher(&current_image, &image, component.id).await?;
         match component.id {
             ComponentId::Daemon => return Err(error("Daemon activation is not an app update.")),
             ComponentId::UpdateHelper => {
@@ -483,7 +496,6 @@ impl Updater {
             return Ok(Arc::new(release));
         }
 
-        let direct = published.is_none();
         let published = match published {
             Some(published) => published,
             None => self.release_by_tag(&tag).await?,
@@ -492,8 +504,7 @@ impl Updater {
         {
             return Err(error("GitHub release does not match the selected collection").into());
         }
-        self.authenticate(&release, &published, &name, direct)
-            .await?;
+        self.authenticate(&release, &published, &name).await?;
         self.verify_origins(&release, &name).await?;
 
         if let Some(path) = &path {
@@ -538,7 +549,7 @@ impl Updater {
     ) -> DiscoveryResult<(Release, Value)> {
         let mut newest: Option<(Release, Value)> = None;
         for page in 1..=10 {
-            let Value::Array(releases) = self
+            let Value::Array(mut releases) = self
                 .json(&format!(
                     "https://api.github.com/repos/{REPOSITORY}/releases?per_page=100&page={page}"
                 ))
@@ -547,26 +558,18 @@ impl Updater {
                 return Err(error("GitHub release list is invalid").into());
             };
             let page_complete = releases.len() < 100;
+            components::rank_release_page(
+                &mut releases,
+                channel,
+                name,
+                newest.as_ref().map(|(r, _)| r.inventory.version.as_str()),
+            )
+            .map_err(convert)?;
             for candidate in releases {
-                if candidate["draft"] == true
-                    || channel == "stable" && candidate["prerelease"] == true
-                {
-                    continue;
-                }
-                if !candidate["assets"]
-                    .as_array()
-                    .is_some_and(|assets| assets.iter().any(|a| a["name"] == name))
-                {
-                    continue;
-                }
                 let release = self.read_inventory(&candidate, channel, name).await?;
-                if release.has_app_target(target)
-                    && newest.as_ref().is_none_or(|best| {
-                        version_key(&release.inventory.version)
-                            > version_key(&best.0.inventory.version)
-                    })
-                {
+                if release.has_app_target(target) {
                     newest = Some((release, candidate));
+                    break;
                 }
             }
             if page_complete {
@@ -597,7 +600,8 @@ impl Updater {
     ) -> DiscoveryResult<Release> {
         let tag = release_tag(release)?;
         let metadata_asset = trusted_asset(trusted_release_assets(release)?, name)?;
-        let inventory = Release::parse(self.metadata(asset_url(metadata_asset)?).await?, channel)?;
+        let bytes = self.metadata(asset_url(metadata_asset, tag, name)?).await?;
+        let inventory = Release::parse(bytes, channel)?;
         inventory.require_tag(tag)?;
         Ok(inventory)
     }
@@ -634,7 +638,7 @@ impl Updater {
             let origin = self
                 .read_inventory(&published, &release.inventory.channel, name)
                 .await?;
-            self.authenticate(&origin, &published, name, false).await?;
+            self.authenticate(&origin, &published, name).await?;
             origins.insert(origin_tag.to_owned(), origin.inventory);
         }
         components::validate_inventory_provenance(&release.inventory, &origins, REPOSITORY)
@@ -647,7 +651,6 @@ impl Updater {
         candidate: &Release,
         release: &Value,
         name: &str,
-        direct: bool,
     ) -> DiscoveryResult<()> {
         let Release {
             inventory, bytes, ..
@@ -657,17 +660,13 @@ impl Updater {
         candidate.require_tag(tag)?;
         let assets = trusted_release_assets(release)?;
         let asset = |name: &str| trusted_asset(assets, name);
-        let metadata_url = asset_url(asset(name)?)?;
-        if release["target_commitish"] != inventory.source_sha
-            || direct
-                && release_asset_tag(&Url::parse(metadata_url).map_err(convert)?, name)? != tag
-        {
-            return Err(error("Collection release source/tag binding differs").into());
+        let metadata_url = |name: &str| asset_url(asset(name)?, tag, name);
+        metadata_url(name)?;
+        if release["target_commitish"] != inventory.source_sha {
+            return Err(error("Collection release source differs").into());
         }
         let provenance = self
-            .json(asset_url(asset(&format!(
-                "provenance-components-{channel}.json"
-            ))?)?)
+            .json(metadata_url(&format!("provenance-components-{channel}.json"))?)
             .await?;
         if provenance["schemaVersion"] != 2
             || provenance["workflow"] != ".github/workflows/desktop-release.yml"
@@ -711,7 +710,7 @@ impl Updater {
                 .get(target)
                 .ok_or_else(|| error("Provenance target absent from inventory"))?;
             let target_bytes = self
-                .metadata(asset_url(asset(&format!("provenance-{target}.json"))?)?)
+                .metadata(metadata_url(&format!("provenance-{target}.json"))?)
                 .await?;
             if digest.as_str() != Some(format!("{:x}", Sha256::digest(&target_bytes)).as_str()) {
                 return Err(error("Target provenance digest mismatch").into());
@@ -817,6 +816,7 @@ impl Updater {
         let mut tag = None;
         for hop in 0..=5 {
             if url.scheme() != "https"
+                || url.port_or_known_default() != Some(443)
                 || !url.username().is_empty()
                 || url.password().is_some()
                 || !matches!(
@@ -836,12 +836,12 @@ impl Updater {
                 && url.host_str() == Some("github.com")
             {
                 let redirected_tag = release_asset_tag(&url, name)?;
-                if tag.as_ref().is_some_and(|tag| tag != &redirected_tag) {
+                if tag.as_deref().is_some_and(|tag| tag != redirected_tag.as_ref()) {
                     return Err(
                         error("Latest release redirects disagree on the collection tag").into(),
                     );
                 }
-                tag = Some(redirected_tag);
+                tag = Some(redirected_tag.into_owned());
             }
             #[cfg(test)]
             let request_url = self
@@ -1022,7 +1022,7 @@ fn trusted_asset<'a>(assets: &'a [Value], name: &str) -> Result<&'a Value, Platf
     ))
 }
 
-fn release_asset_tag(url: &Url, name: &str) -> Result<String, PlatformError> {
+fn release_asset_tag<'a>(url: &'a Url, name: &str) -> Result<std::borrow::Cow<'a, str>, PlatformError> {
     let tag = url
         .path()
         .strip_prefix('/')
@@ -1033,55 +1033,24 @@ fn release_asset_tag(url: &Url, name: &str) -> Result<String, PlatformError> {
         .map(|(tag, _)| tag)
         .filter(|_| url.query().is_none() && url.fragment().is_none())
         .ok_or_else(|| error("Release asset URL does not match the selected inventory"))?;
-    Ok(percent_encoding::percent_decode_str(tag)
-        .decode_utf8()
-        .map_err(convert)?
-        .into_owned())
+    percent_encoding::percent_decode_str(tag).decode_utf8().map_err(convert)
 }
 
-fn asset_url(asset: &Value) -> Result<&str, PlatformError> {
+fn asset_url<'a>(asset: &'a Value, tag: &str, name: &str) -> Result<&'a str, PlatformError> {
     let raw = asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| error("Missing asset URL"))?;
     let url = url::Url::parse(raw).map_err(convert)?;
     if url.scheme() != "https"
         || url.host_str() != Some("github.com")
-        || !url
-            .path()
-            .starts_with(&format!("/{REPOSITORY}/releases/download/"))
+        || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
+        || release_asset_tag(&url, name)? != tag
     {
         return Err(error("Asset URL is outside configured release repository"));
     }
     Ok(raw)
-}
-// Shared validation already establishes strict SemVer. Compare numeric release
-// core, then prerelease precedence; collection source is not a component version.
-fn version_key(value: &str) -> (u64, u64, u64, bool, Vec<VersionPart>) {
-    let core = value.split('+').next().unwrap_or(value);
-    let (numbers, pre) = core.split_once('-').unwrap_or((core, ""));
-    let mut n = numbers.split('.').map(|n| n.parse().unwrap_or(0));
-    (
-        n.next().unwrap_or(0),
-        n.next().unwrap_or(0),
-        n.next().unwrap_or(0),
-        pre.is_empty(),
-        pre.split('.')
-            .map(|s| {
-                s.parse::<u64>()
-                    .map(VersionPart::Number)
-                    .unwrap_or_else(|_| VersionPart::Text(s.into()))
-            })
-            .collect(),
-    )
-}
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum VersionPart {
-    Number(u64),
-    Text(String),
 }
 async fn write_private(path: &Path, bytes: &[u8]) -> Result<(), PlatformError> {
     let mut file = app_update::create_private_file(path, false).await?;
@@ -1460,6 +1429,116 @@ mod tests {
             .count()
     }
 
+    #[tokio::test]
+    async fn component_archive_staging_uses_only_published_cache_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = component_store::canonical_path(temporary.path()).unwrap();
+        let store = Store {
+            directory: root.join("store"),
+            base_root: root.clone(),
+            installation_id: "fixture".into(),
+            target: TARGET.into(),
+        };
+        let [objects, archives, receipts] =
+            ["objects", "archives", "receipts"].map(|name| store.directory.join(name));
+        let operation = root.join("operation");
+        for directory in [&store.directory, &objects, &archives, &receipts, &operation] {
+            app_update::private_dir(directory).await.unwrap();
+        }
+
+        let mut component: ComponentRef = serde_json::from_value(
+            inventory("2.0.0", "stable", true)["targets"][TARGET]["components"]["app"].clone(),
+        )
+        .unwrap();
+        let bytes = b"release-pinned archive";
+        let image = b"component image";
+        component.artifact.sha256 = format!("{:x}", Sha256::digest(bytes));
+        component.artifact.size = bytes.len() as u64;
+        component.executable_sha256 = format!("{:x}", Sha256::digest(image));
+        let digest = &component.artifact.sha256;
+        let asset = Url::parse(&component.artifact.url).unwrap();
+        let site = TestSite::start().await;
+        site.reply(asset.path(), "200 OK", String::new(), bytes.to_vec());
+        let updater = site.updater(&root);
+
+        let fresh = operation.join("fresh");
+        updater
+            .stage_archive(&store, &component, &fresh)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(fresh).unwrap(), bytes);
+        assert_eq!(site.take_requests(), vec![asset.path()]);
+
+        let cached = archives.join(digest);
+        write_private(&cached, bytes).await.unwrap();
+        let mut tree = Sha512::new();
+        tree.update(format!("f 3:app 0 {}\n", image.len()));
+        tree.update(image);
+        tree.update(b"\n");
+        let receipt = json!({
+            "schemaVersion": 1, "components": {"app": component}, "packages": [],
+            "treeSha512": format!("{:x}", tree.finalize()),
+        });
+        write_private(
+            &receipts.join(format!("{digest}.json")),
+            &serde_json::to_vec(&receipt).unwrap(),
+        )
+        .await
+        .unwrap();
+        let orphan = operation.join("orphan");
+        updater
+            .stage_archive(&store, &component, &orphan)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(orphan).unwrap(), bytes);
+        assert_eq!(site.take_requests(), vec![asset.path()]);
+
+        let object = objects.join(digest);
+        app_update::private_dir(&object).await.unwrap();
+        write_private(&object.join(&component.executable), image)
+            .await
+            .unwrap();
+        let reused = operation.join("reused");
+        updater
+            .stage_archive(&store, &component, &reused)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(reused).unwrap(), bytes);
+        assert!(site.take_requests().is_empty());
+
+        let invalid = operation.join("invalid");
+        std::fs::write(&cached, b"corrupt retained archive").unwrap();
+        assert!(
+            updater
+                .stage_archive(&store, &component, &invalid)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(cached).unwrap();
+        assert!(
+            updater
+                .stage_archive(&store, &component, &invalid)
+                .await
+                .is_err()
+        );
+        assert!(!invalid.exists());
+        assert!(site.take_requests().is_empty());
+
+        #[cfg(unix)]
+        {
+            std::fs::rename(&object, root.join("unpublished")).unwrap();
+            std::os::unix::fs::symlink("missing", &object).unwrap();
+            assert!(
+                updater
+                    .stage_archive(&store, &component, &invalid)
+                    .await
+                    .is_err()
+            );
+            assert!(!invalid.exists());
+            assert!(site.take_requests().is_empty());
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_update_staging_creates_private_files_without_clobbering() {
@@ -1610,6 +1689,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unordered_release_history_selects_highest_supported_version() {
+        let site = TestSite::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let updater = site.updater(root.path());
+        let mut versions: Vec<_> = (1..=250).collect();
+        versions.swap(248, 37);
+        versions.swap(249, 137);
+        for (index, page) in versions.chunks(100).enumerate() {
+            let releases: Vec<_> = page
+                .iter()
+                .map(|v| site.publish(&inventory(&format!("1.0.0-beta.{v}"), "beta", true)))
+                .collect();
+            site.json_reply(
+                &format!("/repos/{REPOSITORY}/releases?per_page=100&page={}", index + 1),
+                &json!(releases),
+            );
+        }
+
+        let start = std::time::Instant::now();
+        let release = updater.discover("beta", TARGET).await.unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(release.inventory.version, "1.0.0-beta.250");
+        let requests = site.take_requests();
+        let inventories = requests
+            .iter()
+            .filter(|p| p.ends_with("/components-beta.json"))
+            .count();
+        eprintln!(
+            "cold beta history: {inventories} inventories, {} HTTP requests, {elapsed:?}",
+            requests.len()
+        );
+        assert_eq!(inventories, 2);
+    }
+
+    #[tokio::test]
+    async fn list_discovery_rejects_misbound_newest_even_without_an_app_target() {
+        let site = TestSite::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let updater = site.updater(root.path());
+        let older = site.publish(&inventory("1.0.0-beta.1", "beta", true));
+        let mut newest = site.publish(&inventory("2.0.0-beta.1", "beta", false));
+        newest["assets"][0]["browser_download_url"] =
+            older["assets"][0]["browser_download_url"].clone();
+        site.json_reply(&list_path(), &json!([older, newest]));
+
+        assert!(matches!(updater.discover("beta", TARGET).await, Err(DiscoveryError::Platform(_))));
+        assert_eq!(site.take_requests(), [list_path()]);
+    }
+
+    #[tokio::test]
     async fn discovery_rejects_latest_redirect_tag_mismatch_before_rest() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
@@ -1664,19 +1793,17 @@ mod tests {
     }
 
     #[test]
-    fn collection_semver_order() {
-        assert!(version_key("1.2.3") > version_key("1.2.3-beta.2"));
-        assert!(version_key("1.2.3-beta.10") > version_key("1.2.3-beta.2"));
-        assert!(version_key("2.0.0") > version_key("1.99.99"));
-    }
-    #[test]
     fn reject_asset_credentials_and_wrong_repository() {
         for url in [
             "http://github.com/emotionbug/Passession/releases/download/v1/a",
             "https://evil.test/emotionbug/Passession/releases/download/v1/a",
+            "https://github.com:8443/emotionbug/Passession/releases/download/v1/a",
+            "https://user@github.com/emotionbug/Passession/releases/download/v1/a",
+            "https://github.com/emotionbug/Passession/releases/download/v2/a",
+            "https://github.com/emotionbug/Passession/releases/download/v1/b",
             "https://github.com/emotionbug/Passession/releases/download/v1/a?token=secret",
         ] {
-            assert!(asset_url(&json!({"browser_download_url":url})).is_err());
+            assert!(asset_url(&json!({"browser_download_url":url}), "v1", "a").is_err());
         }
     }
 }

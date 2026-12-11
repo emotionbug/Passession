@@ -34,13 +34,14 @@ flush. A failed commit restores the in-memory projection of the whole flush and 
 full provider replay replaces the checkpoint in one transaction. The checkpoint never replaces
 provider history as the transcript authority.
 
-Saved-page selection uses a SQLite expression index for sequence metadata, avoiding
-source-row JSON extraction across the whole history on each indexed page. Selected
-rows are still decoded and validated. A new checkpoint is created with its current tables,
-indexes and revision triggers. Old checkpoints are not upgraded: a writable open discards a
-checkpoint that lacks any of them (with its `-wal`/`-shm` files) and creates an empty current one,
-which provider replay refills; read-only readers treat such a file as absent. A checkpoint with an
-unsupported version or another agent's metadata is an error and is not deleted.
+Saved-page selection uses a SQLite expression index for sequence metadata. A bounded
+`before` read from an indexed, read-only checkpoint fetches only the selected row bodies
+in display order. It still rejects invalid stored page metadata, including metadata
+outside the requested page. A current checkpoint without the optional page indexes
+can add them without rewriting history; a locked or read-only checkpoint falls back
+to the metadata scan. A writable open discards a checkpoint with an obsolete base
+schema (with its `-wal`/`-shm` files); provider replay refills its replacement.
+An unsupported version or another agent's metadata is an error and is not deleted.
 
 A loaded agent keeps only a recent tail of its projection in memory: at most 256 rows and 4 MiB
 of stored row JSON, always including the newest row. Older pages, search, prompts, replay

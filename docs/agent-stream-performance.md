@@ -48,8 +48,10 @@ duplicating emitted text. A terminal body contradicting published bytes, block
 types or order uses [message-scoped authoritative repair](timeline-sync.md#omp-authoritative-message-repair),
 not an appended second final message or a text-based merge.
 Trailing thinking whitespace stays unpublished until it becomes internal text or
-an explicit end/terminal body confirms it. An end event without a body closes the
-block but does not assert empty content; an explicit empty body is authoritative.
+an explicit end/terminal body confirms it. Each block tracks its last non-whitespace
+byte boundary; later deltas do not rescan the buffered separators. An end event
+without a body closes the block but does not assert empty content; an explicit empty
+body is authoritative.
 This changes provider payload handling, not batching, settling or polling policy.
 
 Model-facing activity/status detail reads reuse pure JSON encodings in a cache

@@ -99,6 +99,11 @@ func init() {
 			if (os.Getenv("PASEO_COMPONENT_HEALTH") == "wrong" || os.Getenv("PASEO_COMPONENT_HEALTH") == "refuse") && status.Phase == "checking" {
 				actual["app"] = componentFixtureIdentity("app", "9.0.0")
 			}
+			if status.Phase == "checking" && os.Getenv("PASEO_COMPONENT_HEALTH") == "changed-inventory" {
+				if err = os.WriteFile(r.InventoryPath, []byte("{}"), 0600); err != nil {
+					os.Exit(91)
+				}
+			}
 			h := componentHealth{2, operationID, nonce, actual, me.identity}
 			if err = atomicJSON(filepath.Join(directory, name), h); err != nil {
 				os.Exit(88)
@@ -624,6 +629,110 @@ func TestComponentNoChangeDoesNotCreateSelectionOrObjects(t *testing.T) {
 		t.Fatal("no-change stopped processes")
 	}
 }
+
+func TestPinnedComponentInventoryBoundsAndStrictJSON(t *testing.T) {
+	path := filepath.Join(canonicalTemp(t), "inventory.json")
+	if err := atomicJSON(path, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	r := componentRequest{InventoryPath: path}
+	setDigest := func() {
+		t.Helper()
+		var err error
+		if r.ManifestSHA512, err = digest(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDigest()
+	mustWrite(t, path, []byte(`{"schemaVersion":`), 0600)
+	if _, err := validatePinnedInventory(r); !errors.Is(err, errComponentInventoryDigest) {
+		t.Fatalf("changed inventory was not rejected before decoding: %v", err)
+	}
+	if err := os.Truncate(path, componentInventoryLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validatePinnedInventory(r); !errors.Is(err, errComponentInventoryLimit) {
+		t.Fatalf("oversized inventory was not rejected before digest comparison: %v", err)
+	}
+	atLimit := bytes.Repeat([]byte{' '}, componentInventoryLimit)
+	copy(atLimit, "{}")
+	mustWrite(t, path, atLimit, 0600)
+	setDigest()
+	if _, err := readPinnedComponentInventory(r); err != nil {
+		t.Fatalf("inventory at the size limit was rejected: %v", err)
+	}
+	for _, raw := range []string{`{"unknown":1}`, `{"schemaVersion":1,"schemaVersion":1}`, `{} {}`} {
+		mustWrite(t, path, []byte(raw), 0600)
+		setDigest()
+		if _, err := readPinnedComponentInventory(r); err == nil || errors.Is(err, errComponentInventoryDigest) {
+			t.Fatalf("matching digest bypassed strict JSON for %q: %v", raw, err)
+		}
+	}
+}
+
+func TestPinnedComponentInventoryChannel(t *testing.T) {
+	r := componentRequest{Target: "linux-x64", InventoryPath: filepath.Join(canonicalTemp(t), "inventory.json")}
+	target := componentTarget{Components: make(map[string]componentRef)}
+	for _, id := range componentIDs {
+		target.Components[id] = componentRef{
+			ID: id, Target: r.Target, Identity: componentFixtureIdentity(id, "1.0.0"),
+			Artifact: componentArtifact{
+				URL: "https://github.com/paseo/fixtures/releases/download/v1.0.0/" + id + ".zip",
+				SHA256: strings.Repeat("a", 64), Size: 1, Format: "zip", OriginTag: "v1.0.0",
+			},
+			Executable: id, ExecutableSHA256: strings.Repeat("b", 64),
+		}
+	}
+	inventory := componentInventory{SchemaVersion: 1, SourceSHA: strings.Repeat("a", 40), Targets: map[string]componentTarget{r.Target: target}}
+	for _, tc := range []struct {
+		version, channel string
+		valid            bool
+	}{
+		{"2.0.0", "stable", true},
+		{"2.0.0", "beta", false},
+		{"2.0.0+build-with-dash", "stable", true},
+		{"2.0.0+build-with-dash", "beta", false},
+		{"2.0.0-rc.1+build-with-dash", "beta", true},
+		{"2.0.0-rc.1", "stable", false},
+		{"2.0.0-rc.1", "canary", false},
+	} {
+		t.Run(tc.version+"/"+tc.channel, func(t *testing.T) {
+			inventory.Version, inventory.Channel = tc.version, tc.channel
+			if err := atomicJSON(r.InventoryPath, inventory); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			r.ManifestSHA512, err = digest(r.InventoryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = validatePinnedInventory(r); (err == nil) != tc.valid {
+				t.Fatalf("valid channel = %t, got %v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestComponentChangedInventoryRollsBackHealthyTrial(t *testing.T) {
+	o := componentFixture(t, "app")
+	t.Setenv("PASEO_COMPONENT_HEALTH", "changed-inventory")
+	prepareComponentFixture(t, o)
+	handoffComponentFixture(t, o)
+	if err := o.activateAndCheck(); err != nil {
+		t.Fatal(err)
+	}
+	if o.journal.Status.Phase != "rolledBack" || o.journal.Status.RecoveryRequired {
+		t.Fatalf("healthy trial with changed inventory did not roll back: %+v", o.journal.Status)
+	}
+	var trialHealth componentHealth
+	if _, err := readJSON(filepath.Join(o.request.OperationDirectory, "health.json"), &trialHealth); err != nil {
+		t.Fatal("trial did not report health before rollback", err)
+	}
+	if selection, err := o.readSelection(); err != nil || !reflect.DeepEqual(selection, o.journal.Original) {
+		t.Fatal("rollback did not restore the original selection", err)
+	}
+}
+
 func TestComponentRejectsABIMismatchCorruptionAndWrongRestartBeforeStop(t *testing.T) {
 	for _, kind := range []string{"abi", "archive", "restart", "inventory", "reuse"} {
 		t.Run(kind, func(t *testing.T) {
@@ -747,9 +856,233 @@ func TestComponentTailnetAndHelperChangesUseGUIRestart(t *testing.T) {
 	}
 }
 
+func TestComponentRetainedArchiveRepairAndReuse(t *testing.T) {
+	root := filepath.Join(canonicalTemp(t), "private")
+	if err := mkdirPrivate(root); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(root, "staged")
+	if err := atomicJSON(staged, "verified archive bytes"); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := componentFileHash(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := componentArtifact{SHA256: hash, Size: uint64(st.Size())}
+	for _, tc := range []struct{ name, retained string }{
+		{"missing", ""},
+		{"partial", "old"},
+		{"wrong-digest", strings.Repeat("x", int(st.Size()))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := filepath.Join(root, tc.name)
+			if err := mkdirOwned(directory); err != nil {
+				t.Fatal(err)
+			}
+			retained := filepath.Join(directory, hash)
+			if tc.retained != "" {
+				legacy := filepath.Join(directory, "legacy-source")
+				mustWrite(t, legacy, []byte(tc.retained), 0600)
+				if err := copyFile(legacy, retained, 0400); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(legacy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := retainComponentArchive(staged, retained, artifact); err != nil {
+				t.Fatal(err)
+			}
+			if err := privatePath(retained, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyComponentArchive(retained, artifact); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(retained)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if before.Mode().Perm()&0222 != 0 {
+				t.Fatalf("retained archive mode is writable: %v", before.Mode())
+			}
+			if err := retainComponentArchive(staged, retained, artifact); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(retained)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+				t.Fatal("complete retained archive was rewritten")
+			}
+			if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected archive staging leftovers: %v, %v", entries, err)
+			}
+		})
+	}
+	t.Run("copy-validation-failure", func(t *testing.T) {
+		directory := filepath.Join(root, "failed")
+		if err := mkdirOwned(directory); err != nil {
+			t.Fatal(err)
+		}
+		retained, changed := filepath.Join(directory, hash), filepath.Join(root, "changed")
+		mustWrite(t, changed, []byte(strings.Repeat("x", int(st.Size()))), 0600)
+		if err := copyFile(changed, retained, 0400); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(retained)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := retainComponentArchive(changed, retained, artifact); !errors.Is(err, errComponentArchiveDigest) {
+			t.Fatalf("copy changed after staged validation: %v", err)
+		}
+		after, err := os.Stat(retained)
+		if err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+			t.Fatalf("failed copy changed the retained archive: %v, %v", after, err)
+		}
+		if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
+			t.Fatalf("failed copy left a staging file: %v, %v", entries, err)
+		}
+	})
+}
+
+func TestComponentStageUsesPinnedPackageReceipts(t *testing.T) {
+	o := componentFixture(t, "app", "update-helper")
+	r := &o.request
+	inventory, err := readPinnedComponentInventory(*r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := inventory.Targets[r.Target]
+	for _, id := range []string{"app", "update-helper"} {
+		component := target.Components[id]
+		target.Packages = append(target.Packages, componentPackage{
+			Target: r.Target, Version: inventory.Version, SourceSHA: inventory.SourceSHA,
+			Artifact: component.Artifact, Components: map[string]componentIdentity{id: component.Identity},
+		})
+	}
+	inventory.Targets[r.Target] = target
+	if err = atomicJSON(r.InventoryPath, inventory); err != nil {
+		t.Fatal(err)
+	}
+	if r.ManifestSHA512, err = digest(r.InventoryPath); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := validatePinnedInventory(*r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second, well-formed inventory must not supply package metadata after
+	// the request's snapshot was authenticated.
+	expected := target.Packages
+	target.Packages = []componentPackage{}
+	inventory.Targets[r.Target] = target
+	if err = atomicJSON(r.InventoryPath, inventory); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.stageObjects(pinned.Packages); err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range expected {
+		var receipt componentReceipt
+		path := storeObjectPaths(*r, pkg.Artifact.SHA256)[2]
+		if _, err = readJSON(path, &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(receipt.Packages, []componentPackage{pkg}) {
+			t.Fatalf("receipt %s does not contain its pinned package: %+v", path, receipt.Packages)
+		}
+	}
+}
+
+func TestComponentStageRepairsOnlyUnpublishedPrivateArchive(t *testing.T) {
+	o := componentFixture(t, "update-helper")
+	target, err := validatePinnedInventory(o.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages := target.Packages
+	c := o.request.TargetComponents["update-helper"]
+	paths := storeObjectPaths(o.request, c.Component.Artifact.SHA256)
+	retained := paths[1]
+	mustMkdir(t, filepath.Dir(retained))
+	original := o.request.Staged["update-helper"]
+	partial := filepath.Join(o.request.OperationDirectory, "partial.zip")
+	mustWrite(t, partial, []byte("partial"), 0400)
+
+	if err := os.Symlink(partial, retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.stageObjects(packages); err == nil {
+		t.Fatal("retained archive symlink was accepted")
+	}
+	if target, err := os.Readlink(retained); err != nil || target != partial {
+		t.Fatalf("archive symlink was changed: %q, %v", target, err)
+	}
+	requireAbsent(t, []string{paths[0], paths[2]})
+	if err := os.Remove(retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(partial, retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.stageObjects(packages); err == nil {
+		t.Fatal("retained archive hard link was accepted")
+	}
+	if contents, err := os.ReadFile(partial); err != nil || string(contents) != "partial" {
+		t.Fatalf("hard-linked data changed: %q, %v", contents, err)
+	}
+	requireAbsent(t, []string{paths[0], paths[2]})
+	if err := os.Remove(retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(partial, retained, 0400); err != nil {
+		t.Fatal(err)
+	}
+
+	o.request.Staged["update-helper"] = partial
+	if err := o.stageObjects(packages); !errors.Is(err, errComponentArchiveSize) {
+		t.Fatalf("invalid staged source was accepted: %v", err)
+	}
+	if contents, err := os.ReadFile(retained); err != nil || string(contents) != "partial" {
+		t.Fatalf("unverified staged source changed retained data: %q, %v", contents, err)
+	}
+	requireAbsent(t, []string{paths[0], paths[2]})
+	o.request.Staged["update-helper"] = original
+	prepareComponentFixture(t, o)
+	if err := verifyObject(o.request, c); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(retained, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, retained, []byte("corrupt"), 0600)
+	if err := os.Chmod(retained, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.stageObjects(packages); !errors.Is(err, errComponentArchiveSize) {
+		t.Fatalf("published archive corruption did not fail closed: %v", err)
+	}
+	if contents, err := os.ReadFile(retained); err != nil || string(contents) != "corrupt" {
+		t.Fatalf("published archive corruption was repaired: %q, %v", contents, err)
+	}
+}
+
 func TestComponentExistingImmutableObjectIsReusedWithoutWrites(t *testing.T) {
 	o := componentFixture(t, "update-helper")
 	prepareComponentFixture(t, o)
+	target, err := validatePinnedInventory(o.request)
+	if err != nil {
+		t.Fatal(err)
+	}
 	image := componentImage(o.request, o.request.TargetComponents["update-helper"])
 	receipt := filepath.Join(o.request.StoreDirectory, "receipts", o.request.TargetComponents["update-helper"].Component.Artifact.SHA256+".json")
 	before, err := os.Stat(image)
@@ -760,7 +1093,7 @@ func TestComponentExistingImmutableObjectIsReusedWithoutWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = o.stageObjects(); err != nil {
+	if err = o.stageObjects(target.Packages); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.Stat(image)
@@ -779,6 +1112,10 @@ func TestComponentExistingImmutableObjectIsReusedWithoutWrites(t *testing.T) {
 func TestComponentCorruptObjectResourceIsRejectedBeforeActivation(t *testing.T) {
 	o := componentFixture(t, "update-helper")
 	prepareComponentFixture(t, o)
+	target, err := validatePinnedInventory(o.request)
+	if err != nil {
+		t.Fatal(err)
+	}
 	resource := filepath.Join(componentRoot(o.request, o.request.TargetComponents["update-helper"]), "identity.json")
 	if err := os.Chmod(resource, 0600); err != nil {
 		t.Fatal(err)
@@ -787,7 +1124,7 @@ func TestComponentCorruptObjectResourceIsRejectedBeforeActivation(t *testing.T) 
 	if err := os.Chmod(resource, 0400); err != nil {
 		t.Fatal(err)
 	}
-	if err := o.stageObjects(); err == nil {
+	if err := o.stageObjects(target.Packages); err == nil {
 		t.Fatal("corrupt reused resource was accepted")
 	}
 	if err := o.activateAndCheck(); err == nil || o.journal.Status.Phase != "failed" || o.journal.Status.RecoveryRequired {
@@ -1118,7 +1455,7 @@ func nextComponentFixture(t *testing.T, o *componentOperation, id string) *compo
 	r.TargetComponents[id] = installedComponent{c, "objects/" + archiveHash}
 	r.Staged = map[string]string{id: archive}
 	r.RestartGroup = map[string]string{"app": "gui", "tailnet": "gui", "update-helper": "none"}[id]
-	inventory, err := readComponentInventory(o.request.InventoryPath)
+	inventory, err := readPinnedComponentInventory(o.request)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -131,7 +131,7 @@ impl Timeline {
                 }
             }
         }
-        let history: Cow<'_, [Value]> = if self.base == 0 {
+        let mut history: Cow<'_, [Value]> = if self.base == 0 {
             Cow::Borrowed(&self.rows)
         } else {
             Cow::Owned(self.all_rows()?)
@@ -157,6 +157,8 @@ impl Timeline {
             end += 1;
         }
         let old = &rows[start..end];
+        let mut first_seq = super::num(first, "seqStart");
+        let mut last_seq = super::num(first, "seqEnd");
         for row in old {
             if !matches!(kind(&row["item"]), "reasoning" | "assistant_message")
                 || row.get("turnId") != first.get("turnId")
@@ -164,17 +166,9 @@ impl Timeline {
             {
                 bail!("Message marker does not identify one text run in the requested turn");
             }
+            first_seq = first_seq.min(super::num(row, "seqStart"));
+            last_seq = last_seq.max(super::num(row, "seqEnd"));
         }
-        let first_seq = old
-            .iter()
-            .map(|row| super::num(row, "seqStart"))
-            .min()
-            .unwrap();
-        let last_seq = old
-            .iter()
-            .map(|row| super::num(row, "seqEnd"))
-            .max()
-            .unwrap();
         if rows[..start].iter().chain(&rows[end..]).any(|row| {
             row["sourceSeqRanges"].as_array().is_some_and(|ranges| {
                 ranges.iter().any(|range| {
@@ -189,29 +183,47 @@ impl Timeline {
         // Match the normal projection's adjacent-block merging before comparing or
         // restoring durable identities. Native content blocks need not equal rows.
         let mut authoritative = Self::new();
+        // Source timestamps are restored below; don't read the clock or clone an
+        // unused source event for each authoritative block.
+        let projection_options = json!({"timestamp":""});
         for item in items {
-            authoritative.append(item.clone(), &json!({}));
+            let row = authoritative.source_row(item.clone(), &projection_options);
+            authoritative.next_seq += 1;
+            authoritative.append_row(row);
         }
-        let mut used = vec![false; old.len()];
-        let mut sources = vec![None; authoritative.rows.len()];
-        for (slot, row) in sources.iter_mut().zip(&authoritative.rows) {
-            if let Some(index) = old.iter().enumerate().position(|(index, previous)| {
-                !used[index] && kind(&previous["item"]) == kind(&row["item"])
-            }) {
-                used[index] = true;
-                *slot = Some(index);
-            }
-        }
-        // A changed block kind still belongs to this native message. Reserve
-        // same-kind identities first so reordering cannot steal another block's ID.
-        for slot in sources.iter_mut().filter(|slot| slot.is_none()) {
-            if let Some(index) = used.iter().position(|used| !used) {
-                used[index] = true;
-                *slot = Some(index);
-            }
-        }
+
+        // Reserve same-kind identities in row order before assigning any
+        // changed kinds. Each search resumes where that kind last matched.
+        let (mut reasoning, mut reasoning_end) = (old.iter().enumerate(), 0);
+        let (mut assistant, mut assistant_end) = (old.iter().enumerate(), 0);
+        let sources: Vec<_> = authoritative
+            .rows
+            .iter()
+            .map(|row| {
+                let ty = kind(&row["item"]);
+                let (candidates, end) = if ty == "reasoning" {
+                    (&mut reasoning, &mut reasoning_end)
+                } else {
+                    (&mut assistant, &mut assistant_end)
+                };
+                let (index, previous) =
+                    candidates.find(|(_, previous)| kind(&previous["item"]) == ty)?;
+                *end = index + 1;
+                Some(previous)
+            })
+            .collect();
+        // Reservations took a prefix within each kind; everything past that
+        // kind's last match is still available in original row order.
+        let mut remaining = old.iter().enumerate().filter_map(|(index, previous)| {
+            let end = if kind(&previous["item"]) == "reasoning" {
+                reasoning_end
+            } else {
+                assistant_end
+            };
+            (index >= end).then_some(previous)
+        });
         for (row, source) in authoritative.rows.iter_mut().zip(sources) {
-            let source = source.map(|index| &old[index]);
+            let source = source.or_else(|| remaining.next());
             row["timestamp"] = source.unwrap_or(first)["timestamp"].clone();
             if let Some(turn) = first.get("turnId") {
                 row["turnId"] = turn.clone();
@@ -240,15 +252,23 @@ impl Timeline {
         }
 
         let mut replacement = Self::new();
+        let len = rows.len();
         replacement
             .rows
-            .reserve(rows.len() - old.len() + authoritative.rows.len());
-        for row in rows[..start]
-            .iter()
-            .cloned()
-            .chain(authoritative.rows)
-            .chain(rows[end..].iter().cloned())
-        {
+            .reserve(len - old.len() + authoritative.rows.len());
+        // Stored rows were already decoded into owned values. Only neighbors
+        // borrowed from the live timeline need cloning before the commit.
+        let mut neighbor = |index: usize| match &mut history {
+            Cow::Borrowed(rows) => rows[index].clone(),
+            Cow::Owned(rows) => rows[index].take(),
+        };
+        for row in (0..start).map(&mut neighbor) {
+            replacement.push_rebased(row);
+        }
+        for row in authoritative.rows {
+            replacement.push_rebased(row);
+        }
+        for row in (end..len).map(neighbor) {
             replacement.push_rebased(row);
         }
         replacement.storage_dirty = true;

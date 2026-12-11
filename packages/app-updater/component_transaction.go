@@ -144,7 +144,8 @@ func (o *componentOperation) prepare() error {
 			return errors.New("mounted bootstrap app differs from selected object")
 		}
 	}
-	if err := validatePinnedInventory(r); err != nil {
+	target, err := validatePinnedInventory(r)
+	if err != nil {
 		return err
 	}
 	if err := o.initialSelection(); err != nil {
@@ -158,7 +159,7 @@ func (o *componentOperation) prepare() error {
 		}
 	}
 	if len(r.Staged) != 0 {
-		if err := o.stageObjects(); err != nil {
+		if err := o.stageObjects(target.Packages); err != nil {
 			return err
 		}
 	}
@@ -213,7 +214,7 @@ func (o *componentOperation) activateAndCheck() error {
 			return o.beforeTrialFailure(err)
 		}
 	}
-	if err := validatePinnedInventory(o.request); err != nil {
+	if _, err := validatePinnedInventory(o.request); err != nil {
 		return o.beforeTrialFailure(err)
 	}
 	if o.request.RestartGroup == "none" {
@@ -268,6 +269,11 @@ func (o *componentOperation) commit() error {
 	} else {
 		if o.journal.Health == nil || !reflect.DeepEqual(o.journal.Health.Components, componentIdentities(o.request.TargetComponents)) {
 			return errors.New("cannot commit without actual component health")
+		}
+		// Health may arrive long after trial activation. Do not commit a
+		// healthy trial against an inventory that no longer matches the request.
+		if _, err := validatePinnedInventory(o.request); err != nil {
+			return o.rollback(err)
 		}
 		o.journal.Status.ObservedComponents = o.journal.Health.Components
 	}

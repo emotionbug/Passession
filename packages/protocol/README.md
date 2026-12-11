@@ -36,6 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `routing`: endpoint and connection-offer codecs.
 - `timeline`, `helpers`: explicit identity, display and compatibility operations.
 
-The checked-in `schema/*.json` documents are embedded and compiled lazily/offline by native validation. No build-time schema generation is needed. `SessionMessage::parse` validates; `new` and ordinary serde deserialization do not perform full boundary validation. Unknown extensions remain intact; normalization is explicit.
+Cargo indexes the checked-in `schema/*.json` documents. Native validation compiles each selected branch offline on first use unless its `type` is its only constraint. Listing message types compiles none. `SessionMessage::parse` validates; `new` and ordinary serde deserialization do not perform full boundary validation. Unknown extensions remain intact; normalization is explicit.
 
 See [protocol validation](../../docs/protocol-validation.md) for schema ownership, error semantics and regression guidance, and the [SDK reference](../../public-docs/sdk/reference.md) for consumer integration. Public symbols can evolve during the native cutover; pin a repository revision when integrating and check negotiated daemon capabilities rather than assuming every new operation exists on an older host.

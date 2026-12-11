@@ -324,6 +324,8 @@ fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, (SystemTime, u64)>> {
         "packages/plugin/src",
         "packages/plugin/Cargo.toml",
         "packages/protocol/src",
+        "packages/protocol/schema",
+        "packages/protocol/build.rs",
         "packages/protocol/Cargo.toml",
         "packages/client/src",
         "packages/client/Cargo.toml",

@@ -23,5 +23,8 @@ thiserror = "2"
 url = { version = "2", features = ["serde"] }
 zeroize = "1"
 
+[build-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
 [dev-dependencies]
 hex = "0.4"

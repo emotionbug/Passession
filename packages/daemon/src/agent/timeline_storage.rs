@@ -3,6 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
@@ -35,6 +37,26 @@ const STORED_TAIL_ROWS: &str = "SELECT p.position, json_extract(p.row_json, '$.s
     FROM timeline_rows AS p INDEXED BY timeline_rows_page \
     CROSS JOIN timeline_rows AS r ON r.position = p.position \
     WHERE p.position >= ?1 AND p.position < ?2 ORDER BY p.position DESC";
+// Select by display position, even when sequence starts are out of order.
+// Keep the existence probe separate so the lookahead never reads a body.
+const STORED_BEFORE_ROWS: &str = "SELECT p.position, json_extract(p.row_json, '$.seqStart'), \
+    json_extract(p.row_json, '$.seqEnd'), json_extract(p.row_json, '$.sourceSeqRanges'), r.row_json \
+    FROM timeline_rows AS p INDEXED BY timeline_rows_page \
+    CROSS JOIN timeline_rows AS r ON r.position = p.position \
+    WHERE p.position < ?1 AND json_extract(p.row_json, '$.seqStart') <= ?2 \
+    ORDER BY p.position DESC LIMIT ?3";
+const STORED_BEFORE_OLDER: &str = "SELECT EXISTS(SELECT 1 \
+    FROM timeline_rows INDEXED BY timeline_rows_page \
+    WHERE position < ?1 AND json_extract(row_json, '$.seqStart') <= ?2)";
+// Seek by the sequence envelope, not display position. It is only a coarse
+// filter: a row can have gaps, overlapping ranges or a nonmonotonic range list.
+const STORED_AFTER_CANDIDATES: &str = "SELECT p.position, json_extract(p.row_json, '$.seqStart'), \
+    json_extract(p.row_json, '$.seqEnd'), json_extract(p.row_json, '$.sourceSeqRanges') \
+    FROM timeline_rows AS e INDEXED BY timeline_rows_end \
+    CROSS JOIN timeline_rows AS p INDEXED BY timeline_rows_page ON p.position = e.position \
+    WHERE json_extract(e.row_json, '$.seqEnd') >= ?1 AND e.position < ?2 \
+    AND json_extract(p.row_json, '$.seqStart') <= ?3 \
+    ORDER BY json_extract(e.row_json, '$.seqEnd'), e.position";
 // Do not stop on an adjacent non-overlap: an old tool can complete inside
 // the current window even when intervening rows ended before the window.
 const STORED_PREVIOUS_OVERLAP: &str = "SELECT MAX(position) \
@@ -73,7 +95,7 @@ const SCAN_ROWS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 
 const SCAN_KINDS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 \
     AND json_extract(row_json, '$.item.type') IN (?2, ?3) ORDER BY position";
 const LAST_OF_KIND: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
-    AND json_extract(row_json, '$.item.type') = ?2 ORDER BY position DESC LIMIT 1";
+    AND position >= ?3 AND json_extract(row_json, '$.item.type') = ?2 ORDER BY position DESC LIMIT 1";
 const ENDING_AT: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
     AND json_extract(row_json, '$.seqEnd') = ?2 ORDER BY position LIMIT 1";
 /// `super::identity` in SQL: a tool call's string `callId`, or `pluginId/id`.
@@ -209,6 +231,43 @@ static PAGE_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// Ordinary single-event rows enter neither sparse index. Keep INVALID_ITEM
+// aligned with valid_row; range validity is already tracked by the page schema.
+const SPAN: &str = "json_extract(row_json,'$.seqEnd') - json_extract(row_json,'$.seqStart')";
+const INVALID_ITEM: &str = "json_type(row_json,'$.seq') IS NOT 'integer'
+    OR typeof(json_extract(row_json,'$.seq')) != 'integer' OR json_extract(row_json,'$.seq') <= 0
+    OR json_type(row_json,'$.timestamp') IS NOT 'text' OR json_type(row_json,'$.item') IS NOT 'object'";
+static PROJECTION_INDEXES: LazyLock<String> = LazyLock::new(|| format!(
+    "CREATE INDEX IF NOT EXISTS timeline_wide_spans ON timeline_rows(({SPAN})) WHERE ({SPAN}) > 0;
+     CREATE INDEX IF NOT EXISTS timeline_invalid_items ON timeline_rows(position) WHERE {INVALID_ITEM};"
+));
+// Handle up to eight exceptional spans separately so one long-lived tool
+// cannot force every subsequent two-row page to examine the entire history.
+static REGULAR_SPAN: LazyLock<String> = LazyLock::new(|| format!(
+    "SELECT COALESCE((SELECT ({SPAN}) FROM timeline_rows WHERE ({SPAN}) > 0
+     ORDER BY ({SPAN}) DESC LIMIT 1 OFFSET 8), 0)"
+));
+static EXCEPTIONAL_AFTER: LazyLock<String> = LazyLock::new(|| format!(
+    "SELECT p.position, json_extract(p.row_json,'$.seqStart'), json_extract(p.row_json,'$.seqEnd'),
+            json_extract(p.row_json,'$.sourceSeqRanges')
+     FROM (SELECT position FROM timeline_rows INDEXED BY timeline_wide_spans
+           WHERE ({SPAN}) > 0 AND ({SPAN}) > ?1) AS e
+     CROSS JOIN timeline_rows AS p INDEXED BY timeline_rows_page ON p.position=e.position
+     WHERE p.position < ?2 AND json_extract(p.row_json,'$.seqEnd') >= ?3
+           AND json_extract(p.row_json,'$.seqStart') <= ?4"
+));
+static HAS_INVALID_ITEM: LazyLock<String> = LazyLock::new(|| format!(
+    "SELECT EXISTS(SELECT 1 FROM timeline_rows INDEXED BY timeline_invalid_items
+     WHERE position < ?1 AND ({INVALID_ITEM}))"
+));
+
+fn has_projection_indexes(connection: &Connection) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'index'
+         AND name IN ('timeline_wide_spans','timeline_invalid_items')", [], |row| row.get(0),
+    )?)
+}
+
 fn has_page_schema(connection: &Connection) -> Result<bool> {
     let (complete, present): (bool, bool) = connection.query_row(
         "SELECT count(*) = 7, count(*) > 0 FROM sqlite_schema WHERE
@@ -229,6 +288,7 @@ fn upgrade_page_schema(connection: &mut Connection) -> Result<()> {
     if !has_page_schema(&transaction)? {
         transaction.execute_batch(&PAGE_SCHEMA)?;
     }
+    transaction.execute_batch(&PROJECTION_INDEXES)?;
     transaction.commit()?;
     Ok(())
 }
@@ -307,6 +367,7 @@ pub(super) struct Store {
     /// A saved reader's snapshot; it never writes.
     writable: bool,
     page_indexed: bool,
+    projection_indexed: bool,
     /// Owns disposable replay storage; it never becomes a durable checkpoint.
     temporary: Option<tempfile::TempDir>,
 }
@@ -337,7 +398,7 @@ impl Store {
             stored_agent == agent_id,
             "Timeline checkpoint agent mismatch"
         );
-        if !has_page_schema(&connection)? {
+        if !has_page_schema(&connection)? || !has_projection_indexes(&connection)? {
             upgrade_page_schema(&mut connection)?;
         }
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -348,6 +409,7 @@ impl Store {
             agent_id: agent_id.to_owned(),
             writable: true,
             page_indexed: true,
+            projection_indexed: true,
             temporary: None,
         })
     }
@@ -467,26 +529,70 @@ fn decode(encoded: &str) -> Result<Value> {
     Ok(row)
 }
 
-fn read_page_metadata(row: &rusqlite::Row<'_>, position: usize) -> Result<Value> {
-    #[cfg(test)]
-    PAGE_METADATA_VISITS.with(|count| count.set(count.get() + 1));
+fn check_page_position(row: &rusqlite::Row<'_>, position: usize) -> Result<()> {
     ensure!(
         row.get::<_, i64>(0)? == position as i64,
         "Invalid timeline row position"
     );
-    let (Some(start), Some(end), Some(ranges)) = (
-        row.get::<_, Option<i64>>(1)?,
-        row.get::<_, Option<i64>>(2)?,
-        row.get::<_, Option<String>>(3)?,
-    ) else {
+    Ok(())
+}
+
+fn read_page_metadata(row: &rusqlite::Row<'_>) -> Result<(i64, i64, Value)> {
+    #[cfg(test)]
+    PAGE_METADATA_VISITS.with(|count| count.set(count.get() + 1));
+    let (Some(start), Some(end)) = (row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?)
+    else {
         bail!("Invalid timeline row metadata");
     };
-    let ranges: Value = serde_json::from_str(&ranges)?;
+    let ranges = serde_json::from_str(
+        row.get_ref(3)?
+            .as_str()
+            .context("Invalid timeline row metadata")?,
+    )?;
     ensure!(
         valid_page_metadata(start, end, &ranges),
         "Invalid timeline row metadata"
     );
-    Ok(json!({"seqStart":start,"seqEnd":end,"sourceSeqRanges":ranges,"position":position}))
+    Ok((start, end, ranges))
+}
+
+fn decode_page_row(row: &rusqlite::Row<'_>) -> Result<Value> {
+    let (start, end, ranges) = read_page_metadata(row)?;
+    let decoded = decode(row.get_ref(4)?.as_str()?)?;
+    check_row_metadata(&decoded, (start, end, ranges))?;
+    Ok(decoded)
+}
+
+fn check_row_metadata(row: &Value, (start, end, ranges): (i64, i64, Value)) -> Result<()> {
+    ensure!(
+        row["seqStart"].as_i64() == Some(start)
+            && row["seqEnd"].as_i64() == Some(end)
+            && row["sourceSeqRanges"] == ranges,
+        "Invalid timeline row metadata"
+    );
+    Ok(())
+}
+
+struct AfterCandidate {
+    key: (i64, i64), // First qualifying source sequence, then display position.
+    metadata: (i64, i64, Value),
+}
+
+impl Ord for AfterCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+impl PartialOrd for AfterCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Eq for AfterCandidate {}
+impl PartialEq for AfterCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
 }
 
 fn valid_page_metadata(start: i64, end: i64, ranges: &Value) -> bool {
@@ -608,6 +714,7 @@ fn create(path: &Path, agent_id: &str, timeline: &Timeline) -> Result<(Store, Ve
     }
     let sizes = write_projection(&transaction, timeline)?;
     transaction.execute_batch(&PAGE_SCHEMA)?;
+    transaction.execute_batch(&PROJECTION_INDEXES)?;
     transaction.execute_batch(REVISION_SCHEMA)?;
     write_revision(&transaction, timeline.native_revision.as_ref())?;
     transaction.commit()?;
@@ -751,7 +858,8 @@ pub(super) fn open_saved(path: &Path, agent_id: &str) -> Result<Timeline> {
     };
     let mut connection = open_snapshot()?;
     let mut page_indexed = has_page_schema(&connection)?;
-    if !page_indexed {
+    let mut projection_indexed = has_projection_indexes(&connection)?;
+    if !page_indexed || !projection_indexed {
         // Upgrade opportunistically; a read-only or locked checkpoint remains
         // readable with the original page selector.
         read_header(&connection, agent_id)?;
@@ -763,6 +871,7 @@ pub(super) fn open_saved(path: &Path, agent_id: &str) -> Result<Timeline> {
         })();
         connection = open_snapshot()?;
         page_indexed = has_page_schema(&connection)?;
+        projection_indexed = has_projection_indexes(&connection)?;
     }
     let (epoch, next_seq, min_seq) = read_header(&connection, agent_id)?;
     let count = row_count(&connection, page_indexed)?;
@@ -778,6 +887,7 @@ pub(super) fn open_saved(path: &Path, agent_id: &str) -> Result<Timeline> {
         agent_id: agent_id.to_owned(),
         writable: false,
         page_indexed,
+        projection_indexed,
         temporary: None,
     });
     Ok(timeline)
@@ -867,8 +977,8 @@ impl Timeline {
     }
 
     /// One page with exactly the selection of a fully resident timeline.
-    /// Bounded tails use an indexed reverse range. Other modes select from
-    /// metadata-only stubs and fetch just the selected row bodies.
+    /// Bounded saved pages use indexed ranges. Other modes select from
+    /// metadata-only stubs and fetch just the selected bodies.
     pub fn page(&self, options: &Value) -> Result<Value> {
         if self.base == 0 {
             return Ok(self.fetch_resident(options));
@@ -878,12 +988,12 @@ impl Timeline {
         }
         let store = self.store()?;
         let request = self.page_request(options);
-        if !store.writable
-            && store.page_indexed
-            && request.limit > 0
-            && !matches!(request.mode, "before" | "after")
-        {
-            return self.saved_tail(store, &request);
+        if !store.writable && store.page_indexed && request.limit > 0 {
+            match request.mode {
+                "before" => return self.saved_before(store, &request),
+                "after" => return self.saved_after(store, &request),
+                _ => return self.saved_tail(store, &request),
+            }
         }
         let mut stubs = Timeline::new();
         stubs.epoch = self.epoch.clone();
@@ -894,7 +1004,11 @@ impl Timeline {
             let mut statement = store.connection.prepare_cached(STORED_PAGE_METADATA)?;
             let mut rows = statement.query([self.base as i64])?;
             while let Some(row) = rows.next()? {
-                stubs.rows.push(read_page_metadata(row, stubs.rows.len())?);
+                let position = stubs.rows.len();
+                check_page_position(row, position)?;
+                let (start, end, ranges) = read_page_metadata(row)?;
+                stubs.rows.push(json!({"seqStart":start,"seqEnd":end,
+                    "sourceSeqRanges":ranges,"position":position}));
             }
         }
         ensure!(
@@ -932,13 +1046,126 @@ impl Timeline {
         Ok(stubs.fetch_resident(options))
     }
 
+    fn check_saved_page_metadata(&self, store: &Store) -> Result<()> {
+        let (invalid_metadata, negative_position): (bool, bool) = store
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM timeline_invalid_page_rows WHERE position < ?1),
+                        EXISTS(SELECT 1 FROM timeline_rows WHERE position < 0)",
+            )?
+            .query_row([self.base as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        ensure!(!invalid_metadata, "Invalid timeline row metadata");
+        // With nonnegative positions, the saved row count and maximum
+        // position already checked on open prove there are no position gaps.
+        ensure!(!negative_position, "Invalid timeline row position");
+        Ok(())
+    }
+
+    fn saved_before(&self, store: &Store, request: &super::PageRequest<'_>) -> Result<Value> {
+        self.check_saved_page_metadata(store)?;
+        let max = self.next_seq - 1;
+        let end = super::before_end(max, request.cursor);
+        if end < self.min_seq {
+            return Ok(self.page_response(request, Vec::new(), None, None, false, end < max));
+        }
+
+        let limit = i64::try_from(request.limit).unwrap_or(i64::MAX);
+        let mut oldest = self.base as i64;
+        let mut selected = Vec::new();
+        let mut statement = store.connection.prepare_cached(STORED_BEFORE_ROWS)?;
+        let mut rows = statement.query(params![oldest, end, limit])?;
+        while let Some(row) = rows.next()? {
+            oldest = row.get(0)?;
+            selected.push(decode_page_row(row)?);
+        }
+        let older = selected.len() == request.limit
+            && oldest > 0
+            && store
+                .connection
+                .prepare_cached(STORED_BEFORE_OLDER)?
+                .query_row(params![oldest, end], |row| row.get::<_, bool>(0))?;
+        selected.reverse();
+        let start = selected.first().map(|row| super::num(row, "seqStart"));
+        Ok(self.page_response(request, selected, start, Some(end), older, end < max))
+    }
+
+    fn saved_after(&self, store: &Store, request: &super::PageRequest<'_>) -> Result<Value> {
+        self.check_saved_page_metadata(store)?;
+        let (min, max) = (self.min_seq, self.next_seq - 1);
+        let start = super::after_start(min, request.cursor);
+        if start > max {
+            return Ok(self.page_response(request, Vec::new(), None, None, start > min, false));
+        }
+
+        let mut selected = BinaryHeap::<AfterCandidate>::new();
+        let consider = |heap: &mut BinaryHeap<AfterCandidate>, row: &rusqlite::Row<'_>| -> Result<()> {
+            let position = row.get(0)?;
+            let metadata = read_page_metadata(row)?;
+            let Some(first) = super::after_key(&metadata.2, start, max) else { return Ok(()) };
+            let candidate = AfterCandidate {
+                key: (first, position),
+                metadata,
+            };
+            if heap.len() < request.limit {
+                heap.push(candidate);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
+            }
+            Ok(())
+        };
+        let span: Option<i64> = if store.projection_indexed {
+            let width = store.connection.prepare_cached(&REGULAR_SPAN)?.query_row([], |r| r.get(0))?;
+            let mut statement = store.connection.prepare_cached(&EXCEPTIONAL_AFTER)?;
+            let mut rows = statement.query(params![width, self.base as i64, start, max])?;
+            while let Some(row) = rows.next()? {
+                consider(&mut selected, row)?;
+            }
+            Some(width)
+        } else { None };
+        let mut statement = store.connection.prepare_cached(STORED_AFTER_CANDIDATES)?;
+        let mut candidates = statement.query(params![start, self.base as i64, max])?;
+        while let Some(row) = candidates.next()? {
+            if let Some(span) = span {
+                let end: i64 = row.get(2)?;
+                let position: i64 = row.get(0)?;
+                // End/position order makes this a monotone lower bound on the
+                // first qualifying source range, even for disordered range lists.
+                if selected.len() == request.limit
+                    && (end.saturating_sub(span), position) >= selected.peek().unwrap().key
+                {
+                    break;
+                }
+                if end - row.get::<_, i64>(1)? > span {
+                    continue; // Already considered by the exceptional-span query.
+                }
+            }
+            consider(&mut selected, row)?;
+        }
+        let mut selected = selected.into_vec();
+        selected.sort_unstable_by_key(|row| row.key.1);
+        let mut rows = Vec::with_capacity(selected.len());
+        for candidate in selected {
+            let (_, row) = store
+                .find(ROW_AT, [candidate.key.1])?
+                .context("Missing timeline row")?;
+            check_row_metadata(&row, candidate.metadata)?;
+            rows.push(row);
+        }
+        let end = super::after_end(&rows, start, max);
+        Ok(self.page_response(
+            request,
+            rows,
+            end.map(|_| start),
+            end,
+            start > min,
+            end.is_some_and(|e| e < max),
+        ))
+    }
+
     fn saved_tail(&self, store: &Store, request: &super::PageRequest<'_>) -> Result<Value> {
-        let invalid: bool = store.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM timeline_invalid_page_rows WHERE position < ?1)",
-            [self.base as i64],
-            |row| row.get(0),
-        )?;
-        ensure!(!invalid, "Invalid timeline row metadata");
+        self.check_saved_page_metadata(store)?;
 
         let mut start_at = store.connection.prepare_cached(STORED_PAGE_START)?;
         let mut stored_start = |position: usize| -> Result<i64> {
@@ -963,24 +1190,17 @@ impl Timeline {
         let mut statement = store.connection.prepare_cached(STORED_TAIL_ROWS)?;
         let mut rows = statement.query(params![begin as i64, self.base as i64])?;
         while let Some(row) = rows.next()? {
-            let metadata = read_page_metadata(row, self.base - 1 - selected.len())?;
-            let row = decode(row.get_ref(4)?.as_str()?)?;
-            for field in ["seqStart", "seqEnd", "sourceSeqRanges"] {
-                ensure!(
-                    row[field] == metadata[field],
-                    "Invalid timeline row metadata"
-                );
-            }
-            selected.push(row);
+            check_page_position(row, self.base - 1 - selected.len())?;
+            selected.push(decode_page_row(row)?);
         }
         ensure!(
             selected.len() == self.base - begin,
             "Invalid timeline row position"
         );
-        let rows = selected.iter().rev().collect();
+        selected.reverse();
         Ok(self.page_response(
             request,
-            rows,
+            selected,
             Some(start),
             Some(self.next_seq - 1),
             begin > 0,
@@ -1029,6 +1249,23 @@ impl Timeline {
             }
         }
         Ok(())
+    }
+
+    /// Return the projected count without hiding structural errors in evicted
+    /// items. On old, read-only schemas the decoder is still authoritative.
+    pub(in crate::agent) fn checked_len(&self) -> Result<usize> {
+        if self.base > 0 {
+            let store = self.store()?;
+            if store.projection_indexed && store.page_indexed {
+                self.check_saved_page_metadata(store)?;
+                let invalid: bool = store.connection.prepare_cached(&HAS_INVALID_ITEM)?
+                    .query_row([self.base as i64], |row| row.get(0))?;
+                ensure!(!invalid, "Invalid timeline row");
+            } else {
+                store.scan(self.base, &[], &mut |_| Ok(true))?;
+            }
+        }
+        Ok(self.len())
     }
 
     /// Every row of the history.
@@ -1091,16 +1328,22 @@ impl Timeline {
 
     /// The text of the latest assistant message row, if it has text.
     pub fn last_assistant_message(&self) -> Result<Option<String>> {
+        self.last_assistant_message_from(0)
+    }
+
+    pub(in crate::agent) fn last_assistant_message_from(&self, start: usize) -> Result<Option<String>> {
         let resident = self
             .rows
+            .get(start.saturating_sub(self.base)..)
+            .unwrap_or_default()
             .iter()
             .rev()
             .find(|row| row["item"]["type"] == "assistant_message");
         let row = match resident {
             Some(row) => Cow::Borrowed(row),
-            None if self.base > 0 => match self
+            None if start < self.base => match self
                 .store()?
-                .find(LAST_OF_KIND, params![self.base as i64, "assistant_message"])?
+                .find(LAST_OF_KIND, params![self.base as i64, "assistant_message", start as i64])?
             {
                 Some((_, row)) => Cow::Owned(row),
                 None => return Ok(None),

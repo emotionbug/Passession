@@ -3,6 +3,7 @@
 //! Structural validation does not authenticate a publisher. Callers must verify
 //! release provenance before using `validate_inventory_provenance`, and verify
 //! downloaded artifact and primary-image hashes before executing anything.
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
@@ -257,6 +258,72 @@ fn numeric_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.bytes().all(|b| b.is_ascii_digit())
         && (value.len() == 1 || !value.starts_with('0'))
+}
+
+// Both inputs have passed validate_version. Compare decimal magnitudes without
+// narrowing the protocol's (up to 128-byte) version to machine integers.
+fn version_precedence(a: &str, b: &str) -> Ordering {
+    fn parts(v: &str) -> (&str, Option<&str>) {
+        let v = v.split_once('+').map_or(v, |(core, _)| core);
+        v.split_once('-').map_or((v, None), |(core, pre)| (core, Some(pre)))
+    }
+    fn number(s: &str) -> (usize, &str) {
+        (s.len(), s)
+    }
+    fn identifier(s: &str) -> (bool, usize, &str) {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            (false, s.len(), s)
+        } else {
+            (true, 0, s)
+        }
+    }
+
+    let (a, a_pre) = parts(a);
+    let (b, b_pre) = parts(b);
+    a.split('.').map(number).cmp(b.split('.').map(number)).then_with(|| {
+        match (a_pre, b_pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => a.split('.').map(identifier).cmp(b.split('.').map(identifier)),
+        }
+    })
+}
+
+/// Order one GitHub releases page for target discovery. A tag predicts only
+/// precedence: callers must still bind the actual inventory to its tag, channel
+/// and target. `newer_than` is the best target found on earlier pages.
+pub fn rank_release_page(
+    releases: &mut Vec<serde_json::Value>,
+    channel: &str,
+    asset_name: &str,
+    newer_than: Option<&str>,
+) -> Result<()> {
+    fn version(release: &serde_json::Value) -> &str {
+        let tag = release["tag_name"].as_str().unwrap_or("");
+        tag.strip_prefix('v').unwrap_or(tag)
+    }
+
+    if releases.len() > 100 {
+        return Err(ComponentError::Invalid("release page size"));
+    }
+    releases.retain(|r| {
+        r["draft"] != true
+            && (channel != "stable" || r["prerelease"] != true)
+            && r["assets"].as_array().is_some_and(|assets| {
+                assets.iter().any(|a| a["name"].as_str() == Some(asset_name))
+            })
+    });
+    for release in releases.iter() {
+        validate_version(version(release))?;
+    }
+    if let Some(floor) = newer_than {
+        validate_version(floor)?;
+        releases.retain(|r| version_precedence(version(r), floor).is_gt());
+    }
+    // Stable sort retains publication-list order for equal precedence (+build).
+    releases.sort_by(|a, b| version_precedence(version(b), version(a)));
+    Ok(())
 }
 
 fn validate_hex(value: &str, len: usize, field: &'static str) -> Result<()> {
@@ -859,6 +926,26 @@ mod tests {
             channel: "stable".into(),
             targets: [(TARGET.into(), target())].into(),
         }
+    }
+
+    #[test]
+    fn release_page_uses_semver_precedence_and_preserves_equal_tags() {
+        use serde_json::json;
+        let tags = [
+            "v2.0.0-beta.2",
+            "2.0.0+first",
+            "v2.0.0-beta.18446744073709551616",
+            "v2.0.0-beta.10",
+            "v2.0.0+second",
+            "v18446744073709551616.0.0",
+            "v2.0.0-beta.z",
+        ];
+        let release = |tag: &str| json!({"tag_name": tag, "assets": [{"name": "inventory"}]});
+        let mut page: Vec<_> = tags.iter().map(|tag| release(tag)).collect();
+        rank_release_page(&mut page, "beta", "inventory", Some("2.0.0-beta.2")).unwrap();
+        let ranked: Vec<_> = page.iter().map(|r| r["tag_name"].as_str().unwrap()).collect();
+        assert_eq!(ranked, [tags[5], tags[1], tags[4], tags[6], tags[2], tags[3]]);
+        assert!(rank_release_page(&mut vec![release("v1.02.3")], "beta", "inventory", None).is_err());
     }
 
     #[test]

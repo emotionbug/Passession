@@ -30,13 +30,8 @@ fn status_order(value: &Value) -> u8 {
         _ => 255,
     }
 }
-fn list_item(value: &Value) -> Value {
-    let snapshot = if value.get("config").is_some() {
-        snapshot_payload(value)
-    } else {
-        value.clone()
-    };
-    let mut item = json!({"shortId":text(&snapshot,"id").unwrap_or("").chars().take(7).collect::<String>(),"model":snapshot["runtimeInfo"].get("model").filter(|v|!v.is_null()).unwrap_or(&snapshot["model"]),"archivedAt":snapshot["archivedAt"],"requiresAttention":snapshot["requiresAttention"]==true,"attentionReason":snapshot["attentionReason"],"attentionTimestamp":snapshot["attentionTimestamp"]});
+fn list_item(snapshot: &Value) -> Value {
+    let mut item = json!({"shortId":text(snapshot,"id").unwrap_or("").chars().take(7).collect::<String>(),"model":snapshot["runtimeInfo"].get("model").filter(|v|!v.is_null()).unwrap_or(&snapshot["model"]),"archivedAt":snapshot["archivedAt"],"requiresAttention":snapshot["requiresAttention"]==true,"attentionReason":snapshot["attentionReason"],"attentionTimestamp":snapshot["attentionTimestamp"]});
     for key in [
         "id",
         "title",
@@ -63,30 +58,37 @@ pub fn select_agent_list_items(agents: Vec<Value>, options: &Value) -> Result<Ve
     let statuses = options["statuses"].as_array().filter(|v| !v.is_empty());
     let cwd = text(options, "cwd").map(Path::new);
     let mut items = agents
-        .iter()
-        .map(list_item)
-        .filter(|item| {
-            cwd.is_none_or(|root| {
-                text(item, "cwd").is_some_and(|path| Path::new(path).starts_with(root))
-            })
+        .into_iter()
+        .enumerate()
+        .filter(|(_, agent)| {
+            cwd.is_none_or(|root| text(agent, "cwd").is_some_and(|path| Path::new(path).starts_with(root)))
         })
-        .filter(|item| statuses.is_none_or(|statuses| statuses.contains(&item["status"])))
-        .filter(|item| !item["archivedAt"].is_string() || activity_time(item) >= since)
+        .filter_map(|(index, agent)| {
+            let snapshot = if agent.get("config").is_some() { snapshot_payload(&agent) } else { agent };
+            if statuses.is_some_and(|s| !s.contains(&snapshot["status"])) {
+                return None;
+            }
+            let time = activity_time(&snapshot);
+            if snapshot["archivedAt"].is_string() && time < since {
+                return None;
+            }
+            // The source ordinal preserves stable ties even at the page boundary.
+            let key = (std::cmp::Reverse(snapshot["requiresAttention"] == true), status_order(&snapshot), std::cmp::Reverse(time), index);
+            Some((key, snapshot))
+        })
         .collect::<Vec<_>>();
-    items.sort_by(|a, b| {
-        (b["requiresAttention"] == true)
-            .cmp(&(a["requiresAttention"] == true))
-            .then_with(|| status_order(a).cmp(&status_order(b)))
-            .then_with(|| activity_time(b).cmp(&activity_time(a)))
-    });
     let limit = options["limit"].as_i64().unwrap_or(50);
     let length = if limit < 0 {
         items.len().saturating_sub(limit.unsigned_abs() as usize)
     } else {
         limit as usize
     };
-    items.truncate(length);
-    Ok(items)
+    if length < items.len() {
+        items.select_nth_unstable_by_key(length, |(key, _)| *key);
+        items.truncate(length);
+    }
+    items.sort_unstable_by_key(|(key, _)| *key);
+    Ok(items.iter().map(|(_, snapshot)| list_item(snapshot)).collect())
 }
 impl AgentManager {
     pub async fn list_agents(&self, actor: &Value, mut options: Value) -> Result<Vec<Value>> {
@@ -111,6 +113,8 @@ impl AgentManager {
         }
         let app = self.app()?;
         let mut selected = Vec::new();
+        let include_background = options["includeBackground"] == true;
+        let mut background_by_workspace = HashMap::new();
         for snapshot in self.list_snapshots().await? {
             if snapshot["internal"] == true
                 || snapshot["_live"] != true && snapshot["_providerAvailable"] == false
@@ -120,15 +124,18 @@ impl AgentManager {
             if options["includeArchived"] != true && snapshot["archivedAt"].is_string() {
                 continue;
             }
-            let workspace = if let Some(id) = text(&snapshot, "workspaceId") {
-                app.projects.workspace(id).await?
-            } else {
-                None
-            };
-            if options["includeBackground"] != true
-                && workspace.as_ref().is_some_and(|w| w["background"] == true)
-            {
-                continue;
+            if !include_background && let Some(id) = text(&snapshot, "workspaceId") {
+                let background = match background_by_workspace.get(id) {
+                    Some(&flag) => flag,
+                    None => {
+                        let flag = app.projects.workspace(id).await?.is_some_and(|w| w["background"] == true);
+                        background_by_workspace.insert(id.to_owned(), flag);
+                        flag
+                    }
+                };
+                if background {
+                    continue;
+                }
             }
             selected.push(snapshot);
         }
@@ -144,8 +151,20 @@ impl AgentManager {
             .await
     }
     pub async fn timeline_items(&self, id: &str) -> Result<Vec<Value>> {
+        self.read_item_view(id, Timeline::all_items).await
+    }
+    pub(super) async fn timeline_size(&self, id: &str) -> Result<usize> {
+        self.read_item_view(id, Timeline::checked_len).await
+    }
+    // An empty saved checkpoint still falls back to loading native history.
+    // Count and suffix queries must select the same projection as all_items.
+    pub(super) async fn read_item_view<T: Send + 'static>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Timeline) -> Result<T> + Send + Copy + 'static,
+    ) -> Result<T> {
         if let Ok(cell) = self.cell(id).await {
-            return cell.read_timeline(Timeline::all_items).await;
+            return cell.read_timeline(read).await;
         }
         let path = self.timeline_path(id)?;
         let id_owned = id.to_owned();
@@ -155,17 +174,17 @@ impl AgentManager {
             }
             let saved = Timeline::open_saved(&path, &id_owned)?;
             if saved.next_seq() > 1 {
-                saved.all_items().map(Some)
+                read(&saved).map(Some)
             } else {
                 Ok(None)
             }
         })
         .await??;
-        if let Some(items) = saved {
-            return Ok(items);
+        if let Some(value) = saved {
+            return Ok(value);
         }
         let cell = self.timeline_cell(id).await?;
-        cell.read_timeline(Timeline::all_items).await
+        cell.read_timeline(read).await
     }
     pub async fn timeline_search(&self, id: &str, options: &Value) -> Result<Value> {
         let options = options.clone();
@@ -679,7 +698,7 @@ impl AgentManager {
                 self.unarchive(id,&json!({"workspaceId":workspace_id,"labels":labels})).await?;
                 match self.resume(id,json!({}),false).await{Ok(snapshot)=>snapshot,Err(error)=>{self.storage()?.upsert(record.clone()).await?;return Err(error);}}
             }else{self.import_session(input).await?};
-            let id=required(&snapshot,"id")?;let _=actor;Ok(json!({"timelineSize":self.timeline_items(id).await?.len(),"snapshot":snapshot}))
+            let id=required(&snapshot,"id")?;let _=actor;Ok(json!({"timelineSize":self.timeline_size(id).await?,"snapshot":snapshot}))
         }).await
     }
 }
@@ -693,5 +712,52 @@ async fn same_cwd(left: &Path, right: &Path) -> bool {
     ) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_page_filters_projected_snapshots_and_keeps_stable_cutoff_ties() {
+        let agents = vec![
+            json!({"id":"outside", "cwd":"/workshop", "status":"idle"}),
+            json!({"id":"old", "cwd":"/work", "status":"idle", "archivedAt":"2000-01-01T00:00:00Z"}),
+            json!({"id":"wrong", "cwd":"/work", "status":"running"}),
+            json!({"id":"first", "cwd":"/work/a", "status":"idle", "updatedAt":"invalid"}),
+            json!({"id":"second", "cwd":"/work", "status":"idle"}),
+            json!({"id":"attention", "cwd":"/work", "lastStatus":"idle", "config":{"model":"configured"},
+                "attention":{"requiresAttention":true}, "runtimeInfo":{"model":"active"}}),
+        ];
+        for limit in [2, -1] {
+            let page = select_agent_list_items(agents.clone(), &json!({"cwd":"/work","statuses":["idle"],"limit":limit})).unwrap();
+            assert_eq!(page.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["attention", "first"]);
+            assert_eq!(page[0]["model"], "active");
+            assert!(page[0].get("config").is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "local and remote list_agents selection timing"]
+    fn perf_agent_list_selection() {
+        let agents: Vec<_> = (0..2048).map(|n| {
+            let id = n * 997 % 2048;
+            let time = chrono::DateTime::from_timestamp(1_700_000_000 + id, 0).unwrap().to_rfc3339();
+            json!({"id":format!("agent-{id}"),"status":"idle","updatedAt":time,
+                "createdAt":"2023-01-01T00:00:00Z","cwd":"/work","runtimeInfo":{"model":"selected"}})
+        }).collect();
+        let options = json!({"cwd":"/work","limit":20});
+        for _ in 0..5 {
+            let input = agents.clone();
+            let start = std::time::Instant::now();
+            let page = select_agent_list_items(input, &options).unwrap();
+            eprintln!("agent list 20 of 2048: {:?}", start.elapsed());
+            for (index, row) in (0..20).zip(&page) {
+                assert_eq!(row["id"], format!("agent-{}", 2047 - index));
+                assert_eq!(row["model"], "selected");
+            }
+            assert_eq!(page.len(), 20);
+        }
     }
 }
