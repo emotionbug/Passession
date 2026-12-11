@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.64 - 2026-12-12
 
 ### Fixed
 
@@ -10,6 +10,10 @@
 - Beta and fallback update checks skip older release inventories that cannot win for this device. The desktop update helper now accepts valid beta releases and verifies that it is activating the exact inventory approved by the app.
 - Opening an older page of saved chat no longer builds a copy of the whole timeline. Long runs of whitespace in streamed OMP reasoning no longer slow down each successive update.
 - The first protocol message no longer waits for unrelated message schemas to compile.
+- Reconnecting to a long chat or resuming an OMP session no longer loads the entire saved conversation just to find the next page or count its entries. Long streamed replies avoid repeatedly scanning blocks that have already finished.
+- Large project and workspace lists update faster. Agent list requests no longer sort and copy every full entry to return a short page.
+- The file explorer can start streaming a recognized binary without scanning the whole file first. Workspace setup and teardown commands spend less time processing long logs.
+- After downtime, recurring automations can skip missed runs without replaying every minute. Time-zone transitions and the existing scheduling limit are preserved.
 
 ## 0.13.63 - 2026-12-11
 

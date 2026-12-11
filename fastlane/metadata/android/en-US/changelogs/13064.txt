@@ -1,0 +1,4 @@
+- Large project and workspace lists update faster. Reconnecting to a long chat requests only the needed history from an updated daemon.
+- Long OMP replies and file previews take less processing on the host.
+
+Full notes: https://github.com/emotionbug/Passession/releases/tag/v0.13.64
