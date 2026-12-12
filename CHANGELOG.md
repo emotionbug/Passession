@@ -1,10 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.13.66 - 2026-12-12
+
+### Fixed
+
+- In OMP, **Stop** also stops the session's subagents when the parent has already answered. Late results no longer restart the conversation. Unread messages are shown for manual resend instead of running on their own.
+- Steering an OMP conversation stops the previous work's subagents without stopping the parent or canceling newly assigned work. Rapid messages appear in order, once each, without splitting the streaming reply.
 
 ### Added
 
-- **Background work** appears alongside Tasks and Subagents for running OMP jobs and supported Claude background tasks. See the command and elapsed time, and stop one job without interrupting the conversation.
+- **Work inbox** brings together sessions across hosts. Filter by requests for input, failures, review status, running work, background jobs or subagents.
+- **Background work** appears alongside Tasks and Subagents for running OMP jobs and supported Claude background tasks. See the command and elapsed time, and stop one job without interrupting the conversation. For recent OMP jobs, inspect the log, copy the command or confirm a rerun in the original directory.
+- **Session tools** lets you configure OMP team roles and concurrency, prepare a handoff to another session, request an independent review and check completion evidence. Review and edit handoff prompts before sending them.
+- Create multi-step workflows with approval checkpoints, stop a run or retry a failed step. Plugins can offer native panels with forms and actions.
+- **Usage** shows OMP account and model usage, quota reset estimates and refresh controls. Set quota alerts and other notification rules by device, host or project, choose quiet hours and inspect delivery history.
+
+### Changed
+
+- New sessions prefer an available OMP setup when there is no saved or explicit provider choice. Quick prompts fill the composer without sending a message.
+- **Settings → Appearance** previews each palette's background, text and accent colors. The light and dark Slate palettes have higher contrast, with Sand and Sage as alternatives. Existing theme selections are preserved.
 
 ## 0.13.65 - 2026-12-12
 
