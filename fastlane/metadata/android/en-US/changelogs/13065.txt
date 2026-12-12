@@ -1,0 +1,5 @@
+Added
+- OMP 19.5: /handoff --local saves a brief of the conversation to a file on the host without calling a model, and replies with the file's path. The conversation and its context are unchanged. Other forms of /handoff work as before.
+- Reload configuration from disk and paseo reload list the settings in config.json that the daemon could not use, each with its reason.
+
+Full notes: https://github.com/emotionbug/Passession/releases
