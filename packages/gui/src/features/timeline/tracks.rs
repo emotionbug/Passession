@@ -1,5 +1,5 @@
 //! Port of `chrome/composer_tracks.dart` + `stream_chrome.dart` subagent rows:
-//! the floating track bar over the stream bottom (task progress and subagents)
+//! the floating track bar over the stream bottom (background work, tasks and subagents)
 //! and its panels (popover above the pill on wide layouts, bottom sheet on
 //! compact), with subagent open / archive / detach / delete-finished actions.
 
@@ -238,9 +238,16 @@ pub fn facts_line(providers: &[Value], agent: &Value) -> Option<String> {
 /// Which track panel is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackPanel {
+    Background,
     Tasks,
     Subagents,
 }
+
+pub(super) const TRACKS_PANELS: [TrackPanel; 3] = [
+    TrackPanel::Background,
+    TrackPanel::Tasks,
+    TrackPanel::Subagents,
+];
 
 pub struct TrackModel<'a> {
     pub tasks: &'a [Value],
@@ -357,6 +364,9 @@ fn pill(
     );
     let mut sx = x + 12.0;
     for ((bucket, text), sw) in segments.iter().zip(&widths) {
+        if sx + if bucket.is_some() { 22.0 } else { 8.0 } > x + w - 12.0 {
+            break;
+        }
         if let Some(bucket) = bucket {
             let center = dvec2(sx + 3.0, y + height * 0.5);
             // A status rollup is not a loading indicator. Do not redraw the
@@ -402,14 +412,16 @@ pub fn draw_bar(
     bottom: f64,
     w: f64,
     height: f64,
-    anchors: &mut [Area; 2],
+    anchors: &mut [Area; TRACKS_PANELS.len()],
 ) -> f64 {
     let outer = (w - 32.0).min(d.look.typo.content_max_width);
     let bx = x + (w - outer) * 0.5;
     let y = bottom - pill_clearance(d.look.compact) - height;
     let mut cursor = bx;
-    let has_tasks = !model.tasks.is_empty() || !model.provider_tasks.is_empty();
-    let pills = has_tasks as usize
+    let background = model.provider_tasks.iter().filter(|t| task_controls::is_background(t)).count();
+    let live = model.provider_tasks.len() - background;
+    let has_tasks = !model.tasks.is_empty() || live > 0;
+    let pills = (background > 0) as usize + has_tasks as usize
         + (!model.rows.is_empty() || model.delete != DeleteFinished::Idle) as usize;
     if pills > 0 {
         // Rows scrolled under the bar fade into the page above it instead of running into
@@ -433,13 +445,45 @@ pub fn draw_bar(
             .rect(cx, rect_xywh(left, y, band_w, bottom - y), bg, 0.0);
     }
     let avail = (outer - 4.0 * pills.saturating_sub(1) as f64).max(80.0);
-    let each = if pills > 0 {
-        avail / pills as f64
+    let mut each = avail / pills.max(1) as f64;
+    if background > 0 {
+        // Use the room left by short progress labels before abbreviating the
+        // only label that distinguishes background jobs from running agents.
+        let others = (pills - 1) as f64;
+        let room = avail - others * each.min(d.look.ui(92.0));
+        let count = background.to_string();
+        let full = if background == 1 {
+            t("backgroundWork.one")
+        } else {
+            ta("backgroundWork.many", &[("count", &count)])
+        };
+        let size = d.look.ui(12.0);
+        let segment = if d.kit.measure(cx, Font::Regular, size, 1.3, &full, None).x + 38.0 <= room {
+            (Some(StatusBucket::Running), full)
+        } else {
+            (None, ta("backgroundWork.short", &[("count", &count)]))
+        };
+        let pw = pill(
+            cx,
+            d,
+            cursor,
+            y,
+            height,
+            room,
+            &[segment],
+            open == Some(TrackPanel::Background),
+            "track:background",
+            &mut anchors[TrackPanel::Background as usize],
+        );
+        cursor += pw + 4.0;
+        if others > 0.0 {
+            each = (avail - pw) / others;
+        }
     } else {
-        avail
-    };
+        anchors[TrackPanel::Background as usize] = Area::Empty;
+    }
     if has_tasks {
-        let label = if model.provider_tasks.is_empty() {
+        let label = if live == 0 {
             let completed = model.tasks.iter()
                 .filter(|task| is_true(get(task, "completed")) || get(task, "status") == "completed")
                 .count();
@@ -447,10 +491,10 @@ pub fn draw_bar(
                 "message.todo.tasksProgress",
                 &[("completed", &completed.to_string()), ("total", &model.tasks.len().to_string())],
             )
-        } else if model.provider_tasks.len() == 1 {
+        } else if live == 1 {
             t("claudeTasks.activeOne")
         } else {
-            ta("claudeTasks.activeCount", &[("count", &model.provider_tasks.len().to_string())])
+            ta("claudeTasks.activeCount", &[("count", &live.to_string())])
         };
         let pw = pill(
             cx,
@@ -476,7 +520,7 @@ pub fn draw_bar(
             cursor,
             y,
             height,
-            each,
+            (bx + outer - cursor).max(each),
             &segments,
             open == Some(TrackPanel::Subagents),
             "track:subagents",
@@ -519,19 +563,23 @@ fn panel_rows(
     );
     let mut cy = y;
     match panel {
-        TrackPanel::Tasks => {
+        TrackPanel::Background | TrackPanel::Tasks => {
             if !model.provider_tasks.is_empty() {
                 cy += task_controls::draw(
                     cx,
                     d,
                     model.provider_tasks,
+                    panel == TrackPanel::Background,
                     model.requested_task_stops,
                     rect_xywh(x + 8.0, cy, w - 16.0, row_h),
                 );
-                if !model.tasks.is_empty() {
-                    d.kit.rect(cx, rect_xywh(x + 8.0, cy + 4.0, w - 16.0, 1.0), p.border_accent, 0.0);
-                    cy += 9.0;
-                }
+            }
+            if panel == TrackPanel::Background {
+                return cy - y;
+            }
+            if cy > y && !model.tasks.is_empty() {
+                d.kit.rect(cx, rect_xywh(x + 8.0, cy + 4.0, w - 16.0, 1.0), p.border_accent, 0.0);
+                cy += 9.0;
             }
             for task in model.tasks {
                 let r = rect_xywh(x + 4.0, cy, w - 8.0, row_h);
@@ -851,6 +899,7 @@ pub fn draw_panel(
     let p = d.look.palette;
     if d.look.compact {
         let title = t(match panel {
+            TrackPanel::Background => "backgroundWork.title",
             TrackPanel::Tasks => "message.todo.title",
             TrackPanel::Subagents => "subagents.title",
         });

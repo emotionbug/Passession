@@ -2542,6 +2542,14 @@
     "deleteFinishedConfirm": "Delete {{count}} finished subagents? Their transcripts are deleted too.",
     "deleteFinishedRetry": "Retry ({{failed}}/{{total}})"
   },
+  "backgroundWork": {
+    "title": "Background work",
+    "one": "1 background job",
+    "many": "{{count}} background jobs",
+    "short": "BG {{count}}",
+    "extension": "Extension",
+    "eval": "Code execution"
+  },
   "claudeTasks": {
     "activeOne": "1 live task",
     "activeCount": "{{count}} live tasks",

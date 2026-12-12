@@ -101,6 +101,13 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     text(value, key).ok_or_else(|| anyhow!("Missing {key}"))
 }
+fn clear_runtime_controls(snapshot: &mut Value) -> bool {
+    let fields = object(snapshot);
+    let ui = fields.remove(crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY);
+    let tasks = fields.remove("liveProviderTasks");
+    ui.is_some() || tasks.is_some()
+}
+
 fn object(value: &mut Value) -> &mut serde_json::Map<String, Value> {
     if !value.is_object() {
         *value = json!({});
@@ -731,7 +738,7 @@ impl AgentManager {
             tokio::task::spawn_blocking(move || Timeline::load(&path, &owned_id)).await??;
         object(&mut snapshot).remove("snapshotAvailability");
         // A resumed snapshot may have been sampled from the previous live cell.
-        object(&mut snapshot).remove(crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY);
+        clear_runtime_controls(&mut snapshot);
         snapshot["_live"] = json!(true);
         snapshot["_providerAvailable"] = json!(true);
         snapshot["lifecycle"] = json!("initializing");
@@ -924,7 +931,7 @@ impl AgentManager {
             data.event_error = Some(message.clone());
             data.owner_ended = true;
             data.snapshot["_live"] = json!(false);
-            object(&mut data.snapshot).remove(crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY);
+            clear_runtime_controls(&mut data.snapshot);
             data.pending_replacement = false;
             if let Some(turn) = text(&data.snapshot, "activeTurnId").map(str::to_owned) {
                 // A failed terminal commit may already have entered deduplication.

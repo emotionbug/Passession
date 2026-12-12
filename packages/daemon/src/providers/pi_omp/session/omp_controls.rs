@@ -152,7 +152,7 @@ fn account_feature(provider: &str, snapshot: &Value) -> Option<Value> {
 }
 
 impl Inner {
-    fn account_command(&self) -> Option<String> {
+    pub(super) fn account_command(&self) -> Option<String> {
         self.assets
             .lock()
             .unwrap()

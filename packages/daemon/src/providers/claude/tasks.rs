@@ -33,6 +33,7 @@ struct Task {
     kind: String,
     description: String,
     background: bool,
+    started_at_ms: i64,
     token: Option<Uuid>,
 }
 
@@ -130,6 +131,7 @@ impl TaskControls {
                         kind: task_kind.to_owned(),
                         description: frame["description"].as_str().unwrap_or_default().to_owned(),
                         background: frame["is_backgrounded"] == true,
+                        started_at_ms: chrono::Utc::now().timestamp_millis(),
                         token,
                     },
                 );
@@ -146,6 +148,7 @@ impl TaskControls {
                     }
                     return false;
                 }
+                let previous = task.background;
                 if let Some(background) = frame["patch"]["is_backgrounded"].as_bool() {
                     task.background = background;
                 }
@@ -161,7 +164,7 @@ impl TaskControls {
                     task.description = description.to_owned();
                     return true;
                 }
-                false
+                task.token.is_some() && task.background != previous
             }
             _ => false,
         }
@@ -182,7 +185,14 @@ impl TaskControls {
         tasks.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         tasks
             .into_iter()
-            .map(|(_, task)| json!({"token":task.token,"kind":task.kind,"description":task.description}))
+            .map(|(_, task)| {
+                let mut row = json!({"token":task.token,"kind":task.kind,"description":task.description});
+                if task.background && matches!(task.kind.as_str(), "local_bash" | "monitor_mcp" | "monitor_ws" | "mcp_task") {
+                    row["background"] = json!(true);
+                    row["startedAtMs"] = json!(task.started_at_ms);
+                }
+                row
+            })
             .collect()
     }
 
@@ -220,6 +230,27 @@ mod tests {
 
     fn token(controls: &TaskControls) -> Uuid {
         controls.list()[0]["token"].as_str().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn promoting_a_shell_moves_its_offer_without_duplicating_agents() {
+        let mut controls = TaskControls::default();
+        controls.observe(&init("2.1.330"));
+        let mut shell = start("b12345678", "local_bash", FIRST);
+        shell["is_backgrounded"] = json!(false);
+        assert!(controls.observe(&shell));
+        let offer = token(&controls);
+        assert!(controls.list()[0]["background"].is_null());
+        shell["subtype"] = json!("task_updated");
+        shell["patch"] = json!({"is_backgrounded":true});
+        assert!(controls.observe(&shell));
+        assert!(!controls.observe(&shell));
+        assert_eq!(token(&controls), offer);
+        assert!(controls.observe(&start("a12345678", "local_agent", SECOND)));
+        let rows = controls.list();
+        assert!(rows[0]["background"].is_null());
+        assert_eq!(rows[1]["background"], true);
+        assert!(rows[1]["startedAtMs"].is_i64());
     }
 
     #[test]

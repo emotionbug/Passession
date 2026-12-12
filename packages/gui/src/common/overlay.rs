@@ -638,7 +638,7 @@ struct Popover {
     id: u64,
     pass: PassId,
     trigger: Area,
-    peer: Area,
+    peers: Vec<Area>,
     body: Area,
     press: Option<(PopoverPointer, DVec2)>,
 }
@@ -665,7 +665,7 @@ impl AnchoredPopover {
                         return None;
                     }
                     popup.trigger = trigger;
-                    popup.peer = Area::Empty;
+                    popup.peers.clear();
                     popup.body = Area::Empty;
                     popup.press = None;
                     return Some(popup.id);
@@ -677,7 +677,7 @@ impl AnchoredPopover {
                 id,
                 pass,
                 trigger,
-                peer: Area::Empty,
+                peers: Vec::new(),
                 body: Area::Empty,
                 press: None,
             });
@@ -699,11 +699,12 @@ impl AnchoredPopover {
     }
 
     /// Publish the current drawn areas, also when a retained layer is replayed.
-    pub fn drawn_with_peer(&self, trigger: Area, peer: Area, body: Area) {
+    pub fn drawn_with_peers(&self, trigger: Area, peers: &[Area], body: Area) {
         POPOVERS.with(|popovers| {
             if let Some(p) = popovers.borrow_mut().iter_mut().find(|p| p.id == self.0) {
                 p.trigger = trigger;
-                p.peer = peer;
+                p.peers.clear();
+                p.peers.extend(peers.iter().copied().filter(|area| *area != trigger && !area.is_empty()));
                 p.body = body;
             }
         });
@@ -723,8 +724,9 @@ impl Popover {
     }
 
     fn outside(&self, cx: &Cx, abs: DVec2) -> bool {
-        ![self.trigger, self.peer, self.body]
+        ![self.trigger, self.body]
             .into_iter()
+            .chain(self.peers.iter().copied())
             .any(|area| float_drawn(cx, area) && area.clipped_rect(cx).contains(abs))
     }
 
@@ -1445,7 +1447,7 @@ mod tests {
         AnchoredPopover::toggle(&mut slot, &mut cx, trigger);
         slot.as_ref()
             .unwrap()
-            .drawn_with_peer(trigger, Area::Empty, body);
+            .drawn_with_peers(trigger, &[], body);
         shield_content(&mut cx, "main", page, true);
         test(&mut cx, areas, slot);
     }
@@ -1516,7 +1518,7 @@ mod tests {
         with_anchored_popover(|cx, [page, trigger, peer], mut slot| {
             let popup = slot.as_ref().unwrap();
             let owner = popup.0;
-            popup.drawn_with_peer(trigger, peer, Area::Empty);
+            popup.drawn_with_peers(trigger, &[peer], Area::Empty);
             for event in [popup_mouse(30.0, true), popup_mouse(30.0, false)] {
                 assert!(!handle_anchored_popover(cx, "main", page, &event, true));
                 assert!(slot.as_ref().unwrap().is_open());

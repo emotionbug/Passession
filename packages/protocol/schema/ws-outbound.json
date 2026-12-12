@@ -12556,7 +12556,10 @@
                                 "properties": {
                                   "token": { "type": "string" },
                                   "kind": { "type": "string" },
-                                  "description": { "type": "string" }
+                                  "description": { "type": "string" },
+                                  "background": { "type": "boolean" },
+                                  "command": { "type": "string" },
+                                  "startedAtMs": { "type": "integer" }
                                 },
                                 "required": ["token", "kind", "description"]
                               }
@@ -25916,7 +25919,10 @@
                                 "properties": {
                                   "token": { "type": "string" },
                                   "kind": { "type": "string" },
-                                  "description": { "type": "string" }
+                                  "description": { "type": "string" },
+                                  "background": { "type": "boolean" },
+                                  "command": { "type": "string" },
+                                  "startedAtMs": { "type": "integer" }
                                 },
                                 "required": ["token", "kind", "description"]
                               }

@@ -2544,6 +2544,14 @@
     "deleteFinishedConfirm": "완료된 하위 에이전트 {{count}}개를 삭제할까요? 대화 기록도 함께 삭제됩니다.",
     "deleteFinishedRetry": "다시 시도 ({{failed}}/{{total}})"
   },
+  "backgroundWork": {
+    "title": "백그라운드 작업",
+    "one": "백그라운드 작업 1개",
+    "many": "백그라운드 작업 {{count}}개",
+    "short": "백그라운드 {{count}}",
+    "extension": "확장 프로그램",
+    "eval": "코드 실행"
+  },
   "claudeTasks": {
     "activeOne": "실행 중인 작업 1개",
     "activeCount": "실행 중인 작업 {{count}}개",

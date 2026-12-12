@@ -337,7 +337,12 @@ Claude Code announces subagent lifecycle on its stream (`task_started` / `task_u
 - **On replay, `<session>/subagents/` holds every descendant beside the root.** Resolve the tree one proven generation at a time: the root transcript admits direct children, then each admitted sidechain transcript admits its children by `toolUseId`. `spawnDepth` orders candidates but does not establish ownership. Unresolved sidecars remain excluded as ambient or unrelated work.
 - **Replay `totalTokens` is a context-size reading, not cumulative spend.** Claude Code finalizes a subagent by summing the _last_ assistant message's usage block and shipping that as `usage.total_tokens`. Summing per-entry usage instead multiplies the cached prefix by the turn count and reports a number several times larger than the live path.
 
-The **live tasks** pill in the parent session shows individually stoppable tasks, including shells that do not belong in the Subagents track. Its action offers come from the current Claude stream only (2.1.330 or newer in the same major series), never from transcript replay. Claude can reuse a `task_id` on resume; the daemon offers a new token only for a newly declared `run_id` and sends only the provider's exact `stop_task` control to the owning process. A control acknowledgement is not a terminal task update. Do not emulate this on hosts without `providerTaskStop` or fall back to interrupting the session.
+**Background work** appears next to **Tasks** and **Subagents** while the parent session owns running jobs. Open it to see what is running, the command when available, and elapsed time. **Stop** cancels only the selected run, not the turn. Finished jobs disappear; reopening a transcript cannot revive a stop action.
+
+- OMP 19.5+ reports its live background jobs through the Passession extension. Task agents stay in **Subagents**. Launches that disable this extension (`--trusted-extension`, `--no-extensions`, `--no-tools` or `--no-ui`) do not provide this list.
+- Claude Code 2.1.330 or newer in the same major series reports background shells, monitors and MCP tasks. Other individually stoppable tasks stay under **Tasks**. Claude can reuse a `task_id` on resume; only a newly declared `run_id` gets a new stop action. A control acknowledgement is not a terminal task update.
+
+These controls require a connected host with `providerTaskStop`. Never fall back to interrupting the session.
 
 Archived Paseo subagents disappear from the track, by design. To remove one from the track without closing its tab, use the **archive button** on the row — it opens a confirm dialog and archives the subagent on confirm. Provider-owned rows have no individual Paseo lifecycle controls.
 

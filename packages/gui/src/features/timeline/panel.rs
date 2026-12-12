@@ -32,7 +32,7 @@ use super::session::{
 use super::store::with_store;
 use super::task_controls;
 use super::tool_sheet::SheetMotion;
-use super::tracks::{self, DeleteFinished, SubagentRow, TrackModel, TrackPanel};
+use super::tracks::{self, DeleteFinished, SubagentRow, TRACKS_PANELS, TrackModel, TrackPanel};
 use crate::common::file_drop::FileDropZone;
 use crate::common::overlay::{
     self, AnchoredPopover, DrawLayerScrim, DrawLayerTexture, LayerTexture, MenuEntry, MenuItem,
@@ -457,8 +457,12 @@ impl TrackMotion {
         self.presence
             .retarget(cx, 1.0, self.intent().resolve().spec);
         if !compact && let Some(old) = previous {
-            if self.pair.is_none() && old != panel {
-                self.pair = Some((old, panel));
+            if old != panel && self.pair.is_none_or(|(a, b)| panel != a && panel != b) {
+                // On a third click during a crossfade keep the more visible card.
+                let outgoing = self.pair.map_or(old, |(a, b)| {
+                    if self.peer.value() < 0.5 { a } else { b }
+                });
+                self.pair = Some((outgoing, panel));
                 self.peer.snap(0.0);
             }
             if let Some((from, _)) = self.pair {
@@ -544,7 +548,6 @@ impl TrackLayer {
     }
 }
 
-const TRACKS_PANELS: [TrackPanel; 2] = [TrackPanel::Tasks, TrackPanel::Subagents];
 const TRACK_SCRIM_ALPHA: f64 = 115.0 / 255.0;
 
 enum LightboxSource {
@@ -842,11 +845,11 @@ pub struct ChatPanel {
 
     // Tracks.
     #[rust]
-    track_anchors: [Area; 2],
+    track_anchors: [Area; 3],
     #[rust]
     track_motion: TrackMotion,
     #[rust]
-    track_layers: [Option<TrackLayer>; 2],
+    track_layers: [Option<TrackLayer>; 3],
     #[rust(DrawList2d::new(cx))]
     track_overlay: DrawList2d,
     #[live]
@@ -3810,6 +3813,7 @@ impl ChatPanel {
                     ui.core.refresh_host(&target.host_id);
                 }
             }
+            "track:background" => self.open_track(cx, ui, TrackPanel::Background),
             "track:tasks" => self.open_track(cx, ui, TrackPanel::Tasks),
             "track:subagents" => self.open_track(cx, ui, TrackPanel::Subagents),
             "track-close" => self.close_modal(cx, ui),
@@ -3938,6 +3942,17 @@ impl ChatPanel {
         }
     }
 
+    fn release_inactive_tracks(&mut self, cx: &mut Cx, active: TrackPanel) {
+        for (panel, layer) in TRACKS_PANELS.into_iter().zip(&mut self.track_layers) {
+            if panel != active
+                && self.track_motion.pair.is_none_or(|(a, b)| panel != a && panel != b)
+                && let Some(mut outgoing) = layer.take()
+            {
+                outgoing.release_capture(cx);
+            }
+        }
+    }
+
     fn open_track(&mut self, cx: &mut Cx, ui: &mut UiContext, panel: TrackPanel) {
         let compact = self.look(self.content_rect.size.x).compact;
         if !compact {
@@ -3956,6 +3971,7 @@ impl ChatPanel {
         }
         let same_layer = self.track_painted_panel == Some(panel);
         self.track_motion.show(cx, panel, compact);
+        self.release_inactive_tracks(cx, panel);
         self.track_hit_rect = None;
         self.modal = Some(Modal::Track(panel));
         if !same_layer {
@@ -4236,9 +4252,10 @@ impl Widget for ChatPanel {
             && let Event::KeyDown(key) = event
             && matches!(key.key_code, KeyCode::ReturnKey | KeyCode::Space)
             && key.modifiers == KeyModifiers::default()
-            && let Some(panel) = [TrackPanel::Tasks, TrackPanel::Subagents]
-                .into_iter()
-                .find(|panel| cx.has_key_focus(self.track_anchors[*panel as usize]))
+            && let Some(panel) = TRACKS_PANELS.into_iter().find(|panel| {
+                let area = self.track_anchors[*panel as usize];
+                !area.is_empty() && cx.has_key_focus(area)
+            })
             && let Some(ui) = scope.data.get_mut::<UiContext>()
         {
             if !key.is_repeat {
@@ -4828,7 +4845,12 @@ impl Widget for ChatPanel {
         let can_detach = self.feature("agentDetach");
         let delete_status = self.delete_status;
         if match self.modal {
-            Some(Modal::Track(TrackPanel::Tasks)) => tasks.is_empty() && provider_tasks.is_empty(),
+            Some(Modal::Track(TrackPanel::Background)) => {
+                !provider_tasks.iter().any(task_controls::is_background)
+            }
+            Some(Modal::Track(TrackPanel::Tasks)) => {
+                tasks.is_empty() && provider_tasks.iter().all(task_controls::is_background)
+            }
             Some(Modal::Track(TrackPanel::Subagents)) => rows.is_empty(),
             _ => false,
         } {
@@ -4915,7 +4937,7 @@ impl Widget for ChatPanel {
             clear_bottom =
                 clear_bottom.min(stream_bottom - self.chrome_layers[TRACKS].reach - chrome_gap);
         } else {
-            self.track_anchors = [Area::Empty; 2];
+            self.track_anchors = [Area::Empty; TRACKS_PANELS.len()];
         }
         if jump_visible {
             let clearance = if tracks_visible {
@@ -6069,7 +6091,8 @@ impl ChatPanel {
                 && (geometry_changed
                     || layer.layout.is_none()
                     || incoming_needs_hits
-                    || (dirty && !capture));
+                    || (!capture && (dirty || (panel == TrackPanel::Background
+                        && cx.draw_event.draw_list_will_redraw(cx, layer.list.id())))));
             if repaint {
                 self.track_dirty.set(false);
                 let texture_misses = crate::features::composer::texture_misses();
@@ -6213,10 +6236,9 @@ impl ChatPanel {
         if let Some(popup) = &self.track_popover
             && let Some(panel) = self.track_motion.panel
         {
-            let peer = TRACKS_PANELS[1 - panel as usize];
-            popup.drawn_with_peer(
+            popup.drawn_with_peers(
                 self.track_anchors[panel as usize],
-                self.track_anchors[peer as usize],
+                &self.track_anchors,
                 if self.track_hit_rect.is_some() {
                     self.track_popover_area
                 } else {
@@ -6274,9 +6296,7 @@ impl ChatPanel {
                     .as_ref()
                     .is_some_and(|layer| layer.capture.is_some()))
         {
-            if let Some(mut outgoing) = self.track_layers[1 - active as usize].take() {
-                outgoing.release_capture(cx);
-            }
+            self.release_inactive_tracks(cx, active);
             if let Some(layer) = &mut self.track_layers[active as usize] {
                 layer.release_capture(cx);
             }
@@ -7035,6 +7055,24 @@ mod modal_layer_tests {
         assert!(motion.presence.scheduled_frame().is_none());
         assert!(motion.peer.scheduled_frame().is_none());
         assert!(!track_tick(&mut motion, &mut cx, 6.0));
+    }
+
+    #[test]
+    fn track_switch_to_third_pill_before_the_first_crossfade_finishes() {
+        use TrackPanel::{Background, Subagents, Tasks};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut motion = TrackMotion::default();
+        motion.show(&mut cx, Background, false);
+        track_tick(&mut motion, &mut cx, 0.0);
+        track_tick(&mut motion, &mut cx, 1.0);
+        motion.show(&mut cx, Tasks, false);
+        motion.show(&mut cx, Subagents, false);
+        assert_eq!(motion.pair, Some((Background, Subagents)));
+        track_tick(&mut motion, &mut cx, 2.0);
+        track_tick(&mut motion, &mut cx, 3.0);
+        let size = dvec2(420.0, 100.0);
+        assert_eq!(motion.visual(Subagents, size).opacity, 1.0);
+        assert_eq!(motion.visual(Background, size).opacity, 0.0);
     }
 
     #[test]

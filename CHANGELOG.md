@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Background work** appears alongside Tasks and Subagents for running OMP jobs and supported Claude background tasks. See the command and elapsed time, and stop one job without interrupting the conversation.
+
 ## 0.13.65 - 2026-12-12
 
 ### Added

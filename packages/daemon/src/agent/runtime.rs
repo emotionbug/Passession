@@ -274,6 +274,11 @@ impl AgentManager {
         let mut snapshot = cell.data.lock().await.snapshot.clone();
         snapshot["capabilities"] = capabilities;
         snapshot["features"] = json!(session.features().as_ref());
+        // The first inventory can arrive before the session is attached to the cell.
+        let tasks = session.provider_tasks();
+        if !tasks.is_empty() {
+            snapshot["liveProviderTasks"] = Value::Array(tasks);
+        }
         snapshot["availableModes"] = json!(modes);
         snapshot["currentModeId"] = json!(mode);
         if let Some(mode) = mode {
@@ -1301,7 +1306,7 @@ impl AgentManager {
                             data.session = None;
                             data.pending_replacement = false;
                             snapshot["_live"] = json!(false);
-                            object(&mut snapshot).remove(extension_ui::SNAPSHOT_KEY);
+                            clear_runtime_controls(&mut snapshot);
                             cell.owner_ended.cancel();
                         }
                         if let Some(turn) = &turn
@@ -1847,7 +1852,7 @@ impl AgentManager {
         snapshot["activeTurn"] = Value::Null;
         snapshot["pendingPermissions"] = json!([]);
         snapshot["_live"] = json!(false);
-        object(&mut snapshot).remove(extension_ui::SNAPSHOT_KEY);
+        clear_runtime_controls(&mut snapshot);
         // Releasing an idle/history-only view is not user or provider activity.
         self.commit_snapshot(cell, snapshot.clone(), interrupted)
             .await?;
@@ -3117,6 +3122,7 @@ pub(super) mod tests {
             data.snapshot["cwd"] = json!(root.path());
             data.snapshot["createdAt"] = json!(now());
             data.snapshot["pendingPermissions"] = json!([{"id":"permission"}]);
+            data.snapshot["liveProviderTasks"] = json!([{"token":"expired","background":true}]);
             data.pending_replacement = true;
         }
         cell.sink
@@ -3155,6 +3161,7 @@ pub(super) mod tests {
         assert!(snapshot["activeTurnId"].is_null());
         assert!(snapshot["activeForegroundTurnId"].is_null());
         assert_eq!(snapshot["pendingPermissions"], json!([]));
+        assert!(snapshot.get("liveProviderTasks").is_none());
         assert!(manager.session(id).await.unwrap().is_none());
         assert!(!manager.has_in_flight_run(id).await.unwrap());
         assert!(cell.owner_ended.is_cancelled());

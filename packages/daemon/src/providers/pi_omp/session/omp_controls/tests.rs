@@ -150,6 +150,20 @@ fn fake_native_omp() {
         commands
     };
     println!("{}", json!({"type":"ready"}));
+    let job_token = uuid::Uuid::new_v4();
+    let inventory = |jobs: Value| {
+        println!(
+            "{}",
+            json!({"type":"extension_ui_request","method":"setStatus","id":"inventory",
+                "statusKey":bridge,"statusText":jobs.to_string()})
+        );
+    };
+    if args.lines().any(|arg| arg == "--paseo-background-fixture") {
+        let jobs = json!([{"token":job_token,"type":"bash","description":"Run tests",
+            "command":"cargo test","startedAtMs":1777777777000i64}]);
+        inventory(jobs.clone());
+        inventory(jobs);
+    }
     if args.lines().any(|arg| arg == "--paseo-extension-ui-fixture") {
         let (key, text) = if arg("--approval-mode") == Some("always-ask") {
             ("fresh", "new process")
@@ -491,6 +505,13 @@ fn fake_native_omp() {
                 } else if bridge.as_deref() == Some(name) {
                     let payload: Value =
                         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
+                    if let Some(token) = payload.get("cancelToken") {
+                        assert_eq!(token, &json!(job_token));
+                        inventory(json!([]));
+                        let result = json!({"requestId":payload["requestId"],"result":true});
+                        println!("{}", notice("cancel", format!("PASEO_COMMAND_RESULT {result}")));
+                        continue;
+                    }
                     assert_eq!(payload["provider"], provider);
                     assert_eq!(payload["sessionId"], native_id);
                     if let Some(selected) = payload.get("credentialId") {
@@ -816,6 +837,34 @@ async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
     let handle = session.describe_persistence().unwrap();
     assert_eq!(handle["sessionId"], original["sessionId"]);
     assert_eq!(handle["nativeHandle"], original["nativeHandle"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_background_inventory_is_live_and_stop_is_bound_to_the_offered_run() {
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &["--paseo-background-fixture"]).await;
+    let changed = |event: &Value| {
+        assert_ne!(event["type"], "omp_extension_ui");
+        event["type"] == "provider_tasks_changed"
+    };
+    until(&mut events, changed).await;
+    let offers = session.provider_tasks();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0]["background"], true);
+    assert_eq!(offers[0]["kind"], "shell");
+    assert_eq!(offers[0]["description"], "Run tests");
+    assert_eq!(offers[0]["command"], "cargo test");
+    assert_eq!(offers[0]["startedAtMs"], 1777777777000i64);
+    let token = offers[0]["token"].as_str().unwrap().parse().unwrap();
+    assert!(session.stop_provider_task(uuid::Uuid::new_v4()).await.is_err());
+    assert_eq!(session.provider_tasks(), offers);
+    assert!(session.set_mode("ask").await.is_err());
+    session.stop_provider_task(token).await.unwrap();
+    until(&mut events, changed).await;
+    assert!(session.provider_tasks().is_empty());
+    assert!(session.stop_provider_task(token).await.is_err());
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| changed(&event)));
     session.close().await.unwrap();
 }
 

@@ -78,7 +78,7 @@ pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSp
     }
 }
 
-/// Whether the session may load Passession's OMP extension (the Account picker's bridge).
+/// Whether the session may load Passession's account and background job controls.
 /// `--no-tools` rules it out since OMP 19.2: that flag loads no extension and refuses to start
 /// together with `--extension`.
 pub(super) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {

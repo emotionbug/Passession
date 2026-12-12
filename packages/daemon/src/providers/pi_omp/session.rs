@@ -89,6 +89,7 @@ struct State {
     features: Arc<[Value]>,
     account: Option<(String, Value)>,
     account_command_available: bool,
+    background_jobs: Vec<Value>,
     catalog_command_available: bool,
     models: Option<Vec<Value>>,
     auto_retry: Option<bool>,
@@ -136,6 +137,7 @@ impl State {
             || self.settling
             || self.mapper.has_pending_permissions()
             || !self.extension_results.is_empty()
+            || !self.background_jobs.is_empty()
     }
 
     fn set_native(&mut self, native: Value) {
@@ -192,8 +194,39 @@ struct ModeRuntime {
     receiver: mpsc::Receiver<Value>,
     state: Value,
     ui: Value,
+    background_jobs: Vec<Value>,
     notice: Option<String>,
     router: Arc<Router>,
+}
+
+/// The private status slot is a replacement inventory, not a dock status.
+fn background_jobs(frame: &Value, command: Option<&str>) -> Option<Vec<Value>> {
+    if frame["type"] != "extension_ui_request"
+        || frame["method"] != "setStatus"
+        || frame["statusKey"] != command?
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Job {
+        token: uuid::Uuid,
+        r#type: String,
+        description: String,
+        command: Option<String>,
+        started_at_ms: i64,
+    }
+    let jobs: Vec<Job> = serde_json::from_str(frame["statusText"].as_str().unwrap_or("[]"))
+        .unwrap_or_default();
+    Some(jobs.into_iter().map(|job| {
+        let kind = if job.r#type == "bash" { "shell" } else { &job.r#type };
+        let mut row = json!({"token":job.token,"kind":kind,"background":true,
+            "description":job.description,"startedAtMs":job.started_at_ms});
+        if let Some(command) = job.command {
+            row["command"] = Value::String(command);
+        }
+        row
+    }).collect())
 }
 
 struct CompactionGuard<'a> {
@@ -625,8 +658,20 @@ impl Inner {
             }
             return Ok(());
         }
+        if self.spec.family == "omp" && frame["method"] == "setStatus"
+            && let Some(jobs) = background_jobs(&frame, self.account_command().as_deref())
+        {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.background_jobs == jobs {
+                    return Ok(());
+                }
+                state.background_jobs = jobs;
+            }
+            return self.emit(json!({"type":"provider_tasks_changed","provider":self.spec.id})).await;
+        }
         // Output of an internal bridge command never belongs to the conversation. The
-        // command runs under the operation gate while idle, and its reply closes the
+        // command runs under the operation gate, and its reply closes the
         // window when the reader reaches it, so the order of frames decides, not timing.
         if self.spec.family == "omp"
             && frame["type"] == "command_output"
@@ -786,6 +831,7 @@ impl Inner {
                     return Ok(());
                 }
                 state.dead = true;
+                state.background_jobs.clear();
                 self.settle_changed.send_replace(());
                 state.native["isStreaming"] = json!(false);
                 state.native["isCompacting"] = json!(false);
@@ -1167,8 +1213,10 @@ impl Inner {
         // startup chrome for the generation handoff.
         let done = CancellationToken::new();
         let drain_done = done.clone();
+        let command = self.account_command();
         let drain = tokio::spawn(async move {
             let mut ui = Value::Null;
+            let mut jobs = Vec::new();
             loop {
                 let frame = tokio::select! {
                     biased;
@@ -1176,13 +1224,15 @@ impl Inner {
                     frame = receiver.recv() => frame,
                 };
                 let Some(frame) = frame else { break };
-                if frame["type"] == "extension_ui_request"
+                if let Some(snapshot) = background_jobs(&frame, command.as_deref()) {
+                    jobs = snapshot;
+                } else if frame["type"] == "extension_ui_request"
                     && let Some(patch) = super::extension_ui::patch(&frame)
                 {
                     super::extension_ui::apply(&mut ui, patch);
                 }
             }
-            (receiver, ui)
+            (receiver, ui, jobs)
         });
         let initialized = async {
             next.negotiate(launch::ready_timeout(&self.spec, config)).await?;
@@ -1209,7 +1259,7 @@ impl Inner {
         }
         .await;
         done.cancel();
-        let (receiver, ui) = match drain.await {
+        let (receiver, ui, background_jobs) = match drain.await {
             Ok(receiver) => receiver,
             Err(error) => {
                 next.close().await.ok();
@@ -1223,7 +1273,7 @@ impl Inner {
                 return Err(error);
             }
         };
-        Ok(ModeRuntime { runtime: next, receiver, state, ui, notice, router })
+        Ok(ModeRuntime { runtime: next, receiver, state, ui, background_jobs, notice, router })
     }
 
     async fn restart(self: &Arc<Self>, mode: &str) -> Result<()> {
@@ -1271,7 +1321,7 @@ impl Inner {
             }
             result => result?,
         };
-        let ModeRuntime { runtime: next, receiver, state, ui, notice, router } = replacement;
+        let ModeRuntime { runtime: next, receiver, state, ui, background_jobs, notice, router } = replacement;
         if self.closed.load(Ordering::Acquire) {
             router.close().await;
             next.close().await.ok();
@@ -1284,9 +1334,12 @@ impl Inner {
         let previous = self.runtime.lock().unwrap().replace(next.clone());
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.child_status.send_modify(|statuses| statuses.clear());
+        let jobs_changed;
         let ended_children = {
             let mut data = self.state.lock().unwrap();
             let ended_children = data.mapper.close_work();
+            jobs_changed = data.background_jobs != background_jobs;
+            data.background_jobs = background_jobs;
             data.mode = config["modeId"].as_str().map(str::to_owned);
             data.config = config;
             data.native = state;
@@ -1316,6 +1369,9 @@ impl Inner {
             previous.close().await.ok();
         }
         self.emit(super::extension_ui::replace(ui)).await?;
+        if jobs_changed {
+            self.emit(json!({"type":"provider_tasks_changed","provider":self.spec.id})).await?;
+        }
         self.accept_events(ended_children).await?;
         if let Some(notice) = notice {
             self.warn(notice).await?;
@@ -1778,6 +1834,7 @@ impl Session {
                 features: Arc::from([]),
                 account: None,
                 account_command_available: false,
+                background_jobs: Vec::new(),
                 catalog_command_available: false,
                 models: None,
                 auto_retry: None,
@@ -2582,6 +2639,33 @@ impl AgentSession for Session {
         if let Some(turn) = turn {
             self.inner.accept_events(vec![json!({"type":"turn_canceled","provider":self.provider(),"turnId":turn,"reason":"interrupted"})]).await?;
         }
+        Ok(())
+    }
+    fn provider_tasks(&self) -> Vec<Value> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.inner.state.lock().unwrap().background_jobs.clone()
+    }
+    async fn stop_provider_task(&self, token: uuid::Uuid) -> Result<()> {
+        let _gate = self.inner.lock_operation().await?;
+        let command = self.inner.account_command()
+            .ok_or_else(|| anyhow!("This session has no live OMP job controls"))?;
+        let key = token.to_string();
+        let offered = |state: &State| state.background_jobs.iter().any(|job| job["token"] == key);
+        {
+            let state = self.inner.state.lock().unwrap();
+            ensure!(
+                state.account_command_available && offered(&state),
+                "This background job is no longer running"
+            );
+        }
+        let reply = self.inner.extension(&command, json!({"cancelToken":token})).await?;
+        // The extension publishes the replacement inventory before acknowledging.
+        ensure!(
+            reply["result"] == true && !offered(&self.inner.state.lock().unwrap()),
+            "OMP did not confirm the background job stopped"
+        );
         Ok(())
     }
     async fn close(&self) -> Result<()> {
