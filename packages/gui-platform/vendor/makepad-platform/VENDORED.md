@@ -882,6 +882,10 @@ language change) redraws when it is next drawn; see its `VENDORED.md`.
 triple: the Passession web client is built for `wasm32-wasip1`, and the web
 backend's own modules are already selected by `target_arch = "wasm32"`.
 
+The console, clock and WebSocket declarations import from `env`, the module
+populated by `makepad-wasm-bridge`'s `init_env`. Rust 1.100.1's WASI linker
+otherwise rejects these six browser functions as unresolved native symbols.
+
 `src/os/web/web.rs` returned a constant `0.0` from `seconds_since_app_start`.
 It now reports the page time elapsed since `init_cx_os` (`Cx::time_now`, the
 bridge's `Date.now()`), as the native backends do with their start `Instant`;

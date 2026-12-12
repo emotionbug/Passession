@@ -84,6 +84,7 @@ use crate::studio::{AppToStudio,StudioLogItem};
 pub fn log_with_level(file_name:&str, line_start:u32, column_start:u32, line_end:u32, column_end:u32, message:String, level:LogLevel){
     // lets send out our log message on the studio websocket 
     #[cfg(target_arch = "wasm32")]{
+        #[link(wasm_import_module = "env")]
         extern "C" {
             pub fn js_console_log(u8_ptr: u32, len: u32);
             pub fn js_console_error(u8_ptr: u32, len: u32);
