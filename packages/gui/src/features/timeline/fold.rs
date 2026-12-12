@@ -151,6 +151,8 @@ pub struct TimelineFold {
     tools: HashMap<String, usize>,
     plugins: HashMap<String, usize>,
     users: HashMap<String, usize>,
+    /// Earlier entries cannot contain another unsettled compaction marker.
+    compaction_from: usize,
     /// The newest task list (`todo`) entry.
     todo: Option<usize>,
     /// How many stored rows are folded in.
@@ -158,12 +160,6 @@ pub struct TimelineFold {
 }
 
 /// Consecutive chunks cover consecutive sequences: their ranges coalesce.
-fn join_ranges(previous: &Value, next: &Value) -> Value {
-    let mut joined: Vec<Value> = list(previous).to_vec();
-    append_ranges(&mut joined, next);
-    Value::Array(joined)
-}
-
 fn append_ranges(joined: &mut Vec<Value>, next: &Value) {
     for range in list(next) {
         let start = int_of(get(range, "startSeq"));
@@ -182,35 +178,40 @@ fn append_ranges(joined: &mut Vec<Value>, next: &Value) {
     }
 }
 
-fn grow(previous: &Value, row: &Value, item: Value) -> Value {
-    let mut next = map(previous).clone();
-    next.insert("item".into(), item);
-    next.insert("seqEnd".into(), get(row, "seqEnd").clone());
-    let timestamp = if get(row, "timestamp").is_null() {
-        get(previous, "timestamp").clone()
-    } else {
-        get(row, "timestamp").clone()
-    };
-    next.insert("timestamp".into(), timestamp);
-    if !get(row, "turnId").is_null() {
-        next.insert("turnId".into(), get(row, "turnId").clone());
-    }
-    next.insert(
-        "sourceSeqRanges".into(),
-        join_ranges(
-            get(previous, "sourceSeqRanges"),
-            get(row, "sourceSeqRanges"),
-        ),
-    );
-    Value::Object(next)
-}
-
-/// Keeps published snapshots immutable, but appends subsequent chunks in a
-/// GUI batch without copying the already accumulated text again.
-fn append_text(previous: &mut Rc<Value>, row: &Value, chunk: &str) {
+/// Accumulate interleaved source ranges in place. Only a snapshot still
+/// displayed by a reader requires copying the previous range vector.
+fn grow<'a>(previous: &'a mut Rc<Value>, row: &Value) -> &'a mut JsonMap {
     let entry = Rc::make_mut(previous)
         .as_object_mut()
         .expect("projected row");
+    entry.insert("seqEnd".into(), get(row, "seqEnd").clone());
+    if !get(row, "timestamp").is_null() {
+        entry.insert("timestamp".into(), get(row, "timestamp").clone());
+    }
+    let ranges = entry.entry("sourceSeqRanges").or_insert_with(|| json!([]));
+    if !ranges.is_array() {
+        *ranges = json!([]);
+    }
+    append_ranges(
+        ranges.as_array_mut().expect("range array"),
+        get(row, "sourceSeqRanges"),
+    );
+    entry
+}
+
+fn update_item(previous: &mut Rc<Value>, row: &Value, item: Value) {
+    let entry = grow(previous, row);
+    entry.insert("item".into(), item);
+    if !get(row, "turnId").is_null() {
+        entry.insert("turnId".into(), get(row, "turnId").clone());
+    }
+}
+
+fn append_text(previous: &mut Rc<Value>, row: &Value, chunk: &str) {
+    let entry = grow(previous, row);
+    if !get(row, "turnId").is_null() {
+        entry.insert("turnId".into(), get(row, "turnId").clone());
+    }
     let item = entry
         .get_mut("item")
         .and_then(Value::as_object_mut)
@@ -221,27 +222,6 @@ fn append_text(previous: &mut Rc<Value>, row: &Value, chunk: &str) {
             item.insert("text".into(), Value::String(chunk.to_owned()));
         }
     }
-    entry.insert("seqEnd".into(), get(row, "seqEnd").clone());
-    if !get(row, "timestamp").is_null() {
-        entry.insert("timestamp".into(), get(row, "timestamp").clone());
-    }
-    if !get(row, "turnId").is_null() {
-        entry.insert("turnId".into(), get(row, "turnId").clone());
-    }
-    let ranges = entry.entry("sourceSeqRanges").or_insert_with(|| json!([]));
-    if !ranges.is_array() {
-        *ranges = json!([]);
-    }
-    append_ranges(
-        ranges.as_array_mut().expect("range array"),
-        get(row, "sourceSeqRanges"),
-    );
-}
-
-fn with_item(row: &Value, item: Value) -> Value {
-    let mut next = map(row).clone();
-    next.insert("item".into(), item);
-    Value::Object(next)
 }
 
 impl TimelineFold {
@@ -250,6 +230,7 @@ impl TimelineFold {
         self.tools.clear();
         self.plugins.clear();
         self.users.clear();
+        self.compaction_from = 0;
         self.todo = None;
         self.consumed = 0;
     }
@@ -264,6 +245,8 @@ impl TimelineFold {
     /// call, plugin card or prompt starts a new entry.
     pub(super) fn drop_front(&mut self, count: usize, rows: usize) {
         self.entries.drain(..count);
+        self.compaction_from = self.compaction_from.saturating_sub(count);
+        self.entries.shrink_to(rows.saturating_mul(2));
         for indexes in [&mut self.tools, &mut self.plugins, &mut self.users] {
             indexes.retain(|_, index| match index.checked_sub(count) {
                 Some(kept) => {
@@ -272,6 +255,7 @@ impl TimelineFold {
                 }
                 None => false,
             });
+            indexes.shrink_to(rows.saturating_mul(2));
         }
         self.todo = self.todo.and_then(|index| index.checked_sub(count));
         self.consumed = rows;
@@ -285,21 +269,14 @@ impl TimelineFold {
             "tool_call" => {
                 let identity = tool_identity(get(item, "callId"), get(row, "turnId"));
                 if let Some(&index) = self.tools.get(&identity) {
-                    let previous = self.entries[index].clone();
-                    let merged = merge_tool_call_item(get(&previous, "item"), item);
-                    let mut grown = grow(&previous, row, merged);
-                    let obj = grown.as_object_mut().expect("object");
-                    obj.insert("turnId".into(), get(&previous, "turnId").clone());
-                    if obj.get("turnId").is_some_and(Value::is_null) {
-                        obj.remove("turnId");
+                    let previous = &mut self.entries[index];
+                    let merged = merge_tool_call_item(get(previous, "item"), item);
+                    let entry = grow(previous, row);
+                    entry.insert("item".into(), merged);
+                    // A tool retains the original turn, including its absence.
+                    if entry.get("turnId").is_some_and(Value::is_null) {
+                        entry.remove("turnId");
                     }
-                    let timestamp = if get(row, "timestamp").is_null() {
-                        get(&previous, "timestamp").clone()
-                    } else {
-                        get(row, "timestamp").clone()
-                    };
-                    obj.insert("timestamp".into(), timestamp);
-                    self.entries[index] = Rc::new(grown);
                     return;
                 }
                 self.tools.insert(identity, self.entries.len());
@@ -319,8 +296,7 @@ impl TimelineFold {
                     value_text(get(item, "id"))
                 );
                 if let Some(&index) = self.plugins.get(&identity) {
-                    let previous = self.entries[index].clone();
-                    self.entries[index] = Rc::new(grow(&previous, row, item.clone()));
+                    update_item(&mut self.entries[index], row, item.clone());
                     return;
                 }
                 self.plugins.insert(identity, self.entries.len());
@@ -401,13 +377,14 @@ impl TimelineFold {
                 ) =>
             {
                 // Any outcome settles the pending compaction marker.
-                let pending = self.entries.iter().position(|entry| {
+                let pending = self.entries[self.compaction_from..].iter().position(|entry| {
                     let existing = get(entry, "item");
                     get(existing, "type") == "compaction" && get(existing, "status") == "loading"
                 });
-                if let Some(index) = pending {
-                    let previous = self.entries[index].clone();
-                    let existing = get(&previous, "item");
+                if let Some(offset) = pending {
+                    let index = self.compaction_from + offset;
+                    self.compaction_from = index + 1;
+                    let existing = get(&self.entries[index], "item");
                     let mut m = map(existing).clone();
                     m.insert("status".into(), get(item, "status").clone());
                     let trigger = if get(item, "trigger").is_null() {
@@ -422,9 +399,10 @@ impl TimelineFold {
                         get(item, "preTokens").clone()
                     };
                     m.insert("preTokens".into(), pre);
-                    self.entries[index] = Rc::new(grow(&previous, row, Value::Object(m)));
+                    update_item(&mut self.entries[index], row, Value::Object(m));
                     return;
                 }
+                self.compaction_from = self.entries.len();
             }
             "assistant_message" | "reasoning" => {
                 // normalizeChunk: carriage returns dropped; an empty chunk adds nothing.
@@ -461,10 +439,19 @@ impl TimelineFold {
         if kind == "todo" {
             self.todo = Some(self.entries.len());
         }
-        self.entries.push(Rc::new(with_item(
-            row,
-            next_item.unwrap_or_else(|| item.clone()),
-        )));
+        let next = match next_item {
+            Some(item) => {
+                let mut fields = map(row)
+                    .iter()
+                    .filter(|(key, _)| *key != "item")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<JsonMap>();
+                fields.insert("item".into(), item);
+                Value::Object(fields)
+            }
+            None => row.clone(),
+        };
+        self.entries.push(Rc::new(next));
     }
 }
 
@@ -532,6 +519,51 @@ mod streaming_fold_tests {
                 {"startSeq": 3, "endSeq": 5}
             ])
         );
+    }
+
+    #[test]
+    fn interleaved_tool_updates_preserve_published_ranges_and_turn() {
+        let mut fold = TimelineFold::default();
+        for seq in 1..=9 {
+            let mut event = chunk(seq, "", "");
+            event["item"] = json!({
+                "type": "tool_call", "callId": format!("call-{}", seq % 2),
+                "status": "running", "detail": {"type":"unknown", "input": {"seq":seq}}
+            });
+            fold.add("host", "agent", &event);
+        }
+        let before = fold.entries[0].clone();
+        let mut done = chunk(11, "", "");
+        done["item"] = json!({"type":"tool_call","callId":"call-1","status":"completed"});
+        fold.add("host", "agent", &done);
+        assert_eq!(before["item"]["status"], "running");
+        assert_eq!(before["seqEnd"], 9);
+        assert_eq!(list(&before["sourceSeqRanges"]).len(), 5);
+        let after = &fold.entries[0];
+        assert_eq!(after["item"]["status"], "completed");
+        assert_eq!(after["item"]["detail"]["input"]["seq"], 9);
+        assert_eq!(after["turnId"], "turn");
+        assert_eq!(after["sourceSeqRanges"][5], json!({"startSeq":11,"endSeq":11}));
+    }
+
+    #[test]
+    fn compaction_outcomes_settle_in_order_across_history_cuts_and_replay() {
+        let mut fold = TimelineFold::default();
+        let marker = |seq, status| json!({
+            "seqStart":seq, "seqEnd":seq, "item":{"type":"compaction", "status":status}
+        });
+        for (seq, status) in [(1, "completed"), (2, "loading"), (3, "loading"), (4, "failed")] {
+            fold.add("host", "agent", &marker(seq, status));
+        }
+        assert_eq!(fold.entries[1]["item"]["status"], "failed");
+        fold.drop_front(1, 3);
+        fold.add("host", "agent", &marker(5, "completed"));
+        assert_eq!(fold.entries[1]["seqStart"], 3);
+        assert_eq!(fold.entries[1]["seqEnd"], 5);
+        fold.reset();
+        fold.add("host", "agent", &marker(1, "loading"));
+        fold.add("host", "agent", &marker(2, "skipped"));
+        assert_eq!(fold.entries[0]["item"]["status"], "skipped");
     }
 
     #[test]

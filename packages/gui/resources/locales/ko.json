@@ -480,6 +480,7 @@
     "cancel": {
       "cancelingAgent": "에이전트 취소 중",
       "stopAgent": "에이전트 중지",
+      "updateHost": "화면에 표시된 작업만 안전하게 중지하려면 호스트를 업데이트하세요.",
       "interrupt": "중단"
     },
     "voice": {

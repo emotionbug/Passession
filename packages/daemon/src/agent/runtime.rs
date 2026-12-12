@@ -1421,6 +1421,9 @@ impl AgentManager {
                         pending.retain(|request| independent.iter().any(|id| request["id"] == *id));
                     }
                     snapshot["lastTurnOutcome"] = json!(kind);
+                    if let Some(turn) = &turn {
+                        snapshot["lastTurnId"] = json!(turn);
+                    }
                     if let Some(usage) = event.get("usage") {
                         merge(&mut snapshot["lastUsage"], usage);
                     }
@@ -3193,6 +3196,35 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn omp_restart_replacement_drops_unread_steers_from_the_previous_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let id = "00000000-0000-4000-8000-000000000081";
+        let cell = staged_cell(&app, id).await;
+        manager.release_event_stage(&cell).await?;
+        manager
+            .queue_submitted(&cell, &json!("revise"), Some("steer"))
+            .await?;
+        // Reload samples the live snapshot before closing its owner.
+        let sampled = manager.agent_snapshot(id).await?.unwrap();
+        assert_eq!(
+            snapshot_payload(&sampled)["queuedMessages"][0]["clientMessageId"],
+            "steer"
+        );
+        manager.close_cell(id, &cell).await?;
+        let (next, _receiver) = manager.make_cell(id, sampled, false).await?;
+        let payload = snapshot_payload(&next.data.lock().await.snapshot);
+        assert!(payload.get("queuedMessages").is_none());
+        assert!(payload["activeTurn"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pending_stage_failure_ends_running_state_and_allows_close() {
         let root = tempfile::tempdir().unwrap();
         let app = AppState::new(
@@ -3462,6 +3494,192 @@ pub(super) mod tests {
         payload
     }
 
+    /// Read a private native journal with the real parser, without launching a CLI.
+    async fn omp_history_session(
+        app: &AppState,
+        id: &str,
+        cell: &AgentCell,
+    ) -> Result<Arc<dyn AgentSession>> {
+        let provider = JsonlProvider::new(ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: Vec::new(),
+        });
+        let persistence = cell.data.lock().await.snapshot["persistence"].clone();
+        provider
+            .resume_session(
+                persistence,
+                json!({}),
+                LaunchContext {
+                    agent_id: id.into(),
+                    home: app.home.clone(),
+                    executable: app.executable.clone(),
+                    env: BTreeMap::new(),
+                    mcp_servers: json!({}),
+                    tool_catalog: json!([]),
+                    tool_manifest: json!([]),
+                    tool_executor: None,
+                    cancel: cell.cancel.child_token(),
+                },
+                json!({"purpose":"history"}),
+                cell.sink.clone(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn omp_restart_replays_interrupted_turn_without_resending_unread_steer() -> Result<()> {
+        use crate::agent::receipts::{Admission, Settlement};
+        use crate::providers::pi_omp::Mapper;
+
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let transcript = root.path().join("native.jsonl");
+        let id = "00000000-0000-4000-8000-000000000082";
+        let stamp = "2026-10-24T00:00:00.000Z";
+        let question = json!({"role":"user","timestamp":1720000000001_u64,"content":"continue"});
+        let reply = json!({"role":"assistant","responseId":"native-answer","content":[
+            {"type":"thinking","thinking":"checking"},{"type":"text","text":"first part"}
+        ]});
+        let steer = json!({"role":"user","timestamp":1720000000002_u64,"steering":true,"content":"continue"});
+        let lines = [
+            json!({"type":"session","version":3,"id":"native","cwd":root.path(),"timestamp":stamp}),
+            json!({"type":"message","id":"q","parentId":null,"timestamp":stamp,"message":question}),
+            json!({"type":"message","id":"a","parentId":"q","timestamp":stamp,"message":reply}),
+            json!({"type":"message","id":"s","parentId":"a","timestamp":stamp,"message":steer}),
+            json!({"type":"message","id":"tail","parentId":"s","timestamp":stamp,"message":{
+                "role":"assistant","content":[{"type":"text","text":"saved before disconnect"}]
+            }}),
+        ];
+        let journal = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        tokio::fs::write(&transcript, journal).await?;
+        let persistence = json!({"provider":"omp","sessionId":"native","nativeHandle":transcript,
+            "metadata":{"cwd":root.path(),"model":"test/model"}});
+        let request = json!({"prompt":"continue","activeTurnBehavior":"steer"});
+        let accepted = {
+            let app = AppState::new(home.clone(), root.path().into(), std::env::current_exe()?);
+            let manager = &app.agents;
+            let store = manager
+                .storage
+                .get_or_init(|| async { AgentStorage::new(home.clone()) })
+                .await;
+            let snapshot = json!({
+                "id":id,"provider":"omp","cwd":root.path(),"config":{},"persistence":persistence,
+                "createdAt":stamp,"updatedAt":stamp,"requiresAttention":false
+            });
+            let (cell, _receiver) = manager.make_cell(id, snapshot, true).await?;
+            cell.data.lock().await.ready = true;
+            let mut mapper = Mapper::new("omp", "omp");
+            mapper.begin_turn("turn");
+            manager
+                .apply_event(id, &cell, mapper.announce_turn(), false)
+                .await?;
+            manager
+                .record_submitted(
+                    id,
+                    &cell,
+                    &request["prompt"],
+                    Some("first"),
+                    Some("turn"),
+                    false,
+                )
+                .await?;
+            mapper.queue_client_message("continue", Some("first"));
+            mapper.queue_client_message("continue", Some("read"));
+            for frame in [
+                json!({"type":"message_end","message":question}),
+                json!({"type":"message_start","messageId":"rpc","message":{"role":"assistant","content":[]}}),
+                json!({"type":"message_end","messageId":"rpc","message":reply}),
+                json!({"type":"message_end","message":steer}),
+            ] {
+                for event in mapper.map(&frame) {
+                    manager.apply_event(id, &cell, event, false).await?;
+                }
+            }
+            let receipts = MessageReceipts::new(home.clone());
+            let Admission::Run(_owner) = receipts.admit(id, "unread", &request).await? else {
+                panic!("expected a new steer");
+            };
+            assert!(receipts.begin_dispatch(id, "unread").await?);
+            manager
+                .queue_submitted(&cell, &request["prompt"], Some("unread"))
+                .await?;
+            let accepted = receipts
+                .settle(
+                    id,
+                    "unread",
+                    Settlement::Accepted {
+                        result: Some(json!({"disposition":"steered"})),
+                        correlation: json!({"turnId":"turn","delivery":"steer"}),
+                    },
+                )
+                .await?;
+            store.flush(id).await?;
+            assert_eq!(store.get(id).await?.unwrap()["lastStatus"], "running");
+            // Drop the owner without a terminal frame or orderly manager shutdown.
+            accepted
+        };
+
+        let app = AppState::new(home.clone(), root.path().into(), std::env::current_exe()?);
+        let manager = &app.agents;
+        manager
+            .storage
+            .get_or_init(|| async { AgentStorage::new(home.clone()) })
+            .await;
+        manager
+            .receipts
+            .get_or_init(|| async { MessageReceipts::new(home) })
+            .await;
+        manager.restore_persisted_state().await?;
+        let closed = manager.agent_snapshot(id).await?.unwrap();
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["lastTurnOutcome"], "turn_canceled");
+        assert!(closed["activeTurn"].is_null());
+        assert!(closed.get("queuedMessages").is_none());
+        let mut retry = request;
+        retry["messageId"] = json!("unread");
+        let duplicate = manager.send(&json!({"kind":"owner"}), id, retry).await?;
+        assert_eq!(duplicate["deduplicated"], true);
+        assert_eq!(duplicate["receipt"], accepted);
+        assert!(manager.agents.read().await.is_empty());
+
+        let (cell, receiver) = manager.make_cell(id, closed, false).await?;
+        *cell.task.lock().await = Some(manager.start_events(id, &cell, receiver));
+        let session = omp_history_session(&app, id, &cell).await?;
+        manager
+            .register_session(id, &cell, session, Some(persistence), true)
+            .await?;
+        manager.hydrate_history(id, &cell, false).await?;
+        let resumed = manager.agent_snapshot(id).await?.unwrap();
+        assert_eq!(resumed["historySync"]["status"], "complete");
+        assert_eq!(resumed["status"], "idle");
+        assert!(resumed.get("queuedMessages").is_none());
+        let rows = Timeline::load(&manager.timeline_path(id)?, id)?.all_rows()?;
+        assert_eq!(rows.len(), 5);
+        for (index, client) in [(0, "first"), (3, "read")] {
+            assert_eq!(rows[index]["item"]["clientMessageId"], client);
+            assert_eq!(rows[index]["item"]["messageId"], client);
+            assert_eq!(rows[index]["turnId"], "turn");
+        }
+        assert_ne!(rows[0]["providerMessageId"], rows[3]["providerMessageId"]);
+        let marker = &rows[1]["item"]["metadata"]["ompStreamMessageId"];
+        assert!(marker.is_string());
+        assert_eq!(marker, &rows[2]["item"]["messageId"]);
+        assert_eq!(rows[4]["item"]["text"], "saved before disconnect");
+        assert_eq!(manager.receipts()?.get(id, "unread").await?, accepted);
+        manager.close_cell(id, &cell).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn omp_history_recovers_partial_checkpoint_before_public_timeline_and_live_events() {
         let root = tempfile::tempdir().unwrap();
@@ -3519,37 +3737,7 @@ pub(super) mod tests {
         let (cell, receiver) = manager.make_cell(id, snapshot, false).await.unwrap();
         assert!(!cell.data.lock().await.history_primed);
         *cell.task.lock().await = Some(manager.start_events(id, &cell, receiver));
-        let provider = JsonlProvider::new(ProviderSpec {
-            id: "omp".into(),
-            family: "omp".into(),
-            command: Vec::new(),
-            env: BTreeMap::new(),
-            options: json!({}),
-            defaults: json!({}),
-            runtime_settings: json!({}),
-            configured_models: Vec::new(),
-        });
-        // The real OMP parser reads a private fixture without launching or resuming a CLI.
-        let session = provider
-            .resume_session(
-                persistence,
-                json!({"cwd":root.path(),"model":"test/model"}),
-                LaunchContext {
-                    agent_id: id.into(),
-                    home,
-                    executable: app.executable.clone(),
-                    env: BTreeMap::new(),
-                    mcp_servers: json!({}),
-                    tool_catalog: json!([]),
-                    tool_manifest: json!([]),
-                    tool_executor: None,
-                    cancel: cell.cancel.child_token(),
-                },
-                json!({"purpose":"history"}),
-                cell.sink.clone(),
-            )
-            .await
-            .unwrap();
+        let session = omp_history_session(&app, id, &cell).await.unwrap();
         {
             let mut data = cell.data.lock().await;
             data.session = Some(session.clone());
@@ -3723,41 +3911,12 @@ pub(super) mod tests {
             .upsert(original.clone())
             .await
             .unwrap();
-        let provider = JsonlProvider::new(ProviderSpec {
-            id: "omp".into(),
-            family: "omp".into(),
-            command: Vec::new(),
-            env: BTreeMap::new(),
-            options: json!({}),
-            defaults: json!({}),
-            runtime_settings: json!({}),
-            configured_models: Vec::new(),
-        });
         let (cell, receiver) = manager
             .make_cell(id, original.clone(), false)
             .await
             .unwrap();
         *cell.task.lock().await = Some(manager.start_events(id, &cell, receiver));
-        let session = provider
-            .resume_session(
-                persistence.clone(),
-                json!({"cwd":root.path()}),
-                LaunchContext {
-                    agent_id: id.into(),
-                    home: home.clone(),
-                    executable: app.executable.clone(),
-                    env: BTreeMap::new(),
-                    mcp_servers: json!({}),
-                    tool_catalog: json!([]),
-                    tool_manifest: json!([]),
-                    tool_executor: None,
-                    cancel: cell.cancel.child_token(),
-                },
-                json!({"purpose":"history"}),
-                cell.sink.clone(),
-            )
-            .await
-            .unwrap();
+        let session = omp_history_session(&app, id, &cell).await.unwrap();
         let restored = manager
             .register_session(id, &cell, session, Some(persistence.clone()), true)
             .await
@@ -3803,26 +3962,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             *cell.task.lock().await = Some(manager.start_events(id, &cell, receiver));
-            let session = provider
-                .resume_session(
-                    persistence.clone(),
-                    json!({"cwd":root.path()}),
-                    LaunchContext {
-                        agent_id: id.into(),
-                        home: home.clone(),
-                        executable: app.executable.clone(),
-                        env: BTreeMap::new(),
-                        mcp_servers: json!({}),
-                        tool_catalog: json!([]),
-                        tool_manifest: json!([]),
-                        tool_executor: None,
-                        cancel: cell.cancel.child_token(),
-                    },
-                    json!({"purpose":"history"}),
-                    cell.sink.clone(),
-                )
-                .await
-                .unwrap();
+            let session = omp_history_session(&app, id, &cell).await.unwrap();
             manager
                 .register_session(id, &cell, session, Some(persistence.clone()), true)
                 .await

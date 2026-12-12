@@ -305,7 +305,13 @@ impl TimelineStore {
             .values()
             .any(|view| view.key == *key && view.holds_history);
         if let Some(session) = self.sessions.get_mut(key) {
+            let version = session.version;
             session.hold_history(held);
+            if session.version != version {
+                // The last reader can release its hold after layout, outside
+                // core dispatch. Other panes must also retire the old snapshot.
+                makepad_widgets::SignalToUI::set_ui_signal();
+            }
         }
     }
 

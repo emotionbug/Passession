@@ -49,8 +49,8 @@ use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -216,6 +216,58 @@ struct ModelSig {
     version: u64,
     track_clearance: f64,
     loading_older: bool,
+}
+
+/// Keep only the warm set in recency order. The stable-ID map also holds
+/// interaction state for every cold row the reader has ever scrolled past.
+#[derive(Default)]
+struct RowPresentations {
+    recent: VecDeque<Weak<RefCell<RowState>>>,
+    visible: Vec<Rc<RefCell<RowState>>>,
+    /// Portal widgets that can still reference the last measured transcript.
+    mounted: Vec<usize>,
+}
+
+impl RowPresentations {
+    fn release(&mut self, cx: &mut Cx, list: &WidgetRef) {
+        let portal = list.as_portal_list();
+        for index in self.mounted.drain(..) {
+            if let Some((_, widget)) = portal.get_item(index)
+                && let Some(mut row) = widget.as_chat_row().borrow_mut()
+            {
+                row.release_model(cx);
+            }
+        }
+        for state in self.recent.drain(..).filter_map(|old| old.upgrade()) {
+            state.borrow_mut().evict_presentation();
+        }
+    }
+
+    fn present(&mut self, state: &Rc<RefCell<RowState>>) {
+        let mut row = state.borrow_mut();
+        if !row.presented {
+            row.presented = true;
+            self.visible.push(state.clone());
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        // Measurement can visit a row more than once. Protect all of this
+        // frame's owners before evicting anything, even above the usual cap.
+        self.recent
+            .retain(|old| old.upgrade().is_some_and(|state| !state.borrow().presented));
+        let keep = 128usize.saturating_sub(self.visible.len());
+        let evict = self.recent.len().saturating_sub(keep);
+        for old in self.recent.drain(..evict) {
+            if let Some(state) = old.upgrade() {
+                state.borrow_mut().evict_presentation();
+            }
+        }
+        for state in self.visible.drain(..) {
+            state.borrow_mut().presented = false;
+            self.recent.push_back(Rc::downgrade(&state));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -784,7 +836,7 @@ pub struct ChatPanel {
     #[rust]
     row_states: HashMap<String, Rc<RefCell<RowState>>>,
     #[rust]
-    presentation_clock: u64,
+    presentations: RowPresentations,
     #[rust]
     ctx: Option<Rc<RowContext>>,
     #[rust(true)]
@@ -1100,17 +1152,39 @@ impl ChatPanel {
         self.dismiss_modal(cx);
         self.snap = None;
         self.snapshot_stale = true;
+        self.host = HostFacts::default();
         self.providers_request = None;
         self.providers_requested = false;
-        self.items.clear();
+        self.providers.clear();
+        self.presentations.release(cx, &self.list);
+        self.items = Vec::new();
+        self.stream_rows = Rc::default();
+        self.footer_at_end = false;
+        self.ctx = None;
         self.model_sig = None;
-        self.open_turns.clear();
-        self.row_states.clear();
+        self.open_turns = HashSet::new();
+        self.row_states = HashMap::new();
+        self.presentations = RowPresentations::default();
+        self.modal_canvas = Canvas::default();
+        self.asks.clear();
+        self.pending_actions.clear();
         self.sticky = true;
         self.at_bottom = true;
+        self.reader_scrolled = false;
+        self.pending_jump = None;
+        self.reveal_top = None;
+        self.reveal_attention = false;
+        self.attention_row = None;
         self.older = OlderPaging::default();
+        for (timer, _, _) in self.find_timers.drain(..) {
+            cx.stop_timer(timer);
+        }
         self.find = FindController::default();
         self.find_open = false;
+        self.find_focus_seen = 0;
+        self.find_field_rect = None;
+        self.find_scroll = None;
+        self.find_field.set_text(cx, "");
         self.rail = Rail::default();
         self.prompts_epoch = None;
         self.prompts_timeline = 0;
@@ -1127,6 +1201,12 @@ impl ChatPanel {
         self.archiving = false;
         self.unarchiving = false;
         self.unarchive_error = None;
+        self.error = None;
+        self.dismissed_toasts.clear();
+        self.toast_shown = None;
+        if !self.toast_timer.is_empty() {
+            cx.stop_timer(std::mem::replace(&mut self.toast_timer, Timer::empty()));
+        }
         self.attention = None;
         self.composer_version = None;
         self.reveals.clear();
@@ -1145,6 +1225,7 @@ impl ChatPanel {
                 self.pressed.cancel();
                 self.rail.hide(cx);
                 self.dismiss_modal(cx);
+                self.presentations.release(cx, &self.list);
             }
             self.redraw_session(cx);
         }
@@ -1165,7 +1246,7 @@ impl ChatPanel {
     /// Text that arrived while this conversation was off screen (hidden tab or
     /// pane, app in the background) is shown whole when it returns.
     fn release_reveal_backlog(&self) {
-        for state in self.row_states.values() {
+        for state in self.presentations.recent.iter().filter_map(Weak::upgrade) {
             state.borrow_mut().release_reveal_backlog();
         }
     }
@@ -1348,32 +1429,10 @@ impl ChatPanel {
     }
 
     fn row_state(&mut self, id: &str) -> Rc<RefCell<RowState>> {
-        self.row_states.entry(id.to_owned()).or_default().clone()
-    }
-
-    fn trim_row_presentations(&mut self, visible: &HashSet<String>) {
-        // Keep nearby recently visited rows warm, but never evict a row in the
-        // current measurement/final-paint pass, even in a very tall viewport.
-        let mut resident: Vec<_> = self
-            .row_states
-            .iter()
-            .filter_map(|(id, state)| {
-                let state = state.borrow();
-                (state.presentation_used != 0 && !visible.contains(id))
-                    .then(|| (state.presentation_used, id.clone()))
-            })
-            .collect();
-        resident.sort_unstable_by_key(|(used, _)| *used);
-        let evict = resident
-            .len()
-            .saturating_sub(128usize.saturating_sub(visible.len()));
-        for (_, id) in resident.into_iter().take(evict) {
-            if let Some(state) = self.row_states.get(&id) {
-                let mut state = state.borrow_mut();
-                state.evict_presentation();
-                state.presentation_used = 0;
-            }
+        if let Some(state) = self.row_states.get(id) {
+            return state.clone();
         }
+        self.row_states.entry(id.to_owned()).or_default().clone()
     }
 
     // ── snapshots ───────────────────────────────────────────────────────
@@ -2066,6 +2125,7 @@ impl ChatPanel {
         if self.row_states.len() > items.len() + 256 {
             let live: HashSet<&String> = items.iter().map(|i| &i.id).collect();
             self.row_states.retain(|k, _| live.contains(k));
+            self.row_states.shrink_to(items.len() + 256);
         }
         self.footer_at_end = footer_at_end;
         self.stream_rows = rows;
@@ -2525,8 +2585,10 @@ impl ChatPanel {
                 });
             }
             "cancel" => {
-                if let Some(target) = self.target.as_ref().filter(|target| !target.is_subagent()) {
-                    bridge::request_stop(ui, &target.host_id, &target.agent_id);
+                if let Some(target) = self.target.as_ref().filter(|target| !target.is_subagent())
+                    && let Some(snap) = &self.snap
+                {
+                    bridge::request_stop(ui, &target.host_id, &target.agent_id, &snap.agent);
                 }
             }
             "usage" => {
@@ -5023,30 +5085,28 @@ impl Widget for ChatPanel {
                     portal.set_first_id_and_scroll(self.items.len().saturating_sub(1), 0.0);
                     portal.set_tail_range(true);
                 }
-                let mut presented = HashSet::new();
                 while list_ref.draw_walk(cx, scope, walk).is_step() {
                     let Some(mut list) = portal.borrow_mut() else {
                         break;
                     };
                     list.set_item_range(cx, 0, self.items.len());
                     list.begin_measurement();
+                    self.presentations.mounted.clear();
                     while let Some(index) = list.next_visible_item(cx) {
                         let Some(item) = self.items.get(index).cloned() else {
                             continue;
                         };
                         let widget = list.item(cx, index, live_id!(Row));
-                        if let Some(ctx) = &self.ctx {
-                            let state = self.row_states.entry(item.id.clone()).or_default().clone();
-                            self.presentation_clock =
-                                self.presentation_clock.wrapping_add(1).max(1);
-                            state.borrow_mut().presentation_used = self.presentation_clock;
-                            presented.insert(item.id.clone());
+                        if let Some(ctx) = self.ctx.clone() {
+                            let state = self.row_state(&item.id);
+                            self.presentations.present(&state);
+                            self.presentations.mounted.push(index);
                             widget.as_chat_row().set_model(
                                 cx,
                                 RowModel {
                                     panel: self.uid,
                                     item,
-                                    ctx: ctx.clone(),
+                                    ctx,
                                     state,
                                 },
                             );
@@ -5066,7 +5126,7 @@ impl Widget for ChatPanel {
                         }
                     }
                 }
-                self.trim_row_presentations(&presented);
+                self.presentations.finish_frame();
                 if self.reader_scrolled {
                     // Only layout can determine whether the reader reached the
                     // newest edge. Scroll actions arrive before that layout.
@@ -5080,6 +5140,8 @@ impl Widget for ChatPanel {
                     portal.set_tail_range(at_end);
                 }
                 self.sync_history_hold();
+            } else {
+                self.presentations.release(cx, &self.list);
             }
             self.timeline_texture_wait = (crate::features::composer::texture_misses()
                 != texture_misses)
@@ -7566,9 +7628,8 @@ mod reading_hold_tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn timeline_handoff_first_draw_attaches_and_reentry_paints_available_rows() {
-        use paseo_gui_core::{CoreConfig, CoreEvent, CoreState, GuiCore};
+    fn with_native_panel(run: impl FnOnce(Cx, ChatPanel, UiContext)) {
+        use paseo_gui_core::{CoreConfig, GuiCore};
 
         let dir = std::env::temp_dir().join(format!("paseo-chat-handoff-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
@@ -7581,13 +7642,7 @@ mod reading_hold_tests {
             Arc::new(|| {}),
         )
         .unwrap();
-        let mut ui = UiContext::new(core.handle());
-        let host_state = |status| {
-            Arc::new(CoreState::new(
-                json!({"hosts": [{"serverId": "host", "status": status}]}),
-            ))
-        };
-        ui.state = host_state("connecting");
+        let ui = UiContext::new(core.handle());
         let mut cx = Cx::new(Box::new(|_, _| {}));
         ChatPanel::register_main_module(&mut cx);
         crate::app::live_design(&mut cx);
@@ -7595,22 +7650,19 @@ mod reading_hold_tests {
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
         let module = ChatPanel::live_type_info(&mut cx).module_id;
-        let mut panel =
-            ChatPanel::new_from_module(&mut cx, module, live_id!(ChatPanelRoot)).unwrap();
-        let target = ChatTarget {
-            host_id: "host".into(),
-            agent_id: "agent".into(),
-            ..Default::default()
-        };
-        let key = target.key();
-        panel.set_target(&mut cx, target);
-        panel.set_visible(&mut cx, true);
+        let panel = ChatPanel::new_from_module(&mut cx, module, live_id!(ChatPanelRoot)).unwrap();
+        run(cx, panel, ui);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        let pass = Pass::new(&mut cx);
-        pass.set_size(&mut cx, dvec2(420.0, 760.0));
-        let mut window = DrawList2d::new(&mut cx);
-        let overlay = Overlay::new(&mut cx);
-        let mut paint = |cx: &mut Cx, panel: &mut ChatPanel, ui: &mut UiContext| {
+    #[cfg(target_os = "linux")]
+    fn painter(cx: &mut Cx) -> impl FnMut(&mut Cx, &mut ChatPanel, &mut UiContext) + use<> {
+        let pass = Pass::new(cx);
+        pass.set_size(cx, dvec2(420.0, 760.0));
+        let mut window = DrawList2d::new(cx);
+        let overlay = Overlay::new(cx);
+        move |cx, panel, ui| {
             let event = DrawEvent {
                 redraw_all: true,
                 ..DrawEvent::default()
@@ -7626,7 +7678,34 @@ mod reading_hold_tests {
             overlay.end(&mut draw);
             window.end(&mut draw);
             draw.end_pass(&pass);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timeline_handoff_first_draw_attaches_and_reentry_paints_available_rows() {
+        with_native_panel(check_handoff);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_handoff(mut cx: Cx, mut panel: ChatPanel, mut ui: UiContext) {
+        use paseo_gui_core::{CoreEvent, CoreState};
+
+        let host_state = |status| {
+            Arc::new(CoreState::new(
+                json!({"hosts": [{"serverId": "host", "status": status}]}),
+            ))
         };
+        ui.state = host_state("connecting");
+        let target = ChatTarget {
+            host_id: "host".into(),
+            agent_id: "agent".into(),
+            ..Default::default()
+        };
+        let key = target.key();
+        panel.set_target(&mut cx, target);
+        panel.set_visible(&mut cx, true);
+        let mut paint = painter(&mut cx);
 
         // Host hello precedes the debounced State. The newly mounted root
         // has not received any widget event yet.
@@ -7664,9 +7743,160 @@ mod reading_hold_tests {
         assert!(panel.cover_area.is_empty());
         assert!(panel.items.iter().any(|item| item.id == "stream:seq:1"));
 
+        // Hiding detaches native owners but preserves selection for the same
+        // source. Moving to a different session must not await another paint.
+        let row = Rc::downgrade(&panel.row_states["stream:seq:1"]);
+        row.upgrade().unwrap().borrow_mut().selection = Some((0, 4));
+        panel.set_visible(&mut cx, false);
+        assert!(row.upgrade().unwrap().borrow().presentation_restoring);
+        assert_eq!(row.upgrade().unwrap().borrow().selection, Some((0, 4)));
+        panel.set_visible(&mut cx, true);
+        paint(&mut cx, &mut panel, &mut ui);
+        let transcript = Rc::downgrade(&panel.stream_rows);
+        panel.pending_jump = Some((1, 5.0, false));
+        panel.find_scroll = Some(("stream:seq:1".into(), 1));
+        panel.set_target(
+            &mut cx,
+            ChatTarget {
+                host_id: "host".into(),
+                agent_id: "empty".into(),
+                ..Default::default()
+            },
+        );
+        assert!(transcript.upgrade().is_none());
+        assert!(row.upgrade().is_none());
+        assert!(panel.pending_jump.is_none() && panel.find_scroll.is_none());
+        assert!(with_store(|store| !store.sessions.contains_key(&key)));
+
         with_store(|store| store.release_view(&mut cx, panel.uid));
-        drop(core);
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "large mixed OMP timeline and native session-switch timing benchmark"]
+    fn perf_timeline_mixed_session_switch() {
+        use super::super::markdown::worker::{MarkdownWorker, ParseOptions};
+        use super::super::session::RETAINED_ENTRIES;
+        use std::time::Instant;
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let mut paint = painter(&mut cx);
+            let target = |id: usize| ChatTarget {
+                host_id: "host".into(),
+                agent_id: format!("session-{id}"),
+                ..Default::default()
+            };
+            panel.set_visible(&mut cx, true);
+            for count in [10_000, 100_000] {
+                let key = target(count).key();
+                panel.set_target(&mut cx, target(count));
+                panel.ensure_session(&mut cx, &mut ui, true);
+                panel.detach();
+                let (ingest, fold) = with_store(|store| {
+                    store.with_session(&mut cx, &mut ui.effects, &key, |session, io| {
+                        // A reader holds the complete window while live data arrives.
+                        session.synced = true;
+                        let start = Instant::now();
+                        for index in 0..count {
+                            let turn = index / 5;
+                            let item = match index % 5 {
+                                0 => json!({"type":"user_message","text":format!("Check {turn}")}),
+                                1 => json!({"type":"reasoning","text":"Checking the workspace."}),
+                                2 => json!({"type":"tool_call","name":"read","callId":"read",
+                                    "status":"completed","detail":{"type":"read","filePath":"src/lib.rs"}}),
+                                3 => json!({"type":"compaction","status":"completed"}),
+                                _ => json!({"type":"assistant_message","text":"**Done** `src/lib.rs`"}),
+                            };
+                            session.on_event(io, &json!({"type":"agent_stream","payload":{
+                                "agentId":key.agent_id,"seq":index+1,"epoch":"current",
+                                "timestamp":"2026-12-01T00:00:00Z",
+                                "event":{"type":"timeline","provider":"omp",
+                                    "turnId":format!("turn-{turn}"),"item":item}
+                            }}));
+                        }
+                        let ingest = start.elapsed();
+                        let start = Instant::now();
+                        session.project();
+                        assert_eq!(session.timeline.len(), count);
+                        (ingest, start.elapsed())
+                    }).unwrap()
+                });
+                let start = Instant::now();
+                paint(&mut cx, &mut panel, &mut ui);
+                let cold = start.elapsed();
+                assert_eq!(response_messages(&panel.stream_rows).count(), count / 5);
+                let start = Instant::now();
+                for step in 1..=24 {
+                    let at = step * panel.items.len() / 25;
+                    panel.list.as_portal_list().set_first_id_and_scroll(at, -4.0);
+                    paint(&mut cx, &mut panel, &mut ui);
+                    assert!(panel.presentations.recent.len() <= 128.max(panel.presentations.mounted.len()));
+                }
+                let scroll = start.elapsed();
+                let full = Rc::downgrade(&panel.stream_rows);
+                let start = Instant::now();
+                panel.jump_to_latest(&mut cx);
+                panel.sync_history_hold();
+                paint(&mut cx, &mut panel, &mut ui);
+                let trim = start.elapsed();
+                assert!(full.upgrade().is_none());
+                assert_eq!(panel.snap.as_ref().unwrap().timeline.len(), RETAINED_ENTRIES);
+
+                let source = "한글 **‘버전’**을 `<b>` <i>ready</i> [label](<path>)\n\n```rust\nlet n = 1;\n```\n\n".repeat(count / 25);
+                let bytes = source.len();
+                let entry = Rc::new(json!({"item":{"type":"assistant_message","text":source}}));
+                let mut worker = MarkdownWorker::default();
+                let start = Instant::now();
+                while worker.candidate().is_none() {
+                    assert!(start.elapsed() < Duration::from_secs(30), "parser stalled");
+                    worker.update(
+                        ("row", "host", &key.agent_id),
+                        entry.clone(),
+                        false,
+                        ParseOptions { root: None, linkify: true, find: None },
+                        0.0,
+                        |_| false,
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let parse = start.elapsed();
+                let candidate = worker.candidate().unwrap();
+                assert_eq!(candidate.source_text(), source);
+                assert_eq!(candidate.tail.codes.len(), count / 25);
+
+                let start = Instant::now();
+                for id in 0..24 {
+                    let previous = Rc::downgrade(&panel.stream_rows);
+                    panel.set_target(&mut cx, target(id));
+                    assert!(previous.upgrade().is_none());
+                    panel.ensure_session(&mut cx, &mut ui, true);
+                    with_store(|store| {
+                        assert_eq!(store.sessions.len(), 1);
+                        store.with_session(&mut cx, &mut ui.effects, &target(id).key(), |s, io| {
+                            s.on_event(io, &json!({"type":"agent_stream","payload":{
+                                "agentId":s.key.agent_id,"seq":1,"epoch":"current",
+                                "event":{"type":"timeline","provider":"omp",
+                                    "item":{"type":"assistant_message","text":format!("session {id}")}}
+                            }}));
+                            s.project();
+                        }).unwrap();
+                    });
+                    paint(&mut cx, &mut panel, &mut ui);
+                    assert_eq!(panel.stream_rows[0].entry["item"]["text"], format!("session {id}"));
+                    panel.set_visible(&mut cx, false);
+                    panel.set_visible(&mut cx, true);
+                    paint(&mut cx, &mut panel, &mut ui);
+                }
+                panel.set_target(&mut cx, target(24));
+                assert!(with_store(|store| store.sessions.is_empty()));
+                eprintln!(
+                    "{count} rows: build+ingest {ingest:?}, fold {fold:?}, cold draw {cold:?}, \
+                     24 seeks {scroll:?}, trim+draw {trim:?}, parse {bytes} B {parse:?}, \
+                     24 cold+warm switches {:?}",
+                    start.elapsed()
+                );
+            }
+        });
     }
 
     fn snapshot() -> Snap {
@@ -7721,6 +7951,39 @@ mod reading_hold_tests {
                 kind: RowKind::Inset(*height),
             })
             .collect()
+    }
+
+    #[test]
+    fn scrolling_back_keeps_visible_rows_warm_and_restores_evicted_selection() {
+        let mut cache = RowPresentations::default();
+        let rows: Vec<_> = (0..130)
+            .map(|_| Rc::new(RefCell::new(RowState::default())))
+            .collect();
+        for row in &rows {
+            row.borrow_mut().preparing_height(245.0, 320.0, false);
+            cache.present(row);
+        }
+        rows[1].borrow_mut().selection = Some((1, 7));
+        cache.finish_frame();
+        assert!(rows.iter().all(|row| !row.borrow().presentation_restoring));
+
+        // An upward measurement revisits the oldest row. The two coldest
+        // remaining rows must give way, not the reader's anchor.
+        cache.present(&rows[0]);
+        cache.present(&rows[0]);
+        cache.finish_frame();
+        assert!(!rows[0].borrow().presentation_restoring);
+        assert!(rows[1].borrow().presentation_restoring);
+        assert!(rows[2].borrow().presentation_restoring);
+        assert!(!rows[3].borrow().presentation_restoring);
+
+        cache.present(&rows[1]);
+        cache.finish_frame();
+        let mut restored = rows[1].borrow_mut();
+        assert_eq!(restored.preparing_height(0.0, 320.0, true), 245.0);
+        assert_eq!(restored.selection, Some((1, 7)));
+        assert!(rows[3].borrow().presentation_restoring);
+        assert!(!rows[0].borrow().presentation_restoring);
     }
 
     #[test]

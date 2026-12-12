@@ -304,8 +304,12 @@ impl ParserMailbox {
 }
 
 fn parse_request(request: ParseRequest) {
-    let mut text = String::with_capacity(request.bytes - request.revision.start);
-    for chunk in request.chunks {
+    // A single capture slice already owns the complete tail. Only larger
+    // revisions need to join multiple UTF-8 slices before parsing.
+    let mut chunks = request.chunks.into_iter();
+    let mut text = chunks.next().unwrap_or_default();
+    text.reserve_exact(request.bytes - request.revision.start - text.len());
+    for chunk in chunks {
         text.push_str(&chunk);
     }
     let document = parse_document(
@@ -504,7 +508,10 @@ impl MarkdownWorker {
                 });
                 let start = previous
                     .filter(|old| {
-                        !replaces_previous
+                        // An open paragraph without a prefix always starts at
+                        // zero. Leave its whole-document scan to the parser.
+                        old.stable_end != 0
+                            && !replaces_previous
                             && latest.bytes >= old.stable_end
                             && incremental_safe(&latest.text()[old.stable_end..])
                     })
@@ -927,6 +934,35 @@ mod tests {
         );
         let followed = "🇦 rest";
         assert_eq!(revealed_end(followed, "🇦".len(), true), "🇦".len());
+    }
+
+    #[test]
+    fn captured_tail_preserves_markdown_and_graphemes_across_slices() {
+        let prefix = "첫 문단\n\n";
+        let tail = "**두 번째** 문단 e\u{301} 끝";
+        for chunks in [vec![tail], vec!["**두 ", "번째** 문단 e", "\u{301} 끝"]] {
+            let (result, receive) = mpsc::sync_channel(1);
+            let bytes = prefix.len() + tail.len();
+            parse_request(ParseRequest {
+                revision: ParseRevision {
+                    revision: 2,
+                    epoch: 1,
+                    reveal_bytes: bytes,
+                    live: false,
+                    inline: InlinePreparation::Background,
+                    start: prefix.len(),
+                    replaces_previous: false,
+                },
+                root: None,
+                linkify: true,
+                find: None,
+                result,
+                chunks: chunks.into_iter().map(str::to_owned).collect(),
+                bytes,
+            });
+            let parsed = receive.try_recv().unwrap();
+            assert_eq!(parsed.tail.blocks, model::parse(tail, None, true));
+        }
     }
 
     #[test]

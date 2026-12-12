@@ -78,13 +78,15 @@ pub(crate) fn keep_uploadable_files(ui: &mut UiContext, files: &mut Vec<UploadFi
 
 /// SDK codes whose outcome is unknown once the request was submitted.
 fn outcome_unknown(error: &ClientError) -> bool {
-    if let Some(flag) = error
-        .details
-        .as_ref()
-        .and_then(|d| d.get("outcomeUnknown"))
-        .and_then(Value::as_bool)
-    {
-        return flag;
+    if let Some(details) = &error.details {
+        if details["error"] == "agent_request_outcome_unknown"
+            || details["receipt"]["phase"] == "outcome_unknown"
+        {
+            return true;
+        }
+        if let Some(flag) = details["outcomeUnknown"].as_bool() {
+            return flag;
+        }
     }
     matches!(
         error.code.as_str(),
@@ -252,9 +254,15 @@ async fn upload_one(
         timeout: std::time::Duration::ZERO,
         ..RequestOptions::default()
     };
-    match client.upload_file(name, mime, &modified, &bytes, options).await {
+    match client
+        .upload_file(name, mime, &modified, &bytes, options)
+        .await
+    {
         Ok(mut response) => {
-            let file = response.get_mut("file").map(Value::take).unwrap_or_default();
+            let file = response
+                .get_mut("file")
+                .map(Value::take)
+                .unwrap_or_default();
             if response.get("error").is_some_and(|e| !e.is_null()) || file.is_null() {
                 let message = response
                     .get("error")

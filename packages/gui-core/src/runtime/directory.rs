@@ -5,8 +5,8 @@
 //! Partial hydration: the event feed is installed before any baseline, then the three lists
 //! hydrate independently. A failed list keeps its last complete rows and reports in
 //! `listErrors`; updates for a list still hydrating are queued in arrival order and applied
-//! after its baseline. A generation mismatch, or a feed restored during its own refresh,
-//! schedules one more pass on the host's current client (never debounced indefinitely).
+//! after its baseline. A new connection admitted during an old refresh schedules one more
+//! pass. Only that pass reinstalls the directory feeds: there is no gap-free feed replay.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
@@ -62,11 +62,8 @@ pub(crate) struct Directory {
     queued: Vec<Value>,
     generations: HashMap<&'static str, String>,
     sequences: HashMap<&'static str, i64>,
-    pub refreshing: bool,
-    refresh_client: Option<u64>,
-    resync_for: Option<u64>,
-    /// Refresh attempts started; directory observations remember theirs.
-    pub epoch: u64,
+    refresh_generation: Option<u64>,
+    resync_pending: bool,
     resync: Option<tokio::task::AbortHandle>,
     pub maintenance: Option<String>,
 }
@@ -359,54 +356,42 @@ fn require_success(payload: Value, request_type: &str) -> Result<Value, CoreErro
 /// Flutter `refreshHost`: a running refresh of an older client hydrates the current one again
 /// once it settles instead of handing back a refresh of the old client.
 pub(crate) fn refresh_host(core: &Rc<Core>, host: &Rc<Host>) {
-    if core.closing.get() || !core.contains(host) {
+    if core.closing.get() || !core.contains(host) || !host.reconnect_enabled() {
         return;
+    }
+    // Even if the old refresh hasn't settled, requests must wait for the new attempt.
+    if host.conn_generation().is_none() {
+        hosts::start_attempt(core, host);
     }
     {
         let mut dir = host.dir.borrow_mut();
-        if dir.refreshing {
-            if dir.refresh_client != Some(host.client_epoch.get()) {
-                dir.resync_for = Some(host.client_epoch.get());
-            }
+        if let Some(generation) = dir.refresh_generation {
+            dir.resync_pending |= generation != host.generation();
             return;
         }
-        dir.refreshing = true;
-    }
-    // Requests issued from now on wait for this attempt instead of failing as not connected.
-    if host.conn().is_none() {
-        host.enable();
-        hosts::start_attempt(core, host);
+        dir.refresh_generation = Some(host.generation());
     }
     let core = core.clone();
     let host = host.clone();
     tokio::task::spawn_local(async move {
-        loop {
+        while !core.closing.get()
+            && core.contains(&host)
+            && (host.connecting() || host.conn_generation().is_some())
+        {
             {
                 let mut dir = host.dir.borrow_mut();
-                dir.resync_for = None;
+                dir.resync_pending = false;
                 if let Some(timer) = dir.resync.take() {
                     timer.abort();
                 }
-                dir.epoch += 1;
-                dir.refresh_client = Some(host.client_epoch.get());
+                dir.refresh_generation = Some(host.generation());
             }
             refresh_once(&core, &host).await;
-            let again = {
-                let dir = host.dir.borrow();
-                let client = host.client_epoch.get();
-                !core.closing.get()
-                    && core.contains(&host)
-                    && dir.resync_for == Some(client)
-                    && host.detached_epoch.get() != Some(client)
-            };
-            if !again {
+            if !host.dir.borrow().resync_pending {
                 break;
             }
         }
-        let mut dir = host.dir.borrow_mut();
-        dir.refreshing = false;
-        dir.refresh_client = None;
-        dir.resync_for = None;
+        host.dir.borrow_mut().refresh_generation = None;
     });
 }
 
@@ -414,8 +399,10 @@ async fn refresh_once(core: &Rc<Core>, host: &Rc<Host>) {
     host.dir.borrow_mut().loading = true;
     *host.error.borrow_mut() = None;
     core.touch();
+    let generation = host.generation();
     if let Err(error) = hydrate(core, host).await
         && core.contains(host)
+        && host.generation() == generation
     {
         *host.error.borrow_mut() = Some(error);
     }
@@ -423,22 +410,20 @@ async fn refresh_once(core: &Rc<Core>, host: &Rc<Host>) {
         let mut dir = host.dir.borrow_mut();
         dir.hydrating.clear();
         dir.loading = false;
+        if host.generation() != generation {
+            dir.queued.clear();
+        }
     }
     drain(core, host);
     core.touch();
 }
 
 async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
-    let conn = match hosts::connect(core, host).await {
-        Ok(conn) => conn,
-        Err(error) => {
-            let selector = host.selector.borrow().clone();
-            if let Some(selector) = selector {
-                selector.report_active_failure(&host.config_id(), &error);
-            }
-            return Err(error);
-        }
-    };
+    let conn = hosts::connect(core, host).await?;
+    let current = || !conn.closed.get() && core.contains(host);
+    if !current() {
+        return Ok(());
+    }
     let actual = conn.server_id();
     if actual.is_empty() {
         return Err(CoreError::new(
@@ -496,9 +481,6 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         dir.hydrating.extend(["project", "workspace", "agent"]);
         dir.queued.clear();
     }
-    let client = host.client_epoch.get();
-    let epoch = host.dir.borrow().epoch;
-    let current = || core.contains(host) && host.client_epoch.get() == client;
     // Explicit-event clients receive these broadcasts only while an owned feed is installed.
     // Establish it before baselines so updates during pagination are queued, not lost.
     let mut events: Vec<Value> = EVENTS.iter().map(|e| Value::from(*e)).collect();
@@ -513,11 +495,10 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         host,
         json!({"type":"session.events.set_subscription.request","events":events,"notifications":true}),
         "session.events.set_subscription.response",
-        epoch,
     )
     .await
     {
-        if !current() || host.conn_generation() != Some(conn.generation) {
+        if !current() {
             return Err(error);
         }
         core.error(Some(&actual), error.clone());
@@ -527,7 +508,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
     host.dir.borrow_mut().loading = false;
     core.touch();
     let background = conn.supports("backgroundWorkspaces");
-    let projects = hydrate_list(core, host, "project", async {
+    let projects = hydrate_list(core, host, &conn, "project", async {
         let snapshot = require_success(
             conn.request(
                 json!({"type":"project.list.request"}),
@@ -548,7 +529,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         }
         Ok(())
     });
-    let workspaces = hydrate_list(core, host, "workspace", async {
+    let workspaces = hydrate_list(core, host, &conn, "workspace", async {
         let rows = observed_pages(
             core,
             host,
@@ -556,8 +537,6 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
             "fetch_workspaces_request",
             "fetch_workspaces_response",
             background,
-            epoch,
-            client,
             "workspace",
         )
         .await?;
@@ -568,7 +547,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         }
         Ok(())
     });
-    let agents = hydrate_list(core, host, "agent", async {
+    let agents = hydrate_list(core, host, &conn, "agent", async {
         let rows = observed_pages(
             core,
             host,
@@ -576,8 +555,6 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
             "fetch_agents_request",
             "fetch_agents_response",
             background,
-            epoch,
-            client,
             "agent",
         )
         .await?;
@@ -600,7 +577,6 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
             host,
             json!({"type":"hosts.list.request","observe":true}),
             "hosts.list.response",
-            epoch,
         )
         .await?;
         hosts::discover_routes(core, host, &snapshot["directory"]);
@@ -658,10 +634,14 @@ fn cursor(dir: &mut Directory, kind: &'static str, payload: &Value) {
 async fn hydrate_list(
     core: &Rc<Core>,
     host: &Rc<Host>,
+    conn: &Conn,
     kind: &'static str,
     load: impl Future<Output = Result<(), CoreError>>,
 ) {
     let result = load.await;
+    if conn.closed.get() {
+        return;
+    }
     {
         let mut dir = host.dir.borrow_mut();
         match result {
@@ -681,7 +661,6 @@ async fn hydrate_list(
 }
 
 /// Subscribes a directory list, then walks every page (Flutter observe + `_allPages`).
-#[allow(clippy::too_many_arguments)]
 async fn observed_pages(
     core: &Rc<Core>,
     host: &Rc<Host>,
@@ -689,16 +668,14 @@ async fn observed_pages(
     request: &str,
     response: &str,
     background: bool,
-    epoch: u64,
-    client: u64,
     kind: &'static str,
 ) -> Result<Option<Vec<Value>>, CoreError> {
     let mut message = json!({"type":request,"subscribe":{},"page":{"limit":PAGE}});
     if background {
         message["includeBackground"] = true.into();
     }
-    let (id, snapshot) = requests::observe_internal(core, host, message, response, epoch).await?;
-    let current = || core.contains(host) && host.client_epoch.get() == client;
+    let (id, snapshot) = requests::observe_internal(core, host, message, response).await?;
+    let current = || !conn.closed.get() && core.contains(host);
     if !current() {
         requests::release_observation(core, &id);
         return Ok(None);
@@ -731,7 +708,7 @@ async fn observed_pages(
             .await?,
             request,
         )?;
-        if host.client_epoch.get() != client {
+        if !current() {
             return Err(CoreError::new(
                 "DIRECTORY_CLIENT_CHANGED",
                 "Host connection changed during directory pagination.",
@@ -1001,9 +978,12 @@ fn remove_permission(agent: &mut Arc<Value>, request_id: &Value) -> bool {
 /// Flutter `_scheduleResync`: a running refresh hydrates again after its current attempt;
 /// otherwise one refresh starts 150 ms after the first request, and later requests join it.
 pub(crate) fn schedule_resync(core: &Rc<Core>, host: &Rc<Host>) {
+    if host.conn_generation().is_none() {
+        return;
+    }
     let mut dir = host.dir.borrow_mut();
-    if dir.refreshing {
-        dir.resync_for = Some(host.client_epoch.get());
+    if dir.refresh_generation.is_some() {
+        dir.resync_pending = true;
         return;
     }
     if dir.resync.is_some() {
@@ -1022,21 +1002,6 @@ pub(crate) fn schedule_resync(core: &Rc<Core>, host: &Rc<Host>) {
 pub(crate) fn cancel_resync(host: &Rc<Host>) {
     if let Some(timer) = host.dir.borrow_mut().resync.take() {
         timer.abort();
-    }
-}
-
-/// A directory feed restored after reconnecting has no replay history: a feed restored while
-/// its own refresh still runs needs another pass (Flutter `_observationLifecycle`).
-pub(crate) fn observation_restored(core: &Rc<Core>, host: &Rc<Host>, epoch: u64) {
-    if core.contains(host) && host.dir.borrow().epoch == epoch {
-        schedule_resync(core, host);
-    }
-}
-
-pub(crate) fn observation_failed(core: &Rc<Core>, host: &Rc<Host>, error: CoreError) {
-    if core.contains(host) {
-        *host.error.borrow_mut() = Some(error);
-        core.touch();
     }
 }
 

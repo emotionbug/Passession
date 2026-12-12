@@ -942,7 +942,10 @@ impl Canvas {
     fn source_slice(&self, start: usize, end: usize) -> String {
         let (start, end) = (self.source_boundary(start), self.source_boundary(end));
         let mut text = String::with_capacity(end.saturating_sub(start));
-        for run in &self.runs {
+        let first = self
+            .runs
+            .partition_point(|run| run.offset + run.len <= start);
+        for run in &self.runs[first..] {
             if let Some(sep) = run.separator {
                 let at = run.offset - sep.len_utf8();
                 if at >= start && at < end {
@@ -1038,7 +1041,7 @@ impl Canvas {
     }
 
     fn offset_at_impl(&self, rel: DVec2, handle: bool) -> Option<usize> {
-        let mut best: Option<(f64, usize)> = None;
+        let mut best: Option<(f64, &TextRun)> = None;
         for run in &self.runs {
             if let Some(clip) = run.clip
                 && !clip.contains(rel)
@@ -1066,41 +1069,45 @@ impl Canvas {
             if best.is_some_and(|(d, _)| d <= distance) {
                 continue;
             }
-            let visible = run
-                .clip
-                .map(|clip| {
-                    dvec2(
-                        rel.x
-                            .clamp(clip.pos.x, (clip.pos.x + clip.size.x).max(clip.pos.x)),
-                        rel.y
-                            .clamp(clip.pos.y, (clip.pos.y + clip.size.y).max(clip.pos.y)),
-                    )
-                })
-                .unwrap_or(rel)
-                - run.origin;
-            let point = Point::new(
-                visible.x.clamp(0.0, size.x) as f32,
-                visible.y.clamp(0.0, size.y.max(0.0)) as f32,
-            );
-            let cursor = run.laidout.point_in_lpxs_to_cursor(point);
-            best = Some((distance, run.offset + cursor.index.min(run.len)));
+            best = Some((distance, run));
+            if distance == 0.0 {
+                break;
+            }
         }
-        best.map(|(_, offset)| offset)
+        let (_, run) = best?;
+        let size = laidout_size(&run.laidout);
+        let visible = run
+            .clip
+            .map(|clip| {
+                dvec2(
+                    rel.x
+                        .clamp(clip.pos.x, (clip.pos.x + clip.size.x).max(clip.pos.x)),
+                    rel.y
+                        .clamp(clip.pos.y, (clip.pos.y + clip.size.y).max(clip.pos.y)),
+                )
+            })
+            .unwrap_or(rel)
+            - run.origin;
+        let point = Point::new(
+            visible.x.clamp(0.0, size.x) as f32,
+            visible.y.clamp(0.0, size.y.max(0.0)) as f32,
+        );
+        let cursor = run.laidout.point_in_lpxs_to_cursor(point);
+        Some(run.offset + cursor.index.min(run.len))
     }
 
     /// Endpoint geometry in current draw coordinates, retaining inner pane clipping.
     pub fn caret_rect(&self, offset: usize, prefer_next: bool) -> Option<Rect> {
-        let run = if prefer_next {
+        let index = if prefer_next {
             self.runs
-                .iter()
-                .rev()
-                .find(|run| offset >= run.offset && offset <= run.offset + run.len)
+                .partition_point(|run| run.offset <= offset)
+                .checked_sub(1)?
         } else {
             self.runs
-                .iter()
-                .find(|run| offset >= run.offset && offset <= run.offset + run.len)
-        }?;
-        if run.laidout.rows.is_empty() {
+                .partition_point(|run| run.offset + run.len < offset)
+        };
+        let run = self.runs.get(index)?;
+        if offset < run.offset || offset > run.offset + run.len || run.laidout.rows.is_empty() {
             return None;
         }
         let index = floor_char_boundary(&run.laidout.text, offset - run.offset);
@@ -1174,19 +1181,15 @@ impl Canvas {
     /// Word around `offset` (double-tap / long-press selection).
     pub fn word_at(&self, offset: usize) -> (usize, usize) {
         let offset = self.source_boundary(offset);
-        let Some(index) = self
-            .runs
-            .iter()
-            .position(|run| offset >= run.offset && offset < run.offset + run.len)
-            .or_else(|| {
-                (offset == self.source_len)
-                    .then(|| self.runs.len().checked_sub(1))
-                    .flatten()
-            })
-        else {
+        let index = if offset == self.source_len {
+            self.runs.len().saturating_sub(1)
+        } else {
+            self.runs
+                .partition_point(|run| run.offset + run.len <= offset)
+        };
+        let Some(run) = self.runs.get(index).filter(|run| run.offset <= offset) else {
             return (offset, offset);
         };
-        let run = &self.runs[index];
         // A rich paragraph is one indexed run. Only legacy adjacent runs without
         // separators require joining for cross-run Unicode word boundaries.
         let joined_before = index > 0 && run.separator.is_none();
@@ -1217,7 +1220,13 @@ impl Canvas {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for run in &self.runs {
+        let first = self
+            .runs
+            .partition_point(|run| run.offset + run.len <= start);
+        for run in &self.runs[first..] {
+            if run.offset >= end {
+                break;
+            }
             let a = start.max(run.offset);
             let b = end.min(run.offset + run.len);
             if a >= b {
@@ -1376,6 +1385,34 @@ mod range_rect_tests {
 
     fn row_top(laidout: &LaidoutText, row: usize) -> f64 {
         (laidout.rows[row].origin_in_lpxs.y - laidout.rows[row].ascender_in_lpxs) as f64
+    }
+
+    #[test]
+    fn scrolling_selection_preserves_run_boundary_affinity_and_offscreen_copy() {
+        let mut layouter = Layouter::new(Settings::default());
+        let mut canvas = Canvas::default();
+        for (index, text) in ["above", "한글", "below"].into_iter().enumerate() {
+            canvas.add_run(
+                layout(&mut layouter, text, None),
+                dvec2(0.0, 50.0 * index as f64),
+                (index == 2).then_some('\n'),
+            );
+        }
+        let boundary = "above".len();
+        let before = canvas.caret_rect(boundary, false).unwrap();
+        let after = canvas.caret_rect(boundary, true).unwrap();
+        assert!(before.pos.y < after.pos.y);
+        assert_eq!(canvas.offset_at(dvec2(0.0, 50.0)), Some(boundary));
+        let newline = "above한글".len();
+        assert_eq!(canvas.word_at(newline), (newline, newline));
+        canvas.viewport = Some(rect_xywh(0.0, 45.0, 120.0, 40.0));
+        canvas.selection = Some((canvas.source_len(), boundary));
+        assert_eq!(canvas.selected_text().as_deref(), Some("한글\nbelow"));
+        let rects = canvas.selection_rects();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].pos.y, after.pos.y);
+        canvas.selection = Some((newline, canvas.source_len()));
+        assert_eq!(canvas.selected_text().as_deref(), Some("\nbelow"));
     }
 
     /// An inline-code chip pads every rect of its range, so a row the range

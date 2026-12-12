@@ -52,6 +52,31 @@ fn default_draft() -> Value {
     json!({"text": "", "attachments": [], "images": [], "queue": [], "config": {}})
 }
 
+fn tracks_message(draft: &Value, id: &str) -> bool {
+    draft["pending"]["messageId"] == id
+        || draft["failedMessage"]["messageId"] == id
+        || list_ref(&draft["queue"])
+            .iter()
+            .any(|item| item["messageId"] == id)
+}
+
+// Delivery evidence is needed only while a local draft could act on it.
+// The daemon, not the editor, owns the session's receipt history.
+fn prune_receipts(draft: &mut Value) {
+    let Some(receipts) = draft.get_mut("receipts") else {
+        return;
+    };
+    let mut receipts = receipts.take();
+    if let Some(records) = receipts.as_object_mut() {
+        records.retain(|id, _| tracks_message(draft, id));
+        if !records.is_empty() {
+            draft["receipts"] = receipts;
+            return;
+        }
+    }
+    remove(draft, "receipts");
+}
+
 /// receipt is accepted, or submitted with acknowledgement no longer pending.
 pub fn receipt_resolved(receipt: &Value) -> bool {
     let phase = s(get(receipt, "phase"));
@@ -225,6 +250,7 @@ impl DraftStore {
                     })
                     .collect();
                 set(&mut value, "queue", Value::Array(queue));
+                prune_receipts(&mut value);
                 self.replace_image_ids(key, get(&value, "images"));
                 self.drafts.insert(key.clone(), Rc::new(value));
                 self.changed.insert(key.clone());
@@ -341,6 +367,9 @@ impl DraftStore {
         }
         if let (Some(target), Value::Object(source)) = (current.as_object_mut(), fields) {
             target.extend(source);
+        }
+        if delivery {
+            prune_receipts(current);
         }
         self.save(Some(key), delivery);
     }
@@ -487,14 +516,18 @@ impl DraftStore {
             dismissed.push(json!(id));
         }
         set(current, "dismissedMessageIds", Value::Array(dismissed));
-        if s(get(get(current, "pending"), "messageId")) == id {
+        if current["pending"]["messageId"] == id {
             remove(current, "pending");
         }
-        let queue: Vec<Value> = maps(get(current, "queue"))
-            .into_iter()
-            .filter(|item| s(get(item, "messageId")) != id)
-            .collect();
-        set(current, "queue", Value::Array(queue));
+        if current["failedMessage"]["messageId"] == id {
+            remove(current, "failedMessage");
+        }
+        if let Some(queue) = current.get_mut("queue").and_then(Value::as_array_mut) {
+            queue.retain(|item| item["messageId"] != id);
+        }
+        if let Some(receipts) = current.get_mut("receipts") {
+            remove(receipts, id);
+        }
         if s(get(current, "sendErrorMessageId")) == id {
             remove(current, "sendError");
             remove(current, "sendErrorMessageId");
@@ -504,67 +537,63 @@ impl DraftStore {
 
     /// Monotonic exact-ID delivery evidence. A canonical user row is not a receipt.
     pub fn apply_receipt(&mut self, key: &str, receipt: &Value) -> bool {
-        let identity = key_identity(key);
-        let id = owned(get(receipt, "messageId"));
-        let Some(revision) = get(receipt, "revision").as_i64() else {
+        let id = s(&receipt["messageId"]);
+        let (Some(current), Some(revision)) = (self.peek(key), receipt["revision"].as_i64()) else {
             return false;
         };
-        if id.is_empty() || identity.get(2).map(String::as_str) != get(receipt, "agentId").as_str()
+        if id.is_empty()
+            || !tracks_message(current, id)
+            || key_identity(key).get(2).map(String::as_str) != receipt["agentId"].as_str()
         {
             return false;
         }
-        let dismissed_locally = self.is_dismissed(key, &id);
-        let current = self.draft_mut(key);
-        let mut receipts = obj(get(current, "receipts"));
-        let previous = receipts.get(&id).cloned().unwrap_or(Value::Null);
-        if get(&previous, "revision").as_i64().unwrap_or(-1) >= revision {
+        let previous = &current["receipts"][id];
+        if previous["revision"].as_i64().unwrap_or(-1) >= revision {
             return false;
         }
-        let sticky = dismissed_locally || get(&previous, "dismissed") == &Value::Bool(true);
-        let mut stored = obj(receipt);
-        if sticky {
-            stored.insert("dismissed".into(), json!(true));
-        }
-        receipts.insert(id.clone(), Value::Object(stored));
-        set(current, "receipts", Value::Object(receipts));
-        if sticky || get(receipt, "dismissed") == &Value::Bool(true) {
-            self.dismiss(key, &id);
+        if receipt["dismissed"] == true
+            || previous["dismissed"] == true
+            || self.is_dismissed(key, id)
+        {
+            self.dismiss(key, id);
             return true;
         }
         if receipt_resolved(receipt) {
-            let pending = get(self.draft(key), "pending").clone();
-            if s(get(&pending, "messageId")) == id {
+            if current["pending"]["messageId"] == id {
+                let pending = current["pending"].clone();
                 self.acknowledge(key, &pending);
             }
             let current = self.draft_mut(key);
-            let queue: Vec<Value> = maps(get(current, "queue"))
-                .into_iter()
-                .filter(|item| s(get(item, "messageId")) != id)
-                .collect();
-            set(current, "queue", Value::Array(queue));
-        } else if matches!(s(get(receipt, "phase")), "rejected" | "not_delivered") {
-            let current = self.draft_mut(key);
-            let pending = get(current, "pending").clone();
-            if s(get(&pending, "messageId")) == id {
-                set(current, "failedMessage", pending);
-                remove(current, "pending");
-                set(current, "sendError", get(receipt, "error").clone());
-                set(current, "sendErrorMessageId", json!(id));
+            if current["failedMessage"]["messageId"] == id {
+                remove(current, "failedMessage");
+                if current["sendErrorMessageId"] == id {
+                    remove(current, "sendError");
+                    remove(current, "sendErrorMessageId");
+                }
             }
-            let queue: Vec<Value> = maps(get(current, "queue"))
-                .into_iter()
-                .map(|item| {
-                    if s(get(&item, "messageId")) == id {
-                        merged(
-                            &item,
-                            &json!({"state": "rejected", "error": get(receipt, "error").clone()}),
-                        )
-                    } else {
-                        item
-                    }
-                })
-                .collect();
-            set(current, "queue", Value::Array(queue));
+            if let Some(queue) = current.get_mut("queue").and_then(Value::as_array_mut) {
+                queue.retain(|item| item["messageId"] != id);
+            }
+            if let Some(receipts) = current.get_mut("receipts") {
+                remove(receipts, id);
+            }
+        } else {
+            let current = self.draft_mut(key);
+            current["receipts"][id] = receipt.clone();
+            if matches!(s(&receipt["phase"]), "rejected" | "not_delivered") {
+                if current["pending"]["messageId"] == id {
+                    current["failedMessage"] = current["pending"].take();
+                    remove(current, "pending");
+                    current["sendError"] = receipt["error"].clone();
+                    current["sendErrorMessageId"] = json!(id);
+                }
+                if let Some(queue) = current.get_mut("queue").and_then(Value::as_array_mut)
+                    && let Some(item) = queue.iter_mut().find(|item| item["messageId"] == id)
+                {
+                    item["state"] = json!("rejected");
+                    item["error"] = receipt["error"].clone();
+                }
+            }
         }
         self.save(Some(key), true);
         true

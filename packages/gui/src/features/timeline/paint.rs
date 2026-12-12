@@ -10,6 +10,7 @@ use super::reveal::Reveal;
 use crate::common::transition::tokens;
 use crate::theme::{Palette, Typography};
 use makepad_widgets::*;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -53,11 +54,13 @@ pub struct RowState {
     /// Measured timeline rows publish prepared snapshots only during measurement.
     pub managed_preparation: bool,
     pub preparing: bool,
-    pub presentation: RowPresentation,
+    // Most visited rows retain only interaction state. In particular an evicted
+    // row must not keep two empty document layouts or a parser cache inline.
+    presentation: OnceCell<Box<RowPresentation>>,
     /// Eviction never invalidates the retained intrinsic height or selection.
     pub presentation_restoring: bool,
     pub measured_width: f64,
-    pub presentation_used: u64,
+    pub(super) presented: bool,
     /// Expanded badges / cards by key (tool, thinking, plan, group…).
     pub expanded: HashMap<String, bool>,
     /// Horizontal / vertical scroll offsets of code panes and capped details.
@@ -105,23 +108,26 @@ pub struct RowPresentation {
 impl std::ops::Deref for RowState {
     type Target = RowPresentation;
     fn deref(&self) -> &Self::Target {
-        &self.presentation
+        self.presentation.get_or_init(Box::default)
     }
 }
 
 impl std::ops::DerefMut for RowState {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.presentation
+        self.presentation.get_or_init(Box::default);
+        self.presentation.get_mut().expect("initialized above")
     }
 }
 
 impl RowState {
     pub fn evict_presentation(&mut self) {
-        self.presentation = RowPresentation::default();
+        self.presentation.take();
         self.presentation_restoring = true;
-        self.reveals.clear();
-        self.extent_x.clear();
-        self.extent_y.clear();
+        self.reveals = HashMap::new();
+        self.extent_x = HashMap::new();
+        self.extent_y = HashMap::new();
+        self.hovered = false;
+        self.dragging_bar = None;
         self.hover_link = None;
         self.hover_hit = None;
         self.invalidate();
@@ -148,13 +154,19 @@ impl RowState {
     /// The shown expansion; the first read records `default` so a later tap
     /// flips exactly what was displayed.
     pub fn is_expanded(&mut self, key: &str, default: bool) -> bool {
-        *self.expanded.entry(key.to_owned()).or_insert(default)
+        if let Some(&value) = self.expanded.get(key) {
+            return value;
+        }
+        self.expanded.insert(key.to_owned(), default);
+        default
     }
 
     pub fn toggle(&mut self, key: &str) {
         let next = !self.expanded.get(key).copied().unwrap_or(false);
         self.expanded.insert(key.to_owned(), next);
-        self.markdown_presentation.invalidate_interaction();
+        if let Some(presentation) = self.presentation.get_mut() {
+            presentation.markdown_presentation.invalidate_interaction();
+        }
         self.invalidate();
     }
 
@@ -167,7 +179,9 @@ impl RowState {
     /// text received meanwhile is shown whole, like a first sight. Only
     /// growth the reader watches is paced.
     pub fn release_reveal_backlog(&mut self) {
-        self.markdown_worker.release_backlog();
+        if let Some(presentation) = self.presentation.get_mut() {
+            presentation.markdown_worker.release_backlog();
+        }
         self.reveals.clear();
         // Unconditional: a worker or image result that redrew this row's list
         // while the conversation was off screen was consumed by a draw that
@@ -283,8 +297,13 @@ mod presentation_tests {
         state.expanded.insert("thinking".into(), true);
         state.selection = Some((4, 10));
         state.selection_source = Some(123);
+        state.hovered = true;
+        state.dragging_bar = Some("code".into());
         state.markdown.insert(1, Rc::new(Vec::new()));
         state.evict_presentation();
+        state.release_reveal_backlog();
+        assert!(!state.hovered && state.dragging_bar.is_none());
+        assert!(state.presentation.get().is_none());
         assert!(state.markdown.is_empty());
         assert_eq!(state.preparing_height(0.0, 600.0, true), 512.0);
         assert_eq!(state.preparing_height(512.0, 600.0, false), 512.0);

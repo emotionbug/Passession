@@ -107,6 +107,11 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
                 Value::Null
             }
         });
+        if out["activeTurn"].is_null()
+            && let Some(turn) = agent.get("lastTurnId").filter(|v| v.is_string())
+        {
+            out["lastTurnId"] = turn.clone();
+        }
     }
     for key in [
         "workspaceId",

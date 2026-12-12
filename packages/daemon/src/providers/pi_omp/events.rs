@@ -947,6 +947,13 @@ impl Mapper {
         self.extensions.omp_owner(id)
     }
 
+    pub(super) fn omp_task_calls(&self) -> impl Iterator<Item = &str> {
+        self.tools
+            .iter()
+            .filter(|(_, (name, _))| name == "task")
+            .map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn interrupt_omp_child(&mut self, id: &str, owner: &str) -> Vec<Value> {
         let change = self.extensions.interrupt_omp_child(id, owner);
         if self.extensions.omp_stopped(id) {

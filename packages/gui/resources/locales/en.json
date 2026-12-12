@@ -482,6 +482,7 @@
     "cancel": {
       "cancelingAgent": "Canceling agent",
       "stopAgent": "Stop agent",
+      "updateHost": "Update the host to stop the task shown here safely.",
       "interrupt": "Interrupt"
     },
     "voice": {

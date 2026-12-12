@@ -4,6 +4,13 @@ use serde_json::Value;
 pub const MAX_EXPLICIT_AGENT_TITLE_CHARS: usize = 200;
 pub const MAX_SLUG_LENGTH: usize = 50;
 
+/// Stop still applies to owned children after their foreground turn finishes.
+pub fn stop_turn_id(agent: &Value) -> Option<&str> {
+    agent["activeTurn"]["turnId"]
+        .as_str()
+        .or_else(|| agent["lastTurnId"].as_str())
+}
+
 /// A displayed, user-openable MCP destination. The sender's URL is untrusted
 /// at both the provider boundary and the UI activation boundary.
 pub fn mcp_elicitation_url(input: &str) -> Option<url::Url> {

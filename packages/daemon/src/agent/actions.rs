@@ -1,5 +1,5 @@
 use super::receipts::{
-    Admission, DispatchGate, OUTCOME_UNKNOWN, QueuedAdmission, SendReceiptError, Settlement, replay,
+    Admission, DispatchGate, OUTCOME_UNKNOWN, QueuedAdmission, SendReceiptError, replay,
 };
 use super::*;
 use crate::providers::api::PromptDeliveryError;
@@ -288,92 +288,23 @@ impl AgentManager {
                     .await
             }
             .await;
-            let receipt = self.settle_dispatch(&gate, &result).await;
+            let receipt = receipts.settle_dispatch(&gate, &result).await;
             drop(owner);
-            return match (result, receipt) {
-                (Ok(mut value), Some(receipt)) => {
+            let receipt = receipt?;
+            return match result {
+                Ok(mut value) => {
                     value["receipt"] = receipt;
                     Ok(value)
                 }
-                (Err(error), Some(receipt)) => {
+                Err(error) => {
                     let message = error.to_string();
                     Err(error.context(SendReceiptError { message, receipt }))
                 }
-                (result, None) => result,
             };
         }
         let cell = self.prepare_send(id, &run_input).await?;
         self.dispatch_prompt_gated(id, &cell, &run_input, operator, None)
             .await
-    }
-    /// Persist one attempt's outcome for every receipt it carried. A provider
-    /// acknowledgement that arrives later is followed by a detached owner.
-    pub(super) async fn settle_dispatch(
-        &self,
-        gate: &DispatchGate,
-        result: &Result<Value>,
-    ) -> Option<Value> {
-        let receipts = match self.receipts() {
-            Ok(receipts) => receipts.clone(),
-            Err(error) => {
-                tracing::error!(agent_id=%gate.agent_id(),%error,"Message receipt settlement unavailable");
-                return None;
-            }
-        };
-        let acknowledgement = gate.take_acknowledgement();
-        let settlement = match result {
-            Ok(value) if value["disposition"] == "steered" => Settlement::Accepted {
-                result: Some(value.clone()),
-                correlation: gate.correlation(),
-            },
-            Ok(value) => Settlement::Submitted {
-                result: value.clone(),
-                correlation: gate.correlation(),
-                ack_pending: acknowledgement.is_some(),
-            },
-            Err(error) => Settlement::failure(error, gate.invoked()),
-        };
-        let mut first = None;
-        let mut followers = Vec::new();
-        for message_id in gate.message_ids() {
-            match receipts
-                .settle(gate.agent_id(), message_id, settlement.clone())
-                .await
-            {
-                Ok(receipt) => {
-                    first.get_or_insert(receipt);
-                }
-                Err(error) => {
-                    tracing::error!(agent_id=%gate.agent_id(),message_id,%error,"Message receipt settlement failed");
-                }
-            }
-            if acknowledgement.is_some() {
-                // Claimed after the submitted write, while the dispatch owner
-                // still holds liveness, so no reconciliation can intervene.
-                match receipts.claim(gate.agent_id(), message_id) {
-                    Ok(guard) => followers.push((message_id.clone(), guard)),
-                    Err(error) => {
-                        tracing::error!(agent_id=%gate.agent_id(),message_id,%error,"Message acknowledgement owner unavailable");
-                    }
-                }
-            }
-        }
-        if let Some(acknowledgement) = acknowledgement {
-            let agent_id = gate.agent_id().to_owned();
-            tokio::spawn(async move {
-                let settlement = Settlement::from(acknowledgement.await);
-                for (message_id, guard) in followers {
-                    if let Err(error) = receipts
-                        .settle(&agent_id, &message_id, settlement.clone())
-                        .await
-                    {
-                        tracing::error!(agent_id,message_id,%error,"Message acknowledgement settlement failed");
-                    }
-                    drop(guard);
-                }
-            });
-        }
-        first
     }
     pub(super) async fn prepare_send(&self, id: &str, input: &Value) -> Result<Arc<AgentCell>> {
         let snapshot = self
@@ -615,11 +546,14 @@ impl AgentManager {
             }
             let steered = steered?;
             if steered["status"] == "accepted" || steered["status"] == "steered" {
-                cell.data.lock().await.work.accepted(input, direct_input);
-                withdraw.await;
                 if let Some(gate) = gate {
                     gate.correlate(json!({"turnId":expected,"delivery":"steer"}));
+                    self.receipts()?
+                        .checkpoint(gate, json!({"disposition":"steered"}))
+                        .await;
                 }
+                cell.data.lock().await.work.accepted(input, direct_input);
+                withdraw.await;
                 // A provider that records the steer once the agent reads it shows it queued until
                 // then: recorded now, it would land inside the reply still streaming.
                 let submitted = if steered["recordsOnDelivery"] == true {
@@ -739,16 +673,21 @@ impl AgentManager {
             _ = cell.owner_ended.cancelled() => Err(anyhow!("Agent session owner ended")),
             result = session.start_turn(prompt.clone(), options) => result,
         };
+        if let (Some(gate), Ok(accepted)) = (gate, &accepted)
+            && let Some(turn_id) = accepted["turnId"].as_str()
+        {
+            gate.correlate(json!({"turnId":turn_id,"delivery":"start"}));
+            if let Some(acknowledgement) = session.native_acknowledgement(turn_id) {
+                gate.acknowledge_later(acknowledgement);
+            }
+            self.receipts()?
+                .checkpoint(gate, json!({"disposition":"turn_started","turnId":turn_id}))
+                .await;
+        }
         cell.data.lock().await.pending_replacement = false;
         match accepted {
             Ok(accepted) => {
                 cell.data.lock().await.work.accepted(input, direct_input);
-                if let (Some(gate), Some(turn_id)) = (gate, accepted["turnId"].as_str()) {
-                    gate.correlate(json!({"turnId":turn_id,"delivery":"start"}));
-                    if let Some(acknowledgement) = session.native_acknowledgement(turn_id) {
-                        gate.acknowledge_later(acknowledgement);
-                    }
-                }
                 let admitted = async {
                     let turn_id = required(&accepted, "turnId")?.to_owned();
                     self.update_snapshot(cell, |snapshot| {
@@ -2037,7 +1976,7 @@ fn validate_send_identity(snapshot: &Value, input: &Value) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     async fn managed_cell(app: &Arc<AppState>, id: &str, parent: Option<&str>) -> Arc<AgentCell> {
@@ -3028,14 +2967,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn direct_send_dismissed_behind_running_work_never_dispatches() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let app = AppState::new(
-            root.path().join("home"),
-            root.path().into(),
-            std::env::current_exe()?,
-        );
+    pub(in crate::agent) async fn receipted_cell(app: &Arc<AppState>, id: &str) -> Arc<AgentCell> {
         let manager = &app.agents;
         manager
             .storage
@@ -3045,15 +2977,207 @@ mod tests {
             .receipts
             .get_or_init(|| async { MessageReceipts::new(app.home.clone()) })
             .await;
-        let id = "00000000-0000-4000-8000-000000000041";
-        let cell = runtime::tests::staged_cell(&app, id).await;
-        manager.release_event_stage(&cell).await?;
+        let cell = managed_cell(app, id, None).await;
         {
             let mut data = cell.data.lock().await;
             data.snapshot["internal"] = json!(false);
             data.snapshot["createdAt"] = json!(now());
-            data.snapshot["cwd"] = json!(root.path());
+            data.snapshot["cwd"] = json!(app.home.parent().unwrap());
         }
+        cell
+    }
+
+    #[tokio::test]
+    async fn delayed_stop_cannot_reach_a_replacement_or_its_descendants() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let id = "00000000-0000-4000-8000-000000000053";
+        let parent = receipted_cell(&app, id).await;
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let send = |mid: &str| {
+            json!({"messageId":mid,
+            "text":"withhold synthetic user message until interrupted","activeTurnBehavior":"interrupt"})
+        };
+        let first = manager.send(&owner, id, send("mobile")).await?;
+        let delayed = json!({"expectedTurnId":first["turnId"],"expectedMessageId":"mobile"});
+        let next = manager.send(&owner, id, send("desktop")).await?;
+        let steer = manager
+            .send(
+                &owner,
+                id,
+                json!({
+                    "messageId":"mobile-steer","text":"revise","activeTurnBehavior":"steer"
+                }),
+            )
+            .await?;
+        assert_eq!(steer["receipt"]["correlation"]["turnId"], next["turnId"]);
+        let child = managed_cell(&app, "child", Some(id)).await;
+        let grandchild = managed_cell(&app, "grandchild", Some("child")).await;
+        let independent = managed_cell(&app, "independent", None).await;
+        for stop in [
+            delayed.clone(),
+            json!({"expectedTurnId":null}),
+            json!({"expectedMessageId":"unknown"}),
+            json!({"expectedTurnId":first["turnId"],"expectedMessageId":"mobile-steer"}),
+        ] {
+            let err = manager
+                .control(&owner, id, "cancel", stop)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Nothing was stopped"));
+            assert_eq!(
+                parent.data.lock().await.snapshot["activeTurnId"],
+                next["turnId"]
+            );
+            for cell in [&child, &grandchild, &independent] {
+                assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], "live-turn");
+            }
+        }
+        // The desktop can stop its own send before the new snapshot reaches it.
+        manager
+            .control(
+                &owner,
+                id,
+                "cancel",
+                json!({
+                    "expectedTurnId":first["turnId"],"expectedMessageId":"desktop"
+                }),
+            )
+            .await?;
+        for cell in [&parent, &child, &grandchild] {
+            assert_eq!(
+                cell.data.lock().await.snapshot["lastTurnOutcome"],
+                "turn_canceled"
+            );
+        }
+        assert_eq!(
+            independent.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        let idle = wire::snapshot_payload(&parent.data.lock().await.snapshot);
+        assert_eq!(idle["lastTurnId"], next["turnId"]);
+        let late = managed_cell(&app, "late", Some(id)).await;
+        assert!(
+            manager
+                .control(&owner, id, "cancel", delayed)
+                .await
+                .is_err()
+        );
+        assert_eq!(late.data.lock().await.snapshot["activeTurnId"], "live-turn");
+        manager
+            .control(
+                &owner,
+                id,
+                "cancel",
+                json!({"expectedTurnId":idle["lastTurnId"]}),
+            )
+            .await?;
+        assert_eq!(
+            late.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        for cell in [parent, child, grandchild, independent, late] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_steer_stop_and_prompt_apply_to_the_intended_turns() -> Result<()> {
+        use crate::transport::{Admission, OutboundFrame};
+
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let id = "00000000-0000-4000-8000-000000000042";
+        let cell = receipted_cell(&app, id).await;
+        let owner = json!({"kind":"owner"});
+        let prompt = "withhold synthetic user message until interrupted";
+        let first = app.agents.send(&owner, id, json!({"text":prompt})).await?;
+        let (input, inbound) = mpsc::channel(8);
+        let (outbound, mut output) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let blocked = cell.mutation.lock().await;
+        for frame in [
+            json!({"type":"hello","clientId":"burst","clientType":"cli","protocolVersion":1}),
+            json!({"type":"session","message":{"type":"send_agent_message_request",
+                "agentId":id,"requestId":"edit","messageId":"edit","text":"revise","activeTurnBehavior":"steer"}}),
+            json!({"type":"session","message":{"type":"cancel_agent_request","agentId":id,
+                "requestId":"stop","expectedTurnId":first["turnId"]}}),
+            json!({"type":"session","message":{"type":"send_agent_message_request",
+                "agentId":id,"requestId":"next","messageId":"next","text":prompt,"activeTurnBehavior":"steer"}}),
+            json!({"type":"ping"}),
+        ] {
+            input.send(OutboundFrame::Text(frame.to_string())).await?;
+        }
+        let server = tokio::spawn({
+            let app = app.clone();
+            let cancel = cancel.clone();
+            async move {
+                app.transport
+                    .run_channel(inbound, outbound, cancel, Some(Admission::owner()))
+                    .await
+            }
+        });
+        let mut blocked = Some(blocked);
+        let mut replies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while replies.len() < 3 {
+                match output.recv().await.unwrap() {
+                    OutboundFrame::Text(text) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["type"] == "pong" {
+                            drop(blocked.take());
+                        } else if frame["message"]["payload"]["requestId"].is_string() {
+                            let payload = &frame["message"]["payload"];
+                            assert!(payload["error"].is_null(), "{payload}");
+                            replies.push(payload.clone());
+                        }
+                    }
+                    OutboundFrame::Flush(ack) => ack.send(Ok(())).unwrap(),
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+        assert_eq!(
+            replies[0]["receipt"]["correlation"]["turnId"],
+            first["turnId"]
+        );
+        assert_eq!(replies[0]["receipt"]["result"]["disposition"], "steered");
+        assert_eq!(replies[1]["requestId"], "stop");
+        assert!(replies[1]["agent"]["activeTurn"].is_null());
+        let next = &replies[2]["receipt"]["correlation"]["turnId"];
+        assert!(next.is_string() && *next != first["turnId"]);
+        assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], *next);
+        cancel.cancel();
+        server.await??;
+        app.agents.control(&owner, id, "cancel", json!({})).await?;
+        cell.cancel.cancel();
+        cell.task.lock().await.take().unwrap().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_send_dismissed_behind_running_work_never_dispatches() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let id = "00000000-0000-4000-8000-000000000041";
+        let cell = receipted_cell(&app, id).await;
         // Another dispatch holds the agent; the new prompt waits behind it.
         let mutation = cell.mutation.lock().await;
         let sender = app.clone();

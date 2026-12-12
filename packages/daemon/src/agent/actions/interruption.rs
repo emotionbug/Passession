@@ -29,7 +29,7 @@ impl CapturedRun {
     fn new(cell: &Arc<AgentCell>, data: &AgentData) -> Self {
         Self {
             cell: cell.clone(),
-            turn: text(&data.snapshot, "activeTurnId").map(str::to_owned),
+            turn: stop_turn(&data.snapshot).map(str::to_owned),
             revision: data.work.revision,
         }
     }
@@ -39,6 +39,10 @@ impl CapturedRun {
             && text(&data.snapshot, "activeTurnId")
                 .is_none_or(|id| self.turn.as_deref() == Some(id))
     }
+}
+
+fn stop_turn(snapshot: &Value) -> Option<&str> {
+    text(snapshot, "activeTurnId").or_else(|| text(snapshot, "lastTurnId"))
 }
 
 fn parent<'a>(snapshot: &'a Value, local: Option<&str>) -> Option<&'a str> {
@@ -265,6 +269,12 @@ impl AgentManager {
 
     pub(super) async fn stop_user_work(&self, id: &str, input: &Value) -> Result<Value> {
         let expected = input.get("expectedDelegation").cloned();
+        let expected_turn = input.get("expectedTurnId").cloned();
+        let message = text(input, "expectedMessageId").map(str::to_owned);
+        let scoped = expected_turn.is_some() || message.is_some();
+        if expected.is_some() && scoped {
+            bail!("Cannot combine delegated and foreground stop targets");
+        }
         // Capture after earlier direct input has committed, not while it is
         // changing the work revision. Host-to-host stops carry their own
         // delegation fence and must not wait on another host's prompt queue.
@@ -293,15 +303,46 @@ impl AgentManager {
                     Some(cell.mutation.lock().await)
                 }
                 (None, None) => None,
+                _ if scoped => bail!("Agent session changed. Nothing was stopped."),
                 _ => return Ok(json!({"status":"superseded"})),
             };
+            // A local start can cross the wire before its turn is visible.
+            // A steer into someone else's turn must not extend the target.
+            let observed = expected_turn.as_ref().map(Value::as_str);
+            let mut sent = None;
+            if let Some(message) = message
+                && let Some(run) = &run
+                && observed != Some(run.turn.as_deref())
+            {
+                let mut receipt = manager.receipts()?.get(&id, &message).await?;
+                if receipt["correlation"]["delivery"] == "start" {
+                    sent = Some(receipt["correlation"]["turnId"].take());
+                }
+            }
             let live = if let Some(run) = &run {
                 let data = run.cell.data.lock().await;
                 if expected.is_none() && !run.current(&data) {
+                    if scoped {
+                        bail!("Agent work changed. Nothing was stopped.");
+                    }
                     return Ok(json!({"status":"superseded"}));
+                }
+                // Compare under the replacement lock before withdrawing any
+                // notification or touching the descendants of a newer turn.
+                let turn = stop_turn(&data.snapshot);
+                if scoped
+                    && observed != Some(turn)
+                    && !sent
+                        .as_ref()
+                        .is_some_and(|id| id.is_string() && id.as_str() == turn)
+                {
+                    bail!("The active turn changed. Nothing was stopped.");
                 }
                 data.session.is_some() && !data.owner_ended
             } else {
+                if scoped && observed != Some(None) {
+                    bail!("Agent session changed. Nothing was stopped.");
+                }
                 false
             };
             if let Some(expected) = expected {

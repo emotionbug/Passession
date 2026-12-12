@@ -50,8 +50,9 @@ Markdown split:
    in order until the same soft 4 ms deadline, checked between paragraphs, and
    always at least one: font-span mapping (at most 256 segments of a paragraph
    per pass), then non-blocking `AsyncLayout` admission and hydration. A
-   complete message therefore requests all its paragraphs in its first pass
-   and publishes a few frames later. Never limit a pass to one paragraph: a
+   long message resumes at its first unfinished block instead of spending
+   each frame's allowance revisiting completed sections. The final pass
+   measures the whole document. Never limit a pass to one paragraph: a
    long message then stays blank for two frames per paragraph, list item and
    table cell, at whatever rate the platform delivers frames. `AsyncLayout` shapes
    and wraps the complete immutable text with a worker-local font
@@ -88,8 +89,10 @@ anchors) is kept separately, so an evicted row re-prepares on return without
 moving the scroll position.
 
 Chat fences and read/write source previews preserve their shared highlighting
-worker and existing 100,000-byte syntax-color limit. Tool previews retain their
-plain-text pending behavior. An assistant candidate waits for available syntax
+worker and existing 100,000-byte syntax-color limit. On native clients,
+independent code blocks can be parsed without a UI round trip between them.
+Tool previews retain their plain-text pending behavior. An assistant
+candidate waits for available syntax
 colors or the existing unsupported/over-limit plain-text result before publication;
 the prior complete assistant snapshot remains selectable meanwhile.
 

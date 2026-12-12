@@ -133,6 +133,20 @@ pub enum Tag {
     },
 }
 
+impl Tag {
+    /// These reads are refreshed on reconnect. A send or a configuration
+    /// change, in contrast, may already have taken effect on the old link.
+    fn connection_read(&self) -> bool {
+        matches!(
+            self,
+            Self::DaemonConfig
+                | Self::Providers
+                | Self::Commands { .. }
+                | Self::DraftFeatures { .. }
+        )
+    }
+}
+
 /// Platform requests (clipboard, pickers, open URL).
 #[derive(Clone, Debug)]
 pub enum PlatformTag {
@@ -231,10 +245,6 @@ fn behavior_pref(ui: &UiContext) -> String {
 
 fn scope(cwd: &str) -> String {
     cwd.trim().trim_end_matches('/').to_owned()
-}
-
-fn core_error_text(error: &CoreError) -> String {
-    error.message.clone()
 }
 
 impl Controller {
@@ -475,6 +485,11 @@ impl Controller {
             && target.kind == self.target.kind;
         let intent_changed =
             get(&target.data, "attachmentIntentId") != get(&self.target.data, "attachmentIntentId");
+        if target.host_id != self.target.host_id {
+            self.requests.retain(|_, tag| !tag.connection_read());
+            self.daemon_config = json!({});
+            self.profiles.clear();
+        }
         let provider_scope_changed =
             target.host_id != self.target.host_id || scope(&target.cwd) != scope(&self.target.cwd);
         if provider_scope_changed {
@@ -570,18 +585,19 @@ impl Controller {
         {
             self.fail(error);
         }
-        if self.target.host_id.is_empty() {
+        self.load_host_metadata(ui);
+    }
+
+    fn load_host_metadata(&mut self, ui: &mut UiContext) {
+        if !self.initialized || self.target.host_id.is_empty() || !self.connected() {
             return;
         }
-        self.request(
-            ui,
-            json!({"type": "get_daemon_config_request"}),
-            "get_daemon_config_response",
-            Tag::DaemonConfig,
-        );
+        self.reload_daemon_config(ui);
         self.reload_providers(ui);
         self.load_commands(ui);
-        self.load_remote_url(ui);
+        if self.remote_url.is_none() {
+            self.load_remote_url(ui);
+        }
     }
 
     /// Called when drafts finish loading after the panel mounted.
@@ -718,7 +734,7 @@ impl Controller {
     /// The host's agent profiles (daemon config); refetched when the model sheet opens so
     /// profiles saved in settings show up.
     pub fn reload_daemon_config(&mut self, ui: &mut UiContext) {
-        if self.target.host_id.is_empty()
+        if !self.connected()
             || self
                 .requests
                 .values()
@@ -735,7 +751,7 @@ impl Controller {
     }
 
     pub fn reload_providers(&mut self, ui: &mut UiContext) {
-        if self.providers_request_pending {
+        if self.providers_request_pending || !self.connected() {
             return;
         }
         self.providers_request_pending = true;
@@ -1053,7 +1069,7 @@ impl Controller {
     /// use-agent-commands-query.
     pub fn load_commands(&mut self, ui: &mut UiContext) {
         self.command_generation += 1;
-        if self.is_subagent() || self.target.host_id.is_empty() {
+        if self.is_subagent() || !self.connected() {
             return;
         }
         let config = self.config();
@@ -1808,7 +1824,7 @@ impl Controller {
         };
         if self.running() && !self.is_subagent() && self.connected() {
             self.pending_queue_now = None;
-            super::request_stop(ui, self.host(), &self.target.id);
+            super::request_stop(ui, self.host(), &self.target.id, &self.agent.agent);
         }
         out
     }
@@ -1917,8 +1933,7 @@ impl Controller {
             CoreEvent::Connected { host_id, .. } | CoreEvent::Disconnected { host_id, .. }
                 if host_id == &self.target.host_id)
         }) {
-            self.requests
-                .retain(|_, tag| !matches!(tag, Tag::Providers));
+            self.requests.retain(|_, tag| !tag.connection_read());
             self.providers_request_pending = false;
         }
         for event in ui.events.iter() {
@@ -1965,12 +1980,7 @@ impl Controller {
             }
         }
         if reconnected {
-            if self.initialized && !self.providers_loaded {
-                self.reload_providers(ui);
-            }
-            if self.remote_url.is_none() {
-                self.load_remote_url(ui);
-            }
+            self.load_host_metadata(ui);
         }
         for (tag, result) in responses {
             self.response(ui, tag, result, &mut out);
@@ -2006,6 +2016,17 @@ impl Controller {
         out: &mut Outputs,
     ) {
         out.redraw = true;
+        if matches!(tag, Tag::Providers) {
+            self.providers_request_pending = false;
+        }
+        // The transport can reject a read before the disconnect event reaches
+        // this panel. The host callout owns the outage, not the editor's error.
+        if tag.connection_read()
+            && let Err(error) = &result
+            && service::offline_code(&error.code)
+        {
+            return;
+        }
         let request_type = match &tag {
             Tag::DaemonConfig => "get_daemon_config_request",
             Tag::Providers => "get_providers_snapshot_request",
@@ -2029,7 +2050,7 @@ impl Controller {
                 Some(error) => Err(error.message),
                 None => Ok(payload),
             },
-            Err(error) => Err(core_error_text(&error)),
+            Err(error) => Err(error.message),
         };
         match tag {
             Tag::DaemonConfig => match checked {
@@ -2039,19 +2060,16 @@ impl Controller {
                 }
                 Err(error) => self.fail(error),
             },
-            Tag::Providers => {
-                self.providers_request_pending = false;
-                match checked {
-                    Ok(payload) => {
-                        let providers = provider_entries(&payload);
-                        self.set_providers(ui, providers);
-                        if self.is_draft() {
-                            self.refresh_draft_features(ui, None);
-                        }
+            Tag::Providers => match checked {
+                Ok(payload) => {
+                    let providers = provider_entries(&payload);
+                    self.set_providers(ui, providers);
+                    if self.is_draft() {
+                        self.refresh_draft_features(ui, None);
                     }
-                    Err(error) => self.fail(error),
                 }
-            }
+                Err(error) => self.fail(error),
+            },
             Tag::Commands { generation } => {
                 if generation != self.command_generation {
                     return;
@@ -2426,9 +2444,8 @@ mod tests {
     use super::*;
     use paseo_gui_core::{CoreConfig, GuiCore};
 
-    #[test]
-    fn failed_upload_keeps_prior_acknowledgements_and_advances_the_composer_queue() {
-        let dir = std::env::temp_dir().join(format!("paseo-upload-{}", uuid::Uuid::new_v4()));
+    fn test_ui() -> (std::path::PathBuf, GuiCore, UiContext) {
+        let dir = std::env::temp_dir().join(format!("paseo-composer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let core = GuiCore::start(
             CoreConfig {
@@ -2440,7 +2457,77 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
-        let mut ui = UiContext::new(core.handle());
+        let ui = UiContext::new(core.handle());
+        (dir, core, ui)
+    }
+
+    #[test]
+    fn reconnect_refreshes_profiles_without_overwriting_a_submission_failure() {
+        let (dir, core, mut ui) = test_ui();
+        let host = uuid::Uuid::new_v4().to_string();
+        let mut composer = Controller::new(1);
+        composer.target.host_id.clone_from(&host);
+        composer.target.id = "agent".into();
+        composer.initialized = true;
+        composer.fail("attachment rejected");
+        let offline = CoreError {
+            code: "DAEMON_NOT_CONNECTED".into(),
+            message: "Daemon is not connected".into(),
+            outcome_unknown: false,
+        };
+        composer.response(
+            &mut ui,
+            Tag::Providers,
+            Err(offline.clone()),
+            &mut Outputs::default(),
+        );
+        assert_eq!(composer.error.as_deref(), Some("attachment rejected"));
+
+        composer.requests.insert("old".into(), Tag::DaemonConfig);
+        service::with(|svc| svc.hosts.entry(host.clone()).or_default().connected = true);
+        ui.events = vec![
+            CoreEvent::Disconnected {
+                host_id: host.clone(),
+                error: Some(offline),
+            },
+            CoreEvent::Connected {
+                host_id: host.clone(),
+                server_info: json!({}),
+            },
+        ];
+        composer.handle_batch(&mut ui);
+        let fresh = composer
+            .requests
+            .iter()
+            .find_map(|(id, tag)| matches!(tag, Tag::DaemonConfig).then(|| id.clone()))
+            .unwrap();
+        let config = |id, name| CoreEvent::Response {
+            host_id: host.clone(),
+            request_id: id,
+            result: Ok(json!({"config":{"agentProfiles":[{"name":name}]}})),
+        };
+        ui.events = vec![config(fresh, "updated"), config("old".into(), "stale")];
+        composer.handle_batch(&mut ui);
+        assert_eq!(composer.profiles, [json!({"name":"updated"})]);
+        assert_eq!(composer.error.as_deref(), Some("attachment rejected"));
+        composer.response(
+            &mut ui,
+            Tag::DaemonConfig,
+            Err(CoreError {
+                code: "access_denied".into(),
+                message: "Access denied".into(),
+                outcome_unknown: false,
+            }),
+            &mut Outputs::default(),
+        );
+        assert_eq!(composer.error.as_deref(), Some("Access denied"));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_upload_keeps_prior_acknowledgements_and_advances_the_composer_queue() {
+        let (dir, core, mut ui) = test_ui();
         let mut composer = Controller::new(1);
         composer.target = ComposerTarget {
             kind: ComposerKind::Draft,

@@ -91,8 +91,8 @@ pub(crate) fn append_shared_images(
     })
 }
 
-pub(crate) fn request_stop(ui: &UiContext, host: &str, agent_id: &str) {
-    service::with(|svc| svc.request_stop(&ui.core, host, agent_id));
+pub(crate) fn request_stop(ui: &UiContext, host: &str, agent_id: &str, agent: &Value) {
+    service::with(|svc| svc.request_stop(&ui.core, host, agent_id, agent));
 }
 
 /// Pending and sending outgoing prompts of this agent not yet echoed by the timeline.

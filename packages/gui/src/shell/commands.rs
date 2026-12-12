@@ -1641,7 +1641,10 @@ pub fn execute(
             if let Some(target) = target.filter(|t| t.kind == "agent")
                 && let Some(id) = target.id.as_deref()
             {
-                crate::features::composer::request_stop(ui, &target.server_id, id);
+                let agent = hosts::host(&ui.state, &target.server_id)
+                    .and_then(|host| host.agent(id))
+                    .unwrap_or(&Value::Null);
+                crate::features::composer::request_stop(ui, &target.server_id, id, agent);
             }
         }
         "app.new-window" => request_new_window(),

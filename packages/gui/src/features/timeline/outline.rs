@@ -41,15 +41,10 @@ pub fn magnification(slot_distance: i64) -> f64 {
 /// resolveActivePromptSeq: the last indexed prompt at or before the anchor.
 pub fn active_prompt_seq(prompts: &[Value], anchor_seq: Option<i64>) -> Option<i64> {
     let anchor = anchor_seq?;
-    let mut active = None;
-    for prompt in prompts {
-        let seq = int_of(get(prompt, "seq"));
-        if seq > anchor {
-            break;
-        }
-        active = Some(seq);
-    }
-    active
+    let end = prompts.partition_point(|prompt| int_of(get(prompt, "seq")) <= anchor);
+    prompts[..end]
+        .last()
+        .map(|prompt| int_of(get(prompt, "seq")))
 }
 
 pub fn supported() -> bool {
@@ -363,6 +358,16 @@ mod tests {
     use crate::common::transition;
     use crate::theme::DrawBox;
     use makepad_widgets::makepad_draw::CxDraw;
+
+    #[test]
+    fn reading_anchor_tracks_the_last_prompt_across_sequence_gaps() {
+        let prompts = [12, 27, 101].map(|seq| serde_json::json!({"seq":seq}));
+        assert_eq!(active_prompt_seq(&prompts, None), None);
+        assert_eq!(active_prompt_seq(&prompts, Some(11)), None);
+        assert_eq!(active_prompt_seq(&prompts, Some(27)), Some(27));
+        assert_eq!(active_prompt_seq(&prompts, Some(100)), Some(27));
+        assert_eq!(active_prompt_seq(&prompts, Some(202)), Some(101));
+    }
 
     #[test]
     fn outline_hover_updates_tick_instances_without_redrawing_the_preview() {

@@ -4,19 +4,68 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 
 #[test]
+fn cancel_agent_accepts_legacy_and_observed_turns_but_rejects_malformed_fences() {
+    for (fields, valid) in [
+        (json!({}), true),
+        (json!({"expectedTurnId":"a"}), true),
+        (
+            json!({"expectedTurnId":null,"expectedMessageId":"sending"}),
+            true,
+        ),
+        (json!({"expectedTurnId":""}), false),
+        (json!({"expectedTurnId":false}), false),
+        (json!({"expectedMessageId":null}), false),
+        (json!({"expectedMessageId":""}), false),
+    ] {
+        let mut request = json!({"type":"cancel_agent_request","agentId":"agent"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_eq!(
+            validate_session(&request, Direction::Inbound).is_ok(),
+            valid
+        );
+        let ws = serde_json::to_vec(&json!({"type":"session","message":request})).unwrap();
+        assert_eq!(parse_envelope(&ws, Direction::Inbound).is_ok(), valid);
+    }
+}
+
+#[test]
 fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shapes() {
     let mut reply = json!({"type":"provider_setup_response","payload":{
         "requestId":"poll","setupId":"0f8b6c5e-2a71-4c5b-9a43-7f2a1d0c9e11","step":null
     }});
     for (step, valid) in [
         (json!({"id":"legacy","kind":"input","label":"Enter"}), true),
-        (json!({"id":"input","kind":"input","label":"Region","masked":false}), true),
-        (json!({"id":"input","kind":"input","label":"Region","masked":"false"}), false),
-        (json!({"id":"input","kind":"input","label":"Region","reason":"network_error"}), false),
-        (json!({"id":"done","kind":"done","label":"Completed","refreshNeeded":true,"reason":"no_profiles"}), true),
-        (json!({"id":"error","kind":"error","label":"Failed","reason":"network_error"}), true),
-        (json!({"id":"error","kind":"error","label":"Failed","reason":"raw helper output"}), false),
-        (json!({"id":"error","kind":"error","label":"Failed","reason":"network_error","masked":false}), false),
+        (
+            json!({"id":"input","kind":"input","label":"Region","masked":false}),
+            true,
+        ),
+        (
+            json!({"id":"input","kind":"input","label":"Region","masked":"false"}),
+            false,
+        ),
+        (
+            json!({"id":"input","kind":"input","label":"Region","reason":"network_error"}),
+            false,
+        ),
+        (
+            json!({"id":"done","kind":"done","label":"Completed","refreshNeeded":true,"reason":"no_profiles"}),
+            true,
+        ),
+        (
+            json!({"id":"error","kind":"error","label":"Failed","reason":"network_error"}),
+            true,
+        ),
+        (
+            json!({"id":"error","kind":"error","label":"Failed","reason":"raw helper output"}),
+            false,
+        ),
+        (
+            json!({"id":"error","kind":"error","label":"Failed","reason":"network_error","masked":false}),
+            false,
+        ),
     ] {
         reply["payload"]["step"] = step;
         assert_eq!(validate_session(&reply, Direction::Outbound).is_ok(), valid);
@@ -26,7 +75,11 @@ fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shap
 }
 
 fn provider_update_boundary(message: &Value, direction: Direction, valid: bool) {
-    assert_eq!(validate_session(message, direction).is_ok(), valid, "{message}");
+    assert_eq!(
+        validate_session(message, direction).is_ok(),
+        valid,
+        "{message}"
+    );
     let ws = serde_json::to_vec(&json!({"type":"session","message":message})).unwrap();
     assert_eq!(parse_envelope(&ws, direction).is_ok(), valid, "{message}");
 }
@@ -58,9 +111,12 @@ fn provider_update_response_schema_requires_exact_nullable_fields() {
     }});
     provider_update_boundary(&reply, Direction::Outbound, true);
     for (key, invalid) in [
-        ("state", json!("completed")), ("activeSessions", json!(-1)),
-        ("checkedAt", json!("last Tuesday")), ("detail", json!([])),
-        ("log", json!(vec!["progress"; 41])), ("log", json!(["x".repeat(201)])),
+        ("state", json!("completed")),
+        ("activeSessions", json!(-1)),
+        ("checkedAt", json!("last Tuesday")),
+        ("detail", json!([])),
+        ("log", json!(vec!["progress"; 41])),
+        ("log", json!(["x".repeat(201)])),
     ] {
         let mut malformed = reply.clone();
         malformed["payload"]["update"][key] = invalid;
@@ -69,10 +125,17 @@ fn provider_update_response_schema_requires_exact_nullable_fields() {
     let mut malformed = reply.clone();
     malformed["payload"]["update"]["env"] = json!({});
     provider_update_boundary(&malformed, Direction::Outbound, false);
-    malformed["payload"]["update"].as_object_mut().unwrap().remove("env");
-    malformed["payload"]["update"].as_object_mut().unwrap().remove("detail");
+    malformed["payload"]["update"]
+        .as_object_mut()
+        .unwrap()
+        .remove("env");
+    malformed["payload"]["update"]
+        .as_object_mut()
+        .unwrap()
+        .remove("detail");
     provider_update_boundary(&malformed, Direction::Outbound, false);
-    reply["payload"]["error"] = json!({"code":"permission_denied","message":"Requires daemon.manage"});
+    reply["payload"]["error"] =
+        json!({"code":"permission_denied","message":"Requires daemon.manage"});
     provider_update_boundary(&reply, Direction::Outbound, false);
     reply["payload"]["update"] = Value::Null;
     provider_update_boundary(&reply, Direction::Outbound, true);
@@ -689,16 +752,25 @@ fn routed_frames_have_exact_lengths_and_preserve_nested_payloads() {
 #[ignore = "run alone in a fresh process for cold validator timing"]
 fn perf_wire_startup_and_session_frames() {
     let start = std::time::Instant::now();
-    assert_eq!(parse_envelope(br#"{"type":"pong"}"#, Direction::Outbound).unwrap(), Envelope::Pong);
+    assert_eq!(
+        parse_envelope(br#"{"type":"pong"}"#, Direction::Outbound).unwrap(),
+        Envelope::Pong
+    );
     eprintln!("wire first pong: {:?}", start.elapsed());
 
     let data = br#"{"type":"session","message":{"type":"terminal_stream_exit","payload":{"terminalId":"t"}}}"#;
     let first_session = std::time::Instant::now();
     let first = parse_envelope(data, Direction::Outbound).unwrap();
-    eprintln!("wire first session after pong: {:?}", first_session.elapsed());
+    eprintln!(
+        "wire first session after pong: {:?}",
+        first_session.elapsed()
+    );
     let start = std::time::Instant::now();
     for _ in 0..128 {
-        assert_eq!(parse_envelope(std::hint::black_box(data), Direction::Outbound).unwrap(), first);
+        assert_eq!(
+            parse_envelope(std::hint::black_box(data), Direction::Outbound).unwrap(),
+            first
+        );
     }
     eprintln!("wire 128 warm frames: {:?}", start.elapsed());
 }
@@ -720,7 +792,11 @@ fn every_declared_session_type_matches_the_checked_in_union() {
             let kind = branch["properties"]["type"]["const"].as_str().unwrap();
             let message = json!({"type":kind});
             let result = validate_session(&message, direction);
-            assert_ne!(result, Err(paseo_protocol::ProtocolError::UnknownMessage), "{kind}");
+            assert_ne!(
+                result,
+                Err(paseo_protocol::ProtocolError::UnknownMessage),
+                "{kind}"
+            );
             assert_eq!(result.is_ok(), reference.is_valid(&message), "{kind}");
         }
     }
@@ -733,15 +809,26 @@ fn control_envelopes_match_their_schema_in_both_directions() {
         (Direction::Outbound, WS_OUTBOUND_SCHEMA, "pong", "ping"),
     ] {
         let document: Value = serde_json::from_str(schema).unwrap();
-        let branch = document["oneOf"].as_array().unwrap().iter()
-            .find(|branch| branch["properties"]["type"]["const"] == tag).unwrap();
+        let branch = document["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["properties"]["type"]["const"] == tag)
+            .unwrap();
         let reference = jsonschema::options().offline().build(branch).unwrap();
         for value in [
-            json!({"type":tag}), json!({"type":tag,"extension":[1,2]}),
-            json!({"type":other}), json!({"type":[tag]}), json!([tag]), json!({}),
+            json!({"type":tag}),
+            json!({"type":tag,"extension":[1,2]}),
+            json!({"type":other}),
+            json!({"type":[tag]}),
+            json!([tag]),
+            json!({}),
         ] {
             let bytes = serde_json::to_vec(&value).unwrap();
-            assert_eq!(parse_envelope(&bytes, direction).is_ok(), reference.is_valid(&value));
+            assert_eq!(
+                parse_envelope(&bytes, direction).is_ok(),
+                reference.is_valid(&value)
+            );
         }
     }
 }
@@ -749,10 +836,18 @@ fn control_envelopes_match_their_schema_in_both_directions() {
 #[test]
 fn indexed_session_envelopes_preserve_structural_errors() {
     let schema: Value = serde_json::from_str(WS_OUTBOUND_SCHEMA).unwrap();
-    let wrapper = schema["oneOf"].as_array().unwrap().iter()
-        .find(|branch| branch["properties"]["type"]["const"] == "session").unwrap();
-    let reference = jsonschema::options().should_validate_formats(true)
-        .should_ignore_unknown_formats(true).offline().build(wrapper).unwrap();
+    let wrapper = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["properties"]["type"]["const"] == "session")
+        .unwrap();
+    let reference = jsonschema::options()
+        .should_validate_formats(true)
+        .should_ignore_unknown_formats(true)
+        .offline()
+        .build(wrapper)
+        .unwrap();
     for message in [
         json!(null),
         json!({"type":"not_a_message"}),
@@ -761,7 +856,8 @@ fn indexed_session_envelopes_preserve_structural_errors() {
         let envelope = json!({"type":"session","message":message});
         let error = reference.validate(&envelope).unwrap_err();
         assert_eq!(
-            parse_envelope(&serde_json::to_vec(&envelope).unwrap(), Direction::Outbound).unwrap_err(),
+            parse_envelope(&serde_json::to_vec(&envelope).unwrap(), Direction::Outbound)
+                .unwrap_err(),
             paseo_protocol::ProtocolError::Schema(error.instance_path().to_string())
         );
     }
@@ -1129,13 +1225,18 @@ fn peer_terminal_responses_require_exact_outcome_and_review_result_shapes() {
     let entry = json!({"id":"pending","source":"peer","action":action});
     for (kind, result, error) in [
         (PERFORM, json!({"exitCode":0,"stdout":"hi\n"}), Value::Null),
-        (PERFORM, Value::Null, json!("Denied by destination operator")),
+        (
+            PERFORM,
+            Value::Null,
+            json!("Denied by destination operator"),
+        ),
         (REVIEW, json!({"pending":[entry.clone()]}), Value::Null),
         (REVIEW, json!({"pending":[]}), Value::Null),
         (REVIEW, json!({"accepted":true}), Value::Null),
         (REVIEW, Value::Null, json!("Review expired")),
     ] {
-        let message = json!({"type":kind,"payload":{"requestId":"r","result":result,"error":error}});
+        let message =
+            json!({"type":kind,"payload":{"requestId":"r","result":result,"error":error}});
         assert_update_roundtrip(&message, Direction::Outbound, Some("r"));
         assert_update_rejected(&message, Direction::Inbound);
     }
@@ -1170,7 +1271,10 @@ fn peer_terminal_responses_require_exact_outcome_and_review_result_shapes() {
 
 #[test]
 fn peer_terminal_review_capability_is_optional_and_legacy_terminal_rpcs_still_validate() {
-    for features in [json!({"workspaceTerminals":true}), json!({"workspaceTerminals":true,"peerTerminalReview":true})] {
+    for features in [
+        json!({"workspaceTerminals":true}),
+        json!({"workspaceTerminals":true,"peerTerminalReview":true}),
+    ] {
         assert_update_roundtrip(
             &json!({"type":"status","payload":{"status":"server_info","features":features}}),
             Direction::Outbound,
@@ -1197,8 +1301,10 @@ fn reported_host_os_is_optional_and_scoped_to_host_identity() {
         "nextRetryAt":null,"error":null
     });
     let directory = json!({"self":{"serverId":"self","label":"Here"},"hosts":[row]});
-    let list = json!({"type":"hosts.list.response","payload":{"requestId":"r","directory":directory}});
-    let changed = json!({"type":"hosts.changed","payload":{"subscriptionId":"s","directory":directory}});
+    let list =
+        json!({"type":"hosts.list.response","payload":{"requestId":"r","directory":directory}});
+    let changed =
+        json!({"type":"hosts.changed","payload":{"subscriptionId":"s","directory":directory}});
     let add = json!({"type":"hosts.add.response","payload":{"requestId":"r","host":row}});
     let update = json!({"type":"hosts.update.response","payload":{"requestId":"r","host":row}});
     let cases = [
@@ -1224,14 +1330,21 @@ fn reported_host_os_is_optional_and_scoped_to_host_identity() {
             assert_update_rejected(&message, Direction::Outbound);
         }
         for bad in [
-            json!(""), json!("Windows"), json!(" linux"), json!("1linux"), json!("a/b"),
-            json!("linux\n"), json!("a".repeat(33)), json!(false),
+            json!(""),
+            json!("Windows"),
+            json!(" linux"),
+            json!("1linux"),
+            json!("a/b"),
+            json!("linux\n"),
+            json!("a".repeat(33)),
+            json!(false),
         ] {
             message.pointer_mut(path).unwrap()["os"] = bad;
             assert_update_rejected(&message, Direction::Outbound);
         }
     }
-    let unrelated_extension = json!({"type":"status","payload":{"status":"future","os":{"retained":true}}});
+    let unrelated_extension =
+        json!({"type":"status","payload":{"status":"future","os":{"retained":true}}});
     assert_update_roundtrip(&unrelated_extension, Direction::Outbound, None);
 }
 

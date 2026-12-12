@@ -99,17 +99,35 @@ struct PendingParagraph {
     remaining: usize,
     colors: Option<highlight::Colored>,
     color_cursor: usize,
-    layout: AsyncLayout,
+    layout: Option<AsyncLayout>,
+}
+
+// Worker documents already own the full style and find identity. Only
+// synchronous callers vary those inputs inside a single paragraph cache.
+struct LegacyInputs {
+    len: usize,
+    style: ParagraphStyle,
+    pattern: Option<String>,
+}
+
+enum ParagraphLayout {
+    Preparing(Box<PendingParagraph>),
+    Ready(Rc<PreparedRich>),
 }
 
 struct CachedParagraph {
     owner: Weak<Vec<Block>>,
-    len: usize,
-    style: ParagraphStyle,
-    pattern: Option<String>,
-    found: Option<(usize, usize)>,
-    prepared: Option<Rc<PreparedRich>>,
-    pending: Option<PendingParagraph>,
+    legacy: Option<Box<LegacyInputs>>,
+    layout: ParagraphLayout,
+}
+
+impl CachedParagraph {
+    fn prepared(&self) -> Option<&Rc<PreparedRich>> {
+        match &self.layout {
+            ParagraphLayout::Ready(prepared) => Some(prepared),
+            ParagraphLayout::Preparing(_) => None,
+        }
+    }
 }
 
 /// Soft allowance of one document preparation pass, checked between paragraphs.
@@ -169,8 +187,13 @@ pub fn admit_history_inline(cx: &mut Cx, bytes: usize) -> bool {
     HistoryInlineBudget::for_draw(cx).admit_parse(bytes, Instant::now())
 }
 
-/// Paragraph cache key: inline run address, wrap width bits, line height bits, bold.
-type LayoutCacheKey = (usize, u64, u64, bool);
+/// Worker snapshots can need several geometries for the same run. Synchronous
+/// callers validate the full style on lookup and replace it on reflow.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LayoutCacheKey {
+    Document(usize, u64, u64, bool),
+    Legacy(usize),
+}
 
 #[derive(Default)]
 pub struct ParagraphCache {
@@ -223,6 +246,15 @@ impl ParagraphCache {
     }
 }
 
+/// First unresolved top-level block. Only source counters are stable across
+/// passes; a decoded image above the cursor can change the final height.
+struct PreparationCursor {
+    chunk: usize,
+    block: usize,
+    counter: usize,
+    seen: usize,
+}
+
 struct DocumentLayout {
     snapshot: Rc<ParsedSnapshot>,
     chunks: Vec<Rc<ParsedChunk>>,
@@ -231,6 +263,7 @@ struct DocumentLayout {
     width: f64,
     font_size: f64,
     occurrence: Option<usize>,
+    resume: Option<PreparationCursor>,
     cache: ParagraphCache,
 }
 
@@ -247,6 +280,9 @@ impl MarkdownPresentation {
     /// Retain the published snapshot and prepare only its newly visible content.
     pub fn invalidate_interaction(&mut self) {
         self.reprepare_published = true;
+        for doc in self.published.iter_mut().chain(&mut self.preparing) {
+            doc.resume = None;
+        }
     }
 
     /// Drops an unfinished preparation for another source, width, font or theme,
@@ -307,6 +343,7 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
             ..Default::default()
         };
     }
+    let mut measured_layout = None;
     if !d.state.managed_preparation || d.state.preparing {
         let candidate = d.state.markdown_worker.candidate().or_else(|| {
             presentation
@@ -340,6 +377,7 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
                 width: w,
                 font_size: opts.font_size,
                 occurrence: opts.find.as_ref().map(|find| find.occurrence),
+                resume: None,
                 cache: ParagraphCache {
                     entries,
                     ..Default::default()
@@ -347,7 +385,7 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
             });
         }
         if let Some(mut preparing) = presentation.preparing.take() {
-            prepare_document(cx, d, opts, &mut preparing, x, y);
+            measured_layout = prepare_document(cx, d, opts, &mut preparing, x, y);
             if !preparing.cache.pending {
                 d.state.markdown_worker.publish(preparing.snapshot.revision);
                 presentation.published = Some(preparing);
@@ -366,7 +404,7 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
         if presentation.reprepare_published && presentation.preparing.is_none() {
             presentation.reprepare_published = false;
             if let Some(published) = presentation.published.as_mut() {
-                prepare_document(cx, d, opts, published, x, y);
+                measured_layout = prepare_document(cx, d, opts, published, x, y);
                 presentation.reprepare_published = published.cache.pending;
             }
         }
@@ -377,7 +415,17 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
     let height = if let Some(published) = presentation.published.as_mut() {
         published.cache.frozen = true;
         published.cache.advance_available = false;
-        draw_document(cx, d, opts, published, x, y)
+        // A successful preparation already measured this exact revision.
+        // Pending candidates must still measure the previous published one.
+        if let Some((height, counter, seen)) = measured_layout {
+            opts.counter = counter;
+            if let Some(find) = opts.find.as_deref_mut() {
+                find.seen = seen;
+            }
+            height
+        } else {
+            draw_document(cx, d, opts, published, x, y)
+        }
     } else {
         0.0
     };
@@ -392,7 +440,8 @@ fn prepare_document(
     doc: &mut DocumentLayout,
     x: f64,
     y: f64,
-) {
+) -> Option<(f64, usize, usize)> {
+    let resumed = doc.resume.is_some();
     let deadline = Instant::now() + PREPARATION_PASS;
     doc.cache.pending = false;
     doc.cache.advance_available = true;
@@ -400,15 +449,19 @@ fn prepare_document(
     doc.cache.frozen = false;
     doc.cache.inline_policy = doc.snapshot.inline;
     let inline = doc.snapshot.inline != InlinePreparation::Background;
-    doc.cache.inline_remaining = if inline {
-        INTERACTIVE_SOURCE_BYTES
-    } else {
-        0
-    };
+    doc.cache.inline_remaining = if inline { INTERACTIVE_SOURCE_BYTES } else { 0 };
     doc.cache.inline_deadline = inline.then_some(deadline);
-    measured(cx, d, opts, |cx, d, opts| {
-        draw_document(cx, d, opts, doc, x, y)
+    let layout = measured(cx, d, opts, |cx, d, opts| {
+        let height = draw_document(cx, d, opts, doc, x, y);
+        (
+            height,
+            opts.counter,
+            opts.find.as_ref().map_or(0, |f| f.seen),
+        )
     });
+    // A suffix's height is never a document height. On publication the
+    // frozen pass below measures the complete, current geometry once.
+    (d.dry() && !doc.cache.pending && !resumed).then_some(layout)
 }
 
 fn draw_document(
@@ -425,30 +478,61 @@ fn draw_document(
     let current_find = doc.occurrence == opts.find.as_ref().map(|find| find.occurrence)
         && doc.snapshot.find_pattern.as_deref()
             == opts.find.as_ref().map(|find| find.pattern.as_str());
+    let preparing = !doc.cache.frozen;
+    let mut start = (0, 0);
+    if preparing && let Some(resume) = doc.resume.take() {
+        start = (resume.chunk, resume.block);
+        opts.counter = resume.counter;
+        if let Some(find) = opts.find.as_deref_mut() {
+            find.seen = resume.seen;
+        }
+    }
     std::mem::swap(&mut d.state.markdown_paragraphs, &mut doc.cache);
     let mut height = 0.0;
-    let mut has_blocks = false;
-    for chunk in &doc.chunks {
+    let mut gap = 0.0;
+    'chunks: for (ci, chunk) in doc.chunks.iter().enumerate().skip(start.0) {
         if chunk.blocks.is_empty() {
             continue;
         }
-        if has_blocks {
-            height += block_gap(d.look.compact);
-        }
-        has_blocks = true;
         d.state.markdown_paragraphs.owner = Some(chunk.blocks.clone());
         d.state.markdown_paragraphs.snapshot = Some(chunk.clone());
-        height += draw_blocks(
-            cx,
-            d,
-            opts,
-            &chunk.blocks,
-            x,
-            y + height,
-            doc.width,
-            doc.look.palette.foreground,
-            false,
-        );
+        let first = if ci == start.0 { start.1 } else { 0 };
+        for (bi, block) in chunk.blocks.iter().enumerate().skip(first) {
+            if preparing {
+                let cache = &mut d.state.markdown_paragraphs;
+                // Keep advancing later blocks while budget remains, but
+                // never skip a pending layout, table or syntax result.
+                if !cache.pending {
+                    doc.resume = Some(PreparationCursor {
+                        chunk: ci,
+                        block: bi,
+                        counter: opts.counter,
+                        seen: opts.find.as_ref().map_or(0, |find| find.seen),
+                    });
+                }
+                if !cache.advance_available {
+                    cache.pending = true;
+                    break 'chunks;
+                }
+            }
+            height += gap;
+            gap = block_gap(d.look.compact);
+            height += draw_block(
+                cx,
+                d,
+                opts,
+                block,
+                x,
+                y + height,
+                doc.width,
+                doc.look.palette.foreground,
+                0,
+                None,
+            );
+        }
+    }
+    if preparing && !d.state.markdown_paragraphs.pending {
+        doc.resume = None;
     }
     if !current_find {
         d.state.find_y = previous_find_y;
@@ -480,15 +564,15 @@ fn prepare_paragraph(
     para: &Para,
     height: f64,
 ) -> Option<Rc<PreparedRich>> {
-    let key = (
-        inlines.as_ptr() as usize,
-        w.to_bits(),
-        height.to_bits(),
-        para.bold,
-    );
+    let address = inlines.as_ptr() as usize;
+    let key = if d.state.markdown_paragraphs.snapshot.is_some() {
+        LayoutCacheKey::Document(address, w.to_bits(), height.to_bits(), para.bold)
+    } else {
+        LayoutCacheKey::Legacy(address)
+    };
     if d.state.markdown_paragraphs.frozen {
         let entries = d.state.markdown_paragraphs.entries.borrow();
-        let prepared = entries.get(&key)?.prepared.clone()?;
+        let prepared = entries.get(&key)?.prepared()?.clone();
         find_in_matches(opts, &prepared.rich.find_matches);
         return Some(prepared);
     }
@@ -500,6 +584,9 @@ fn prepare_paragraph(
         .and_then(|snapshot| snapshot.paragraphs.get(&ParagraphKey::of(inlines)))
         .cloned();
     if let Some(semantic) = semantic {
+        if semantic.empty {
+            return None;
+        }
         return prepare_semantic(cx, d, opts, key, semantic, w, para, height, None);
     }
     let style = ParagraphStyle {
@@ -513,19 +600,19 @@ fn prepare_paragraph(
     };
     let pattern = opts.find.as_ref().map(|find| find.pattern.as_str());
     if let Some(cached) = d.state.markdown_paragraphs.entries.borrow().get(&key)
-        && cached.len == inlines.len()
-        && cached.style == style
-        && cached.pattern.as_deref() == pattern
+        && let Some(legacy) = &cached.legacy
+        && legacy.len == inlines.len()
+        && legacy.style == style
+        && legacy.pattern.as_deref() == pattern
         && cached
             .owner
             .upgrade()
             .zip(d.state.markdown_paragraphs.owner.as_ref())
             .is_some_and(|(old, owner)| Rc::ptr_eq(&old, owner))
-        && let Some(prepared) = &cached.prepared
+        && let Some(prepared) = cached.prepared()
     {
-        let prepared = prepared.clone();
-        if find_in_matches(opts, &prepared.rich.find_matches) == cached.found {
-            return Some(prepared);
+        if find_in_matches(opts, &prepared.rich.find_matches) == prepared.found {
+            return Some(prepared.clone());
         }
         if let Some(find) = opts.find.as_deref_mut() {
             find.seen -= prepared.rich.find_matches.len();
@@ -542,15 +629,15 @@ fn prepare_paragraph(
             key,
             CachedParagraph {
                 owner: Rc::downgrade(owner),
-                len: inlines.len(),
-                style,
-                pattern: opts
-                    .find
-                    .as_ref()
-                    .map(|find| find.pattern.as_str().to_owned()),
-                found: prepared.found,
-                prepared: Some(prepared.clone()),
-                pending: None,
+                legacy: Some(Box::new(LegacyInputs {
+                    len: inlines.len(),
+                    style,
+                    pattern: opts
+                        .find
+                        .as_ref()
+                        .map(|find| find.pattern.as_str().to_owned()),
+                })),
+                layout: ParagraphLayout::Ready(prepared.clone()),
             },
         );
     }
@@ -562,88 +649,47 @@ fn prepare_semantic(
     cx: &mut Cx2d,
     d: &mut Draw,
     opts: &mut MdOpts,
-    key: (usize, u64, u64, bool),
+    key: LayoutCacheKey,
     rich: Arc<SemanticParagraph>,
     w: f64,
     para: &Para,
     height: f64,
     colors: Option<highlight::Colored>,
 ) -> Option<Rc<PreparedRich>> {
-    if rich.empty
-        && !d
-            .state
-            .markdown_paragraphs
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.codes.contains_key(&key.0))
-    {
-        return None;
-    }
-    if d.state.markdown_paragraphs.frozen {
-        let prepared = d
-            .state
-            .markdown_paragraphs
-            .entries
-            .borrow()
-            .get(&key)?
-            .prepared
-            .clone()?;
+    let cache = &d.state.markdown_paragraphs;
+    if cache.frozen {
+        let prepared = cache.entries.borrow().get(&key)?.prepared()?.clone();
         find_in_matches(opts, &prepared.rich.find_matches);
         return Some(prepared);
     }
     let found = find_in_matches(opts, &rich.find_matches);
-    let style = ParagraphStyle {
-        look: d.look,
-        theme_epoch: crate::theme::epoch(),
-        size: para.size,
-        color: para.color,
-        bold: para.bold,
-        width: w,
-        height,
-    };
-    let mut entry = d
-        .state
-        .markdown_paragraphs
-        .entries
-        .borrow_mut()
-        .remove(&key)
-        .unwrap_or_else(|| CachedParagraph {
-            owner: d
-                .state
-                .markdown_paragraphs
-                .owner
-                .as_ref()
-                .map(Rc::downgrade)
-                .unwrap_or_default(),
-            len: rich.spans.len(),
-            style,
-            pattern: None,
-            found,
-            prepared: None,
-            pending: Some(PendingParagraph {
-                remaining: rich.spans.first().map_or(0, |span| span.len),
-                rich,
-                spans: Vec::new(),
-                ready_spans: None,
-                cursor: 0,
-                byte: 0,
-                colors,
-                color_cursor: 0,
-                layout: AsyncLayout::default(),
-            }),
-        });
-    let inline = entry.pending.as_ref().is_some_and(|pending| {
-        !pending.layout.is_pending()
-            && d.state
-                .markdown_paragraphs
-                .can_layout_inline(cx, pending.rich.text.len())
+    // The stable prefix is revisited on every reveal. Leave its entries in
+    // place; only the mutable tail needs span mapping and layout admission.
+    let entries = cache.entries.clone();
+    let mut entries = entries.borrow_mut();
+    let entry = entries.entry(key).or_insert_with(|| CachedParagraph {
+        owner: cache.owner.as_ref().map(Rc::downgrade).unwrap_or_default(),
+        legacy: None,
+        layout: ParagraphLayout::Preparing(Box::new(PendingParagraph {
+            remaining: rich.spans.first().map_or(0, |span| span.len),
+            rich,
+            spans: Vec::new(),
+            ready_spans: None,
+            cursor: 0,
+            byte: 0,
+            colors,
+            color_cursor: 0,
+            layout: None,
+        })),
     });
+    let pending = match &mut entry.layout {
+        ParagraphLayout::Ready(prepared) => return Some(prepared.clone()),
+        ParagraphLayout::Preparing(pending) => pending.as_mut(),
+    };
+    let inline = pending.layout.is_none() && cache.can_layout_inline(cx, pending.rich.text.len());
     // Evaluated first: an inline paragraph must not end the pass for the
     // background paragraphs after it.
-    if entry.prepared.is_none()
-        && (d.state.markdown_paragraphs.take_advance(Instant::now()) || inline)
-    {
-        let pending = entry.pending.as_mut().expect("unpublished paragraph");
+    if d.state.markdown_paragraphs.take_advance(Instant::now()) || inline {
         for _ in 0..256 {
             let Some(span) = pending.rich.spans.get(pending.cursor) else {
                 break;
@@ -728,10 +774,6 @@ fn prepare_semantic(
                     color: para.color,
                 }));
             }
-            let spans = pending
-                .ready_spans
-                .get_or_insert_with(|| Arc::new(std::mem::take(&mut pending.spans)))
-                .clone();
             let base = pending
                 .rich
                 .spans
@@ -757,44 +799,43 @@ fn prepare_semantic(
                 Some(d.kit.layout_mapped_rich(
                     cx,
                     &pending.rich.text,
-                    &spans,
+                    &pending.spans,
                     base,
                     w.is_finite().then_some(w),
                     height,
                 ))
             } else {
+                let spans = pending
+                    .ready_spans
+                    .get_or_insert_with(|| Arc::new(std::mem::take(&mut pending.spans)));
+                let layout = pending.layout.get_or_insert_with(AsyncLayout::default);
                 d.kit.advance_rich_layout(
                     cx,
-                    &mut pending.layout,
+                    layout,
                     1,
                     pending.rich.text.clone(),
-                    spans,
+                    spans.clone(),
                     base,
                     w.is_finite().then_some(w),
                     height,
                 );
-                (!pending.layout.is_pending())
-                    .then(|| pending.layout.completed().cloned())
+                (!layout.is_pending())
+                    .then(|| layout.completed().cloned())
                     .flatten()
             };
             if let Some(laidout) = laidout {
-                entry.prepared = Some(Rc::new(PreparedRich {
+                let prepared = Rc::new(PreparedRich {
                     rich: pending.rich.clone(),
                     laidout,
                     found,
-                }));
-                entry.pending = None;
+                });
+                entry.layout = ParagraphLayout::Ready(prepared.clone());
+                return Some(prepared);
             }
         }
     }
-    let prepared = entry.prepared.clone();
-    d.state.markdown_paragraphs.pending |= prepared.is_none();
-    d.state
-        .markdown_paragraphs
-        .entries
-        .borrow_mut()
-        .insert(key, entry);
-    prepared
+    d.state.markdown_paragraphs.pending = true;
+    None
 }
 
 impl Rich {
@@ -1052,6 +1093,12 @@ fn draw_prepared(
             )
         })
         .unwrap_or(0..laidout.rows.len());
+    if visible.is_empty() && found.is_none() {
+        // A cross-block selection still includes offscreen paragraphs. A
+        // find target also needs its absolute position before scrolling.
+        d.canvas.add_run(laidout, pos, Some('\n'));
+        return size.y;
+    }
     let visible_start = laidout
         .rows
         .get(visible.start)
@@ -1430,8 +1477,7 @@ fn draw_block(
             let inner_x = x + 23.0;
             let inner_w = (w - 35.0).max(1.0);
             let quote_color = with_alpha(p.foreground, p.foreground.w * 0.8);
-            // Measure first so the quote box renders beneath its content.
-            let h = measured(cx, d, opts, |cx, d, opts| {
+            let body = |cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts| {
                 draw_blocks(
                     cx,
                     d,
@@ -1443,20 +1489,16 @@ fn draw_block(
                     quote_color,
                     false,
                 )
-            }) + 24.0;
+            };
+            // Only paint needs a preliminary pass for the background. A
+            // second dry pass at every nesting level grows exponentially.
+            if d.dry() {
+                return body(cx, d, opts) + 24.0;
+            }
+            let h = measured(cx, d, opts, body) + 24.0;
             d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface1, 0.0);
             d.kit.rect(cx, rect_xywh(x, y, 3.0, h), p.surface2, 0.0);
-            draw_blocks(
-                cx,
-                d,
-                opts,
-                blocks,
-                inner_x,
-                y + 12.0,
-                inner_w,
-                quote_color,
-                false,
-            );
+            body(cx, d, opts);
             h
         }
         Block::Alert { kind, blocks } => {
@@ -1472,7 +1514,7 @@ fn draw_block(
             let body_y = y + 12.0 + band + (fs * 0.4).round();
             let inner_w = (w - 35.0).max(1.0);
             let quote_color = with_alpha(p.foreground, p.foreground.w * 0.8);
-            let body = measured(cx, d, opts, |cx, d, opts| {
+            let body = |cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts| {
                 draw_blocks(
                     cx,
                     d,
@@ -1484,8 +1526,11 @@ fn draw_block(
                     quote_color,
                     false,
                 )
-            });
-            let h = body + (body_y - y) + 12.0;
+            };
+            if d.dry() {
+                return body(cx, d, opts) + (body_y - y) + 12.0;
+            }
+            let h = measured(cx, d, opts, body) + (body_y - y) + 12.0;
             d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface2, 0.0);
             d.kit.rect(cx, rect_xywh(x, y, 3.0, h), tint, 0.0);
             d.kit.icon(
@@ -1505,17 +1550,7 @@ fn draw_block(
                 title,
                 None,
             );
-            draw_blocks(
-                cx,
-                d,
-                opts,
-                blocks,
-                x + 23.0,
-                body_y,
-                inner_w,
-                quote_color,
-                false,
-            );
+            body(cx, d, opts);
             h
         }
         Block::List { start, items } => {
@@ -2055,7 +2090,7 @@ fn code_source(
             }
             colors
         };
-        let cache_key = (
+        let cache_key = LayoutCacheKey::Document(
             text.as_ptr() as usize,
             layout_width.to_bits(),
             line_height.to_bits(),
@@ -2131,6 +2166,9 @@ fn code_source(
         };
         let pane_top = y + divider + 1.0 + (header + inset - 1.0 - divider - 1.0);
         let h = (pane_top - y) + size.y + inset.max(bar_h);
+        if d.dry() {
+            return h;
+        }
         d.kit
             .bordered(cx, rect_xywh(x, y, w, h), p.surface2, 8.0, p.border, 1.0);
         let secondary = with_alpha(p.foreground, 0x99 as f32 / 255.0);
@@ -2205,6 +2243,9 @@ fn code_source(
     // wrapped at 1.45 line height, copy glyph 8px from the top-right corner.
     let size = laidout_size(&laid);
     let h = size.y.max((code_size * 1.45).round()) + 24.0;
+    if d.dry() {
+        return h;
+    }
     d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface2, 8.0);
     let origin = dvec2(x + 12.0, y + 12.0);
     paint_find(cx, d, &laid, origin, found);
@@ -2388,6 +2429,157 @@ mod preparation_pass_tests {
 mod font_epoch_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn with_native_draw(f: impl FnOnce(&mut Cx2d, &mut Draw, &mut MdOpts)) {
+        use crate::features::timeline::paint::RowState;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ChatKit::register_main_module(&mut cx);
+        crate::app::live_design(&mut cx);
+        cx.live_expand();
+        cx.live_scan_dependencies();
+        cx.native_load_dependencies();
+        let mut kit = ChatKit::new_local(&mut cx);
+        let pass = Pass::new(&mut cx);
+        pass.set_size(&mut cx, dvec2(720.0, 400.0));
+        let mut root = DrawList2d::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&pass, Some(1.0));
+        root.begin_always(&mut draw);
+        let mut draw = Cx2d::new(&mut draw);
+        draw.begin_pass_sized_turtle(Layout::default());
+        let mut state = RowState::default();
+        let mut canvas = Canvas::default();
+        let mut d = Draw {
+            kit: &mut kit,
+            canvas: &mut canvas,
+            state: &mut state,
+            look: Look {
+                palette: crate::theme::current_palette(),
+                typo: crate::theme::current_typography(),
+                compact: false,
+                mobile: false,
+                list_inset: 16.0,
+                syntax: paseo_highlight::SyntaxThemeId::One,
+            },
+            now: 0.0,
+            area: Area::Empty,
+            owner: None,
+            animating: false,
+            indicators: None,
+        };
+        let mut opts = MdOpts {
+            font_size: 14.0,
+            key: "resize",
+            find: None,
+            core: None,
+            host_id: "test",
+            workspace_root: None,
+            syntax_theme: "one",
+            counter: 0,
+        };
+        f(&mut draw, &mut d, &mut opts);
+        draw.end_pass_sized_turtle();
+        root.end(&mut draw);
+        draw.end_pass(&pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn synchronous_markdown_reflows_without_retaining_every_pane_width() {
+        use crate::features::timeline::markdown;
+
+        with_native_draw(|draw, d, opts| {
+            let text = "A paragraph with **bold** words and spaces for wrapping. ".repeat(4);
+            let mut measure = |width| {
+                d.measure(|d| markdown::draw(draw, d, opts, &text, 0.0, 0.0, width, false, false))
+            };
+            let narrow = measure(160.0);
+            for width in 161..200 {
+                measure(f64::from(width));
+            }
+            assert!(measure(680.0) < narrow);
+            assert_eq!(measure(160.0), narrow);
+            assert_eq!(d.state.markdown_paragraphs.entries.borrow().len(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sliced_preparation_restores_find_and_code_identity_and_measures_the_whole_row() {
+        use super::super::worker::ParseOptions;
+
+        with_native_draw(|draw, d, _| {
+            let text = "```\nneedle one\n```\n\nneedle two\n\n```\nneedle three\n```";
+            let source = Rc::new(serde_json::json!({"item": {"text": text}}));
+            let mut find = FindMark {
+                pattern: Regex::new("needle").unwrap(),
+                occurrence: 2,
+                seen: 0,
+            };
+            d.state.markdown_worker.update(
+                ("row", "host", "agent"),
+                source,
+                true,
+                ParseOptions {
+                    root: None,
+                    linkify: false,
+                    find: Some(&find.pattern),
+                },
+                0.0,
+                |_| true,
+            );
+            let snapshot = d.state.markdown_worker.candidate().unwrap();
+            let mut opts = MdOpts {
+                font_size: 14.0,
+                key: "row",
+                find: Some(&mut find),
+                core: None,
+                host_id: "host",
+                workspace_root: None,
+                syntax_theme: "one",
+                counter: 0,
+            };
+            let mut doc = DocumentLayout {
+                chunks: snapshot.chunks(),
+                snapshot,
+                look: d.look,
+                theme_epoch: crate::theme::epoch(),
+                width: 320.0,
+                font_size: opts.font_size,
+                occurrence: Some(2),
+                resume: None,
+                cache: ParagraphCache::default(),
+            };
+            // Expire between blocks, independently of machine speed.
+            for _ in 0..3 {
+                doc.cache.pending = false;
+                doc.cache.advance_available = true;
+                doc.cache.advance_deadline = None;
+                doc.cache.inline_remaining = INTERACTIVE_SOURCE_BYTES;
+                doc.cache.inline_deadline = Some(Instant::now() + Duration::from_secs(60));
+                measured(draw, d, &mut opts, |cx, d, opts| {
+                    draw_document(cx, d, opts, &mut doc, 0.0, 0.0)
+                });
+                if !doc.cache.pending {
+                    break;
+                }
+            }
+            assert!(!doc.cache.pending);
+            assert!(doc.cache.entries.borrow().values().any(|entry| {
+                entry.prepared().is_some_and(|p| {
+                    p.rich.text.starts_with("needle three") && p.found == Some((0, 6))
+                })
+            }));
+            doc.cache.frozen = true;
+            let height = d.measure(|d| draw_document(draw, d, &mut opts, &mut doc, 0.0, 0.0));
+            assert!(height > 2.0 * (24.0 + block_gap(d.look.compact)) + opts.font_size);
+            assert_eq!(opts.counter, 2);
+            assert_eq!(find.seen, 3);
+        });
+    }
+
     #[test]
     fn installed_font_arrival_invalidates_an_unchanged_published_document() {
         let source = Rc::new(serde_json::json!({"item": {"text": "```\n守护进程 Հայերեն 𐐀\n```"}}));
@@ -2432,6 +2624,7 @@ mod font_epoch_tests {
             width: 320.0,
             font_size: opts.font_size,
             occurrence: None,
+            resume: None,
             cache: ParagraphCache::default(),
         };
         assert!(published.matches(&snapshot, look, 320.0, &opts, 7));
@@ -2483,6 +2676,7 @@ mod font_epoch_tests {
             width,
             font_size: opts.font_size,
             occurrence: None,
+            resume: None,
             cache: ParagraphCache::default(),
         };
         // Wide again after a narrow window: the published wide layout is current, and the

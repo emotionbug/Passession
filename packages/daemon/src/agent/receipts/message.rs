@@ -22,6 +22,7 @@ pub const OUTCOME_UNKNOWN: &str = "agent_request_outcome_unknown";
 pub const DISMISSED: &str = "agent_request_dismissed";
 pub const KEY_CONFLICT: &str = "agent_request_key_conflict";
 const OWNER_LOST: &str = "agent_request_owner_lost_before_dispatch";
+const RECORD_VERSION: u32 = 2;
 
 /// A send failure for an identity that has a receipt. The display text stays
 /// the legacy error string; the receipt travels with the response.
@@ -41,7 +42,6 @@ struct Record {
     message_id: String,
     phase: String,
     revision: u64,
-    #[serde(default)]
     dismissed: bool,
     #[serde(default)]
     result: Value,
@@ -52,13 +52,12 @@ struct Record {
     #[serde(default)]
     correlation: Value,
     /// Submitted, with a correlated native acknowledgement still owned live.
-    #[serde(default)]
     ack_pending: bool,
 }
 impl Record {
     fn new(agent_id: &str, message_id: &str, fingerprint: Option<String>) -> Self {
         Self {
-            version: 2,
+            version: RECORD_VERSION,
             fingerprint,
             agent_id: agent_id.to_owned(),
             message_id: message_id.to_owned(),
@@ -72,15 +71,69 @@ impl Record {
             ack_pending: false,
         }
     }
+
+    fn attempt(previous: Option<Self>, agent_id: &str, message_id: &str, hash: String) -> Self {
+        let Some(mut record) = previous else {
+            return Self::new(agent_id, message_id, Some(hash));
+        };
+        // A native "not written" ACK can arrive after submission. Its turn
+        // must not appear to own an explicit retry with the same message ID.
+        record.result = Value::Null;
+        record.correlation = Value::Null;
+        record.error = None;
+        record
+    }
 }
 
-fn parse(bytes: &[u8], path: &std::path::Path) -> Result<Record> {
-    let record: Record = serde_json::from_slice(bytes)
+async fn read_record(
+    path: &std::path::Path,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<Option<Record>> {
+    let Some(bytes) = read_optional(path).await? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&bytes)
         .with_context(|| format!("Invalid message receipt at {}", path.display()))?;
-    if !PHASES.contains(&record.phase.as_str()) {
-        bail!("Invalid message receipt phase at {}", path.display());
+    if record.agent_id != agent_id || record.message_id != message_id {
+        bail!("Message receipt identity mismatch");
     }
-    Ok(record)
+    // A damaged record must not become permission to resend, or turn an
+    // unconfirmed submission into a successful one.
+    let identity_valid = match &record.fingerprint {
+        None => record.phase == "missing" && record.dismissed,
+        Some(hash) => {
+            record.phase != "missing"
+                && hash.len() == 64
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+    };
+    let contradictory_error = record.error.is_some()
+        && !matches!(
+            record.phase.as_str(),
+            "not_delivered" | "rejected" | "outcome_unknown"
+        );
+    let wrong_turn = record.result.get("turnId").is_some_and(|turn| {
+        record
+            .correlation
+            .get("turnId")
+            .is_some_and(|correlated| correlated != turn)
+    });
+    if record.version != RECORD_VERSION
+        || record.revision == 0
+        || !PHASES.contains(&record.phase.as_str())
+        || !identity_valid
+        || contradictory_error
+        || wrong_turn
+        || record.result.get("messageId").is_some_and(|id| id != message_id)
+        || (record.ack_pending && record.phase != "submitted")
+        || (record.phase == "not_delivered" && record.error.is_none())
+        || !(record.result.is_object() || record.result.is_null())
+        || !(record.correlation.is_object() || record.correlation.is_null())
+    {
+        bail!("Invalid message receipt at {}", path.display());
+    }
+    Ok(Some(record))
 }
 
 pub const PHASES: [&str; 9] = [
@@ -205,6 +258,7 @@ pub struct DispatchGate {
     invoked: AtomicBool,
     correlation: StdMutex<Value>,
     acknowledgement: StdMutex<Option<PromptAckFuture>>,
+    checkpoint: StdMutex<Option<Result<Value>>>,
 }
 impl DispatchGate {
     pub fn new(agent_id: &str, message_ids: Vec<String>, check_dismissed: bool) -> Self {
@@ -215,6 +269,7 @@ impl DispatchGate {
             invoked: AtomicBool::new(false),
             correlation: StdMutex::new(json!({})),
             acknowledgement: StdMutex::new(None),
+            checkpoint: StdMutex::new(None),
         }
     }
     pub fn agent_id(&self) -> &str {
@@ -243,9 +298,6 @@ impl DispatchGate {
     pub fn acknowledge_later(&self, acknowledgement: PromptAckFuture) {
         *self.acknowledgement.lock().unwrap() = Some(acknowledgement);
     }
-    pub fn take_acknowledgement(&self) -> Option<PromptAckFuture> {
-        self.acknowledgement.lock().unwrap().take()
-    }
 }
 
 struct Live {
@@ -259,6 +311,8 @@ struct Inner {
     live: StdMutex<HashMap<String, Live>>,
     generations: AtomicU64,
     events: broadcast::Sender<Value>,
+    #[cfg(test)]
+    fail_write: StdMutex<Option<&'static str>>,
 }
 /// In-memory ownership of one identity. Dropping it without settling leaves
 /// the durable phase to conservative orphan reconciliation.
@@ -309,8 +363,16 @@ impl MessageReceipts {
                 live: StdMutex::new(HashMap::new()),
                 generations: AtomicU64::new(1),
                 events,
+                #[cfg(test)]
+                fail_write: StdMutex::new(None),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_write(&self, phase: &'static str) {
+        std::fs::create_dir_all(&self.inner.directory).unwrap();
+        *self.inner.fail_write.lock().unwrap() = Some(phase);
     }
 
     /// Observe an exact durable receipt from a process that does not own sends.
@@ -323,15 +385,7 @@ impl MessageReceipts {
         let path = home
             .join("agent-requests")
             .join(format!("{}.json", identity(agent_id, message_id)?));
-        let record = match read_optional(&path).await? {
-            Some(bytes) => Some(parse(&bytes, &path)?),
-            None => None,
-        };
-        if let Some(record) = &record
-            && (record.agent_id != agent_id || record.message_id != message_id)
-        {
-            bail!("Message receipt identity mismatch");
-        }
+        let record = read_record(&path, agent_id, message_id).await?;
         Ok(project(agent_id, message_id, record.as_ref()))
     }
     /// Receipt updates, published only after the durable write.
@@ -384,9 +438,7 @@ impl MessageReceipts {
         {
             return Ok(admission);
         }
-        let mut record =
-            record.unwrap_or_else(|| Record::new(agent_id, message_id, Some(fingerprint)));
-        record.error = None;
+        let mut record = Record::attempt(record, agent_id, message_id, fingerprint);
         self.inner
             .write(&key, message_id, &mut record, "preparing")
             .await?;
@@ -401,24 +453,26 @@ impl MessageReceipts {
         record: &Record,
         fingerprint: &str,
     ) -> Result<Option<Admission>> {
-        let receipt = project(agent_id, message_id, Some(record));
-        if record.dismissed {
-            return Ok(Some(Admission::Replay(receipt)));
-        }
-        if record.fingerprint.as_deref() != Some(fingerprint) {
+        if record
+            .fingerprint
+            .as_deref()
+            .is_some_and(|hash| hash != fingerprint)
+        {
             return Err(SendReceiptError {
                 message: KEY_CONFLICT.to_owned(),
-                receipt,
+                receipt: project(agent_id, message_id, Some(record)),
             }
             .into());
         }
-        if in_flight(&record.phase)
+        if !record.dismissed
+            && in_flight(&record.phase)
             && let Some(settled) = self.inner.settled(key)
         {
             return Ok(Some(Admission::Wait(settled)));
         }
         // Only a proven non-delivery may be attempted again under this identity.
-        Ok((record.phase != "not_delivered").then_some(Admission::Replay(receipt)))
+        Ok((record.dismissed || record.phase != "not_delivered")
+            .then(|| Admission::Replay(project(agent_id, message_id, Some(record)))))
     }
 
     /// Agent-to-agent sends: durable `queued` before enqueue. A live duplicate
@@ -441,9 +495,10 @@ impl MessageReceipts {
         let _lock = self.inner.operations.lock(&key).await;
         let record = self.inner.load(&key, agent_id, message_id).await?;
         if let Some(record) = &record {
-            if let Some(queued) = self.inner.queued(&key)
+            if in_flight(&record.phase)
                 && !record.dismissed
                 && record.fingerprint.as_deref() == Some(fingerprint.as_str())
+                && let Some(queued) = self.inner.queued(&key)
             {
                 return Ok(QueuedAdmission::Duplicate(queued));
             }
@@ -461,9 +516,7 @@ impl MessageReceipts {
         }
         // Reservation failure leaves no new durable state, so it stays retryable.
         let prepared = prepare()?;
-        let mut record =
-            record.unwrap_or_else(|| Record::new(agent_id, message_id, Some(fingerprint)));
-        record.error = None;
+        let mut record = Record::attempt(record, agent_id, message_id, fingerprint);
         self.inner
             .write(&key, message_id, &mut record, "queued")
             .await?;
@@ -489,11 +542,11 @@ impl MessageReceipts {
         let _lock = self.inner.operations.lock(&key).await;
         let mut record = self
             .inner
-            .read(&key)
+            .load(&key, agent_id, message_id)
             .await?
             .context("Message receipt disappeared before dispatch")?;
         if record.dismissed {
-            if in_flight(&record.phase) {
+            if matches!(record.phase.as_str(), "preparing" | "queued") {
                 record.error = Some(DISMISSED.to_owned());
                 self.inner
                     .write(&key, message_id, &mut record, "not_delivered")
@@ -501,6 +554,9 @@ impl MessageReceipts {
                 self.inner.signal(&key);
             }
             return Ok(false);
+        }
+        if !in_flight(&record.phase) {
+            bail!("Message receipt is no longer awaiting dispatch");
         }
         if record.phase != "dispatching" {
             self.inner
@@ -523,6 +579,117 @@ impl MessageReceipts {
         Ok(())
     }
 
+    /// Commit the provider's answer before writing the timeline or agent
+    /// snapshot. Even if persistence fails, the caller must release its event
+    /// stage and finish the already-started turn before reporting that error.
+    pub(in crate::agent) async fn checkpoint(&self, gate: &DispatchGate, result: Value) {
+        let acknowledgement = gate.acknowledgement.lock().unwrap().take();
+        let settlement = if result["disposition"] == "steered" {
+            Settlement::Accepted {
+                result: Some(result),
+                correlation: gate.correlation(),
+            }
+        } else {
+            Settlement::Submitted {
+                result,
+                correlation: gate.correlation(),
+                ack_pending: acknowledgement.is_some(),
+            }
+        };
+        let saved = self.save_dispatch(gate, settlement, acknowledgement).await;
+        *gate.checkpoint.lock().unwrap() = Some(saved);
+    }
+
+    /// Return the committed evidence even when a later local operation failed.
+    /// Only dispatches without a native answer still need settlement here.
+    pub(in crate::agent) async fn settle_dispatch(
+        &self,
+        gate: &DispatchGate,
+        result: &Result<Value>,
+    ) -> Result<Value> {
+        let checkpoint = gate.checkpoint.lock().unwrap().take();
+        let Some(saved) = checkpoint else {
+            let settlement = match result {
+                Ok(value) => Settlement::Submitted {
+                    result: value.clone(),
+                    correlation: gate.correlation(),
+                    ack_pending: false,
+                },
+                Err(error) => Settlement::failure(error, gate.invoked()),
+            };
+            return self.save_dispatch(gate, settlement, None).await;
+        };
+        let mut receipt = saved?;
+        if receipt["correlation"]["acknowledgementPending"] == true {
+            // A fast native rejection may already have overtaken the local
+            // timeline write. Never reply with the obsolete submission then.
+            receipt = self
+                .get(gate.agent_id(), &gate.message_ids[0])
+                .await
+                .context(OUTCOME_UNKNOWN)?;
+            if !matches!(receipt["phase"].as_str(), Some("submitted" | "accepted")) {
+                return replay(receipt);
+            }
+        }
+        Ok(receipt)
+    }
+
+    async fn save_dispatch(
+        &self,
+        gate: &DispatchGate,
+        settlement: Settlement,
+        acknowledgement: Option<PromptAckFuture>,
+    ) -> Result<Value> {
+        let mut first = None;
+        let mut failure = None;
+        let mut followers = Vec::new();
+        let agent_id = gate.agent_id();
+        let ids = gate.message_ids();
+        for (id, outcome) in ids.iter().zip(std::iter::repeat_n(settlement, ids.len())) {
+            match self.settle(agent_id, id, outcome).await {
+                Ok(receipt) => {
+                    first.get_or_insert(receipt);
+                }
+                Err(error) => {
+                    tracing::error!(agent_id, message_id=%id, %error, "Message receipt settlement failed");
+                    failure.get_or_insert(error);
+                }
+            }
+            if acknowledgement.is_some() {
+                // The dispatch owner still holds liveness during the handoff.
+                followers.push((id.clone(), self.claim(agent_id, id)?));
+            }
+        }
+        if let Some(acknowledgement) = acknowledgement {
+            let receipts = self.clone();
+            let agent_id = agent_id.to_owned();
+            // A later native ACK can still settle a failed submission write.
+            // In that case the disk record lacks even the host turn identity.
+            let missing = failure.is_some().then(|| gate.correlation());
+            tokio::spawn(async move {
+                let mut outcome = Settlement::from(acknowledgement.await);
+                if let (Some(mut start), Settlement::Accepted { result, correlation }) =
+                    (missing, &mut outcome)
+                {
+                    *result = Some(json!({"disposition":"turn_started","turnId":start["turnId"]}));
+                    merge(&mut start, correlation.take());
+                    *correlation = start;
+                }
+                let outcomes = std::iter::repeat_n(outcome, followers.len());
+                for ((id, guard), outcome) in followers.into_iter().zip(outcomes) {
+                    if let Err(error) = receipts.settle(&agent_id, &id, outcome).await {
+                        tracing::error!(agent_id, message_id=%id, %error, "Message acknowledgement settlement failed");
+                    }
+                    drop(guard);
+                }
+            });
+        }
+        if let Some(error) = failure {
+            return Err(error.context(OUTCOME_UNKNOWN));
+        }
+        first.context("No message receipt to settle")
+    }
+
     /// Record an outcome. Dismissal is never cleared. Late authoritative
     /// evidence may improve an unknown outcome; definite outcomes are final.
     pub async fn settle(
@@ -533,12 +700,10 @@ impl MessageReceipts {
     ) -> Result<Value> {
         let key = identity(agent_id, message_id)?;
         let _lock = self.inner.operations.lock(&key).await;
-        let mut record = self
-            .inner
-            .read(&key)
+        let mut record = read_record(&self.inner.path(&key), agent_id, message_id)
             .await?
             .context("Message receipt disappeared before settlement")?;
-        let open = in_flight(&record.phase) || record.phase == "submitted";
+        let open = in_flight(&record.phase) || record.ack_pending;
         let improves = record.phase == "outcome_unknown"
             && matches!(
                 settlement,
@@ -615,23 +780,16 @@ impl Inner {
     fn path(&self, key: &str) -> PathBuf {
         self.directory.join(format!("{key}.json"))
     }
-    async fn read(&self, key: &str) -> Result<Option<Record>> {
-        let path = self.path(key);
-        match read_optional(&path).await? {
-            Some(bytes) => parse(&bytes, &path).map(Some),
-            None => Ok(None),
-        }
-    }
     /// Read, reconciling an in-flight phase whose owner no longer exists:
     /// before the durable dispatch boundary nothing reached the provider;
     /// after it, or with an unowned acknowledgement, the outcome is unknown.
     async fn load(&self, key: &str, agent_id: &str, message_id: &str) -> Result<Option<Record>> {
-        let Some(mut record) = self.read(key).await? else {
+        let Some(mut record) = read_record(&self.path(key), agent_id, message_id).await? else {
+            if self.live.lock().unwrap().contains_key(key) {
+                bail!(OUTCOME_UNKNOWN);
+            }
             return Ok(None);
         };
-        if record.agent_id != agent_id {
-            bail!("Message receipt identity mismatch");
-        }
         if self.live.lock().unwrap().contains_key(key) {
             return Ok(Some(record));
         }
@@ -655,12 +813,27 @@ impl Inner {
         record: &mut Record,
         phase: &str,
     ) -> Result<()> {
-        record.version = 2;
         record.phase = phase.to_owned();
-        record.revision += 1;
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .context("Message receipt revision overflow")?;
         record.updated_at =
             Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-        atomic_json(&self.path(key), &serde_json::to_value(&*record)?).await?;
+        let path = self.path(key);
+        // Exercise the real atomic rename failure without process-wide
+        // permissions or races against the temporary file.
+        #[cfg(test)]
+        let path = {
+            let mut fault = self.fail_write.lock().unwrap();
+            if *fault == Some(phase) {
+                *fault = None;
+                self.directory.clone()
+            } else {
+                path
+            }
+        };
+        atomic_json(&path, &serde_json::to_value(&*record)?).await?;
         let receipt = project(&record.agent_id, message_id, Some(record));
         let _ = self
             .events

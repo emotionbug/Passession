@@ -7,7 +7,7 @@
 use super::attachments::wire_attachment;
 use super::i18n::t;
 use super::json::*;
-use super::service::{AfterFlush, ComposerService, PanelNotice, Pending};
+use super::service::{AfterFlush, ComposerService, PanelNotice, Pending, offline_code};
 use crate::common::{PanelTarget, TabPlacement, UiEffect};
 use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
@@ -93,10 +93,6 @@ fn rerun(snapshot: &Value) -> bool {
     s(get(snapshot, "phase")) == "failed"
         && get(snapshot, "outcomeUnknown") != &Value::Bool(true)
         && !(s(get(snapshot, "failedStage")) == "prompt" && get(snapshot, "agent").is_object())
-}
-
-fn offline_code(code: &str) -> bool {
-    matches!(code, "DAEMON_CONNECTION_LOST" | "DAEMON_NOT_CONNECTED")
 }
 
 impl ComposerService {

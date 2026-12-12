@@ -93,6 +93,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "agentMessageProvenance",
         "agentMessageBatching",
         "qualifiedDelegationStop",
+        "turnScopedStop",
         "stableProjectIdentity",
         "workspaceScriptManagement",
         "projectCustomIcon",

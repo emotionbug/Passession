@@ -3,11 +3,11 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::{Map, Value, json};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 use super::{Conn, Core, directory, requests, selector::Selector, store};
 use crate::{
@@ -49,12 +49,20 @@ struct Link {
     enabled: bool,
     waiters: Vec<oneshot::Sender<Result<Rc<Conn>, CoreError>>>,
     rtt: Option<Duration>,
-    verifying: Option<u64>,
+    verifying: Option<tokio::task::AbortHandle>,
     socket_cancel: tokio_util::sync::CancellationToken,
     /// A fresh resource epoch remains usable while the WebSocket is disconnected, so
     /// unrelated public images are not blocked by an unavailable embedded node.
     resource_cancel: tokio_util::sync::CancellationToken,
     resource_generation: u64,
+}
+
+impl Link {
+    fn cancel_verification(&mut self) {
+        if let Some(probe) = self.verifying.take() {
+            probe.abort();
+        }
+    }
 }
 
 pub(crate) struct Host {
@@ -65,7 +73,6 @@ pub(crate) struct Host {
     pub connections: RefCell<Vec<Value>>,
     /// Bumped whenever the host's client is replaced (Flutter `identical(host.client, …)`).
     pub client_epoch: Cell<u64>,
-    pub detached_epoch: Cell<Option<u64>>,
     link: RefCell<Link>,
     pub dir: RefCell<directory::Directory>,
     pub selector: RefCell<Option<Rc<Selector>>>,
@@ -147,7 +154,6 @@ impl Host {
             config: RefCell::new(config),
             connections: RefCell::new(connections),
             client_epoch: Cell::new(0),
-            detached_epoch: Cell::new(None),
             link: RefCell::new(Link {
                 status: Status::Disconnected,
                 conn: None,
@@ -192,6 +198,10 @@ impl Host {
 
     pub fn conn(&self) -> Option<Rc<Conn>> {
         self.link.borrow().conn.clone()
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.link.borrow().generation
     }
 
     pub fn conn_generation(&self) -> Option<u64> {
@@ -406,6 +416,9 @@ pub(crate) fn protected_known(core: &Core, config: &Value) -> bool {
 
 /// Waits for an admitted connection, starting an attempt when none runs (Flutter `connect`).
 pub(crate) async fn connect(core: &Rc<Core>, host: &Rc<Host>) -> Result<Rc<Conn>, CoreError> {
+    if core.closing.get() || !host.reconnect_enabled() {
+        return Err(crate::error::not_connected());
+    }
     if let Some(conn) = host.conn() {
         return Ok(conn);
     }
@@ -429,7 +442,7 @@ pub(crate) fn start_attempt(core: &Rc<Core>, host: &Rc<Host>) {
     }
     let generation = {
         let mut link = host.link.borrow_mut();
-        if link.status == Status::Connecting || link.conn.is_some() {
+        if !link.enabled || link.status == Status::Connecting || link.conn.is_some() {
             return;
         }
         if let Some(timer) = link.reconnect.take() {
@@ -646,10 +659,7 @@ async fn admit(core: &Rc<Core>, host: &Rc<Host>, opened: Opened, generation: u64
     }
     directory::sync_maintenance(core, host, &info);
     requests::restore_observations(core, host);
-    let refreshing = host.dir.borrow().refreshing;
-    if !refreshing && core.contains(host) {
-        directory::refresh_host(core, host);
-    }
+    directory::refresh_host(core, host);
     core.touch();
 }
 
@@ -678,6 +688,9 @@ async fn read(
 /// Foreground probes settle before the next 10 s wait; background probes only keep the
 /// daemon's source lease alive. Visibility changes abandon suspended probe deadlines.
 async fn heartbeat(core: Rc<Core>, host: Rc<Host>, conn: Rc<Conn>) {
+    if conn.closed.get() {
+        return;
+    }
     let mut visibility = core.app_visible.subscribe();
     let mut cadence = LivenessCadence::new(*visibility.borrow_and_update(), Instant::now());
     let cancel = host.link.borrow().socket_cancel.clone();
@@ -691,7 +704,7 @@ async fn heartbeat(core: Rc<Core>, host: Rc<Host>, conn: Rc<Conn>) {
                 cadence.set_visible(*visibility.borrow_and_update(), Instant::now());
                 continue;
             }
-            _ = tokio::time::sleep_until(cadence.deadline().into()) => {}
+            _ = tokio::time::sleep_until(cadence.deadline()) => {}
         }
         if conn.closed.get() || host.conn_generation() != Some(conn.generation) {
             return;
@@ -769,6 +782,9 @@ pub(crate) fn lost(core: &Rc<Core>, host: &Rc<Host>, generation: u64, error: Cor
         if conn.is_none() && link.status != Status::Connecting {
             return;
         }
+        link.socket_cancel.cancel();
+        link.cancel_verification();
+        link.rtt = None;
         link.generation += 1;
         link.status = if link.enabled {
             Status::Error
@@ -777,6 +793,7 @@ pub(crate) fn lost(core: &Rc<Core>, host: &Rc<Host>, generation: u64, error: Cor
         };
         (conn, std::mem::take(&mut link.waiters), link.enabled)
     };
+    directory::cancel_resync(host);
     if let Some(conn) = conn {
         conn.fail_all(&error);
         let client = conn.client.clone();
@@ -836,9 +853,11 @@ fn schedule_reconnect(core: &Rc<Core>, host: &Rc<Host>) {
 /// Flutter `close()`: an intentional end of the client; observations stay registered and are
 /// restored by the next admitted connection.
 pub(crate) fn close_link(core: &Rc<Core>, host: &Rc<Host>) {
+    directory::cancel_resync(host);
     let (conn, waiters, was_active) = {
         let mut link = host.link.borrow_mut();
         link.socket_cancel.cancel();
+        link.cancel_verification();
         link.resource_cancel.cancel();
         link.resource_cancel = core.cancel.child_token();
         link.resource_generation += 1;
@@ -879,8 +898,6 @@ pub(crate) fn close_link(core: &Rc<Core>, host: &Rc<Host>) {
 
 /// Flutter `_detach`: releases the directory feeds and closes the host's client.
 pub(crate) fn detach(core: &Rc<Core>, host: &Rc<Host>) {
-    directory::cancel_resync(host);
-    host.detached_epoch.set(Some(host.client_epoch.get()));
     requests::release_internal(core, host);
     close_link(core, host);
 }
@@ -919,6 +936,7 @@ fn ensure_connected(core: &Rc<Core>, host: &Rc<Host>, verify: bool) {
     match status {
         Status::Connected if verify => verify_connection(core, host),
         Status::Connected | Status::Connecting => {}
+        Status::Error if host.error.borrow().as_ref().is_some_and(CoreError::is_terminal) => {}
         Status::Disconnected | Status::Error => start_attempt(core, host),
     }
 }
@@ -927,16 +945,13 @@ fn verify_connection(core: &Rc<Core>, host: &Rc<Host>) {
     let Some(conn) = host.conn() else {
         return;
     };
-    {
-        let mut link = host.link.borrow_mut();
-        if link.verifying == Some(conn.generation) {
-            return;
-        }
-        link.verifying = Some(conn.generation);
+    let mut link = host.link.borrow_mut();
+    if link.verifying.is_some() {
+        return;
     }
     let core = core.clone();
     let host = host.clone();
-    tokio::task::spawn_local(async move {
+    let task = tokio::task::spawn_local(async move {
         // An envelope ping is written ahead of queued uploads; a session request would wait
         // behind them.
         let (reply, answered) = oneshot::channel();
@@ -947,19 +962,18 @@ fn verify_connection(core: &Rc<Core>, host: &Rc<Host>) {
             answered.await.map_err(|_| connection_closed())
         };
         let result = while_heard(pong, || conn.liveness.progress()).await;
-        if let Err(error) = result
-            && host.conn_generation() == Some(conn.generation)
-        {
+        if host.conn_generation() != Some(conn.generation) {
+            return;
+        }
+        host.link.borrow_mut().verifying = None;
+        if let Err(error) = result {
             lost(&core, &host, conn.generation, error);
             if !core.network_paused() {
                 ensure_connected(&core, &host, false);
             }
         }
-        let mut link = host.link.borrow_mut();
-        if link.verifying == Some(conn.generation) {
-            link.verifying = None;
-        }
     });
+    link.verifying = Some(task.abort_handle());
 }
 
 /// How long a verifying probe waits while no traffic moves in either direction.
@@ -1006,8 +1020,10 @@ pub(crate) fn set_app_visible(core: &Rc<Core>, visible: bool) {
         return;
     }
     if !visible {
-        if core.network_paused() {
-            for host in core.hosts.borrow().iter() {
+        for host in core.hosts.borrow().iter() {
+            // A verification deadline and any queued pong predate the next wake.
+            host.link.borrow_mut().cancel_verification();
+            if core.network_paused() {
                 if let Some(timer) = host.link.borrow_mut().reconnect.take() {
                     timer.abort();
                 }
@@ -1018,12 +1034,17 @@ pub(crate) fn set_app_visible(core: &Rc<Core>, visible: bool) {
         }
         return;
     }
+    // Foreground verification also covers path changes queued while suspended.
+    #[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+    if let Some(timer) = core.network_change.borrow_mut().take() {
+        timer.abort();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     super::tailnet::ensure(core);
     wake_network(core, true);
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
 pub(crate) fn network_changed(core: &Rc<Core>) {
     // Default-network handovers can deliver several consecutive OS callbacks.
     if let Some(timer) = core.network_change.borrow_mut().take() {
@@ -1199,6 +1220,9 @@ pub(crate) async fn disconnect_host(core: &Rc<Core>, id: &str) {
         return;
     };
     host.link.borrow_mut().enabled = false;
+    if let Some(selector) = host.selector.borrow().as_ref() {
+        selector.pause();
+    }
     close_link(core, &host);
     *host.error.borrow_mut() = None;
     core.touch();
@@ -1855,7 +1879,6 @@ pub(crate) async fn shutdown(core: &Rc<Core>) {
     let hosts: Vec<Rc<Host>> = core.hosts.borrow().clone();
     for host in &hosts {
         dispose_selector(host);
-        directory::cancel_resync(host);
         host.link.borrow_mut().enabled = false;
         close_link(core, host);
     }
@@ -1868,14 +1891,18 @@ pub(crate) async fn shutdown(core: &Rc<Core>) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) mod tests {
     use super::*;
+    use paseo_client::transport::HostFrame;
     use std::sync::Arc;
+    use tokio::sync::mpsc;
 
-    pub(in crate::runtime) async fn test_connection(
-        core: &Rc<Core>,
-        host: &Rc<Host>,
-    ) -> (Rc<Conn>, tokio::sync::mpsc::Receiver<paseo_client::transport::HostFrame>) {
-        use paseo_client::{DaemonClient, IncomingFrame, transport::HostFrame};
-        use tokio::sync::mpsc;
+    struct Peer {
+        outbound: mpsc::Receiver<HostFrame>,
+        inbound: mpsc::UnboundedSender<Inbound>,
+        controls: mpsc::UnboundedReceiver<Control>,
+    }
+
+    async fn test_transport(core: &Rc<Core>, host: &Rc<Host>) -> (Opened, Peer) {
+        use paseo_client::{DaemonClient, IncomingFrame};
         let (outgoing, mut outbound) = mpsc::channel(16);
         let (inbound, incoming) = mpsc::channel(16);
         let info = json!({"type":"session","message":{"type":"status","payload":{
@@ -1901,22 +1928,32 @@ pub(super) mod tests {
         .await
         .unwrap();
         assert!(matches!(outbound.recv().await, Some(HostFrame::Text(_))));
+        let (tx, inbound) = mpsc::unbounded_channel();
+        let (control, controls) = mpsc::unbounded_channel();
         let opened = Opened {
             client: Arc::new(client),
-            inbound: mpsc::unbounded_channel().1,
-            control: mpsc::unbounded_channel().0,
+            inbound,
+            control,
             liveness: Default::default(),
             security: None,
         };
+        (opened, Peer { outbound, inbound: tx, controls })
+    }
+
+    pub(in crate::runtime) async fn test_connection(
+        core: &Rc<Core>,
+        host: &Rc<Host>,
+    ) -> (Rc<Conn>, mpsc::Receiver<HostFrame>) {
+        let (opened, peer) = test_transport(core, host).await;
         let mut link = host.link.borrow_mut();
         let conn = Conn::new(link.generation, &opened);
         link.conn = Some(conn.clone());
         link.status = Status::Connected;
-        (conn, outbound)
+        (conn, peer.outbound)
     }
 
     pub(in crate::runtime) async fn test_request(
-        outbound: &mut tokio::sync::mpsc::Receiver<paseo_client::transport::HostFrame>,
+        outbound: &mut mpsc::Receiver<HostFrame>,
     ) -> Value {
         let frame = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
             .await
@@ -1927,6 +1964,405 @@ pub(super) mod tests {
         let mut wire: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(wire["type"], "session");
         wire["message"].take()
+    }
+
+    fn mobile_host() -> (tempfile::TempDir, Rc<Core>, Rc<Host>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            crate::CoreConfig {
+                state_dir: dir.path().to_owned(),
+                daemon_home: None,
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(crate::events::EventQueue::new(Arc::new(|| {}))),
+        );
+        Rc::get_mut(&mut core).unwrap().pause_background_network = true;
+        // An automatic dial after a partition will hit a missing parent, never a real network.
+        let host = Host::new(
+            core.next_key(),
+            json!({"id":"host"}),
+            "server".into(),
+            Some("offline-parent".into()),
+            vec![],
+            None,
+        );
+        core.hosts.borrow_mut().push(host.clone());
+        (dir, core, host)
+    }
+
+    async fn admit_transport(core: &Rc<Core>, host: &Rc<Host>, opened: Opened) {
+        let generation = {
+            let mut link = host.link.borrow_mut();
+            assert!(link.conn.is_none());
+            link.socket_cancel = core.cancel.child_token();
+            link.status = Status::Connecting;
+            link.generation += 1;
+            link.generation
+        };
+        admit(core, host, opened, generation).await;
+    }
+
+    fn events(core: &Core) -> Vec<crate::CoreEvent> {
+        let mut events = Vec::new();
+        while core.queue.stage(&mut events) {}
+        events
+    }
+
+    impl Peer {
+        async fn ping(&mut self, within: Duration) -> oneshot::Sender<()> {
+            let Some(Control::Ping(reply)) = tokio::time::timeout(within, self.controls.recv())
+                .await
+                .expect("no envelope ping")
+            else {
+                panic!("expected a ping");
+            };
+            reply
+        }
+
+        fn reply(&self, request: &Value, kind: &str, mut payload: Value) {
+            payload["requestId"] = request["requestId"].clone();
+            self.inbound
+                .send(Inbound::Message(json!({"type":kind,"payload":payload})))
+                .unwrap();
+        }
+
+        async fn hydrate(&mut self, timeline: bool) {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..(4 + usize::from(timeline)) {
+                let request = test_request(&mut self.outbound).await;
+                let kind = request["type"].as_str().unwrap();
+                assert!(seen.insert(kind.to_owned()), "duplicate feed: {kind}");
+                let (response, snapshot) = match kind {
+                    "session.events.set_subscription.request" => (
+                        "session.events.set_subscription.response",
+                        json!({"subscriptionId":"events"}),
+                    ),
+                    "project.list.request" => ("project.list.response", json!({"projects":[]})),
+                    "fetch_workspaces_request" => (
+                        "fetch_workspaces_response",
+                        json!({"subscriptionId":"workspaces","entries":[],"pageInfo":{"hasMore":false}}),
+                    ),
+                    "fetch_agents_request" => (
+                        "fetch_agents_response",
+                        json!({"subscriptionId":"agents","entries":[],"pageInfo":{"hasMore":false}}),
+                    ),
+                    "agent.timeline.set_subscription.request" if timeline => {
+                        assert_eq!(request["agentIds"], json!(["agent"]));
+                        ("agent.timeline.set_subscription.response", json!({"subscriptionId":"chat"}))
+                    }
+                    _ => panic!("unexpected request on admission: {kind}"),
+                };
+                self.reply(&request, response, snapshot);
+            }
+            // Advance the paused clock past all ready read/settle tasks, not the next heartbeat.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(self.outbound.is_empty(), "unexpected replay or release");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_handovers_and_sleep_wake_verify_the_current_socket_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                peer.hydrate(false).await;
+                let generation = host.generation();
+
+                for _ in 0..30 {
+                    // Lost, available and capabilities-changed notifications from one handover.
+                    for _ in 0..3 {
+                        network_changed(&core);
+                    }
+                    let reply = peer.ping(Duration::from_millis(300)).await;
+                    reply.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    assert!(peer.controls.is_empty());
+                    assert_eq!(host.conn_generation(), Some(generation));
+                }
+                network_changed(&core);
+                let stale = peer.ping(Duration::from_millis(300)).await;
+                set_app_visible(&core, false);
+                let keepalive = peer.ping(Duration::from_secs(31)).await;
+                assert!(stale.is_closed(), "pre-sleep verification survived suspension");
+                network_changed(&core);
+                set_app_visible(&core, true);
+                set_app_visible(&core, true);
+                peer.ping(Duration::from_millis(10)).await.send(()).unwrap();
+                tokio::time::sleep(VERIFY_SILENCE).await;
+                assert!(keepalive.is_closed());
+                assert!(peer.controls.is_empty());
+                assert!(peer.outbound.is_empty());
+                assert_eq!(host.conn_generation(), Some(generation));
+
+                // No EOF, no traffic: the wake probe alone must start an immediate reconnect.
+                set_app_visible(&core, false);
+                set_app_visible(&core, true);
+                let silent = peer.ping(Duration::from_millis(10)).await;
+                tokio::time::sleep(VERIFY_SILENCE + Duration::from_millis(1)).await;
+                assert!(silent.is_closed());
+                assert_eq!(host.error.borrow().as_ref().unwrap().code, "PARENT_CLIENT_CLOSED");
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Disconnected { error: Some(error), .. }
+                    if error.code == "DAEMON_REQUEST_TIMEOUT"
+                )));
+                let terminal = host.generation();
+                network_changed(&core);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(host.generation(), terminal);
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_silent_partition_expires_after_two_heartbeats_and_sleeps_in_backoff() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                peer.hydrate(false).await;
+                let first = peer.ping(Duration::from_secs(11)).await;
+                let second = peer.ping(Duration::from_secs(26)).await;
+                assert!(first.is_closed());
+                assert_eq!(host.status(), Status::Connected);
+                tokio::time::sleep(LIVENESS_TIMEOUT + Duration::from_millis(1)).await;
+                assert!(second.is_closed());
+                assert_eq!(host.status(), Status::Error);
+                assert!(host.link.borrow().reconnect.is_some());
+                set_app_visible(&core, false);
+                let generation = host.generation();
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                assert_eq!(host.generation(), generation);
+                assert!(host.conn().is_none());
+                assert!(core.observations.borrow().is_empty());
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_reconnect_replays_only_live_owners_and_rebuilds_each_directory_feed_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                requests::gui_observe(
+                    &core, host.server_id(), "timeline".into(),
+                    json!({"type":"agent.timeline.set_subscription.request","agentIds":["agent"]}),
+                    "agent.timeline.set_subscription.response".into(),
+                );
+                peer.hydrate(true).await;
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Ok(body), .. }
+                    if request_id == "timeline" && body["subscriptionId"] == "chat"
+                )));
+
+                for _ in 0..30 {
+                    let (opened, mut next) = test_transport(&core, &host).await;
+                    let old = host.conn().unwrap();
+                    set_app_visible(&core, false);
+                    lost(&core, &host, old.generation, connection_closed());
+                    admit_transport(&core, &host, opened).await;
+                    set_app_visible(&core, true);
+                    // A close and a server-info update queued by the retired socket arrive late.
+                    lost(&core, &host, old.generation, connection_closed());
+                    let _ = peer.inbound.send(Inbound::Message(json!({
+                        "type":"status","payload":{"status":"server_info","serverId":"stale"}
+                    })));
+                    next.ping(Duration::from_millis(10)).await.send(()).unwrap();
+                    next.hydrate(true).await;
+                    let conn = host.conn().unwrap();
+                    assert_eq!(conn.subscriptions.borrow().len(), 4);
+                    assert_eq!(host.server_info.borrow()["serverId"], "server");
+                    let restored = events(&core).into_iter().filter(|event| matches!(
+                        event, crate::CoreEvent::HostEvent { event, .. }
+                        if event["type"] == "subscription.restored"
+                            && event["payload"]["observationId"] == "timeline"
+                    )).count();
+                    assert_eq!(restored, 1);
+                    peer = next;
+                }
+                // Cancel a subscribe before its delayed acknowledgement, and the live chat.
+                requests::gui_observe(
+                    &core, host.server_id(), "pending".into(),
+                    json!({"type":"fs.file.subscribe.request","path":"file"}),
+                    "fs.file.subscribe.response".into(),
+                );
+                let pending = test_request(&mut peer.outbound).await;
+                requests::cancel(&core, "pending");
+                peer.reply(&pending, "fs.file.subscribe.response", json!({"subscriptionId":"late"}));
+                requests::cancel(&core, "timeline");
+                let mut releases = Vec::new();
+                for _ in 0..2 {
+                    let release = test_request(&mut peer.outbound).await;
+                    assert_eq!(release["type"], "subscription.release.request");
+                    releases.push(release["subscriptionId"].as_str().unwrap().to_owned());
+                    peer.reply(&release, "subscription.release.response", json!({}));
+                }
+                releases.sort();
+                assert_eq!(releases, ["chat", "late"]);
+                let (opened, mut next) = test_transport(&core, &host).await;
+                set_app_visible(&core, false);
+                lost(&core, &host, host.generation(), connection_closed());
+                admit_transport(&core, &host, opened).await;
+                next.hydrate(false).await;
+                assert_eq!(host.conn().unwrap().subscriptions.borrow().len(), 3);
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_replacement_during_hydration_retires_the_old_operation_and_baselines() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                let (replacement, mut next) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                let feed = test_request(&mut peer.outbound).await;
+                peer.reply(&feed, "session.events.set_subscription.response", json!({"subscriptionId":"old-events"}));
+                let mut project = None;
+                for _ in 0..3 {
+                    let request = test_request(&mut peer.outbound).await;
+                    if request["type"] == "project.list.request" {
+                        project = Some(request);
+                    }
+                }
+
+                let (started, running) = oneshot::channel();
+                let (finish, wait) = oneshot::channel();
+                requests::gui_operation(
+                    &core,
+                    host.server_id(),
+                    "old-operation".into(),
+                    Box::new(move |_| Box::pin(async move {
+                        started.send(()).unwrap();
+                        wait.await?;
+                        Ok(Value::Null)
+                    })),
+                );
+                running.await.unwrap();
+                // Correlate the old baseline, but replace its connection before the
+                // hydration task gets to publish it.
+                let old = host.conn().unwrap();
+                requests::handle_message(&core, &host, &old, json!({
+                    "type":"project.list.response",
+                    "payload":{"requestId":project.unwrap()["requestId"],"projects":[{"projectId":"stale"}]}
+                }));
+                set_app_visible(&core, false);
+                lost(&core, &host, old.generation, connection_closed());
+                admit_transport(&core, &host, replacement).await;
+                let first = test_request(&mut next.outbound).await;
+                assert_eq!(first["type"], "session.events.set_subscription.request");
+                assert!(host.dir.borrow().projects().is_empty());
+                next.reply(&first, "session.events.set_subscription.response", json!({"subscriptionId":"fresh"}));
+                let mut lists = std::collections::HashSet::new();
+                for _ in 0..3 {
+                    let request = test_request(&mut next.outbound).await;
+                    assert!(lists.insert(request["type"].as_str().unwrap().to_owned()));
+                }
+                assert!(lists.contains("fetch_agents_request"));
+                assert!(lists.contains("project.list.request"));
+                assert!(lists.contains("fetch_workspaces_request"));
+                assert!(next.outbound.is_empty());
+                assert!(finish.send(()).is_err());
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Err(error), .. }
+                    if request_id == "old-operation" && error.code == "DAEMON_CONNECTION_LOST"
+                        && error.outcome_unknown
+                )));
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_cancellation_before_dispatch_and_explicit_disconnect_survive_network_wakes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                peer.hydrate(false).await;
+                requests::gui_request(
+                    &core, host.server_id(), "mutation".into(),
+                    json!({"type":"send_agent_message_request","agentId":"agent","message":"text"}),
+                    "send_agent_message_response".into(), None,
+                );
+                let (ran, invoked) = oneshot::channel();
+                requests::gui_operation(&core, host.server_id(), "operation".into(), Box::new(move |_| {
+                    let _ = ran.send(());
+                    Box::pin(async { Ok(Value::Null) })
+                }));
+                requests::cancel(&core, "mutation");
+                requests::cancel(&core, "operation");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(invoked.await.is_err());
+                assert!(peer.outbound.is_empty());
+                let results = events(&core);
+                for id in ["mutation", "operation"] {
+                    assert!(results.iter().any(|event| matches!(
+                        event, crate::CoreEvent::Response { request_id, result: Err(error), .. }
+                        if request_id == id && error.code == "DAEMON_REQUEST_CANCELLED"
+                            && !error.outcome_unknown
+                    )));
+                }
+                // A blocked send is still cancellable: draining the upload queue later
+                // must not submit an operation the user already cancelled.
+                let conn = host.conn().unwrap();
+                while peer.outbound.capacity() > 0 {
+                    conn.send(json!({"type":"file.upload.chunk"})).await.unwrap();
+                }
+                requests::gui_request(
+                    &core,
+                    host.server_id(),
+                    "blocked".into(),
+                    json!({"type":"send_agent_message_request","agentId":"agent","message":"late"}),
+                    "send_agent_message_response".into(),
+                    None,
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                requests::cancel(&core, "blocked");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Err(error), .. }
+                    if request_id == "blocked" && error.code == "DAEMON_REQUEST_CANCELLED"
+                        && !error.outcome_unknown
+                )));
+                while !peer.outbound.is_empty() {
+                    assert_eq!(test_request(&mut peer.outbound).await["type"], "file.upload.chunk");
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(peer.outbound.is_empty());
+
+                directory::schedule_resync(&core, &host);
+                network_changed(&core);
+                disconnect_host(&core, "server").await;
+                let generation = host.generation();
+                requests::gui_observe(
+                    &core, host.server_id(), "offline".into(),
+                    json!({"type":"fs.file.subscribe.request","path":"file"}),
+                    "fs.file.subscribe.response".into(),
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                set_app_visible(&core, false);
+                set_app_visible(&core, true);
+                assert_eq!(host.status(), Status::Disconnected);
+                assert_eq!(host.generation(), generation);
+                assert!(core.observations.borrow().is_empty());
+                assert!(events(&core).iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Err(error), .. }
+                    if request_id == "offline" && error.code == "DAEMON_NOT_CONNECTED"
+                )));
+                core.cancel.cancel();
+            })
+            .await;
     }
 
     #[tokio::test]

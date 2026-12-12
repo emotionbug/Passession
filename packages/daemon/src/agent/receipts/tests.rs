@@ -1,5 +1,7 @@
 use super::*;
-use crate::providers::api::PromptDeliveryError;
+use crate::agent::actions::tests::receipted_cell;
+use crate::providers::api::{PromptAck, PromptDeliveryError};
+use crate::state::AppState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -58,6 +60,304 @@ async fn replayed(receipts: &MessageReceipts, message_id: &str, request: &Value)
 }
 fn send_key(message_id: &str) -> Result<String> {
     digest(&json!(["send", "agent", message_id]))
+}
+
+#[tokio::test]
+async fn disconnected_send_finishes_once_and_replays_the_original_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = AppState::new(
+        root.path().join("home"),
+        root.path().into(),
+        std::env::current_exe()?,
+    );
+    let id = "00000000-0000-4000-8000-000000000051";
+    let cell = receipted_cell(&app, id).await;
+    let manager = &app.agents;
+    let actor = json!({"kind":"owner"});
+    let input = json!({
+        "messageId":"lost-response",
+        "text":"withhold synthetic user message until interrupted"
+    });
+    let mut events = manager.receipts()?.subscribe_events();
+    let blocked = cell.mutation.lock().await;
+    // Drop the RPC future after durable admission while its detached owner
+    // still waits on the agent. The second connection sends the identical ID.
+    tokio::select! {
+        result = manager.send(&actor, id, input.clone()) => panic!("premature reply: {result:?}"),
+        update = tokio::time::timeout(Duration::from_secs(3), events.recv()) => {
+            assert_eq!(update??["payload"]["receipt"]["phase"], "preparing");
+        }
+    }
+    drop(blocked);
+    let duplicate =
+        tokio::time::timeout(Duration::from_secs(3), manager.send(&actor, id, input)).await??;
+    assert_eq!(duplicate["deduplicated"], true);
+    assert_eq!(duplicate["receipt"]["phase"], "submitted");
+    assert_eq!(
+        duplicate["turnId"],
+        cell.data.lock().await.snapshot["activeTurnId"]
+    );
+    // Now lose the reply *after* native steering. Select the committed event
+    // even if the RPC reply is ready in the same scheduler tick.
+    let steer = json!({"messageId":"lost-steer","text":"revise","activeTurnBehavior":"steer"});
+    let mut events = manager.receipts()?.subscribe_events();
+    let accepted = tokio::select! {
+        biased;
+        update = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = events.recv().await?;
+                let receipt = &frame["payload"]["receipt"];
+                if receipt["phase"] == "accepted" {
+                    break Ok::<_, anyhow::Error>(receipt.clone());
+                }
+            }
+        }) => update??,
+        result = manager.send(&actor, id, steer.clone()) => panic!("premature reply: {result:?}"),
+    };
+    assert_eq!(accepted["correlation"]["turnId"], duplicate["turnId"]);
+    let repeated = manager.send(&actor, id, steer).await?;
+    assert_eq!(repeated["deduplicated"], true);
+    assert_eq!(repeated["receipt"], accepted);
+    let rows = cell.timeline.lock().unwrap().all_rows()?;
+    for message_id in ["lost-response", "lost-steer"] {
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["item"]["clientMessageId"] == message_id)
+                .count(),
+            1
+        );
+    }
+    let conflict = manager
+        .send(
+            &actor,
+            id,
+            json!({"messageId":"lost-response","text":"edited"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.to_string(), KEY_CONFLICT);
+    let restarted = MessageReceipts::new(app.home.clone());
+    assert_eq!(
+        restarted.get(id, "lost-response").await?,
+        duplicate["receipt"]
+    );
+    assert_eq!(restarted.get(id, "lost-steer").await?, accepted);
+    manager.control(&actor, id, "cancel", json!({})).await?;
+    cell.cancel.cancel();
+    cell.task.lock().await.take().unwrap().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_steer_survives_a_failed_timeline_commit_and_lost_reply() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = AppState::new(
+        root.path().join("home"),
+        root.path().into(),
+        std::env::current_exe()?,
+    );
+    let id = "00000000-0000-4000-8000-000000000052";
+    let cell = receipted_cell(&app, id).await;
+    let manager = &app.agents;
+    let actor = json!({"kind":"owner"});
+    let started = manager
+        .send(
+            &actor,
+            id,
+            json!({"messageId":"anchor","text":"withhold synthetic user message until interrupted"}),
+        )
+        .await?;
+    rusqlite::Connection::open(manager.timeline_path(id)?)?.execute_batch(
+        "CREATE TRIGGER reject_prompt BEFORE INSERT ON timeline_rows
+         WHEN instr(NEW.row_json, 'timeline-failed') > 0
+         BEGIN SELECT RAISE(ABORT, 'timeline commit fault'); END;",
+    )?;
+    let input = json!({"messageId":"timeline-failed","text":"revise","activeTurnBehavior":"steer"});
+    let error = manager.send(&actor, id, input.clone()).await.unwrap_err();
+    let receipt = &error.downcast_ref::<SendReceiptError>().unwrap().receipt;
+    assert_eq!(receipt["phase"], "accepted");
+    assert_eq!(receipt["correlation"]["turnId"], started["turnId"]);
+    let restarted = MessageReceipts::new(app.home.clone());
+    assert_eq!(restarted.get(id, "timeline-failed").await?, *receipt);
+    // The trigger is still installed. Repeating the native call and appending
+    // the canonical prompt again would fail instead of returning the receipt.
+    let replayed = manager.send(&actor, id, input).await?;
+    assert_eq!(replayed["deduplicated"], true);
+    assert_eq!(replayed["receipt"], *receipt);
+    manager.control(&actor, id, "cancel", json!({})).await?;
+    cell.cancel.cancel();
+    cell.task.lock().await.take().unwrap().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_write_failure_only_permits_retry_before_effects() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = AppState::new(
+        root.path().join("home"),
+        root.path().into(),
+        std::env::current_exe()?,
+    );
+    let id = "00000000-0000-4000-8000-000000000053";
+    let cell = receipted_cell(&app, id).await;
+    let manager = &app.agents;
+    let receipts = manager.receipts()?;
+    let actor = json!({"kind":"owner"});
+    let input =
+        json!({"messageId":"write","text":"withhold synthetic user message until interrupted"});
+    receipts.fail_next_write("preparing");
+    let error = manager.send(&actor, id, input.clone()).await.unwrap_err();
+    assert!(error.is::<std::io::Error>());
+    assert_eq!(receipts.get(id, "write").await?["phase"], "missing");
+
+    receipts.fail_next_write("dispatching");
+    let error = manager.send(&actor, id, input.clone()).await.unwrap_err();
+    let unsent = &error.downcast_ref::<SendReceiptError>().unwrap().receipt;
+    assert_eq!(unsent["phase"], "not_delivered");
+    assert_eq!(unsent["canRetry"], true);
+    assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], "live-turn");
+
+    receipts.fail_next_write("submitted");
+    let error = manager.send(&actor, id, input.clone()).await.unwrap_err();
+    assert_eq!(error.to_string(), OUTCOME_UNKNOWN);
+    assert!(error.is::<std::io::Error>());
+    let active = cell.data.lock().await.snapshot["activeTurnId"].clone();
+    assert!(active.is_string() && active != "live-turn");
+    let disk = MessageReceipts::observe_persisted(&app.home, id, "write").await?;
+    assert_eq!(disk["phase"], "dispatching");
+    let restarted = MessageReceipts::new(app.home.clone());
+    let unknown = restarted.get(id, "write").await?;
+    assert_eq!(unknown["phase"], "outcome_unknown");
+    assert_eq!(unknown["canRetry"], false);
+    assert_eq!(
+        manager.send(&actor, id, input).await.unwrap_err().to_string(),
+        OUTCOME_UNKNOWN
+    );
+    assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], active);
+    manager.control(&actor, id, "cancel", json!({})).await?;
+    cell.cancel.cancel();
+    cell.task.lock().await.take().unwrap().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_native_ack_recovers_the_turn_after_a_failed_submission_write() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let receipts = MessageReceipts::new(home.path().to_owned());
+    let request = json!({"prompt":"continue"});
+    let owner = owned(&receipts, "message", &request).await?;
+    let gate = DispatchGate::new("agent", vec!["message".into()], true);
+    receipts.begin(&gate).await?;
+    gate.invoke();
+    gate.correlate(json!({"turnId":"turn","delivery":"start"}));
+    let (send, receive) = tokio::sync::oneshot::channel();
+    gate.acknowledge_later(Box::pin(async move { receive.await.unwrap() }));
+    let mut events = receipts.subscribe_events();
+    let result = json!({"disposition":"turn_started","turnId":"turn"});
+    receipts.fail_next_write("submitted");
+    receipts.checkpoint(&gate, result.clone()).await;
+    let error = receipts
+        .settle_dispatch(&gate, &Ok(result))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), OUTCOME_UNKNOWN);
+    drop(owner);
+    drop(gate);
+    let before = receipts.get("agent", "message").await?;
+    assert_eq!(before["phase"], "dispatching");
+    send.send(PromptAck::Accepted(json!({"nativeRequestId":"native"})))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv()).await??;
+    let accepted = &event["payload"]["receipt"];
+    assert_eq!(accepted["phase"], "accepted");
+    assert_eq!(accepted["correlation"]["turnId"], "turn");
+    assert_eq!(
+        accepted["correlation"]["acknowledgement"]["nativeRequestId"],
+        "native"
+    );
+    let restarted = MessageReceipts::new(home.path().to_owned());
+    let replayed = replay(replayed(&restarted, "message", &request).await?)?;
+    assert_eq!(replayed["turnId"], "turn");
+    assert_eq!(replayed["receipt"], *accepted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_ack_before_local_settlement_wins_and_is_scoped_to_one_agent() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let receipts = MessageReceipts::new(home.path().to_owned());
+    let request = json!({"prompt":"continue"});
+    for (agent, phase, ack) in [
+        (
+            "a",
+            "accepted",
+            PromptAck::Accepted(json!({"nativeRequestId":"r"})),
+        ),
+        ("b", "rejected", PromptAck::Rejected("refused".into())),
+        (
+            "c",
+            "not_delivered",
+            PromptAck::NotDelivered("not written".into()),
+        ),
+        (
+            "d",
+            "outcome_unknown",
+            PromptAck::Unknown("lost reply".into()),
+        ),
+    ] {
+        let Admission::Run(owner) = receipts.admit(agent, "same", &request).await? else {
+            panic!("message IDs are scoped to the agent");
+        };
+        let gate = DispatchGate::new(agent, vec!["same".into()], true);
+        receipts.begin(&gate).await?;
+        gate.invoke();
+        gate.correlate(json!({"turnId":agent,"delivery":"start"}));
+        gate.acknowledge_later(Box::pin(async move { ack }));
+        let mut updates = receipts.subscribe_events();
+        let result = json!({"disposition":"turn_started","turnId":agent});
+        receipts.checkpoint(&gate, result.clone()).await;
+        let pending = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await??;
+        assert_eq!(pending["payload"]["receipt"]["phase"], "submitted");
+        let update = tokio::time::timeout(Duration::from_secs(1), updates.recv()).await??;
+        let terminal = &update["payload"]["receipt"];
+        assert_eq!(terminal["phase"], phase);
+        assert_eq!(terminal["correlation"]["turnId"], agent);
+        if phase == "accepted" {
+            // No final settlement: the daemon died as soon as the ACK landed.
+            assert_eq!(
+                terminal["correlation"]["acknowledgement"]["nativeRequestId"],
+                "r"
+            );
+        } else {
+            let error = receipts
+                .settle_dispatch(&gate, &Ok(result))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SendReceiptError>().unwrap().receipt,
+                *terminal
+            );
+        }
+        drop(gate);
+        drop(owner);
+        let restarted = MessageReceipts::new(home.path().to_owned());
+        assert_eq!(restarted.get(agent, "same").await?, *terminal);
+        let conflict = restarted
+            .admit(agent, "same", &json!({"prompt":"other"}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(conflict.to_string(), KEY_CONFLICT);
+        match restarted.admit(agent, "same", &request).await? {
+            Admission::Run(_owner) if phase == "not_delivered" => {
+                let retry = restarted.get(agent, "same").await?;
+                assert!(retry["result"].is_null() && retry["correlation"].is_null());
+            }
+            Admission::Replay(receipt) if phase != "not_delivered" => assert_eq!(receipt, *terminal),
+            _ => panic!("incorrect retry policy for {phase}"),
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -121,6 +421,15 @@ async fn completed_and_rejected_sends_replay_without_dispatch() -> Result<()> {
     let receipt = replayed(&restarted, "message", &request).await?;
     assert_eq!(receipt["phase"], "submitted");
     assert_eq!(receipt["correlation"]["acknowledgementPending"], false);
+    assert!(restarted.begin_dispatch("agent", "message").await.is_err());
+    let late_failure = restarted
+        .settle(
+            "agent",
+            "message",
+            Settlement::NotDelivered("obsolete owner".into()),
+        )
+        .await?;
+    assert_eq!(late_failure, receipt);
     let replay_result = replay(receipt)?;
     assert_eq!(replay_result["turnId"], "turn-1");
     assert_eq!(replay_result["deduplicated"], true);
@@ -280,10 +589,12 @@ async fn orphaned_phases_reconcile_conservatively_after_restart() -> Result<()> 
     let home = tempfile::tempdir()?;
     let receipts = MessageReceipts::new(home.path().to_owned());
     let request = json!({"prompt":"hello"});
-    let _preparing = owned(&receipts, "preparing", &request).await?;
-    let _dispatching = owned(&receipts, "dispatching", &request).await?;
-    assert!(receipts.begin_dispatch("agent", "dispatching").await?);
-    let _acknowledging = owned(&receipts, "acknowledging", &request).await?;
+    let preparing = owned(&receipts, "preparing", &request).await?;
+    let dispatching = owned(&receipts, "dispatching", &request).await?;
+    let gate = DispatchGate::new("agent", vec!["dispatching".into()], true);
+    receipts.begin(&gate).await?;
+    gate.invoke();
+    let acknowledging = owned(&receipts, "acknowledging", &request).await?;
     assert!(receipts.begin_dispatch("agent", "acknowledging").await?);
     receipts
         .settle(
@@ -296,6 +607,7 @@ async fn orphaned_phases_reconcile_conservatively_after_restart() -> Result<()> 
             },
         )
         .await?;
+    drop((preparing, dispatching, gate, acknowledging, receipts));
     let restarted = MessageReceipts::new(home.path().to_owned());
     let preparing = restarted.get("agent", "preparing").await?;
     assert_eq!(preparing["phase"], "not_delivered");
@@ -312,6 +624,90 @@ async fn orphaned_phases_reconcile_conservatively_after_restart() -> Result<()> 
                 .to_string(),
             OUTCOME_UNKNOWN
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_refuses_to_replay_or_rewrite_a_misfiled_receipt() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let receipts = MessageReceipts::new(home.path().to_owned());
+    let request = json!({"prompt":"same text","activeTurnBehavior":"steer"});
+    let owner = owned(&receipts, "one", &request).await?;
+    assert!(receipts.begin_dispatch("agent", "one").await?);
+    receipts
+        .settle(
+            "agent",
+            "one",
+            Settlement::Accepted {
+                result: Some(json!({"disposition":"steered"})),
+                correlation: json!({"turnId":"turn"}),
+            },
+        )
+        .await?;
+    drop(owner);
+    let directory = home.path().join("agent-requests");
+    let source = directory.join(format!("{}.json", send_key("one")?));
+    let other = directory.join(format!("{}.json", send_key("two")?));
+    let bytes = tokio::fs::read(source).await?;
+    tokio::fs::write(&other, &bytes).await?;
+    let restarted = MessageReceipts::new(home.path().to_owned());
+    assert!(restarted.get("agent", "two").await.is_err());
+    assert!(restarted.admit("agent", "two", &request).await.is_err());
+    assert!(restarted.dismiss("agent", "two").await.is_err());
+    assert_eq!(tokio::fs::read(other).await?, bytes);
+    assert_eq!(
+        replayed(&restarted, "one", &request).await?["phase"],
+        "accepted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_send_receipts_never_authorize_a_retry_or_get_rewritten() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let receipts = MessageReceipts::new(home.path().to_owned());
+    let request = json!({"prompt":"hello"});
+    let owner = owned(&receipts, "damaged", &request).await?;
+    assert!(receipts.begin_dispatch("agent", "damaged").await?);
+    drop(owner);
+    let path = home
+        .path()
+        .join("agent-requests")
+        .join(format!("{}.json", send_key("damaged")?));
+    let valid: Value = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    for patch in [
+        json!({"version":99}),
+        json!({"phase":"pending"}),
+        json!({"phase":"not_delivered","error":null}),
+        json!({"fingerprint":null}),
+        json!({"fingerprint":"truncated"}),
+        json!({"revision":0}),
+        json!({"ackPending":true}),
+        json!({"phase":"submitted","ackPending":null}),
+        json!({"result":"success"}),
+        json!({"phase":"accepted","error":"native rejection"}),
+        json!({"phase":"accepted","result":{"messageId":"other"}}),
+        json!({"phase":"submitted","result":{"turnId":"a"},"correlation":{"turnId":"b"}}),
+        json!({"correlation":[]}),
+    ] {
+        let mut malformed = valid.clone();
+        malformed
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let bytes = serde_json::to_vec(&malformed)?;
+        tokio::fs::write(&path, &bytes).await?;
+        let restarted = MessageReceipts::new(home.path().to_owned());
+        assert!(restarted.get("agent", "damaged").await.is_err(), "{patch}");
+        assert!(restarted.admit("agent", "damaged", &request).await.is_err());
+        assert!(restarted.dismiss("agent", "damaged").await.is_err());
+        assert!(
+            MessageReceipts::observe_persisted(home.path(), "agent", "damaged")
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read(&path).await?, bytes);
     }
     Ok(())
 }

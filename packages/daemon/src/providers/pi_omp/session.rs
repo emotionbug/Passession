@@ -36,6 +36,7 @@ const MAPPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const RPC_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
 const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
+const OMP_CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 
 fn next_settle_retry(delay: Duration) -> Duration {
     (delay * 2).min(RPC_POLL_INTERVAL)
@@ -76,11 +77,67 @@ impl RpcPoll {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OmpStopScope {
+    Session,
+    Interjection,
+    LateWorker,
+}
+
+struct OmpTaskJobs {
+    command: String,
+    entries: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct OmpChildren {
     // Agent ids are session-local. A revived id can belong to another tool call.
     owners: HashMap<String, String>,
-    task_jobs: Option<(String, Vec<String>)>,
+    // OMP falls back to the session file when an extension omits the spawning call.
+    files: HashMap<String, String>,
+    // One task call can have several workers, including some not registered yet.
+    calls: HashSet<String>,
+    task_jobs: Option<OmpTaskJobs>,
+}
+
+impl OmpChildren {
+    fn observe_mapper(&mut self, mapper: &Mapper) {
+        self.calls.extend(mapper.omp_task_calls().map(str::to_owned));
+        for id in mapper.running_omp_children() {
+            let owner = mapper.omp_owner(&id).unwrap_or_default();
+            let captured = self.owners.entry(id).or_default();
+            if captured.is_empty() {
+                owner.clone_into(captured);
+            }
+        }
+    }
+
+    fn remember_calls(&mut self) {
+        self.calls.extend(
+            self.owners.values().filter(|owner| !owner.is_empty()).cloned(),
+        );
+    }
+
+    fn register(&mut self, id: &str, owner: &str, payload: &Value) {
+        if owner.is_empty() && let Some(file) = payload["sessionFile"].as_str() {
+            self.files.insert(id.to_owned(), file.to_owned());
+        }
+        self.owners.insert(id.to_owned(), owner.to_owned());
+    }
+
+    fn includes(
+        &self,
+        id: &str,
+        owner: &str,
+        file: Option<&String>,
+        scope: OmpStopScope,
+    ) -> bool {
+        match self.owners.get(id) {
+            Some(prior) => owner == prior && self.files.get(id).is_none_or(|saved| Some(saved) == file),
+            None if owner.is_empty() => scope == OmpStopScope::Session,
+            None => self.calls.contains(owner),
+        }
+    }
 }
 
 struct State {
@@ -93,6 +150,7 @@ struct State {
     context_entries: Vec<Value>,
     commands: Option<Vec<Value>>,
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
+    omp_compaction: Option<oneshot::Sender<Result<()>>>,
     features: Arc<[Value]>,
     account: Option<(String, Value)>,
     usage_analytics: Option<(String, String, Value)>,
@@ -113,6 +171,10 @@ struct State {
     turn_has_user: bool,
     live: bool,
     operator_stopped: bool,
+    // Held only through the ordered abort receipt. A timeout must disarm it.
+    stopping: Option<OmpChildren>,
+    stopped_task_calls: HashSet<String>,
+    late_children: OmpChildren,
     settling: bool,
     settle_epoch: u64,
     /// The open run paused until outside work (a background job, child agent
@@ -347,14 +409,21 @@ impl Drop for PendingExtension<'_> {
     }
 }
 
-struct CompactionGuard<'a> {
-    running: &'a AtomicBool,
-    started: &'a AtomicBool,
+struct PendingStop<'a>(&'a Mutex<State>);
+
+impl Drop for PendingStop<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().stopping = None;
+    }
 }
+
+struct CompactionGuard<'a>(&'a Inner);
+
 impl Drop for CompactionGuard<'_> {
     fn drop(&mut self) {
-        if !self.started.load(Ordering::Acquire) {
-            self.running.store(false, Ordering::Release);
+        self.0.state.lock().unwrap().omp_compaction = None;
+        if !self.0.compaction_started.load(Ordering::Acquire) {
+            self.0.manual_compaction.store(false, Ordering::Release);
         }
     }
 }
@@ -428,6 +497,42 @@ impl Inner {
             .await
             .is_ok_and(|result| result.is_ok())
     }
+    async fn compact_omp(&self, instructions: &str) -> Result<()> {
+        let gate = self.lock_operation().await?;
+        let runtime = self.runtime()?;
+        // OMP 19.5 awaits the `compact` RPC on its serial command queue,
+        // blocking even abort. The built-in runs the same native compactor
+        // in the background and takes the host abort signal. Never issue
+        // slash text to a runtime that could treat it as a model prompt.
+        let catalog = runtime.request(json!({"type":"get_available_commands"})).await?;
+        ensure!(
+            catalog["commands"].as_array().is_some_and(|list| list.iter().any(|c| {
+                c["source"] == "builtin" && c["name"] == "compact"
+            })),
+            "OMP did not advertise its built-in /compact command"
+        );
+        ensure!(
+            !self.bash_active.load(Ordering::Acquire),
+            "Wait for the running /bash command to finish or use /bash-stop before compacting."
+        );
+        let (reply, outcome) = oneshot::channel();
+        self.state.lock().unwrap().omp_compaction = Some(reply);
+        let message = if instructions.is_empty() {
+            "/compact".to_owned()
+        } else {
+            format!("/compact {instructions}")
+        };
+        let ack = runtime.request(json!({"type":"prompt","message":message})).await?;
+        ensure!(ack["agentInvoked"] == false, "OMP did not confirm local /compact dispatch");
+        drop(gate);
+        tokio::select! {
+            _ = self.context.cancel.cancelled() => bail!("OMP compaction cancelled"),
+            result = outcome => result.context("OMP exited during compaction")??,
+        }
+        self.poll_usage(None).await;
+        Ok(())
+    }
+
     async fn refresh(&self) -> Result<Value> {
         let state = self.runtime()?.request(json!({"type":"get_state"})).await?;
         self.state.lock().unwrap().set_native(state.clone());
@@ -798,11 +903,26 @@ impl Inner {
             return Ok(());
         }
         if frame["type"] == "response" && frame["success"] == true {
+            if frame["command"] == "abort_and_restore_queue" {
+                // The reader can see the next agent_start before the waiter
+                // resumes. Fence at the receipt, not on the waiting task.
+                let mut state = self.state.lock().unwrap();
+                let State { stopping, mapper, .. } = &mut *state;
+                if let Some(children) = stopping {
+                    children.observe_mapper(mapper);
+                    children.remember_calls();
+                    state.operator_stopped = true;
+                    state.live = false;
+                }
+            }
             self.runtime()?.finish_control(frame);
             return Ok(());
         }
         if self.spec.family == "omp" && frame["type"] == "manual_compaction_end" {
             self.compaction_ends.send_modify(|ends| *ends += 1);
+            if let Some(reply) = self.state.lock().unwrap().omp_compaction.take() {
+                let _ = reply.send(Ok(()));
+            }
         }
         if self.spec.family == "omp" && frame["type"] == "session_settled" {
             if self.state.lock().unwrap().settling {
@@ -819,11 +939,18 @@ impl Inner {
         // Output of an internal bridge command never belongs to the conversation. The
         // command runs under the operation gate, and its reply closes the
         // window when the reader reaches it, so the order of frames decides, not timing.
-        if self.spec.family == "omp"
-            && frame["type"] == "command_output"
-            && !self.state.lock().unwrap().extension_results.is_empty()
-        {
-            return Ok(());
+        if self.spec.family == "omp" && frame["type"] == "command_output" {
+            let mut state = self.state.lock().unwrap();
+            if !state.extension_results.is_empty() {
+                return Ok(());
+            }
+            // A rejected /compact (e.g. invalid focus for a mode) emits
+            // command_output instead of entering the compaction lifecycle.
+            if let Some(reply) = state.omp_compaction.take() {
+                let message = frame["text"].as_str().unwrap_or("OMP refused compaction");
+                let _ = reply.send(Err(anyhow!("{message}")));
+                return Ok(());
+            }
         }
         if self.spec.family == "omp" {
             let router = self.host_tools.lock().unwrap().clone();
@@ -869,20 +996,56 @@ impl Inner {
             tokio::spawn(async move { inner.poll_usage(turn).await });
             return Ok(());
         }
+        if frame["type"] == "extension_ui_request"
+            && matches!(frame["method"].as_str(), Some("input" | "select" | "confirm" | "editor" | "form"))
+            && !self.login_active.load(Ordering::Acquire)
+            && self.state.lock().unwrap().operator_stopped
+        {
+            // A withdrawn run may still be unwinding an approval hook. Do
+            // not publish a question that the next turn could answer.
+            return self.runtime()?.send(&json!({
+                "type":"extension_ui_response","id":frame["id"],"cancelled":true
+            })).await;
+        }
         let resumed = {
             let mut state = self.state.lock().unwrap();
-            if state.operator_stopped {
-                let child_start = frame["type"] == "subagent_lifecycle"
-                    && frame["payload"]["status"] == "started";
-                if child_start || frame["type"] == "agent_start" {
-                    // Never wait for another ordered receipt on the frame reader.
-                    tokio::spawn(self.clone().stop_late_wake(generation, child_start));
+            if frame["type"] == "subagent_lifecycle"
+                && matches!(frame["payload"]["status"].as_str(), Some("started" | "running"))
+                && let Some(id) = frame["payload"]["id"].as_str()
+            {
+                let owner = frame["payload"]["parentToolCallId"].as_str().unwrap_or_default();
+                let stopped_call = state.stopped_task_calls.contains(owner)
+                    || (state.operator_stopped
+                        && state.stopping.as_ref().is_some_and(|stop| stop.calls.contains(owner)));
+                let unclaimed = state.operator_stopped
+                    && (owner.is_empty() || state.stopped_task_calls.is_empty())
+                    && state.mapper.omp_owner(id).is_none_or(|prior| prior == owner);
+                if stopped_call || unclaimed {
+                    // A late registration can cross a prompt boundary. Recheck
+                    // this identity only; never sweep the new prompt's roster.
+                    let schedule = state.late_children.owners.is_empty();
+                    state.late_children.register(id, owner, &frame["payload"]);
+                    if schedule {
+                        tokio::spawn(self.clone().stop_late_wake(generation, OmpStopScope::LateWorker));
+                    }
                     return Ok(());
                 }
-                if matches!(
-                    frame["type"].as_str(),
-                    Some("subagent_progress" | "subagent_event" | "queue_update")
-                ) {
+            }
+            if matches!(frame["type"].as_str(), Some("subagent_progress" | "subagent_event")) {
+                let source = frame["payload"]["parentToolCallId"].as_str();
+                if source.is_some_and(|owner| state.stopped_task_calls.contains(owner))
+                    || (state.operator_stopped && source.is_none())
+                {
+                    return Ok(());
+                }
+            }
+            if state.operator_stopped {
+                if frame["type"] == "agent_start" {
+                    // Never wait for another ordered receipt on the frame reader.
+                    tokio::spawn(self.clone().stop_late_wake(generation, OmpStopScope::Session));
+                    return Ok(());
+                }
+                if frame["type"] == "queue_update" {
                     return Ok(());
                 }
             }
@@ -997,6 +1160,7 @@ impl Inner {
                 }
                 state.dead = true;
                 state.background_jobs.clear();
+                state.omp_compaction = None;
                 self.settle_changed.send_replace(());
                 state.native["isStreaming"] = json!(false);
                 state.native["isCompacting"] = json!(false);
@@ -1298,36 +1462,52 @@ impl Inner {
             }
         });
     }
-    async fn stop_late_wake(self: Arc<Self>, generation: u64, child_start: bool) {
-        // A queued worker or an idle parent's delivery can race Stop. A
-        // deliberate prompt resets the latch under this same gate.
+    async fn stop_late_wake(self: Arc<Self>, generation: u64, scope: OmpStopScope) {
         let _gate = self.operation.lock().await;
-        if self.generation.load(Ordering::Acquire) != generation
-            || !self.state.lock().unwrap().operator_stopped
-        {
+        if self.generation.load(Ordering::Acquire) != generation || self.closed.load(Ordering::Acquire) {
             return;
         }
         let Ok(runtime) = self.runtime() else { return };
         let stop = async {
-            if !child_start {
-                runtime
-                    .stop_work(json!({"type":"abort_and_restore_queue"}))
-                    .await?;
+            if scope == OmpStopScope::LateWorker {
+                let target = {
+                    let mut state = self.state.lock().unwrap();
+                    let mut target = std::mem::take(&mut state.late_children);
+                    if !state.operator_stopped {
+                        target.owners.retain(|_, owner| state.stopped_task_calls.contains(owner));
+                    }
+                    target
+                };
+                self.cancel_omp_children(&runtime, target, scope).await
+            } else {
+                if !self.state.lock().unwrap().operator_stopped {
+                    return Ok(());
+                }
+                self.abort_omp_loop(&runtime).await.map(|_| ())
             }
-            let children = self.capture_omp_children(&runtime).await?;
-            self.cancel_omp_children(&runtime, children).await
-        }
-        .await;
-        if let Err(error) = stop {
-            let _ = self
-                .warn(format!("OMP could not stop a late continuation: {error}"))
-                .await;
+        };
+        let result = tokio::time::timeout(OMP_CANCEL_TIMEOUT, stop)
+            .await
+            .context("OMP late cancellation timed out")
+            .and_then(|result| result);
+        if let Err(error) = result
+            && let Err(report) = self.warn(format!("OMP could not stop a late continuation: {error}")).await
+        {
+            tracing::warn!(%error, %report, "Failed to report a late OMP cancellation");
         }
     }
 
-    /// Capture before admitting a steer. The answer to the steer may already
-    /// have launched other tasks when its acknowledgement reaches us.
-    async fn capture_omp_children(&self, runtime: &Transport) -> Result<OmpChildren> {
+    async fn abort_omp_loop(&self, runtime: &Transport) -> Result<Value> {
+        // 19.5's session.abort() also calls abortBash(). There is no RPC
+        // option to spare a concurrent, independently requested /bash.
+        ensure!(
+            !self.bash_active.load(Ordering::Acquire),
+            "OMP cannot interrupt this turn without stopping the running /bash command. Wait for it to finish or use /bash-stop first."
+        );
+        runtime.stop_work(json!({"type":"abort_and_restore_queue"})).await
+    }
+
+    async fn native_omp_children(&self, runtime: &Transport) -> Result<OmpChildren> {
         let mut children = OmpChildren::default();
         let roster = runtime.request(json!({"type":"get_subagents"})).await?;
         for child in roster["subagents"]
@@ -1342,72 +1522,116 @@ impl Inner {
                 .filter(|id| !id.is_empty())
                 .context("Missing OMP subagent id")?;
             let owner = child["parentToolCallId"].as_str().unwrap_or_default();
-            children.owners.insert(id.into(), owner.into());
+            children.register(id, owner, child);
         }
-        // A background task waiting for a worker doesn't yet appear in
-        // get_subagents. The bridge is absent on extension-free launches.
+        // Jobs can wait for a worker without appearing in get_subagents.
         let bridge = self.state.lock().unwrap().account_command_available;
         if bridge && let Some(command) = self.account_command() {
-            let mut reply = self
-                .extension(&command, json!({"taskSnapshot":true}))
-                .await?;
+            let mut reply = self.extension(&command, json!({"taskSnapshot":true})).await?;
             let jobs: Vec<(String, String)> = serde_json::from_value(reply["result"].take())?;
             if !jobs.is_empty() {
-                let mut keys = Vec::with_capacity(jobs.len());
-                for (id, key) in jobs {
-                    children.owners.entry(id).or_default();
-                    keys.push(key);
-                }
-                children.task_jobs = Some((command, keys));
-            }
-        }
-        let state = self.state.lock().unwrap();
-        for id in state.mapper.running_omp_children() {
-            let owner = state.mapper.omp_owner(&id).unwrap_or_default();
-            let captured = children.owners.entry(id).or_default();
-            if captured.is_empty() {
-                owner.clone_into(captured);
+                children.task_jobs = Some(OmpTaskJobs { command, entries: jobs });
             }
         }
         Ok(children)
     }
 
-    async fn cancel_omp_children(&self, runtime: &Transport, children: OmpChildren) -> Result<()> {
-        let mut errors = Vec::new();
-        if let Some((command, keys)) = children.task_jobs {
-            match self.extension(&command, json!({"cancelTasks":keys})).await {
-                Ok(reply) if reply["result"] == true => {}
-                Ok(_) => errors.push("missing task cancellation acknowledgement".to_owned()),
-                Err(error) => errors.push(error.to_string()),
+    /// Capture before admitting a steer. The answer to the steer may already
+    /// have launched other tasks when its acknowledgement reaches us.
+    async fn capture_omp_children(&self, runtime: &Transport) -> Result<OmpChildren> {
+        let mut children = self.native_omp_children(runtime).await?;
+        if let Some(jobs) = &children.task_jobs {
+            for (id, _) in &jobs.entries {
+                children.owners.entry(id.clone()).or_default();
             }
         }
+        children.observe_mapper(&self.state.lock().unwrap().mapper);
+        Ok(children)
+    }
+
+    async fn cancel_omp_jobs(
+        &self,
+        jobs: OmpTaskJobs,
+        requested: &mut HashSet<String>,
+        errors: &mut Vec<String>,
+    ) {
+        let mut keys = Vec::with_capacity(jobs.entries.len());
+        for (id, key) in jobs.entries {
+            requested.insert(id);
+            keys.push(key);
+        }
+        // The extension compares (job id, type, start time) immediately
+        // before cancelling. A recycled job id is not a cancellation target.
+        match self.extension(&jobs.command, json!({"cancelTasks":keys})).await {
+            Ok(reply) if reply["result"] == true => {}
+            Ok(_) => errors.push("missing task cancellation acknowledgement".to_owned()),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+
+    async fn cancel_omp_children(
+        &self,
+        runtime: &Transport,
+        mut children: OmpChildren,
+        scope: OmpStopScope,
+    ) -> Result<()> {
+        if scope != OmpStopScope::Session && children.owners.is_empty() && children.calls.is_empty() {
+            return Ok(());
+        }
+        if scope != OmpStopScope::LateWorker {
+            children.remember_calls();
+            self.state.lock().unwrap().stopped_task_calls.extend(children.calls.iter().cloned());
+        }
+        let mut errors = Vec::new();
         let mut pending = HashMap::new();
-        for (id, owner) in children.owners {
-            if self
-                .state
-                .lock()
-                .unwrap()
-                .mapper
-                .omp_owner(&id)
-                .is_some_and(|now| now != owner)
+        let mut attempted = HashSet::new();
+        let mut stopped_jobs = HashSet::new();
+        if let Some(jobs) = children.task_jobs.take() {
+            self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors).await;
+        }
+        // Refresh after admission, and after each batch that made progress.
+        // OMP's id-only cancel_subagent must never be retried against a
+        // replacement, even when it has not sent a lifecycle frame.
+        loop {
+            let mut live = self.native_omp_children(runtime).await?;
             {
-                continue;
+                let state = self.state.lock().unwrap();
+                for (id, owner) in &mut live.owners {
+                    if owner.is_empty() && let Some(mapped) = state.mapper.omp_owner(id) {
+                        mapped.clone_into(owner);
+                    }
+                }
             }
-            // OMP 19.5 validates ownership against this session's roster,
-            // tombstones the live ref and disposes its nested sessions.
-            let result = runtime
-                .stop_work(json!({"type":"cancel_subagent","subagentId":id}))
-                .await;
-            match result {
-                Ok(_) if !runtime.is_running() => return Ok(()),
-                Ok(reply) if reply["cancelled"] == true => {
-                    self.record_omp_interruption(&id, &owner).await?;
+            if let Some(mut jobs) = live.task_jobs {
+                jobs.entries.retain(|(id, _)| {
+                    if stopped_jobs.contains(id) {
+                        return false;
+                    }
+                    match live.owners.get(id) {
+                        Some(owner) => children.includes(id, owner, live.files.get(id), scope),
+                        None => scope == OmpStopScope::Session && !children.owners.contains_key(id),
+                    }
+                });
+                if !jobs.entries.is_empty() {
+                    self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors).await;
+                    // Revalidate id-only commands after the task job stops.
+                    continue;
                 }
-                Ok(reply) if reply["cancelled"] == false => {
-                    pending.insert(id, owner);
-                }
-                Ok(_) => errors.push(format!("{id}: cancellation was not confirmed")),
-                Err(error) => errors.push(format!("{id}: {error}")),
+            }
+            live.owners.retain(|id, owner| {
+                children.includes(id, owner, live.files.get(id), scope) && attempted.insert(id.clone())
+            });
+            if live.owners.is_empty() {
+                break;
+            }
+            self.cancel_omp_batch(runtime, live.owners, &mut pending, &mut errors).await?;
+            if scope == OmpStopScope::LateWorker || !runtime.is_running() {
+                break;
+            }
+        }
+        for (id, owner) in children.owners {
+            if !attempted.contains(&id) {
+                self.record_omp_interruption(&id, &owner).await?;
             }
         }
         if !pending.is_empty() {
@@ -1447,6 +1671,46 @@ impl Inner {
             "OMP could not stop subagents: {}",
             errors.join("; ")
         );
+        Ok(())
+    }
+
+    async fn cancel_omp_batch(
+        &self,
+        runtime: &Transport,
+        batch: HashMap<String, String>,
+        pending: &mut HashMap<String, String>,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        for (id, owner) in batch {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.mapper.omp_owner(&id).is_some_and(|now| now != owner) {
+                    continue;
+                }
+                // A registration observed by this sweep doesn't also need
+                // a second, queued cancellation after the operation gate.
+                if state.late_children.owners.get(&id) == Some(&owner) {
+                    state.late_children.owners.remove(&id);
+                    state.late_children.files.remove(&id);
+                }
+            }
+            // OMP 19.5 validates ownership against this session's roster,
+            // tombstones the live ref and disposes its nested sessions.
+            let result = runtime
+                .stop_work(json!({"type":"cancel_subagent","subagentId":id}))
+                .await;
+            match result {
+                Ok(_) if !runtime.is_running() => return Ok(()),
+                Ok(reply) if reply["cancelled"] == true => {
+                    self.record_omp_interruption(&id, &owner).await?;
+                }
+                Ok(reply) if reply["cancelled"] == false => {
+                    pending.insert(id, owner);
+                }
+                Ok(_) => errors.push(format!("{id}: cancellation was not confirmed")),
+                Err(error) => errors.push(format!("{id}: {error}")),
+            }
+        }
         Ok(())
     }
 
@@ -1703,6 +1967,8 @@ impl Inner {
             data.prompt_epoch += 1;
             data.live = false;
             data.operator_stopped = false;
+            data.stopped_task_calls.clear();
+            data.late_children = OmpChildren::default();
             data.settling = false;
             self.settle_changed.send_replace(());
             self.maintenance_wake.notify_one();
@@ -2206,6 +2472,7 @@ impl Session {
                 context_entries: vec![],
                 commands: None,
                 extension_results: HashMap::new(),
+                omp_compaction: None,
                 features: Arc::from([]),
                 account: None,
                 usage_analytics: None,
@@ -2231,6 +2498,9 @@ impl Session {
                 turn_has_user: false,
                 live: persistence.is_none(),
                 operator_stopped: false,
+                stopping: None,
+                stopped_task_calls: HashSet::new(),
+                late_children: OmpChildren::default(),
                 settling: false,
                 settle_epoch: 0,
                 awaiting_work: false,
@@ -2784,7 +3054,7 @@ impl AgentSession for Session {
         } else {
             None
         };
-        let permissions = if options["clearPendingPermissions"] == true {
+        let permissions = if children.is_some() || options["clearPendingPermissions"] == true {
             self.pending_permissions()
         } else {
             Vec::new()
@@ -2833,7 +3103,13 @@ impl AgentSession for Session {
         // Admit first: canceling the last source of work can end a paused
         // run. After admission a cleanup failure must never resubmit the steer.
         if let Some(children) = children
-            && let Err(error) = self.inner.cancel_omp_children(&runtime, children).await
+            && let Err(error) = tokio::time::timeout(
+                OMP_CANCEL_TIMEOUT,
+                self.inner.cancel_omp_children(&runtime, children, OmpStopScope::Interjection),
+            )
+            .await
+            .context("OMP interjection accepted, but stopping earlier subagents timed out")
+            .and_then(|result| result)
             && let Err(report_error) = self.inner.warn(error.to_string()).await
         {
             tracing::error!(%error, %report_error, "Failed to report OMP cancellation failure");
@@ -3091,9 +3367,7 @@ impl AgentSession for Session {
             }
         }
         let restored = if self.inner.spec.family == "omp" {
-            let queue = runtime
-                .stop_work(json!({"type":"abort_and_restore_queue"}))
-                .await?;
+            let queue = self.inner.abort_omp_loop(&runtime).await?;
             omp_controls::withdrawn_messages(&queue)
         } else {
             runtime.stop_work(json!({"type":"abort"})).await?;
@@ -3131,35 +3405,52 @@ impl AgentSession for Session {
                 Ok(())
             };
         }
-        // Abort the active loop first, including a paused run: OMP suppresses
-        // auto-resume and withdraws unread input before stopping the loop.
-        // An idle parent may still own children, but not the user's shell.
         let generation = self.inner.generation.load(Ordering::Acquire);
-        if foreground {
-            self.interrupt().await?;
-        }
+        let turn = self.inner.state.lock().unwrap().active.clone();
         let _gate = self.inner.lock_operation().await?;
         let runtime = self.inner.runtime()?;
         if !runtime.is_running() || self.inner.generation.load(Ordering::Acquire) != generation {
             return Ok(());
         }
-        {
+        let abort = {
             let mut state = self.inner.state.lock().unwrap();
-            if state.active.is_some() {
+            if state.active.is_some() && (state.active != turn || !foreground) {
                 return Ok(());
             }
-            if foreground {
+            let abort = foreground || state.omp_compaction.is_some();
+            if abort {
+                let mut children = OmpChildren::default();
+                children.observe_mapper(&state.mapper);
+                state.stopping = Some(children);
+            }
+            abort
+        };
+        let _stop = PendingStop(&self.inner.state);
+        if abort {
+            // OMP 19.5 aborts retry backoff and compaction and withdraws
+            // unread input in this same RPC, including for a paused parent.
+            self.interrupt().await?;
+            if !runtime.is_running() {
+                return Ok(());
+            }
+            // An abort before manual_compaction_start has no matching end.
+            if let Some(reply) = self.inner.state.lock().unwrap().omp_compaction.take() {
+                let _ = reply.send(Err(anyhow!("OMP stopped before reporting a compaction outcome")));
+            }
+        }
+        let mut children = self.inner.capture_omp_children(&runtime).await?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if let Some(prior) = state.stopping.take() {
+                children.calls.extend(prior.calls);
+                children.owners.extend(prior.owners);
+            }
+            if !children.owners.is_empty() {
                 state.operator_stopped = true;
                 state.live = false;
             }
         }
-        let children = self.inner.capture_omp_children(&runtime).await?;
-        if !foreground && !children.owners.is_empty() {
-            let mut state = self.inner.state.lock().unwrap();
-            state.operator_stopped = true;
-            state.live = false;
-        }
-        self.inner.cancel_omp_children(&runtime, children).await
+        self.inner.cancel_omp_children(&runtime, children, OmpStopScope::Session).await
     }
     fn provider_tasks(&self) -> Vec<Value> {
         if self.inner.closed.load(Ordering::Acquire) {
@@ -3450,15 +3741,13 @@ impl AgentSession for Session {
                     if self.inner.manual_compaction.swap(true, Ordering::AcqRel) {
                         bail!("A compact command is already running");
                     }
-                    let _guard = CompactionGuard {
-                        running: &self.inner.manual_compaction,
-                        started: &self.inner.compaction_started,
-                    };
+                    let _guard = CompactionGuard(&self.inner);
                     self.inner
                         .compaction_started
                         .store(false, Ordering::Release);
-                    let omp = self.inner.spec.family == "omp";
-                    let seen = self.inner.compaction_end_count();
+                    if self.inner.spec.family == "omp" {
+                        return self.inner.compact_omp(&args).await;
+                    }
                     let mut command = json!({"type":"compact"});
                     if !args.is_empty() {
                         command["customInstructions"] = json!(args);
@@ -3468,26 +3757,16 @@ impl AgentSession for Session {
                         .runtime()?
                         .request_with_timeout(command, None)
                         .await;
-                    // OMP reports its own start and outcome (manual_compaction_*). Pi
-                    // reports only compaction_start, so a failed pi request settles
-                    // the marker here as failed, not done.
-                    if !omp
-                        && result.is_err()
-                        && self.inner.compaction_started.swap(false, Ordering::AcqRel)
-                    {
-                        self.inner.emit(json!({"type":"timeline","provider":self.provider(),"item":{"type":"compaction","status":"failed","trigger":"manual"}})).await?;
-                    }
                     if let Err(error) = result {
-                        // Once OMP started compacting, its outcome already carries the reason.
-                        if !(omp && self.inner.native_compaction_settled(seen).await) {
-                            self.inner
-                                .out_of_band_message(format!(
-                                    "[Error] Failed to compact context: {error}"
-                                ))
-                                .await?;
+                        // Pi reports only compaction_start on failure.
+                        if self.inner.compaction_started.swap(false, Ordering::AcqRel) {
+                            self.inner.emit(json!({"type":"timeline","provider":self.provider(),"item":{"type":"compaction","status":"failed","trigger":"manual"}})).await?;
                         }
-                    } else if omp {
-                        self.inner.poll_usage(None).await;
+                        self.inner
+                            .out_of_band_message(format!(
+                                "[Error] Failed to compact context: {error}"
+                            ))
+                            .await?;
                     }
                 }
                 Command::AutoCompact => {

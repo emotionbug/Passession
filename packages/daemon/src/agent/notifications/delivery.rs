@@ -477,7 +477,7 @@ async fn dispatch_batch(inner: &Inner, id: &str, messages: &mut Vec<Admitted>) -
     }
     .await;
     if let Some(gate) = gate.or_else(|| dispatch_gate(id, messages)) {
-        manager.settle_dispatch(&gate, &result).await;
+        manager.receipts()?.settle_dispatch(&gate, &result).await?;
     }
     result
 }

@@ -47,6 +47,15 @@ Remote model tools gate this capability once; they do not fall back to a
 provider-starting read. Existing UI/SDK requests omit the flag and retain their
 history preparation behavior. Older clients still parse the unchanged response.
 
+### Stopping a turn
+
+Check `server_info.features.turnScopedStop` before sending a scoped `cancel_agent_request`.
+Use `activeTurn.turnId` or, when idle, `lastTurnId` as `expectedTurnId`. Explicit `null` means
+no observed turn; omitting the field keeps the old unqualified request valid. During an
+in-flight send, `expectedMessageId` also permits the turn started by that exact agent and
+message, not a turn it merely steered. A mismatch leaves the children running. Never retry
+a rejected Stop against a fresher snapshot automatically.
+
 ### Selected-file commits
 
 Gate `checkout.commit_selected.request` once on `server_info.features.gitSelectedCommit`.

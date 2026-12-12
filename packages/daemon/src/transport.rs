@@ -86,6 +86,43 @@ enum ChannelAdmission {
     HostChannel(Admission),
 }
 
+/// Reserve in frame order, before spawning handlers. Resolving a send's target can
+/// yield before it even reaches the agent's prompt lock. Don't put reads, permission
+/// answers or fenced cross-host deliveries behind a pending send.
+#[derive(Default)]
+struct InputOrder(HashMap<String, CancellationToken>);
+
+impl InputOrder {
+    fn reserve(
+        &mut self,
+        kind: &str,
+        message: &Value,
+    ) -> impl Future<Output = Option<tokio_util::sync::DropGuard>> + use<> {
+        let target = match kind {
+            "send_agent_message_request" if !message["sourceAgentId"].is_string() => {
+                message["agentId"].as_str()
+            }
+            "cancel_agent_request" if message.get("expectedDelegation").is_none() => {
+                message["agentId"].as_str()
+            }
+            _ => None,
+        };
+        let slot = target.map(|id| {
+            self.0.retain(|_, done| !done.is_cancelled());
+            let done = CancellationToken::new();
+            let previous = self.0.insert(id.trim().to_owned(), done.clone());
+            (previous, done.drop_guard())
+        });
+        async move {
+            let (previous, guard) = slot?;
+            if let Some(previous) = previous {
+                previous.cancelled().await;
+            }
+            Some(guard)
+        }
+    }
+}
+
 struct Session {
     id: String,
     permissions: Arc<RwLock<HashSet<String>>>,
@@ -114,7 +151,11 @@ impl Sessions {
     }
 
     fn clear_expiration(&mut self, key: &str) {
-        if let Some(until) = self.sessions.get_mut(key).and_then(|s| s.retained_until.take()) {
+        if let Some(until) = self
+            .sessions
+            .get_mut(key)
+            .and_then(|s| s.retained_until.take())
+        {
             // The key is indexed only while this session has no sources.
             self.expirations.remove(&(until, key.to_owned()));
         }
@@ -665,7 +706,9 @@ impl TransportService {
                 let mut permissions = session.permissions.write().unwrap();
                 let had_checkout_read = permissions.contains("workspace.read");
                 *permissions = admission.permissions.into_iter().collect();
-                if !session.sources.is_empty() && had_checkout_read != permissions.contains("workspace.read") {
+                if !session.sources.is_empty()
+                    && had_checkout_read != permissions.contains("workspace.read")
+                {
                     self.checkout_permission_changed.send_replace(());
                 }
             }
@@ -750,6 +793,7 @@ impl TransportService {
             context.send(self.server_info(&context).await?).await?;
             if context.principal()["kind"] == "hub" { self.hub.observe(&context).await?; }
             let mut lease = None; let mut check = tokio::time::interval(Duration::from_secs(10)); let mut requests = JoinSet::new();
+            let mut input_order = InputOrder::default();
             loop { tokio::select! { biased;
                 _ = self.cancel.cancelled() => { cancel.cancel(); break; },
                 _ = context.source.cancel.cancelled() => { cancel.cancel(); break; },
@@ -776,8 +820,10 @@ impl TransportService {
                             if !permissions::dispatches_inbound(&message, |p| context.allows(p)) { context.protocol_failure(&message,if kind.starts_with("hosts.") {"permission_denied"} else {"access_denied"},&format!("Session is not authorized for {kind}")).await?; continue; }
                             if requests.len() >= 128 { context.protocol_failure(&message,"handler_error","Too many active requests").await?; continue; }
                             let starts_upload = kind == "file.upload.request";
+                            let input = input_order.reserve(kind, &message);
                             let request = context.for_request(message); let weak = self.app.clone();
                             let dispatch = async move {
+                                let _slot = input.await;
                                 let result = if !request.is_live() || !permissions::dispatches_inbound(request.request().unwrap(), |p| request.allows(p)) { Err(anyhow!("Request source authority was revoked")) }
                                     else if let Some(app) = weak.upgrade() { app.dispatch(&request,request.request().unwrap()).await } else { Err(anyhow!("Daemon is shutting down")) };
                                 if let Err(error) = result { let _ = request.protocol_failure(request.request().unwrap(),"handler_error",&error.to_string()).await; }
@@ -936,7 +982,8 @@ impl TransportService {
                     .cloned()
                     .collect();
                 let now_execute = effective.contains("hub.execute");
-                let checkout_read_changed = previous_checkout_read != effective.contains("workspace.read");
+                let checkout_read_changed =
+                    previous_checkout_read != effective.contains("workspace.read");
                 *permissions = effective;
                 drop(permissions);
                 if checkout_read_changed && !session.sources.is_empty() {
@@ -1118,9 +1165,7 @@ impl TransportService {
             let eligible = if event == "agent_attention_required" {
                 crate::agent::legacy_attention_eligible(&agents, &source, snapshot).await
             } else {
-                terminals
-                    .legacy_attention_eligible(&source, snapshot)
-                    .await
+                terminals.legacy_attention_eligible(&source, snapshot).await
             };
             match eligible {
                 Ok(true) => selected.push(source),

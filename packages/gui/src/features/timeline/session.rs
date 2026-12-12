@@ -13,7 +13,7 @@ use crate::common::{FileLinkIntent, UiEffect};
 use makepad_widgets::{Cx, Timer};
 use paseo_gui_core::{CoreError, CoreHandle, RequestId};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// timeline-fetch-policy.ts TIMELINE_FETCH_PAGE_SIZE: projected items per page.
@@ -42,6 +42,10 @@ pub fn next_retry_delay(previous: Option<f64>) -> f64 {
 }
 
 const HIDDEN_SUBSCRIPTION_GRACE: f64 = 30.0;
+
+/// A slow history request can span many GUI batches. Beyond this many buffered
+/// events, recover positioned rows from the checkpoint instead of copying them.
+const LIVE_BUFFER_LIMIT: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 enum VisibilityChange {
@@ -353,7 +357,6 @@ pub struct ChatSession {
     live_refresh_done: bool,
     live_observed: bool,
     refresh_pending: bool,
-    child_resync_epoch: Option<String>,
     child_refresh: Value,
     generation: u64,
     buffer: Vec<Value>,
@@ -423,7 +426,6 @@ impl ChatSession {
             live_refresh_done: false,
             live_observed: false,
             refresh_pending: false,
-            child_resync_epoch: None,
             child_refresh: Value::Null,
             generation: 0,
             buffer: Vec::new(),
@@ -780,6 +782,7 @@ impl ChatSession {
             return;
         }
         self.subscribed = true;
+        self.live_refresh_done = false;
         io.stop_timer(self.membership_retry);
         self.membership_retry = Timer::empty();
         self.membership_delay = None;
@@ -849,18 +852,27 @@ impl ChatSession {
         self.membership_retry = Timer::empty();
         self.membership_delay = None;
         if !ready {
+            // The core restores acknowledged observations only. A first observe
+            // queued while the socket was closing can still be awaiting admission.
+            if !self.subscribed
+                && let Some(id) = self.observation.take()
+            {
+                io.requests.remove(&id);
+                io.core.cancel_request(&id);
+            }
             self.subscribed = false;
             self.cancel_catch_up(io);
             self.pending = true;
             self.error = None;
             self.manual_retry = false;
             self.preparation_retry = false;
-            // Execution authority belongs to this connection: after a
-            // reconnect only a fresh live snapshot restores it.
-            self.live_observed = false;
             // In-flight loads died with the connection; their callers learn it.
             let mut ops: Vec<LoadOp> = self.queue.drain(..).collect();
             if let Some(active) = self.active.take() {
+                if let Some(request) = active.request {
+                    io.requests.remove(&request);
+                    io.core.cancel_request(&request);
+                }
                 ops.insert(0, active.op);
             }
             for op in ops {
@@ -873,6 +885,10 @@ impl ChatSession {
             }
             self.loading = false;
             self.flush_buffer();
+            // Reconnect establishes a bounded tail, even if the old socket
+            // ended mid-gap. A queued snapshot cannot authorize the new link.
+            self.gap_pending = false;
+            self.live_observed = false;
             if let Some(agent) = self.agent.as_object_mut() {
                 agent.remove("liveProviderTasks");
             }
@@ -1095,7 +1111,9 @@ impl ChatSession {
         self.catch_up_generation += 1;
         let generation = self.catch_up_generation;
         self.catch_up = Some(CatchUp::Running);
+        self.pending |= gap || self.refresh_pending;
         self.gap_pending = false;
+        self.refresh_pending = false;
         self.enqueue(io, LoadOp::CatchUp { generation, gap });
     }
 
@@ -1105,7 +1123,8 @@ impl ChatSession {
     pub fn recover_delivery_gap(&mut self, io: &mut Io) {
         if !self.disposed && !self.visibility.suspended {
             self.pending = true;
-            self.start_catch_up(io, true, true);
+            self.gap_pending = true;
+            self.recover_if_needed(io);
             self.notify();
         }
     }
@@ -1117,7 +1136,7 @@ impl ChatSession {
 
     /// Bring the conversation current after a local action.
     pub fn reload(&mut self, io: &mut Io) {
-        self.start_catch_up(io, false, true);
+        self.request_refresh(io);
     }
 
     /// timeline-replacement.ts requestTimelineReplacement: one latest tail.
@@ -1299,7 +1318,7 @@ impl ChatSession {
         let page = match result {
             Ok(mut page) => {
                 if !self.disposed && generation == self.generation {
-                    self.apply_page(io, direction, &mut page, force_replace);
+                    self.apply_page(direction, &mut page, force_replace);
                 }
                 page
             }
@@ -1318,12 +1337,27 @@ impl ChatSession {
                 }
                 if active.forced_tail {
                     self.catch_up_complete(io);
-                    self.finish_load(io);
                     return;
                 }
                 let has_newer = is_true(get(&page, "hasNewer"));
-                if has_newer && get(&page, "endCursor").is_object() {
-                    if active.fallback_to_latest_tail {
+                if has_newer && !get(&page, "endCursor").is_object() {
+                    let message = format!(
+                        "Timeline page for {} hasNewer without an end cursor",
+                        self.key.agent_id
+                    );
+                    self.load_failed(io, active, message);
+                    return;
+                }
+                // An `after` cursor beyond a restored checkpoint returns an
+                // empty page, not a stale-epoch reset. Re-establish its tail.
+                let rewound = direction == "after"
+                    && self.end_cursor.as_ref().is_some_and(|end| {
+                        page["window"]["maxSeq"]
+                            .as_i64()
+                            .is_some_and(|max| max < end.seq)
+                    });
+                if has_newer || rewound {
+                    if active.fallback_to_latest_tail || rewound {
                         active.forced_tail = true;
                         active.request = Some(self.fetch(io, "tail", true));
                     } else {
@@ -1337,16 +1371,7 @@ impl ChatSession {
                     self.active = Some(active);
                     return;
                 }
-                if has_newer {
-                    let message = format!(
-                        "Timeline page for {} hasNewer without an end cursor",
-                        self.key.agent_id
-                    );
-                    self.load_failed(io, active, message);
-                    return;
-                }
                 self.catch_up_complete(io);
-                self.finish_load(io);
             }
             LoadOp::Tail { .. } => self.finish_load(io),
             LoadOp::Older { reveal } => {
@@ -1402,33 +1427,10 @@ impl ChatSession {
     fn catch_up_complete(&mut self, io: &mut Io) {
         self.catch_up = Some(CatchUp::Complete);
         self.catch_up_delay = None;
-        if self.visibility.suspended {
-            self.gap_pending = false;
-            self.refresh_pending = false;
-        }
-        if self.gap_pending {
-            self.gap_pending = false;
-            self.catch_up = None;
-            // Runs after this load settles (scheduleMicrotask).
-            let generation = self.catch_up_generation + 1;
-            self.catch_up_generation = generation;
-            self.catch_up = Some(CatchUp::Running);
-            self.queue.push_back(LoadOp::CatchUp {
-                generation,
-                gap: true,
-            });
-            return;
-        }
-        if self.refresh_pending {
-            self.refresh_pending = false;
-            self.catch_up_generation += 1;
-            let generation = self.catch_up_generation;
-            self.catch_up = Some(CatchUp::Running);
-            self.catch_up_delay = None;
-            self.queue.push_back(LoadOp::CatchUp {
-                generation,
-                gap: false,
-            });
+        // The final buffered event can itself expose a gap or finish provider
+        // preparation. Don't publish Ready or release a handoff before replay.
+        self.finish_load(io);
+        if self.catch_up != Some(CatchUp::Complete) || !self.can_catch_up() {
             return;
         }
         self.pending = false;
@@ -1437,7 +1439,6 @@ impl ChatSession {
         self.error = None;
         self.manual_retry = false;
         self.notify();
-        let _ = io;
     }
 
     fn finish_load(&mut self, io: &mut Io) {
@@ -1445,13 +1446,25 @@ impl ChatSession {
         self.loading = false;
         self.flush_buffer();
         self.project();
+        self.recover_if_needed(io);
         self.pump(io);
     }
 
     fn flush_buffer(&mut self) {
         let pending = std::mem::take(&mut self.buffer);
         for event in pending {
-            self.apply_event_inner(None, &event);
+            // The host reads the agent snapshot after selecting the page. An
+            // earlier directory update cannot roll that snapshot back.
+            if event["type"] == "agent_update"
+                && let (Some(incoming), Some(current)) = (
+                    event["payload"]["agent"]["updatedAt"].as_str(),
+                    self.agent["updatedAt"].as_str(),
+                )
+                && incoming < current
+            {
+                continue;
+            }
+            self.apply_event_inner(&event);
         }
     }
 
@@ -1470,17 +1483,8 @@ impl ChatSession {
     // ── authoritative pages ─────────────────────────────────────────────
 
     /// session-stream-reducers.ts processTimelineResponse.
-    fn apply_page(
-        &mut self,
-        io: &mut Io,
-        direction: &str,
-        result: &mut Value,
-        force_replace: bool,
-    ) {
+    fn apply_page(&mut self, direction: &str, result: &mut Value, force_replace: bool) {
         let next_epoch = str_of(get(result, "epoch")).to_owned();
-        if let Some(agent) = result.get_mut("agent").filter(|agent| agent.is_object()) {
-            self.set_agent(agent.take());
-        }
         let row_key = if self.is_subagent() {
             "rows"
         } else {
@@ -1581,11 +1585,13 @@ impl ChatSession {
         match mode {
             Mode::Replace => {
                 self.rows = incoming;
-                self.fold.reset();
+                self.fold = TimelineFold::default();
                 self.tasks = None;
                 self.trim_at = TRIM_ENTRIES;
                 if self.epoch.as_deref() != Some(next_epoch.as_str()) {
                     self.turns = Rc::new(HashMap::new());
+                } else {
+                    self.prune_turns();
                 }
                 self.epoch = Some(next_epoch.clone());
                 self.start_cursor = page_start.map(|seq| Cursor {
@@ -1630,6 +1636,10 @@ impl ChatSession {
             }
             Mode::Discard => {}
         }
+        // Record the active turn in the installed epoch, not the one we just replaced.
+        if let Some(agent) = result.get_mut("agent").filter(|agent| agent.is_object()) {
+            self.set_agent(agent.take());
+        }
         if direction != "before" {
             self.synced = true;
         }
@@ -1637,7 +1647,6 @@ impl ChatSession {
             // A retried preparation settles with the fetch that restarted it.
             self.preparation_retry = false;
             self.history_saved = get(result, "historySource") == "saved";
-            self.refresh_saved_when_ready(io);
         }
         if self.is_subagent() && direction != "before" {
             self.preparation_retry = false;
@@ -1646,38 +1655,49 @@ impl ChatSession {
         self.notify();
     }
 
-    /// Saved history is replaced through one ordinary `after` page once the
-    /// provider is ready. Nothing is cleared before that page.
-    fn refresh_saved_when_ready(&mut self, io: &mut Io) {
-        if self.is_subagent()
-            || !self.history_saved
-            || self.live_refresh_done
-            || map(&self.agent).is_empty()
-            || self.execution() != ExecutionStatus::Ready
-            || get(&self.agent, "snapshotAvailability") == "last_persisted"
-        {
+    /// Live delivery and buffered replay share one recovery decision. A gap
+    /// also satisfies a parked resume or saved-to-live refresh, never vice versa.
+    fn recover_if_needed(&mut self, io: &mut Io) {
+        if !self.can_catch_up() || self.catch_up == Some(CatchUp::Error) {
             return;
         }
-        self.live_refresh_done = true;
-        self.request_refresh(io);
+        if self.history_saved && self.live_observed && !self.live_refresh_done {
+            self.live_refresh_done = true;
+            self.refresh_pending = true;
+        }
+        if self.gap_pending || self.refresh_pending {
+            self.start_catch_up(io, self.gap_pending, true);
+        }
     }
 
-    fn ranges(row: &Value) -> Vec<(i64, i64)> {
+    fn ranges(row: &Value) -> impl Iterator<Item = (i64, i64)> + '_ {
         let ranges = list(get(row, "sourceSeqRanges"));
-        if ranges.is_empty() {
-            return vec![(int_of(get(row, "seqStart")), int_of(get(row, "seqEnd")))];
-        }
+        let single = ranges
+            .is_empty()
+            .then(|| (int_of(get(row, "seqStart")), int_of(get(row, "seqEnd"))));
         ranges
             .iter()
             .map(|r| (int_of(get(r, "startSeq")), int_of(get(r, "endSeq"))))
-            .collect()
+            .chain(single)
     }
 
     /// A projected row can grow across a cursor. Replace its covered live
     /// chunks, not merely the row with the same start.
     fn merge(&mut self, incoming: Vec<Value>) {
+        let Some(first) = incoming.first() else {
+            return;
+        };
+        // A projected page is in display order. If every row starts beyond
+        // our cursor, keep the existing fold and only consume the new suffix.
+        if let Some(end) = &self.end_cursor
+            && int_of(get(first, "seqStart")) > end.seq
+            && incoming.is_sorted_by_key(|row| int_of(get(row, "seqStart")))
+        {
+            self.rows.extend(incoming);
+            return;
+        }
         let mut coverage: Vec<(i64, i64)> = incoming.iter().flat_map(Self::ranges).collect();
-        coverage.sort_by_key(|r| r.0);
+        coverage.sort_unstable_by_key(|r| r.0);
         let mut merged: Vec<(i64, i64)> = Vec::new();
         for range in coverage {
             match merged.last_mut() {
@@ -1686,17 +1706,9 @@ impl ChatSession {
             }
         }
         self.rows.retain(|row| {
-            !Self::ranges(row).iter().any(|range| {
-                let (mut lo, mut hi) = (0usize, merged.len());
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if merged[mid].1 < range.0 {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                lo < merged.len() && merged[lo].0 <= range.1
+            !Self::ranges(row).any(|range| {
+                let i = merged.partition_point(|covered| covered.1 < range.0);
+                i < merged.len() && merged[i].0 <= range.1
             })
         });
         self.rows.extend(incoming);
@@ -1711,6 +1723,33 @@ impl ChatSession {
     pub fn wants(&self, message: &Value) -> bool {
         let payload = get(message, "payload");
         let id = self.key.agent_id.as_str();
+        if matches!(
+            message["type"].as_str(),
+            Some("agent_stream" | "agent.timeline.replacement")
+        ) {
+            if self.is_subagent() || self.visibility.suspended || payload["agentId"] != id {
+                return false;
+            }
+            // A queue drain or child pane can have its own subscription to
+            // this parent. Its independent stream may lag ours, even past Stop.
+            if payload["subscriptionId"].is_string() {
+                return self.observation.as_ref().is_some_and(|id| {
+                    list(&message["observations"])
+                        .iter()
+                        .any(|v| v == id.as_str())
+                });
+            }
+            return true;
+        }
+        if message["type"] == "agent.provider_subagents.update" && payload["kind"] == "timeline" {
+            return !self.visibility.suspended
+                && payload["parentAgentId"] == id
+                && self
+                    .key
+                    .subagent_id
+                    .as_deref()
+                    .is_some_and(|sub| payload["subagentId"] == sub);
+        }
         get(payload, "agentId") == id
             || get(get(payload, "agent"), "id") == id
             || get(payload, "parentAgentId") == id
@@ -1723,22 +1762,34 @@ impl ChatSession {
             return;
         }
         if self.loading {
-            self.buffer.push(message.clone());
+            let payload = &message["payload"];
+            if self.buffer.len() >= LIVE_BUFFER_LIMIT
+                && payload["seq"].is_i64()
+                && payload["epoch"].is_string()
+                && ((message["type"] == "agent_stream" && payload["event"]["type"] == "timeline")
+                    || (message["type"] == "agent.provider_subagents.update"
+                        && payload["kind"] == "timeline"))
+            {
+                self.gap_pending = true;
+            } else {
+                self.buffer.push(message.clone());
+            }
             return;
         }
-        self.apply_event_inner(Some(io), message);
+        self.apply_event_inner(message);
         self.projection_pending = true;
+        self.recover_if_needed(io);
     }
 
-    fn apply_event_inner(&mut self, mut io: Option<&mut Io>, message: &Value) {
+    fn apply_event_inner(&mut self, message: &Value) {
         let p = get(message, "payload");
         let ty = str_of(get(message, "type"));
-        let id = self.key.agent_id.clone();
+        let id = self.key.agent_id.as_str();
         if ty == "agent.provider_subagents.update" {
             let kind = get(p, "kind");
             if kind == "upsert" {
                 let child = get(p, "subagent");
-                if get(child, "parentAgentId") == id.as_str() {
+                if get(child, "parentAgentId") == id {
                     self.subagents.retain(|s| get(s, "id") != get(child, "id"));
                     self.subagents.push(child.clone());
                     if let Some(sub) = &self.key.subagent_id
@@ -1747,39 +1798,32 @@ impl ChatSession {
                         self.child_refresh = get(child, "nativeRefresh").clone();
                     }
                 }
-            } else if get(p, "parentAgentId") == id.as_str() && kind == "remove" {
+            } else if get(p, "parentAgentId") == id && kind == "remove" {
                 self.subagents
                     .retain(|s| get(s, "id") != get(p, "subagentId"));
             }
-            if let Some(sub) = self.key.subagent_id.clone()
-                && get(p, "parentAgentId") == id.as_str()
-                && get(p, "subagentId") == sub.as_str()
+            if let Some(sub) = self.key.subagent_id.as_deref()
+                && get(p, "parentAgentId") == id
+                && get(p, "subagentId") == sub
                 && kind == "timeline"
             {
                 let event = json!({"type": "timeline", "item": get(p, "item"), "provider": get(p, "provider")});
-                self.live(io.as_deref_mut(), p, &event);
+                self.live(p, &event);
             }
             self.notify();
             return;
         }
-        if get(p, "agentId") != id.as_str() && get(get(p, "agent"), "id") != id.as_str() {
+        if get(p, "agentId") != id && get(get(p, "agent"), "id") != id {
             return;
         }
         if ty == "agent.timeline.replacement" {
-            if !self.is_subagent() {
-                if let Some(io) = io.as_deref_mut() {
-                    self.refresh_tail(io);
-                } else {
-                    self.queue.push_back(LoadOp::Tail {
-                        force_replace: false,
-                    });
-                }
-            }
+            // A stale cursor returns a reset tail. A same-epoch invalidation
+            // (subscriber lag) must instead walk every missing page.
+            self.gap_pending = true;
             return;
         }
         if ty == "agent_stream" && !self.is_subagent() {
-            let event = get(p, "event").clone();
-            self.live(io.as_deref_mut(), p, &event);
+            self.live(p, get(p, "event"));
         }
         if ty == "agent_permission_request" {
             let request = get(p, "request").clone();
@@ -1810,9 +1854,6 @@ impl ChatSession {
         }
         if ty == "agent_status" && get(p, "info").is_object() {
             self.set_agent(get(p, "info").clone());
-        }
-        if let Some(io) = io {
-            self.refresh_saved_when_ready(io);
         }
         self.notify();
     }
@@ -1860,23 +1901,8 @@ impl ChatSession {
             .collect();
     }
 
-    /// A background native refresh can move an open child to a new epoch
-    /// without a replacement notification: install its latest tail once.
-    fn resync_child(&mut self, io: Option<&mut Io>, announced: &str) {
-        if self.child_resync_epoch.as_deref() == Some(announced) {
-            return;
-        }
-        self.child_resync_epoch = Some(announced.to_owned());
-        match io {
-            Some(io) => self.refresh_tail(io),
-            None => self.queue.push_back(LoadOp::Tail {
-                force_replace: false,
-            }),
-        }
-    }
-
     /// processTimelineSequencingGate + turn-liveness.ts for lifecycle events.
-    fn live(&mut self, io: Option<&mut Io>, payload: &Value, event: &Value) {
+    fn live(&mut self, payload: &Value, event: &Value) {
         let ty = str_of(get(event, "type"));
         if ty == "timeline" {
             let seq = get(payload, "seq");
@@ -1904,51 +1930,30 @@ impl ChatSession {
                 self.rows.push(row(seq));
                 return;
             }
-            match &self.end_cursor {
-                None => {
-                    self.epoch = Some(event_epoch.to_owned());
-                    if self.start_cursor.is_none() {
-                        self.start_cursor = Some(Cursor {
-                            epoch: event_epoch.to_owned(),
-                            seq,
-                        });
-                    }
-                }
-                Some(_) if self.epoch.as_deref() != Some(event_epoch) => {
-                    // drop_epoch, except a fresh epoch's first event resets the timeline.
-                    if seq != 1 {
-                        if self.is_subagent() {
-                            self.resync_child(io, event_epoch);
-                        }
-                        return;
-                    }
-                    self.generation += 1;
-                    self.rows.clear();
-                    self.fold.reset();
-                    self.tasks = None;
-                    self.trim_at = TRIM_ENTRIES;
-                    self.turns = Rc::new(HashMap::new());
-                    self.epoch = Some(event_epoch.to_owned());
-                    self.start_cursor = Some(Cursor {
-                        epoch: event_epoch.to_owned(),
-                        seq,
-                    });
-                    self.has_older = false;
-                }
-                Some(end) => {
-                    let end = end.seq;
-                    if seq <= end {
-                        return;
-                    }
-                    if seq > end + 1 {
-                        // Recover missed canonical rows before accepting a later live row.
-                        match io {
-                            Some(io) => self.start_catch_up(io, true, true),
-                            None => self.gap_pending = true,
-                        }
-                        return;
-                    }
-                }
+            // A buffered event from the prior epoch can arrive after a reset
+            // page. Only history can establish which epoch is current.
+            if self
+                .epoch
+                .as_deref()
+                .is_some_and(|epoch| epoch != event_epoch)
+            {
+                self.gap_pending = true;
+                return;
+            }
+            let end = self.end_cursor.as_ref().map_or(0, |cursor| cursor.seq);
+            if seq <= end {
+                return;
+            }
+            if seq > end + 1 {
+                self.gap_pending = true;
+                return;
+            }
+            if self.end_cursor.is_none() {
+                self.epoch = Some(event_epoch.to_owned());
+                self.start_cursor = Some(Cursor {
+                    epoch: event_epoch.to_owned(),
+                    seq,
+                });
             }
             self.rows.push(row(seq));
             self.end_cursor = Some(Cursor {
@@ -2001,10 +2006,10 @@ impl ChatSession {
             // An identified terminal never closes a different identified turn.
             let turn_id = get(event, "turnId");
             let active_id = get(get(&self.agent, "activeTurn"), "turnId");
-            if self.running(false)
-                && turn_id.is_string()
-                && active_id.is_string()
-                && turn_id != active_id
+            if turn_id.is_string()
+                && paseo_protocol::helpers::stop_turn_id(&self.agent)
+                    .is_some_and(|current| turn_id != current)
+                && (active_id.is_string() || !self.running(false))
             {
                 return;
             }
@@ -2015,6 +2020,9 @@ impl ChatSession {
                     json!(if ty == "turn_failed" { "error" } else { "idle" }),
                 );
                 obj.insert("activeTurn".into(), Value::Null);
+                if turn_id.is_string() {
+                    obj.insert("lastTurnId".into(), turn_id.clone());
+                }
                 if !get(event, "usage").is_null() {
                     obj.insert("lastUsage".into(), get(event, "usage").clone());
                 }
@@ -2035,9 +2043,9 @@ impl ChatSession {
         if self.fold.consumed > self.rows.len() {
             self.fold.reset();
         }
-        if self.fold.consumed < self.rows.len()
-            || (self.rows.is_empty() && !self.timeline.is_empty())
-        {
+        let changed = self.fold.consumed < self.rows.len()
+            || (self.rows.is_empty() && !self.timeline.is_empty());
+        if changed {
             let refold = self.fold.consumed == 0;
             for row in &self.rows[self.fold.consumed..] {
                 self.fold.add(&self.key.host_id, &self.key.agent_id, row);
@@ -2046,11 +2054,17 @@ impl ChatSession {
             if refold && !self.timeline.is_empty() {
                 self.keep_unchanged();
             }
-            self.trim_history();
             if let Some(todo) = self.fold.latest_todo() {
                 self.tasks = Some(todo.clone());
             }
+        }
+        // Finishing a paged catch-up can lift the last hold without adding a row.
+        if self.trim_history() || changed {
             self.timeline = Rc::new(self.fold.entries.clone());
+        }
+        if self.turns.len() > self.rows.len() + RETAINED_ENTRIES {
+            // A turn can end without ever emitting a timeline item.
+            self.prune_turns();
         }
         self.notify();
     }
@@ -2058,7 +2072,41 @@ impl ChatSession {
     /// A view reads history older than the newest rows, or has something open
     /// that refers to one of them: nothing is cut back until it lets go.
     pub fn hold_history(&mut self, held: bool) {
+        let released = self.history_held && !held;
         self.history_held = held;
+        // An idle conversation might never get another event after a jump to latest.
+        if released && self.fold.consumed == self.rows.len() && self.trim_history() {
+            self.timeline = Rc::new(self.fold.entries.clone());
+            self.notify();
+        }
+    }
+
+    /// The oldest retained response can still need the start of its turn even
+    /// when its prompt is beyond the cut. The active turn may not have a row yet.
+    fn prune_turns(&mut self) {
+        if self.turns.is_empty() {
+            return;
+        }
+        let active = self.agent["activeTurn"]["turnId"].as_str();
+        let retained: HashSet<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| row["turnId"].as_str())
+            .collect();
+        let keep = |id: &str| Some(id) == active || retained.contains(id);
+        if let Some(turns) = Rc::get_mut(&mut self.turns) {
+            turns.retain(|id, _| keep(id));
+            turns.shrink_to(TRIM_ENTRIES);
+        } else {
+            // A displayed snapshot owns the old map. Copy only surviving starts.
+            self.turns = Rc::new(
+                self.turns
+                    .iter()
+                    .filter(|(id, _)| keep(id))
+                    .map(|(id, turn)| (id.clone(), turn.clone()))
+                    .collect(),
+            );
+        }
     }
 
     /// Cuts the retained history back to about its newest [RETAINED_ENTRIES] entries
@@ -2066,7 +2114,7 @@ impl ChatSession {
     /// the newest rows, with the rest one `before` page away. The cut falls where no
     /// dropped entry reaches a sequence the kept ones cover, and never past a tool
     /// call the running turn may still update.
-    fn trim_history(&mut self) {
+    fn trim_history(&mut self) -> bool {
         let count = self.fold.entries.len();
         if count < self.trim_at
             || self.history_held
@@ -2076,10 +2124,10 @@ impl ChatSession {
             || !self.buffer.is_empty()
             || self.end_cursor.is_none()
         {
-            return;
+            return false;
         }
         let Some(epoch) = self.epoch.clone() else {
-            return;
+            return false;
         };
         // Checked again only once as many entries as a cut keeps have arrived.
         self.trim_at = count + RETAINED_ENTRIES;
@@ -2097,7 +2145,7 @@ impl ChatSession {
         let mut kept_from = vec![i64::MAX; count + 1];
         for (index, entry) in entries.iter().enumerate().rev() {
             let Some(start) = get(entry, "seqStart").as_i64() else {
-                return;
+                return false;
             };
             kept_from[index] = kept_from[index + 1].min(start);
         }
@@ -2110,15 +2158,18 @@ impl ChatSession {
             }
         }
         let Some(cut) = cut else {
-            return;
+            return false;
         };
         let start = kept_from[cut];
         self.rows
             .retain(|row| int_of(get(row, "seqStart")) >= start);
+        self.rows.shrink_to(self.rows.len().saturating_mul(2));
         self.fold.drop_front(cut, self.rows.len());
+        self.prune_turns();
         self.start_cursor = Some(Cursor { epoch, seq: start });
         self.has_older = true;
         self.trim_at = TRIM_ENTRIES;
+        true
     }
 
     fn keep_unchanged(&mut self) {
@@ -2257,11 +2308,8 @@ mod provider_subagent_removal_tests {
         let version = session.version;
         session.drop_subagents(&["a".to_owned()]);
         assert!(session.version > version);
-        session.apply_event_inner(
-            None,
-            &json!({"type": "agent.provider_subagents.update",
-            "payload": {"kind": "remove", "parentAgentId": "parent", "subagentId": "b"}}),
-        );
+        session.apply_event_inner(&json!({"type": "agent.provider_subagents.update",
+            "payload": {"kind": "remove", "parentAgentId": "parent", "subagentId": "b"}}));
         let ids: Vec<&str> = session
             .subagents
             .iter()
@@ -2274,6 +2322,402 @@ mod provider_subagent_removal_tests {
             session.version, version,
             "an already dropped child is a no-op"
         );
+    }
+}
+
+#[cfg(test)]
+mod replica_tests {
+    use super::*;
+    use paseo_gui_core::{CoreConfig, GuiCore};
+    use std::sync::Arc;
+
+    fn with_io(test: impl FnOnce(&mut Io)) {
+        let dir = std::env::temp_dir().join(format!("paseo-replicas-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        test(&mut Io {
+            cx: &mut Cx::new(Box::new(|_, _| {})),
+            core: &core.handle(),
+            server_info: &Value::Null,
+            requests: &mut HashMap::new(),
+            timer_sessions: &mut HashMap::new(),
+            effects: &mut Vec::new(),
+            create_handoff: false,
+        });
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn subscribe(io: &mut Io) -> ChatSession {
+        let key = SessionKey {
+            host_id: "host".into(),
+            agent_id: "parent".into(),
+            subagent_id: None,
+        };
+        let mut session = ChatSession::new(key, true);
+        session.set_visible(io, true);
+        session
+    }
+
+    fn open(io: &mut Io) -> ChatSession {
+        let mut session = subscribe(io);
+        acknowledge(&mut session, io);
+        session
+    }
+
+    fn acknowledge(session: &mut ChatSession, io: &mut Io) {
+        let id = session.observation.clone().unwrap();
+        let Pending::Membership { generation } = io.requests.remove(&id).unwrap().pending else {
+            panic!("expected subscription");
+        };
+        session.on_membership_response(io, &id, generation, Ok(json!({"agentIds":["parent"]})));
+    }
+
+    fn page(session: &mut ChatSession, io: &mut Io, expected: &str, body: Value) {
+        let id = session.active.as_ref().unwrap().request.clone().unwrap();
+        let Pending::Fetch {
+            direction,
+            force_replace,
+            generation,
+        } = io.requests.remove(&id).unwrap().pending
+        else {
+            panic!("expected timeline fetch");
+        };
+        assert_eq!(direction, expected);
+        session.on_fetch(io, &id, direction, force_replace, generation, Ok(body));
+    }
+
+    fn row(seq: i64, text: &str) -> Value {
+        json!({"type":"agent_stream","payload":{
+            "agentId":"parent","seq":seq,"epoch":"e",
+            "event":{"type":"timeline","turnId":"run","provider":"omp",
+                "item":{"type":"assistant_message","text":text}}
+        }})
+    }
+
+    fn update(agent: Value) -> Value {
+        json!({"type":"agent_update","payload":{"kind":"upsert","agent":agent}})
+    }
+
+    #[test]
+    fn joining_mid_turn_recovers_a_buffered_gap_and_matches_the_continuous_reader() {
+        with_io(|io| {
+            let mut desktop = open(io);
+            let mut mobile = open(io);
+            let running = json!({"id":"parent","status":"running",
+                "activeTurn":{"turnId":"run","startedAt":"2026-12-10T00:00:00Z"},
+                "updatedAt":"2026-12-10T00:00:01Z"});
+            let initial = json!({"epoch":"e","agent":running,"entries":[
+                {"seqStart":1,"turnId":"run","item":{"type":"user_message","text":"start"}},
+                {"seqStart":2,"turnId":"run","item":{"type":"assistant_message","text":"hel"}}
+            ]});
+            page(&mut desktop, io, "tail", initial.clone());
+            assert_eq!(desktop.turns["run"]["startedAt"], "2026-12-10T00:00:00Z");
+
+            desktop.on_event(io, &row(3, "lo"));
+            let steer = json!({"type":"user_message","clientMessageId":"m","text":"change"});
+            let mut interjection = row(4, "");
+            interjection["payload"]["event"]["item"] = steer.clone();
+            desktop.on_event(io, &interjection);
+            desktop.on_event(io, &row(5, "changed"));
+            let stop = json!({"type":"agent_stream","payload":{"agentId":"parent",
+                "event":{"type":"turn_canceled","turnId":"run","reason":"interrupted"}}});
+            desktop.on_event(io, &stop);
+            // The queue drain has a separate, slower subscription to the same parent.
+            desktop.on_event(
+                io,
+                &json!({"type":"agent_stream","observations":["drain"],
+                "payload":{"subscriptionId":"other","agentId":"parent",
+                "event":{"type":"turn_started","turnId":"run"}}}),
+            );
+            desktop.project();
+            assert!(!desktop.running(false));
+
+            mobile.on_event(io, &row(5, "changed"));
+            page(&mut mobile, io, "tail", initial);
+            assert_eq!(mobile.sync_status(), SyncStatus::Pending);
+            assert!(!mobile.ended_create_handoff);
+            assert!(mobile.running(false));
+            mobile.on_event(io, &stop);
+            mobile.on_event(io, &update(running));
+            mobile.on_event(io, &row(5, "changed"));
+            page(
+                &mut mobile,
+                io,
+                "after",
+                json!({
+                    "epoch":"e","agent":{"id":"parent","status":"idle","activeTurn":null,
+                        "updatedAt":"2026-12-10T00:00:02Z"},
+                    "startCursor":{"epoch":"e","seq":3},"endCursor":{"epoch":"e","seq":5},
+                    "entries":[
+                        {"seqStart":2,"seqEnd":3,"sourceSeqRanges":[{"startSeq":2,"endSeq":3}],
+                         "turnId":"run","item":{"type":"assistant_message","text":"hello"}},
+                        {"seqStart":4,"turnId":"run","item":steer},
+                        {"seqStart":5,"turnId":"run","item":{"type":"assistant_message","text":"changed"}}
+                    ]
+                }),
+            );
+            for session in [&desktop, &mobile] {
+                assert_eq!(session.sync_status(), SyncStatus::Ready);
+                assert!(!session.running(false));
+                assert_eq!(session.end_cursor.as_ref().unwrap().seq, 5);
+                let shown: Vec<_> = session
+                    .timeline
+                    .iter()
+                    .map(|entry| str_of(&entry["item"]["text"]))
+                    .collect();
+                assert_eq!(shown, ["start", "hello", "change", "changed"]);
+            }
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn reconnect_replays_readiness_after_saved_history_and_ignores_the_prior_epoch() {
+        with_io(|io| {
+            let mut session = open(io);
+            let running = json!({"id":"parent","status":"running","activeTurn":{"turnId":"run"}});
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","agent":running,"entries":[
+                    {"seqStart":1,"item":{"type":"assistant_message","text":"old"}}
+                ]}),
+            );
+            session.resume_foreground(io);
+            session.on_event(io, &update(running));
+            session.connection_changed(io, false);
+            assert!(!session.execution_authorized(false));
+            session.connection_changed(io, true);
+            let restored = json!({"type":"subscription.restored",
+                "payload":{"observationId":session.observation}});
+            assert!(session.on_subscription_event(io, &restored));
+            let ready = json!({"id":"parent","status":"idle","activeTurn":null});
+            session.on_event(io, &update(ready.clone()));
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","historySource":"saved",
+                "agent":{"id":"parent","preparation":{"status":"preparing"}},"entries":[]}),
+            );
+            assert_eq!(session.sync_status(), SyncStatus::Pending);
+            assert_eq!(session.timeline[0]["item"]["text"], "old");
+
+            session.on_event(io, &row(1, "obsolete"));
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"recovered","reset":true,
+                "historySource":"live","agent":ready,"entries":[
+                    {"seqStart":1,"item":{"type":"assistant_message","text":"recovered"}}
+                ]}),
+            );
+            assert_eq!(session.timeline[0]["item"]["text"], "recovered");
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"recovered","entries":[]}),
+            );
+            assert_eq!(session.epoch.as_deref(), Some("recovered"));
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert!(session.execution_authorized(false));
+            assert!(!session.running(false));
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn resume_beyond_a_restored_checkpoint_replaces_the_unreachable_suffix() {
+        with_io(|io| {
+            let mut session = open(io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"seqEnd":8,"item":{"type":"assistant_message","text":"old suffix"}}
+                ]}),
+            );
+            session.resume_foreground(io);
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","window":{"maxSeq":2},"entries":[]}),
+            );
+            assert_eq!(session.sync_status(), SyncStatus::Pending);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","window":{"maxSeq":2},"entries":[
+                    {"seqStart":1,"seqEnd":2,"turnId":"run","item":{"type":"assistant_message","text":"old"}}
+                ]}),
+            );
+            session.on_event(io, &row(3, " new"));
+            session.project();
+            assert_eq!(session.timeline[0]["item"]["text"], "old new");
+            assert_eq!(session.end_cursor.unwrap().seq, 3);
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn disconnect_before_first_ack_does_not_wait_for_an_unrestorable_observation() {
+        with_io(|io| {
+            let mut session = subscribe(io);
+            let initial = session.observation.clone().unwrap();
+            let generation = session.membership_generation;
+            session.connection_changed(io, false);
+            session.connection_changed(io, true);
+            session.on_membership_response(io, &initial, generation, Ok(json!({})));
+            acknowledge(&mut session, io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"item":{"type":"user_message","text":"connected"}}
+                ]}),
+            );
+            assert_eq!(session.timeline[0]["item"]["text"], "connected");
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn replacement_during_backward_paging_recovers_every_missing_page_once() {
+        with_io(|io| {
+            let mut session = open(io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","hasOlder":true,"entries":[
+                    {"seqStart":2,"item":{"type":"assistant_message","text":"answer"}}
+                ]}),
+            );
+            session.older(io);
+            let replacement = json!({"type":"agent.timeline.replacement",
+            "observations":[session.observation],"payload":{
+                "agentId":"parent","subscriptionId":"timeline","epoch":"e"
+            }});
+            session.on_event(io, &replacement);
+            session.on_event(io, &replacement);
+            page(
+                &mut session,
+                io,
+                "before",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"item":{"type":"user_message","text":"first"}}
+                ]}),
+            );
+            assert_eq!(session.sync_status(), SyncStatus::Pending);
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","hasNewer":true,
+                "endCursor":{"epoch":"e","seq":3},"entries":[
+                    {"seqStart":3,"item":{"type":"user_message","text":"second"}}
+                ]}),
+            );
+            session.project();
+            assert_eq!(session.timeline[2]["item"]["text"], "second");
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":4,"item":{"type":"assistant_message","text":"done"}}
+                ]}),
+            );
+            assert_eq!(session.start_cursor.unwrap().seq, 1);
+            assert_eq!(session.timeline[3]["item"]["text"], "done");
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn detached_reader_resumes_after_an_older_request_and_an_empty_baseline() {
+        with_io(|io| {
+            let mut session = open(io);
+            session.set_visible(io, false);
+            assert!(session.visibility.expire());
+            session.suspend_membership(io);
+            session.on_event(io, &row(1, "detached"));
+            session.set_visible(io, true);
+            acknowledge(&mut session, io);
+            page(&mut session, io, "tail", json!({"epoch":"e","entries":[]}));
+            assert!(session.timeline.is_empty());
+            assert_eq!(session.sync_status(), SyncStatus::Pending);
+            page(&mut session, io, "tail", json!({"epoch":"e","entries":[]}));
+            session.on_event(io, &row(3, "end"));
+            assert!(session.end_cursor.is_none());
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"seqEnd":3,"item":{"type":"assistant_message","text":"full end"}}
+                ]}),
+            );
+            assert_eq!(session.timeline[0]["item"]["text"], "full end");
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn slow_fetch_recovers_overflow_from_history_without_losing_the_final_stop() {
+        with_io(|io| {
+            let mut session = open(io);
+            let count = LIVE_BUFFER_LIMIT + 8;
+            for seq in 1..=count {
+                session.on_event(io, &row(seq as i64, "가"));
+            }
+            assert_eq!(session.buffer.len(), LIVE_BUFFER_LIMIT);
+            session.on_event(
+                io,
+                &json!({"type":"agent_stream","payload":{
+                    "agentId":"parent","event":{"type":"turn_canceled","turnId":"run"}
+                }}),
+            );
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","entries":[],
+                "agent":{"id":"parent","status":"running","activeTurn":{"turnId":"run"}}}),
+            );
+            assert!(!session.running(false));
+            assert_eq!(session.sync_status(), SyncStatus::Pending);
+            let full = "가".repeat(count);
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"seqEnd":count,"item":{"type":"assistant_message","text":full}}
+                ]}),
+            );
+            assert_eq!(session.timeline.len(), 1);
+            assert_eq!(session.timeline[0]["item"]["text"], full);
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert!(io.requests.is_empty());
+        });
     }
 }
 
@@ -2297,28 +2741,33 @@ mod history_retention_tests {
         let mut session = synced();
         session.set_agent(json!({"status":"running","activeTurn":{"turnId":"parent"}}));
         session.live(
-            None,
             &Value::Null,
             &json!({
                 "type":"turn_waiting","turnId":"parent","waitingFor":"background_work"
             }),
         );
         session.live(
-            None,
             &Value::Null,
             &json!({"type":"turn_started","turnId":"parent"}),
         );
         session.live(
-            None,
             &Value::Null,
             &json!({"type":"turn_canceled","turnId":"previous"}),
         );
         assert_eq!(session.agent["activeTurn"]["waitingFor"], "background_work");
         assert!(session.running(false));
         session.live(
-            None,
             &Value::Null,
             &json!({"type":"turn_canceled","turnId":"parent"}),
+        );
+        session.live(
+            &Value::Null,
+            &json!({"type":"turn_failed","turnId":"previous"}),
+        );
+        assert_eq!(session.agent["status"], "idle");
+        assert_eq!(
+            paseo_protocol::helpers::stop_turn_id(&session.agent),
+            Some("parent")
         );
         session.set_agent(json!({
             "status":"running","activeTurn":{"turnId":"parent"},"snapshotAvailability":"last_persisted"
@@ -2328,14 +2777,11 @@ mod history_retention_tests {
     }
 
     fn live(session: &mut ChatSession, seq: i64, item: Value) {
-        session.apply_event_inner(
-            None,
-            &json!({"type": "agent_stream", "payload": {
-                "agentId": "agent", "seq": seq, "epoch": "epoch",
-                "timestamp": "2026-11-29T00:00:00Z",
-                "event": {"type": "timeline", "provider": "omp", "turnId": "turn", "item": item},
-            }}),
-        );
+        session.apply_event_inner(&json!({"type": "agent_stream", "payload": {
+            "agentId": "agent", "seq": seq, "epoch": "epoch",
+            "timestamp": "2026-11-29T00:00:00Z",
+            "event": {"type": "timeline", "provider": "omp", "turnId": "turn", "item": item},
+        }}));
     }
 
     fn call(id: i64, status: &str) -> Value {
@@ -2425,11 +2871,68 @@ mod history_retention_tests {
         assert_eq!(session.timeline.len(), TRIM_ENTRIES + 50);
         assert!(!session.has_older);
 
+        let displayed = session.timeline.clone();
         session.hold_history(false);
-        live(&mut session, TRIM_ENTRIES as i64 + 51, call(0, "completed"));
-        session.project();
         assert_eq!(session.timeline.len(), RETAINED_ENTRIES);
         assert!(session.has_older);
+        assert_eq!(displayed[0]["seqStart"], 1);
+        assert_eq!(
+            session.timeline[0]["seqStart"],
+            session.start_cursor.as_ref().unwrap().seq
+        );
+        live(&mut session, TRIM_ENTRIES as i64 + 51, call(0, "completed"));
+        session.project();
+        assert_eq!(session.timeline.len(), RETAINED_ENTRIES + 1);
+    }
+
+    #[test]
+    fn returning_to_latest_keeps_only_reachable_turn_starts_and_the_open_turn() {
+        let mut session = synced();
+        session.hold_history(true);
+        for seq in 1..=TRIM_ENTRIES + 50 {
+            let turn = format!("t{seq}");
+            session.live(
+                &json!({"timestamp":seq}),
+                &json!({"type":"turn_started","turnId":turn}),
+            );
+            session.live(
+                &json!({"epoch":"epoch","seq":seq}),
+                &json!({"type":"timeline","turnId":turn,"item":call(seq as i64, "completed")}),
+            );
+        }
+        session.live(
+            &json!({"timestamp":999}),
+            &json!({"type":"turn_started","turnId":"open"}),
+        );
+        session.project();
+        let previous = session.turns.clone();
+        session.hold_history(false);
+        assert_eq!(previous["t1"]["startedAt"], 1);
+        assert!(!session.turns.contains_key("t1"));
+        assert_eq!(session.turns.len(), RETAINED_ENTRIES + 1);
+        let first = &session.timeline[0];
+        assert_eq!(
+            session.turns[str_of(&first["turnId"])]["startedAt"],
+            first["seqStart"]
+        );
+        assert_eq!(session.turns["open"]["startedAt"], 999);
+    }
+
+    #[test]
+    fn catch_up_settling_without_a_final_row_releases_deferred_trim() {
+        let mut session = synced();
+        session.queue.push_back(LoadOp::Tail {
+            force_replace: false,
+        });
+        for seq in 1..=TRIM_ENTRIES as i64 {
+            live(&mut session, seq, call(seq, "completed"));
+        }
+        session.project();
+        assert_eq!(session.timeline[0]["seqStart"], 1);
+        session.queue.pop_front();
+        session.project();
+        assert_eq!(session.timeline.len(), RETAINED_ENTRIES);
+        assert_eq!(session.end_cursor.unwrap().seq, TRIM_ENTRIES as i64);
     }
 
     #[test]

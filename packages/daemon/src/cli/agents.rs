@@ -830,6 +830,13 @@ async fn stop_delete(
     } else {
         vec![fetch(client, context, id.unwrap()).await?]
     };
+    let scoped_stop = client.server_info()["features"]["turnScopedStop"] == true;
+    if command == "stop" && !scoped_stop {
+        return Err(error(
+            "DAEMON_UPDATE_REQUIRED",
+            "Update the host to stop the observed agent turn.",
+        ));
+    }
     let mut ids = Vec::new();
     for agent in agents {
         let id = text(&agent, "id");
@@ -838,7 +845,8 @@ async fn stop_delete(
                 let cancel = rpc(
                     client,
                     context,
-                    json!({"type":"cancel_agent_request","agentId":id}),
+                    json!({"type":"cancel_agent_request","agentId":id,
+                        "expectedTurnId":paseo_protocol::helpers::stop_turn_id(&agent)}),
                     "cancel_agent_response",
                 )
                 .await;

@@ -275,6 +275,26 @@ impl ChatRow {
         height
     }
 
+    /// The portal can keep its last widgets even if the next transcript is
+    /// empty. Drop their snapshot and glyph runs without clearing the stable
+    /// row's source-indexed selection.
+    pub(super) fn release_model(&mut self, cx: &mut Cx) {
+        let Some(old) = self.model.take() else {
+            return;
+        };
+        self.close_form(cx);
+        if self.answer_field.take().is_some() {
+            self.answer.set_text(cx, "");
+        }
+        if self.bar_drag.is_some() {
+            old.state.borrow_mut().dragging_bar = None;
+        }
+        self.clear_selection(cx);
+        self.canvas = Canvas::default();
+        self.cache = RowCache::default();
+        self.prepared_time = None;
+    }
+
     pub fn set_model(&mut self, cx: &mut Cx, model: RowModel) {
         let same_owner = self.model.as_ref().is_some_and(|old| {
             old.panel == model.panel
@@ -284,19 +304,7 @@ impl ChatRow {
                 && old.ctx.agent_id == model.ctx.agent_id
         });
         if !same_owner {
-            self.close_form(cx);
-            // Recycled widgets surrender native gesture ownership, not the
-            // previous row's source-indexed selection anchors.
-            let old_selection = self.model.as_ref().map(|old| {
-                let state = old.state.borrow();
-                (old.state.clone(), state.selection, state.selection_source)
-            });
-            self.clear_selection(cx);
-            if let Some((old, selection, source)) = old_selection {
-                let mut old = old.borrow_mut();
-                old.selection = selection;
-                old.selection_source = source;
-            }
+            self.release_model(cx);
             self.selection_source = model.state.borrow().selection_source;
         }
         let unchanged = same_owner

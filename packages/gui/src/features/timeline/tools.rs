@@ -5,6 +5,7 @@
 use super::i18n::{t, ta};
 use super::json::*;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 // ---- summary-text.ts ----
@@ -14,23 +15,21 @@ const SCAN_WINDOW_CHARS: usize = MAX_SUMMARY_CHARS * 4;
 
 /// Collapses whitespace and caps at 120 characters with a trailing ellipsis.
 pub fn to_summary_text(value: &str) -> Option<String> {
-    let chars: Vec<char> = value.chars().collect();
-    let partial = chars.len() > SCAN_WINDOW_CHARS;
-    let window: String = if partial {
-        chars[..SCAN_WINDOW_CHARS].iter().collect()
-    } else {
-        value.to_owned()
-    };
-    let collapsed = window.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
+    let cutoff = value.char_indices().nth(SCAN_WINDOW_CHARS);
+    let window = cutoff.map_or(value, |(end, _)| &value[..end]);
+    let mut words = window.split_whitespace();
+    let mut collapsed = words.next()?.to_owned();
+    for word in words {
+        collapsed.push(' ');
+        collapsed.push_str(word);
     }
-    let count = collapsed.chars().count();
-    if count <= MAX_SUMMARY_CHARS && !partial {
-        return Some(collapsed);
+    if cutoff.is_some() || collapsed.chars().count() > MAX_SUMMARY_CHARS {
+        if let Some((end, _)) = collapsed.char_indices().nth(MAX_SUMMARY_CHARS - 1) {
+            collapsed.truncate(collapsed[..end].trim_end().len());
+        }
+        collapsed.push('…');
     }
-    let kept: String = collapsed.chars().take(MAX_SUMMARY_CHARS - 1).collect();
-    Some(format!("{}…", kept.trim_end()))
+    Some(collapsed)
 }
 
 // ---- path-utils.ts ----
@@ -392,47 +391,42 @@ fn is_present(value: &Value) -> bool {
     }
 }
 
-fn apply_context(context: Context, input: &Value, target: Option<&str>) -> Value {
+fn apply_context(context: Context, input: &Value, target: Option<&str>) -> Option<String> {
     match context {
-        Context::None => Value::Null,
+        Context::None => None,
         Context::Field(keys) => keys
             .iter()
             .map(|k| get(input, k))
             .find(|v| is_present(v))
-            .cloned()
-            .unwrap_or(Value::Null),
-        Context::TargetAgent => target.map(|t| json!(t)).unwrap_or(Value::Null),
+            .and_then(format_context),
+        Context::TargetAgent => target.and_then(to_summary_text),
         Context::FieldOrTargetAgent(key) => {
-            if is_present(get(input, key)) {
-                get(input, key).clone()
+            let value = get(input, key);
+            if is_present(value) {
+                format_context(value)
             } else {
-                target.map(|t| json!(t)).unwrap_or(Value::Null)
+                target.and_then(to_summary_text)
             }
         }
         Context::Workspace => {
-            let base = get(input, "path").as_str().map(|path| {
-                path.split(['\\', '/'])
-                    .rfind(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_owned()
-            });
-            let base_value = base.map(Value::String).unwrap_or(Value::Null);
-            [
-                get(input, "title"),
-                get(input, "branchName"),
-                get(input, "branch"),
-                &base_value,
-            ]
-            .into_iter()
-            .find(|v| is_present(v))
-            .cloned()
-            .unwrap_or(Value::Null)
+            if let Some(title) = ["title", "branchName", "branch"]
+                .into_iter()
+                .map(|key| get(input, key))
+                .find(|v| is_present(v))
+            {
+                return format_context(title);
+            }
+            get(input, "path")
+                .as_str()?
+                .rsplit(['\\', '/'])
+                .find(|s| !s.is_empty())
+                .and_then(to_summary_text)
         }
         Context::Viewport => match (get(input, "width"), get(input, "height")) {
             (Value::Number(w), Value::Number(h)) => {
-                json!(format!("{}×{}", num_text(w), num_text(h)))
+                Some(format!("{}×{}", num_text(w), num_text(h)))
             }
-            _ => Value::Null,
+            _ => None,
         },
     }
 }
@@ -445,15 +439,11 @@ fn num_text(n: &serde_json::Number) -> String {
     }
 }
 
-fn read_tool_input(detail: &Value) -> Value {
-    if get(detail, "type") != "unknown" {
-        return json!({});
-    }
-    let input = get(detail, "input");
-    if input.is_object() {
-        input.clone()
+fn read_tool_input(detail: &Value) -> &Value {
+    if get(detail, "type") == "unknown" {
+        get(detail, "input")
     } else {
-        json!({})
+        &Value::Null
     }
 }
 
@@ -500,7 +490,7 @@ fn humanize_leaf_name(leaf: &str) -> String {
 /// The agent a Paseo call acts on, so callers can resolve its title.
 pub fn paseo_tool_target_agent_id(tool_name: &str, detail: &Value) -> Option<String> {
     paseo_tool_leaf_name(tool_name)?;
-    read_string(get(&read_tool_input(detail), "agentId"))
+    read_string(get(read_tool_input(detail), "agentId"))
 }
 
 fn paseo_tool_display(
@@ -513,14 +503,9 @@ fn paseo_tool_display(
         return Some((humanize_leaf_name(&leaf), None));
     };
     let input = read_tool_input(detail);
-    let target = target_agent_title
-        .map(str::to_owned)
-        .or_else(|| read_string(get(&input, "agentId")));
-    let context = apply_context(entry.context, &input, target.as_deref());
-    Some((
-        t(&format!("agentStream.paseoTools.{leaf}")),
-        format_context(&context),
-    ))
+    let target = target_agent_title.or_else(|| non_empty_str(get(input, "agentId")));
+    let summary = apply_context(entry.context, input, target);
+    Some((t(&format!("agentStream.paseoTools.{leaf}")), summary))
 }
 
 // ---- paseo-tool-presentation/agent-message.ts ----
@@ -1052,9 +1037,9 @@ fn non_empty_error(error: &Value) -> bool {
 // ---- tool-calls/presentation.ts ----
 
 #[derive(Clone, Debug)]
-pub struct ToolCallPresentation {
+pub struct ToolCallPresentation<'a> {
     pub tool_name: String,
-    pub detail: Value,
+    pub detail: Cow<'a, Value>,
     pub display_name: String,
     pub summary: Option<String>,
     pub error_text: Option<String>,
@@ -1067,7 +1052,7 @@ pub struct ToolCallPresentation {
     pub plan_outcome: Option<&'static str>,
 }
 
-impl ToolCallPresentation {
+impl ToolCallPresentation<'_> {
     /// A preview reads from the working tree, never from a historical revision.
     pub fn read_image_path(&self) -> Option<&str> {
         if get(&self.detail, "type") != "read" || self.status != "completed" {
@@ -1109,40 +1094,38 @@ impl ToolCallPresentation {
     }
 }
 
-pub fn build_tool_call_presentation(
-    item: &Value,
+pub fn build_tool_call_presentation<'a>(
+    item: &'a Value,
     cwd: Option<&str>,
     target_agent_title: Option<&str>,
-) -> ToolCallPresentation {
+) -> ToolCallPresentation<'a> {
     let name = str_of(get(item, "name")).to_owned();
     let status = str_or(get(item, "status"), "completed").to_owned();
     let error = get(item, "error");
     let metadata = get(item, "metadata");
-    let raw_detail = if get(item, "detail").is_object() {
-        get(item, "detail").clone()
+    // Measuring even a collapsed badge must not clone the full command
+    // output, file contents or edit payload.
+    let raw = get(item, "detail");
+    let raw_detail = if raw.is_object() {
+        Cow::Borrowed(raw)
     } else {
-        json!({"type": "unknown", "input": null, "output": null})
+        Cow::Owned(json!({"type": "unknown", "input": null, "output": null}))
     };
     let agent_message = get(item, "agentMessage");
-    let agent_display = agent_message
-        .is_object()
-        .then(|| build_agent_message_display(agent_message));
-    let detail = agent_display
-        .as_ref()
-        .map(|d| d.2.clone())
-        .unwrap_or_else(|| raw_detail.clone());
     let error_text = tool_call_error_text(&status, error);
-
-    let paseo = match &agent_display {
-        Some((display, summary, _)) => Some((display.clone(), summary.clone())),
-        None => paseo_tool_display(&name, &raw_detail, target_agent_title),
+    let (paseo, detail) = if agent_message.is_object() {
+        let (display, summary, detail) = build_agent_message_display(agent_message);
+        (Some((display, summary)), Cow::Owned(detail))
+    } else {
+        let display = paseo_tool_display(&name, &raw_detail, target_agent_title);
+        (display, raw_detail)
     };
     let (display_name, mut summary) = match paseo {
         Some(p) => p,
         None => {
-            let (canonical_name, canonical_summary) = canonical_display(&raw_detail, metadata, cwd);
+            let (canonical_name, canonical_summary) = canonical_display(&detail, metadata, cwd);
             let lower = name.trim().to_lowercase();
-            let unknown = get(&raw_detail, "type") == "unknown";
+            let unknown = get(&detail, "type") == "unknown";
             let (override_name, override_summary): (Option<&str>, Option<String>) =
                 if unknown && lower == "task" {
                     (Some("Task"), read_string(get(metadata, "subAgentActivity")))
@@ -1151,13 +1134,13 @@ pub fn build_tool_call_presentation(
                 } else if unknown && lower == "eval" {
                     (
                         Some("Eval"),
-                        get(get(&raw_detail, "input"), "title")
+                        get(get(&detail, "input"), "title")
                             .as_str()
                             .and_then(to_summary_text),
                     )
                 } else if lower == "terminal" {
-                    let label = if get(&raw_detail, "type") == "plain_text" {
-                        read_string(get(&raw_detail, "label"))
+                    let label = if get(&detail, "type") == "plain_text" {
+                        read_string(get(&detail, "label"))
                     } else {
                         None
                     };
@@ -1200,7 +1183,7 @@ pub fn build_tool_call_presentation(
     }
     let loading_details = is_pending_tool_call_detail(&detail, &status, error);
     let has_details = non_empty_error(error) || has_meaningful_tool_call_detail(&detail);
-    let plan_outcome = if get(&raw_detail, "type") != "plan" {
+    let plan_outcome = if get(raw, "type") != "plan" {
         None
     } else if status == "canceled" {
         Some("canceled")
@@ -1681,6 +1664,19 @@ mod eval_tests {
     use super::*;
 
     #[test]
+    fn long_tool_summaries_cut_on_unicode_boundaries_before_collapsing_whitespace() {
+        let title = "한".repeat(120);
+        assert_eq!(to_summary_text(&title), Some(title.clone()));
+        assert_eq!(
+            to_summary_text(&format!("{title}x")),
+            Some(format!("{}…", "한".repeat(119)))
+        );
+        let padded = format!(" \t답\n변{}hidden", " ".repeat(480));
+        assert_eq!(to_summary_text(&padded).as_deref(), Some("답 변…"));
+        assert_eq!(to_summary_text(&format!("{}hidden", " ".repeat(480))), None);
+    }
+
+    #[test]
     fn eval_request_title_and_sections_survive_running_completion_and_failure() {
         let request = json!({"title":"  오류 상태\n집계  ","language":"py",
             "code":"print('결과')","timeout":30});
@@ -1827,14 +1823,13 @@ mod read_image_tests {
 
     #[test]
     fn completed_reads_of_image_files_show_the_image() {
-        let presentation = |kind: &str, file: &str, status: &str, metadata: Value| {
-            build_tool_call_presentation(
-                &json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata}),
-                None, None,
-            )
+        let item = |kind: &str, file: &str, status: &str, metadata: Value| {
+            json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata})
         };
         let path = |file: &str, status: &str| {
-            presentation("read", file, status, Value::Null).read_image_path().map(str::to_owned)
+            build_tool_call_presentation(&item("read", file, status, Value::Null), None, None)
+                .read_image_path()
+                .map(str::to_owned)
         };
         assert_eq!(
             path("/tmp/a.PNG", "completed").as_deref(),
@@ -1848,8 +1843,18 @@ mod read_image_tests {
         assert_eq!(path("/tmp/a.png", "failed"), None);
         assert_eq!(path("/tmp/png", "completed"), None);
         assert_eq!(path("/tmp/a.png.txt", "completed"), None);
-        assert_eq!(presentation("write", "a.png", "completed", Value::Null).read_image_path(), None);
-        let historical = presentation("read", "a.png", "completed", json!({"readRevision":"HEAD~1"}));
+        let write = item("write", "a.png", "completed", Value::Null);
+        assert_eq!(
+            build_tool_call_presentation(&write, None, None).read_image_path(),
+            None
+        );
+        let read = item(
+            "read",
+            "a.png",
+            "completed",
+            json!({"readRevision":"HEAD~1"}),
+        );
+        let historical = build_tool_call_presentation(&read, None, None);
         assert_eq!(historical.summary.as_deref(), Some("a.png @ HEAD~1"));
         assert_eq!(historical.open_file_path, None);
         assert_eq!(historical.read_image_path(), None);

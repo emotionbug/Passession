@@ -715,11 +715,10 @@ fn entry(
                 tap: None,
                 note: presentation.failure_note(),
             };
-            let tool_name = presentation.tool_name.clone();
-            let error = presentation.error_text.clone();
+            let tool_name = presentation.tool_name;
+            let error = presentation.error_text;
             let skeleton = presentation.is_loading_details;
-            let detail = presentation.detail.clone();
-            let max = if row.group.is_some() { 200.0 } else { 400.0 };
+            let detail = presentation.detail;
             draw_badge(cx, d, ctx, &badge, cx0, y, cw, |cx, d, x, y, w| {
                 let blocks = detail_blocks(&detail, Some(&tool_name), error.as_deref(), &|k| t(k));
                 draw_details(
@@ -732,7 +731,7 @@ fn entry(
                     x,
                     y,
                     w,
-                    Some(max),
+                    Some(400.0),
                     None,
                 )
             }) + gap_below
@@ -1651,7 +1650,8 @@ pub fn draw_badge(
     let secondary_pos = dvec2(secondary_x, metrics.top(header, secondary_metrics));
     let attached = expanded && !badge.borderless;
 
-    let body_h = if expanded {
+    // Only a painted, attached border needs the body height in advance.
+    let body_h = if attached && !d.dry() {
         d.measure(|d| details(cx, d, x + 1.0, y + header_h, w - 2.0))
     } else {
         0.0
@@ -1896,12 +1896,14 @@ fn overview_group(
         tap: None,
         note: None,
     };
-    let calls: Vec<Rc<Value>> = calls.to_vec();
     draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
         // 400px scroll pinned to the latest call, 4 top.
         let key = format!("{id}:group:y");
-        let content = d.measure(|d| embedded_calls(cx, d, ctx, id, &calls, x, y + 4.0, w));
+        let content = d.measure(|d| embedded_calls(cx, d, ctx, id, calls, x, y + 4.0, w));
         let h = (content + 4.0).min(400.0);
+        if d.dry() {
+            return h;
+        }
         let max_y = (content + 4.0 - h).max(0.0);
         d.state.extent_y.insert(key.clone(), max_y);
         // Pinned to end unless the reader scrolled up inside it.
@@ -1932,7 +1934,7 @@ fn overview_group(
             Layout::default(),
         );
         d.canvas.push_clip(view);
-        embedded_calls(cx, d, ctx, id, &calls, x, y + 4.0 - sy, w);
+        embedded_calls(cx, d, ctx, id, calls, x, y + 4.0 - sy, w);
         d.canvas.pop_clip();
         cx.end_turtle();
         super::scrollbar::draw(
@@ -1989,9 +1991,9 @@ pub fn embedded_calls(
             tap: None,
             note: presentation.failure_note(),
         };
-        let detail = presentation.detail.clone();
-        let tool = presentation.tool_name.clone();
-        let error = presentation.error_text.clone();
+        let detail = presentation.detail;
+        let tool = presentation.tool_name;
+        let error = presentation.error_text;
         let skeleton = presentation.is_loading_details;
         cy += draw_badge(cx, d, ctx, &badge, x, cy, w, |cx, d, x, y, w| {
             let blocks = detail_blocks(&detail, Some(&tool), error.as_deref(), &|k| t(k));
@@ -2367,13 +2369,12 @@ pub fn sheet_body(
             )
         }
         "group" => {
-            let calls: Vec<Rc<Value>> = row.group.clone().unwrap_or_default();
             8.0 + embedded_calls(
                 cx,
                 d,
                 ctx,
                 &format!("{id}:sheet"),
-                &calls,
+                row.group.as_deref().unwrap_or_default(),
                 x + 13.0,
                 y + 8.0,
                 (w - 26.0).max(1.0),

@@ -238,6 +238,7 @@ impl Selector {
 
     fn can_probe(&self) -> bool {
         !self.stopped.get()
+            && self.host.upgrade().is_some_and(|host| host.reconnect_enabled())
             && self
                 .core
                 .upgrade()

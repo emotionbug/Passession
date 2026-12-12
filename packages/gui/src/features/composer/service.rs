@@ -40,6 +40,10 @@ pub fn with<R>(f: impl FnOnce(&mut ComposerService) -> R) -> R {
     })
 }
 
+pub(super) fn offline_code(code: &str) -> bool {
+    matches!(code, "DAEMON_CONNECTION_LOST" | "DAEMON_NOT_CONNECTED")
+}
+
 /// What a running send belongs to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SendOrigin {
@@ -786,16 +790,27 @@ impl ComposerService {
 
     /// The operator, not a stream terminal, owns this barrier. Stop is shared
     /// across panes and shortcuts, including the interval before the next draw.
-    pub(super) fn request_stop(&mut self, core: &CoreHandle, host: &str, agent_id: &str) {
+    pub(super) fn request_stop(
+        &mut self,
+        core: &CoreHandle,
+        host: &str,
+        agent_id: &str,
+        agent: &Value,
+    ) {
         if self.stopping(host, agent_id) {
             return;
         }
+        let request = self.stop_request(host, agent_id, agent);
         self.pause_delivery(host, agent_id);
-        let id = core.request(
-            host,
-            json!({"type": "cancel_agent_request", "agentId": agent_id}),
-            "cancel_agent_response",
-        );
+        if !self.supports(host, "turnScopedStop") {
+            self.effects.push(UiEffect::Toast {
+                message: t("composer.cancel.updateHost"),
+                is_error: true,
+            });
+            self.bump();
+            return;
+        }
+        let id = core.request(host, request, "cancel_agent_response");
         self.pending.insert(
             id,
             Pending::Stop {
@@ -804,6 +819,27 @@ impl ComposerService {
             },
         );
         self.bump();
+    }
+
+    fn stop_request(&self, host: &str, agent_id: &str, agent: &Value) -> Value {
+        let mut request = json!({
+            "type":"cancel_agent_request", "agentId":agent_id,
+            "expectedTurnId":paseo_protocol::helpers::stop_turn_id(agent)
+        });
+        // A flush can still be withdrawn locally. Only a dispatched, current
+        // send may qualify a turn that hasn't reached the screen yet.
+        for pending in self.pending.values() {
+            if let Pending::Send { job } = pending
+                && job.host == host
+                && job.agent_id == agent_id
+                && let Some(id) = job.message["messageId"].as_str()
+                && self.active_send(&job.key) == Some(id)
+            {
+                request["expectedMessageId"] = json!(id);
+                break;
+            }
+        }
+        request
     }
 
     fn pause_delivery(&mut self, host: &str, agent_id: &str) {
@@ -1147,6 +1183,59 @@ mod queue_recovery_tests {
     use paseo_gui_core::{CoreConfig, GuiCore};
 
     #[test]
+    fn recovered_draft_keeps_local_uncertainty_but_not_other_devices_history() {
+        let mut service = ComposerService::new();
+        let key = draft_key("host", "workspace", "agent");
+        let receipt = |id: &str, revision: i64, phase: &str| json!({"agentId":"agent","messageId":id,"revision":revision,"phase":phase});
+        service.drafts.load(&json!({"drafts":{(&key):{
+            "text":"newer edit", "editorGeneration":8,
+            "pending":{"messageId":"mine","text":"first","editorGeneration":7},
+            "queue":[{"messageId":"second","state":"sending","text":"second"},
+                     {"messageId":"next","state":"queued","sendNext":true,"text":"next"}],
+            "receipts":{"ancient":receipt("ancient",2,"accepted"),"mine":receipt("mine",3,"dispatching")}
+        }}}));
+        let before = service.drafts.revision();
+        for i in 0..512 {
+            service
+                .apply_receipt_everywhere("host", &receipt(&format!("other-{i}"), 1, "accepted"));
+        }
+        assert_eq!(service.drafts.revision(), before);
+        let draft = service.drafts.draft_snapshot(&key);
+        assert_eq!(draft["receipts"].as_object().unwrap().len(), 1);
+        assert_eq!(draft["queue"][0]["state"], "unacknowledged");
+        assert_eq!(draft["queue"][1]["state"], "blocked");
+        service.apply_receipt_everywhere("host", &receipt("mine", 2, "rejected"));
+        assert_eq!(service.drafts.draft(&key)["pending"]["messageId"], "mine");
+        let job = SendJob {
+            host: "host".into(),
+            key: key.clone(),
+            agent_id: "agent".into(),
+            message: draft["queue"][0].clone(),
+            origin: SendOrigin::Queue { drain: false },
+            panel: None,
+        };
+        let error = paseo_client::ClientError::new("DAEMON_RPC_ERROR", "lost outcome")
+            .details(json!({"receipt":receipt("second",4,"outcome_unknown")}));
+        let result = super::super::ops::envelope_error(error.into());
+        service.send_result(job, Ok(result));
+        let saved = service.drafts.take_save().unwrap();
+        let mut recovered = DraftStore::default();
+        recovered.load(&saved);
+        assert_eq!(recovered.draft(&key)["queue"][0]["state"], "unacknowledged");
+        assert!(!receipt_can_retry(
+            &recovered.draft(&key)["receipts"]["second"]
+        ));
+        assert!(recovered.apply_receipt(&key, &receipt("mine", 5, "accepted")));
+        assert!(recovered.apply_receipt(&key, &receipt("second", 5, "accepted")));
+        assert!(!recovered.apply_receipt(&key, &receipt("mine", 4, "rejected")));
+        let draft = recovered.draft(&key);
+        assert_eq!(draft["text"], "newer edit");
+        assert!(draft["pending"].is_null() && draft["failedMessage"].is_null());
+        assert_eq!(draft["queue"][0]["messageId"], "next");
+        assert!(draft["receipts"].as_object().is_none_or(|r| r.is_empty()));
+    }
+
+    #[test]
     fn sent_attachment_receipts_are_isolated_by_host() {
         let mut service = ComposerService::new();
         let message = |id| json!({"messageId": "same", "images": [{"blobId": id}]});
@@ -1191,6 +1280,40 @@ mod queue_recovery_tests {
         }
         assert_eq!(service.drafts.draft(&other)["queue"][0], first);
         assert_eq!(service.drafts.draft(&other_host)["queue"][0], first);
+    }
+
+    #[test]
+    fn stop_targets_the_displayed_turn_and_only_the_current_local_send() {
+        let mut service = ComposerService::new();
+        let key = draft_key("host", "workspace", "agent");
+        let agent = json!({"activeTurn":{"turnId":"b"},"lastTurnId":"a"});
+        let job = SendJob {
+            host: "host".into(),
+            key: key.clone(),
+            agent_id: "agent".into(),
+            message: json!({"messageId":"outgoing"}),
+            origin: SendOrigin::Pending,
+            panel: None,
+        };
+        service.pending.insert("rpc".into(), Pending::Send { job });
+        service.active_sends.insert(key.clone(), "outgoing".into());
+        let request = service.stop_request("host", "agent", &agent);
+        assert_eq!(request["expectedTurnId"], "b");
+        assert_eq!(request["expectedMessageId"], "outgoing");
+        for (host, id) in [("other", "agent"), ("host", "other")] {
+            assert!(
+                service
+                    .stop_request(host, id, &agent)
+                    .get("expectedMessageId")
+                    .is_none()
+            );
+        }
+        service.active_sends.remove(&key);
+        let idle = service.stop_request("host", "agent", &json!({"lastTurnId":"b"}));
+        assert_eq!(idle["expectedTurnId"], "b");
+        assert!(idle.get("expectedMessageId").is_none());
+        let empty = service.stop_request("host", "agent", &Value::Null);
+        assert_eq!(empty.get("expectedTurnId"), Some(&Value::Null));
     }
 
     #[test]

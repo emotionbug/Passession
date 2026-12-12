@@ -375,6 +375,7 @@ impl AgentManager {
                 }
             }
             if snapshot["_live"] == false {
+                reconcile_stored_owner(&mut snapshot);
                 self.overlay_preparation(&mut snapshot, false);
             }
             snapshots.push(snapshot);
@@ -401,6 +402,7 @@ impl AgentManager {
             if unavailable {
                 snapshot["snapshotAvailability"] = json!("last_persisted");
             }
+            reconcile_stored_owner(&mut snapshot);
             self.overlay_preparation(&mut snapshot, false);
             snapshot
         }))

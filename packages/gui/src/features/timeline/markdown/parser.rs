@@ -105,13 +105,18 @@ impl<'a> Markdown<'a> {
                     _ => {}
                 }
             }
+            // Broken-link callbacks can report nested references in closing
+            // order. Sweep their starts alongside the source-ordered boundaries.
+            unresolved.sort_unstable_by_key(|range| range.start);
+            let mut unresolved = unresolved.into_iter().peekable();
+            let mut unresolved_end = 0;
             for boundary in boundaries {
+                while let Some(range) = unresolved.next_if(|r| r.start <= boundary.raw.start) {
+                    unresolved_end = unresolved_end.max(range.end);
+                }
                 // Keep unresolved reference syntax unresolved: a classification
                 // letter must never accidentally match another authored label.
-                if unresolved
-                    .iter()
-                    .any(|range| range.start <= boundary.raw.start && range.end >= boundary.raw.end)
-                {
+                if unresolved_end >= boundary.raw.end {
                     continue;
                 }
                 let index = prose.partition_point(|range| range.end <= boundary.raw.start);
@@ -330,6 +335,14 @@ mod tests {
         assert_eq!(text(&events), "‘a & b’을");
         assert!(events.contains(&Event::Start(Tag::Strong)));
         assert!(events.contains(&Event::Start(Tag::Emphasis)));
+    }
+
+    #[test]
+    fn unresolved_labels_do_not_suppress_later_prose_classification() {
+        let source = "[**‘버전’**을] **‘버전’**을\n\n".repeat(128);
+        let markdown = Markdown::new(&source, Options::empty());
+        let events: Vec<_> = markdown.events().collect();
+        assert_eq!(text(&events), "[**‘버전’**을] ‘버전’을".repeat(128));
     }
 
     #[test]

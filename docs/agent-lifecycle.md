@@ -68,6 +68,11 @@ resumes the durable session through the manager; the unfinished turn is lost.
 
 ### Cancellation
 
+With `turnScopedStop`, Stop targets the turn you saw, including its children if the foreground
+turn just finished. A delayed request cannot stop a newer turn started from another device.
+If the task changed, check the current task before pressing Stop again. Update older hosts
+before using Stop from the app or CLI. Older clients can still send an unqualified Stop.
+
 Provider interruption is idempotent at the `AgentSession` boundary. It resolves when the prior
 foreground turn can no longer run, including when the provider reports that it is already idle. It
 rejects only when the provider may still own the turn. Provider adapters translate native errors

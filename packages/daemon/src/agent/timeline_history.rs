@@ -19,6 +19,23 @@ impl std::io::Write for ContentDigest {
     }
 }
 
+/// The OMP journal has no RPC stream marker. It is an identity, not
+/// content; every other piece of metadata must still match exactly.
+fn stream_identity(item: &Value) -> Option<&Value> {
+    let metadata = item.get("metadata")?;
+    (matches!(
+        item["type"].as_str(),
+        Some("assistant_message" | "reasoning")
+    ) && metadata.as_object()?.len() == 1
+        && metadata["ompStreamMessageId"].is_string())
+    .then_some(metadata)
+}
+
+fn identity_field(item: &Value, key: &str) -> bool {
+    matches!(key, "messageId" | "clientMessageId")
+        || (key == "metadata" && stream_identity(item).is_some())
+}
+
 fn content_digest(item: &Value) -> String {
     use serde::{
         Serialize,
@@ -29,7 +46,7 @@ fn content_digest(item: &Value) -> String {
     if let Some(object) = item.as_object() {
         let mut map = serializer.serialize_map(None).expect("JSON item");
         for (key, value) in object {
-            if !matches!(key.as_str(), "messageId" | "clientMessageId") {
+            if !identity_field(item, key) {
                 map.serialize_entry(key, value).expect("JSON item field");
             }
         }
@@ -82,15 +99,18 @@ fn append_reconciled(timeline: &mut Timeline, row: Value, staged: bool) -> Resul
 }
 
 fn same_content(left: &Value, right: &Value) -> bool {
-    let ignored = |key: &str| matches!(key, "messageId" | "clientMessageId");
+    if let (Some(old), Some(new)) = (stream_identity(left), stream_identity(right))
+        && old != new
+    {
+        return false;
+    }
     match (left.as_object(), right.as_object()) {
-        (Some(left), Some(right)) => {
-            left.iter().filter(|(key, _)| !ignored(key)).count()
-                == right.iter().filter(|(key, _)| !ignored(key)).count()
-                && left
+        (Some(old), Some(new)) => {
+            old.keys().filter(|key| !identity_field(left, key)).count()
+                == new.keys().filter(|key| !identity_field(right, key)).count()
+                && old
                     .iter()
-                    .filter(|(key, _)| !ignored(key))
-                    .all(|(key, value)| right.get(key) == Some(value))
+                    .all(|(key, value)| identity_field(left, key) || new.get(key) == Some(value))
         }
         _ => left == right,
     }
@@ -208,8 +228,8 @@ impl Timeline {
                     }
                 }
             }
-            let matched =
-                redaction.or_else(|| (resolved.len() == 1).then(|| *resolved.iter().next().unwrap()));
+            let matched = redaction
+                .or_else(|| (resolved.len() == 1).then(|| *resolved.iter().next().unwrap()));
             if !allow_removal
                 && matched.is_some_and(|index| previous_index.is_some_and(|old| index <= old))
             {
@@ -241,6 +261,9 @@ impl Timeline {
                         if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
                             restore[key] = value.clone();
                         }
+                    }
+                    if let Some(metadata) = stream_identity(item) {
+                        restore["streamIdentity"] = metadata.clone();
                     }
                     for key in ["messageId", "clientMessageId", "images", "attachments"] {
                         if let Some(value) = row["item"].get(key).filter(|value| !value.is_null()) {
@@ -307,6 +330,11 @@ impl Timeline {
                         row[key] = value.clone();
                     }
                 }
+                if let Some(metadata) = restore.get("streamIdentity")
+                    && row["item"].get("metadata").is_none()
+                {
+                    row["item"]["metadata"] = metadata.clone();
+                }
                 for (key, value) in restore["item"].as_object().unwrap() {
                     row["item"][key] = value.clone();
                 }
@@ -354,6 +382,33 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_restart_retains_checkpoint_for_ambiguous_or_conflicting_replay() -> Result<()> {
+        let mut previous = Timeline::new();
+        previous.append(
+            json!({"type":"reasoning","text":"same","metadata":{"ompStreamMessageId":"live"}}),
+            &json!({"turnId":"turn"}),
+        );
+        for candidate in [
+            json!({"type":"reasoning","text":"same","metadata":{"ompStreamMessageId":"other"}}),
+            json!({"type":"reasoning","text":"same","metadata":{"extra":"other"}}),
+            json!({"type":"reasoning","text":"sam"}),
+        ] {
+            let mut replay = Timeline::new();
+            replay.append(candidate, &json!({}));
+            assert!(!replay.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        }
+        let mut replay = Timeline::new();
+        for turn in ["one", "two"] {
+            replay.append(
+                json!({"type":"reasoning","text":"same"}),
+                &json!({"turnId":turn}),
+            );
+        }
+        assert!(!replay.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        Ok(())
+    }
 
     #[test]
     fn native_revision_requires_exact_match_and_is_invalidated_by_every_writer() {

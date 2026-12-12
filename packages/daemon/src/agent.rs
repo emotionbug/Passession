@@ -107,7 +107,8 @@ fn clear_runtime_controls(snapshot: &mut Value) -> bool {
     let fields = object(snapshot);
     let ui = fields.remove(crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY);
     let tasks = fields.remove("liveProviderTasks");
-    ui.is_some() || tasks.is_some()
+    let queue = fields.remove("queuedMessages");
+    ui.is_some() || tasks.is_some() || queue.is_some()
 }
 
 fn object(value: &mut Value) -> &mut serde_json::Map<String, Value> {
@@ -146,6 +147,27 @@ fn is_busy(snapshot: &Value) -> bool {
         text(snapshot, "lifecycle").or_else(|| text(snapshot, "status")),
         Some("running" | "initializing")
     )
+}
+fn close_interrupted_record(record: &mut Value) -> bool {
+    if !matches!(text(record, "lastStatus"), Some("running" | "initializing")) {
+        return false;
+    }
+    record["lastStatus"] = json!("closed");
+    record["lastTurnOutcome"] = json!("turn_canceled");
+    true
+}
+/// A failed startup write leaves the original record in storage. Never present
+/// its previous owner as live, but keep contended live snapshots observational.
+fn reconcile_stored_owner(snapshot: &mut Value) {
+    if snapshot["snapshotAvailability"].is_null()
+        && is_busy(snapshot)
+        && close_interrupted_record(snapshot)
+    {
+        snapshot["status"] = json!("closed");
+        snapshot["lifecycle"] = json!("closed");
+        snapshot["lastError"] =
+            json!("Could not save the interrupted turn as closed after restart.");
+    }
 }
 fn with_cwd(mut handle: Value, cwd: &Value) -> Value {
     if handle.is_object() {
@@ -341,15 +363,8 @@ impl AgentManager {
         use futures_util::StreamExt;
         let mut changed = Vec::new();
         for mut record in self.storage()?.list().await? {
-            let interrupted = matches!(
-                text(&record, "lastStatus"),
-                Some("running" | "initializing")
-            );
+            let interrupted = close_interrupted_record(&mut record);
             let transient = object(&mut record).remove("snapshotAvailability").is_some();
-            if interrupted {
-                record["lastStatus"] = json!("closed");
-                record["lastTurnOutcome"] = json!("turn_canceled");
-            }
             if interrupted || transient {
                 // Recovery is not new user activity. Keep timestamps, attention,
                 // provider identity and history intact while discarding view-only state.
@@ -458,11 +473,11 @@ impl AgentManager {
         if let Some(cell) = cell {
             return Ok(Some(cell.data.lock().await.snapshot.clone()));
         }
-        Ok(self
-            .storage()?
-            .get(id)
-            .await?
-            .map(|record| self.stored_snapshot(record)))
+        Ok(self.storage()?.get(id).await?.map(|record| {
+            let mut snapshot = self.stored_snapshot(record);
+            reconcile_stored_owner(&mut snapshot);
+            snapshot
+        }))
     }
 
     pub(crate) async fn upload_owner_exists(&self, id: &str) -> Result<bool> {
@@ -505,6 +520,7 @@ impl AgentManager {
             if unavailable {
                 snapshot["snapshotAvailability"] = json!("last_persisted");
             }
+            reconcile_stored_owner(&mut snapshot);
             self.overlay_preparation(&mut snapshot, false);
             snapshot
         }))
@@ -577,6 +593,7 @@ impl AgentManager {
             .values_mut()
             .filter(|snapshot| snapshot["_live"] == false)
         {
+            reconcile_stored_owner(snapshot);
             self.overlay_preparation(snapshot, false);
         }
         Ok(all.into_values().collect())
@@ -1244,6 +1261,8 @@ mod tests {
             let row = snapshot_payload(&snapshots[0]);
             assert_eq!(row["id"], id);
             assert_eq!(row["snapshotAvailability"], "last_persisted");
+            assert_eq!(row["status"], "running");
+            assert!(row["lastError"].is_null());
             Ok(row)
         };
         assert_eq!(
@@ -1462,7 +1481,7 @@ mod tests {
         for (id, cwd) in [("blocked", "/blocked"), ("healthy", "/healthy")] {
             store
                 .upsert(json!({
-                    "id":id,"provider":"mock","cwd":cwd,"lastStatus":"running",
+                    "id":id,"provider":"mock","cwd":cwd,"lastStatus":"running","workspaceId":"project",
                     "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
                 }))
                 .await?;
@@ -1480,6 +1499,31 @@ mod tests {
             store.get("blocked").await?.unwrap()["lastStatus"],
             "running"
         );
+        let manager = &app.agents;
+        for snapshot in [
+            manager.agent_snapshot("blocked").await?.unwrap(),
+            manager.observe_agent_snapshot("blocked").await?.unwrap(),
+            manager.directory_parent_snapshot("blocked").await?.unwrap(),
+        ] {
+            assert!(!is_busy(&snapshot));
+            assert_eq!(snapshot["lastTurnOutcome"], "turn_canceled");
+            let payload = snapshot_payload(&snapshot);
+            assert_eq!(payload["status"], "closed");
+            assert!(payload["lastError"].is_string());
+        }
+        for directory in [
+            manager.list_snapshots().await?,
+            manager.list_workspace_snapshots("project").await?,
+        ] {
+            assert_eq!(directory.len(), 2);
+            for snapshot in directory {
+                assert_eq!(snapshot["status"], "closed");
+                assert_eq!(
+                    snapshot["lastError"].is_string(),
+                    snapshot["id"] == "blocked"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -287,10 +287,6 @@ impl Conn {
                 },
             );
         }
-        if let Err(error) = self.send(message).await {
-            self.pending.borrow_mut().remove(&id);
-            return Err(error);
-        }
         let started = Instant::now();
         let deadline = async {
             match timeout {
@@ -306,6 +302,16 @@ impl Conn {
                 None => std::future::pending::<()>().await,
             }
         };
+        tokio::pin!(cancelled, deadline);
+        let sent = tokio::select! { biased;
+            _ = &mut cancelled => Err(cancelled_before_submission()),
+            _ = &mut deadline => Err(CoreError::new("DAEMON_REQUEST_TIMEOUT", "Daemon request timed out before submission", false)),
+            result = self.send(message) => result,
+        };
+        if let Err(error) = sent {
+            self.pending.borrow_mut().remove(&id);
+            return Err(error);
+        }
         let result = tokio::select! { biased;
             result = receiver => result.unwrap_or_else(|_| Err(CoreError::new(
                 "DAEMON_CONNECTION_LOST",
@@ -605,12 +611,27 @@ fn deadline_left(
     }
 }
 
+fn cancelled_before_submission() -> CoreError {
+    CoreError::new(
+        "DAEMON_REQUEST_CANCELLED",
+        "Daemon request cancelled before submission",
+        false,
+    )
+}
+
 /// Waits for the host's admitted connection the way Flutter `sendWhenConnected` does.
 async fn admitted(
     core: &Rc<Core>,
     host: &Rc<Host>,
+    generation: u64,
     cancel: &CancellationToken,
 ) -> Result<Rc<Conn>, CoreError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_before_submission());
+    }
+    if generation != host.generation() {
+        return Err(not_connected());
+    }
     if let Some(conn) = host.conn() {
         return Ok(conn);
     }
@@ -618,15 +639,19 @@ async fn admitted(
         return Err(not_connected());
     }
     let wait = hosts::connect(core, host);
-    tokio::select! { biased;
-        _ = cancel.cancelled() => Err(CoreError::new("DAEMON_REQUEST_CANCELLED", "Daemon request cancelled before submission", false)),
+    let conn = tokio::select! { biased;
+        _ = cancel.cancelled() => Err(cancelled_before_submission()),
         _ = tokio::time::sleep(ADMISSION_TIMEOUT) => Err(CoreError::new("DAEMON_REQUEST_TIMEOUT", "Timed out waiting for connection to send message", false)),
         result = wait => result.map_err(|error| CoreError::new(
             "DAEMON_CONNECTION_LOST",
             format!("Connection lost before message could be sent: {}", error.message),
             false,
         )),
+    }?;
+    if conn.closed.get() {
+        return Err(not_connected());
     }
+    Ok(conn)
 }
 
 pub(crate) fn gui_request(
@@ -683,6 +708,7 @@ pub(crate) fn gui_request(
         response_type
     };
     message["requestId"] = Value::String(request_id.clone());
+    let generation = host.generation();
     let token = CancellationToken::new();
     core.requests
         .borrow_mut()
@@ -691,7 +717,7 @@ pub(crate) fn gui_request(
     tokio::task::spawn_local(async move {
         let started = Instant::now();
         let result = async {
-            let conn = admitted(&core, &host, &token).await?;
+            let conn = admitted(&core, &host, generation, &token).await?;
             let left = deadline_left(started, timeout)?;
             conn.request(message, &response_type, left, Some(&token), None)
                 .await
@@ -717,6 +743,7 @@ pub(crate) fn gui_operation(
         );
         return;
     };
+    let generation = host.generation();
     let token = CancellationToken::new();
     core.requests
         .borrow_mut()
@@ -724,7 +751,8 @@ pub(crate) fn gui_operation(
     let core = core.clone();
     tokio::task::spawn_local(async move {
         let result = async {
-            let conn = admitted(&core, &host, &token).await?;
+            let conn = admitted(&core, &host, generation, &token).await?;
+            let disconnected = conn.client.cancellation();
             let future = run(conn.client.clone());
             // Dropping the future on cancellation releases what it owns (owned subscriptions).
             tokio::select! { biased;
@@ -734,6 +762,11 @@ pub(crate) fn gui_operation(
                     true,
                 )),
                 result = future => result.map_err(|error| CoreError::from_anyhow(&error)),
+                _ = disconnected.cancelled() => Err(CoreError::new(
+                    "DAEMON_CONNECTION_LOST",
+                    "Connection lost; operation outcome is unknown",
+                    true,
+                )),
             }
         }
         .await;
@@ -821,10 +854,12 @@ pub(crate) fn cancel(core: &Rc<Core>, request_id: &str) {
 // ---------------------------------------------------------------------------------------------
 // Observations
 
-pub(crate) struct Internal {
-    /// Refresh attempt that installed it (Flutter `_observationLifecycle` epoch).
-    pub epoch: u64,
-    first: Option<oneshot::Sender<Result<Value, CoreError>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// Each directory hydration installs its own feeds before reading baselines.
+    Directory,
+    GuiPending,
+    GuiLive,
 }
 
 pub(crate) struct Observation {
@@ -838,8 +873,7 @@ pub(crate) struct Observation {
     pub subscription_id: Option<String>,
     terminal_slot: Option<u8>,
     starting: bool,
-    has_snapshot: bool,
-    pub internal: Option<Internal>,
+    owner: Owner,
 }
 
 impl Observation {
@@ -855,7 +889,7 @@ impl Observation {
         host_key: u64,
         mut message: Value,
         response_type: String,
-        internal: Option<Internal>,
+        owner: Owner,
     ) -> Self {
         let request_type = message["type"].as_str().unwrap_or_default().to_owned();
         if let Some(map) = message.as_object_mut() {
@@ -871,8 +905,7 @@ impl Observation {
             subscription_id: None,
             terminal_slot: None,
             starting: false,
-            has_snapshot: false,
-            internal,
+            owner,
         }
     }
 }
@@ -925,22 +958,20 @@ pub(crate) fn gui_observe(
     } else {
         response_type
     };
+    if !host.reconnect_enabled() || core.closing.get() {
+        core.respond(&host_id, &request_id, Err(not_connected()));
+        return;
+    }
     core.observations.borrow_mut().insert(
         request_id.clone(),
-        Observation::new(host.key, message, response_type, None),
+        Observation::new(host.key, message, response_type, Owner::GuiPending),
     );
-    let core = core.clone();
-    tokio::task::spawn_local(async move {
-        if host.conn().is_none()
-            && let Err(error) = hosts::connect(&core, &host).await
-        {
-            if core.observations.borrow_mut().remove(&request_id).is_some() {
-                core.respond(&host.server_id(), &request_id, Err(error));
-            }
-            return;
-        }
-        start_observation(&core, &request_id, false).await;
-    });
+    if let Some(conn) = host.conn() {
+        start_gui_observation(core, &host, &conn, request_id);
+    } else {
+        // Admission will start it once; a failed attempt settles the pending owner.
+        hosts::start_attempt(core, &host);
+    }
 }
 
 /// An observation owned by directory synchronization; resolves with the first snapshot.
@@ -949,31 +980,19 @@ pub(crate) async fn observe_internal(
     host: &Rc<Host>,
     message: Value,
     response_type: &str,
-    epoch: u64,
 ) -> Result<(RequestId, Value), CoreError> {
+    let conn = host.conn().ok_or_else(not_connected)?;
     let id = ids::new_id();
-    let (first, receiver) = oneshot::channel();
     core.observations.borrow_mut().insert(
         id.clone(),
-        Observation::new(
-            host.key,
-            message,
-            response_type.to_owned(),
-            Some(Internal {
-                epoch,
-                first: Some(first),
-            }),
-        ),
+        Observation::new(host.key, message, response_type.to_owned(), Owner::Directory),
     );
-    start_observation(core, &id, false).await;
-    match receiver.await {
-        Ok(Ok(snapshot)) => Ok((id, snapshot)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(CoreError::new(
-            "DAEMON_CONNECTION_LOST",
-            "Subscription released",
-            true,
-        )),
+    match subscribe(core, host, &conn, &id).await {
+        Ok(snapshot) => Ok((id, snapshot)),
+        Err(error) => {
+            core.observations.borrow_mut().remove(&id);
+            Err(error)
+        }
     }
 }
 
@@ -1006,43 +1025,81 @@ fn legacy_subagents(core: &Core, host_key: u64) -> Vec<Value> {
     children
 }
 
-/// Flutter `_startObservation`; `restored` after a reconnect.
-pub(crate) async fn start_observation(core: &Rc<Core>, id: &str, restored: bool) {
-    let (host_key, request_type, response_type, mut fields) = {
-        let mut observations = core.observations.borrow_mut();
-        let Some(observation) = observations.get_mut(id) else {
-            return;
-        };
-        if observation.starting || observation.subscription_id.is_some() {
+fn start_gui_observation(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, id: RequestId) {
+    let core = core.clone();
+    let host = host.clone();
+    let conn = conn.clone();
+    tokio::task::spawn_local(async move {
+        if conn.closed.get() {
             return;
         }
-        observation.starting = true;
+        {
+            let mut observations = core.observations.borrow_mut();
+            let Some(observation) = observations.get_mut(&id) else {
+                return;
+            };
+            if observation.host_key != host.key
+                || observation.starting
+                || observation.subscription_id.is_some()
+            {
+                return;
+            }
+            observation.starting = true;
+        }
+        let outcome = subscribe(&core, &host, &conn, &id).await;
+        if conn.closed.get() {
+            // Loss already settled the first request or retained its owner for replay.
+            return;
+        }
+        let first = {
+            let mut observations = core.observations.borrow_mut();
+            let Some(observation) = observations.get_mut(&id) else {
+                return;
+            };
+            observation.starting = false;
+            let first = observation.owner == Owner::GuiPending;
+            if first {
+                if outcome.is_ok() {
+                    observation.owner = Owner::GuiLive;
+                } else {
+                    observations.remove(&id);
+                }
+            }
+            first
+        };
+        let host_id = host.server_id();
+        if first {
+            core.respond(&host_id, &id, outcome);
+        } else {
+            match outcome {
+                Ok(mut snapshot) => {
+                    snapshot["observationId"] = id.into();
+                    core.host_event(&host_id, json!({"type":"subscription.restored","payload":snapshot}));
+                }
+                Err(error) => core.host_event(
+                    &host_id,
+                    json!({"type":"subscription.error","payload":{"error":error.message,"code":error.code,"observationId":id}}),
+                ),
+            }
+        }
+    });
+}
+
+async fn subscribe(
+    core: &Rc<Core>,
+    host: &Rc<Host>,
+    conn: &Rc<Conn>,
+    id: &str,
+) -> Result<Value, CoreError> {
+    let host_key = host.key;
+    let (request_type, response_type, mut fields) = {
+        let observations = core.observations.borrow();
+        let observation = observations.get(id).expect("registered observation");
         (
-            observation.host_key,
             observation.request_type.clone(),
             observation.response_type.clone(),
             observation.fields.clone(),
         )
-    };
-    let Some(host) = core.host_by_key(host_key) else {
-        return;
-    };
-    let Some(conn) = host.conn() else {
-        let mut observations = core.observations.borrow_mut();
-        let internal_first = observations
-            .get(id)
-            .is_some_and(|o| o.internal.is_some() && !o.has_snapshot);
-        if internal_first {
-            // A directory refresh fails now; GUI observations start on the next admission.
-            if let Some(mut internal) = observations.remove(id).and_then(|o| o.internal)
-                && let Some(first) = internal.first.take()
-            {
-                let _ = first.send(Err(not_connected()));
-            }
-        } else if let Some(observation) = observations.get_mut(id) {
-            observation.starting = false;
-        }
-        return;
     };
     let legacy = !conn.supports("ownedSubscriptions");
     let local_id = format!("legacy:{}", ids::new_id());
@@ -1145,159 +1202,71 @@ pub(crate) async fn start_observation(core: &Rc<Core>, id: &str, restored: bool)
         )
         .await
     };
-    if host.conn_generation() != Some(conn.generation) {
-        // Lost meanwhile; the reconnect restores it.
-        return;
+    let mut snapshot = result?;
+    if let Some(error) = response_error(&snapshot, &request_type) {
+        return Err(error);
     }
-    let outcome = match result {
-        Ok(body) => match response_error(&body, &request_type) {
-            Some(error) => Err(error),
-            None => Ok(body),
-        },
-        Err(error) => Err(error),
-    };
-    settle_start(core, &host, id, restored, outcome);
+    if conn.closed.get() {
+        return Err(not_connected());
+    }
+    let observations = core.observations.borrow();
+    let observation = observations.get(id).ok_or_else(|| {
+        CoreError::new("DAEMON_REQUEST_CANCELLED", "Subscription released", false)
+    })?;
+    let subscription = observation
+        .subscription_id
+        .as_ref()
+        .ok_or_else(|| invalid_response("Host omitted subscription identity"))?;
+    snapshot["subscriptionId"] = subscription.clone().into();
+    Ok(snapshot)
 }
 
-fn settle_start(
-    core: &Rc<Core>,
-    host: &Rc<Host>,
-    id: &str,
-    restored: bool,
-    outcome: Result<Value, CoreError>,
-) {
-    enum Next {
-        Respond(Result<Value, CoreError>),
-        Restored(Value),
-        RestoreFailed(CoreError),
-        Internal(
-            oneshot::Sender<Result<Value, CoreError>>,
-            Result<Value, CoreError>,
-        ),
-        InternalRestored(u64),
-        InternalFailed(CoreError),
-        Nothing,
-    }
-    let next = {
-        let mut observations = core.observations.borrow_mut();
-        let Some(observation) = observations.get_mut(id) else {
-            return;
-        };
-        observation.starting = false;
-        let outcome = match outcome {
-            Ok(body) => match &observation.subscription_id {
-                Some(subscription) => {
-                    let mut snapshot = body;
-                    snapshot["subscriptionId"] = subscription.clone().into();
-                    Ok(snapshot)
-                }
-                None => Err(invalid_response("Host omitted subscription identity")),
-            },
-            Err(error) => Err(error),
-        };
-        let first = !observation.has_snapshot;
-        match (outcome, first) {
-            (Ok(snapshot), true) => {
-                observation.has_snapshot = true;
-                match observation.internal.as_mut() {
-                    Some(internal) => match internal.first.take() {
-                        Some(sender) => Next::Internal(sender, Ok(snapshot)),
-                        None => Next::Nothing,
-                    },
-                    None => Next::Respond(Ok(snapshot)),
-                }
-            }
-            (Ok(mut snapshot), false) => match &observation.internal {
-                Some(internal) if restored => Next::InternalRestored(internal.epoch),
-                Some(_) => Next::Nothing,
-                None => {
-                    snapshot["observationId"] = id.into();
-                    Next::Restored(snapshot)
-                }
-            },
-            (Err(error), true) => {
-                let removed = observations.remove(id).expect("observation present");
-                match removed.internal {
-                    Some(mut internal) => match internal.first.take() {
-                        Some(sender) => Next::Internal(sender, Err(error)),
-                        None => Next::Nothing,
-                    },
-                    None => Next::Respond(Err(error)),
-                }
-            }
-            (Err(error), false) => match observation.internal {
-                Some(_) => Next::InternalFailed(error),
-                None => Next::RestoreFailed(error),
-            },
-        }
-    };
-    let host_id = host.server_id();
-    match next {
-        Next::Respond(result) => core.respond(&host_id, id, result),
-        Next::Restored(snapshot) => core.host_event(
-            &host_id,
-            json!({"type":"subscription.restored","payload":snapshot}),
-        ),
-        Next::RestoreFailed(error) => core.host_event(
-            &host_id,
-            json!({"type":"subscription.error","payload":{"error":error.message,"code":error.code,"observationId":id}}),
-        ),
-        Next::Internal(sender, result) => {
-            let _ = sender.send(result);
-        }
-        Next::InternalRestored(epoch) => directory::observation_restored(core, host, epoch),
-        Next::InternalFailed(error) => directory::observation_failed(core, host, error),
-        Next::Nothing => {}
-    }
-}
-
-/// Restores every observation of a newly admitted connection.
+/// Only GUI observations replay. A directory feed without a fresh baseline has a gap.
 pub(crate) fn restore_observations(core: &Rc<Core>, host: &Rc<Host>) {
+    let Some(conn) = host.conn() else {
+        return;
+    };
     let mut ids: Vec<RequestId> = core
         .observations
         .borrow()
         .iter()
-        .filter(|(_, o)| o.host_key == host.key)
+        .filter(|(_, o)| {
+            o.host_key == host.key
+                && o.owner != Owner::Directory
+                && o.subscription_id.is_none()
+                && !o.starting
+        })
         .map(|(id, _)| id.clone())
         .collect();
     ids.sort();
     for id in ids {
-        let core = core.clone();
-        tokio::task::spawn_local(async move { start_observation(&core, &id, true).await });
+        start_gui_observation(core, host, &conn, id);
     }
 }
 
 /// Connection loss: subscription ids die with the connection; a first snapshot still owed fails.
 pub(crate) fn observations_lost(core: &Rc<Core>, host: &Rc<Host>, error: &CoreError) {
     let mut failed = Vec::new();
-    {
-        let mut observations = core.observations.borrow_mut();
-        let ids: Vec<RequestId> = observations
-            .iter()
-            .filter(|(_, o)| o.host_key == host.key)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            let observation = observations.get_mut(&id).expect("listed");
-            observation.subscription_id = None;
-            observation.terminal_slot = None;
-            observation.starting = false;
-            if !observation.has_snapshot {
-                let removed = observations.remove(&id).expect("listed");
-                failed.push((id, removed));
+    core.observations.borrow_mut().retain(|id, observation| {
+        if observation.host_key != host.key {
+            return true;
+        }
+        match observation.owner {
+            Owner::Directory => false,
+            Owner::GuiPending => {
+                failed.push(id.clone());
+                false
+            }
+            Owner::GuiLive => {
+                observation.subscription_id = None;
+                observation.terminal_slot = None;
+                observation.starting = false;
+                true
             }
         }
-    }
-    let host_id = host.server_id();
-    for (id, observation) in failed {
-        match observation.internal {
-            Some(mut internal) => {
-                if let Some(first) = internal.first.take() {
-                    let _ = first.send(Err(error.clone()));
-                }
-            }
-            None => core.respond(&host_id, &id, Err(error.clone())),
-        }
+    });
+    for id in failed {
+        core.respond(&host.server_id(), &id, Err(error.clone()));
     }
 }
 
@@ -1307,7 +1276,7 @@ pub(crate) fn release_internal(core: &Rc<Core>, host: &Rc<Host>) {
         .observations
         .borrow()
         .iter()
-        .filter(|(_, o)| o.host_key == host.key && o.internal.is_some())
+        .filter(|(_, o)| o.host_key == host.key && o.owner == Owner::Directory)
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -1338,7 +1307,7 @@ pub(crate) fn release_observation(core: &Rc<Core>, id: &str) {
     let Some(host) = core.host_by_key(observation.host_key) else {
         return;
     };
-    if !observation.has_snapshot && observation.internal.is_none() {
+    if observation.owner == Owner::GuiPending {
         core.respond(
             &host.server_id(),
             id,

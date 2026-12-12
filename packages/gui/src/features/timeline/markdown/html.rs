@@ -69,6 +69,7 @@ pub fn normalize_markdown_html(source: &str) -> String {
         return source.to_owned();
     }
     let protected = protected_ranges(source);
+    let mut ranges = protected.iter().copied().peekable();
     let mut links: Vec<Option<String>> = Vec::new();
     let mut previous_tag: Option<(String, usize)> = None;
     let mut result = String::with_capacity(source.len());
@@ -77,10 +78,12 @@ pub fn normalize_markdown_html(source: &str) -> String {
         if found.start() < cursor {
             continue;
         }
-        if protected
-            .iter()
-            .any(|&(s, e)| found.start() >= s && found.start() < e)
-        {
+        // Both streams advance in source order. Even nested protected
+        // ranges are visited at most once across all HTML tags.
+        while ranges.peek().is_some_and(|&(_, end)| end <= found.start()) {
+            ranges.next();
+        }
+        if ranges.peek().is_some_and(|&(start, _)| start <= found.start()) {
             continue;
         }
         result.push_str(&source[cursor..found.start()]);
@@ -382,7 +385,7 @@ pub fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail[1..].find(';').map(|i| i + 1).filter(|&i| i <= 33) else {
+        let Some(semi) = tail.bytes().take(34).position(|byte| byte == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -461,6 +464,15 @@ fn named_entity(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_html_skips_only_commonmark_protected_ranges() {
+        let source = "`<b>literal</b>` <i>한글</i> [see](<path>) <b>after</b>\n\n";
+        let expected = "`<b>literal</b>` *한글* [see](<path>) **after**\n\n";
+        assert_eq!(normalize_markdown_html(&source.repeat(128)), expected.repeat(128));
+        let broken = "&한".repeat(256);
+        assert_eq!(decode_entities(&format!("{broken}&amp;")), format!("{broken}&"));
+    }
 
     #[test]
     fn preserves_parser_owned_code_and_destinations() {

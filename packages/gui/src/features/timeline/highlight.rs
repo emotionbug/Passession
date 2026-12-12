@@ -22,6 +22,13 @@ pub type Colored = Rc<Vec<(std::ops::Range<usize>, Option<Vec4>)>>;
 
 type RawColored = Vec<(std::ops::Range<usize>, Option<Vec4>)>;
 const PENDING_FENCES: usize = 16;
+// Native results arrive in submission order from one worker. Web jobs are
+// scheduled independently, so only one can own the next untagged result.
+const IN_FLIGHT: usize = if cfg!(target_arch = "wasm32") {
+    1
+} else {
+    PENDING_FENCES
+};
 
 #[derive(Default)]
 struct FenceSlot {
@@ -93,7 +100,7 @@ struct FenceWorker {
     #[cfg(not(target_arch = "wasm32"))]
     sender: Option<SyncSender<FenceWork>>,
     receiver: ToUIReceiver<Option<RawColored>>,
-    active: Option<(Weak<RefCell<FenceSlot>>, u64)>,
+    active: VecDeque<(Weak<RefCell<FenceSlot>>, u64)>,
     pending: VecDeque<QueuedFence>,
     /// Owners of blocks turned away by a full queue, repainted to retry once it drains.
     deferred: Vec<DrawListId>,
@@ -105,7 +112,7 @@ impl FenceWorker {
         #[cfg(not(target_arch = "wasm32"))]
         let sender = {
             let done = receiver.sender();
-            let (sender, work) = sync_channel::<FenceWork>(1);
+            let (sender, work) = sync_channel::<FenceWork>(IN_FLIGHT);
             let spawned = std::thread::Builder::new()
                 .name("paseo-chat-highlight".into())
                 .spawn(move || {
@@ -122,7 +129,7 @@ impl FenceWorker {
             #[cfg(not(target_arch = "wasm32"))]
             sender,
             receiver,
-            active: None,
+            active: VecDeque::new(),
             pending: VecDeque::new(),
             deferred: Vec::new(),
         }
@@ -150,12 +157,26 @@ impl FenceWorker {
         }
     }
 
+    fn complete(&mut self, result: Option<RawColored>) -> Option<DrawListId> {
+        // Even a recycled row consumes its place in the worker's FIFO.
+        let (slot, key) = self.active.pop_front()?;
+        slot.upgrade()?.borrow_mut().complete(key, result)
+    }
+
     /// `settled` receives owners of blocks completed as plain text without a parse.
     fn dispatch(&mut self, mut settled: impl FnMut(DrawListId)) {
-        if self.active.is_some() {
-            return;
-        }
-        while let Some(job) = self.pending.pop_front() {
+        // Pipeline independent fences without a frame round trip between
+        // parses. A streaming fence still has just one replaceable successor.
+        while self.active.len() < IN_FLIGHT {
+            let Some(index) = self.pending.iter().position(|job| {
+                !self
+                    .active
+                    .iter()
+                    .any(|(slot, _)| Weak::ptr_eq(slot, &job.slot))
+            }) else {
+                break;
+            };
+            let job = self.pending.remove(index).unwrap();
             let Some(slot) = job.slot.upgrade() else {
                 continue;
             };
@@ -164,8 +185,8 @@ impl FenceWorker {
             }
             let key = job.work.key;
             if self.submit(job.work) {
-                self.active = Some((job.slot, key));
-                break;
+                self.active.push_back((job.slot, key));
+                continue;
             }
             // Match existing unsupported/parser-failure rendering: exact plain
             // text, without repeatedly scheduling a failed worker.
@@ -181,7 +202,7 @@ thread_local! {
     static FENCE_WORKER: RefCell<Option<FenceWorker>> = const { RefCell::new(None) };
 }
 
-/// Collects the single active parse and starts the newest queued snapshot.
+/// Collects completed parses and starts the newest waiting snapshots.
 /// Each current result repaints only the draw list that drew its block, including
 /// settled rows; results for replaced revisions or dropped blocks repaint nothing.
 pub fn poll(cx: &mut Cx) {
@@ -193,13 +214,7 @@ pub fn poll(cx: &mut Cx) {
         let mut received = false;
         while let Ok(result) = worker.receiver.try_recv() {
             received = true;
-            let Some((slot, key)) = worker.active.take() else {
-                continue;
-            };
-            let owner = slot
-                .upgrade()
-                .and_then(|slot| slot.borrow_mut().complete(key, result));
-            if let Some(owner) = owner {
+            if let Some(owner) = worker.complete(result) {
                 cx.redraw_list(owner);
             }
         }
@@ -309,7 +324,7 @@ fn request_colors(
             .pending
             .iter()
             .position(|job| Weak::ptr_eq(&job.slot, &slot));
-        if queued.is_none() && worker.pending.len() >= PENDING_FENCES {
+        if queued.is_none() && worker.active.len() + worker.pending.len() > PENDING_FENCES {
             // Retried when the next result frees the queue.
             if let Some(owner) = owner
                 && !worker.deferred.contains(&owner)
@@ -442,6 +457,36 @@ mod tests {
         assert!(slot.ready);
         assert_eq!(slot.result.as_deref().unwrap(), &vec![(0..3, None)]);
         assert_eq!(slot.submitted, None);
+    }
+
+    #[test]
+    fn recycling_and_editing_earlier_fences_do_not_shift_colors_to_later_blocks() {
+        let mut worker = FenceWorker {
+            #[cfg(not(target_arch = "wasm32"))]
+            sender: None,
+            receiver: ToUIReceiver::default(),
+            active: VecDeque::new(),
+            pending: VecDeque::new(),
+            deferred: Vec::new(),
+        };
+        let removed = FenceRequest::default();
+        let edited = FenceRequest::default();
+        let last = FenceRequest::default();
+        for (key, request) in [(1, &removed), (2, &edited), (3, &last)] {
+            request.0.borrow_mut().request(key);
+            worker.active.push_back((Rc::downgrade(&request.0), key));
+        }
+        drop(removed);
+        edited.0.borrow_mut().request(4);
+        worker.complete(Some(vec![(0..120, None)]));
+        worker.complete(None);
+        assert!(edited.is_pending());
+        assert!(last.is_pending());
+        worker.complete(Some(vec![(0..3, None)]));
+        assert_eq!(
+            last.0.borrow().result.as_deref().unwrap(),
+            &vec![(0..3, None)]
+        );
     }
 
     #[test]
