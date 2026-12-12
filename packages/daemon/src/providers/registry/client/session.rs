@@ -41,6 +41,9 @@ impl AgentSession for Session {
     fn pending_permissions(&self) -> Vec<Value> {
         self.inner.pending_permissions()
     }
+    fn independent_permission_ids(&self) -> Vec<String> {
+        self.inner.independent_permission_ids()
+    }
     fn provider_tasks(&self) -> Vec<Value> {
         self.inner.provider_tasks()
     }

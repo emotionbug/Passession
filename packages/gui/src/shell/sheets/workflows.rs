@@ -1,7 +1,7 @@
 //! Workspace-scoped workflow templates and daemon-owned run checkpoints.
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use paseo_gui_core::{CoreError, CoreState};
 use paseo_protocol::workflows::{
     FEATURE, MAX_MODEL_BYTES, MAX_NAME_BYTES, MAX_PROMPT_BYTES, MAX_PROVIDER_BYTES, MAX_STEPS,
     MAX_WORKFLOWS, Workflow, WorkflowAction as Action, WorkflowDefinition, WorkflowPhase as Phase,
@@ -10,42 +10,23 @@ use paseo_protocol::workflows::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::{PanelTarget, TabPlacement, UiContext, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ShellRegion, commands, hosts, overlays, response_message};
+use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, paint::rect, tr, tr_args};
+use crate::shell::{PaseoShell, ShellRegion, overlays, response_message};
 
 use super::{
-    ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, hint, row, row_leading, separator,
+    ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, hint, separator,
 };
 use crate::shell::ui::Ui;
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
-    let host = hosts::host(&ui.state, &target.server_id);
-    let error = if target.workspace_id.is_empty() {
-        Some("workflows.notLinked")
-    } else if !host.is_some_and(|host| host.connected()) {
-        Some("workflows.offline")
-    } else if !host.is_some_and(|host| host.supports(FEATURE)) {
-        Some("workflows.updateHost")
-    } else {
-        None
-    };
-    if let Some(error) = error {
-        overlays::toast(&mut shell.data.overlays, cx, tr(error), true);
+    let mut ops = SheetOps::new(ui);
+    let mut sheet = WorkflowsSheet::new(target);
+    sheet.load(&mut ops, Refresh::List);
+    if let Some(error) = sheet.error {
+        overlays::toast(&mut shell.data.overlays, cx, error, true);
         shell.invalidate_region(cx, ShellRegion::Overlays);
         return;
     }
-    let mut sheet = WorkflowsSheet {
-        target,
-        records: Vec::new(),
-        selected: None,
-        draft: None,
-        pending: false,
-        poll: None,
-        refresh: false,
-        error: None,
-    };
-    let mut ops = SheetOps::new(ui);
-    sheet.load(&mut ops, false);
     let id = shell.data.overlays.open_sheet(Box::new(sheet));
     super::apply_ops(shell, cx, ui, ops, Some(id));
 }
@@ -218,6 +199,13 @@ fn progress(run: &WorkflowRun) -> String {
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    List,
+    Detail,
+    Background,
+}
+
 struct WorkflowsSheet {
     target: PanelTarget,
     records: Vec<Workflow>,
@@ -225,11 +213,52 @@ struct WorkflowsSheet {
     draft: Option<Editor>,
     pending: bool,
     poll: Option<Timer>,
+    poll_generation: u64,
     refresh: bool,
     error: Option<String>,
 }
 
 impl WorkflowsSheet {
+    fn new(target: PanelTarget) -> Self {
+        Self {
+            target,
+            records: Vec::new(),
+            selected: None,
+            draft: None,
+            pending: false,
+            poll: None,
+            poll_generation: 0,
+            refresh: false,
+            error: None,
+        }
+    }
+
+    fn connected(&mut self, state: &CoreState) -> bool {
+        let host = super::inbox::live_host(state, &self.target.server_id);
+        self.error = match host {
+            _ if self.target.workspace_id.is_empty() => Some(tr("workflows.notLinked")),
+            None => Some(tr("workflows.offline")),
+            Some(host) if !host.supports(FEATURE) => Some(tr("workflows.updateHost")),
+            Some(host) => {
+                // The session may be in a subdirectory. Bind the editor to the
+                // directory row, and never retarget an open draft on refresh.
+                let directory = host
+                    .workspace(&self.target.workspace_id)
+                    .and_then(|workspace| workspace["workspaceDirectory"].as_str())
+                    .filter(|path| !path.is_empty());
+                if self.draft.is_some() {
+                    (directory != Some(self.target.cwd.as_str())).then(|| tr("workflows.notLinked"))
+                } else {
+                    if let Some(path) = directory {
+                        path.clone_into(&mut self.target.cwd);
+                    }
+                    None
+                }
+            }
+        };
+        self.error.is_none()
+    }
+
     fn current(&self) -> Option<&Workflow> {
         self.selected
             .as_deref()
@@ -237,6 +266,8 @@ impl WorkflowsSheet {
     }
 
     fn cancel_poll(&mut self, cx: &mut Cx) {
+        // A passive read must not lock Stop or Back, nor settle a newer mutation.
+        self.poll_generation += 1;
         if let Some(timer) = self.poll.take() {
             cx.stop_timer(timer);
         }
@@ -254,34 +285,49 @@ impl WorkflowsSheet {
         }
     }
 
-    fn load(&mut self, ops: &mut SheetOps, single: bool) {
+    fn load(&mut self, ops: &mut SheetOps, refresh: Refresh) {
+        if !self.connected(&ops.state) {
+            return;
+        }
         let mut request = json!({"type":"automation.workflow.list.request","workspaceId":self.target.workspace_id});
-        if single && let Some(record) = self.current() {
+        if refresh != Refresh::List {
+            let Some(record) = self.current() else { return };
             request["workflowId"] = json!(record.id);
             request["revision"] = json!(record.revision);
         }
+        let background;
+        let tag: &str = match refresh {
+            Refresh::List => "workflow.list",
+            Refresh::Detail => "workflow.poll",
+            Refresh::Background => {
+                background = format!("workflow.background:{}", self.poll_generation);
+                &background
+            }
+        };
         ops.request(
             &self.target.server_id,
             request,
             "automation.workflow.list.response",
-            if single {
-                "workflow.poll"
-            } else {
-                "workflow.list"
-            },
+            tag,
         );
-        self.pending = true;
-        self.error = None;
+        self.pending = refresh != Refresh::Background;
     }
 
     fn control(&mut self, ops: &mut SheetOps, action: Action) {
+        if !self.connected(&ops.state) {
+            return;
+        }
         let Some(record) = self.current() else { return };
+        let tag = if action == Action::Delete {
+            "workflow.delete"
+        } else {
+            "workflow.control"
+        };
         ops.request(&self.target.server_id, json!({
             "type":"automation.workflow.control.request", "workspaceId":self.target.workspace_id,
             "workflowId":record.id, "revision":record.revision, "action":action,
-        }), "automation.workflow.control.response", "workflow.control");
+        }), "automation.workflow.control.response", tag);
         self.pending = true;
-        self.error = None;
     }
 
     fn update(&mut self, record: Workflow) {
@@ -298,22 +344,34 @@ impl WorkflowsSheet {
         self.error = None;
         if self.draft.take().is_none() {
             self.selected = None;
-            self.load(ops, false);
+            self.load(ops, Refresh::List);
         }
     }
 
     fn show_attempt(&self, ops: &mut SheetOps, agent_id: &str) -> bool {
-        let Some(host) = hosts::host(&ops.state, &self.target.server_id) else {
+        let Some(run) = self.current().and_then(|record| record.run.as_ref()) else {
             return false;
         };
-        let Some(agent) = host
-            .agent(agent_id)
-            .filter(|agent| agent["workspaceId"] == self.target.workspace_id)
+        if !run
+            .current
+            .iter()
+            .chain(&run.completed)
+            .any(|a| a.agent_id == agent_id)
+        {
+            return false;
+        }
+        let Some(target) = super::inbox::session(&ops.state, &self.target.server_id, agent_id)
+            .filter(|target| target.workspace_id == self.target.workspace_id)
         else {
             return false;
         };
-        let target = commands::navigation_agent_target(&self.target.server_id, agent, None);
-        ops.run(move |shell, cx, ui| commands::open_tab(shell, cx, ui, target, TabPlacement::Main));
+        super::inbox::open_destination(
+            ops,
+            UiEffect::OpenTab {
+                target,
+                placement: TabPlacement::Main,
+            },
+        );
         true
     }
 }
@@ -342,19 +400,18 @@ impl Body<'_, '_, '_, '_> {
         } else {
             self.ui.p.foreground
         };
-        let (bounds, height) = row(
+        self.y += action_label(
             self.ui,
             self.cx,
-            self.x,
-            self.y,
-            self.w,
+            rect(self.x, self.y, self.w, 0.0),
             self.interactive.then_some(id),
             text,
+            Some(icon),
+            false,
             Some(color),
-        );
-        self.ui
-            .icon(self.cx, row_leading(bounds), icon, 16.0, color);
-        self.y += height;
+        )
+        .size
+        .y;
     }
 
     fn field(&mut self, scope: &mut Scope, field: &mut Field, label: &str, prompt: bool) {
@@ -581,7 +638,10 @@ impl Sheet for WorkflowsSheet {
             w,
             interactive: interactive && !self.pending,
         };
-        body.note(&self.target.cwd, false);
+        let cwd = self
+            .current()
+            .map_or(&self.target.cwd, |record| &record.cwd);
+        body.note(&format!("{} · {cwd}", self.target.server_id), false);
         if let Some(error) = &self.error {
             body.note(error, true);
         }
@@ -622,13 +682,21 @@ impl Sheet for WorkflowsSheet {
             "sheet:back" => self.back(cx, ops),
             "refresh" => {
                 self.cancel_poll(cx);
-                self.load(ops, self.selected.is_some());
+                let refresh = if self.selected.is_some() {
+                    Refresh::Detail
+                } else {
+                    Refresh::List
+                };
+                self.load(ops, refresh);
             }
             "new" | "edit" => {
                 self.cancel_poll(cx);
                 self.draft = Some(Editor::new(self.current()));
             }
             "save" => {
+                if !self.connected(&ops.state) {
+                    return SheetFlow::Stay;
+                }
                 if let Some(editor) = &mut self.draft {
                     match editor.definition() {
                         Ok(definition) => {
@@ -650,10 +718,20 @@ impl Sheet for WorkflowsSheet {
                     "retry" => ("workflows.retry", "workflows.confirmRetry"),
                     _ => ("workflows.delete", "workflows.confirmDelete"),
                 };
+                let Some(record) = self.current() else {
+                    return SheetFlow::Stay;
+                };
+                let message = format!(
+                    "{} · {}\n{}\n\n{}",
+                    self.target.server_id,
+                    record.cwd,
+                    record.definition.name,
+                    tr(warning)
+                );
                 return SheetFlow::Push(Box::new(ConfirmSheet::new(
                     ops,
                     &tr(label),
-                    &tr(warning),
+                    &message,
                     &tr(label),
                     id == "delete",
                     id,
@@ -664,8 +742,11 @@ impl Sheet for WorkflowsSheet {
                 self.control(ops, Action::Stop);
             }
             _ if id.starts_with("view:") => {
-                self.selected = Some(id[5..].to_owned());
-                self.load(ops, true);
+                let workflow_id = &id[5..];
+                if self.records.iter().any(|record| record.id == workflow_id) {
+                    self.selected = Some(workflow_id.to_owned());
+                    self.load(ops, Refresh::Detail);
+                }
             }
             _ if id.starts_with("session:") => {
                 if self.show_attempt(ops, &id[8..]) {
@@ -723,7 +804,7 @@ impl Sheet for WorkflowsSheet {
 
     fn after_event(&mut self, _cx: &mut Cx, ops: &mut SheetOps) -> SheetFlow {
         if std::mem::take(&mut self.refresh) && !self.pending && self.draft.is_none() {
-            self.load(ops, true);
+            self.load(ops, Refresh::Background);
         }
         SheetFlow::Stay
     }
@@ -735,48 +816,7 @@ impl Sheet for WorkflowsSheet {
         result: &Result<Value, CoreError>,
         _ops: &mut SheetOps,
     ) -> SheetFlow {
-        self.pending = false;
-        if let Some(error) = response_message(result) {
-            self.error = Some(error);
-            return SheetFlow::Stay;
-        }
-        let Ok(payload) = result else {
-            return SheetFlow::Stay;
-        };
-        let updated = match tag {
-            "workflow.poll" if payload["unchanged"] == true => Ok(()),
-            "workflow.list" | "workflow.poll" => serde_json::from_value::<Vec<Workflow>>(
-                payload["workflows"].clone(),
-            )
-            .map(|mut workflows| {
-                if tag == "workflow.list" {
-                    self.records = workflows;
-                } else if let Some(record) = workflows.pop() {
-                    self.update(record);
-                } else {
-                    self.records
-                        .retain(|record| self.selected.as_deref() != Some(record.id.as_str()));
-                    self.selected = None;
-                    self.error = Some(tr("workflows.missing"));
-                }
-            }),
-            "workflow.control" if payload.get("workflow") == Some(&Value::Null) => {
-                self.records
-                    .retain(|record| self.selected.as_deref() != Some(record.id.as_str()));
-                self.selected = None;
-                Ok(())
-            }
-            "workflow.control" | "workflow.save" => {
-                serde_json::from_value::<Workflow>(payload["workflow"].clone()).map(|record| {
-                    self.update(record);
-                    self.draft = None;
-                })
-            }
-            _ => return SheetFlow::Stay,
-        };
-        if let Err(error) = updated {
-            self.error = Some(error.to_string());
-        } else {
+        if self.receive(tag, result) {
             self.schedule_poll(cx);
         }
         SheetFlow::Stay
@@ -787,9 +827,175 @@ impl Sheet for WorkflowsSheet {
     }
 }
 
+impl WorkflowsSheet {
+    fn receive(&mut self, tag: &str, result: &Result<Value, CoreError>) -> bool {
+        let tag = if let Some(generation) = tag.strip_prefix("workflow.background:") {
+            if generation.parse::<u64>().ok() != Some(self.poll_generation) {
+                return false;
+            }
+            "workflow.poll"
+        } else {
+            self.pending = false;
+            tag
+        };
+        if let Some(error) = response_message(result) {
+            self.error = Some(error);
+            return false;
+        }
+        let Ok(payload) = result else { return false };
+        if let Err(error) = self.apply_reply(tag, payload) {
+            self.error = Some(error);
+            return false;
+        }
+        true
+    }
+
+    fn apply_reply(&mut self, tag: &str, payload: &Value) -> Result<(), String> {
+        let invalid = || tr("shell.commands.hostRejected");
+        let valid = |record: &Workflow| {
+            record.workspace_id == self.target.workspace_id && !record.definition.steps.is_empty()
+        };
+        let record = match tag {
+            "workflow.poll" if payload["unchanged"] == true => return Ok(()),
+            "workflow.list" | "workflow.poll" => {
+                let mut workflows: Vec<Workflow> =
+                    serde_json::from_value(payload["workflows"].clone())
+                        .map_err(|e| e.to_string())?;
+                if !workflows.iter().all(valid) {
+                    return Err(invalid());
+                }
+                if tag == "workflow.list" {
+                    self.records = workflows;
+                    return Ok(());
+                }
+                if workflows.len() > 1 {
+                    return Err(invalid());
+                }
+                workflows.pop()
+            }
+            "workflow.delete" if payload.get("workflow") == Some(&Value::Null) => None,
+            "workflow.control" | "workflow.save" => {
+                let record: Workflow = serde_json::from_value(payload["workflow"].clone())
+                    .map_err(|e| e.to_string())?;
+                if !valid(&record) {
+                    return Err(invalid());
+                }
+                Some(record)
+            }
+            _ => return Err(invalid()),
+        };
+        let Some(record) = record else {
+            self.records
+                .retain(|record| self.selected.as_deref() != Some(record.id.as_str()));
+            self.selected = None;
+            if tag == "workflow.poll" {
+                self.error = Some(tr("workflows.missing"));
+            }
+            return Ok(());
+        };
+        let expected = if tag == "workflow.save" {
+            self.draft.as_ref().map(|editor| editor.id.as_str())
+        } else {
+            self.selected.as_deref()
+        };
+        if expected != Some(record.id.as_str()) {
+            return Err(invalid());
+        }
+        self.update(record);
+        self.draft = None;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_editor_uses_published_workspace_not_session_subdirectory_and_rejects_moves() {
+        use paseo_gui_core::DirectorySnapshot;
+        use std::sync::Arc;
+        let published = |directory: Option<&str>| {
+            let mut state = CoreState::new(json!({"hosts":[{"serverId":"host","directoryKey":1,
+                "status":"connected","serverInfo":{"features":{(FEATURE):true}}}]}));
+            let rows = directory
+                .into_iter()
+                .map(|path| Arc::new(json!({"id":"workspace","workspaceDirectory":path})))
+                .collect();
+            let snapshot = DirectorySnapshot {
+                workspaces: Arc::new(rows),
+                ..Default::default()
+            };
+            state.directories = Arc::new([(1, Arc::new(snapshot))].into());
+            state
+        };
+        let target = PanelTarget::agent("host", "workspace", "/repo/src", "parent", "");
+        let mut sheet = WorkflowsSheet::new(target);
+        let state = published(Some("/repo"));
+        assert!(sheet.connected(&state));
+        assert_eq!(sheet.target.cwd, "/repo");
+        sheet.draft = Some(Editor::new(None));
+        assert!(sheet.connected(&state));
+        assert!(!sheet.connected(&published(Some("/moved"))));
+        assert!(!sheet.connected(&published(None)));
+        assert_eq!(sheet.target.cwd, "/repo");
+        assert!(sheet.connected(&state));
+    }
+
+    #[test]
+    fn cancelled_poll_cannot_settle_stop_or_replace_another_selection() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let target = PanelTarget::agent("host", "workspace", "/repo", "parent", "");
+        let mut sheet = WorkflowsSheet::new(target);
+        let tag = format!("workflow.background:{}", sheet.poll_generation);
+        sheet.selected = Some("running".into());
+        sheet.cancel_poll(&mut cx);
+        sheet.pending = true;
+        assert!(!sheet.receive(&tag, &Ok(json!({"error":"late read failure"}))));
+        assert!(sheet.pending);
+        assert!(sheet.error.is_none());
+        sheet.pending = false;
+        sheet.selected = Some("other".into());
+        assert!(!sheet.receive(&tag, &Ok(json!({"workflows":[]}))));
+        assert_eq!(sheet.selected.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn workflow_replies_must_match_the_workspace_and_the_edited_template() {
+        let target = PanelTarget::agent("host", "workspace", "/repo", "parent", "");
+        let mut sheet = WorkflowsSheet::new(target);
+        let editor = Editor::new(None);
+        let mut record = json!({"id":editor.id, "workspaceId":"other","cwd":"/repo",
+            "revision":1,"definition":{"name":"Check","steps":editor.steps}});
+        assert!(
+            sheet
+                .apply_reply("workflow.list", &json!({"workflows":[record]}))
+                .is_err()
+        );
+        sheet.draft = Some(editor);
+        record["workspaceId"] = json!("workspace");
+        let id = record["id"].take();
+        record["id"] = json!("different");
+        assert!(
+            sheet
+                .apply_reply("workflow.save", &json!({"workflow":record}))
+                .is_err()
+        );
+        assert!(sheet.draft.is_some());
+        record["id"] = id;
+        sheet
+            .apply_reply("workflow.save", &json!({"workflow":record}))
+            .unwrap();
+        assert!(sheet.draft.is_none());
+        assert_eq!(sheet.current().unwrap().definition.name, "Check");
+        record["definition"]["steps"] = json!([]);
+        assert!(
+            sheet
+                .apply_reply("workflow.poll", &json!({"workflows":[record]}))
+                .is_err()
+        );
+        assert!(!sheet.current().unwrap().definition.steps.is_empty());
+    }
 
     #[test]
     fn editor_preserves_per_step_model_and_approval_and_rejects_invalid_prompts() {

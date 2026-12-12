@@ -105,10 +105,15 @@
             </intent-filter>
         </activity>
 
-        <!-- Firebase is optional; without google-services.json FirebaseApp never
-             initializes and this service receives nothing. -->
+        <!-- Don't run the SDK's startup provider on local-notifications-only builds. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            android:enabled="${paseoFirebaseConfigured}"
+            android:exported="false"/>
         <service
             android:name=".PaseoMessagingService"
+            android:enabled="${paseoFirebaseConfigured}"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT"/>

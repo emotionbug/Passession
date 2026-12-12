@@ -1398,20 +1398,27 @@ impl AgentManager {
                     // The provider reads queued messages within the run, or carries them into
                     // the run it starts next, which records them; none stays queued here.
                     object(&mut snapshot).remove("queuedMessages");
-                    if kind != "turn_completed" {
-                        if let Some(pending) = snapshot["pendingPermissions"].as_array() {
-                            for request in pending {
-                                let request_id = required(request, "id")?;
-                                let resolution = json!({"type":"permission_resolved","provider":event["provider"],"requestId":request_id,"resolution":{"behavior":"deny","message":if kind=="turn_failed"{"Turn failed"}else{"Interrupted"}}});
-                                cell.data
-                                    .lock()
-                                    .await
-                                    .resolutions
-                                    .insert(request_id.into(), resolution.clone());
-                                resolutions.push(resolution);
+                    if kind != "turn_completed"
+                        && let Some(pending) = snapshot["pendingPermissions"].as_array_mut()
+                        && !pending.is_empty()
+                    {
+                        let mut data = cell.data.lock().await;
+                        let independent = data
+                            .session
+                            .as_ref()
+                            .map(|session| session.independent_permission_ids())
+                            .unwrap_or_default();
+                        for request in pending.iter() {
+                            let request_id = required(request, "id")?;
+                            if independent.iter().any(|id| id == request_id) {
+                                continue;
                             }
+                            let resolution = json!({"type":"permission_resolved","provider":event["provider"],"requestId":request_id,"resolution":{"behavior":"deny","message":if kind=="turn_failed"{"Turn failed"}else{"Interrupted"}}});
+                            data.resolutions
+                                .insert(request_id.into(), resolution.clone());
+                            resolutions.push(resolution);
                         }
-                        snapshot["pendingPermissions"] = json!([]);
+                        pending.retain(|request| independent.iter().any(|id| request["id"] == *id));
                     }
                     snapshot["lastTurnOutcome"] = json!(kind);
                     if let Some(usage) = event.get("usage") {

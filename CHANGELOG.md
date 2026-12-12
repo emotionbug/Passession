@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Stop** now waits for earlier messages in the same session and leaves the next prompt alone. A failed steer no longer cancels delegated work. If a child refuses to stop after the new instructions were accepted, the timeline warns you without asking you to send them again.
+- OMP ignores stale worker updates after Stop, including when another task reuses a worker name. Interrupting Codex or Claude keeps outstanding approvals for independent work.
+- Session tools retain role drafts and model choices across refreshes, reject stale results, and wrap long actions at large font sizes. Workflow templates save to the linked workspace even when a session is in a subdirectory. Progress checks no longer block Stop or Back.
+- Android distinguishes local-only builds from push setup errors. Interrupted permission requests no longer prevent later checks, and hosts that were offline when permission was revoked are updated on reconnect.
+
+### Improved
+
+- Switching sessions copies less data in large project lists. Long conversations spend less time updating response durations while output streams.
+
 ## 0.13.66 - 2026-12-12
 
 ### Fixed

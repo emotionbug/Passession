@@ -273,7 +273,8 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeEvent(
     payload: JString,
 ) {
     let kind = jstring(&mut env, &kind);
-    let payload: Value = serde_json::from_str(&jstring(&mut env, &payload)).unwrap_or(Value::Null);
+    let mut payload: Value =
+        serde_json::from_str(&jstring(&mut env, &payload)).unwrap_or(Value::Null);
     let text = |key: &str| {
         payload
             .get(key)
@@ -285,14 +286,11 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeEvent(
         "link" => deliver(MobileSignal::Link(text("url"))),
         "sharedImages" => deliver(MobileSignal::SharedImages(shared_images(&payload))),
         "notificationTap" => {
-            let data = payload
-                .get("data")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let id = text("id");
+            let data = payload.get_mut("data").map(Value::take).unwrap_or_default();
             deliver(MobileSignal::NotificationTap(
-                text("id"),
-                crate::mobile::notification_data(&data),
+                id,
+                crate::notification_policy::android_notification_data(object(data)),
             ));
         }
         "resumed" | "appearanceChanged" => {

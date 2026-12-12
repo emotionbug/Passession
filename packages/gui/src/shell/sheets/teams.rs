@@ -1,43 +1,34 @@
 //! Project-scoped team editing, native OMP setup, and explicit linked assignments.
+use super::inbox::{open_destination, session_owner};
 use super::{
-    ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, hint, row, row_leading,
+    ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, apply_ops, hint,
     separator,
 };
 use crate::common::{
     PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
 };
-use crate::shell::{PaseoShell, hosts, response_message, ui::Ui};
+use crate::shell::{PaseoShell, response_message, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use paseo_gui_core::{CoreError, CoreState};
 use paseo_protocol::agent_team::{
     Effort, InvalidTeam, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team,
 };
 use serde_json::{Value, json};
 
-pub(crate) fn open(
-    shell: &mut PaseoShell,
-    cx: &mut Cx,
-    ui: &mut UiContext,
-    mut target: PanelTarget,
-) {
-    let Some(host) = hosts::host(&ui.state, &target.server_id).filter(|host| host.connected())
-    else {
-        ui.toast(tr("teams.offline"), true);
+pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some((host, agent)) = session_owner(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
         return;
     };
     if !host.supports("agentTeams") {
         ui.toast(tr("teams.update"), true);
         return;
     }
-    if target.kind != "agent" || target.id.is_none() {
-        ui.toast(tr("teams.session"), true);
-        return;
-    }
-    if let Some(agent) = target.id.as_deref().and_then(|id| host.agent(id)) {
-        target.cwd = j::text(agent, "cwd").to_owned();
-        target.workspace_id = j::text(agent, "workspaceId").to_owned();
-    }
     let mut sheet = Teams::new(target, host.display_label());
+    sheet.provider = j::text(agent, "provider").to_owned();
+    if let Some(workspace) = host.workspace(&sheet.target.workspace_id) {
+        sheet.project_id = j::text(workspace, "projectId").to_owned();
+    }
     let mut ops = SheetOps::new(ui);
     sheet.load(&mut ops);
     let sheet_id = shell.data.overlays.open_sheet(Box::new(sheet));
@@ -83,6 +74,11 @@ fn import(text: &str) -> Result<Team, String> {
     Ok(team)
 }
 
+struct RoleDraft {
+    task: Field,
+    linked: Option<String>,
+}
+
 struct Teams {
     target: PanelTarget,
     host: String,
@@ -104,9 +100,8 @@ struct Teams {
     page: Page,
     model: Field,
     instructions: Field,
-    task: Field,
+    assignments: [Option<RoleDraft>; Role::ALL.len()],
     transfer: Field,
-    linked: Option<String>,
 }
 
 impl Teams {
@@ -132,10 +127,35 @@ impl Teams {
             page: Page::Team,
             model: Field::new("", &tr("teams.defaultModel")),
             instructions: Field::new("", &tr("teams.instructions")).multiline(),
-            task: Field::new("", &tr("teams.task")).multiline(),
+            assignments: Role::ALL.map(|_| None),
             transfer: Field::new("", &tr("teams.paste")).multiline(),
-            linked: None,
         }
+    }
+
+    fn assignment(&mut self, role: Role) -> &mut RoleDraft {
+        self.assignments[role as usize].get_or_insert_with(|| RoleDraft {
+            task: Field::new("", &tr("teams.task")).multiline(),
+            linked: None,
+        })
+    }
+
+    fn owns(&self, state: &CoreState, project: &str, provider: &str) -> bool {
+        let Some((host, agent)) = session_owner(state, &self.target) else {
+            return false;
+        };
+        host.supports("agentTeams")
+            && agent["provider"] == provider
+            && host
+                .workspace(&self.target.workspace_id)
+                .is_none_or(|workspace| workspace["projectId"] == project)
+    }
+
+    fn can_apply(&mut self, state: &CoreState) -> bool {
+        if self.owns(state, &self.project_id, &self.provider) {
+            return true;
+        }
+        self.error = Some(tr("work.unavailable"));
+        false
     }
 
     fn load(&mut self, ops: &mut SheetOps) {
@@ -172,6 +192,9 @@ impl Teams {
     }
 
     fn save(&mut self, ops: &mut SheetOps, active: bool) {
+        if !self.can_apply(&ops.state) {
+            return;
+        }
         self.busy = true;
         ops.request(
             &self.target.server_id,
@@ -196,13 +219,22 @@ impl Teams {
         )))
     }
 
-    fn set_config(&mut self, body: &Value) -> Result<(), String> {
+    fn set_config(&mut self, state: &CoreState, body: &Value) -> Result<(), String> {
+        let project = j::text(body, "projectId");
+        let provider = j::text(body, "provider");
+        if project.is_empty()
+            || !self.owns(state, project, provider)
+            || (!self.project_id.is_empty() && self.project_id != project)
+            || (!self.provider.is_empty() && self.provider != provider)
+        {
+            return Err(tr("work.unavailable"));
+        }
         let draft: Team =
             serde_json::from_value(body["team"].clone()).map_err(|_| tr("teams.importError"))?;
         draft.validate().map_err(error_message)?;
-        self.provider = j::text(body, "provider").to_owned();
+        self.provider = provider.to_owned();
         self.project = j::text(body, "project").to_owned();
-        self.project_id = j::text(body, "projectId").to_owned();
+        self.project_id = project.to_owned();
         self.native_supported = body["nativeSupported"] == true;
         self.native_enabled = body["nativeEnabled"] == true;
         self.native_names = body["nativeNames"].clone();
@@ -212,8 +244,9 @@ impl Teams {
         Ok(())
     }
 
-    fn assigned(&mut self, cx: &mut Cx, body: &Value) {
-        self.linked = body["agentId"].as_str().map(str::to_owned);
+    fn assigned(&mut self, cx: &mut Cx, role: Role, body: &Value) {
+        let assignment = self.assignment(role);
+        assignment.linked = body["agentId"].as_str().map(str::to_owned);
         if body["initialPromptStarted"] != true {
             self.error = Some(format!(
                 "{} {}",
@@ -222,7 +255,7 @@ impl Teams {
             ));
             return;
         }
-        self.task.set_text(cx, "");
+        assignment.task.set_text(cx, "");
         let unknown = tr("teams.unknown");
         let default = tr("teams.effort.default");
         self.note = Some(tr_args(
@@ -277,9 +310,18 @@ impl Sheet for Teams {
         let enabled = interactive && !self.busy;
         macro_rules! action {
             ($id:expr, $text:expr, $icon:expr) => {{
-                let (r, height) = row(ui, cx, x, top, w, enabled.then_some($id), $text, None);
-                ui.icon(cx, row_leading(r), $icon, 16.0, ui.p.muted);
-                top += height;
+                top += action_label(
+                    ui,
+                    cx,
+                    rect(x, top, w, 0.0),
+                    enabled.then_some($id),
+                    $text,
+                    Some($icon),
+                    false,
+                    None,
+                )
+                .size
+                .y;
             }};
         }
         macro_rules! info {
@@ -335,29 +377,27 @@ impl Sheet for Teams {
                     &[("limit", &self.draft.max_concurrent.to_string())]
                 ));
                 let half = w * 0.5;
-                let (minus, h) = row(
+                let minus = action_label(
                     ui,
                     cx,
-                    x,
-                    top,
-                    half,
+                    rect(x, top, half, 0.0),
                     (enabled && self.draft.max_concurrent > 1).then_some("less"),
                     &tr("teams.less"),
+                    Some("minus"),
+                    false,
                     None,
                 );
-                let (plus, _) = row(
+                let plus = action_label(
                     ui,
                     cx,
-                    x + half,
-                    top,
-                    half,
+                    rect(x + half, top, half, 0.0),
                     (enabled && self.draft.max_concurrent < MAX_CONCURRENT).then_some("more"),
                     &tr("teams.more"),
+                    Some("plus"),
+                    false,
                     None,
                 );
-                ui.icon(cx, row_leading(minus), "minus", 16.0, ui.p.muted);
-                ui.icon(cx, row_leading(plus), "plus", 16.0, ui.p.muted);
-                top += h;
+                top += minus.size.y.max(plus.size.y);
                 top += separator(ui, cx, x, top, w);
                 if !self.clean() {
                     action!(
@@ -446,7 +486,7 @@ impl Sheet for Teams {
                 action!("parse", &tr("teams.parse"), "check");
             }
             Page::Assign(role) => {
-                if self.linked.is_some() {
+                if self.assignment(role).linked.is_some() {
                     action!("open", &tr("teams.open"), "chevron-right");
                 }
                 let settings = self.draft.role(role);
@@ -459,7 +499,9 @@ impl Sheet for Teams {
                 if !settings.instructions.is_empty() {
                     info!(&settings.instructions);
                 }
-                self.task.draw(cx, scope, rect(x, top, w, 110.0));
+                self.assignment(role)
+                    .task
+                    .draw(cx, scope, rect(x, top, w, 110.0));
                 top += 116.0;
                 action!("start", &tr("teams.start"), "play");
             }
@@ -482,7 +524,13 @@ impl Sheet for Teams {
         }
         match self.page {
             Page::Team => match id {
-                "retry" => self.load(ops),
+                "retry" => {
+                    if session_owner(&ops.state, &self.target).is_some() {
+                        self.load(ops);
+                    } else {
+                        self.error = Some(tr("work.unavailable"));
+                    }
+                }
                 "less" if self.draft.max_concurrent > 1 => self.draft.max_concurrent -= 1,
                 "more" if self.draft.max_concurrent < MAX_CONCURRENT => {
                     self.draft.max_concurrent += 1
@@ -519,12 +567,13 @@ impl Sheet for Teams {
             },
             Page::Edit(role) => match id {
                 "effort" => self.page = Page::Effort(role),
-                "reports" if !self.reports_pending => self.reports(ops),
+                "reports" if !self.reports_pending && self.can_apply(&ops.state) => {
+                    self.reports(ops)
+                }
                 "done" => self.page = Page::Team,
                 "assign" if self.clean() => {
-                    self.linked = None;
                     self.page = Page::Assign(role);
-                    self.task.focus(cx);
+                    self.assignment(role).task.focus(cx);
                 }
                 _ => {}
             },
@@ -553,7 +602,7 @@ impl Sheet for Teams {
                 Err(error) => self.error = Some(error),
             },
             Page::Assign(role) if id == "start" => {
-                let task = self.task.text();
+                let task = self.assignment(role).task.text();
                 if task.trim().is_empty() || task.len() > 16 * 1024 {
                     self.error = Some(tr("teams.taskError"));
                 } else {
@@ -574,21 +623,27 @@ impl Sheet for Teams {
                     return self.confirm(ops, "start", &body);
                 }
             }
-            Page::Assign(_) if id == "open" => {
-                if let Some(id) = &self.linked {
-                    let target = PanelTarget::new(
-                        "agent",
-                        &self.target.server_id,
-                        &self.target.workspace_id,
-                        &self.target.cwd,
-                    )
-                    .with_id(id);
-                    ops.effect(UiEffect::OpenTab {
+            Page::Assign(role) if id == "open" => {
+                let linked = self.assignments[role as usize]
+                    .as_ref()
+                    .and_then(|draft| draft.linked.as_deref());
+                let Some(target) = linked
+                    .and_then(|id| super::inbox::session(&ops.state, &self.target.server_id, id))
+                    .filter(|t| {
+                        t.workspace_id == self.target.workspace_id && t.cwd == self.target.cwd
+                    })
+                else {
+                    self.error = Some(tr("work.unavailable"));
+                    return SheetFlow::Stay;
+                };
+                open_destination(
+                    ops,
+                    UiEffect::OpenTab {
                         target,
                         placement: TabPlacement::Main,
-                    });
-                    return SheetFlow::Close;
-                }
+                    },
+                );
+                return SheetFlow::Close;
             }
             _ => {}
         }
@@ -617,8 +672,8 @@ impl Sheet for Teams {
             Page::Import => {
                 self.transfer.handle_event(cx, event, scope);
             }
-            Page::Assign(_) => {
-                self.task.handle_event(cx, event, scope);
+            Page::Assign(role) => {
+                self.assignment(role).task.handle_event(cx, event, scope);
             }
             _ => {}
         }
@@ -637,11 +692,14 @@ impl Sheet for Teams {
         }
         match (tag, self.page) {
             ("activate" | "disable", Page::Team) => self.save(ops, tag == "activate"),
-            ("start", Page::Assign(role)) if self.clean() => {
+            ("start", Page::Assign(role)) if self.clean() && self.can_apply(&ops.state) => {
                 self.busy = true;
+                let assignment = self.assignment(role);
+                assignment.linked = None;
+                let task = assignment.task.text();
                 ops.request(&self.target.server_id, json!({
                     "type":"agent.team.assign_role.request", "agentId":self.target.id, "revision":self.revision,
-                    "role": role, "title": role_label(role), "task": self.task.text(),
+                    "role": role, "title": role_label(role), "task": task,
                     "projectId": self.project_id, "provider": self.provider, "cwd": self.target.cwd,
                     "assignmentId": uuid::Uuid::new_v4().to_string(),
                 }), "agent.team.assign_role.response", "assign");
@@ -660,7 +718,12 @@ impl Sheet for Teams {
     ) -> SheetFlow {
         if tag == "reports" {
             self.reports_pending = false;
-            self.reports_error = response_message(result);
+            self.reports_error = response_message(result).or_else(|| {
+                let body = result.as_ref().ok()?;
+                (body["parentAgentId"].as_str() != self.target.id.as_deref()
+                    || !self.owns(&ops.state, &self.project_id, &self.provider))
+                .then(|| tr("work.unavailable"))
+            });
             self.reports.clear();
             if let Ok(body) = result
                 && self.reports_error.is_none()
@@ -692,8 +755,10 @@ impl Sheet for Teams {
             && self.error.is_none()
         {
             if tag == "assign" {
-                self.assigned(cx, body);
-            } else if let Err(error) = self.set_config(body) {
+                if let Page::Assign(role) = self.page {
+                    self.assigned(cx, role, body);
+                }
+            } else if let Err(error) = self.set_config(&ops.state, body) {
                 self.error = Some(error);
             } else {
                 if tag == "save" {
@@ -715,6 +780,59 @@ impl Sheet for Teams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_roles_does_not_reassign_an_unsent_task_or_a_linked_session() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let target = PanelTarget::agent("host", "workspace", "/repo", "parent", "");
+        let mut team = Teams::new(target, "host".into());
+        let draft = team.assignment(Role::Implement);
+        draft.task.set_text(&mut cx, "Change the parser");
+        draft.linked = Some("worker".into());
+        assert!(team.assignment(Role::Review).task.text().is_empty());
+        assert!(team.assignment(Role::Review).linked.is_none());
+        assert_eq!(
+            team.assignment(Role::Implement).task.text(),
+            "Change the parser"
+        );
+        assert_eq!(
+            team.assignment(Role::Implement).linked.as_deref(),
+            Some("worker")
+        );
+    }
+
+    #[test]
+    fn stale_project_reply_cannot_replace_an_edited_team() {
+        use paseo_gui_core::DirectorySnapshot;
+        use std::sync::Arc;
+
+        let mut state = CoreState::new(json!({"hosts":[{"serverId":"host","directoryKey":1,
+            "status":"connected","serverInfo":{"features":{"agentTeams":true}}}]}));
+        let directory = DirectorySnapshot {
+            agents: [Arc::new(
+                json!({"id":"parent","workspaceId":"workspace","cwd":"/repo",
+                "provider":"omp"}),
+            )]
+            .into_iter()
+            .collect(),
+            workspaces: Arc::new(vec![Arc::new(
+                json!({"id":"workspace","projectId":"project"}),
+            )]),
+            ..Default::default()
+        };
+        state.directories = Arc::new([(1, Arc::new(directory))].into());
+        let target = PanelTarget::agent("host", "workspace", "/repo", "parent", "");
+        let mut team = Teams::new(target, "host".into());
+        let mut body = json!({"team":Team::default(),"provider":"omp","projectId":"project",
+            "revision":"one"});
+        team.set_config(&state, &body).unwrap();
+        team.draft.review.instructions = "Check this change".into();
+        body["projectId"] = json!("different");
+        body["revision"] = json!("two");
+        assert!(team.set_config(&state, &body).is_err());
+        assert_eq!(team.draft.review.instructions, "Check this change");
+        assert_eq!(team.revision, "one");
+    }
 
     #[test]
     fn team_import_rejects_injected_destinations_and_invalid_roles() {

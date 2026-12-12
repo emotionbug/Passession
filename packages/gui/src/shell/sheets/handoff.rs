@@ -4,9 +4,8 @@ use makepad_widgets::*;
 use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
 
-use super::{
-    Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, hint, row, row_leading, row_trailing,
-};
+use super::inbox::{live_host, matches_target, open_destination};
+use super::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, apply_ops, hint};
 use crate::common::paint::rect;
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::features::composer::{self, agent_form, controls_model};
@@ -39,8 +38,7 @@ pub(crate) fn open_at_cursor(
     let Some(id) = target.id.as_deref().filter(|_| target.kind == "agent") else {
         return;
     };
-    let Some(host) = hosts::host(&ui.state, &target.server_id).filter(|host| host.connected())
-    else {
+    let Some(host) = live_host(&ui.state, &target.server_id) else {
         ui.toast(tr("handoff.offline"), true);
         return;
     };
@@ -52,8 +50,12 @@ pub(crate) fn open_at_cursor(
     if target.cwd.is_empty() {
         target.cwd = j::text(agent, "cwd").to_owned();
     }
+    if !source_matches(agent, &target, &boundary) {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    }
     let provider = j::text(agent, "provider").to_owned();
-    let model = j::text(agent, "model").to_owned();
+    let model = j::text_or(&agent["runtimeInfo"], "model", j::text(agent, "model")).to_owned();
     let sheet = HandoffSheet::new(target, boundary, provider, model);
     let mut ops = SheetOps::new(ui);
     sheet.request_brief(&mut ops);
@@ -62,20 +64,20 @@ pub(crate) fn open_at_cursor(
     apply_ops(shell, cx, ui, ops, Some(sheet_id));
 }
 
-/// Queue an editable new-session draft, scoped to the supplied host and directory.
-/// `prompt` is user-reviewed; this never launches the provider or submits anything.
-pub(crate) fn open_reviewed_draft(
-    ui: &mut UiContext,
-    target: &PanelTarget,
-    title: String,
-    prompt: String,
-    provider: &str,
-    model: Option<&str>,
-) {
-    ui.push(reviewed_draft(target, title, prompt, provider, model));
+fn at_checkpoint(boundary: &Value) -> bool {
+    !boundary["boundaryCursor"].is_null() || !boundary["boundaryMessageId"].is_null()
 }
 
-fn reviewed_draft(
+fn source_matches(agent: &Value, target: &PanelTarget, boundary: &Value) -> bool {
+    // History can be read at a daemon-validated checkpoint without a live directory row.
+    if agent.is_null() {
+        return at_checkpoint(boundary) && !target.cwd.is_empty();
+    }
+    matches_target(agent, target) && (!hosts::is_archived(agent) || at_checkpoint(boundary))
+}
+
+/// A user-reviewed prompt opens in a new draft, never in the source's send pipeline.
+pub(super) fn reviewed_draft(
     target: &PanelTarget,
     title: String,
     prompt: String,
@@ -208,6 +210,72 @@ pub(super) fn destinations(payload: &Value) -> Vec<Destination> {
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct ModelPicker {
+    pub(super) choices: Vec<Destination>,
+    pub(super) selected: Option<usize>,
+    picked: Option<(String, String)>,
+    generation: u64,
+}
+
+impl ModelPicker {
+    pub(super) fn refresh(&mut self) {
+        self.generation += 1;
+        self.choices.clear();
+        self.selected = None;
+    }
+
+    pub(super) fn loaded(
+        &mut self,
+        choices: Vec<Destination>,
+        suggest: impl FnOnce(&[Destination]) -> Option<usize>,
+    ) {
+        self.selected = match &self.picked {
+            Some((provider, model)) => choices
+                .iter()
+                .position(|c| c.provider == *provider && c.model == *model),
+            None => suggest(&choices),
+        };
+        self.choices = choices;
+    }
+
+    pub(super) fn current(&self) -> Option<&Destination> {
+        self.selected.and_then(|i| self.choices.get(i))
+    }
+
+    pub(super) fn row_id(&self, index: usize) -> String {
+        format!("model:{}:{index}", self.generation)
+    }
+
+    pub(super) fn choose(&mut self, id: &str) -> bool {
+        let Some((generation, index)) = id.strip_prefix("model:").and_then(|id| id.split_once(':'))
+        else {
+            return false;
+        };
+        let Ok(index) = index.parse::<usize>() else {
+            return false;
+        };
+        let Some(choice) = self.choices.get(index) else {
+            return false;
+        };
+        if generation.parse::<u64>().ok() != Some(self.generation) {
+            return false;
+        }
+        self.picked = Some((choice.provider.clone(), choice.model.clone()));
+        self.selected = Some(index);
+        true
+    }
+}
+
+fn empty_composer(draft: &Value) -> bool {
+    j::text(draft, "text").is_empty()
+        && j::array(draft, "images").is_empty()
+        && j::array(draft, "attachments").is_empty()
+        && j::array(draft, "queue").is_empty()
+        && !draft["pending"].is_object()
+        && !draft["failedMessage"].is_object()
+}
+
 fn suggested_destination(
     choices: &[Destination],
     source_provider: &str,
@@ -233,8 +301,7 @@ struct HandoffSheet {
     source_model: String,
     native_omp: bool,
     brief: Option<Brief>,
-    choices: Vec<Destination>,
-    chosen: Option<usize>,
+    picker: ModelPicker,
     page: Page,
     editor: Field,
     search: Field,
@@ -262,8 +329,7 @@ impl HandoffSheet {
             source_model,
             native_omp: false,
             brief: None,
-            choices: Vec::new(),
-            chosen: None,
+            picker: ModelPicker::default(),
             page: Page::Brief,
             editor: Field::new("", "").multiline(),
             search: Field::new("", &tr("modelSelector.searchAllPlaceholder")),
@@ -308,8 +374,24 @@ impl HandoffSheet {
         )
     }
 
-    fn current_choice(&self) -> Option<&Destination> {
-        self.chosen.and_then(|i| self.choices.get(i))
+    fn source_available(&self, ops: &SheetOps) -> bool {
+        let Some(host) = live_host(&ops.state, &self.source.server_id) else {
+            return false;
+        };
+        let agent = host
+            .agent(self.source.id.as_deref().unwrap_or_default())
+            .unwrap_or(&Value::Null);
+        host.supports("agentStructuredHandoff")
+            && source_matches(agent, &self.source, &self.boundary)
+            && (self.source_provider.is_empty() || agent["provider"] == self.source_provider)
+    }
+
+    fn matches_brief(&self, body: &Value) -> bool {
+        body["agentId"].as_str() == self.source.id.as_deref()
+            && body["boundaryCursor"] == self.boundary["boundaryCursor"]
+            && body["boundaryMessageId"].as_str()
+                == self.boundary["boundaryMessageId"].as_str().map(str::trim)
+            && body["handoff"].is_object()
     }
 
     fn show_preview(&mut self, cx: &mut Cx) {
@@ -350,23 +432,22 @@ impl HandoffSheet {
         let key = composer::drafts::draft_key(host, workspace, id);
         let empty = composer::service::with(|svc| {
             svc.drafts.is_loaded()
-                && svc.drafts.peek(&key).is_none_or(|draft| {
-                    j::text(draft, "text").is_empty()
-                        && j::array(draft, "images").is_empty()
-                        && j::array(draft, "attachments").is_empty()
-                        && j::array(draft, "queue").is_empty()
-                        && !draft["pending"].is_object()
-                })
+                && !svc.is_sending(&key)
+                && !svc.handoff_active(host, id)
+                && svc.drafts.peek(&key).is_none_or(empty_composer)
         });
         if !empty {
             self.form_error = Some(tr("handoff.nativeBusy"));
             return SheetFlow::Stay;
         }
         composer::restore_text_if_empty(cx, host, workspace, id, command);
-        ops.effect(UiEffect::OpenTab {
-            target: self.source.clone(),
-            placement: TabPlacement::Main,
-        });
+        open_destination(
+            ops,
+            UiEffect::OpenTab {
+                target: self.source.clone(),
+                placement: TabPlacement::Main,
+            },
+        );
         SheetFlow::Close
     }
 }
@@ -403,7 +484,7 @@ impl Sheet for HandoffSheet {
         interactive: bool,
     ) {
         let (id, title, enabled) = if self.page == Page::Preview {
-            ("open", "handoff.openDraft", self.current_choice().is_some())
+            ("open", "handoff.openDraft", self.picker.current().is_some())
         } else {
             ("preview", "handoff.review", self.brief.is_some())
         };
@@ -472,7 +553,7 @@ impl Sheet for HandoffSheet {
                     &tr_args("handoff.estimate", &[("tokens", &estimate)]),
                     false,
                 );
-                if let Some(choice) = self.current_choice() {
+                if let Some(choice) = self.picker.current() {
                     top += hint(
                         ui,
                         cx,
@@ -506,7 +587,7 @@ impl Sheet for HandoffSheet {
                     &tr_args("handoff.source", &[("source", &self.source_id())]),
                     false,
                 );
-                let destination = self.current_choice().map_or_else(
+                let destination = self.picker.current().map_or_else(
                     || tr("handoff.destination"),
                     |choice| format!("{} · {}", choice.provider_label, choice.label),
                 );
@@ -524,7 +605,7 @@ impl Sheet for HandoffSheet {
                     top += hint(ui, cx, x, top, w, error, true);
                 } else if self.catalog_loading {
                     top += hint(ui, cx, x, top, w, &tr("providerSelection.loading"), false);
-                } else if self.choices.is_empty() {
+                } else if self.picker.choices.is_empty() {
                     top += hint(ui, cx, x, top, w, &tr("handoff.noModels"), false);
                 }
                 if self.brief_loading {
@@ -545,23 +626,24 @@ impl Sheet for HandoffSheet {
                     top += hint(ui, cx, x, top, w, &tr("handoff.sectionsHint"), false);
                     for (i, (_, key)) in SECTIONS.iter().enumerate() {
                         let label = tr(key);
-                        let height = if ui.compact { 44.0 } else { 32.0 };
+                        let check_width = if ui.compact { 44.0 } else { 32.0 };
                         let enabled = brief.0[i].enabled;
                         let (check, edit) = (format!("include:{i}"), format!("edit:{i}"));
-                        let (r, _) = row(
+                        let height = action_label(
                             ui,
                             cx,
-                            x + height,
-                            top,
-                            (w - height).max(0.0),
+                            rect(x + check_width, top, (w - check_width).max(0.0), 0.0),
                             interactive.then_some(edit.as_str()),
                             &label,
                             None,
-                        );
-                        ui.icon(cx, row_trailing(r), "chevron-right", 14.0, ui.p.muted);
-                        let check_r = rect(x, top, height, height);
+                            true,
+                            None,
+                        )
+                        .size
+                        .y;
+                        let check_r = rect(x, top, check_width, height);
                         let icon_r = rect(
-                            x + (height - 18.0) * 0.5,
+                            x + (check_width - 18.0) * 0.5,
                             top + (height - 18.0) * 0.5,
                             18.0,
                             18.0,
@@ -630,19 +712,28 @@ impl Sheet for HandoffSheet {
     }
 
     fn click(&mut self, cx: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
+        let requires_source = matches!(
+            id,
+            "open" | "retry-brief" | "retry-catalog" | "native-fork" | "native-local"
+        );
+        if requires_source && !self.source_available(ops) {
+            ops.toast(tr("work.unavailable"), true);
+            return SheetFlow::Stay;
+        }
         match id {
             "sheet:back" => self.page = Page::Brief,
             "destination" => self.page = Page::Destination,
             "preview" => self.show_preview(cx),
             "open" if self.page == Page::Preview => {
-                if let Some(choice) = self.chosen.and_then(|i| self.choices.get(i)) {
-                    ops.effect(reviewed_draft(
+                if let Some(choice) = self.picker.current() {
+                    let draft = reviewed_draft(
                         &self.source,
                         tr("handoff.draftTitle"),
                         std::mem::take(&mut self.prompt),
                         &choice.provider,
                         Some(&choice.model),
-                    ));
+                    );
+                    open_destination(ops, draft);
                     return SheetFlow::Close;
                 }
             }
@@ -652,6 +743,7 @@ impl Sheet for HandoffSheet {
                 self.request_brief(ops);
             }
             "retry-catalog" if !self.catalog_loading => {
+                self.picker.refresh();
                 self.catalog_error = None;
                 self.catalog_loading = true;
                 self.request_models(ops);
@@ -661,8 +753,7 @@ impl Sheet for HandoffSheet {
                 return self.stage_native(cx, "/handoff --local", ops);
             }
             _ => {
-                if let Some(index) = index_for(id, "model:").filter(|i| *i < self.choices.len()) {
-                    self.chosen = Some(index);
+                if self.page == Page::Destination && self.picker.choose(id) {
                     self.page = Page::Brief;
                 } else if let Some(brief) = &mut self.brief {
                     if let Some(index) = index_for(id, "include:").filter(|i| *i < SECTIONS.len()) {
@@ -717,17 +808,17 @@ impl Sheet for HandoffSheet {
         _cx: &mut Cx,
         tag: &str,
         result: &Result<Value, CoreError>,
-        _ops: &mut SheetOps,
+        ops: &mut SheetOps,
     ) -> SheetFlow {
-        let error = response_message(result);
+        let error = response_message(result)
+            .or_else(|| (!self.source_available(ops)).then(|| tr("work.unavailable")));
         match tag {
             "brief" => {
                 self.brief_loading = false;
                 match result {
-                    Ok(body) if error.is_none() && body["handoff"].is_object() => {
-                        self.native_omp = body["handoff"]["nativeOmp"] == true
-                            && self.boundary.get("boundaryCursor").is_none()
-                            && self.boundary.get("boundaryMessageId").is_none();
+                    Ok(body) if error.is_none() && self.matches_brief(body) => {
+                        self.native_omp =
+                            body["handoff"]["nativeOmp"] == true && !at_checkpoint(&self.boundary);
                         self.brief = Some(Brief::new(&body["handoff"]));
                     }
                     _ => self.brief_error = Some(error.unwrap_or_else(|| tr("handoff.failed"))),
@@ -739,16 +830,9 @@ impl Sheet for HandoffSheet {
                 if let Ok(body) = result
                     && self.catalog_error.is_none()
                 {
-                    let next = destinations(body);
-                    self.chosen = match self.current_choice() {
-                        Some(prior) => next
-                            .iter()
-                            .position(|c| c.provider == prior.provider && c.model == prior.model),
-                        None => {
-                            suggested_destination(&next, &self.source_provider, &self.source_model)
-                        }
-                    };
-                    self.choices = next;
+                    self.picker.loaded(destinations(body), |choices| {
+                        suggested_destination(choices, &self.source_provider, &self.source_model)
+                    });
                 }
             }
             _ => {}
@@ -777,7 +861,7 @@ impl HandoffSheet {
         } else {
             if let Some(error) = &self.catalog_error {
                 top += hint(ui, cx, x, top, w, error, true);
-            } else if self.choices.is_empty() {
+            } else if self.picker.choices.is_empty() {
                 top += hint(ui, cx, x, top, w, &tr("handoff.noModels"), false);
             }
             top += action_row(
@@ -791,12 +875,17 @@ impl HandoffSheet {
                 "refresh-cw",
             );
         }
-        let mut visible = self.choices.iter().enumerate().filter(|(_, choice)| {
-            self.query.is_empty()
-                || choice.label.to_lowercase().contains(&self.query)
-                || choice.provider_label.to_lowercase().contains(&self.query)
-                || choice.model.to_lowercase().contains(&self.query)
-        });
+        let mut visible = self
+            .picker
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                self.query.is_empty()
+                    || choice.label.to_lowercase().contains(&self.query)
+                    || choice.provider_label.to_lowercase().contains(&self.query)
+                    || choice.model.to_lowercase().contains(&self.query)
+            });
         let mut previous = "";
         for (i, choice) in visible.by_ref().take(MODEL_ROWS) {
             if previous != choice.provider {
@@ -804,8 +893,8 @@ impl HandoffSheet {
                 previous = &choice.provider;
             }
             let label = format!("{} · {}", choice.label, choice.model);
-            let id = format!("model:{i}");
-            let icon = (self.chosen == Some(i)).then_some("check");
+            let id = self.picker.row_id(i);
+            let icon = (self.picker.selected == Some(i)).then_some("check");
             top += action_row(
                 ui,
                 cx,
@@ -839,9 +928,18 @@ fn action_row(
     text: &str,
     icon: &str,
 ) -> f64 {
-    let (r, height) = row(ui, cx, x, y, w, id, text, None);
-    ui.icon(cx, row_leading(r), icon, 16.0, ui.p.muted);
-    height
+    action_label(
+        ui,
+        cx,
+        rect(x, y, w, 0.0),
+        id,
+        text,
+        Some(icon),
+        false,
+        None,
+    )
+    .size
+    .y
 }
 
 #[cfg(test)]
@@ -882,6 +980,57 @@ mod tests {
             choices[suggested_destination(&choices, "omp", "alternate").unwrap()].model,
             "alternate"
         );
+    }
+
+    #[test]
+    fn historical_brief_is_bound_to_the_requested_session_and_checkpoint() {
+        let target = PanelTarget::agent("host", "dir", "/repo", "source", "");
+        let boundary = json!({"boundaryCursor":{"epoch":"old","seq":12}});
+        assert!(source_matches(&Value::Null, &target, &boundary));
+        assert!(!source_matches(&Value::Null, &target, &json!({})));
+        let sheet = HandoffSheet::new(target, boundary, "omp".into(), String::new());
+        let mut reply = json!({"agentId":"source","handoff":{"goal":"before"},
+            "boundaryCursor":{"epoch":"old","seq":12}});
+        assert!(sheet.matches_brief(&reply));
+        reply["boundaryCursor"]["epoch"] = json!("new");
+        assert!(!sheet.matches_brief(&reply));
+        reply["boundaryCursor"]["epoch"] = json!("old");
+        reply["agentId"] = json!("other");
+        assert!(!sheet.matches_brief(&reply));
+    }
+
+    #[test]
+    fn refreshing_models_never_reuses_a_row_or_replaces_a_missing_pick() {
+        let mut picker = ModelPicker::default();
+        let catalog = |models: Value| {
+            destinations(
+                &json!({"entries":[{"provider":"omp","status":"ready","models":models},
+                {"provider":"codex","status":"ready","models":[{"id":"b"}]}]}),
+            )
+        };
+        picker.loaded(catalog(json!([{"id":"a"},{"id":"b"}])), |_| Some(0));
+        let hit = picker.row_id(1);
+        assert!(picker.choose(&hit));
+        picker.refresh();
+        assert!(picker.current().is_none());
+        picker.loaded(catalog(json!([{"id":"b"},{"id":"a"}])), |_| Some(1));
+        assert!(!picker.choose(&hit));
+        assert_eq!(picker.current().unwrap().model, "b");
+        picker.refresh();
+        picker.loaded(catalog(json!([{"id":"a"}])), |_| Some(0));
+        assert!(picker.current().is_none());
+    }
+
+    #[test]
+    fn native_commands_leave_failed_and_pending_messages_recoverable() {
+        assert!(!empty_composer(
+            &json!({"failedMessage":{"text":"restore this"}})
+        ));
+        assert!(!empty_composer(&json!({"pending":{"messageId":"sending"}})));
+        assert!(!empty_composer(&json!({"queue":[{"text":"next"}]})));
+        assert!(empty_composer(
+            &json!({"text":"","pending":null,"failedMessage":null})
+        ));
     }
 
     #[test]

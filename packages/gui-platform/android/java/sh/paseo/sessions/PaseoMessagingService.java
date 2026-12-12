@@ -31,7 +31,8 @@ public class PaseoMessagingService extends FirebaseMessagingService {
                     : message.getSentTime() + ":" + new JSONObject(raw);
             int id = 0;
             for (int i = 0; i < identity.length(); i++) id = (id * 31 + identity.charAt(i)) & 0x7fffffff;
-            JSONObject payload = new JSONObject().put("id", identity).put("data", applicationData(raw));
+            // Both service and system-tray taps unwrap the Expo envelope in Rust.
+            JSONObject payload = new JSONObject().put("id", identity).put("data", new JSONObject(raw));
             int number = -1;
             try {
                 if (raw.get("badge") != null) number = Integer.parseInt(raw.get("badge"));
@@ -39,22 +40,10 @@ public class PaseoMessagingService extends FirebaseMessagingService {
             }
             PaseoNotifications.show(this, id, title, body, payload.toString(), !foreground, number);
         } catch (Exception error) {
+            // SDK errors may contain private notification data.
             SharedPreferences preferences = getSharedPreferences(PaseoBridge.PREFERENCES, Context.MODE_PRIVATE);
-            preferences.edit().putString("backgroundError", String.valueOf(error.getMessage())).apply();
+            preferences.edit().putBoolean("backgroundError", true).apply();
         }
-    }
-
-    /** Expo's FCM transport stores application data as JSON in `body`. */
-    static JSONObject applicationData(Map<String, String> raw) {
-        String body = raw.get("body");
-        if (body != null) {
-            try {
-                return new JSONObject(body);
-            } catch (Exception ignored) {
-                // Native messages expose application data directly instead.
-            }
-        }
-        return new JSONObject(raw);
     }
 
     @Override

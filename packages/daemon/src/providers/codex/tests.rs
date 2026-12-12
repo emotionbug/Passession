@@ -59,7 +59,11 @@ fn permission_denial_uses_each_native_response_shape() {
     );
     assert!(permissions::reply(&elicitation, &json!({"behavior":"allow"})).is_err());
     assert_eq!(
-        permissions::reply(&elicitation, &json!({"behavior":"allow","selectedActionId":"accept"})).unwrap(),
+        permissions::reply(
+            &elicitation,
+            &json!({"behavior":"allow","selectedActionId":"accept"})
+        )
+        .unwrap(),
         json!({"action":"accept","content":{},"_meta":null})
     );
 }
@@ -180,12 +184,24 @@ fn codex_question_replies_omit_unanswered_options() {
             json!({"behavior":"allow","updatedInput":{"selections":{"First":{"options":[],"other":""}}}}),
             json!({"behavior":"deny","updatedInput":{"answers":{"First":"A"}}}),
         ] {
-            assert_eq!(permissions::reply(&pending, &response).unwrap(), json!({"answers":{}}));
+            assert_eq!(
+                permissions::reply(&pending, &response).unwrap(),
+                json!({"answers":{}})
+            );
             let item = permissions::question_timeline(&pending, Some(&response)).unwrap();
-            assert!(!item["detail"]["text"].as_str().unwrap().contains("Answers:"));
+            assert!(
+                !item["detail"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Answers:")
+            );
         }
         assert_eq!(
-            permissions::reply(&pending, &json!({"behavior":"allow","updatedInput":{"answers":{"First":"B"}}})).unwrap(),
+            permissions::reply(
+                &pending,
+                &json!({"behavior":"allow","updatedInput":{"answers":{"First":"B"}}})
+            )
+            .unwrap(),
             json!({"answers":{"first":{"answers":["B"]}}})
         );
     }
@@ -222,21 +238,35 @@ async fn codex_mcp_progress_updates_existing_call_without_retaining_progress() {
             "threadId":"thread","turnId":turn,"itemId":"call","message":message
         }})
     };
-    session.handle_frame(progress("turn", "unknown owner")).await.unwrap();
+    session
+        .handle_frame(progress("turn", "unknown owner"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     let mut item = json!({"type":"mcpToolCall","id":"call","server":"remote","tool":"browse",
         "status":"inProgress","arguments":{"query":"needle"},"result":null,"error":null});
-    let frame = |method, item: &Value| json!({"method":method,"params":{
-        "threadId":"thread","turnId":"turn","item":item
-    }});
-    session.handle_frame(frame("item/started", &item)).await.unwrap();
+    let frame = |method, item: &Value| {
+        json!({"method":method,"params":{
+            "threadId":"thread","turnId":"turn","item":item
+        }})
+    };
+    session
+        .handle_frame(frame("item/started", &item))
+        .await
+        .unwrap();
     let started = events.try_recv().unwrap();
     let mut timeline = Timeline::new();
     timeline.append(started["item"].clone(), &started);
-    session.handle_frame(progress("old-turn", "wrong scope")).await.unwrap();
+    session
+        .handle_frame(progress("old-turn", "wrong scope"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     for message in ["Connecting", "Reading results"] {
-        session.handle_frame(progress("turn", message)).await.unwrap();
+        session
+            .handle_frame(progress("turn", message))
+            .await
+            .unwrap();
         let update = events.try_recv().unwrap();
         assert_eq!(update["item"]["callId"], started["item"]["callId"]);
         assert_eq!(update["item"]["name"], "remote.browse");
@@ -246,11 +276,17 @@ async fn codex_mcp_progress_updates_existing_call_without_retaining_progress() {
         timeline.append(update["item"].clone(), &update);
         assert_eq!(timeline.items()[0]["detail"], started["item"]["detail"]);
     }
-    session.handle_frame(progress("turn", "Reading results")).await.unwrap();
+    session
+        .handle_frame(progress("turn", "Reading results"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     item["status"] = json!("completed");
     item["result"] = json!({"content":[{"type":"text","text":"real result"}]});
-    session.handle_frame(frame("item/completed", &item)).await.unwrap();
+    session
+        .handle_frame(frame("item/completed", &item))
+        .await
+        .unwrap();
     let completed = events.try_recv().unwrap();
     timeline.append(completed["item"].clone(), &completed);
     let rows = timeline.items();
@@ -258,7 +294,10 @@ async fn codex_mcp_progress_updates_existing_call_without_retaining_progress() {
     assert_eq!(rows[0]["status"], "completed");
     assert_eq!(rows[0]["detail"]["output"], item["result"]);
     assert!(rows[0]["metadata"]["progressMessage"].is_null());
-    session.handle_frame(progress("turn", "late")).await.unwrap();
+    session
+        .handle_frame(progress("turn", "late"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     session.close().await.unwrap();
 }
@@ -273,9 +312,11 @@ async fn codex_plan_preview_yields_to_authoritative_text_and_approval_on_same_ro
     let (session, mut events) = open_test_app_server(root.path()).await;
     start_codex_event_turn(&session, true).await;
     assert_eq!(events.try_recv().unwrap()["type"], "turn_started");
-    let delta = |id, text| json!({"method":"item/plan/delta","params":{
-        "threadId":"thread","turnId":"turn","itemId":id,"delta":text
-    }});
+    let delta = |id, text| {
+        json!({"method":"item/plan/delta","params":{
+            "threadId":"thread","turnId":"turn","itemId":id,"delta":text
+        }})
+    };
     let mut timeline = Timeline::new();
     for (chunk, expected) in [("Draft", "Draft"), (" preview", "Draft preview")] {
         session.handle_frame(delta("plan", chunk)).await.unwrap();
@@ -293,13 +334,19 @@ async fn codex_plan_preview_yields_to_authoritative_text_and_approval_on_same_ro
     timeline.append(completed["item"].clone(), &completed);
     session.handle_frame(delta("plan", " late")).await.unwrap();
     assert!(events.try_recv().is_err());
-    session.handle_frame(json!({"method":"turn/plan/updated","params":{
-        "threadId":"thread","turnId":"turn","explanation":null,
-        "plan":[{"step":"Checklist is not the proposal","status":"completed"}]
-    }})).await.unwrap();
-    session.handle_frame(json!({"method":"turn/completed","params":{
-        "threadId":"thread","turn":{"id":"turn","status":"completed"}
-    }})).await.unwrap();
+    session
+        .handle_frame(json!({"method":"turn/plan/updated","params":{
+            "threadId":"thread","turnId":"turn","explanation":null,
+            "plan":[{"step":"Checklist is not the proposal","status":"completed"}]
+        }}))
+        .await
+        .unwrap();
+    session
+        .handle_frame(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"id":"turn","status":"completed"}
+        }}))
+        .await
+        .unwrap();
     let approval = events.try_recv().unwrap();
     assert_eq!(approval["item"]["name"], "plan_approval");
     assert_eq!(approval["item"]["detail"]["text"], "Final plan");
@@ -307,10 +354,13 @@ async fn codex_plan_preview_yields_to_authoritative_text_and_approval_on_same_ro
     let requested = events.try_recv().unwrap();
     assert_eq!(requested["request"]["input"]["plan"], "Final plan");
     assert_eq!(events.try_recv().unwrap()["type"], "turn_completed");
-    session.respond_to_permission(
-        requested["request"]["id"].as_str().unwrap(),
-        json!({"behavior":"deny"}),
-    ).await.unwrap();
+    session
+        .respond_to_permission(
+            requested["request"]["id"].as_str().unwrap(),
+            json!({"behavior":"deny"}),
+        )
+        .await
+        .unwrap();
     let dismissed = events.try_recv().unwrap();
     timeline.append(dismissed["item"].clone(), &dismissed);
     assert_eq!(timeline.items().len(), 1);
@@ -328,24 +378,40 @@ async fn codex_moderation_buffers_and_retracts_scoped_answers_without_raw_notice
     let (session, mut events) = open_test_app_server(root.path()).await;
     start_codex_event_turn(&session, false).await;
     assert_eq!(events.try_recv().unwrap()["type"], "turn_started");
-    let delta = |id, text| json!({"method":"item/agentMessage/delta","params":{
-        "threadId":"thread","turnId":"turn","itemId":id,"delta":text
-    }});
-    let complete = |item| json!({"method":"item/completed","params":{
-        "threadId":"thread","turnId":"turn","item":item
-    }});
+    let delta = |id, text| {
+        json!({"method":"item/agentMessage/delta","params":{
+            "threadId":"thread","turnId":"turn","itemId":id,"delta":text
+        }})
+    };
+    let complete = |item| {
+        json!({"method":"item/completed","params":{
+            "threadId":"thread","turnId":"turn","item":item
+        }})
+    };
     let blocked = json!({"type":"agentMessage","id":"blocked","text":"withheld text",
         "moderation":{"moderated":true,"display":{"mode":"block","version":1,"reason":{"kind":"cyber"}}}});
-    session.handle_frame(delta("blocked", "partial text")).await.unwrap();
+    session
+        .handle_frame(delta("blocked", "partial text"))
+        .await
+        .unwrap();
     assert_eq!(events.try_recv().unwrap()["item"]["text"], "partial text");
-    session.handle_frame(complete(blocked.clone())).await.unwrap();
+    session
+        .handle_frame(complete(blocked.clone()))
+        .await
+        .unwrap();
     let correction = events.try_recv().unwrap();
     assert_eq!(correction["type"], "timeline_reconcile");
     assert_eq!(correction["turnId"], "local-turn");
     assert_eq!(correction["messageId"], "blocked");
     assert!(!correction.to_string().contains("withheld text"));
-    assert_eq!(correction["item"], projection::item(&blocked, false, None).unwrap());
-    session.handle_frame(delta("blocked", "late")).await.unwrap();
+    assert_eq!(
+        correction["item"],
+        projection::item(&blocked, false, None).unwrap()
+    );
+    session
+        .handle_frame(delta("blocked", "late"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     let info = json!({"method":"turn/moderationMetadata","params":{
         "threadId":"thread","turnId":"turn","metadata":{"opaque":"private moderation detail"}
@@ -357,28 +423,46 @@ async fn codex_moderation_buffers_and_retracts_scoped_answers_without_raw_notice
     );
     session.handle_frame(info).await.unwrap();
     assert!(events.try_recv().is_err());
-    let buffer = |show| json!({"method":"model/safetyBuffering/updated","params":{
-        "threadId":"thread","turnId":"turn","showBufferingUi":show
-    }});
+    let buffer = |show| {
+        json!({"method":"model/safetyBuffering/updated","params":{
+            "threadId":"thread","turnId":"turn","showBufferingUi":show
+        }})
+    };
     session.handle_frame(buffer(true)).await.unwrap();
     assert_eq!(events.try_recv().unwrap()["item"]["type"], "notification");
-    session.handle_frame(delta("safe", "buffered")).await.unwrap();
+    session
+        .handle_frame(delta("safe", "buffered"))
+        .await
+        .unwrap();
     session.handle_frame(buffer(false)).await.unwrap();
-    session.handle_frame(delta("safe", " suffix")).await.unwrap();
+    session
+        .handle_frame(delta("safe", " suffix"))
+        .await
+        .unwrap();
     assert!(events.try_recv().is_err());
     session.handle_frame(complete(json!({"type":"agentMessage","id":"safe","text":"Approved answer",
         "moderation":{"moderated":true,"display":{"mode":"show","version":1,
             "annotation":{"kind":"wellbeingHelpline","subject":"answer"},"trustedContacts":"skip"}}
     }))).await.unwrap();
-    assert_eq!(events.try_recv().unwrap()["item"]["text"], "Approved answer");
+    assert_eq!(
+        events.try_recv().unwrap()["item"]["text"],
+        "Approved answer"
+    );
     assert!(
         events.try_recv().unwrap()["item"]["message"]
-            .as_str().unwrap().contains("crisis helpline")
+            .as_str()
+            .unwrap()
+            .contains("crisis helpline")
     );
     let hidden = projection::item(&json!({"type":"agentMessage","id":"hidden","text":"not rendered",
         "moderation":{"moderated":true,"display":{"mode":"hide","version":1,"replacement":{"kind":"wellbeingPromptHelpline"}}}
     }), false, None).unwrap();
-    assert!(hidden["message"].as_str().unwrap().contains("crisis helpline"));
+    assert!(
+        hidden["message"]
+            .as_str()
+            .unwrap()
+            .contains("crisis helpline")
+    );
     assert!(!hidden.to_string().contains("not rendered"));
     session.close().await.unwrap();
 }
@@ -401,6 +485,14 @@ fi
 while IFS= read -r frame; do
     case "$frame" in
         *'"method":"initialized"'*) ;;
+        *'"method":"turn/start"'*)
+            id=${frame#*\"id\":}
+            printf '{"id":%s,"result":{"turn":{"id":"next"}}}\n' "${id%%,*}"
+            ;;
+        *'"method":"turn/steer"'*'"expectedTurnId":"next"'*)
+            id=${frame#*\"id\":}
+            printf '{"id":%s,"result":{"turnId":"next"}}\n' "${id%%,*}"
+            ;;
         *'"method":'*)
             id=${frame#*\"id\":}
             printf '{"id":%s,"result":{"data":[],"config":{},"userAgent":"codex/0.171.0"}}\n' "${id%%,*}"
@@ -454,6 +546,116 @@ done
     .await
     .unwrap();
     (session, events)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_interrupt_ack_allows_immediate_steer_and_fences_late_frames() -> anyhow::Result<()> {
+    use crate::providers::api::AgentSession;
+
+    let root = tempfile::tempdir()?;
+    let (session, mut events) = open_test_app_server(root.path()).await;
+    start_codex_event_turn(&session, false).await;
+    assert_eq!(events.try_recv()?["type"], "turn_started");
+    let approval = |id, thread, turn, item| {
+        json!({
+            "id":id,"method":"item/commandExecution/requestApproval",
+            "params":{"threadId":thread,"turnId":turn,"itemId":item,"command":"pwd"}
+        })
+    };
+    session
+        .handle_frame(approval(1, "thread", "turn", "first"))
+        .await?;
+    assert_eq!(events.try_recv()?["type"], "permission_requested");
+    session.interrupt().await?;
+    assert_eq!(events.try_recv()?["type"], "turn_canceled");
+    assert!(session.pending_permissions().is_empty());
+
+    let next = session.start_turn(json!("new work"), json!({})).await?;
+    for frame in [
+        json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}}),
+        json!({"method":"item/agentMessage/delta","params":{
+            "threadId":"thread","turnId":"turn","itemId":"late","delta":"old reply"
+        }}),
+        approval(2, "thread", "turn", "late"),
+        json!({"method":"turn/completed","params":{"threadId":"thread",
+            "turn":{"id":"turn","status":"interrupted"}}}),
+    ] {
+        session.handle_frame(frame).await?;
+    }
+    assert!(events.try_recv().is_err());
+    session
+        .handle_frame(approval(3, "other", "turn", "child"))
+        .await?;
+    let child = events.try_recv()?["request"].clone();
+    session
+        .handle_frame(approval(4, "thread", "next", "parent"))
+        .await?;
+    let parent = events.try_recv()?["request"].clone();
+    let steer = session
+        .steer_active_turn(
+            json!("redirect"),
+            json!({
+                "expectedTurnId":next["turnId"],"clearPendingPermissions":true
+            }),
+        )
+        .await?;
+    assert_eq!(steer["status"], "accepted");
+    assert_eq!(session.pending_permissions(), vec![child]);
+    assert_eq!(events.try_recv()?["item"]["status"], "failed");
+    assert_eq!(events.try_recv()?["requestId"], parent["id"]);
+    session
+        .handle_frame(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"id":"next","status":"completed"}
+        }}))
+        .await?;
+    let completed = events.try_recv()?;
+    assert_eq!(completed["type"], "turn_completed");
+    assert_eq!(completed["turnId"], next["turnId"]);
+    session.close().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_interrupt_keeps_only_pending_live_child_permissions() -> anyhow::Result<()> {
+    use crate::providers::api::AgentSession;
+
+    let root = tempfile::tempdir()?;
+    let (session, _events) = open_test_app_server(root.path()).await;
+    start_codex_event_turn(&session, false).await;
+    session
+        .handle_frame(json!({"method":"item/completed","params":{
+            "threadId":"thread","turnId":"turn","item":spawn("spawn", &["child"], "inspect")
+        }}))
+        .await?;
+    session
+        .handle_frame(json!({"method":"turn/started","params":{
+            "threadId":"child","turn":{"id":"active","status":"inProgress"}
+        }}))
+        .await?;
+    for (id, thread, turn, item) in [
+        (1, "thread", "turn", "main"),
+        (2, "child", "previous", "stale"),
+        (3, "child", "active", "read"),
+        (4, "unknown", "active", "unknown"),
+    ] {
+        session
+            .handle_frame(
+                json!({"id":id,"method":"item/commandExecution/requestApproval",
+                    "params":{"threadId":thread,"turnId":turn,"itemId":item,"command":"pwd"}
+                }),
+            )
+            .await?;
+    }
+    assert_eq!(session.independent_permission_ids(), ["permission-read"]);
+    session.interrupt().await?;
+    assert_eq!(session.independent_permission_ids(), ["permission-read"]);
+    session
+        .handle_frame(json!({"method":"serverRequest/resolved",
+        "params":{"requestId":3,"threadId":"child"}}))
+        .await?;
+    assert!(session.independent_permission_ids().is_empty());
+    session.close().await
 }
 
 #[cfg(unix)]
@@ -524,7 +726,9 @@ async fn mcp_elicitation_round_trips_form_openai_form_and_url() -> anyhow::Resul
         params["threadId"] = json!("thread");
         params["serverName"] = json!("browser");
         params["message"] = json!("Choose an action");
-        session.handle_frame(json!({"id":id,"method":method,"params":params})).await?;
+        session
+            .handle_frame(json!({"id":id,"method":method,"params":params}))
+            .await?;
         let event = events.try_recv()?;
         assert_eq!(event["type"], "permission_requested");
         let request = &event["request"];
@@ -537,8 +741,16 @@ async fn mcp_elicitation_round_trips_form_openai_form_and_url() -> anyhow::Resul
         } else {
             assert_eq!(request["input"]["url"], params["url"]);
         }
-        assert!(session.respond_to_permission(public_id, json!({"behavior":"allow"})).await.is_err());
-        assert!(!file.exists(), "request and invalid answers must not send a native reply");
+        assert!(
+            session
+                .respond_to_permission(public_id, json!({"behavior":"allow"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            !file.exists(),
+            "request and invalid answers must not send a native reply"
+        );
         session.respond_to_permission(public_id, response).await?;
         session.client.request("test/flush", json!({})).await?;
         let native: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
@@ -549,19 +761,28 @@ async fn mcp_elicitation_round_trips_form_openai_form_and_url() -> anyhow::Resul
         assert_eq!(resolved["requestId"], public_id);
         assert!(resolved["resolution"].get("updatedInput").is_none());
     }
-    session.handle_frame(json!({"id":99,"method":method,"params":{
-        "threadId":"thread","serverName":"browser","message":"Open it?","mode":"url",
-        "url":"https://example.test/authorize","elicitationId":"oauth"
-    }})).await?;
+    session
+        .handle_frame(json!({"id":99,"method":method,"params":{
+            "threadId":"thread","serverName":"browser","message":"Open it?","mode":"url",
+            "url":"https://example.test/authorize","elicitationId":"oauth"
+        }}))
+        .await?;
     let pending = events.try_recv()?;
-    session.handle_frame(json!({"method":"serverRequest/resolved","params":{"requestId":99,"threadId":"other"}})).await?;
+    session
+        .handle_frame(
+            json!({"method":"serverRequest/resolved","params":{"requestId":99,"threadId":"other"}}),
+        )
+        .await?;
     assert_eq!(session.pending_permissions().len(), 1);
     session.handle_frame(json!({"method":"serverRequest/resolved","params":{"requestId":99,"threadId":"thread"}})).await?;
     let resolved = events.try_recv()?;
     assert_eq!(resolved["requestId"], pending["request"]["id"]);
     assert_eq!(resolved["resolution"]["selectedActionId"], "cancel");
     session.client.request("test/flush", json!({})).await?;
-    assert!(!file.exists(), "server resolution must not send another reply");
+    assert!(
+        !file.exists(),
+        "server resolution must not send another reply"
+    );
     assert!(session.pending_permissions().is_empty());
     session.close().await
 }

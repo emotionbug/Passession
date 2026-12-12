@@ -9,6 +9,7 @@ mod network_ios;
 
 use crate::{
     action::*,
+    notification_policy::PushRegistration,
     platform::{Completion, PlatformState, Shared},
     prefs::PlatformPrefs,
 };
@@ -56,13 +57,26 @@ pub(crate) fn deliver(signal: MobileSignal) {
 
 #[derive(Default)]
 struct PushState {
-    /// Expo token issued for the current device token.
-    token: Option<String>,
-    device_token: Option<String>,
+    registration: PushRegistration,
     /// host id → whether `pushTokenRevocation` is advertised, for connected hosts.
     connected: HashMap<String, bool>,
     /// host id → token sent on the current connection.
     registered: HashMap<String, String>,
+}
+
+impl PushState {
+    fn registration_current(&mut self, host: &str, token: &str) -> bool {
+        if self.registered.get(host).map(String::as_str) != Some(token) {
+            return false;
+        }
+        if self.registration.token() == Some(token) {
+            return true;
+        }
+        // A refresh interrupted the save. The next exchange can return the
+        // same Expo token, so don't leave an unsent registration marked sent.
+        self.registered.remove(host);
+        false
+    }
 }
 
 #[derive(Default)]
@@ -223,7 +237,10 @@ pub(crate) fn handle_event(
             }
             MobileSignal::AudioInterrupted => state.audio.interrupted(cx),
             #[cfg(target_os = "android")]
-            MobileSignal::TokenRefreshed => request_notifications(shared, false, None),
+            MobileSignal::TokenRefreshed => {
+                shared.mobile.push.lock().unwrap().registration.refreshed();
+                request_notifications(shared, false, None);
+            }
         }
     }
     crate::native::handle_event(cx, shared, state, event);
@@ -275,7 +292,15 @@ pub(crate) fn observe_core_event(shared: &Arc<Shared>, event: &CoreEvent) {
             push.connected.insert(host_id.clone(), revocation);
             push.registered.remove(host_id);
             drop(push);
-            sync_hosts(shared);
+            // A cold-start permission check can finish before this host
+            // connects. Wake the worker to retire its saved subscription.
+            let unprovisioned = shared.mobile.push_available.get() == Some(&false);
+            let revoking = shared.mobile.push_requests.send_if_modified(|permission| {
+                permission.is_some_and(|state| !state.allowed() || unprovisioned)
+            });
+            if !revoking {
+                sync_hosts(shared);
+            }
         }
         CoreEvent::Disconnected { host_id, .. } => {
             let mut push = shared.mobile.push.lock().unwrap();
@@ -292,7 +317,7 @@ pub(crate) fn observe_core_event(shared: &Arc<Shared>, event: &CoreEvent) {
 fn sync_hosts(shared: &Arc<Shared>) {
     let (token, targets) = {
         let mut push = shared.mobile.push.lock().unwrap();
-        let Some(token) = push.token.clone() else {
+        let Some(token) = push.registration.token().map(str::to_owned) else {
             return;
         };
         let targets: Vec<String> = push
@@ -311,28 +336,36 @@ fn sync_hosts(shared: &Arc<Shared>) {
         let task_shared = shared.clone();
         let token = token.clone();
         shared.spawn_blocking(move || {
-            let saved = task_shared
-                .mobile
+            let mobile = &task_shared.mobile;
+            if !mobile
+                .push
+                .lock()
+                .unwrap()
+                .registration_current(&host, &token)
+            {
+                return;
+            }
+            let saved = mobile
                 .prefs
                 .set_string(&format!("{TOKEN_PREFIX}{host}"), &token);
             if let Err(error) = saved {
-                task_shared
-                    .mobile
-                    .push
-                    .lock()
-                    .unwrap()
-                    .registered
-                    .remove(&host);
-                task_shared.mobile.report(format!(
-                    "Could not save the Expo token for later host revocation: {error}"
+                let mut push = mobile.push.lock().unwrap();
+                if push.registered.get(&host) == Some(&token) {
+                    push.registered.remove(&host);
+                }
+                drop(push);
+                mobile.report(format!(
+                    "Could not save push registration for later removal: {}",
+                    error.kind()
                 ));
                 return;
             }
-            let still_current = {
-                let push = task_shared.mobile.push.lock().unwrap();
-                push.connected.contains_key(&host) && push.token.as_deref() == Some(token.as_str())
-            };
-            if still_current {
+            if mobile
+                .push
+                .lock()
+                .unwrap()
+                .registration_current(&host, &token)
+            {
                 task_shared.core.notify(
                     &host,
                     json!({"type": "register_push_token", "token": token}),
@@ -421,6 +454,13 @@ pub(crate) fn request_notifications(
         let check = task_shared.mobile.permission_check.lock().await;
         let permission = crate::native::notification_permission(request_permission).await;
         if let Ok(permission) = &permission {
+            task_shared
+                .mobile
+                .push
+                .lock()
+                .unwrap()
+                .registration
+                .permission(permission.allowed());
             let _ = task_shared
                 .mobile
                 .push_requests
@@ -509,19 +549,26 @@ async fn sync_push(shared: &Arc<Shared>, permission: PermissionState) -> Result<
             tokio::task::spawn_blocking(move || prefs_shared.mobile.prefs.remove(BACKGROUND_ERROR))
                 .await;
     }
-    if let Some(error) = background.or(stored) {
+    if let Some(error) = background {
         shared.mobile.report(error);
+    } else if stored.is_some() {
+        // Older builds stored the native exception, which can contain private data.
+        shared
+            .mobile
+            .report("Could not show a background notification. Check notification settings.");
     }
-    if !shared.mobile.push_available().await? {
-        return Ok(());
-    }
-    if !permission.allowed() {
-        {
-            let mut push = shared.mobile.push.lock().unwrap();
-            push.token = None;
-            push.device_token = None;
-        }
-        for (host, _) in saved_token_hosts(shared) {
+    if !permission.allowed() || !shared.mobile.push_available().await? {
+        // Keep offline hosts' saved tokens until they connect or are removed.
+        let connected: Vec<_> = shared
+            .mobile
+            .push
+            .lock()
+            .unwrap()
+            .connected
+            .keys()
+            .cloned()
+            .collect();
+        for host in connected {
             revoke(shared, &host).await;
         }
         return Ok(());
@@ -539,14 +586,14 @@ async fn sync_push(shared: &Arc<Shared>, permission: PermissionState) -> Result<
         );
         return Err(error.into());
     }
-    let (changed, has_token) = {
-        let push = shared.mobile.push.lock().unwrap();
-        (
-            push.device_token.as_deref() != Some(device_token.as_str()),
-            push.token.is_some(),
-        )
-    };
-    if changed || !has_token {
+    let exchange = shared
+        .mobile
+        .push
+        .lock()
+        .unwrap()
+        .registration
+        .begin_exchange(&device_token);
+    if exchange {
         let next = expo::issue(shared, &device_token).await?;
         // Retire each previous backend subscription before replacing its identity.
         for (host, old) in saved_token_hosts(shared) {
@@ -554,31 +601,38 @@ async fn sync_push(shared: &Arc<Shared>, permission: PermissionState) -> Result<
                 revoke(shared, &host).await;
             }
         }
-        let mut push = shared.mobile.push.lock().unwrap();
-        push.token = Some(next);
-        push.device_token = Some(device_token);
+        shared
+            .mobile
+            .push
+            .lock()
+            .unwrap()
+            .registration
+            .issued(device_token, next);
     }
     sync_hosts(shared);
     Ok(())
 }
 
-/// Expo's FCM transport stores application data as JSON in `body`
-/// (original `mobileNotificationData`).
-#[cfg(target_os = "android")]
-pub(crate) fn notification_data(raw: &Map<String, Value>) -> Map<String, Value> {
-    match raw.get("body") {
-        Some(Value::String(body)) => match serde_json::from_str::<Value>(body) {
-            Ok(Value::Object(map)) => map,
-            _ => raw.clone(),
-        },
-        Some(Value::Object(map)) => map.clone(),
-        _ => raw.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_registration_interrupted_before_send_releases_only_its_own_reservation() {
+        let mut push = PushState::default();
+        push.registration.permission(true);
+        assert!(push.registration.begin_exchange("device"));
+        push.registration.issued("device".into(), "token".into());
+        push.registered.insert("host".into(), "token".into());
+        assert!(push.registration_current("host", "token"));
+        push.registration.permission(false);
+        assert!(!push.registration_current("host", "token"));
+        assert!(!push.registered.contains_key("host"));
+
+        push.registered.insert("host".into(), "replacement".into());
+        assert!(!push.registration_current("host", "token"));
+        assert_eq!(push.registered["host"], "replacement");
+    }
 
     #[test]
     fn a_connection_link_is_deduplicated_only_until_gui_delivery() {

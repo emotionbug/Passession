@@ -4,12 +4,12 @@ use makepad_widgets::*;
 use paseo_gui_core::{CoreError, CoreHandle};
 use serde_json::{Value, json};
 
-use super::handoff::{Destination, destinations, open_reviewed_draft};
-use super::inbox::{action, tail};
+use super::handoff::{Destination, ModelPicker, destinations, reviewed_draft};
+use super::inbox::{action, open_destination, session_owner, tail};
 use super::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, hint, separator};
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
 use crate::features::git::{pull_request as pr, wire};
-use crate::shell::{PaseoShell, activity::exact_host, hosts, response_message, ui::Ui};
+use crate::shell::{PaseoShell, response_message, ui::Ui};
 
 const FILES: usize = 32;
 const MODEL_ROWS: usize = 30;
@@ -254,8 +254,7 @@ struct Review {
     ci: Option<Evidence>,
     threads: Option<Evidence>,
     pr: Option<i64>,
-    choices: Vec<Destination>,
-    selected: Option<usize>,
+    picker: ModelPicker,
     catalog: Option<String>,
     choosing: bool,
     search: Field,
@@ -274,8 +273,7 @@ impl Review {
             ci: None,
             threads: None,
             pr: None,
-            choices: Vec::new(),
-            selected: None,
+            picker: ModelPicker::default(),
             catalog: None,
             choosing: false,
             search: Field::new("", &tr("modelSelector.searchAllPlaceholder")),
@@ -283,10 +281,21 @@ impl Review {
         }
     }
 
+    fn refresh(&mut self) {
+        // Refresh is offered only after every read (including the one-shot diff) settled.
+        self.picker.refresh();
+        self.branch = None;
+        self.diff = None;
+        self.commands = None;
+        self.ci = None;
+        self.threads = None;
+        self.pr = None;
+        self.catalog = None;
+    }
+
     fn load(&mut self, ops: &mut SheetOps) {
         let t = &self.target;
-        let host = exact_host(&ops.state, &t.server_id);
-        if let Some(a) = host.and_then(|h| h.agent(t.id.as_deref().unwrap_or_default())) {
+        if let Some((_, a)) = session_owner(&ops.state, t) {
             self.source_model =
                 j::text_or(&a["runtimeInfo"], "model", j::text(a, "model")).to_owned();
         }
@@ -446,7 +455,7 @@ impl Sheet for Review {
         if self.choosing {
             self.search.draw(cx, scope, rect(x, y, w, 44.0));
             top += 48.0;
-            let mut results = self.choices.iter().enumerate().filter(|(_, c)| {
+            let mut results = self.picker.choices.iter().enumerate().filter(|(_, c)| {
                 self.query.is_empty()
                     || [&c.label, &c.provider_label, &c.model]
                         .iter()
@@ -460,8 +469,8 @@ impl Sheet for Review {
                     x,
                     top,
                     w,
-                    &format!("model:{index}"),
-                    if self.selected == Some(index) {
+                    &self.picker.row_id(index),
+                    if self.picker.selected == Some(index) {
                         "check"
                     } else {
                         "bot"
@@ -493,21 +502,16 @@ impl Sheet for Review {
             &format!("{} · {source}", tr("reviewCenter.author")),
             false,
         );
-        if !self.choices.is_empty() {
+        if !self.picker.choices.is_empty() {
             let label = self
-                .selected
-                .map(|i| {
-                    format!(
-                        "{} · {}",
-                        self.choices[i].provider_label, self.choices[i].label
-                    )
-                })
+                .picker
+                .current()
+                .map(|choice| format!("{} · {}", choice.provider_label, choice.label))
                 .unwrap_or_else(|| tr("reviewCenter.reviewer"));
             top += action(ui, cx, x, top, w, "choose", "bot", &label);
             if self.source_model.is_empty()
-                || self.selected.is_none_or(|i| {
-                    model_name(&self.choices[i].model)
-                        .eq_ignore_ascii_case(model_name(&self.source_model))
+                || self.picker.current().is_none_or(|choice| {
+                    model_name(&choice.model).eq_ignore_ascii_case(model_name(&self.source_model))
                 })
             {
                 top += hint(ui, cx, x, top, w, &tr("reviewCenter.noAlternate"), false);
@@ -517,7 +521,9 @@ impl Sheet for Review {
         }
         top += hint(ui, cx, x, top, w, &tr("reviewCenter.scope"), false);
         if self.ready() {
-            if self.selected.is_some() && self.branch.as_ref().is_some_and(|item| !item.problems) {
+            if self.picker.current().is_some()
+                && self.branch.as_ref().is_some_and(|item| !item.problems)
+            {
                 top += action(
                     ui,
                     cx,
@@ -578,51 +584,30 @@ impl Sheet for Review {
             "sheet:back" => self.choosing = false,
             "refresh" | "draft" if self.ready() => {
                 let t = &self.target;
-                if !exact_host(&ops.state, &t.server_id).is_some_and(|host| {
-                    host.connected()
-                        && host
-                            .agent(t.id.as_deref().unwrap_or_default())
-                            .is_some_and(|a| !hosts::is_archived(a) && a["cwd"] == t.cwd)
-                }) {
+                if session_owner(&ops.state, t).is_none() {
                     ops.toast(tr("work.unavailable"), true);
                     return SheetFlow::Close;
                 }
                 if id == "refresh" {
-                    let t = t.clone();
-                    ops.run(move |shell, cx, ui| open(shell, cx, ui, t));
-                    return SheetFlow::Close;
+                    self.refresh();
+                    self.load(ops);
+                    return SheetFlow::Stay;
                 }
-                if let Some(c) = self.selected.and_then(|i| self.choices.get(i)) {
-                    let prompt = self.draft();
-                    let t = t.clone();
-                    let provider = c.provider.clone();
-                    let model = c.model.clone();
-                    ops.run(move |shell, cx, ui| {
-                        if shell.data.page.is_some() {
-                            crate::shell::commands::close_page(shell, cx);
-                        }
-                        open_reviewed_draft(
-                            ui,
-                            &t,
-                            tr("work.review"),
-                            prompt,
-                            &provider,
-                            Some(&model),
-                        );
-                    });
-                    return SheetFlow::Close;
-                }
-            }
-            _ if self.choosing => {
-                if let Some(i) = id
-                    .strip_prefix("model:")
-                    .and_then(|i| i.parse::<usize>().ok())
-                    .filter(|i| *i < self.choices.len())
+                if let Some(c) = self.picker.current()
+                    && self.branch.as_ref().is_some_and(|item| !item.problems)
                 {
-                    self.selected = Some(i);
-                    self.choosing = false;
+                    let draft = reviewed_draft(
+                        t,
+                        tr("work.review"),
+                        self.draft(),
+                        &c.provider,
+                        Some(&c.model),
+                    );
+                    open_destination(ops, draft);
+                    return SheetFlow::Close;
                 }
             }
+            _ if self.choosing && self.picker.choose(id) => self.choosing = false,
             _ => (),
         }
         SheetFlow::Stay
@@ -637,8 +622,15 @@ impl Sheet for Review {
         if tag == "diff" {
             self.observation = None;
         }
-        let error =
-            response_message(result).or_else(|| result.as_ref().ok().and_then(wire::payload_error));
+        let error = response_message(result)
+            .or_else(|| result.as_ref().ok().and_then(wire::payload_error))
+            .or_else(|| {
+                let payload = result.as_ref().ok()?;
+                let wrong_session =
+                    tag == "commands" && payload["agentId"].as_str() != self.target.id.as_deref();
+                (wrong_session || session_owner(&ops.state, &self.target).is_none())
+                    .then(|| tr("work.unavailable"))
+            });
         if let Some(error) = error {
             // Diagnostics are local; a new reviewer may use a different host account.
             let unknown = tr("reviewCenter.unknown");
@@ -658,9 +650,10 @@ impl Sheet for Review {
             match tag {
                 "branch" => self.load_checkout(payload, ops),
                 "catalog" => {
-                    self.choices = destinations(payload);
-                    self.selected = independent(&self.choices, &self.source_model);
-                    self.catalog = Some(if self.choices.is_empty() {
+                    self.picker.loaded(destinations(payload), |choices| {
+                        independent(choices, &self.source_model)
+                    });
+                    self.catalog = Some(if self.picker.choices.is_empty() {
                         tr("handoff.noModels")
                     } else {
                         String::new()
@@ -690,6 +683,26 @@ mod tests {
         let c = &choices[independent(&choices, "author").unwrap()];
         assert_eq!((&*c.provider, &*c.model), ("omp", "reviewer"));
         assert_eq!(independent(&choices[..1], "author"), None);
+    }
+
+    #[test]
+    fn evidence_refresh_drops_the_previous_pr_but_keeps_the_chosen_reviewer() {
+        let mut review = Review::new(PanelTarget::agent("host", "dir", "/repo", "session", ""));
+        let choices = || {
+            destinations(&json!({"entries":[
+                {"provider":"omp","status":"ready","models":[{"id":"auto"},{"id":"chosen"}]}
+            ]}))
+        };
+        review.picker.loaded(choices(), |_| Some(0));
+        let hit = review.picker.row_id(1);
+        assert!(review.picker.choose(&hit));
+        review.pr = Some(10);
+        review.threads = Some(Evidence::info("old thread".into()));
+        review.refresh();
+        assert!(!review.draft().contains("PR #10"));
+        assert!(!review.draft().contains("old thread"));
+        review.picker.loaded(choices(), |_| Some(0));
+        assert_eq!(review.picker.current().unwrap().model, "chosen");
     }
 
     #[test]

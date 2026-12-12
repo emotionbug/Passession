@@ -5,8 +5,11 @@ plugins {
 }
 
 // Sessions Firebase credentials are optional, staged by xtask and must belong to sh.paseo.sessions.
-if (file("google-services.json").isFile) {
+val firebaseConfigured = file("google-services.json").isFile
+if (firebaseConfigured) {
     apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.warn("Local notifications only. For Android push, set GOOGLE_SERVICES_FILE_SESSIONS to the sh.paseo.sessions google-services.json before building.")
 }
 
 fun required(name: String): String =
@@ -69,6 +72,7 @@ android {
 
     defaultConfig {
         applicationId = "sh.paseo.sessions"
+        manifestPlaceholders["paseoFirebaseConfigured"] = firebaseConfigured
         // Same floor as the Flutter client. The native library links the API 24
         // NDK sysroot; xtask rejects libraries that need newer system libraries.
         minSdk = 24

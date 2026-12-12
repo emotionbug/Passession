@@ -187,7 +187,6 @@ struct AgentCell {
     // Directory reads can fall back to a stored record without waiting on `data`.
     // Keep the live requests available separately; the record never contains them.
     directory_permissions: StdMutex<Vec<Value>>,
-    prompt_order: Arc<Mutex<()>>,
     mutation: Mutex<()>,
     commit: Mutex<()>,
     timeline: Arc<StdMutex<Timeline>>,
@@ -244,6 +243,8 @@ pub struct AgentManager {
     /// Per-parent gates: child reads shared, parent start/replay exclusive.
     child_read_gates: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     team_locks: storage::KeyLocks,
+    /// Direct prompts and operator Stop share a FIFO even across loads and replacements.
+    prompt_order: storage::KeyLocks,
     events: broadcast::Sender<Arc<Value>>,
     publications: state_publications::StatePublications,
     closing: AtomicBool,
@@ -271,6 +272,7 @@ impl AgentManager {
             child_replays: history_read::ReplayWaiters::default(),
             child_read_gates: Mutex::new(HashMap::new()),
             team_locks: storage::KeyLocks::default(),
+            prompt_order: storage::KeyLocks::default(),
             events,
             publications: state_publications::StatePublications::default(),
             closing: AtomicBool::new(false),
@@ -780,7 +782,6 @@ impl AgentManager {
                 pending_replacement: false,
             }),
             directory_permissions: StdMutex::default(),
-            prompt_order: Arc::new(Mutex::new(())),
             mutation: Mutex::new(()),
             commit: Mutex::new(()),
             timeline: Arc::new(StdMutex::new(timeline)),

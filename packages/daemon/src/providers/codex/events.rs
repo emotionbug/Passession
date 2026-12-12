@@ -27,14 +27,87 @@ impl LiveTurnItems {
     }
 
     fn cancel_previews(self, child: Option<&str>, events: &mut Vec<Value>) {
-        events.extend(self.plan_previews.into_iter().filter_map(|(id, text)| {
-            Some(timeline(child, plan_preview(&id, &text?, "canceled")))
-        }));
+        events.extend(
+            self.plan_previews.into_iter().filter_map(|(id, text)| {
+                Some(timeline(child, plan_preview(&id, &text?, "canceled")))
+            }),
+        );
+    }
+}
+
+impl State {
+    pub(super) fn live_child_turn(&self, params: &Value) -> bool {
+        let Some(thread) = params["threadId"].as_str() else {
+            return false;
+        };
+        self.thread.as_deref() != Some(thread)
+            && self
+                .children
+                .get(thread)
+                .is_some_and(|child| child["status"] == "running")
+            && self
+                .live_items
+                .get(thread)
+                .is_some_and(|turn| params["turnId"] == turn.id)
+    }
+
+    pub(super) fn cancel_foreground(
+        &mut self,
+        provider: &str,
+        events: &mut Vec<Value>,
+    ) -> Result<()> {
+        if let Some(native) = self.native_turn.take() {
+            let thread = self.thread.as_deref();
+            self.pending.retain(|_, pending| {
+                pending.params["threadId"].as_str() != thread || pending.params["turnId"] != native
+            });
+            self.interrupted.insert(native);
+        }
+        if let Some(items) = self.live_items.remove("") {
+            items.cancel_previews(None, events);
+        }
+        for _ in self.compactions.drain() {
+            events
+                .push(json!({"type":"timeline","item":{"type":"compaction","status":"completed"}}));
+        }
+        for request in self.async_questions.pending(provider) {
+            if let Some(id) = request["id"].as_str() {
+                let resolution = json!({"behavior":"deny","message":"Interrupted"});
+                let prepared = self.async_questions.prepare_response(id, &resolution)?;
+                let item = self.async_questions.complete(prepared)?;
+                events.push(json!({"type":"timeline","item":item}));
+                events.push(
+                    json!({"type":"permission_resolved","requestId":id,"resolution":resolution}),
+                );
+            }
+        }
+        self.finish_foreground(
+            json!({"type":"turn_canceled","reason":"interrupted"}),
+            events,
+        );
+        Ok(())
+    }
+
+    fn finish_foreground(&mut self, terminal: Value, events: &mut Vec<Value>) {
+        events.push(terminal);
+        if let Some(turn) = self.foreground.take() {
+            for event in events {
+                if event.get("turnId").is_none() {
+                    event["turnId"] = json!(turn);
+                }
+            }
+        }
+        self.native_turn = None;
+        self.client_message = None;
+        self.last_plan = None;
+        self.text.clear();
+        self.outputs.clear();
     }
 }
 
 impl CodexSession {
     pub(super) async fn handle_frame(&self, frame: Value) -> Result<()> {
+        let _frames = self.frame_gate.lock().await;
         let mut queue = VecDeque::from([frame]);
         while let Some(frame) = queue.pop_front() {
             let method = frame["method"]
@@ -53,6 +126,19 @@ impl CodexSession {
                 let params = frame["params"].clone();
                 match permissions::request(&self.spec.id, id.clone(), method, params) {
                     Ok(pending) => {
+                        let interrupted = {
+                            let s = self.state.lock().unwrap();
+                            pending.params["threadId"].as_str() == s.thread.as_deref()
+                                && pending.params["turnId"]
+                                    .as_str()
+                                    .is_some_and(|turn| s.interrupted.contains(turn))
+                        };
+                        if interrupted {
+                            self.client
+                                .reply(id.clone(), permissions::deny(&pending))
+                                .await?;
+                            continue;
+                        }
                         let question = matches!(
                             pending.method.as_str(),
                             "item/tool/requestUserInput" | "tool/requestUserInput"
@@ -224,6 +310,22 @@ impl CodexSession {
             .as_ref()
             .filter(|id| s.thread.as_ref() != Some(*id))
             .cloned();
+        // A stopped run's buffered frames must not acquire the replacement's
+        // foreground ID. Moderation can still retract a previously shown reply.
+        if child.is_none()
+            && params["turnId"]
+                .as_str()
+                .or(params["turn"]["id"].as_str())
+                .is_some_and(|turn| s.interrupted.contains(turn))
+        {
+            let correction = method == "item/completed"
+                && projection::moderation_notice(&params["item"]).is_some();
+            let child_update = matches!(method.as_str(), "item/started" | "item/completed")
+                && !projection::child_threads(&params["item"]).is_empty();
+            if !correction && !child_update {
+                return Ok((events, replay));
+            }
+        }
         if let Some(id) = &child
             && !s.children.contains_key(id)
         {
@@ -407,8 +509,7 @@ impl CodexSession {
                 let live_key = child.as_deref().unwrap_or("");
                 if s.live_items.get(live_key).is_some_and(|turn| {
                     params["turn"]["id"].as_str().is_none_or(|id| id == turn.id)
-                })
-                    && let Some(items) = s.live_items.remove(live_key)
+                }) && let Some(items) = s.live_items.remove(live_key)
                 {
                     items.cancel_previews(child.as_deref(), &mut events);
                 }
@@ -432,6 +533,10 @@ impl CodexSession {
                         return Ok((events, replay));
                     }
                     if s.native_turn.is_none() && s.foreground.is_none() {
+                        return Ok((events, replay));
+                    }
+                    if status == "interrupted" {
+                        s.cancel_foreground(&self.spec.id, &mut events)?;
                         return Ok((events, replay));
                     }
                     for _ in s.compactions.drain() {
@@ -473,40 +578,12 @@ impl CodexSession {
                             .push(json!({"type":"permission_requested","request":pending.request}));
                         s.pending.insert(id, pending);
                     }
-                    if status == "interrupted" {
-                        for request in s.async_questions.pending(&self.spec.id) {
-                            if let Some(id) = request["id"].as_str() {
-                                let resolution = json!({"behavior":"deny","message":"Interrupted"});
-                                let prepared =
-                                    s.async_questions.prepare_response(id, &resolution)?;
-                                let item = s.async_questions.complete(prepared)?;
-                                events.push(json!({"type":"timeline","item":item}));
-                                events.push(json!({"type":"permission_resolved","requestId":id,"resolution":resolution}));
-                            }
-                        }
-                    }
-                    let mut event = match status {
-                        "failed" => {
-                            json!({"type":"turn_failed","error":params["turn"]["error"]["message"].as_str().unwrap_or("Codex turn failed")})
-                        }
-                        "interrupted" => json!({"type":"turn_canceled","reason":"interrupted"}),
-                        _ => json!({"type":"turn_completed","usage":s.usage}),
+                    let event = if status == "failed" {
+                        json!({"type":"turn_failed","error":params["turn"]["error"]["message"].as_str().unwrap_or("Codex turn failed")})
+                    } else {
+                        json!({"type":"turn_completed","usage":s.usage})
                     };
-                    if let Some(turn) = &s.foreground {
-                        event["turnId"] = json!(turn);
-                        for e in &mut events {
-                            if e.get("turnId").is_none() {
-                                e["turnId"] = json!(turn);
-                            }
-                        }
-                    }
-                    events.push(event);
-                    s.foreground = None;
-                    s.native_turn = None;
-                    s.client_message = None;
-                    s.last_plan = None;
-                    s.text.clear();
-                    s.outputs.clear();
+                    s.finish_foreground(event, &mut events);
                 }
             }
             "item/agentMessage/delta"
@@ -557,8 +634,11 @@ impl CodexSession {
                 {
                     // Do not copy the tool arguments or write progress into the result.
                     *previous = Some(message.into());
-                    events.push(timeline(child.as_deref(), json!({"type":"tool_call","callId":id,
-                        "name":name,"status":"running","metadata":{"progressMessage":message}})));
+                    events.push(timeline(
+                        child.as_deref(),
+                        json!({"type":"tool_call","callId":id,
+                        "name":name,"status":"running","metadata":{"progressMessage":message}}),
+                    ));
                 }
             }
             "item/plan/delta" => {
@@ -646,8 +726,10 @@ impl CodexSession {
                         events.push(timeline(child.as_deref(), item));
                     } else if let Some(child) = child.as_deref() {
                         let sources = moderation_preview_sources(&s, child, &id);
-                        events.push(json!({"type":"timeline_reconcile","reason":"codex_moderation",
-                            "messageId":id,"previewSources":sources}));
+                        events.push(
+                            json!({"type":"timeline_reconcile","reason":"codex_moderation",
+                            "messageId":id,"previewSources":sources}),
+                        );
                         events.push(json!({"type":"provider_subagent","event":{
                             "type":"codex_moderation","reason":"codex_moderation","id":child,
                             "messageId":id,"item":item}}));
@@ -655,8 +737,10 @@ impl CodexSession {
                         let turn = (params["turnId"].as_str() == s.native_turn.as_deref())
                             .then_some(s.foreground.as_deref())
                             .flatten();
-                        events.push(json!({"type":"timeline_reconcile","reason":"codex_moderation",
-                            "messageId":id,"turnId":turn,"item":item}));
+                        events.push(
+                            json!({"type":"timeline_reconcile","reason":"codex_moderation",
+                            "messageId":id,"turnId":turn,"item":item}),
+                        );
                     }
                     return Ok((events, replay));
                 }
@@ -739,7 +823,10 @@ impl CodexSession {
                 if entries.is_empty()
                     && let Some(text) = plan_preview_text.as_deref()
                 {
-                    events.push(timeline(child.as_deref(), plan_preview(&id, text, "canceled")));
+                    events.push(timeline(
+                        child.as_deref(),
+                        plan_preview(&id, text, "canceled"),
+                    ));
                 }
                 for mut item in entries {
                     if item["type"] == "user_message" {
@@ -795,7 +882,8 @@ impl CodexSession {
                             }
                         }
                     }
-                    if is_plan && child.is_none() && s.config["featureValues"]["plan_mode"] == true {
+                    if is_plan && child.is_none() && s.config["featureValues"]["plan_mode"] == true
+                    {
                         if let Some(text) = item["detail"]["text"].as_str() {
                             s.last_plan =
                                 Some((item["callId"].as_str().map(str::to_owned), text.into()));
@@ -864,14 +952,15 @@ impl CodexSession {
             "turn/plan/updated" => {
                 if let Some(explanation) = params["explanation"].as_str().map(str::trim)
                     && !explanation.is_empty()
-                    && LiveTurnItems::get(&mut s, child.as_deref(), &params["turnId"])
-                        .is_none_or(|turn| {
+                    && LiveTurnItems::get(&mut s, child.as_deref(), &params["turnId"]).is_none_or(
+                        |turn| {
                             if turn.plan_explanation.as_deref() == Some(explanation) {
                                 return false;
                             }
                             turn.plan_explanation = Some(explanation.to_owned());
                             true
-                        })
+                        },
+                    )
                 {
                     events.push(timeline(
                         child.as_deref(),
@@ -883,12 +972,9 @@ impl CodexSession {
                     // Checklist updates can arrive after the actual proposal.
                     if s.last_plan.as_ref().is_none_or(|(id, _)| id.is_none()) {
                         let mut text = String::new();
-                        for step in plan
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|step| step["step"].as_str().filter(|s| !s.trim().is_empty()))
-                        {
+                        for step in plan.as_array().into_iter().flatten().filter_map(|step| {
+                            step["step"].as_str().filter(|s| !s.trim().is_empty())
+                        }) {
                             if !text.is_empty() {
                                 text.push('\n');
                             }
@@ -942,14 +1028,18 @@ impl CodexSession {
                     .pending
                     .iter()
                     .find(|(_, p)| {
-                        p.elicitation.is_some()
-                            && p.native_id.as_ref() == Some(id)
+                        p.native_id.as_ref() == Some(id)
                             && p.params["threadId"] == params["threadId"]
                     })
                     .map(|(id, _)| id.clone());
-                if let Some(key) = key {
-                    s.pending.remove(&key);
-                    let resolution = crate::providers::mcp_elicitation::Answer::cancel().resolution();
+                if let Some(key) = key
+                    && let Some(pending) = s.pending.remove(&key)
+                {
+                    let resolution = if pending.elicitation.is_some() {
+                        crate::providers::mcp_elicitation::Answer::cancel().resolution()
+                    } else {
+                        json!({"behavior":"deny","message":"Permission request canceled"})
+                    };
                     events.push(json!({"type":"permission_resolved","requestId":key,"resolution":resolution}));
                 }
             }
@@ -1022,7 +1112,10 @@ impl CodexSession {
             };
             if update["type"] == "upsert" {
                 state.children.insert(id.to_owned(), update.clone());
-            } else if matches!(update["type"].as_str(), Some("timeline" | "codex_moderation")) {
+            } else if matches!(
+                update["type"].as_str(),
+                Some("timeline" | "codex_moderation")
+            ) {
                 if update["item"]["metadata"]["progressMessage"].is_string()
                     && update["item"].get("detail").is_none()
                 {

@@ -860,7 +860,9 @@ impl Mapper {
             "subagent_event" if self.family=="omp"=>{
                 let p = &frame["payload"];
                 let id = string(&p["id"]);
-                if p["event"]["type"] == "message_end" && !self.extensions.omp_stopped(id) {
+                if p["event"]["type"] == "message_end" && !self.extensions.omp_stopped(id)
+                    && p["parentToolCallId"].as_str().zip(self.omp_owner(id)).is_none_or(|(source, current)| source == current)
+                {
                     let child = self.child_mappers.entry(id.into())
                         .or_insert_with(|| Box::new(Mapper::new("omp",&self.provider).native_ids()));
                     for e in child.replay_message(&p["event"]["message"],None) {
@@ -1539,9 +1541,30 @@ mod tests {
         mapper.end_turn();
         mapper.begin_turn("replacement");
         assert!(mapper.map(&lifecycle("old", "started")).is_empty());
+        assert!(
+            mapper
+                .map(&json!({"type":"subagent_lifecycle",
+            "payload":{"id":"worker","status":"started"}}))
+                .is_empty()
+        );
         let restarted = mapper.map(&lifecycle("new", "started"));
         assert_eq!(restarted[0]["event"]["status"], "running");
         assert!(mapper.map(&lifecycle("old", "aborted")).is_empty());
+        assert!(
+            mapper
+                .map(&json!({"type":"subagent_progress",
+            "payload":{"progress":{"id":"worker","parentToolCallId":"old","status":"completed"}}}))
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .map(&json!({"type":"subagent_event","payload":{
+                    "id":"worker","parentToolCallId":"old",
+                    "event":{"type":"message_end","message":{"role":"assistant",
+                        "content":[{"type":"text","text":"obsolete answer"}]}}
+                }}))
+                .is_empty()
+        );
         let stale = mapper.map(&json!({"type":"message_end","message":{
             "role":"custom","customType":"async-result","display":true,"content":"obsolete answer",
             "details":{"jobs":[{"agentId":"worker","type":"task","status":"failed"}]}
@@ -1550,6 +1573,27 @@ mod tests {
         assert_eq!(mapper.running_omp_children(), ["worker"]);
         let finished = mapper.map(&lifecycle("new", "completed"));
         assert_eq!(finished[0]["event"]["status"], "completed");
+    }
+
+    #[test]
+    fn late_cancel_ack_does_not_hide_an_async_result_from_a_replacement_worker() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("turn");
+        for owner in ["first", "second"] {
+            mapper.map(&json!({"type":"subagent_lifecycle","payload":{
+                "id":"worker","status":"started","parentToolCallId":owner
+            }}));
+        }
+        assert!(mapper.interrupt_omp_child("worker", "first").is_empty());
+        let delivered = mapper.map(&json!({"type":"message_end","message":{
+            "role":"custom","customType":"async-result","display":true,"content":"new answer",
+            "details":{"jobs":[{"agentId":"worker","type":"task","status":"completed"}]}
+        }}));
+        assert!(
+            delivered
+                .iter()
+                .any(|e| e["event"]["id"] == "worker" && e["event"]["status"] == "completed")
+        );
     }
 
     #[test]

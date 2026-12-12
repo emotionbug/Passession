@@ -402,6 +402,12 @@ final class PaseoBridge {
         }
         // Preparation and an already-started write own their completion until
         // streams close, even if this activity is destroyed in the meantime.
+        // The replacement activity cannot complete requests owned by this bridge.
+        // Otherwise Rust's serialized permission check stalls every later push sync.
+        for (PermissionRequest request : permissionRequests.values()) {
+            nativeResult(request.id, error("permission_interrupted", "The permission request was interrupted. Try again."));
+        }
+        permissionRequests.clear();
         if (current == this) current = null;
         if (audio != null) audio.release();
     }
@@ -554,10 +560,14 @@ final class PaseoBridge {
                     return ok(null);
                 }
                 case "notify":
-                    PaseoNotifications.show(activity, args.getInt("id"), args.optString("title", ""),
-                            args.isNull("body") ? null : args.optString("body"), args.getString("payload"),
-                            args.optBoolean("sound", true), -1);
-                    return ok(null);
+                    try {
+                        PaseoNotifications.show(activity, args.getInt("id"), args.optString("title", ""),
+                                args.isNull("body") ? null : args.optString("body"), args.getString("payload"),
+                                args.optBoolean("sound", true), -1);
+                        return ok(null);
+                    } catch (SecurityException denied) {
+                        return error("notification_permission", "Check Android notification settings and the default channel.");
+                    }
                 case "setBadge":
                     PaseoNotifications.setBadge(activity, args.optInt("count"));
                     return ok(null);
@@ -618,9 +628,9 @@ final class PaseoBridge {
                     return ok(backgroundRestrictions());
                 case "takeBackgroundError": {
                     SharedPreferences preferences = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
-                    String value = preferences.getString("backgroundError", null);
-                    if (value != null) preferences.edit().remove("backgroundError").apply();
-                    return ok(value);
+                    if (!preferences.contains("backgroundError")) return ok(null);
+                    preferences.edit().remove("backgroundError").apply();
+                    return ok("Could not show a push notification. Check Android notification settings and the default channel.");
                 }
                 default:
                     return error("unsupported", "Unknown Android bridge call " + method);
@@ -820,14 +830,22 @@ final class PaseoBridge {
                         share(id, new File(args.getString("path")), args.optString("mime", "application/octet-stream"), args.optString("name"));
                         break;
                     case "permission":
-                        permission(id, args.getString("permission"), args.optBoolean("request"));
+                        try {
+                            permission(id, args.getString("permission"), args.optBoolean("request"));
+                        } catch (RuntimeException failure) {
+                            nativeResult(id, error("permission", "Could not check permission. Check Android settings."));
+                        }
                         break;
                     case "openPermissionSettings":
                         openPermissionSettings(id, args.getString("target"),
                                 args.isNull("channel") ? null : args.getString("channel"));
                         break;
                     case "pushProvisioned":
-                        nativeResult(id, ok(PaseoPush.provisioned(activity)));
+                        try {
+                            nativeResult(id, ok(PaseoPush.provisioned(activity)));
+                        } catch (RuntimeException error) {
+                            nativeResult(id, error("push_configuration", "Could not check Firebase configuration. Try again."));
+                        }
                         break;
                     case "pushToken":
                         PaseoPush.token(activity, id);
@@ -1119,7 +1137,7 @@ final class PaseoBridge {
         }
     }
 
-    /** Set once the OS prompt was requested for a runtime permission. */
+    /** Set once the OS returned a decision for a runtime permission. */
     private static String askedKey(String permission) {
         return "permissionAsked." + permission;
     }
@@ -1130,6 +1148,10 @@ final class PaseoBridge {
      * (only system settings can change it).
      */
     private void permission(long id, String kind, boolean request) {
+        if (destroyed) {
+            nativeResult(id, error("permission_interrupted", "The permission request was interrupted. Try again."));
+            return;
+        }
         String permission;
         if ("camera".equals(kind)) {
             permission = Manifest.permission.CAMERA;
@@ -1153,31 +1175,45 @@ final class PaseoBridge {
         }
         // A blocked permission is still requested: Android answers at once without
         // a prompt, and a reset in system settings ("Ask every time") prompts again.
-        preferences.edit().putBoolean(askedKey(permission), true).apply();
         int code = requestCode();
         permissionRequests.put(code, new PermissionRequest(id, permission));
-        activity.requestPermissions(new String[]{permission}, code);
+        try {
+            activity.requestPermissions(new String[]{permission}, code);
+        } catch (RuntimeException error) {
+            permissionRequests.remove(code);
+            throw error;
+        }
     }
 
     /** A permission not granted: Android shows a rationale only while it still prompts. */
     private String deniedState(String permission, boolean asked) {
-        if (!asked) return "notDetermined";
-        return activity.shouldShowRequestPermissionRationale(permission) ? "denied" : "blocked";
+        if (activity.shouldShowRequestPermissionRationale(permission)) return "denied";
+        return asked || activity.getPackageManager().isPermissionRevokedByPolicy(permission, activity.getPackageName())
+                ? "blocked" : "notDetermined";
     }
 
     void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         PermissionRequest request = permissionRequests.remove(requestCode);
         if (request == null) return;
         if (grantResults.length == 0) {
-            // Interrupted before the user chose: nothing was decided.
-            activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
-                    .remove(askedKey(request.permission)).apply();
-            nativeResult(request.id, ok("notDetermined"));
+            // Interrupted before a choice: preserve any earlier refusal.
+            permission(request.id, request.permission.equals(Manifest.permission.CAMERA) ? "camera" : "notifications", false);
             return;
         }
         boolean granted = grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        SharedPreferences preferences = activity.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+        String key = askedKey(request.permission);
+        // Back on Android 15 can return a nonempty DENIED result with no
+        // decision. A first explicit refusal allows a rationale; dismissing
+        // the prompt must not permanently replace Allow with Open settings.
+        boolean notifications = Manifest.permission.POST_NOTIFICATIONS.equals(request.permission);
+        String state = granted ? "granted" : deniedState(request.permission,
+                !notifications || preferences.getBoolean(key, false));
+        if (!"notDetermined".equals(state)) {
+            preferences.edit().putBoolean(key, true).apply();
+        }
         if (granted) PaseoTailnetService.refresh();
-        nativeResult(request.id, ok(granted ? "granted" : deniedState(request.permission, true)));
+        nativeResult(request.id, ok(state));
     }
 
     /**

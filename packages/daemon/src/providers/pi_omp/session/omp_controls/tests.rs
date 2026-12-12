@@ -83,6 +83,7 @@ fn fake_native_omp() {
     let interrupt_fixture = args.lines().any(|arg| arg == INTERRUPT_FIXTURE);
     let mut old_child = interrupt_fixture;
     let mut finishing_child = false;
+    let mut replacement = false;
     let mut redirected = false;
     let mut cancelled_jobs = false;
     let mut abort_count = 0;
@@ -588,6 +589,10 @@ fn fake_native_omp() {
             "prompt" => {
                 let (name, args) = slash(q["message"].as_str().unwrap()).unwrap();
                 respond(&q, Value::Null);
+                if name == "hold_extension" {
+                    println!("{}", notice("hold", "Extension waiting".into()));
+                    continue;
+                }
                 if catalog_bridge.as_deref() == Some(name) {
                     let payload: Value =
                         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
@@ -770,8 +775,14 @@ fn fake_native_omp() {
             }
             "get_subagents" if interrupt_fixture => {
                 let mut roster = Vec::new();
-                if old_child {
-                    roster.push(json!({"id":"child-42","status":"running"}));
+                if replacement {
+                    roster.push(json!({"id":"child-42","status":"running","parentToolCallId":"replacement"}));
+                } else if old_child {
+                    let mut child = json!({"id":"child-42","status":"running"});
+                    if args.lines().any(|arg| arg == "--paseo-reused-child") {
+                        child["parentToolCallId"] = json!("old");
+                    }
+                    roster.push(child);
                 }
                 if redirected {
                     roster.push(
@@ -794,6 +805,20 @@ fn fake_native_omp() {
                     "suppress task deliveries first"
                 );
                 match q["subagentId"].as_str().unwrap() {
+                    "child-42" if args.lines().any(|arg| arg == "--paseo-reused-child") => {
+                        assert!(
+                            !replacement,
+                            "must not retry cancellation against the new worker"
+                        );
+                        replacement = true;
+                        println!(
+                            "{}",
+                            json!({"type":"subagent_lifecycle","payload":{
+                                "id":"child-42","status":"started","parentToolCallId":"replacement"
+                            }})
+                        );
+                        respond(&q, json!({"cancelled":false}));
+                    }
                     "child-42" if args.lines().any(|arg| arg == "--paseo-late-cancel") => {
                         finishing_child = true;
                         respond(&q, json!({"cancelled":false}));
@@ -1460,6 +1485,52 @@ async fn omp_user_steer_admits_before_stopping_only_prior_tasks() {
     })
     .await;
     assert_eq!(done["turnId"], start["turnId"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_extension_request_does_not_block_the_next_idle_operation() {
+    let (_root, session, mut events) = open_fixture(true).await;
+    {
+        let request = session.inner.extension("hold_extension", json!({}));
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("unexpected extension result: {result:?}"),
+            _ = until(&mut events, |event| event["item"]["message"] == "Extension waiting") => {}
+        }
+    }
+    assert!(!session.inner.state.lock().unwrap().busy());
+    session
+        .start_turn(json!("no assistant"), json!({}))
+        .await
+        .unwrap();
+    until(&mut events, |e| e["type"] == "turn_completed").await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_cancel_confirmation_distinguishes_reused_worker_names() {
+    let (_root, session, mut events) =
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-reused-child"]).await;
+    let runtime = session.inner.runtime().unwrap();
+    let captured = session.inner.capture_omp_children(&runtime).await.unwrap();
+    session
+        .inner
+        .cancel_omp_children(&runtime, captured)
+        .await
+        .unwrap();
+    let event = until(&mut events, |e| e["event"]["id"] == "child-42").await;
+    assert_eq!(event["event"]["toolCallId"], "replacement");
+    assert_eq!(
+        session
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .mapper
+            .running_omp_children(),
+        ["child-42"]
+    );
     session.close().await.unwrap();
 }
 

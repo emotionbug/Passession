@@ -25,6 +25,7 @@ pub(super) struct State {
     pub config: Value,
     pub thread: Option<String>,
     pub native_turn: Option<String>,
+    pub interrupted: HashSet<String>,
     pub foreground: Option<String>,
     pub client_message: Option<String>,
     pub next_turn: u64,
@@ -76,6 +77,7 @@ pub(super) struct CodexSession {
     self_weak: std::sync::Weak<Self>,
     reconnect_gate: AsyncMutex<()>,
     pub gate: AsyncMutex<()>,
+    pub frame_gate: AsyncMutex<()>,
     pub changed: Notify,
     pub skills: Mutex<Option<Vec<Value>>>,
     metadata: Mutex<Arc<Metadata>>,
@@ -475,6 +477,7 @@ impl CodexSession {
                 config,
                 thread: native,
                 native_turn: None,
+                interrupted: HashSet::new(),
                 foreground: None,
                 client_message: None,
                 next_turn: 0,
@@ -513,6 +516,7 @@ impl CodexSession {
                 sandbox,
             }),
             gate: AsyncMutex::new(()),
+            frame_gate: AsyncMutex::new(()),
             holds: ChildRowHold::default(),
             changed: Notify::new(),
             metadata: Mutex::new(metadata),
@@ -1313,6 +1317,17 @@ impl AgentSession for CodexSession {
         result.extend(s.async_questions.pending(&self.spec.id));
         result
     }
+    fn independent_permission_ids(&self) -> Vec<String> {
+        if self.client.is_closed() {
+            return Vec::new();
+        }
+        let s = self.state.lock().unwrap();
+        s.pending
+            .values()
+            .filter(|pending| s.live_child_turn(&pending.params))
+            .map(|pending| pending.id.clone())
+            .collect()
+    }
     fn usage_session(&self) -> Option<Value> {
         let s = self.state.lock().unwrap();
         if s.closed {
@@ -1353,7 +1368,13 @@ impl AgentSession for CodexSession {
                 (p,turn)
             };
             if !options["outputSchema"].is_null(){params["outputSchema"]=super::input::output_schema(&options["outputSchema"])?;}
-            self.client.request_timeout("turn/start",params,Duration::from_secs(90)).await?;Ok(json!({"turnId":turn}))
+            let reply = self.client.request_timeout("turn/start", params, Duration::from_secs(90)).await?;
+            // RPC responses can overtake turn/started on the notification reader.
+            let mut s = self.state.lock().unwrap();
+            if s.foreground.as_ref() == Some(&turn) && s.native_turn.is_none() {
+                s.native_turn = reply["turn"]["id"].as_str().map(str::to_owned);
+            }
+            Ok(json!({"turnId":turn}))
         }.await;
         {
             let mut s = self.state.lock().unwrap();
@@ -1394,7 +1415,7 @@ impl AgentSession for CodexSession {
             }
         }
         let input = super::input::turn_input(prompt).await?;
-        {
+        let permissions = {
             let s = self.state.lock().unwrap();
             if s.thread.as_ref() != Some(&thread)
                 || s.native_turn.as_ref() != Some(&native)
@@ -1402,7 +1423,16 @@ impl AgentSession for CodexSession {
             {
                 return Ok(json!({"status":"unavailable"}));
             }
-        }
+            if options["clearPendingPermissions"] == true {
+                s.pending
+                    .values()
+                    .filter(|p| p.params["threadId"] == thread && p.params["turnId"] == native)
+                    .map(|p| (p.id.clone(), p.native_id.clone()))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
         let mut p = json!({"threadId":thread,"expectedTurnId":native,"input":input});
         if options["clientMessageId"].is_string() {
             p["clientUserMessageId"] = options["clientMessageId"].clone();
@@ -1425,10 +1455,25 @@ impl AgentSession for CodexSession {
         if reply["turnId"].as_str().or(reply["turn"]["id"].as_str()) != Some(&native) {
             bail!("Codex returned an invalid steer acknowledgement")
         }
-        if options["clearPendingPermissions"] == true {
-            let ids: Vec<_> = self.state.lock().unwrap().pending.keys().cloned().collect();
-            for id in ids {
-                self.respond_to_permission(&id,json!({"behavior":"deny","message":"The user answered with a message instead of approving. Their message follows."})).await?;
+        // The steer is already accepted. A later question, including one from
+        // a different thread, is not answered by this message.
+        for (id, request) in permissions {
+            {
+                let s = self.state.lock().unwrap();
+                if s.foreground.as_ref() != Some(&foreground)
+                    || s.native_turn.as_ref() != Some(&native)
+                {
+                    break;
+                }
+                if s.pending.get(&id).is_none_or(|p| p.native_id != request) {
+                    continue;
+                }
+            }
+            if let Err(error) = self.respond_to_permission(&id, json!({
+                "behavior":"deny","message":"The user answered with a message instead of approving. Their message follows."
+            })).await {
+                self.emit(json!({"type":"timeline","turnId":foreground,
+                    "item":projection::notice("warning", &format!("Could not dismiss Codex permission: {error}"))})).await?;
             }
         }
         Ok(json!({"status":"accepted"}))
@@ -1507,7 +1552,9 @@ impl AgentSession for CodexSession {
             )
         };
         let file = native_file_revision(&path).await?;
-        Some(json!({"native":{"threadId":id,"file":file,"projectionVersion":HISTORY_PROJECTION_VERSION},"userTurns":turns}))
+        Some(
+            json!({"native":{"threadId":id,"file":file,"projectionVersion":HISTORY_PROJECTION_VERSION},"userTurns":turns}),
+        )
     }
     async fn runtime_info(&self) -> Result<Value> {
         let interactive = self.state.lock().unwrap().interactive;
@@ -1581,6 +1628,9 @@ impl AgentSession for CodexSession {
                 .await?;
             return Ok(follow_up.map(|prompt| json!({"followUpPrompt":prompt})));
         }
+        // A serverRequest/resolved notification can overtake the reply write.
+        // Serialize its withdrawal with claiming the request on this path.
+        let _frames = self.frame_gate.lock().await;
         let pending = {
             let s = self.state.lock().unwrap();
             s.pending
@@ -1591,9 +1641,17 @@ impl AgentSession for CodexSession {
         if let Some(elicitation) = &pending.elicitation {
             let answer = elicitation.answer(&response)?;
             let resolution = answer.resolution();
-            let native = pending.native_id.ok_or_else(|| anyhow!("Missing Codex MCP request ID"))?;
-            self.state.lock().unwrap().pending.remove(id)
-                .ok_or_else(|| anyhow!("Codex MCP request '{id}' was already resolved or canceled"))?;
+            let native = pending
+                .native_id
+                .ok_or_else(|| anyhow!("Missing Codex MCP request ID"))?;
+            self.state
+                .lock()
+                .unwrap()
+                .pending
+                .remove(id)
+                .ok_or_else(|| {
+                    anyhow!("Codex MCP request '{id}' was already resolved or canceled")
+                })?;
             if let Err(error) = self.client.reply(native, answer.native(true)).await {
                 let _ = self.emit(json!({"type":"permission_resolved","requestId":id,
                     "resolution":{"behavior":"deny","message":"MCP response delivery could not be confirmed"}})).await;
@@ -1675,23 +1733,29 @@ impl AgentSession for CodexSession {
                         Duration::from_secs(2),
                     )
                     .await;
-                match result {
-                    Ok(_) => return Ok(()),
-                    Err(error)
-                        if error
-                            .downcast_ref::<RpcError>()
-                            .is_some_and(RpcError::already_idle_interrupt) =>
-                    {
-                        let mut s = self.state.lock().unwrap();
-                        if s.foreground == foreground {
-                            s.foreground = None;
-                            s.native_turn = None;
-                        }
-                        self.changed.notify_waiters();
+                // An acknowledged interrupt need not be followed by a terminal
+                // notification. Settle only the run that the RPC targeted.
+                let _frames = self.frame_gate.lock().await;
+                let mut events = Vec::new();
+                {
+                    let mut s = self.state.lock().unwrap();
+                    if s.foreground != foreground || s.native_turn.as_ref() != Some(&native) {
                         return Ok(());
                     }
-                    Err(error) => return Err(error),
+                    if let Err(error) = result
+                        && !error
+                            .downcast_ref::<RpcError>()
+                            .is_some_and(RpcError::already_idle_interrupt)
+                    {
+                        return Err(error);
+                    }
+                    s.cancel_foreground(&self.spec.id, &mut events)?;
                 }
+                self.changed.notify_waiters();
+                for event in events {
+                    self.emit(event).await?;
+                }
+                return Ok(());
             }
             tokio::select! {_=notified=>{},_=self.client.cancel.cancelled()=>bail!("Codex disconnected before active turn identification")}
         }

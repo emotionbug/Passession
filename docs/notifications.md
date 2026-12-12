@@ -23,7 +23,7 @@ The app never asks at launch. A GUI flow explains why it needs notifications at 
 
 Per platform:
 
-- Android 13+ records that the prompt was requested and uses `shouldShowRequestPermissionRationale` to tell `Denied` from `Blocked`. Below Android 13, notifications turned off in system settings are `Blocked`.
+- Android 13+ records a permission decision, not just showing the prompt. It uses `shouldShowRequestPermissionRationale` to distinguish `Denied` from `Blocked`. Below Android 13, notifications turned off in system settings are `Blocked`.
 - iOS and macOS ask once, so a refusal is `Blocked`.
 - Windows reads the app's toast setting; anything but enabled is `Blocked`.
 - Linux reports `Blocked` when no notification server answers `GetServerInformation` within 2 seconds.
@@ -31,6 +31,8 @@ Per platform:
 `open_permission_settings` opens the app's notification settings: one channel on Android (for example `tailnet`), the notification settings URL on iOS 16+ and the app's Settings page before that, the app's page in System Settings › Notifications on macOS, and `ms-settings:notifications` on Windows. Linux has no such screen and fails `unsupported`.
 
 Recheck the OS permission when the app returns to the foreground (`Event::Resume`, `Event::Foreground`, `Event::AppGotFocus`); a cached result may predate a change in system settings. Reading that status never prompts.
+
+Dismissing or interrupting the Android permission dialog is not a new refusal. Check again on resume. When permission is revoked, reconnect each offline host so its saved registration can be removed. Until then that host may still try to send notifications.
 
 ### In-app flows
 

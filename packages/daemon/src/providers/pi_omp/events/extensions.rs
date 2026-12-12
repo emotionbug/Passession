@@ -431,13 +431,14 @@ impl Extensions {
     }
 
     pub fn interrupt_omp_child(&mut self, id: &str, owner: &str) -> Option<Value> {
+        // The native acknowledgement can arrive after this id was reused.
+        // Never fence deliveries for the replacement run.
+        if self.omp_owner(id).is_some_and(|current| current != owner) {
+            return None;
+        }
         self.interrupted.insert(id.into(), owner.into());
         let state = self.states.get_mut(id)?;
-        if state["toolCallId"]
-            .as_str()
-            .is_some_and(|current| current != owner)
-            || !matches!(state["status"].as_str(), Some("running" | "unobserved"))
-        {
+        if !matches!(state["status"].as_str(), Some("running" | "unobserved")) {
             return None;
         }
         state["status"] = json!("canceled");
@@ -485,15 +486,22 @@ impl Extensions {
         if id.is_empty() {
             return None;
         }
+        let owner = first(&[
+            &payload["parentToolCallId"],
+            &payload["progress"]["parentToolCallId"],
+        ]);
         if let Some(prior) = self.interrupted.get(id) {
-            let owner = string(&payload["parentToolCallId"]);
-            let fresh = !progress
-                && (payload["status"] == "started"
-                    || (payload["status"] == "running" && !owner.is_empty() && owner != prior));
-            if (!owner.is_empty() && owner == prior) || (self.omp_stopped(id) && !fresh) {
+            if owner == Some(prior.as_str()) {
                 return None;
             }
-            if fresh && self.omp_stopped(id) {
+            if self.omp_stopped(id) {
+                // An unowned replay of "started" is not a new spawning call.
+                if progress
+                    || owner.is_none()
+                    || !matches!(payload["status"].as_str(), Some("started" | "running"))
+                {
+                    return None;
+                }
                 self.states.remove(id);
             }
         }
@@ -523,8 +531,8 @@ impl Extensions {
         {
             state["description"] = v.clone();
         }
-        if let Some(v) = payload.get("parentToolCallId") {
-            state["toolCallId"] = v.clone();
+        if let Some(owner) = owner {
+            state["toolCallId"] = json!(owner);
         }
         let status = string(&data["status"]);
         state["status"] = json!(super::omp_task_status(data, false));

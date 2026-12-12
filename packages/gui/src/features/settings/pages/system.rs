@@ -33,12 +33,32 @@ pub struct LocalDaemonState {
     pub error: Option<String>,
 }
 
+#[derive(Default, PartialEq, Eq, Debug)]
+enum PushProvisioning {
+    #[default]
+    NotChecked,
+    Checking,
+    Configured,
+    Missing,
+    CheckFailed,
+}
+
+impl PushProvisioning {
+    fn from_reply(result: Result<Value, ReqError>) -> Self {
+        match result {
+            Ok(Value::Bool(true)) => Self::Configured,
+            Ok(Value::Bool(false)) => Self::Missing,
+            _ => Self::CheckFailed,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NotificationsState {
     pub settings: Value,
     /// `granted` / `denied` / `blocked` / `notDetermined`; `None` until known.
     pub permission: Option<String>,
-    push_available: Option<bool>,
+    push: PushProvisioning,
     /// A shown page reads the permission: returning to the app reads it again.
     pub watched: bool,
     /// The non-prompting status query is in flight.
@@ -271,10 +291,17 @@ pub fn ensure_notifications(s: &mut Settings, env: &mut Env) {
         load_notifications(s, env);
     }
     check_notification_permission(s, env);
+    check_push_provisioning(s, env);
+}
+
+fn check_push_provisioning(s: &mut Settings, env: &mut Env) {
     if let Some(token) = env.bridge.push_availability() {
+        s.notifications.push = PushProvisioning::Checking;
         s.bridge_job(token, |s, _, result| {
-            s.notifications.push_available = result.ok().and_then(|value| value.as_bool());
+            s.notifications.push = PushProvisioning::from_reply(result);
         });
+    } else if platform::ANDROID {
+        s.notifications.push = PushProvisioning::CheckFailed;
     }
 }
 
@@ -290,7 +317,16 @@ pub fn check_notification_permission(s: &mut Settings, env: &mut Env) {
     s.bridge_job(token, |s, _, result| {
         s.notifications.checking = false;
         match result {
-            Ok(state) => s.notifications.permission = permission_of(&state),
+            Ok(state) => {
+                s.notifications.permission = permission_of(&state);
+                if platform::ANDROID {
+                    s.notifications.error = None;
+                }
+            }
+            Err(_) if platform::ANDROID => {
+                s.notifications.permission = None;
+                s.notifications.error = Some(t("settings.notifications.permissionCheckFailed"));
+            }
             Err(error) => s.notifications.error = Some(error.text()),
         }
     });
@@ -317,6 +353,9 @@ pub fn request_notification_permission(s: &mut Settings, env: &mut Env) {
                 s.notifications.permission = permission_of(&state);
                 s.notifications.error = None;
             }
+            Err(_) if platform::ANDROID => {
+                s.notifications.error = Some(t("settings.notifications.permissionRequestFailed"));
+            }
             Err(error) => s.notifications.error = Some(error.text()),
         }
     });
@@ -328,7 +367,12 @@ pub fn open_notification_settings(s: &mut Settings, env: &mut Env, channel: Opti
     let token = env.bridge.open_notification_settings(channel);
     s.bridge_job(token, |_, env, result| {
         if let Err(error) = result {
-            env.toast(error.text(), true);
+            let message = if platform::ANDROID {
+                t("settings.notifications.settingsFailed")
+            } else {
+                error.text()
+            };
+            env.toast(message, true);
         }
     });
 }
@@ -369,6 +413,9 @@ pub fn draw_notifications(ui: &mut Ui, s: &Settings) {
         t("common.states.loading")
     } else {
         match permission {
+            Some("granted") if platform::ANDROID => {
+                t("settings.notifications.status.androidAllowed")
+            }
             Some("granted") => t("settings.notifications.status.allowed"),
             Some("denied") => t("settings.notifications.status.denied"),
             Some("blocked") if no_server => t("settings.notifications.status.noServer"),
@@ -412,16 +459,41 @@ pub fn draw_notifications(ui: &mut Ui, s: &Settings) {
             .icon(Icon::Bell)
             .ctl()
     };
-    ui.row(
-        row(t("settings.notifications.permission"))
-            .hint(status_hint)
-            .control(control),
-    );
-    if state.push_available == Some(false) {
-        ui.row(
-            row(t("settings.notifications.pushTitle"))
-                .hint(t("settings.notifications.pushUnavailable")),
-        );
+    let mut permission_row = row(t("settings.notifications.permission"))
+        .hint(status_hint)
+        .control(control);
+    if platform::ANDROID {
+        permission_row = permission_row.error(state.error.clone());
+    }
+    ui.row(permission_row);
+    // Provisioning alone does not establish token registration or delivery.
+    match state.push {
+        PushProvisioning::Checking => {
+            ui.row(row(t("settings.notifications.pushTitle")).hint(t("common.states.loading")))
+        }
+        PushProvisioning::Missing => {
+            let hint = if platform::ANDROID {
+                "settings.notifications.firebaseMissing"
+            } else {
+                "settings.notifications.pushUnavailable"
+            };
+            ui.row(row(t("settings.notifications.pushTitle")).hint(t(hint)));
+        }
+        PushProvisioning::CheckFailed => {
+            ui.row(
+                row(t("settings.notifications.pushTitle"))
+                    .hint(t("settings.notifications.pushCheckFailed"))
+                    .control(
+                        button(
+                            "notifications.retryPushCheck",
+                            t("common.actions.retry"),
+                            Some(handler(check_push_provisioning)),
+                        )
+                        .ctl(),
+                    ),
+            );
+        }
+        PushProvisioning::NotChecked | PushProvisioning::Configured => {}
     }
     if DESKTOP {
         let play_sound = get(&state.settings, "notifications")
@@ -460,19 +532,20 @@ pub fn draw_notifications(ui: &mut Ui, s: &Settings) {
             args: Value::Null,
         });
     });
-    ui.row(
-        row(t("notificationCenter.title"))
-            .hint(t("notificationCenter.settingsHint"))
-            .error(state.error.clone())
-            .control(
-                button(
-                    "notifications.history",
-                    t("notificationCenter.open"),
-                    Some(open_history),
-                )
-                .ctl(),
-            ),
-    );
+    let mut history_row = row(t("notificationCenter.title"))
+        .hint(t("notificationCenter.settingsHint"))
+        .control(
+            button(
+                "notifications.history",
+                t("notificationCenter.open"),
+                Some(open_history),
+            )
+            .ctl(),
+        );
+    if !platform::ANDROID {
+        history_row = history_row.error(state.error.clone());
+    }
+    ui.row(history_row);
     ui.card_end();
     ui.gap(24.0);
 }
@@ -648,6 +721,22 @@ mod tests {
     use paseo_gui_core::{CoreConfig, GuiCore};
     use paseo_gui_platform::{PlatformAction, PlatformValue};
     use std::{fs, sync::Arc};
+
+    #[test]
+    fn push_provisioning_distinguishes_missing_configuration_from_a_failed_check() {
+        let missing = PushProvisioning::from_reply(Ok(Value::Bool(false)));
+        assert_eq!(missing, PushProvisioning::Missing);
+        for reply in [Err(ReqError::msg("bridge unavailable")), Ok(Value::Null)] {
+            assert_eq!(
+                PushProvisioning::from_reply(reply),
+                PushProvisioning::CheckFailed
+            );
+        }
+        assert_eq!(
+            PushProvisioning::from_reply(Ok(Value::Bool(true))),
+            PushProvisioning::Configured
+        );
+    }
 
     #[test]
     fn local_daemon_toggle_only_persists_and_start_now_uses_ensure() {

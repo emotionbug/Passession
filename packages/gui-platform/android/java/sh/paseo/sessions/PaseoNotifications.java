@@ -68,9 +68,19 @@ final class PaseoNotifications {
     static void show(Context context, int id, String title, String body, String payload, boolean sound, int number) {
         if (Build.VERSION.SDK_INT >= 33
                 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            throw new IllegalStateException("Notification permission is not granted.");
+            throw new SecurityException("Notification permission is not granted.");
+        }
+        NotificationManagerCompat manager = NotificationManagerCompat.from(context);
+        if (!manager.areNotificationsEnabled()) {
+            throw new SecurityException("Notifications are disabled in Android settings.");
         }
         ensureChannel(context);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
+            if (channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                throw new SecurityException("Enable the default notification channel in Android settings.");
+            }
+        }
         Intent intent = openApp(context);
         intent.putExtra(PaseoBridge.EXTRA_PAYLOAD, payload);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
@@ -84,8 +94,9 @@ final class PaseoNotifications {
                 .setContentIntent(tap)
                 .setSilent(!sound);
         if (!sound) builder.setVibrate(null);
+        else if (Build.VERSION.SDK_INT < 26) builder.setDefaults(android.app.Notification.DEFAULT_SOUND);
         if (number >= 0) builder.setNumber(number);
-        NotificationManagerCompat.from(context).notify(id, builder.build());
+        manager.notify(id, builder.build());
     }
 
     /** mobile_services.dart setBadgeCount: {@code if (isSupported()) updateBadge(count)}. */

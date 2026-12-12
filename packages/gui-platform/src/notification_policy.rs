@@ -168,6 +168,79 @@ pub fn attention_notification(
     })
 }
 
+/// Only a token pair for the current device may be advertised on reconnect.
+/// A permission change or FCM refresh can arrive during the Expo request.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[derive(Default)]
+pub(crate) enum PushRegistration {
+    #[default]
+    Disabled,
+    Pending,
+    Exchanging,
+    Registered {
+        device: String,
+        expo: String,
+    },
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl PushRegistration {
+    pub(crate) fn permission(&mut self, allowed: bool) {
+        if !allowed {
+            *self = Self::Disabled;
+        } else if matches!(self, Self::Disabled) {
+            *self = Self::Pending;
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn refreshed(&mut self) {
+        if !matches!(self, Self::Disabled) {
+            *self = Self::Pending;
+        }
+    }
+
+    pub(crate) fn begin_exchange(&mut self, device_token: &str) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Registered { device, .. } if device.as_str() == device_token => false,
+            _ => {
+                *self = Self::Exchanging;
+                true
+            }
+        }
+    }
+
+    pub(crate) fn issued(&mut self, device: String, expo: String) {
+        // The sync worker issues one token at a time. If the request was
+        // superseded, the next run will read the device token again.
+        if matches!(self, Self::Exchanging) {
+            *self = Self::Registered { device, expo };
+        }
+    }
+
+    pub(crate) fn token(&self) -> Option<&str> {
+        match self {
+            Self::Registered { expo, .. } => Some(expo),
+            _ => None,
+        }
+    }
+}
+
+/// Expo wraps application data in `body`. Local and native deliveries already
+/// carry their route; a presentation field must never replace that target.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_notification_data(mut raw: Map<String, Value>) -> Map<String, Value> {
+    if raw.contains_key("serverId") || raw.get("paseoLocal") == Some(&Value::Bool(true)) {
+        return raw;
+    }
+    match raw.get_mut("body") {
+        Some(Value::String(body)) => serde_json::from_str(body).unwrap_or(raw),
+        Some(Value::Object(data)) => std::mem::take(data),
+        _ => raw,
+    }
+}
+
 /// First four bytes of SHA-256(eventKey), big endian, masked to 31 bits.
 pub fn notification_id(event_key: &str) -> i32 {
     let hash = Sha256::digest(event_key.as_bytes());
@@ -196,6 +269,61 @@ pub fn attention_badge_count<'a>(agents: impl Iterator<Item = &'a Value>) -> u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_registration_rejects_late_tokens_after_refresh_or_permission_loss() {
+        let mut registration = PushRegistration::default();
+        registration.permission(true);
+        assert!(registration.begin_exchange("first"));
+        registration.issued("first".into(), "old".into());
+        registration.permission(true);
+        assert!(!registration.begin_exchange("first"));
+        assert_eq!(registration.token(), Some("old"));
+
+        assert!(registration.begin_exchange("second"));
+        assert_eq!(registration.token(), None);
+        registration.refreshed();
+        registration.issued("second".into(), "superseded".into());
+        assert_eq!(registration.token(), None);
+        assert!(registration.begin_exchange("third"));
+        registration.permission(false);
+        assert!(!registration.begin_exchange("third"));
+        registration.permission(true);
+        registration.issued("third".into(), "before-denial".into());
+        assert_eq!(registration.token(), None);
+        assert!(registration.begin_exchange("third"));
+        registration.issued("third".into(), "new".into());
+        assert_eq!(registration.token(), Some("new"));
+    }
+
+    #[test]
+    fn android_notification_data_unwraps_expo_without_redirecting_local_taps() {
+        use crate::PlatformRoute;
+
+        let route = |raw: Value| {
+            let Value::Object(data) = raw else {
+                unreachable!()
+            };
+            PlatformRoute::from_notification_data(&android_notification_data(data))
+        };
+        let target = json!({"serverId":"host","agentId":"session"});
+        let expected = Some(PlatformRoute::Agent {
+            server_id: "host".into(),
+            agent_id: "session".into(),
+        });
+        assert_eq!(route(json!({"body": target.to_string()})), expected);
+        assert_eq!(route(json!({"body": target})), expected);
+        assert_eq!(route(json!({"body":"not JSON"})), None);
+        assert_eq!(
+            route(json!({
+                "paseoLocal": true,
+                "serverId": "host",
+                "agentId": "session",
+                "body": r#"{"serverId":"another","agentId":"wrong"}"#
+            })),
+            expected
+        );
+    }
 
     #[test]
     fn agent_attention_matches_original_payload() {

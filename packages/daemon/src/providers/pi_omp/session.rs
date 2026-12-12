@@ -335,6 +335,18 @@ fn background_jobs(frame: &Value, command: Option<&str>) -> Option<JobInventory>
     })
 }
 
+// A Stop timeout drops the extension future before its own timeout expires.
+// Leaving the reply slot registered would pin an otherwise idle session.
+struct PendingExtension<'a> {
+    state: &'a Mutex<State>,
+    id: &'a str,
+}
+impl Drop for PendingExtension<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().extension_results.remove(self.id);
+    }
+}
+
 struct CompactionGuard<'a> {
     running: &'a AtomicBool,
     started: &'a AtomicBool,
@@ -755,7 +767,7 @@ impl Inner {
             }
             (generation, epoch, child_epoch, candidates, self.runtime()?)
         };
-        let Some(roster) = omp_subagent_roster(&runtime).await else {
+        let Some(roster) = omp_subagent_roster(&runtime, None).await else {
             return Ok(());
         };
         let active = roster.iter().map(String::as_str).collect();
@@ -1369,7 +1381,7 @@ impl Inner {
                 Err(error) => errors.push(error.to_string()),
             }
         }
-        let mut pending = Vec::new();
+        let mut pending = HashMap::new();
         for (id, owner) in children.owners {
             if self
                 .state
@@ -1391,7 +1403,9 @@ impl Inner {
                 Ok(reply) if reply["cancelled"] == true => {
                     self.record_omp_interruption(&id, &owner).await?;
                 }
-                Ok(reply) if reply["cancelled"] == false => pending.push((id, owner)),
+                Ok(reply) if reply["cancelled"] == false => {
+                    pending.insert(id, owner);
+                }
                 Ok(_) => errors.push(format!("{id}: cancellation was not confirmed")),
                 Err(error) => errors.push(format!("{id}: {error}")),
             }
@@ -1400,14 +1414,14 @@ impl Inner {
             // cancelAsyncJob can win the race with cancel_subagent. The latter
             // then returns false before OMP publishes 'aborted' and removes
             // the child. Share one settling window across the captured group.
-            let mut active = omp_subagent_roster(runtime).await;
+            let mut active = omp_subagent_roster(runtime, Some(&pending)).await;
             if let Some(ids) = &active
-                && pending.iter().any(|(id, _)| ids.contains(id))
+                && pending.keys().any(|id| ids.contains(id))
             {
                 let mut status = self.child_status.subscribe();
                 let generation = self.generation.load(Ordering::Acquire);
                 let deadline = Instant::now() + Duration::from_millis(500);
-                for (id, _) in &pending {
+                for id in pending.keys() {
                     if !ids.contains(id) {
                         continue;
                     }
@@ -1418,7 +1432,7 @@ impl Inner {
                     }
                 }
                 // A timeout or a stale terminal event is not proof of cancellation.
-                active = omp_subagent_roster(runtime).await;
+                active = omp_subagent_roster(runtime, Some(&pending)).await;
             }
             for (id, owner) in pending {
                 if active.as_ref().is_some_and(|ids| !ids.contains(&id)) {
@@ -1456,27 +1470,26 @@ impl Inner {
             .unwrap()
             .extension_results
             .insert(id.clone(), send);
+        let _pending = PendingExtension {
+            state: &self.state,
+            id: &id,
+        };
         let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
-        let result = async {
-            self.runtime()?
-                .request(json!({"type":"prompt","message":format!("/{name} {encoded}")}))
-                .await?;
-            let timeout = self
-                .state
-                .lock()
-                .unwrap()
-                .config
-                .pointer("/providerOptions/extensionTimeoutMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(30000);
-            tokio::time::timeout(Duration::from_millis(timeout), receive)
-                .await
-                .map_err(|_| anyhow!("Pi extension result timed out"))?
-                .map_err(|_| anyhow!("Pi extension result channel closed"))?
-        }
-        .await;
-        self.state.lock().unwrap().extension_results.remove(&id);
-        result
+        self.runtime()?
+            .request(json!({"type":"prompt","message":format!("/{name} {encoded}")}))
+            .await?;
+        let timeout = self
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .pointer("/providerOptions/extensionTimeoutMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(30000);
+        tokio::time::timeout(Duration::from_millis(timeout), receive)
+            .await
+            .map_err(|_| anyhow!("Pi extension result timed out"))?
+            .map_err(|_| anyhow!("Pi extension result channel closed"))?
     }
     /// Captures live Pi entries, then returns the native session file's history
     /// only when it provably reconstructs the live conversation.
@@ -1817,7 +1830,10 @@ async fn subscribe(runtime: &Transport) {
     }
 }
 
-async fn omp_subagent_roster(runtime: &Transport) -> Option<Vec<String>> {
+async fn omp_subagent_roster(
+    runtime: &Transport,
+    captured: Option<&HashMap<String, String>>,
+) -> Option<Vec<String>> {
     let (_, roster) = runtime
         .request_with_timeout(
             json!({"type":"get_subagents"}),
@@ -1829,6 +1845,15 @@ async fn omp_subagent_roster(runtime: &Transport) -> Option<Vec<String>> {
         .as_array()?
         .iter()
         .filter(|child| super::events::omp_task_status(child, false) == "running")
+        .filter(|child| {
+            // A live name alone doesn't prove that the stopped run survived.
+            let prior = child["id"].as_str().and_then(|id| captured?.get(id));
+            !prior
+                .zip(child["parentToolCallId"].as_str())
+                .is_some_and(|(old, current)| {
+                    !old.is_empty() && !current.is_empty() && old != current
+                })
+        })
         .map(|child| {
             child["id"]
                 .as_str()
@@ -2301,7 +2326,7 @@ impl Session {
                     subscribe(&runtime).await;
                     inner.discover_account_bridge().await;
                     if path.is_some()
-                        && let Some(active_ids) = omp_subagent_roster(&runtime).await
+                        && let Some(active_ids) = omp_subagent_roster(&runtime, None).await
                     {
                         if let Some(history) = loaded.as_mut() {
                             let active: HashSet<&str> = active_ids.iter().map(String::as_str).collect();
@@ -2809,8 +2834,9 @@ impl AgentSession for Session {
         // run. After admission a cleanup failure must never resubmit the steer.
         if let Some(children) = children
             && let Err(error) = self.inner.cancel_omp_children(&runtime, children).await
+            && let Err(report_error) = self.inner.warn(error.to_string()).await
         {
-            self.inner.warn(error.to_string()).await?;
+            tracing::error!(%error, %report_error, "Failed to report OMP cancellation failure");
         }
         {
             let mut state = self.inner.state.lock().unwrap();

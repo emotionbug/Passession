@@ -524,49 +524,40 @@ pub fn parse_time(value: &Value) -> Option<i64> {
 /// timeline/turn-time.ts deriveStreamTurnTiming.
 pub fn derive_turn_timing(rows: &[StreamRow], turn_active: bool) -> HashMap<usize, TurnTiming> {
     let mut timing = HashMap::new();
-    let mut user_at: Option<i64> = None;
-    let mut last_item_at: Option<i64> = None;
-    let mut assistants: Vec<usize> = Vec::new();
-    let close = |timing: &mut HashMap<usize, TurnTiming>,
-                 user_at: Option<i64>,
-                 last: Option<i64>,
-                 assistants: &[usize]| {
-        let Some(completed_at) = last else { return };
-        if assistants.is_empty() {
-            return;
+    let mut end = 0;
+    let timestamp = |row: &StreamRow| parse_time(get(&row.entry, "timestamp"));
+    for turn in rows.chunk_by(|a, b| continues_turn(Some(&a.entry), Some(&b.entry))) {
+        let start = end;
+        end += turn.len();
+        if turn_active && end == rows.len() {
+            break;
         }
-        for &index in assistants {
-            timing.insert(
-                index,
-                TurnTiming {
-                    started_at: user_at,
-                    completed_at,
-                },
-            );
+
+        // This runs on every stream rebuild. Only a finished turn with a reply
+        // needs dates, and only its prompt and last valid timestamp matter.
+        let mut assistants = turn
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind() == "assistant_message")
+            .peekable();
+        if assistants.peek().is_none() {
+            continue;
         }
-    };
-    let mut previous: Option<&Value> = None;
-    for (index, row) in rows.iter().enumerate() {
-        let entry: &Value = &row.entry;
-        let at = parse_time(get(entry, "timestamp"));
-        if previous.is_none() || !continues_turn(previous, Some(entry)) {
-            close(&mut timing, user_at, last_item_at, &assistants);
-            user_at = if stream_kind(Some(entry)) == "user_message" {
-                at
-            } else {
-                None
-            };
-            last_item_at = None;
-            assistants.clear();
+        let Some(completed_at) = turn.iter().rev().find_map(timestamp) else {
+            continue;
+        };
+        let started_at = if turn[0].kind() == "user_message" {
+            timestamp(&turn[0])
+        } else {
+            None
+        };
+        let times = TurnTiming {
+            started_at,
+            completed_at,
+        };
+        for (index, _) in assistants {
+            timing.insert(start + index, times);
         }
-        last_item_at = at.or(last_item_at);
-        if stream_kind(Some(entry)) == "assistant_message" {
-            assistants.push(index);
-        }
-        previous = Some(entry);
-    }
-    if !turn_active {
-        close(&mut timing, user_at, last_item_at, &assistants);
     }
     timing
 }
@@ -719,6 +710,69 @@ mod turn_fold_tests {
                 "user_message:go",
                 "tool_call:bash"
             ]
+        );
+    }
+
+    fn timed_row(turn: Option<&str>, kind: &str, timestamp: &str) -> StreamRow {
+        StreamRow {
+            entry: Rc::new(json!({
+                "turnId": turn, "item": {"type": kind}, "timestamp": timestamp
+            })),
+            group: None,
+            fold: None,
+        }
+    }
+
+    #[test]
+    fn timing_keeps_the_original_prompt_and_last_valid_time_until_the_next_turn() {
+        let rows = [
+            timed_row(Some("a"), "user_message", "1970-01-01T00:00:01Z"),
+            timed_row(Some("a"), "assistant_message", "1970-01-01T00:00:02Z"),
+            timed_row(Some("a"), "user_message", "1970-01-01T00:00:03Z"),
+            timed_row(Some("a"), "assistant_message", "1970-01-01T00:00:04Z"),
+            timed_row(Some("a"), "tool_call", "1970-01-01T00:00:05Z"),
+            timed_row(Some("a"), "tool_call", "invalid"),
+            timed_row(Some("b"), "assistant_message", "1970-01-01T00:00:06Z"),
+        ];
+        let finished = TurnTiming {
+            started_at: Some(1000),
+            completed_at: 5000,
+        };
+        assert_eq!(
+            derive_turn_timing(&rows, true),
+            HashMap::from([(1, finished), (3, finished)])
+        );
+        // A new canonical turn without a visible prompt shares the response
+        // but not its start time.
+        assert_eq!(
+            derive_turn_timing(&rows, false)[&6],
+            TurnTiming {
+                started_at: None,
+                completed_at: 6000,
+            }
+        );
+    }
+
+    #[test]
+    fn timing_never_borrows_dates_across_legacy_prompt_boundaries() {
+        let rows = [
+            timed_row(None, "assistant_message", "1970-01-01T00:00:01Z"),
+            timed_row(None, "user_message", ""),
+            timed_row(None, "assistant_message", ""),
+            timed_row(None, "user_message", "1970-01-01T00:00:04"),
+            timed_row(None, "assistant_message", ""),
+        ];
+        let partial = TurnTiming {
+            started_at: None,
+            completed_at: 1000,
+        };
+        let prompt_only = TurnTiming {
+            started_at: Some(4000),
+            completed_at: 4000,
+        };
+        assert_eq!(
+            derive_turn_timing(&rows, false),
+            HashMap::from([(0, partial), (4, prompt_only)])
         );
     }
 

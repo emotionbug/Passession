@@ -66,6 +66,12 @@ pub(in crate::agent) struct Descendants {
 
 impl Descendants {
     pub(super) async fn capture(manager: &AgentManager, root: &str) -> Result<Self> {
+        let mut tree = Self::snapshot(manager, root).await?;
+        tree.withdraw(manager, root).await;
+        Ok(tree)
+    }
+
+    pub(super) async fn snapshot(manager: &AgentManager, root: &str) -> Result<Self> {
         let identity = manager.app()?.transport.identity();
         let local_server = text(&identity, "serverId").map(str::to_owned);
         let cells: Vec<_> = manager.agents.read().await.values().cloned().collect();
@@ -102,18 +108,16 @@ impl Descendants {
                 }
             }
         }
-        let mut tree = Self {
+        Ok(Self {
             local_server,
             children,
             pending: VecDeque::new(),
             remote: Vec::new(),
             withdrawal_error: None,
-        };
-        tree.withdraw(manager, root).await;
-        Ok(tree)
+        })
     }
 
-    async fn withdraw(&mut self, manager: &AgentManager, owner: &str) {
+    pub(super) async fn withdraw(&mut self, manager: &AgentManager, owner: &str) {
         let ids = self
             .children
             .get(owner)
@@ -260,6 +264,15 @@ impl AgentManager {
     }
 
     pub(super) async fn stop_user_work(&self, id: &str, input: &Value) -> Result<Value> {
+        let expected = input.get("expectedDelegation").cloned();
+        // Capture after earlier direct input has committed, not while it is
+        // changing the work revision. Host-to-host stops carry their own
+        // delegation fence and must not wait on another host's prompt queue.
+        let order = if expected.is_none() {
+            Some(self.prompt_order.lock(id).await)
+        } else {
+            None
+        };
         let cell = { self.agents.read().await.get(id).cloned() };
         let run = if let Some(cell) = cell {
             let data = cell.data.lock().await;
@@ -269,9 +282,9 @@ impl AgentManager {
         };
         let manager = self.app()?.agents.clone();
         let id = id.to_owned();
-        let expected = input.get("expectedDelegation").cloned();
         // Once admitted, a lost response connection must not abandon a Stop.
         tokio::spawn(async move {
+            let _order = order;
             let lane = manager.lane(&id).await;
             let lane = lane.lock().await;
             let current = manager.agents.read().await.get(&id).cloned();

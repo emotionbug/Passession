@@ -7,12 +7,12 @@ use makepad_widgets::*;
 use paseo_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 
-use super::{Sheet, SheetFlow, SheetOps, hint, row, row_leading, row_trailing, separator};
+use super::{Sheet, SheetFlow, SheetOps, action_label, hint, separator};
 use crate::common::paint::{Font, rect};
 use crate::common::widgets::{
     RowMetrics, STATUS_BUCKET_ORDER, StatusBucket, agent_live_status_bucket, status_dot_color,
 };
-use crate::common::{PanelTarget, TabPlacement, UiContext, json as j, tr, tr_args};
+use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::features::timeline::{permission, store};
 use crate::shell::{PaseoShell, ShellRegion, commands, hosts, overlays, sidebar, ui::Ui};
 
@@ -68,6 +68,19 @@ fn jobs(agent: &Value) -> Option<(usize, usize, usize)> {
     let count = |field| j::int(summary, field, 0).max(0) as usize;
     let counts = (count("running"), count("failed"), count("recent"));
     (counts != (0, 0, 0)).then_some(counts)
+}
+
+fn work_bucket(agent: &Value, jobs: Option<(usize, usize, usize)>) -> StatusBucket {
+    let bucket = agent_live_status_bucket(agent);
+    match jobs {
+        Some((_, failed, _)) if failed > 0 && bucket != StatusBucket::NeedsInput => {
+            StatusBucket::Failed
+        }
+        Some((running, _, _)) if running > 0 && bucket == StatusBucket::Done => {
+            StatusBucket::Running
+        }
+        _ => bucket,
+    }
 }
 
 fn job_label((running, failed, recent): (usize, usize, usize)) -> String {
@@ -143,14 +156,7 @@ impl Inbox {
                     continue;
                 }
                 let jobs = jobs(agent);
-                let mut bucket = agent_live_status_bucket(agent);
-                if let Some((running, failed, _)) = jobs {
-                    if failed > 0 && bucket != StatusBucket::NeedsInput {
-                        bucket = StatusBucket::Failed;
-                    } else if bucket == StatusBucket::Done && running > 0 {
-                        bucket = StatusBucket::Running;
-                    }
-                }
+                let bucket = work_bucket(agent, jobs);
                 let priority = STATUS_BUCKET_ORDER
                     .iter()
                     .position(|b| *b == bucket)
@@ -366,10 +372,47 @@ impl Sheet for Inbox {
     }
 }
 
-fn session(state: &CoreState, server: &str, id: &str) -> Option<PanelTarget> {
-    let host = crate::shell::activity::exact_host(state, server).filter(hosts::Host::connected)?;
-    let agent = host.agent(id).filter(|a| !hosts::is_archived(a))?;
+pub(super) fn live_host<'a>(state: &'a CoreState, server: &str) -> Option<hosts::Host<'a>> {
+    // Core requests accept connection aliases. Never admit one as another server's owner.
+    hosts::host(state, server).filter(|host| host.server_id() == server && host.connected())
+}
+
+pub(super) fn session(state: &CoreState, server: &str, id: &str) -> Option<PanelTarget> {
+    let host = live_host(state, server)?;
+    let agent = host
+        .agent(id)
+        .filter(|a| !hosts::is_archived(a) && a["internal"] != true)?;
     Some(commands::navigation_agent_target(server, agent, None))
+}
+
+pub(super) fn session_owner<'a>(
+    state: &'a CoreState,
+    target: &PanelTarget,
+) -> Option<(hosts::Host<'a>, &'a Value)> {
+    let host = live_host(state, &target.server_id)?;
+    let agent = host.agent(target.id.as_deref()?)?;
+    (!hosts::is_archived(agent) && matches_target(agent, target)).then_some((host, agent))
+}
+
+pub(super) fn matches_target(agent: &Value, target: &PanelTarget) -> bool {
+    let mut cwd = j::text(agent, "cwd");
+    if cwd.is_empty() {
+        cwd = j::text(&agent["project"]["checkout"], "cwd");
+    }
+    target.kind == "agent"
+        && agent["internal"] != true
+        && j::text(agent, "workspaceId") == target.workspace_id
+        && cwd == target.cwd
+}
+
+// Session tools can be opened over Settings or History, which cover newly opened tabs.
+pub(super) fn open_destination(ops: &mut SheetOps, effect: UiEffect) {
+    ops.run(move |shell, cx, ui| {
+        if shell.data.page.is_some() {
+            commands::close_page(shell, cx);
+        }
+        ui.push(effect);
+    });
 }
 
 fn navigate(ops: &mut SheetOps, target: PanelTarget, background: bool) {
@@ -405,17 +448,25 @@ pub(super) fn action(
     icon: &str,
     label: &str,
 ) -> f64 {
-    let (r, h) = row(ui, cx, x, y, w, Some(id), label, None);
-    ui.icon(cx, row_leading(r), icon, 16.0, ui.p.muted);
-    ui.icon(cx, row_trailing(r), "chevron-right", 14.0, ui.p.muted);
-    h
+    action_label(
+        ui,
+        cx,
+        rect(x, y, w, 0.0),
+        Some(id),
+        label,
+        Some(icon),
+        true,
+        None,
+    )
+    .size
+    .y
 }
 
 pub(super) fn tail(ops: &mut SheetOps, target: &PanelTarget, limit: usize, tag: &str) -> bool {
-    let Some(host) = crate::shell::activity::exact_host(&ops.state, &target.server_id) else {
+    let Some(host) = live_host(&ops.state, &target.server_id) else {
         return false;
     };
-    if !host.connected() || !host.supports("readOnlyAgentTimeline") {
+    if !host.supports("readOnlyAgentTimeline") {
         return false;
     }
     ops.request(
@@ -445,15 +496,13 @@ pub(crate) fn tools(
         preview: None,
         children: Vec::new(),
         children_error: None,
-        context: String::new(),
+        context: None,
         background: false,
     };
     if tail(&mut ops, &sheet.target, 16, "preview") {
         sheet.preview = Some(tr("work.loading"));
     }
-    if crate::shell::activity::exact_host(&ops.state, server)
-        .is_some_and(|h| h.supports("providerSubagents"))
-    {
+    if live_host(&ops.state, server).is_some_and(|h| h.supports("providerSubagents")) {
         ops.request(
             server,
             json!({"type":"agent.provider_subagents.list.request","parentAgentId":id}),
@@ -467,7 +516,7 @@ pub(crate) fn tools(
 
 struct SessionTools {
     target: PanelTarget,
-    context: String,
+    context: Option<String>,
     background: bool,
     preview: Option<String>,
     children: Vec<PanelTarget>,
@@ -494,30 +543,25 @@ impl Sheet for SessionTools {
         tr("work.tools")
     }
     fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
-        let Some(host) = crate::shell::activity::exact_host(state, &self.target.server_id)
-            .filter(hosts::Host::connected)
-        else {
-            self.context = tr("work.unavailable");
+        let Some((host, agent)) = session_owner(state, &self.target) else {
+            self.context = None;
             return;
         };
-        let Some(agent) = host.agent(self.target.id.as_deref().unwrap_or("")) else {
-            self.context = tr("work.unavailable");
-            return;
-        };
-        let status = sidebar::agent_status_label(agent, agent_live_status_bucket(agent));
         let jobs = jobs(agent);
-        self.context = format!(
+        let status = sidebar::agent_status_label(agent, work_bucket(agent, jobs));
+        let mut context = format!(
             "{} · {status} · {}\n{}",
             title(agent),
             host.display_label(),
             self.target.cwd
         );
         if let Some(info) = attention(agent) {
-            self.context.push_str(&format!("\n{info}"));
+            context.push_str(&format!("\n{info}"));
         }
         if let Some(counts) = jobs {
-            self.context.push_str(&format!("\n{}", job_label(counts)));
+            context.push_str(&format!("\n{}", job_label(counts)));
         }
+        self.context = Some(context);
         self.background = jobs.is_some();
     }
     fn draw(
@@ -530,7 +574,10 @@ impl Sheet for SessionTools {
         w: f64,
         _: bool,
     ) -> f64 {
-        let mut top = y + hint(ui, cx, x, y, w, &self.context, false);
+        let Some(context) = &self.context else {
+            return hint(ui, cx, x, y, w, &tr("work.unavailable"), true);
+        };
+        let mut top = y + hint(ui, cx, x, y, w, context, false);
         top += action(
             ui,
             cx,
@@ -597,12 +644,7 @@ impl Sheet for SessionTools {
         top - y
     }
     fn click(&mut self, _: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
-        let Some(target) = session(
-            &ops.state,
-            &self.target.server_id,
-            self.target.id.as_deref().unwrap_or(""),
-        )
-        .filter(|t| t.cwd == self.target.cwd && t.workspace_id == self.target.workspace_id) else {
+        let Some((_, agent)) = session_owner(&ops.state, &self.target) else {
             ops.toast(tr("work.unavailable"), true);
             return SheetFlow::Close;
         };
@@ -612,6 +654,7 @@ impl Sheet for SessionTools {
             }
             return SheetFlow::Stay;
         }
+        let target = commands::navigation_agent_target(&self.target.server_id, agent, None);
         let open = match id {
             "open" | "jobs" => {
                 navigate(ops, target, id == "jobs");
@@ -635,17 +678,27 @@ impl Sheet for SessionTools {
         _: &mut Cx,
         tag: &str,
         result: &Result<Value, CoreError>,
-        _: &mut SheetOps,
+        ops: &mut SheetOps,
     ) -> SheetFlow {
+        let id_field = if tag == "preview" {
+            "agentId"
+        } else {
+            "parentAgentId"
+        };
+        let error = crate::shell::response_message(result).or_else(|| {
+            let payload = result.as_ref().ok()?;
+            (payload[id_field].as_str() != self.target.id.as_deref()
+                || session_owner(&ops.state, &self.target).is_none())
+            .then(|| tr("work.unavailable"))
+        });
         if tag == "preview" {
-            self.preview = match result {
-                Ok(payload) => preview(payload),
-                Err(e) => Some(e.message.clone()),
-            };
+            self.preview = error.or_else(|| result.as_ref().ok().and_then(preview));
         } else if tag == "children" {
-            match result {
-                Err(e) => self.children_error = Some(e.message.clone()),
-                Ok(payload) => store::with_store(|store| {
+            self.children_error = error;
+            if let Ok(payload) = result
+                && self.children_error.is_none()
+            {
+                store::with_store(|store| {
                     let t = &self.target;
                     for child in j::array(payload, "subagents") {
                         let id = j::text(child, "id");
@@ -675,7 +728,7 @@ impl Sheet for SessionTools {
                             .with_data(json!({"parentAgentId":t.id})),
                         );
                     }
-                }),
+                });
             }
         }
         SheetFlow::Stay
@@ -720,6 +773,39 @@ mod tests {
         assert_eq!(inbox.counts[0], 1);
         assert!(session(&state, "b", "dup").is_none());
         assert_eq!(session(&state, "a", "dup").unwrap().server_id, "a");
+    }
+
+    #[test]
+    fn session_tools_reject_moved_or_archived_owners_even_at_the_same_path() {
+        let mut state = CoreState::new(json!({"hosts":[
+            {"serverId":"other","config":{"id":"host"},"directoryKey":1,"status":"connected"},
+            {"serverId":"host","directoryKey":2,"status":"connected"}
+        ]}));
+        let directory = |workspace: &str, archived: Value| {
+            Arc::new(DirectorySnapshot {
+                agents: [Arc::new(json!({"id":"dup","cwd":"/repo",
+                    "workspaceId":workspace,"archivedAt":archived}))]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            })
+        };
+        let target = PanelTarget::agent("host", "first", "/repo", "dup", "");
+        state.directories = Arc::new(
+            [
+                (1, directory("first", Value::Null)),
+                (2, directory("first", Value::Null)),
+            ]
+            .into(),
+        );
+        assert!(session_owner(&state, &target).is_none());
+        state.value_mut()["hosts"][0]["config"]["id"] = json!("different");
+        state.directories = Arc::new([(2, directory("second", Value::Null))].into());
+        assert!(session_owner(&state, &target).is_none());
+        state.directories = Arc::new([(2, directory("first", json!("today")))].into());
+        assert!(session_owner(&state, &target).is_none());
+        state.directories = Arc::new([(2, directory("first", Value::Null))].into());
+        assert!(session_owner(&state, &target).is_some());
     }
 
     #[test]

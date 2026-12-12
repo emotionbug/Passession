@@ -145,14 +145,10 @@ The app asks for runtime permissions only from in-context flows: camera when
 the QR scanner opens, notifications when a feature needs them. Nothing is
 requested at launch.
 
-`PaseoBridge.permission()` reports `notDetermined` until the app has requested
-a permission once. It stores that fact as `permissionAsked.<permission>` in the
-`paseo_platform` shared preferences. After that, a refusal is `denied` while
-`shouldShowRequestPermissionRationale` is true, because asking again still
-prompts. Otherwise it is `blocked`, and only system settings can change it. A
-request is still sent when the permission is blocked: Android answers at once,
-and a reset in system settings prompts again. A request interrupted before the
-user chose clears the flag.
+Dismissing the first notification prompt with Back leaves **Allow** available.
+Interrupting a later prompt preserves the previous decision. A refusal is
+`denied` while Android permits another prompt. A permission that can only be
+changed in system settings or is restricted by policy is `blocked`.
 
 `open_permission_settings` uses these screens:
 
@@ -187,6 +183,8 @@ For release signing supply all four values together:
 Alternatively use the corresponding `storeFile`, `storePassword`, `keyAlias`, and `keyPassword` properties in `packaging/android/key.properties` (ignored by Git). A partial configuration is an error. `PASEO_ANDROID_REQUIRE_RELEASE_SIGNING=1` rejects a release build without production credentials instead of creating debug-signed output.
 
 The app ID stays `sh.paseo.sessions`, separate from the upstream app. Optional Firebase configuration is supplied with `GOOGLE_SERVICES_FILE_SESSIONS`; the wrapper checks that it belongs to this package, stages it as `packaging/android/app/google-services.json` for the Gradle Google Services plugin, and restores the previous state after success, failure or cancellation. Play Store credentials, submission and signing authorization are not included in this source fork.
+
+Without a matching configuration, build without `GOOGLE_SERVICES_FILE_SESSIONS` for local notifications only. The build warns about this and Settings → Notifications shows that push is unavailable. A failed availability check can be retried. To verify remote delivery, use a provisioned build, matching sender credentials in the push service and a device that can receive FCM. Test while the app is in the background and no other active client is handling the alert.
 
 ## Version codes
 

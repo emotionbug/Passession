@@ -1703,17 +1703,18 @@ fn navigate_session(
     } else {
         let at = sessions
             .iter()
-            .position(|(sid, agent)| {
+            .position(|(sid, row)| {
                 current.as_ref().is_some_and(|c| {
-                    c.server_id == *sid && c.id.as_deref() == Some(j::text(agent, "id"))
+                    c.server_id == sid.as_ref()
+                        && c.id.as_deref() == Some(j::text(row.agent(), "id"))
                 })
             })
             .map_or(-1, |i| i as i64);
         (at + j::int(args, "delta", 1)).rem_euclid(len)
     };
     if index >= 0 && index < len {
-        let (sid, agent) = sessions[index as usize].clone();
-        open_navigation_agent(shell, cx, ui, &sid, &agent, None);
+        let (sid, row) = &sessions[index as usize];
+        open_navigation_agent(shell, cx, ui, sid, row.agent(), None);
     }
 }
 
@@ -1730,15 +1731,14 @@ fn next_attention(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
     };
     let start = sessions
         .iter()
-        .position(|(sid, agent)| is_current(sid, agent))
+        .position(|(sid, row)| is_current(sid, row.agent()))
         .map_or(0, |i| i + 1);
     let next = (0..sessions.len())
         .map(|offset| &sessions[(start + offset) % sessions.len()])
-        .find(|(sid, agent)| !is_current(sid, agent) && sidebar::needs_input(agent))
-        .cloned();
+        .find(|(sid, row)| !is_current(sid, row.agent()) && sidebar::needs_input(row.agent()));
     match next {
-        Some((sid, agent)) => {
-            open_navigation_agent(shell, cx, ui, &sid, &agent, None);
+        Some((sid, row)) => {
+            open_navigation_agent(shell, cx, ui, sid, row.agent(), None);
             if shell.data.compact {
                 shell.data.layout.show_sidebar(true, false);
             }

@@ -238,7 +238,6 @@ impl ClaudeProvider {
                 main_running: false,
                 interrupt_pending: false,
                 unstarted: HashSet::new(),
-                clearing_steers: HashSet::new(),
                 permissions: HashMap::new(),
                 anchors,
                 projection: Projection::new(provider),
@@ -713,7 +712,9 @@ struct Permission {
 
 fn claude_elicitation(request: &Value) -> Result<(Elicitation, Value)> {
     let server = mcp_elicitation::required_text(&request["mcp_server_name"], "server name")?;
-    let message = request["message"].as_str().ok_or_else(|| anyhow!("Invalid MCP message"))?;
+    let message = request["message"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Invalid MCP message"))?;
     let mode = match request.get("mode") {
         // Claude's SDK declares mode optional for the original form protocol.
         None => "form",
@@ -722,20 +723,36 @@ fn claude_elicitation(request: &Value) -> Result<(Elicitation, Value)> {
     };
     let elicitation = match mode {
         "form" => {
-            anyhow::ensure!(request["url"].is_null() && request["elicitation_id"].is_null(), "Unexpected URL fields in Claude MCP form");
-            Elicitation::form(&request["requested_schema"], &request["property_order"], false)?
+            anyhow::ensure!(
+                request["url"].is_null() && request["elicitation_id"].is_null(),
+                "Unexpected URL fields in Claude MCP form"
+            );
+            Elicitation::form(
+                &request["requested_schema"],
+                &request["property_order"],
+                false,
+            )?
         }
         "url" => {
-            anyhow::ensure!(request["requested_schema"].is_null() && request["property_order"].is_null(), "Unexpected schema in Claude MCP URL request");
+            anyhow::ensure!(
+                request["requested_schema"].is_null() && request["property_order"].is_null(),
+                "Unexpected schema in Claude MCP URL request"
+            );
             Elicitation::url(&request["url"], &request["elicitation_id"])?
         }
         _ => bail!("Unsupported Claude MCP elicitation mode"),
     };
     let mut public = elicitation.request(server, message);
-    if let Some(title) = request["title"].as_str().filter(|title| !title.trim().is_empty()) {
+    if let Some(title) = request["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+    {
         public["title"] = json!(format!("{title} — {server}"));
     }
-    if let Some(detail) = request["description"].as_str().filter(|detail| !detail.trim().is_empty()) {
+    if let Some(detail) = request["description"]
+        .as_str()
+        .filter(|detail| !detail.trim().is_empty())
+    {
         public["description"] = json!(format!("{message}\n\n{detail}"));
     }
     Ok((elicitation, public))
@@ -757,7 +774,6 @@ struct State {
     main_running: bool,
     interrupt_pending: bool,
     unstarted: HashSet<String>,
-    clearing_steers: HashSet<String>,
     permissions: HashMap<String, Permission>,
     anchors: Vec<(String, Option<String>)>,
     projection: Projection,
@@ -765,6 +781,23 @@ struct State {
     task_controls: tasks::TaskControls,
     runtime_model: Option<String>,
 }
+
+impl State {
+    fn background_permission(&self, request: &Value) -> bool {
+        request["metadata"]["toolUseId"]
+            .as_str()
+            .is_some_and(|id| self.projection.background_tool(id))
+    }
+
+    fn permission_ids(&self, background: bool) -> Vec<String> {
+        self.permissions
+            .iter()
+            .filter(|(_, permission)| self.background_permission(&permission.request) == background)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
 struct ClaudeSession {
     weak: Weak<Self>,
     spec: ProviderSpec,
@@ -863,6 +896,7 @@ impl ClaudeSession {
             } else {
                 state.runtime = Some(runtime.clone());
                 state.restart = false;
+                state.interrupt_pending = false;
                 state.tasks = readiness::TaskLedger::default();
                 state.task_controls = tasks::TaskControls::default();
                 true
@@ -946,7 +980,6 @@ impl ClaudeSession {
             state.main_running = false;
             state.interrupt_pending = false;
             state.unstarted.clear();
-            state.clearing_steers.clear();
             let message = error.to_string();
             let mut events: Vec<_> = state.permissions.drain().map(|(id,_)|json!({"type":"permission_resolved","provider":self.spec.id,"requestId":id,"resolution":{"behavior":"deny","message":message}})).collect();
             events.extend(runtime_failure_events(
@@ -981,30 +1014,40 @@ impl ClaudeSession {
             match request["subtype"].as_str() {
                 Some("can_use_tool") => {
                     let public_id = format!("permission-{}", uuid::Uuid::new_v4());
-                    let (permission, superseded) = {
+                    let permission = {
                         let mut state = self.state.lock().unwrap();
+                        if state.closed
+                            || state
+                                .runtime
+                                .as_ref()
+                                .is_none_or(|active| active.generation != runtime.generation)
+                        {
+                            return Ok(());
+                        }
                         let request = projection::permission_request(
                             &self.spec.id,
                             &public_id,
                             request,
                             state.plan_resume.as_deref(),
                         );
-                        let superseded = !state.clearing_steers.is_empty();
-                        state.permissions.insert(
-                            public_id.clone(),
-                            Permission {
-                                request: request.clone(),
-                                native_id: id.to_owned(),
-                                elicitation: None,
-                            },
-                        );
-                        (request, superseded)
+                        if state.interrupt_pending && !state.background_permission(&request) {
+                            None
+                        } else {
+                            state.permissions.insert(
+                                public_id.clone(),
+                                Permission {
+                                    request: request.clone(),
+                                    native_id: id.to_owned(),
+                                    elicitation: None,
+                                },
+                            );
+                            Some(request)
+                        }
                     };
-                    self.sink.emit(json!({"type":"permission_requested","provider":self.spec.id,"request":permission})).await?;
-                    if superseded {
-                        self.respond_to_permission(&public_id,json!({"behavior":"deny","message":"The user answered with a message instead of approving. Their message follows."})).await?;
-                    }
-                    return Ok(());
+                    let Some(permission) = permission else {
+                        return runtime.reply(id, Ok(json!({"behavior":"deny","message":"Permission request canceled"}))).await;
+                    };
+                    return self.sink.emit(json!({"type":"permission_requested","provider":self.spec.id,"request":permission})).await;
                 }
                 Some("hook_callback") => {
                     let (events, response) = {
@@ -1024,7 +1067,9 @@ impl ClaudeSession {
                     let (elicitation, mut request) = match claude_elicitation(request) {
                         Ok(parsed) => parsed,
                         Err(error) => {
-                            runtime.reply(id, Ok(Answer::cancel().native(false))).await?;
+                            runtime
+                                .reply(id, Ok(Answer::cancel().native(false)))
+                                .await?;
                             let message = format!("MCP request canceled: {error}");
                             return self.emit(vec![json!({"type":"timeline","provider":self.spec.id,
                                 "item":{"type":"notification","level":"warning","message":message}})]).await;
@@ -1033,25 +1078,36 @@ impl ClaudeSession {
                     let public_id = format!("permission-{}", uuid::Uuid::new_v4());
                     request["id"] = json!(public_id);
                     request["provider"] = json!(self.spec.id);
-                    let superseded = {
+                    let interrupted = {
                         let mut state = self.state.lock().unwrap();
-                        if state.closed || state.runtime.as_ref().is_none_or(|active| active.generation != runtime.generation)
-                            || state.permissions.values().any(|permission| permission.native_id == id)
+                        if state.closed
+                            || state
+                                .runtime
+                                .as_ref()
+                                .is_none_or(|active| active.generation != runtime.generation)
+                            || state
+                                .permissions
+                                .values()
+                                .any(|permission| permission.native_id == id)
                         {
                             return Ok(());
                         }
-                        state.permissions.insert(public_id.clone(), Permission {
-                            request: request.clone(),
-                            native_id: id.to_owned(),
-                            elicitation: Some(Arc::new(elicitation)),
-                        });
-                        !state.clearing_steers.is_empty()
+                        if !state.interrupt_pending {
+                            state.permissions.insert(
+                                public_id,
+                                Permission {
+                                    request: request.clone(),
+                                    native_id: id.to_owned(),
+                                    elicitation: Some(Arc::new(elicitation)),
+                                },
+                            );
+                        }
+                        state.interrupt_pending
                     };
-                    self.emit(vec![json!({"type":"permission_requested","provider":self.spec.id,"request":request})]).await?;
-                    if superseded {
-                        self.respond_to_permission(&public_id, json!({"behavior":"deny","interrupt":true})).await?;
+                    if interrupted {
+                        return runtime.reply(id, Ok(Answer::cancel().native(false))).await;
                     }
-                    return Ok(());
+                    return self.sink.emit(json!({"type":"permission_requested","provider":self.spec.id,"request":request})).await;
                 }
                 _ => {
                     return runtime
@@ -1096,8 +1152,24 @@ impl ClaudeSession {
         let task_completed;
         let mut events = {
             let mut state = self.state.lock().unwrap();
-            if state.runtime.as_ref().is_none_or(|r| r.generation != runtime.generation) {
+            if state
+                .runtime
+                .as_ref()
+                .is_none_or(|r| r.generation != runtime.generation)
+            {
                 return Ok(());
+            }
+            // Control replies bypass the event queue. Until the next native
+            // start, a buffered parent result (even success) belongs to Stop.
+            if state.interrupt_pending && frame["parent_tool_use_id"].is_null() {
+                match frame["type"].as_str() {
+                    Some("assistant" | "stream_event") => return Ok(()),
+                    Some("result") => {
+                        state.interrupt_pending = false;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
             state.tasks.observe(&frame);
             task_completed = state.task_controls.completion(&frame);
@@ -1136,32 +1208,24 @@ impl ClaudeSession {
                         Some("commands_changed") => {
                             state.initialized["commands"] = frame["commands"].clone()
                         }
-                        Some("session_state_changed") => {
+                        Some("session_state_changed") if !state.interrupt_pending => {
                             state.main_running = frame["state"] != "idle"
                         }
                         _ => {}
                     }
                 }
-                if frame["type"] == "command_lifecycle" {
-                    if frame["state"] != "queued"
-                        && let Some(id) = frame["command_uuid"].as_str()
-                    {
-                        state.unstarted.remove(id);
-                        state.clearing_steers.remove(id);
-                    }
-                    if frame["state"] == "started" {
+                if frame["type"] == "command_lifecycle" && frame["state"] != "queued" {
+                    let ours = frame["command_uuid"]
+                        .as_str()
+                        .is_some_and(|id| state.unstarted.remove(id));
+                    if frame["state"] == "started" && (ours || !state.interrupt_pending) {
+                        state.interrupt_pending = false;
                         state.main_running = true;
                     }
                 }
                 remember_anchor(&mut state.anchors, &frame);
                 if frame["type"] == "result" && frame["parent_tool_use_id"].as_str().is_none() {
                     state.main_running = false;
-                    if state.interrupt_pending {
-                        state.interrupt_pending = false;
-                        if frame["subtype"] != "success" {
-                            return Ok(());
-                        }
-                    }
                     let aborted = frame["errors"].as_array().is_some_and(|errors| {
                         errors.iter().filter_map(Value::as_str).any(|text| {
                             text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
@@ -1178,7 +1242,8 @@ impl ClaudeSession {
             }
         };
         if let Some(row) = task_completed {
-            events.push(json!({"type":"provider_job_history","provider":self.spec.id,"rows":[row]}));
+            events
+                .push(json!({"type":"provider_job_history","provider":self.spec.id,"rows":[row]}));
         }
         if tasks_changed {
             events.push(tasks::changed(&self.spec.id));
@@ -1189,18 +1254,22 @@ impl ClaudeSession {
         self.emit(events).await
     }
 
-    async fn deny_permissions(&self, message: &str) -> Result<()> {
-        let ids: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
-            .permissions
-            .keys()
-            .cloned()
-            .collect();
+    async fn deny_permissions(&self, ids: Vec<String>, message: &str) -> Result<()> {
         for id in ids {
-            self.respond_to_permission(&id, json!({"behavior":"deny","message":message}))
-                .await?;
+            if !self.state.lock().unwrap().permissions.contains_key(&id) {
+                continue;
+            }
+            if let Err(error) = self
+                .respond_to_permission(&id, json!({"behavior":"deny","message":message}))
+                .await
+            {
+                self.sink
+                    .emit(json!({"type":"timeline","provider":self.spec.id,"item":{
+                        "type":"notification","level":"warning",
+                        "message":format!("Could not dismiss Claude permission: {error}")
+                    }}))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1244,6 +1313,18 @@ impl AgentSession for ClaudeSession {
             .map(|permission| permission.request.clone())
             .collect()
     }
+    fn independent_permission_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        if state.closed
+            || state
+                .runtime
+                .as_ref()
+                .is_none_or(|runtime| !runtime.is_healthy())
+        {
+            return Vec::new();
+        }
+        state.permission_ids(true)
+    }
     fn usage_session(&self) -> Option<Value> {
         let state = self.state.lock().unwrap();
         if state.closed {
@@ -1268,7 +1349,9 @@ impl AgentSession for ClaudeSession {
         let _gate = self.gate.lock().await;
         let (runtime, request) = {
             let mut state = self.state.lock().unwrap();
-            let runtime = state.runtime.as_ref()
+            let runtime = state
+                .runtime
+                .as_ref()
                 .filter(|r| !state.closed && r.is_healthy())
                 .cloned()
                 .ok_or_else(|| anyhow!("Claude has no live task runtime"))?;
@@ -1278,7 +1361,9 @@ impl AgentSession for ClaudeSession {
             if runtime.has_incoming_events() {
                 bail!("Claude task state is updating; try again");
             }
-            let request = state.task_controls.claim_stop(token)
+            let request = state
+                .task_controls
+                .claim_stop(token)
                 .ok_or_else(|| anyhow!("That Claude task is no longer stoppable"))?;
             (runtime, request)
         };
@@ -1308,7 +1393,6 @@ impl AgentSession for ClaudeSession {
             || state.main_running
             || state.interrupt_pending
             || !state.unstarted.is_empty()
-            || !state.clearing_steers.is_empty()
             || !state.permissions.is_empty()
             || state.projection.active_turn_id().is_some()
             || state.projection.is_autonomous()
@@ -1385,7 +1469,7 @@ impl AgentSession for ClaudeSession {
         if prompt.as_str().is_some_and(|p| p.trim().starts_with('/')) {
             return Ok(json!({"status":"unavailable"}));
         }
-        let (runtime, message) = {
+        let (runtime, message, permissions) = {
             let mut state = self.state.lock().unwrap();
             let active_turn = state
                 .active_turn
@@ -1405,20 +1489,28 @@ impl AgentSession for ClaudeSession {
             state
                 .unstarted
                 .insert(message["uuid"].as_str().unwrap().into());
-            if options["clearPendingPermissions"] == true {
-                state
-                    .clearing_steers
-                    .insert(message["uuid"].as_str().unwrap().into());
-            }
-            (runtime, message)
+            let permissions = if options["clearPendingPermissions"] == true {
+                state.permission_ids(false)
+            } else {
+                Vec::new()
+            };
+            (runtime, message, permissions)
         };
-        runtime.process.write_json(&message).await?;
-        if options["clearPendingPermissions"] == true {
-            self.deny_permissions(
-                "The user answered with a message instead of approving. Their message follows.",
-            )
-            .await?;
+        if let Err(error) = runtime.process.write_json(&message).await {
+            self.state
+                .lock()
+                .unwrap()
+                .unstarted
+                .remove(message["uuid"].as_str().unwrap());
+            return Err(error);
         }
+        // A queued steer can be consumed much later. It answers only cards
+        // that were pending when the user sent it, not subsequent requests.
+        self.deny_permissions(
+            permissions,
+            "The user answered with a message instead of approving. Their message follows.",
+        )
+        .await?;
         Ok(json!({"status":"accepted"}))
     }
 
@@ -1555,10 +1647,18 @@ impl AgentSession for ClaudeSession {
         if let Some(elicitation) = permission.elicitation {
             let answer = elicitation.answer(&response)?;
             let resolution = answer.resolution();
-            self.state.lock().unwrap().permissions.remove(request_id).ok_or_else(|| {
-                anyhow!("MCP request '{request_id}' was already resolved or canceled")
-            })?;
-            if let Err(error) = runtime.reply(&permission.native_id, Ok(answer.native(false))).await {
+            self.state
+                .lock()
+                .unwrap()
+                .permissions
+                .remove(request_id)
+                .ok_or_else(|| {
+                    anyhow!("MCP request '{request_id}' was already resolved or canceled")
+                })?;
+            if let Err(error) = runtime
+                .reply(&permission.native_id, Ok(answer.native(false)))
+                .await
+            {
                 let _ = self.emit(vec![json!({"type":"permission_resolved","provider":self.spec.id,"requestId":request_id,
                     "resolution":{"behavior":"deny","message":"MCP response delivery could not be confirmed"}})]).await;
                 return Err(error);
@@ -1617,48 +1717,76 @@ impl AgentSession for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let (runtime, unstarted, started, events) = {
+        let (runtime, turn, unstarted) = {
+            let state = self.state.lock().unwrap();
+            let Some(turn) = state.projection.active_turn_id() else {
+                return Ok(());
+            };
+            (
+                state.runtime.clone(),
+                turn.to_owned(),
+                state.unstarted.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let mut interrupted = false;
+        if let Some(runtime) = runtime {
+            let mut withdrew_all = true;
+            for id in unstarted {
+                match runtime
+                    .request(
+                        json!({"subtype":"cancel_async_message","message_uuid":id}),
+                        Duration::from_secs(3),
+                    )
+                    .await
+                {
+                    Ok(response) if response["cancelled"] == true => {
+                        self.state.lock().unwrap().unstarted.remove(&id);
+                    }
+                    _ => withdrew_all = false,
+                }
+            }
+            // Idle sessions can still own background tasks. Interrupt the
+            // main session only if it could have taken the captured prompt.
+            let started = {
+                let state = self.state.lock().unwrap();
+                if state.projection.active_turn_id() != Some(&turn) {
+                    return Ok(());
+                }
+                state.main_running
+            };
+            if started || !withdrew_all {
+                let result = runtime
+                    .request(json!({"subtype":"interrupt"}), Duration::from_secs(3))
+                    .await;
+                if self.state.lock().unwrap().projection.active_turn_id() != Some(&turn) {
+                    return Ok(());
+                }
+                result?;
+                interrupted = true;
+            }
+        }
+        // Refusal or a dropped timeout future must leave the run, its
+        // approval cards and its task controls available for retry.
+        let (permissions, events) = {
             let mut state = self.state.lock().unwrap();
-            let runtime = state.runtime.clone();
-            let unstarted = state.unstarted.drain().collect::<Vec<_>>();
-            let started = state.main_running;
+            if state.projection.active_turn_id() != Some(&turn) {
+                return Ok(());
+            }
             state.active_turn = None;
             state.active_generation = None;
-            state.clearing_steers.clear();
+            state.main_running = false;
+            state.interrupt_pending |= interrupted;
+            state.unstarted.clear();
+            let permissions = state.permission_ids(false);
             let mut events = state.projection.interrupt();
-            if started && state.task_controls.invalidate(true) {
+            if interrupted && state.task_controls.invalidate(true) {
                 events.push(tasks::changed(&self.spec.id));
             }
-            (runtime, unstarted, started, events)
+            (permissions, events)
         };
-        self.emit(events).await?;
-        self.deny_permissions("Permission request canceled").await?;
-        let Some(runtime) = runtime else {
-            return Ok(());
-        };
-        let mut withdrew_all = true;
-        for id in unstarted {
-            match runtime
-                .request(
-                    json!({"subtype":"cancel_async_message","message_uuid":id}),
-                    Duration::from_secs(3),
-                )
-                .await
-            {
-                Ok(response) if response["cancelled"] == true => {}
-                _ => withdrew_all = false,
-            }
-        }
-        // An idle main session can still own running helpers. Do not send an
-        // interrupt unless a prompt was taken by the main session.
-        if !started && withdrew_all {
-            return Ok(());
-        }
-        self.state.lock().unwrap().interrupt_pending = true;
-        runtime
-            .request(json!({"subtype":"interrupt"}), Duration::from_secs(3))
+        self.deny_permissions(permissions, "Permission request canceled")
             .await?;
-        Ok(())
+        self.emit(events).await
     }
 
     async fn close(&self) -> Result<()> {
@@ -2061,12 +2189,17 @@ mod tests {
         assert_eq!(events[0]["item"]["message"], message);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn mcp_elicitation_claude_uses_control_response_and_handles_withdrawal() -> Result<()> {
-        let root = tempfile::tempdir()?;
+    async fn control_session(
+        root: &tempfile::TempDir,
+        script: &str,
+    ) -> Result<(
+        Arc<ClaudeSession>,
+        Arc<Transport>,
+        tokio::sync::mpsc::Receiver<Value>,
+        tokio::sync::mpsc::Receiver<Result<Value>>,
+    )> {
         let cancel = CancellationToken::new();
-        let (sink, mut events) = EventSink::channel(16, cancel.child_token());
+        let (sink, events) = EventSink::channel(32, cancel.child_token());
         let provider = ClaudeProvider::new(ProviderSpec {
             id: "custom-claude".into(),
             family: "claude".into(),
@@ -2077,22 +2210,41 @@ mod tests {
             runtime_settings: json!({}),
             configured_models: Vec::new(),
         });
-        let session = provider.session(
-            json!({"cwd":root.path()}),
-            LaunchContext {
-                agent_id: "elicitation-test".into(),
-                home: root.path().into(),
-                executable: std::env::current_exe()?,
+        let session = provider
+            .session(
+                json!({"cwd":root.path()}),
+                LaunchContext {
+                    agent_id: "elicitation-test".into(),
+                    home: root.path().into(),
+                    executable: std::env::current_exe()?,
+                    env: BTreeMap::new(),
+                    mcp_servers: json!({}),
+                    tool_catalog: json!([]),
+                    tool_manifest: json!([]),
+                    tool_executor: None,
+                    cancel: cancel.child_token(),
+                },
+                json!({}),
+                None,
+                sink,
+            )
+            .await?;
+        let (runtime, incoming) = Transport::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: Some(root.path().into()),
                 env: BTreeMap::new(),
-                mcp_servers: json!({}),
-                tool_catalog: json!([]),
-                tool_manifest: json!([]),
-                tool_executor: None,
-                cancel: cancel.child_token(),
+                clear_env: true,
             },
-            json!({}), None, sink,
-        ).await?;
-        let script = r#"
+            cancel.child_token(),
+        )
+        .await?;
+        session.state.lock().unwrap().runtime = Some(runtime.clone());
+        Ok((session, runtime, events, incoming))
+    }
+
+    const CONTROL_SCRIPT: &str = r#"
 while IFS= read -r line; do
     case "$line" in
         *'"type":"control_request"'*)
@@ -2104,14 +2256,176 @@ while IFS= read -r line; do
     esac
 done
 "#;
-        let (runtime, mut incoming) = Transport::spawn(CommandSpec {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), script.into()],
-            cwd: Some(root.path().into()),
-            env: BTreeMap::new(),
-            clear_env: true,
-        }, cancel.child_token()).await?;
-        session.state.lock().unwrap().runtime = Some(runtime.clone());
+
+    #[tokio::test]
+    async fn claude_interruption_refusal_keeps_turn_and_permission_live() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let script = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'"type":"control_request"'*)
+            id=${line#*'"request_id":"'}
+            id=${id%%'"'*}
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Stop refused"}}\n' "$id"
+            ;;
+    esac
+done
+"#;
+        let (session, runtime, mut events, _incoming) = control_session(&root, script).await?;
+        let first = session.start_turn(json!("first"), json!({})).await?;
+        session
+            .receive(&runtime, json!({"type":"system","subtype":"init"}))
+            .await?;
+        session
+            .receive(
+                &runtime,
+                json!({"type":"control_request","request_id":"tool",
+            "request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}),
+            )
+            .await?;
+        let pending = session.pending_permissions();
+        assert_eq!(pending.len(), 1);
+        while events.try_recv().is_ok() {}
+        assert_eq!(
+            session.interrupt().await.unwrap_err().to_string(),
+            "Stop refused"
+        );
+        assert_eq!(session.pending_permissions(), pending);
+        assert!(events.try_recv().is_err());
+        assert!(
+            session
+                .start_turn(json!("replacement"), json!({}))
+                .await
+                .is_err()
+        );
+        session
+            .receive(&runtime, json!({"type":"result","subtype":"success"}))
+            .await?;
+        let completed = events.try_recv()?;
+        assert_eq!(completed["type"], "turn_completed");
+        assert_eq!(completed["turnId"], first["turnId"]);
+        runtime.close().await
+    }
+
+    #[tokio::test]
+    async fn claude_interruption_fences_parent_output_without_stopping_background_work()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (session, runtime, mut events, _incoming) =
+            control_session(&root, CONTROL_SCRIPT).await?;
+        let first = session.start_turn(json!("first"), json!({})).await?;
+        let init = json!({"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.330"});
+        session.receive(&runtime, init.clone()).await?;
+        session
+            .receive(
+                &runtime,
+                json!({"type":"system","subtype":"task_started","session_id":"s",
+            "task_id":"b12345678","task_type":"local_bash","is_backgrounded":true,
+            "description":"watch logs","run_id":"00abcdef0-01234567"}),
+            )
+            .await?;
+        let offers = session.provider_tasks();
+        assert_eq!(offers.len(), 1);
+        let request = |id| {
+            json!({"type":"control_request","request_id":id,
+            "request":{"subtype":"can_use_tool","tool_name":"Read","tool_use_id":id,"input":{}}})
+        };
+        session.receive(&runtime, request("before")).await?;
+        let steer = session
+            .steer_active_turn(
+                json!("redirect"),
+                json!({
+                    "expectedTurnId":first["turnId"],"clearPendingPermissions":true
+                }),
+            )
+            .await?;
+        assert_eq!(steer["status"], "accepted");
+        assert!(session.pending_permissions().is_empty());
+        session.receive(&runtime, request("after")).await?;
+        assert_eq!(
+            session.pending_permissions()[0]["metadata"]["toolUseId"],
+            "after"
+        );
+        session.interrupt().await?;
+        assert_eq!(session.provider_tasks(), offers);
+        assert!(session.pending_permissions().is_empty());
+        let next = session.start_turn(json!("second"), json!({})).await?;
+        while events.try_recv().is_ok() {}
+        session
+            .receive(
+                &runtime,
+                json!({"type":"assistant","message":{"id":"old",
+            "content":[{"type":"text","text":"late reply"}]}}),
+            )
+            .await?;
+        session.receive(&runtime, request("stale")).await?;
+        session
+            .receive(&runtime, json!({"type":"result","subtype":"success"}))
+            .await?;
+        assert!(events.try_recv().is_err());
+        assert!(session.pending_permissions().is_empty());
+        session.receive(&runtime, init).await?;
+        session
+            .receive(&runtime, json!({"type":"result","subtype":"success"}))
+            .await?;
+        let completed = events.try_recv()?;
+        assert_eq!(completed["type"], "turn_completed");
+        assert_eq!(completed["turnId"], next["turnId"]);
+        assert_eq!(session.provider_tasks(), offers);
+        runtime.close().await
+    }
+
+    #[tokio::test]
+    async fn claude_interruption_does_not_answer_background_child_permissions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (session, runtime, _events, _incoming) = control_session(&root, CONTROL_SCRIPT).await?;
+        let first = session.start_turn(json!("first"), json!({})).await?;
+        for frame in [
+            json!({"type":"system","subtype":"init","session_id":"s"}),
+            json!({"type":"system","subtype":"task_started","session_id":"s",
+                "task_id":"child","task_type":"local_agent","tool_use_id":"task","is_backgrounded":true}),
+            json!({"type":"assistant","parent_tool_use_id":"task","message":{"content":[
+                {"type":"tool_use","name":"Read","id":"read","input":{}}
+            ]}}),
+            json!({"type":"control_request","request_id":"approval",
+                "request":{"subtype":"can_use_tool","tool_name":"Read","tool_use_id":"read","input":{}}}),
+        ] {
+            session.receive(&runtime, frame).await?;
+        }
+        let pending = session.pending_permissions();
+        assert_eq!(pending[0]["metadata"]["toolUseId"], "read");
+        let child = pending[0]["id"].as_str().unwrap();
+        session.receive(&runtime, json!({"type":"control_request","request_id":"main",
+            "request":{"subtype":"can_use_tool","tool_name":"Read","tool_use_id":"main","input":{}}})).await?;
+        assert_eq!(session.independent_permission_ids(), [child]);
+        session
+            .steer_active_turn(
+                json!("redirect"),
+                json!({
+                    "expectedTurnId":first["turnId"],"clearPendingPermissions":true
+                }),
+            )
+            .await?;
+        assert_eq!(session.pending_permissions(), pending);
+        session.interrupt().await?;
+        assert_eq!(session.pending_permissions(), pending);
+        assert_eq!(session.independent_permission_ids(), [child]);
+        session
+            .receive(
+                &runtime,
+                json!({"type":"control_cancel_request","request_id":"approval"}),
+            )
+            .await?;
+        assert!(session.independent_permission_ids().is_empty());
+        assert!(session.pending_permissions().is_empty());
+        runtime.close().await
+    }
+
+    #[tokio::test]
+    async fn mcp_elicitation_claude_uses_control_response_and_handles_withdrawal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (session, runtime, mut events, mut incoming) =
+            control_session(&root, CONTROL_SCRIPT).await?;
         let form = json!({"subtype":"elicitation","mcp_server_name":"demo","message":"Choose settings",
             "requested_schema":{"type":"object","required":["email"],"properties":{
                 "email":{"type":"string","format":"email"},
@@ -2122,11 +2436,30 @@ done
         let url = json!({"subtype":"elicitation","mcp_server_name":"demo","message":"Authorize?",
             "mode":"url","elicitation_id":"auth-1","url":"https://example.test/authorize"});
         for (id, input, response, expected) in [
-            ("form", &form, json!({"behavior":"allow","selectedActionId":"accept","updatedInput":{"content":{"email":"user@example.test"}}}),
-                json!({"action":"accept","content":{"email":"user@example.test"}})),
-            ("url-accept", &url, json!({"behavior":"allow","selectedActionId":"accept"}), json!({"action":"accept"})),
-            ("url-decline", &url, json!({"behavior":"deny","selectedActionId":"decline"}), json!({"action":"decline"})),
-            ("url-cancel", &url, json!({"behavior":"deny","selectedActionId":"cancel"}), json!({"action":"cancel"})),
+            (
+                "form",
+                &form,
+                json!({"behavior":"allow","selectedActionId":"accept","updatedInput":{"content":{"email":"user@example.test"}}}),
+                json!({"action":"accept","content":{"email":"user@example.test"}}),
+            ),
+            (
+                "url-accept",
+                &url,
+                json!({"behavior":"allow","selectedActionId":"accept"}),
+                json!({"action":"accept"}),
+            ),
+            (
+                "url-decline",
+                &url,
+                json!({"behavior":"deny","selectedActionId":"decline"}),
+                json!({"action":"decline"}),
+            ),
+            (
+                "url-cancel",
+                &url,
+                json!({"behavior":"deny","selectedActionId":"cancel"}),
+                json!({"action":"cancel"}),
+            ),
         ] {
             let frame = json!({"type":"control_request","request_id":id,"request":input});
             session.receive(&runtime, frame.clone()).await?;
@@ -2134,7 +2467,10 @@ done
             let event = events.try_recv()?;
             assert_eq!(event["type"], "permission_requested");
             assert_eq!(event["provider"], "custom-claude");
-            assert!(events.try_recv().is_err(), "duplicate control request opened another form");
+            assert!(
+                events.try_recv().is_err(),
+                "duplicate control request opened another form"
+            );
             let request = &event["request"];
             let public_id = request["id"].as_str().unwrap();
             if id == "form" {
@@ -2143,26 +2479,56 @@ done
             } else {
                 assert_eq!(request["input"]["url"], "https://example.test/authorize");
             }
-            assert!(session.respond_to_permission(public_id, json!({"behavior":"allow"})).await.is_err());
-            runtime.request(json!({"subtype":"test/flush"}), Duration::from_secs(3)).await?;
-            assert!(incoming.try_recv().is_err(), "requests and invalid answers must not reply");
+            assert!(
+                session
+                    .respond_to_permission(public_id, json!({"behavior":"allow"}))
+                    .await
+                    .is_err()
+            );
+            runtime
+                .request(json!({"subtype":"test/flush"}), Duration::from_secs(3))
+                .await?;
+            assert!(
+                incoming.try_recv().is_err(),
+                "requests and invalid answers must not reply"
+            );
             session.respond_to_permission(public_id, response).await?;
-            runtime.request(json!({"subtype":"test/flush"}), Duration::from_secs(3)).await?;
-            assert_eq!(incoming.try_recv()??["frame"], json!({"type":"control_response",
-                "response":{"request_id":id,"subtype":"success","response":expected}}));
+            runtime
+                .request(json!({"subtype":"test/flush"}), Duration::from_secs(3))
+                .await?;
+            assert_eq!(
+                incoming.try_recv()??["frame"],
+                json!({"type":"control_response",
+                "response":{"request_id":id,"subtype":"success","response":expected}})
+            );
             let resolved = events.try_recv()?;
             assert_eq!(resolved["type"], "permission_resolved");
             assert_eq!(resolved["requestId"], public_id);
             assert!(resolved["resolution"].get("updatedInput").is_none());
         }
-        session.receive(&runtime, json!({"type":"control_request","request_id":"withdraw","request":url})).await?;
+        session
+            .receive(
+                &runtime,
+                json!({"type":"control_request","request_id":"withdraw","request":url}),
+            )
+            .await?;
         let pending = events.try_recv()?;
-        session.receive(&runtime, json!({"type":"control_cancel_request","request_id":"withdraw"})).await?;
+        session
+            .receive(
+                &runtime,
+                json!({"type":"control_cancel_request","request_id":"withdraw"}),
+            )
+            .await?;
         let resolved = events.try_recv()?;
         assert_eq!(resolved["requestId"], pending["request"]["id"]);
         assert_eq!(resolved["resolution"]["selectedActionId"], "cancel");
-        runtime.request(json!({"subtype":"test/flush"}), Duration::from_secs(3)).await?;
-        assert!(incoming.try_recv().is_err(), "withdrawal must not send another reply");
+        runtime
+            .request(json!({"subtype":"test/flush"}), Duration::from_secs(3))
+            .await?;
+        assert!(
+            incoming.try_recv().is_err(),
+            "withdrawal must not send another reply"
+        );
         assert!(session.pending_permissions().is_empty());
         runtime.close().await
     }

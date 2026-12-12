@@ -673,20 +673,7 @@ pub fn row(
     use crate::common::paint::{Font, rect};
     let h = if ui.compact { 44.0 } else { 32.0 };
     let r = rect(x, y, w, h);
-    if let Some(id) = id {
-        if ui.is_hover(id) || ui.is_pressed(id) {
-            let c = ui.p.surface2;
-            ui.fill(cx, r, c, 6.0);
-        }
-        ui.control(
-            cx,
-            r,
-            id,
-            label,
-            AccessibilityRole::ListItem,
-            AccessibilityState::default(),
-        );
-    }
+    row_control(ui, cx, r, id, label);
     let fg = if id.is_none() {
         ui.p.muted
     } else {
@@ -705,6 +692,59 @@ pub fn row(
         label,
     );
     (r, h)
+}
+
+fn row_control(ui: &mut Ui, cx: &mut Cx2d, r: Rect, id: Option<&str>, label: &str) {
+    let Some(id) = id else { return };
+    if ui.is_hover(id) || ui.is_pressed(id) {
+        ui.fill(cx, r, ui.p.surface2, 6.0);
+    }
+    ui.control(
+        cx,
+        r,
+        id,
+        label,
+        AccessibilityRole::ListItem,
+        AccessibilityState::default(),
+    );
+}
+
+/// Action names need to stay distinguishable at large text scales. Reserve
+/// only occupied icon slots and grow the hit target with the wrapped label.
+#[allow(clippy::too_many_arguments)]
+fn action_label(
+    ui: &mut Ui,
+    cx: &mut Cx2d,
+    bounds: Rect,
+    id: Option<&str>,
+    label: &str,
+    leading: Option<&str>,
+    chevron: bool,
+    color: Option<Vec4>,
+) -> Rect {
+    use crate::common::paint::Font;
+    let ink = if id.is_some() {
+        color.unwrap_or(ui.p.foreground)
+    } else {
+        ui.p.muted
+    };
+    let spec = ui.spec(Font::Regular, 14.0, ink);
+    let left = if leading.is_some() { 38.0 } else { 12.0 };
+    let right = if chevron { 38.0 } else { 12.0 };
+    let width = (bounds.size.x - left - right).max(1.0);
+    let text_h = ui.painter.paragraph_height(cx, width, spec, label);
+    let mut r = bounds;
+    r.size.y = (text_h + 10.0).max(if ui.compact { 44.0 } else { 32.0 });
+    row_control(ui, cx, r, id, label);
+    let pos = r.pos + dvec2(left, (r.size.y - text_h) * 0.5);
+    ui.painter.paragraph(cx, pos, width, spec, label);
+    if let Some(icon) = leading {
+        ui.icon(cx, row_leading(r), icon, 16.0, color.unwrap_or(ui.p.muted));
+    }
+    if chevron {
+        ui.icon(cx, row_trailing(r), "chevron-right", 14.0, ui.p.muted);
+    }
+    r
 }
 
 /// The 16px leading slot of [`row`].

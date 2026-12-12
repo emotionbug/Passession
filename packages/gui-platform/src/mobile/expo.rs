@@ -48,34 +48,26 @@ pub(super) async fn issue(shared: &Arc<Shared>, device_token: &str) -> Result<St
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| PlatformError::native(e.to_string()))?;
+        .map_err(|_| PlatformError::native("Could not start the Expo push client."))?;
     let response = client
         .post("https://exp.host/--/api/v2/push/getExpoPushToken")
         .json(&body)
         .send()
         .await
-        .map_err(|error| {
-            PushFailure::Transient(PlatformError::native(format!(
-                "Expo push token issuance failed: {error}"
-            )))
-        })?;
+        .map_err(|_| unavailable())?;
     let status = response.status();
     if !status.is_success() {
         // Do not expose the response body: the upstream can echo device tokens.
-        let error = PlatformError::native(format!(
-            "Expo push token issuance failed (HTTP {}). Check the EAS project push credentials.",
+        if retryable_status(status) {
+            return Err(unavailable());
+        }
+        return Err(PlatformError::native(format!(
+            "Expo rejected push registration (HTTP {}). Check the app’s EAS project and push credentials.",
             status.as_u16()
-        ));
-        return Err(if retryable_status(status) {
-            PushFailure::Transient(error)
-        } else {
-            PushFailure::Permanent(error)
-        });
+        ))
+        .into());
     }
-    let text = response
-        .text()
-        .await
-        .map_err(|e| PushFailure::Transient(PlatformError::native(e.to_string())))?;
+    let text = response.text().await.map_err(|_| unavailable())?;
     let token = serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| {
@@ -87,6 +79,12 @@ pub(super) async fn issue(shared: &Arc<Shared>, device_token: &str) -> Result<St
         .filter(|token| valid_token(token))
         .ok_or_else(|| PlatformError::native("Expo returned an invalid push token."))?;
     Ok(token)
+}
+
+fn unavailable() -> PushFailure {
+    PushFailure::Transient(PlatformError::native(
+        "Expo push registration is temporarily unavailable. Check your connection. Registration will retry.",
+    ))
 }
 
 fn retryable_status(status: reqwest::StatusCode) -> bool {

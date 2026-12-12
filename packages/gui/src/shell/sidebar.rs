@@ -167,9 +167,14 @@ pub fn project_key(host: &Host<'_>, project: &Value) -> String {
 /// `sidebarProjects`: registered projects plus projects only known through a workspace.
 pub fn projects(host: &Host<'_>) -> Vec<Value> {
     let mut out: Vec<Value> = host.projects().iter().map(|row| (**row).clone()).collect();
+    let mut known: HashSet<_> = host
+        .projects()
+        .iter()
+        .map(|p| j::text(p, "projectId"))
+        .collect();
     for workspace in host.workspaces() {
         let id = j::text(workspace, "projectId");
-        if !out.iter().any(|p| j::text(p, "projectId") == id) {
+        if known.insert(id) {
             out.push(json!({
                 "projectId": id,
                 "projectKey": j::text(j::object(workspace, "project"), "projectKey"),
@@ -246,8 +251,10 @@ pub fn project_filters(state: &paseo_gui_core::CoreState, prefs: &Value) -> Vec<
 
 /// `_compareNames`: case-insensitive, digit runs by value.
 pub fn compare_names(left: &str, right: &str) -> Ordering {
-    let a: Vec<char> = left.to_lowercase().chars().collect();
-    let b: Vec<char> = right.to_lowercase().chars().collect();
+    // UTF-8 preserves scalar order, and only ASCII digits delimit numeric runs.
+    let left = left.to_lowercase();
+    let right = right.to_lowercase();
+    let (a, b) = (left.as_bytes(), right.as_bytes());
     let (mut i, mut k) = (0, 0);
     while i < a.len() && k < b.len() {
         if a[i].is_ascii_digit() && b[k].is_ascii_digit() {
@@ -259,14 +266,8 @@ pub fn compare_names(left: &str, right: &str) -> Ordering {
             while k < b.len() && b[k].is_ascii_digit() {
                 k += 1;
             }
-            let na: String = a[si..i].iter().collect::<String>();
-            let nb: String = b[sk..k].iter().collect::<String>();
-            let na = na.trim_start_matches('0');
-            let nb = nb.trim_start_matches('0');
-            let (na, nb) = (
-                if na.is_empty() { "0" } else { na },
-                if nb.is_empty() { "0" } else { nb },
-            );
+            let na = left[si..i].trim_start_matches('0');
+            let nb = right[sk..k].trim_start_matches('0');
             let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
             if ord != Ordering::Equal {
                 return ord;
@@ -290,31 +291,30 @@ pub fn ordered_projects(host: &Host<'_>, stored: &[String]) -> Vec<Value> {
             j::text(a, "projectDisplayName"),
             j::text(b, "projectDisplayName"),
         )
-        .then_with(|| project_key(host, a).cmp(&project_key(host, b)))
+        .then_with(|| j::text(a, "projectId").cmp(j::text(b, "projectId")))
     });
-    let keys: Vec<String> = list.iter().map(|p| project_key(host, p)).collect();
-    let mut pruned: Vec<String> = Vec::new();
-    for key in stored {
-        if keys.contains(key) && !pruned.contains(key) {
-            pruned.push(key.clone());
-        }
-    }
-    if list.len() <= 1 || pruned.is_empty() {
+    if list.len() < 2 || stored.len() < 2 {
         return list;
     }
-    let mut next = 0;
-    let by_key = |key: &str| list.iter().find(|p| project_key(host, p) == key).cloned();
-    keys.iter()
-        .map(|key| {
-            if pruned.contains(key) {
-                let picked = by_key(&pruned[next]).unwrap_or(json!({}));
-                next += 1;
-                picked
-            } else {
-                by_key(key).unwrap_or(json!({}))
-            }
-        })
-        .collect()
+    let mut positions: HashMap<_, _> = list
+        .iter()
+        .enumerate()
+        .map(|(index, project)| (project_key(host, project), index))
+        .collect();
+    // Removing a position also ignores duplicate preferences and stale keys.
+    let order: Vec<_> = stored
+        .iter()
+        .filter_map(|key| positions.remove(key))
+        .collect();
+    if !order.is_sorted() {
+        let mut slots = order.clone();
+        slots.sort_unstable();
+        let picked: Vec<_> = order.into_iter().map(|index| list[index].take()).collect();
+        for (slot, project) in slots.into_iter().zip(picked) {
+            list[slot] = project;
+        }
+    }
+    list
 }
 
 pub(super) fn time_ms(row: &Value, field: &str) -> i64 {
@@ -373,7 +373,7 @@ pub struct SessionRow {
 }
 
 impl SessionRow {
-    fn agent(&self) -> &Value {
+    pub(super) fn agent(&self) -> &Value {
         j::agent_of(&self.row)
     }
 }
@@ -527,8 +527,9 @@ fn session_tree(
             continue;
         }
         let label = host.display_label();
-        let host_matches = label.to_lowercase().contains(query);
+        let host_matches = query.is_empty() || label.to_lowercase().contains(query);
         let ordered = ordered_projects(&host, &project_order);
+        let has_projects = !ordered.is_empty();
         // Index eligible workspaces once, then partition the host's agents in one pass.
         let workspaces: HashMap<&str, &Value> = host
             .workspaces()
@@ -553,52 +554,53 @@ fn session_tree(
             let Some(workspace) = workspaces.get(j::text(agent, "workspaceId")) else {
                 continue;
             };
+            let created_at = time_ms(agent, "createdAt");
             by_project
                 .entry(j::text(workspace, "projectId"))
                 .or_default()
                 .push(SessionRow {
                     row: Arc::clone(row),
                     prompted_at: match time_ms(agent, "lastUserMessageAt") {
-                        0 => time_ms(agent, "createdAt"),
+                        0 => created_at,
                         prompted => prompted,
                     },
-                    created_at: time_ms(agent, "createdAt"),
+                    created_at,
                     waiting: needs_input(agent),
                 });
         }
-        let mut projects = Vec::new();
-        for project in &ordered {
-            let key = project_key(&host, project);
+        let mut projects = Vec::with_capacity(ordered.len());
+        for project in ordered {
+            let key = project_key(&host, &project);
             if !pf.is_empty() && !pf.contains(&key) {
                 continue;
             }
-            let matches = format!(
-                "{} {}",
-                j::text(project, "projectDisplayName"),
-                j::text(project, "projectRootPath")
-            )
-            .to_lowercase()
-            .contains(query);
-            let mut rows = by_project
-                .remove(j::text(project, "projectId"))
-                .unwrap_or_default();
-            let waiting = rows.iter().filter(|row| row.waiting).count();
-            rows.retain(|row| {
-                if query.is_empty() || host_matches || matches {
-                    return true;
-                }
-                let agent = row.agent();
-                let workspace = workspaces[j::text(agent, "workspaceId")];
-                format!(
-                    "{} {} {} {}",
-                    j::text(agent, "title"),
-                    j::text(agent, "provider"),
-                    j::text(workspace, "name"),
-                    j::text(j::object(workspace, "gitRuntime"), "currentBranch"),
+            let matches = query.is_empty()
+                || format!(
+                    "{} {}",
+                    j::text(&project, "projectDisplayName"),
+                    j::text(&project, "projectRootPath")
                 )
                 .to_lowercase()
-                .contains(query)
-            });
+                .contains(query);
+            let mut rows = by_project
+                .remove(j::text(&project, "projectId"))
+                .unwrap_or_default();
+            let waiting = rows.iter().filter(|row| row.waiting).count();
+            if !host_matches && !matches {
+                rows.retain(|row| {
+                    let agent = row.agent();
+                    let workspace = workspaces[j::text(agent, "workspaceId")];
+                    format!(
+                        "{} {} {} {}",
+                        j::text(agent, "title"),
+                        j::text(agent, "provider"),
+                        j::text(workspace, "name"),
+                        j::text(j::object(workspace, "gitRuntime"), "currentBranch"),
+                    )
+                    .to_lowercase()
+                    .contains(query)
+                });
+            }
             // Waiting sessions first, then the latest prompt (upstream `lastPrompt` sort).
             rows.sort_by(|a, b| {
                 b.waiting
@@ -617,7 +619,7 @@ fn session_tree(
             }
             let collapsed = query.is_empty() && collapsed.contains(&key);
             projects.push(ProjectGroup {
-                project: project.clone(),
+                project,
                 key,
                 collapsed,
                 matches,
@@ -641,7 +643,7 @@ fn session_tree(
             server_id: sid.to_string(),
             collapsed,
             matches: host_matches,
-            has_projects: !ordered.is_empty(),
+            has_projects,
             projects,
         });
     }
@@ -655,21 +657,22 @@ pub fn navigation_sessions(
     query: &str,
     held: Option<&HashMap<String, Vec<String>>>,
     include_collapsed: bool,
-) -> Vec<(String, Value)> {
+) -> Vec<(Arc<str>, SessionRow)> {
     let mut out = Vec::new();
     for group in session_tree(state, query, held).hosts {
         if group.collapsed && !include_collapsed {
             continue;
         }
-        for project in &group.projects {
+        let server_id: Arc<str> = group.server_id.into();
+        for project in group.projects {
             if project.collapsed && !include_collapsed {
                 continue;
             }
             out.extend(
                 project
                     .sessions
-                    .iter()
-                    .map(|row| (group.server_id.clone(), row.agent().clone())),
+                    .into_iter()
+                    .map(|row| (server_id.clone(), row)),
             );
         }
     }
@@ -2394,6 +2397,33 @@ mod tests {
         assert_eq!(compare_names("Alpha", "alpha"), Ordering::Equal);
         assert_eq!(compare_names("b", "a"), Ordering::Greater);
         assert_eq!(compare_names("v007", "v7"), Ordering::Equal);
+        assert_eq!(compare_names("테스트00B", "테스트0a"), Ordering::Greater);
+        assert_eq!(compare_names("팀2", "팀10"), Ordering::Less);
+    }
+
+    #[test]
+    fn partial_order_leaves_unlisted_slots_and_deduplicates_workspace_projects() {
+        let state = published(json!({"hosts":[{
+            "serverId":"h",
+            "projects":[{"projectId":"a","projectDisplayName":"팀1"},{"projectId":"b","projectDisplayName":"팀2"}],
+            "workspaces":[
+                {"id":"w1","projectId":"a","projectDisplayName":"old"},
+                {"id":"w2","projectId":"c","projectDisplayName":"팀10"},
+                {"id":"w3","projectId":"c","projectDisplayName":"duplicate"}
+            ],
+            "agents":[{"agent":{"id":"wrapped","workspaceId":"w3"}},{"id":"direct","workspaceId":"w1"}]
+        }],"preferences":{"navigation":{"projectOrder":["project:h:c","project:h:c","project:h:deleted","project:h:a"]}}}));
+        let tree = session_tree(&state, "", None);
+        let projects: Vec<_> = tree.hosts[0]
+            .projects
+            .iter()
+            .map(|group| j::text(&group.project, "projectDisplayName"))
+            .collect();
+        assert_eq!(projects, ["팀10", "팀2", "팀1"]);
+        assert_eq!(
+            ids(&navigation_sessions(&state, "", None, false)),
+            ["wrapped", "direct"]
+        );
     }
 
     #[test]
@@ -2585,9 +2615,9 @@ mod tests {
         }))
     }
 
-    fn ids(list: &[(String, Value)]) -> Vec<String> {
+    fn ids(list: &[(Arc<str>, SessionRow)]) -> Vec<String> {
         list.iter()
-            .map(|(_, a)| j::text(a, "id").to_string())
+            .map(|(_, row)| j::text(row.agent(), "id").to_string())
             .collect()
     }
 

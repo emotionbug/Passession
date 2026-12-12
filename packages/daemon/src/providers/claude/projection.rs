@@ -155,6 +155,16 @@ impl Projection {
     pub fn is_compacting(&self) -> bool {
         self.compacting
     }
+    pub(super) fn background_tool(&self, id: &str) -> bool {
+        self.tasks
+            .get(id)
+            .or_else(|| {
+                self.tool_owners
+                    .get(id)
+                    .and_then(|owner| self.tasks.get(owner))
+            })
+            .is_some_and(|task| task.background && task.status == "running")
+    }
     pub fn has_unterminated_tasks(&self) -> bool {
         self.tasks
             .values()

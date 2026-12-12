@@ -519,6 +519,10 @@ pub trait AgentSession: Send + Sync {
     fn initial_timeline(&self) -> &[Value];
     fn describe_persistence(&self) -> Option<Value>;
     fn pending_permissions(&self) -> Vec<Value>;
+    /// Outstanding requests proven to belong to a separate, still-live run.
+    fn independent_permission_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn usage_session(&self) -> Option<Value>;
 
     async fn start_turn(&self, prompt: Value, options: Value) -> Result<Value>;
