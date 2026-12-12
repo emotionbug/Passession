@@ -51,7 +51,7 @@ pub enum BlobJob {
     ImportSharedImages {
         share: Arc<paseo_gui_platform::SharedImages>,
         inline: bool,
-        reply: ToUISender<Result<Vec<Value>, String>>,
+        reply: ToUISender<Vec<Result<Value, ImageImportError>>>,
     },
     /// Inspect dropped paths before routing them to the image tray or file upload.
     #[cfg(not(target_arch = "wasm32"))]
@@ -146,12 +146,12 @@ pub enum BlobResult {
     /// Draft entries `{blobId, mimeType, byteSize}` or an import failure.
     Stored {
         token: u64,
-        images: Result<Vec<Value>, ImageImportError>,
+        images: Vec<Result<Value, ImageImportError>>,
     },
     #[cfg(not(target_arch = "wasm32"))]
     Stat {
         token: u64,
-        files: Result<Vec<StatFile>, String>,
+        files: Vec<Result<StatFile, String>>,
     },
     Decoded {
         key: String,
@@ -333,19 +333,35 @@ fn decode(dir: &Path, source: &ImageSource, max: u32) -> Result<DecodedImage, St
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn import_shared_images(
+    dir: &Path,
+    files: &[SelectedFile],
+    inline: bool,
+) -> Vec<Result<Value, ImageImportError>> {
+    files
+        .iter()
+        .map(|file| {
+            if inline {
+                encode_picked_image(file)
+            } else {
+                import_image(dir, file)
+            }
+        })
+        .collect()
+}
+
 fn run_job(dir: &Path, job: BlobJob) -> Option<BlobResult> {
     let result = match job {
         BlobJob::StoreBytes { token, image } => BlobResult::Stored {
             token,
-            images: clipboard_image_mime(&image)
-                .and_then(|mime| {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let bytes = image.bytes.as_slice();
-                    #[cfg(target_arch = "wasm32")]
-                    let bytes = image.bytes;
-                    store(dir, bytes, mime).map_err(ImageImportError::Io)
-                })
-                .map(|image| vec![image]),
+            images: vec![clipboard_image_mime(&image).and_then(|mime| {
+                #[cfg(not(target_arch = "wasm32"))]
+                let bytes = image.bytes.as_slice();
+                #[cfg(target_arch = "wasm32")]
+                let bytes = image.bytes;
+                store(dir, bytes, mime).map_err(ImageImportError::Io)
+            })],
         },
         BlobJob::ImportImages { token, files } => {
             let images = files.iter().map(|file| import_image(dir, file)).collect();
@@ -357,18 +373,7 @@ fn run_job(dir: &Path, job: BlobJob) -> Option<BlobResult> {
             inline,
             reply,
         } => {
-            let images = share
-                .files()
-                .iter()
-                .map(|file| {
-                    if inline {
-                        encode_picked_image(file)
-                    } else {
-                        import_image(dir, file)
-                    }
-                })
-                .collect::<Result<_, ImageImportError>>()
-                .map_err(|error| format!("{error:?}"));
+            let images = import_shared_images(dir, share.files(), inline);
             drop(share);
             let _ = reply.send(images);
             return None;
@@ -611,6 +616,80 @@ mod tests {
         std::fs::write(&picked.file.path, b"invalid").unwrap();
         assert!(import_image(&blobs, &picked.file).is_err());
         assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_import_keeps_valid_picks_around_a_failed_pick() {
+        let dir = std::env::temp_dir().join(format!("paseo-image-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        for (name, bytes) in [
+            ("first.png", png.as_slice()),
+            ("broken.png", b"not a PNG"),
+            ("last.png", png.as_slice()),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let files: Vec<_> = ["first.png", "broken.png", "last.png"]
+            .into_iter()
+            .map(|name| StatFile::inspect(dir.join(name)).unwrap().file)
+            .collect();
+        let blobs = dir.join("blobs");
+        let Some(BlobResult::Stored { images, .. }) =
+            run_job(&blobs, BlobJob::ImportImages { token: 1, files })
+        else {
+            panic!("expected image import results");
+        };
+        assert_eq!(images[0].as_ref().unwrap()["fileName"], "first.png");
+        assert!(matches!(&images[1], Err(ImageImportError::InvalidFile(name)) if name == "broken.png"));
+        assert_eq!(images[2].as_ref().unwrap()["fileName"], "last.png");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_images_keep_valid_items_when_one_staged_file_disappears() {
+        let dir = std::env::temp_dir().join(format!("paseo-image-share-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        let files: Vec<_> = ["expired", "opaque-image"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, &png).unwrap();
+                StatFile::inspect(path).unwrap().file
+            })
+            .collect();
+        std::fs::remove_file(&files[0].path).unwrap();
+        for inline in [false, true] {
+            let results = import_shared_images(&dir.join("blobs"), &files, inline);
+            assert!(matches!(&results[0], Err(ImageImportError::Io(message)) if message.starts_with("expired:")));
+            let image = results[1].as_ref().unwrap();
+            assert_eq!(image["fileName"], "opaque-image");
+            assert_eq!(image["mimeType"], "image/png");
+            assert!(image.get(if inline { "data" } else { "blobId" }).is_some());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn drop_stat_keeps_readable_paths_after_a_missing_path() {
+        let dir = std::env::temp_dir().join(format!("paseo-drop-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let good = dir.join("valid.txt");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&good, "good").unwrap();
+        let Some(BlobResult::Stat { files, .. }) = run_job(
+            &dir,
+            BlobJob::Stat {
+                token: 1,
+                paths: vec![missing, good.clone()],
+            },
+        ) else {
+            panic!("expected file inspection results");
+        };
+        assert!(files[0].as_ref().unwrap_err().starts_with("missing.txt:"));
+        assert_eq!(files[1].as_ref().unwrap().file.path, good);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

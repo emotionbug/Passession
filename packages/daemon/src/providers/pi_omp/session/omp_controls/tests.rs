@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
 const MODEL_SWITCH_FIXTURE: &str = "--paseo-model-switch-fixture";
+const CLEAR_REFUSED_FIXTURE: &str = "--paseo-clear-refused-fixture";
 
 #[test]
 #[ignore = "subprocess protocol fixture"]
@@ -22,6 +23,14 @@ fn fake_native_omp() {
     let args = std::env::var("PASEO_FAKE_OMP_ARGS").unwrap();
     let arg = |flag| args.lines().skip_while(|part| *part != flag).nth(1);
     let secondary = arg("--session").is_some();
+    let owner = root.join("exclusive-owner");
+    let exclusive = args.lines().any(|arg| arg == "--paseo-exclusive-session-fixture");
+    if exclusive {
+        if arg("--approval-mode") == Some("write") && root.join("reject-write").exists() {
+            return;
+        }
+        std::fs::File::create_new(&owner).expect("OMP writer already owns the session");
+    }
     if args.lines().any(|arg| {
         matches!(arg, "--no-ui" | "--no-extensions" | "--trusted-extension")
             || arg.starts_with("--trusted-extension=")
@@ -46,8 +55,25 @@ fn fake_native_omp() {
     let mut absent_model_requests = 0;
     let mut native_id = "source";
     let mut file = root.join("source.jsonl");
+    if let Some(source) = arg("--fork") {
+        assert!(!secondary, "resuming a leased source creates a continuation");
+        assert_eq!(Path::new(source), file);
+        assert_eq!(arg("--session-id"), None);
+        let stage = Path::new(arg("--session-dir").unwrap());
+        native_id = "whole";
+        file = stage.join("whole.jsonl");
+        let header = json!({"type":"session","cwd":root,"id":native_id,
+            "parentSession":"source","forkTrigger":"fork"});
+        std::fs::write(&file, format!("{header}\n")).unwrap();
+        std::fs::create_dir(file.with_extension("")).unwrap();
+        std::fs::write(file.with_extension("").join("1.log"), "whole spill").unwrap();
+    }
     let mut provider = if model_switch { "kiro-http" } else { "kiro" };
-    let mut level = "low";
+    let mut level = arg("--thinking").unwrap_or("low");
+    let mut context_tokens = None::<u32>;
+    let mut previous_prompt = Value::Null;
+    let mut queue_prompt = false;
+    let mut pending_steer = None;
     let mut fast = false;
     let removed_model = secondary && root.join("kiro-removed").is_file();
     if removed_model {
@@ -107,6 +133,11 @@ fn fake_native_omp() {
         let mut commands = vec![
             json!({"name":"todo","source":"builtin"}),
             json!({"name":"switch","source":"builtin"}),
+            json!({"name":"move","source":"builtin"}),
+            json!({"name":"cd","source":"builtin"}),
+            json!({"name":"wt","source":"builtin"}),
+            json!({"name":"worktree","source":"builtin"}),
+            json!({"name":"add-dir","source":"builtin"}),
             json!({"name":"kiro-accounts","source":"extension"}),
             json!({"name":"session","source":"builtin"}),
         ];
@@ -146,7 +177,9 @@ fn fake_native_omp() {
                 } else {
                     json!(["other", "promote me"])
                 };
-                let mut state = json!({"sessionId":native_id,"sessionFile":file,"model":{"provider":provider,"id":"one","reasoning":true},"isStreaming":false,"isCompacting":false,"thinkingLevel":level,
+                let effective = if level == "auto" { "high" } else { level };
+                let mut state = json!({"sessionId":native_id,"sessionFile":file,"model":{"provider":provider,"id":"one","reasoning":true},"isStreaming":false,"isCompacting":false,"thinkingLevel":effective,
+                    "configuredThinkingLevel":level,"thinkingLevels":["off","auto","low","high"],
                     "steeringMode":"all","followUpMode":"one-at-a-time","queuedMessages":{"steering":steering,"followUp":follow_up,"liveSteered":1},"todoPhases":todo_phases});
                 if let Some(settled) = is_settled {
                     state["isSettled"] = json!(settled);
@@ -162,6 +195,10 @@ fn fake_native_omp() {
                     state["fastModeActive"] = json!(fast);
                 }
                 respond(&q, state);
+            }
+            "get_session_stats" if context_tokens.is_some() => {
+                respond(&q, json!({"tokens":{"input":42000},"cost":0.25,
+                    "contextUsage":{"tokens":context_tokens,"contextWindow":100000}}));
             }
             "get_session_stats" if fixture_usage.is_some() => {
                 let input = fixture_usage.as_mut().unwrap();
@@ -275,6 +312,76 @@ fn fake_native_omp() {
                 models_changed = false;
                 respond(&q, json!({}));
             }
+            "prompt" if q["message"] == "queue fixture" => {
+                queue_prompt = true;
+                respond(&q, json!({"agentInvoked":true}));
+                println!("{}", json!({"type":"agent_start"}));
+                println!("{}", json!({"type":"message_end","message":{
+                    "role":"user","content":"queue fixture","timestamp":42}}));
+            }
+            "steer" if queue_prompt && q["message"] == "refuse" => {
+                error(&q, "Rejected by the native input handler");
+            }
+            "steer" if queue_prompt => {
+                pending_steer = Some(q["message"].clone());
+                println!("{}", json!({"type":"queue_update","steering":[q["message"]]}));
+                respond(&q, Value::Null);
+            }
+            "abort_and_restore_queue" => {
+                let mut restored = json!({"steering":[],"followUp":[]});
+                if let Some(text) = pending_steer.take() {
+                    restored["steering"] = json!([{"text":text,"images":[{"data":"private-bytes"}]}]);
+                    restored["followUp"] = json!([{"text":"another message"}]);
+                    println!("{}", json!({"type":"queue_update","steering":[],"followUp":[]}));
+                    println!("{}", json!({"type":"agent_end","isTerminal":true,"messages":[
+                        {"role":"assistant","stopReason":"aborted","content":[]}]}));
+                }
+                queue_prompt = false;
+                respond(&q, restored);
+            }
+            "branch" => {
+                assert_eq!(q["entryId"], "second");
+                native_id = "rewound";
+                file = root.join("rewound.jsonl");
+                let header = json!({"type":"session","version":3,"id":native_id,"cwd":root});
+                let first = json!({"type":"message","id":"first","parentId":null,
+                    "message":{"role":"user","timestamp":41,"content":"queue fixture"}});
+                std::fs::write(&file, format!("{header}\n{first}\n")).unwrap();
+                respond(&q, json!({"cancelled":false,"text":"queue fixture"}));
+            }
+            "prompt" if q["message"] == "/handoff --local" => {
+                println!("{}", json!({"type":"command_output","text":"Local handoff: local/0.log"}));
+                respond(&q, json!({"agentInvoked":false}));
+            }
+            "prompt" if q["message"] == "cost cap" || q["message"] == "aborted" => {
+                respond(&q, Value::Null);
+                if !previous_prompt.is_null() {
+                    println!("{}", json!({"type":"prompt_result","id":previous_prompt,
+                        "agentInvoked":false,"status":"error","error":{"message":"late failure"}}));
+                }
+                previous_prompt = q["id"].clone();
+                let mut result = json!({"type":"prompt_result","id":q["id"],"agentInvoked":true,"status":"aborted"});
+                if q["message"] == "cost cap" {
+                    result["status"] = json!("error");
+                    result["error"] = json!({"message":"Spend limit reached","code":"cost_cap","retryable":false});
+                }
+                println!("{result}");
+            }
+            "prompt" if q["message"] == "/failed-local" => {
+                respond(&q, Value::Null);
+                println!("{}", json!({"type":"prompt_result","id":q["id"],"agentInvoked":false,
+                    "status":"error","error":{"message":"Missing extension argument","retryable":false}}));
+            }
+            "prompt" if q["message"] == "no assistant" || q["message"] == "empty provider error" => {
+                respond(&q, Value::Null);
+                println!("{}", json!({"type":"agent_start"}));
+                let mut messages = json!([]);
+                if q["message"] == "empty provider error" {
+                    messages = json!([{"role":"assistant","stopReason":"error",
+                        "content":[{"type":"thinking","thinking":"private reasoning"}]}]);
+                }
+                println!("{}", json!({"type":"agent_end","isTerminal":true,"messages":messages}));
+            }
             "prompt"
                 if matches!(
                     q["message"].as_str(),
@@ -294,6 +401,7 @@ fn fake_native_omp() {
                 }
                 println!("{end}");
                 if paused {
+                    println!("{}", json!({"type":"prompt_result","id":q["id"],"agentInvoked":true,"status":"completed"}));
                     println!("{}", notice("pause", "Waiting for async work".into()));
                 }
             }
@@ -436,12 +544,12 @@ fn fake_native_omp() {
                 }
                 println!(
                     "{}",
-                    json!({"type":"prompt_result","id":q["id"],"agentInvoked":false})
+                    json!({"type":"prompt_result","id":q["id"],"agentInvoked":false,"status":"completed"})
                 );
             }
             "handoff" => match q["customInstructions"].as_str() {
                 Some("in place") => {
-                    // OMP 19: a handoff is a manual compaction in place.
+                    context_tokens = Some(8192);
                     println!(
                         "{}",
                         json!({"type":"manual_compaction_start","mode":"handoff"})
@@ -465,12 +573,6 @@ fn fake_native_omp() {
                     error(&q, "Handoff generation produced an invalid document");
                 }
                 Some("busy") => error(&q, "Cannot hand off while a response is in progress"),
-                Some("legacy") => {
-                    native_id = "replacement";
-                    file = root.join("replacement.jsonl");
-                    std::fs::write(&file, "replacement transcript").unwrap();
-                    respond(&q, json!({"savedPath":root.join("saved-plan.md")}));
-                }
                 _ => panic!("unexpected handoff request: {q}"),
             },
             "compact" => {
@@ -537,16 +639,33 @@ fn fake_native_omp() {
                 );
             }
             "clear_context" => {
-                respond(&q, json!({"droppedCount":1}));
+                if args.lines().any(|arg| arg == CLEAR_REFUSED_FIXTURE) {
+                    error(&q, "Session is busy; cannot clear the context");
+                } else {
+                    context_tokens = Some(512);
+                    respond(&q, json!({"droppedCount":1}));
+                }
             }
             "cycle_model" => {
                 provider = "openai-codex";
                 account = None;
                 respond(&q, json!({"model":{"provider":provider,"id":"one"}}));
             }
-            "get_available_thinking_levels" => respond(&q, json!({"levels":["off","low","high"]})),
+            "set_thinking_level" => {
+                level = match q["level"].as_str() {
+                    Some("auto") => "auto",
+                    Some("high") => "high",
+                    _ => panic!("unexpected thinking selector: {q}"),
+                };
+                let mut change = json!({"type":"thinking_level_changed","thinkingLevel":"high"});
+                if level == "auto" {
+                    change["configured"] = json!("auto");
+                }
+                println!("{change}");
+                respond(&q, Value::Null);
+            }
             "cycle_thinking_level" => {
-                level = "high";
+                level = if level == "high" { "auto" } else { "high" };
                 respond(&q, json!({"level":level}));
             }
             "get_session_lease" => {
@@ -554,15 +673,36 @@ fn fake_native_omp() {
                 respond(&q, json!({"held":q["sessionIds"],"unknown":[]}));
             }
             "fork" => {
-                assert!(secondary, "never run fork on the source runtime");
+                assert_eq!(native_id, "whole", "never fork the source runtime");
+                if q["entryId"] != "user-entry" {
+                    error(&q, "Invalid entry ID for forking");
+                    continue;
+                }
                 native_id = "child";
-                file = root.join("fork.jsonl");
-                std::fs::write(&file, q["entryId"].as_str().unwrap_or("whole")).unwrap();
+                let slot = json!({"type":"title","v":1,"title":"Child","updatedAt":"now","pad":""});
+                let header = json!({"type":"session","cwd":root,"id":native_id,
+                    "parentSession":file,"forkTrigger":"fork"});
+                let row = json!({"type":"message","id":q["entryId"],"message":{"role":"user","content":"first"}});
+                let cut = file.with_file_name("fork.jsonl");
+                file = cut;
+                std::fs::write(&file, format!("{slot}\n{header}\n{row}\n")).unwrap();
                 respond(&q, json!({"cancelled":false}));
             }
             "abort_retry" | "set_subagent_subscription" => respond(&q, Value::Null),
             _ => error(&q, &format!("Unknown command: {native_command}")),
         }
+    }
+    if exclusive {
+        std::fs::remove_file(owner).unwrap();
+    }
+    if native_id == "child" {
+        // OMP only guarantees the pending spill copy has finished at close.
+        std::fs::create_dir(file.with_extension("")).unwrap();
+        std::fs::copy(
+            file.with_file_name("whole/1.log"),
+            file.with_extension("").join("1.log"),
+        )
+        .unwrap();
     }
 }
 
@@ -659,6 +799,27 @@ async fn until(events: &mut mpsc::Receiver<Value>, predicate: impl Fn(&Value) ->
 }
 
 #[tokio::test]
+async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
+    let (root, session, mut events) =
+        open_fixture_with_args(false, &["--paseo-exclusive-session-fixture"]).await;
+    let original = session.describe_persistence().unwrap();
+    session.set_mode("ask").await.unwrap();
+    let reject = root.path().join("reject-write");
+    tokio::fs::write(&reject, "").await.unwrap();
+    assert!(session.set_mode("write").await.is_err());
+    assert_eq!(session.current_mode().await.unwrap().as_deref(), Some("ask"));
+    oob(&session, "/clear").await.unwrap();
+    until(&mut events, |e| e["type"] == "usage_updated").await;
+    tokio::fs::remove_file(reject).await.unwrap();
+    session.set_mode("write").await.unwrap();
+    assert_eq!(session.current_mode().await.unwrap().as_deref(), Some("write"));
+    let handle = session.describe_persistence().unwrap();
+    assert_eq!(handle["sessionId"], original["sessionId"]);
+    assert_eq!(handle["nativeHandle"], original["nativeHandle"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn omp_extension_ui_restart_replaces_old_generation_with_new_startup_state() {
     let (_root, session, mut events) =
         open_fixture_with_args(false, &["--paseo-extension-ui-fixture"]).await;
@@ -677,6 +838,105 @@ async fn omp_extension_ui_restart_replaces_old_generation_with_new_startup_state
         crate::providers::pi_omp::extension_ui::apply(&mut current, startup);
     }
     assert_eq!(current, json!({"statuses":{"fresh":"new process"}}));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
+    use crate::providers::api::{HistoryCoverage, PromptDeliveryError, RewindTarget};
+
+    let (root, session, mut events) = open_fixture(true).await;
+    let start = session.start_turn(json!("queue fixture"), json!({"clientMessageId":"second-client"})).await.unwrap();
+    let row = until(&mut events, |e| e["item"]["clientMessageId"] == "second-client").await;
+    let locator = row["item"]["messageId"].as_str().unwrap();
+    let opts = json!({"expectedTurnId":start["turnId"],"clientMessageId":"queued"});
+    let rejected = session.steer_active_turn(json!("refuse"), opts.clone()).await.unwrap_err();
+    assert!(rejected.downcast_ref::<PromptDeliveryError>().unwrap().rejected);
+    let ack = session.steer_active_turn(json!("do not run"), opts).await.unwrap();
+    assert_eq!(ack["status"], "accepted");
+    let queued = until(&mut events, |e| e["type"] == "provider_queue_changed").await;
+    assert_eq!(queued["messages"][0]["clientMessageId"], "queued");
+    session.interrupt().await.unwrap();
+    let mut canceled = 0;
+    let mut withdrawn = false;
+    while let Ok(event) = events.try_recv() {
+        if event["type"] == "turn_canceled" {
+            assert_eq!(event["turnId"], start["turnId"]);
+            canceled += 1;
+        }
+        if let Some(message) = event["item"]["message"].as_str()
+            && message.contains("do not run")
+        {
+            assert!(message.contains("another message") && message.contains("Reattach"));
+            assert!(!message.contains("private-bytes"));
+            withdrawn = true;
+        }
+    }
+    assert!(withdrawn);
+    assert_eq!(canceled, 1);
+    let next = session.start_turn(json!("no assistant"), json!({})).await.unwrap();
+    let done = until(&mut events, |e| e["type"] == "turn_completed").await;
+    assert_eq!(done["turnId"], next["turnId"]);
+    let header = json!({"type":"session","version":3,"id":"source","cwd":root.path()});
+    let first = json!({"type":"message","id":"first","parentId":null,
+        "message":{"role":"user","timestamp":41,"content":"queue fixture"}});
+    let second = json!({"type":"message","id":"second","parentId":"first",
+        "message":{"role":"user","timestamp":42,"content":"queue fixture"}});
+    tokio::fs::write(root.path().join("source.jsonl"), format!("{header}\n{first}\n{second}\n")).await.unwrap();
+    session.rewind(RewindTarget::Conversation, locator).await.unwrap();
+    let thread = until(&mut events, |e| e["type"] == "thread_started").await;
+    assert_eq!(thread["sessionId"], "rewound");
+    assert_eq!(session.describe_persistence().unwrap()["nativeHandle"], json!(root.path().join("rewound.jsonl")));
+    let (sink, mut replay) = EventSink::channel(32, CancellationToken::new());
+    assert_eq!(session.stream_history(sink).await.unwrap(), HistoryCoverage::Complete);
+    let mut ids = Vec::new();
+    while let Some(event) = replay.recv().await {
+        if event["item"]["type"] == "user_message" {
+            ids.push(event["item"]["messageId"].clone());
+        }
+    }
+    assert_eq!(ids, [json!("first")]);
+    session.close().await.unwrap();
+}
+
+#[test]
+fn omp_stop_distinguishes_empty_and_incomplete_restore_without_exposing_envelopes() {
+    assert!(withdrawn_messages(&json!({"steering":[],"followUp":[]})).is_none());
+    let warning = withdrawn_messages(&json!({"steering":[{"text":"<paseo-system>internal</paseo-system>"}],
+        "truncated":true,"imagesDropped":true})).unwrap();
+    assert!(warning.contains("Reattach") && warning.contains("could not return all"));
+    assert!(!warning.contains("internal"));
+}
+
+#[tokio::test]
+async fn omp_dropped_prompts_and_empty_terminal_runs_release_the_next_turn() {
+    let (_root, session, mut events) = open_fixture(true).await;
+    for (input, expected) in [
+        ("cost cap", "turn_failed"),
+        ("aborted", "turn_canceled"),
+        ("/failed-local", "turn_failed"),
+        ("no assistant", "turn_completed"),
+        ("empty provider error", "turn_failed"),
+        ("/handoff --local", "turn_completed"),
+    ] {
+        let prompt = session.start_turn(json!(input), json!({})).await.unwrap();
+        let terminal = until(&mut events, |e| {
+            matches!(e["type"].as_str(), Some("turn_completed" | "turn_failed" | "turn_canceled"))
+        }).await;
+        assert_eq!(terminal["turnId"], prompt["turnId"], "{input}");
+        assert_eq!(terminal["type"], expected, "{input}");
+        match input {
+            "cost cap" => assert_eq!(terminal["error"], "Spend limit reached"),
+            "aborted" => assert_eq!(terminal["reason"], "interrupted"),
+            "/failed-local" => assert_eq!(terminal["error"], "Missing extension argument"),
+            "empty provider error" => {
+                let detail = terminal["error"].as_str().unwrap();
+                assert!(detail.contains("OMP turn failed"));
+                assert!(!detail.contains("private reasoning"));
+            }
+            _ => {}
+        }
+    }
     session.close().await.unwrap();
 }
 
@@ -1089,6 +1349,31 @@ async fn omp_native_controls_cycle_updates_model_thinking_and_account_options() 
         until(&mut events, |e| e["type"] == "model_changed").await["thinkingOptionId"],
         "high"
     );
+    oob(&session, "/next-thinking").await.unwrap();
+    let changed = until(&mut events, |e| e["type"] == "model_changed").await;
+    assert_eq!(changed["thinkingOptionId"], "auto");
+    assert_eq!(changed["runtimeInfo"]["thinkingOptionId"], "auto");
+    until(&mut events, |e| e["item"]["message"] == "OMP thinking level: auto.").await;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_auto_survives_control_refresh_restart_and_pin_to_the_same_effort() {
+    let (_root, session, mut events) = open_fixture(false).await;
+    session.set_thinking_option(Some("auto")).await.unwrap();
+    let selected = until(&mut events, |e| e["type"] == "thinking_option_changed").await;
+    assert_eq!(selected["thinkingOptionId"], "auto");
+    oob(&session, "/clear").await.unwrap();
+    let usage = until(&mut events, |e| e["type"] == "usage_updated").await;
+    assert_eq!(usage["usage"]["contextWindowUsedTokens"], 512);
+    assert_eq!(usage["usage"]["inputTokens"], 42000);
+    assert_eq!(session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"], "auto");
+    session.set_mode("ask").await.unwrap();
+    assert_eq!(session.runtime_info().await.unwrap()["thinkingOptionId"], "auto");
+    session.set_thinking_option(Some("high")).await.unwrap();
+    let selected = until(&mut events, |e| e["type"] == "thinking_option_changed").await;
+    assert_eq!(selected["thinkingOptionId"], "high");
+    assert_eq!(session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"], "high");
     session.close().await.unwrap();
 }
 
@@ -1101,18 +1386,42 @@ async fn omp_native_controls_fork_runs_in_separate_session_and_blocks_identity_c
         "/session:delete",
         "/resume old",
         "/kiro-login",
+        "/move ../another",
+        "/CD:../another",
+        "/wt new-branch",
+        "/worktree:branch",
     ] {
         assert!(oob(&session, command).await.is_err(), "{command}");
+        let blocks = json!([{"type":"text","text":command}]);
+        assert!(session.start_turn(blocks, json!({})).await.is_err(), "{command}");
     }
+    let commands = session.list_commands().await.unwrap();
+    assert!(commands.iter().any(|c| c["name"] == "add-dir"));
+    for name in ["move", "cd", "wt", "worktree"] {
+        assert!(!commands.iter().any(|c| c["name"] == name), "{name}");
+    }
+    assert!(oob(&session, "/fork missing").await.is_err());
+    assert!(!root.path().join("whole.jsonl").exists());
     oob(&session, "/fork user-entry").await.unwrap();
     let fork = until(&mut events, |e| e["type"] == "omp_fork_ready").await;
-    assert_eq!(fork["sessionFile"], json!(root.path().join("fork.jsonl")));
-    assert_eq!(
-        tokio::fs::read_to_string(root.path().join("fork.jsonl"))
-            .await
-            .unwrap(),
-        "user-entry"
-    );
+    let file = root.path().join("fork.jsonl");
+    assert_eq!(fork["sessionFile"], json!(file));
+    let journal = tokio::fs::read_to_string(&file).await.unwrap();
+    let mut rows = journal.lines().map(|s| serde_json::from_str::<Value>(s).unwrap());
+    assert_eq!(rows.next().unwrap()["title"], "Child");
+    assert_eq!(rows.next().unwrap()["parentSession"], json!(root.path().join("source.jsonl")));
+    assert_eq!(rows.next().unwrap()["id"], "user-entry");
+    assert!(!root.path().join("whole.jsonl").exists());
+    assert_eq!(tokio::fs::read_to_string(root.path().join("fork/1.log")).await.unwrap(), "whole spill");
+
+    oob(&session, "/fork").await.unwrap();
+    let whole = until(&mut events, |e| e["type"] == "omp_fork_ready").await;
+    assert_eq!(whole["sessionFile"], json!(root.path().join("whole.jsonl")));
+    assert_eq!(tokio::fs::read_to_string(root.path().join("whole/1.log")).await.unwrap(), "whole spill");
+    // A repeated output filename must not replace a previous fork.
+    assert!(oob(&session, "/fork").await.is_err());
+    assert!(std::fs::read_dir(root.path()).unwrap().all(|entry|
+        !entry.unwrap().file_name().to_string_lossy().starts_with(".passession-fork-")));
     assert_eq!(
         tokio::fs::read_to_string(root.path().join("source.jsonl"))
             .await
@@ -1130,9 +1439,17 @@ async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_e
         .start_turn(json!("/kiro-models"), json!({}))
         .await
         .unwrap();
-    let added = until(&mut events, |e| e["type"] == "omp_catalog_changed").await;
-    assert_eq!(added["models"][1]["id"], "kiro-work-team/two");
-    until(&mut events, |e| e["type"] == "turn_completed").await;
+    let mut added = None;
+    let mut completed = false;
+    while added.is_none() || !completed {
+        let event = until(&mut events, |e| e["type"] == "omp_catalog_changed" || e["type"] == "turn_completed").await;
+        if event["type"] == "turn_completed" {
+            completed = true;
+        } else {
+            added = Some(event);
+        }
+    }
+    assert_eq!(added.unwrap()["models"][1]["id"], "kiro-work-team/two");
     session
         .start_turn(json!("/kiro-profile next"), json!({}))
         .await
@@ -1215,6 +1532,48 @@ async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
     session.close().await.unwrap();
 }
 
+/// OMP 19.5 `/handoff --local` saves a brief without a model call and leaves the conversation
+/// as it is. It is an OMP prompt: the handoff request has no such option and would take
+/// `--local` for the instructions of a compacting handoff.
+#[tokio::test]
+async fn omp_local_handoff_runs_as_an_omp_prompt_while_other_handoffs_stay_controls() {
+    let (_root, session, mut events) = open_fixture(false).await;
+    for control in ["/handoff", "/handoff --local now", "/handoff notes"] {
+        assert!(
+            session
+                .clone()
+                .prepare_out_of_band(&json!(control))
+                .is_some(),
+            "{control}"
+        );
+    }
+    assert!(
+        session
+            .clone()
+            .prepare_out_of_band(&json!("/handoff --local"))
+            .is_none()
+    );
+    session
+        .start_turn(json!("/handoff --local"), json!({}))
+        .await
+        .unwrap();
+    until(&mut events, |e| {
+        e["item"]["text"] == "Local handoff: local/0.log"
+    })
+    .await;
+    until(&mut events, |e| e["type"] == "turn_completed").await;
+    assert_eq!(session.native_id().as_deref(), Some("source"));
+    let refused = session
+        .start_turn(json!("/handoff notes"), json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Use /handoff as a standalone Passession command."
+    );
+    session.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn omp_native_controls_switch_is_model_only_not_a_session_switch() {
     let (_root, session, mut events) = open_fixture(false).await;
@@ -1236,7 +1595,7 @@ async fn omp_native_controls_switch_is_model_only_not_a_session_switch() {
 }
 
 #[tokio::test]
-async fn omp_native_controls_handoff_keeps_working_and_adopts_replacement_identity() {
+async fn omp_native_controls_handoff_compacts_in_place() {
     let (root, session, mut events) = open_fixture(false).await;
     until(&mut events, |e| e["type"] == "thread_started").await;
     oob(&session, "/handoff in place").await.unwrap();
@@ -1245,6 +1604,9 @@ async fn omp_native_controls_handoff_keeps_working_and_adopts_replacement_identi
     })
     .await;
     assert_eq!(marker["item"]["trigger"], "handoff");
+    let usage = until(&mut events, |e| e["type"] == "usage_updated").await;
+    assert_eq!(usage["usage"]["contextWindowUsedTokens"], 8192);
+    assert_eq!(usage["usage"]["totalCostUsd"], 0.25);
     // OMP already showed a failed compacting handoff with its reason: no second error.
     oob(&session, "/handoff invalid").await.unwrap();
     let reason = until(&mut events, |e| e["item"]["level"] == "error").await;
@@ -1277,12 +1639,23 @@ async fn omp_native_controls_handoff_keeps_working_and_adopts_replacement_identi
         );
     }
     assert_eq!(session.native_id().as_deref(), Some("source"));
-    oob(&session, "/handoff legacy").await.unwrap();
-    let thread = until(&mut events, |e| e["type"] == "thread_started").await;
-    assert_eq!(thread["sessionId"], "replacement");
     assert_eq!(
         session.describe_persistence().unwrap()["nativeHandle"],
-        json!(root.path().join("replacement.jsonl"))
+        json!(root.path().join("source.jsonl"))
     );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_native_controls_clear_reports_native_refusal_without_a_marker() {
+    let (_root, session, mut events) = open_fixture_with_args(false, &[CLEAR_REFUSED_FIXTURE]).await;
+    let refused = oob(&session, "/clear").await.unwrap_err();
+    assert_eq!(
+        format!("{refused:#}"),
+        "Failed to clear the OMP context: Session is busy; cannot clear the context"
+    );
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event["item"]["trigger"], "clear");
+    }
     session.close().await.unwrap();
 }

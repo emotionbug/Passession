@@ -8,7 +8,7 @@ use super::attachments::*;
 use super::autocomplete::*;
 use super::drafts::*;
 use super::forge::*;
-use super::i18n::{t, t_args};
+use super::i18n::t;
 use super::json::*;
 use super::model_picks::{MODEL_PICKS_KEY, ModelPicks, ModelRef, record_recent, toggle_favorite};
 use super::ops::UploadFile;
@@ -177,10 +177,11 @@ pub struct Controller {
     /// The name of the file uploading now (Flutter `uploadName`), shown on one pending pill.
     pub uploading: Vec<String>,
     upload_request: Option<String>,
-    /// Files of the selection still to upload, the files done so far and the draft they
+    /// Files of the selection still to upload, the outcomes so far and the draft they
     /// attach to.
     upload_queue: VecDeque<UploadFile>,
     uploaded: Vec<Value>,
+    upload_errors: Vec<String>,
     upload_key: String,
     pub requests: HashMap<String, Tag>,
     pub platform_requests: HashMap<u64, PlatformTag>,
@@ -256,6 +257,7 @@ impl Controller {
             upload_request: None,
             upload_queue: VecDeque::new(),
             uploaded: Vec::new(),
+            upload_errors: Vec::new(),
             upload_key: String::new(),
             requests: HashMap::new(),
             platform_requests: HashMap::new(),
@@ -451,6 +453,7 @@ impl Controller {
             self.uploading.clear();
             self.upload_queue.clear();
             self.uploaded.clear();
+            self.upload_errors.clear();
         }
         self.initialized = false;
         self.providers = Rc::from([]);
@@ -1321,16 +1324,9 @@ impl Controller {
     }
 
     /// actions.ts uploadFileAttachments.
-    fn upload(&mut self, ui: &mut UiContext, files: Vec<UploadFile>) {
-        if let Err(too_large) = check_upload_sizes(files.iter().map(|f| (f.name.as_str(), f.size)))
-        {
-            ui.toast(
-                t_args(
-                    "composer.errors.fileTooLarge",
-                    &[("size", "50MB"), ("fileName", &too_large.file_name)],
-                ),
-                true,
-            );
+    fn upload(&mut self, ui: &mut UiContext, mut files: Vec<UploadFile>) {
+        super::ops::keep_uploadable_files(ui, &mut files);
+        if files.is_empty() {
             return;
         }
         if !self.connected() {
@@ -1339,6 +1335,7 @@ impl Controller {
         }
         self.upload_key = self.key.clone();
         self.uploaded.clear();
+        self.upload_errors.clear();
         self.upload_queue = files.into();
         self.upload_next(ui);
     }
@@ -2076,38 +2073,41 @@ impl Controller {
                     Ok(envelope) => {
                         super::ops::open_envelope(&envelope).map_err(|e| owned(get(&e, "message")))
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(format!("{}: {error}", self.uploading[0])),
                 };
                 match outcome {
-                    Ok(payload) => {
-                        self.uploaded.extend(maps(get(&payload, "files")));
-                        if !self.upload_queue.is_empty() {
-                            self.upload_next(ui);
-                            return;
-                        }
-                        // The uploaded files attach together once all succeed, to the
-                        // draft the upload started from.
-                        self.uploading.clear();
-                        let uploaded = std::mem::take(&mut self.uploaded);
-                        let key = std::mem::take(&mut self.upload_key);
-                        service::with(|svc| {
-                            let mut current = maps(get(svc.drafts.draft(&key), "attachments"));
-                            current.extend(uploaded);
-                            svc.drafts.update(&key, json!({"attachments": current}));
-                            svc.after_mutation();
-                        });
-                    }
+                    Ok(payload) => self.uploaded.extend(maps(get(&payload, "files"))),
                     Err(error) => {
-                        self.uploading.clear();
-                        self.upload_queue.clear();
-                        self.uploaded.clear();
                         let message = if error.trim().is_empty() {
-                            t("composer.errors.uploadFailed")
+                            format!(
+                                "{}: {}",
+                                self.uploading[0],
+                                t("composer.errors.uploadFailed")
+                            )
                         } else {
                             error
                         };
-                        ui.toast(message, true);
+                        self.upload_errors.push(message);
                     }
+                }
+                if !self.upload_queue.is_empty() {
+                    self.upload_next(ui);
+                    return;
+                }
+                self.uploading.clear();
+                let uploaded = std::mem::take(&mut self.uploaded);
+                let key = std::mem::take(&mut self.upload_key);
+                if !uploaded.is_empty() {
+                    service::with(|svc| {
+                        let mut current = maps(get(svc.drafts.draft(&key), "attachments"));
+                        current.extend(uploaded);
+                        svc.drafts.update(&key, json!({"attachments": current}));
+                        svc.after_mutation();
+                    });
+                }
+                if !self.upload_errors.is_empty() {
+                    ui.toast(self.upload_errors.join("\n"), true);
+                    self.upload_errors.clear();
                 }
             }
             Tag::Usage { refresh: None, .. } => match checked {
@@ -2192,18 +2192,34 @@ impl Controller {
                 }
                 PanelNotice::ImagesStored { token, images } => {
                     if self.blob_tokens.remove(&token).is_some() {
-                        match images {
-                            Ok(images) => self.add_images(images),
-                            Err(error) => ui.toast(error.message(), true),
+                        let mut stored = Vec::new();
+                        let mut errors = Vec::new();
+                        for image in images {
+                            match image {
+                                Ok(image) => stored.push(image),
+                                Err(error) => errors.push(error.message()),
+                            }
+                        }
+                        self.add_images(stored);
+                        if !errors.is_empty() {
+                            ui.toast(errors.join("\n"), true);
                         }
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PanelNotice::FilesStat { token, files } => {
                     if self.blob_tokens.remove(&token).is_some() {
-                        match files {
-                            Ok(files) => self.files_stat(ui, files),
-                            Err(error) => ui.toast(error, true),
+                        let mut inspected = Vec::new();
+                        let mut errors = Vec::new();
+                        for file in files {
+                            match file {
+                                Ok(file) => inspected.push(file),
+                                Err(error) => errors.push(error),
+                            }
+                        }
+                        self.files_stat(ui, inspected);
+                        if !errors.is_empty() {
+                            ui.toast(errors.join("\n"), true);
                         }
                     }
                 }
@@ -2320,5 +2336,69 @@ impl Controller {
     /// Whether the composer may refuse closing its tab (sends, uploads, fullscreen).
     pub fn close_guard_dirty(&self) -> bool {
         self.sending() || self.uploading() || self.fullscreen_open
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use paseo_gui_core::{CoreConfig, GuiCore};
+
+    #[test]
+    fn failed_upload_keeps_prior_acknowledgements_and_advances_the_composer_queue() {
+        let dir = std::env::temp_dir().join(format!("paseo-upload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        let mut composer = Controller::new(1);
+        composer.target = ComposerTarget {
+            kind: ComposerKind::Draft,
+            host_id: "host".into(),
+            workspace_id: "workspace".into(),
+            id: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        composer.key = composer.target.draft_key();
+        composer.upload_key.clone_from(&composer.key);
+        composer.upload_queue = ["first.txt", "missing.txt", "last.txt"]
+            .into_iter()
+            .map(|name| UploadFile::from_path(dir.join(name), name.into(), "text/plain".into(), 1))
+            .collect();
+        composer.upload_next(&mut ui);
+
+        let first = json!({"id": "first", "fileName": "first.txt", "path": "/uploads/first.txt"});
+        let last = json!({"id": "last", "fileName": "last.txt", "path": "/uploads/last.txt"});
+        let mut out = Outputs::default();
+        for result in [
+            json!({"ok": true, "payload": {"files": [first.clone()]}}),
+            json!({"ok": false, "error": {"message": "missing.txt: File disappeared"}}),
+        ] {
+            composer.response(&mut ui, Tag::Upload, Ok(result), &mut out);
+        }
+        assert_eq!(composer.uploading.first().map(String::as_str), Some("last.txt"));
+        composer.response(
+            &mut ui,
+            Tag::Upload,
+            Ok(json!({"ok": true, "payload": {"files": [last.clone()]}})),
+            &mut out,
+        );
+
+        assert!(!composer.uploading());
+        assert_eq!(maps(get(&composer.draft(), "attachments")), vec![first, last]);
+        assert!(ui.effects.iter().any(|effect| matches!(
+            effect, UiEffect::Toast { message, is_error: true }
+                if message == "missing.txt: File disappeared"
+        )));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

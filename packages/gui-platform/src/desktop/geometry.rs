@@ -6,7 +6,7 @@ use crate::platform::{Shared, WindowGeometry};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -51,9 +51,9 @@ fn parse(value: &Value) -> Option<WindowGeometry> {
 
 impl GeometryStore {
     /// Blocking: loads every saved window geometry in the support directory.
-    pub fn load() -> Self {
+    pub fn load(support: &Path) -> Self {
         let store = Self::default();
-        if let Ok(entries) = std::fs::read_dir(&crate::paths::app_paths().support_dir) {
+        if let Ok(entries) = std::fs::read_dir(support) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Some(key) = name

@@ -90,10 +90,30 @@ async fn request(
 }
 
 fn project_terminal(value: &Value) -> Result<Value> {
-    for key in ["id", "cwd", "name"] {
+    for key in ["id", "name"] {
         ensure!(value[key].is_string(), "Invalid terminal metadata: {key}");
     }
+    ensure!(
+        value.get("cwd").is_none_or(Value::is_string),
+        "Invalid terminal metadata: cwd"
+    );
     Ok(json!({"id":value["id"],"cwd":value["cwd"],"name":value["name"]}))
+}
+fn terminal_listing(result: &Value) -> Result<Output> {
+    let rows = result["terminals"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid terminal listing"))?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, terminal)| match project_terminal(terminal) {
+            Ok(row) => Some(row),
+            Err(error) => {
+                tracing::warn!(%error, index, "Skipping invalid terminal listing entry");
+                None
+            }
+        })
+        .collect();
+    Ok(terminal_output(Value::Array(rows)))
 }
 async fn terminal(
     action: &str,
@@ -117,13 +137,7 @@ async fn terminal(
                 .into();
         }
         let result = request(client, message, "list_terminals_response", context).await?;
-        let rows = result["terminals"]
-            .as_array()
-            .ok_or_else(|| anyhow!("Invalid terminal listing"))?
-            .iter()
-            .map(project_terminal)
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(terminal_output(json!(rows)));
+        return terminal_listing(&result);
     }
     if action == "create" {
         let (workspace, directory) = directory_owner(m, client, context).await?;
@@ -133,7 +147,9 @@ async fn terminal(
             message["name"] = name.into();
         }
         let result = request(client, message, "create_terminal_response", context).await?;
-        return Ok(terminal_output(project_terminal(&result["terminal"])?));
+        let terminal = &result["terminal"];
+        ensure!(terminal["cwd"].is_string(), "Invalid terminal metadata: cwd");
+        return Ok(terminal_output(project_terminal(terminal)?));
     }
     let selector = required(m, "terminal-id")?;
     let rows = request(
@@ -413,6 +429,19 @@ async fn directory_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_listing_keeps_valid_rows_and_optional_cwd() {
+        let output = terminal_listing(&json!({"terminals":[
+            {"id":"bad","name":42,"cwd":"/workspace"},
+            {"id":"no-cwd","name":"Shell"},
+            {"id":"healthy","name":"Build","cwd":"/workspace"}
+        ]}))
+        .unwrap();
+        assert_eq!(output.data, json!([
+            {"id":"no-cwd","name":"Shell","cwd":null},
+            {"id":"healthy","name":"Build","cwd":"/workspace"}
+        ]));
+    }
     #[test]
     fn ambiguous_terminal_prefix_does_not_fall_back_to_title() {
         let rows = vec![

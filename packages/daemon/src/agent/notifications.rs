@@ -125,7 +125,9 @@ impl FinishSubscriptions {
         if state.closed {
             bail!("Finish subscriptions are closed");
         }
-        self.push.initialize().await?;
+        if let Err(error) = self.push.initialize().await {
+            tracing::warn!(%error, "Failed to restore push notification leases");
+        }
         let (path, server_id) = {
             let app = self
                 .inner
@@ -743,6 +745,33 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].id, accepted.watch.records[0].id);
     }
+    #[tokio::test]
+    async fn corrupt_push_store_does_not_block_finish_subscription_registration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .await?;
+        app.transport.prepare().await?;
+        let push_path = app.home.join("push-tokens.json");
+        tokio::fs::write(&push_path, b"not json").await?;
+        let service = &app.agents.notifications;
+        let registration = service
+            .register(json!({"callerAgentId":"parent","childAgentId":"child"}), true)
+            .await?;
+
+        let path = app.home.join("finish-subscriptions.json");
+        let records: Vec<FinishSubscription> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        assert_eq!(records[0].id, registration.watch.records[0].id);
+        assert_eq!(tokio::fs::read(push_path).await?, b"not json");
+        service.shutdown().await?;
+        Ok(())
+    }
+
     #[test]
     fn recovery_coalesces_conditional_and_unconditional_intents() {
         let first = record();

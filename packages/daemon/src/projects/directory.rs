@@ -449,10 +449,18 @@ async fn build_entries_ref(
             let snapshot = Some(app.git.directory_snapshot(Path::new(cwd)).await);
             snapshots.insert(cwd, snapshot);
         }
-        let (scripts, setup) = tokio::try_join!(
+        let (scripts, setup) = tokio::join!(
             app.terminals.script_list(id),
             app.terminals.setup_status(id)
-        )?;
+        );
+        let scripts = scripts.unwrap_or_else(|error| {
+            tracing::warn!(%error, workspace_id=id, "Could not read workspace scripts");
+            Vec::new()
+        });
+        let setup = setup.unwrap_or_else(|error| {
+            tracing::warn!(%error, workspace_id=id, "Could not read workspace setup status");
+            None
+        });
         let snapshot = snapshots.get(cwd).and_then(Option::as_ref);
         let mut descriptor = base_descriptor(workspace, project, snapshot, scripts, setup.as_ref());
         descriptor["lastUserMessageAt"] = message_times.get(id).map_or(Value::Null, |at| json!(at));
@@ -1217,6 +1225,45 @@ mod tests {
         assert!(!receiver.has_changed().unwrap());
         assert!(observer.publish(snapshot(), true));
         assert!(receiver.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn workspace_directory_keeps_other_workspaces_when_script_lookup_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = AppState::new(
+            dir.path().join("home"),
+            dir.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config.initialize().await?;
+        app.projects.initialize().await?;
+        app.agents.initialize().await?;
+        tokio::fs::write(
+            dir.path().join("paseo.json"),
+            br#"{"scripts":{"build":{"command":"true","type":"script"}}}"#,
+        )
+        .await?;
+        let workspace = |id: &str| {
+            super::super::store::create_workspace(json!({
+                "workspaceId":id, "projectId":"project", "cwd":dir.path(),
+                "kind":"directory", "displayName":id, "createdAt":"2026-01-01T00:00:00.000Z",
+                "updatedAt":"2026-01-01T00:00:00.000Z",
+            }))
+        };
+        let removed = workspace("wks_removed")?;
+        let active = workspace("wks_active")?;
+        app.projects
+            .storage()
+            .await?
+            .upsert_workspace(active.clone())
+            .await?;
+        // The removed workspace was in the registry snapshot, not in the later script lookup.
+        let entries = build_entries_ref(&app, &[removed, active], &[], None).await?;
+        assert_eq!(entries[0]["id"], "wks_removed");
+        assert_eq!(entries[0]["scripts"], json!([]));
+        assert_eq!(entries[1]["id"], "wks_active");
+        assert_eq!(entries[1]["scripts"][0]["scriptName"], "build");
+        Ok(())
     }
 
     #[test]

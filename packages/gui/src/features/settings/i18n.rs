@@ -62,11 +62,6 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ("settingsNative.saving", "Saving…", "저장 중…"),
     ("settingsNative.required", "Required", "필수 항목입니다"),
     (
-        "settingsNative.positiveInteger",
-        "Enter a positive whole number",
-        "양의 정수를 입력하세요",
-    ),
-    (
         "settingsNative.useNameValue",
         "Use NAME=value",
         "NAME=value 형식을 사용하세요",
@@ -176,54 +171,19 @@ const LOCAL: &[(&str, &str, &str)] = &[
         "{{count}}줄",
     ),
     (
-        "settingsNative.networkLimits",
-        "Network and Git limits",
-        "네트워크 및 Git 제한",
-    ),
-    (
-        "settingsNative.networkLimitsHint",
-        "Allowed hostnames, trusted proxies, CORS origins and Git process limits.",
-        "허용 호스트 이름, 신뢰할 수 있는 프록시, CORS 출처 및 Git 프로세스 제한입니다.",
-    ),
-    (
-        "settingsNative.hostnames",
-        "Allowed hostnames (one per line; * permits all)",
-        "허용 호스트 이름 (한 줄에 하나, *는 모두 허용)",
-    ),
-    (
-        "settingsNative.trustedProxies",
-        "Trusted proxies (one per line; * trusts all)",
-        "신뢰할 수 있는 프록시 (한 줄에 하나, *는 모두 신뢰)",
-    ),
-    (
-        "settingsNative.corsOrigins",
-        "Allowed CORS origins",
-        "허용 CORS 출처",
-    ),
-    (
-        "settingsNative.gitRate",
-        "Git processes per second",
-        "초당 Git 프로세스 수",
-    ),
-    (
-        "settingsNative.gitConcurrency",
-        "Concurrent Git processes",
-        "동시 Git 프로세스 수",
-    ),
-    (
-        "settingsNative.catalogTimeout",
-        "Catalog refresh timeout (ms)",
-        "카탈로그 새로 고침 제한 시간 (ms)",
-    ),
-    (
         "settingsNative.reloadConfig",
         "Reload configuration from disk",
         "디스크에서 구성 다시 불러오기",
     ),
     (
         "settingsNative.reloadConfigHint",
-        "Shows paths applied, restart-required and controlled by overrides.",
-        "적용된 경로, 재시작이 필요한 경로, 재정의로 제어되는 경로를 보여 줍니다.",
+        "Applies edits to config.json. Lists what was applied, needs a restart, or was ignored.",
+        "config.json에서 고친 내용을 적용합니다. 적용된 항목, 재시작이 필요한 항목, 무시된 항목을 보여 줍니다.",
+    ),
+    (
+        "settingsNative.reloadIgnored",
+        "Ignored: the daemon cannot use these settings",
+        "무시됨: 데몬이 사용할 수 없는 설정",
     ),
     (
         "settingsNative.configReload",
@@ -359,8 +319,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.server.advanced",
-        "Web UI, limits and restart",
-        "웹 UI, 제한 및 재시작",
+        "Web UI, configuration and restart",
+        "웹 UI, 구성 및 재시작",
     ),
     (
         "settingsNative.connectionsIntro",
@@ -493,8 +453,13 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ("settingsNative.peers.address", "Address", "주소"),
     (
         "settingsNative.peers.addressPlaceholder",
-        "192.168.0.10 or host.example.com",
-        "192.168.0.10 또는 host.example.com",
+        "192.168.0.10 or host.example.com:6767",
+        "192.168.0.10 또는 host.example.com:6767",
+    ),
+    (
+        "settingsNative.peers.addressHint",
+        "Add :port when the other daemon does not listen on {{port}}.",
+        "상대 데몬이 {{port}} 포트를 쓰지 않으면 주소 뒤에 :포트를 붙이세요.",
     ),
     (
         "settingsNative.peers.addressRequired",
@@ -503,19 +468,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.peers.addressInvalid",
-        "Enter an IP address or host name, for example 192.168.0.10.",
-        "IP 주소나 호스트 이름을 입력하세요. 예: 192.168.0.10",
-    ),
-    ("settingsNative.peers.port", "Port", "포트"),
-    (
-        "settingsNative.peers.portInvalid",
-        "Enter a port from 1 to 65535.",
-        "1에서 65535 사이의 포트를 입력하세요.",
-    ),
-    (
-        "settingsNative.peers.portConflict",
-        "This differs from the port in the address. Enter the port in one place.",
-        "주소에 적은 포트와 다릅니다. 포트는 한 곳에만 입력하세요.",
+        "Enter an IP address or host name, with :port from 1 to 65535 if it needs one. For example 192.168.0.10:7000.",
+        "IP 주소나 호스트 이름을 입력하세요. 포트가 필요하면 1에서 65535 사이의 :포트를 붙입니다. 예: 192.168.0.10:7000",
     ),
     ("settingsNative.peers.password", "Password", "비밀번호"),
     (

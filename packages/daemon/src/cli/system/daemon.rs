@@ -259,12 +259,21 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
             let result = reload(&client).await;
             client.close().await;
             let payload = result?;
-            let mut data = json!({"appliedPaths":payload["appliedPaths"],"restartRequiredPaths":payload["restartRequiredPaths"],"overrideControlledPaths":payload["overrideControlledPaths"]});
+            // An older daemon does not send this field.
+            let ignored = payload
+                .get("ignoredSettings")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let mut data = json!({"appliedPaths":payload["appliedPaths"],"restartRequiredPaths":payload["restartRequiredPaths"],"overrideControlledPaths":payload["overrideControlledPaths"],"ignoredSettings":ignored});
             let selector = target_selector(&ctx.target)?;
             let restart = format!("paseo daemon restart {selector}");
             data["restartCommand"] = json!(restart);
             let mut human = "Configuration reloaded.".to_owned();
             for (field, heading) in [
+                (
+                    "ignoredSettings",
+                    "The daemon cannot use these settings and left them out:",
+                ),
                 (
                     "restartRequiredPaths",
                     "These changes require a daemon restart:",

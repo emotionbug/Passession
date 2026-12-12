@@ -1539,6 +1539,14 @@ impl AgentSession for AcpSession {
     }
 }
 
+pub(super) fn importable_session_id<'a>(provider: &str, session: &'a Value) -> Option<&'a str> {
+    let id = session["sessionId"].as_str().filter(|id| !id.is_empty());
+    if id.is_none() {
+        tracing::warn!(%provider, "Skipping ACP import candidate without a valid session ID");
+    }
+    id
+}
+
 #[async_trait]
 impl AgentProvider for AcpProvider {
     fn id(&self) -> &str {
@@ -1616,15 +1624,9 @@ impl AgentProvider for AcpProvider {
                     Err(error) if error.downcast_ref::<RpcError>().is_some_and(|e|e.code==-32601)=>bail!("Update Cursor CLI: this version does not support cursor/list_available_models."),
                     Err(error)=>return Err(error),
                 };
-                let catalog=response["models"].as_array().ok_or_else(||anyhow!("Cursor model catalog omitted models"))?;
-                let current=models.iter().find(|m|m["isDefault"]==true).map(|m|m["id"].clone());
-                catalog.iter().map(|m|{
-                    let value=m["value"].as_str().filter(|v|!v.is_empty()).ok_or_else(||anyhow!("Cursor model catalog has invalid model value"))?;
-                    let name=m["name"].as_str().ok_or_else(||anyhow!("Cursor model catalog has invalid model name"))?;
-                    if !m["configOptions"].is_array(){bail!("Cursor model catalog has invalid configOptions");}
-                    let mut model=json!({"provider":self.spec.id,"id":value,"label":name,"isDefault":current.as_ref()==Some(&m["value"])});
-                    apply_thinking(&mut model,&selectors(&m["configOptions"],"thought_level"));Ok(model)
-                }).collect::<Result<Vec<_>>>()
+                let current = models.iter().find(|model| model["isDefault"] == true)
+                    .and_then(|model| model["id"].as_str());
+                mapping::cursor_models(&self.spec.id, &response, current)
                 }).await?;
             }else if self.spec.family=="kimi"&&models.len()>1 {
                 refresh_activity("catalog.resolve",async {
@@ -1697,6 +1699,7 @@ impl AgentProvider for AcpProvider {
             let limit=options["limit"].as_u64().unwrap_or(usize::MAX as u64).min(usize::MAX as u64) as usize;
             let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
             let mut sessions=Vec::new();let mut scanned=0;let mut cursor=None;let mut seen=HashSet::new();
+            let mut malformed = 0;
             loop{
                 if scanned>=scan_limit||sessions.len()>=limit{break;}
                 let mut params = json!({});
@@ -1709,7 +1712,10 @@ impl AgentProvider for AcpProvider {
                 let page=inner.rpc.call("session/list",params).await?;
                 for session in array(&page["sessions"]){
                     if scanned>=scan_limit||sessions.len()>=limit{break;}scanned+=1;
-                    let native_id=session["sessionId"].as_str().ok_or_else(||anyhow!("ACP session/list omitted sessionId"))?;
+                    let Some(native_id) = importable_session_id(&self.spec.id, session) else {
+                        malformed += 1;
+                        continue;
+                    };
                     let mut first=Value::Null;let mut last=Value::Null;let mut empty=false;
                     if capabilities["loadSession"]==true&&tokio::time::Instant::now()<deadline{
                         {let mut s=inner.state.lock().unwrap();s.id=Some(native_id.into());s.history.clear();s.pending_user=None;s.replay=true;s.assistant=None;s.tools.clear();}
@@ -1734,6 +1740,9 @@ impl AgentProvider for AcpProvider {
                 }
                 cursor=page["nextCursor"].as_str().filter(|v|!v.is_empty()).map(str::to_owned);
                 let Some(next)=&cursor else{break};if !seen.insert(next.clone()){bail!("ACP session/list returned a repeated pagination cursor");}
+            }
+            if malformed != 0 && malformed == scanned {
+                bail!("ACP session/list returned no valid session IDs");
             }
             Ok(sessions)
         }.await;

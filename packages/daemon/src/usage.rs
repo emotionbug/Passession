@@ -56,14 +56,24 @@ struct DiscoveryContext<'a> {
 struct DiscoveredAccounts {
     accounts: Vec<UsageAccount>,
     failed_omp_launches: HashSet<String>,
+    invalid_accounts: bool,
+}
+
+impl DiscoveredAccounts {
+    fn new(mut accounts: Vec<UsageAccount>, failed_omp_launches: HashSet<String>) -> Self {
+        let count = accounts.len();
+        accounts.retain(valid_account);
+        Self {
+            invalid_accounts: accounts.len() != count,
+            accounts,
+            failed_omp_launches,
+        }
+    }
 }
 
 impl From<Vec<UsageAccount>> for DiscoveredAccounts {
     fn from(accounts: Vec<UsageAccount>) -> Self {
-        Self {
-            accounts,
-            failed_omp_launches: HashSet::new(),
-        }
+        Self::new(accounts, HashSet::new())
     }
 }
 
@@ -102,14 +112,7 @@ macro_rules! sources {
                         }
                         let result = rt.plugins.as_ref().ok_or_else(||anyhow!("Plugin runtime is unavailable"))?
                             .discover_usage(id,scope_value,rt.cancel.clone()).await?;
-                        for account in result.as_array().ok_or_else(||anyhow!("Invalid usage accounts"))? {
-                            for field in ["label","harness"] {
-                                if account.get(field).is_some_and(|value|!value.is_string()) {
-                                    bail!("Invalid usage account field: {field}");
-                                }
-                            }
-                        }
-                        Ok(serde_json::from_value::<Vec<UsageAccount>>(result)?.into())
+                        plugin_discovered_accounts(result)
                     }
                 }
             }
@@ -141,6 +144,30 @@ sources! {
     Omp => (omp,"omp","OMP"),
     OpenCodeGo => (opencode_go,"opencode-go","OpenCode Go","../../../plugins/opencode-go-usage-source/icon.svg"),
     Zai => (zai,"zai","Z.ai","../../../plugins/zai-usage-source/icon.svg"),
+}
+
+fn plugin_discovered_accounts(result: Value) -> Result<DiscoveredAccounts> {
+    let Value::Array(rows) = result else {
+        bail!("Invalid usage accounts");
+    };
+    let mut accounts = Vec::with_capacity(rows.len());
+    let mut invalid_accounts = false;
+    for row in rows {
+        if ["label", "harness"]
+            .iter()
+            .any(|field| row.get(*field).is_some_and(|value| !value.is_string()))
+        {
+            invalid_accounts = true;
+            continue;
+        }
+        match serde_json::from_value::<UsageAccount>(row) {
+            Ok(account) => accounts.push(account),
+            Err(_) => invalid_accounts = true,
+        }
+    }
+    let mut discovered = DiscoveredAccounts::from(accounts);
+    discovered.invalid_accounts |= invalid_accounts;
+    Ok(discovered)
 }
 
 fn registered_sources(rt: &UsageRuntime) -> Result<Vec<Source>> {
@@ -833,18 +860,17 @@ async fn discover_source(
     let discovered = tokio::time::timeout(Duration::from_secs(20), source.discover(rt, scope))
         .await
         .map_err(|_| anyhow!("Usage discovery timed out"))
-        .and_then(|result| result)
-        .and_then(|mut result| {
-            result.accounts = validate_accounts(result.accounts)?;
-            Ok(result)
-        });
+        .and_then(|result| result);
     match discovered {
         Ok(DiscoveredAccounts {
-            accounts,
+            mut accounts,
             failed_omp_launches,
+            invalid_accounts,
         }) => {
-            let incomplete = !failed_omp_launches.is_empty();
-            let mut accounts = accounts;
+            if invalid_accounts {
+                tracing::warn!(source_id = source.id(), "Usage source returned invalid accounts");
+            }
+            let incomplete = invalid_accounts || !failed_omp_launches.is_empty();
             for (id, report) in previous {
                 for login in &report.logins {
                     if login.input["launchId"]
@@ -903,20 +929,14 @@ async fn discover_source(
         }
     }
 }
-fn validate_accounts(accounts: Vec<UsageAccount>) -> Result<Vec<UsageAccount>> {
-    for account in &accounts {
-        if account.key.is_empty()
-            || account.key.len() > 128
-            || !account
-                .key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || account.harness.as_ref().is_some_and(String::is_empty)
-        {
-            bail!("Invalid usage account");
-        }
-    }
-    Ok(accounts)
+fn valid_account(account: &UsageAccount) -> bool {
+    !account.key.is_empty()
+        && account.key.len() <= 128
+        && account
+            .key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && account.harness.as_ref().is_none_or(|harness| !harness.is_empty())
 }
 async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedReport {
     let mut attempts = FuturesOrdered::new();

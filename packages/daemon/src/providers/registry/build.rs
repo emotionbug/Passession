@@ -7,7 +7,7 @@ use crate::providers::{
 use crate::state::AppState;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cell::OnceCell, collections::BTreeMap, sync::Arc};
 
 struct Resolved {
     definition: Value,
@@ -64,10 +64,7 @@ fn merge_runtime(base: &Value, overrides: &Value) -> Value {
     Value::Object(result)
 }
 fn configured_options(value: &Value) -> Option<Value> {
-    value
-        .get("options")
-        .or_else(|| value.get("params"))
-        .cloned()
+    value.get("options").cloned()
 }
 fn models(value: &Value, key: &str) -> Vec<Value> {
     value[key].as_array().cloned().unwrap_or_default()
@@ -165,6 +162,15 @@ pub(super) fn entries(
     config: &Value,
     previous: &[Arc<ProviderEntry>],
 ) -> Result<BuiltEntries> {
+    let accepted = OnceCell::new();
+    let accepts_invalid = |id: &str| {
+        // New settings still participate in the caller's configuration transaction.
+        // An invalid launch setting already on disk must not prevent startup or rollback.
+        let accepted = accepted.get_or_init(|| app.config.snapshot());
+        ["providerOverrides", "agentProviderSettings"]
+            .iter()
+            .all(|key| config[*key][id] == accepted[*key][id])
+    };
     let overrides = &config["providerOverrides"];
     let settings = &config["agentProviderSettings"];
     let environment = app.config.environment();
@@ -224,68 +230,81 @@ pub(super) fn entries(
             else {
                 continue;
             };
-            // createDerivedDefinition validates the label after the extends-specific
-            // command/base/factory checks, so those errors win when both apply.
-            let label = || {
-                override_value["label"]
-                    .as_str()
-                    .filter(|label| !label.is_empty())
-                    .ok_or_else(|| anyhow!("Custom provider '{id}' requires a label"))
-            };
-            let mut entry = if base_id == "acp" {
-                if override_value["command"]
-                    .as_array()
-                    .is_none_or(|command| command.is_empty())
-                {
-                    bail!("ACP provider '{id}' requires a command");
-                }
-                let label = label()?;
-                let family = if matches!(id.as_str(), "cursor" | "kimi" | "kiro" | "traecli") {
-                    id.clone()
-                } else {
-                    "acp".into()
-                };
-                registered(
-                    json!({"id":id,"label":label,"description":"Custom ACP provider","defaultModeId":null,"modes":[],"supportsExactMcpPreapproval":id=="hub-e2e"}),
-                    family,
-                    &Value::Null,
-                    override_value,
-                    "custom",
-                    None,
-                )
-            } else {
-                let base = resolved
-                    .iter()
-                    .find(|entry| entry.definition["id"] == base_id)
-                    .ok_or_else(|| {
-                        anyhow!("Custom provider '{id}' extends unknown provider '{base_id}'")
-                    })?;
-                if !has_factory(base_id) {
-                    bail!("No provider client factory registered for '{base_id}'");
-                }
-                let label = label()?;
-                let mut definition = base.definition.clone();
-                definition["id"] = json!(id);
-                definition["label"] = json!(label);
-                let mut entry = registered(
-                    definition,
-                    base_id.to_owned(),
-                    &base.runtime,
-                    override_value,
-                    "custom",
-                    None,
-                );
-                entry.options =
-                    configured_options(override_value).unwrap_or_else(|| base.options.clone());
-                entry.definition["derivedFromProviderId"] = json!(base_id);
-                entry
-            };
-            entry.enabled = override_value["enabled"] != false;
-            entry.definition["enabled"] = json!(entry.enabled);
-            resolved.push(entry);
+            match derived(id, base_id, override_value, &resolved) {
+                Ok(entry) => resolved.push(entry),
+                Err(error) => skip_invalid_config(&accepts_invalid, id, error)?,
+            }
         }
     }
-    instantiate(app, resolved, previous, &environment)
+    instantiate(app, resolved, previous, &environment, &accepts_invalid)
+}
+
+fn derived(id: &str, base_id: &str, overrides: &Value, resolved: &[Resolved]) -> Result<Resolved> {
+    let label = || {
+        overrides["label"]
+            .as_str()
+            .filter(|label| !label.is_empty())
+            .ok_or_else(|| anyhow!("Custom provider '{id}' requires a label"))
+    };
+    let mut entry = if base_id == "acp" {
+        if overrides["command"]
+            .as_array()
+            .is_none_or(|command| command.is_empty())
+        {
+            bail!("ACP provider '{id}' requires a command");
+        }
+        let family = if matches!(id, "cursor" | "kimi" | "kiro" | "traecli") {
+            id
+        } else {
+            "acp"
+        };
+        registered(
+            json!({"id":id,"label":label()?,"description":"Custom ACP provider","defaultModeId":null,"modes":[],"supportsExactMcpPreapproval":id=="hub-e2e"}),
+            family.to_owned(),
+            &Value::Null,
+            overrides,
+            "custom",
+            None,
+        )
+    } else {
+        let base = resolved
+            .iter()
+            .find(|entry| entry.definition["id"] == base_id)
+            .ok_or_else(|| anyhow!("Custom provider '{id}' extends unknown provider '{base_id}'"))?;
+        if !has_factory(base_id) {
+            bail!("No provider client factory registered for '{base_id}'");
+        }
+        let mut definition = base.definition.clone();
+        definition["id"] = json!(id);
+        definition["label"] = json!(label()?);
+        let mut entry = registered(
+            definition,
+            base_id.to_owned(),
+            &base.runtime,
+            overrides,
+            "custom",
+            None,
+        );
+        entry.options = configured_options(overrides).unwrap_or_else(|| base.options.clone());
+        entry.definition["derivedFromProviderId"] = json!(base_id);
+        entry
+    };
+    entry.enabled = overrides["enabled"] != false;
+    entry.definition["enabled"] = json!(entry.enabled);
+    Ok(entry)
+}
+
+fn skip_invalid_config(
+    accepts_invalid: &impl Fn(&str) -> bool,
+    id: &str,
+    error: anyhow::Error,
+) -> Result<()> {
+    if !accepts_invalid(id) {
+        let message = format!("Invalid configuration for provider '{id}': {error}");
+        return Err(error.context(message));
+    }
+    tracing::warn!(provider = id, %error, "Skipping provider with invalid configuration");
+    Ok(())
 }
 
 // Startup already owns the built-in/native/derived registry. Resolve and create
@@ -309,7 +328,7 @@ pub(super) fn plugin_entries(
             resolved.push(entry);
         }
     }
-    let mut built = instantiate(app, resolved, &previous, &app.config.environment())?;
+    let mut built = instantiate(app, resolved, &previous, &app.config.environment(), &|_| true)?;
     // A worker failure may have already refreshed external contributions while
     // startup was publishing them. Reuse those entries, without duplicating them.
     previous.retain(|entry| entry.identity["external"].is_null());
@@ -366,11 +385,51 @@ fn plugin_definition(
     )))
 }
 
+fn launch_settings(
+    resolved: &Resolved,
+    environment: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let command = if resolved.runtime["command"]["mode"] == "replace" {
+        resolved.runtime["command"]["argv"]
+            .as_array()
+            .context("Provider command argv must be an array")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("Provider command arguments must be strings")
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        default_command(&resolved.family, &resolved.definition, environment)
+    };
+    let env = resolved.runtime["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| {
+            Ok((
+                key.clone(),
+                value
+                    .as_str()
+                    .context("Provider environment values must be strings")?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if resolved.family == "omp" {
+        crate::providers::pi_omp::validate_catalog_options(&resolved.options)?;
+    }
+    Ok((command, env))
+}
+
 fn instantiate(
     app: &AppState,
     resolved: Vec<Resolved>,
     previous: &[Arc<ProviderEntry>],
     environment: &BTreeMap<String, String>,
+    accepts_invalid: &impl Fn(&str) -> bool,
 ) -> Result<BuiltEntries> {
     let mut entries = Vec::with_capacity(resolved.len());
     let mut muse = Vec::new();
@@ -379,39 +438,13 @@ fn instantiate(
             .as_str()
             .context("Provider id is missing")?
             .to_owned();
-        let command = if resolved.runtime["command"]["mode"] == "replace" {
-            resolved.runtime["command"]["argv"]
-                .as_array()
-                .context("Provider command argv must be an array")?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .context("Provider command arguments must be strings")
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            default_command(&resolved.family, &resolved.definition, environment)
+        let (command, env) = match launch_settings(&resolved, environment) {
+            Ok(settings) => settings,
+            Err(error) => {
+                skip_invalid_config(accepts_invalid, &id, error)?;
+                continue;
+            }
         };
-        let env = resolved.runtime["env"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, value)| {
-                Ok((
-                    key.clone(),
-                    value
-                        .as_str()
-                        .context("Provider environment values must be strings")?
-                        .to_owned(),
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        if resolved.family == "omp" {
-            crate::providers::pi_omp::validate_catalog_options(&resolved.options)
-                .with_context(|| format!("Invalid provider options for '{id}'"))?;
-        }
         let update_supported = super::super::update::supported(
             &resolved.family,
             resolved.enabled,
@@ -442,7 +475,13 @@ fn instantiate(
                 .collect(),
         };
         let raw: Arc<dyn AgentProvider> = if let Some(external) = resolved.external {
-            app.plugins.create_provider(&external, spec.clone())?
+            match app.plugins.create_provider(&external, spec.clone()) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    tracing::warn!(provider = %external, %error, "Plugin provider disappeared during registration");
+                    continue;
+                }
+            }
         } else {
             match spec.family.as_str() {
                 "claude" => Arc::new(crate::providers::claude::ClaudeProvider::new(spec.clone())),
@@ -500,6 +539,61 @@ fn instantiate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_saved_provider_options_do_not_block_other_providers() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let home = temporary.path().join("daemon");
+        let app = AppState::new(
+            home.clone(),
+            temporary.path().join("user"),
+            temporary.path().join("bin/paseo"),
+        );
+        tokio::fs::create_dir_all(&home).await?;
+        tokio::fs::write(
+            home.join("config.json"),
+            br#"{"agents":{"providers":{
+                "broken-omp":{"extends":"omp","label":"Broken","options":{"catalogDiscovery":false}},
+                "working-omp":{"extends":"omp","label":"Working"}
+            }}}"#,
+        )
+        .await?;
+        app.config.initialize_with_overrides(&json!({})).await?;
+        app.providers.initialize().await?;
+        assert!(app.providers.get("broken-omp").is_err());
+        assert!(app.providers.get("working-omp").is_ok());
+        assert!(app.providers.get("claude").is_ok());
+
+        let saved = app.config.snapshot();
+        let mut invalid = saved.clone();
+        invalid["providerOverrides"]["working-omp"]["options"] = json!({"toolUpdate":true});
+        assert!(app.providers.apply_config(&invalid, &saved).await.is_err());
+        assert!(app.providers.get("working-omp").is_ok());
+        app.providers.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vanished_plugin_registration_does_not_block_healthy_providers() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let app = AppState::new(
+            temporary.path().join("daemon"),
+            temporary.path().join("user"),
+            temporary.path().join("bin/paseo"),
+        );
+        app.config.initialize_with_overrides(&json!({})).await?;
+        let config = app.config.snapshot();
+        let initial = entries(&app, &config, &[])?;
+        let merged = plugin_entries(
+            &app,
+            &config,
+            initial.entries,
+            vec![json!({"id":"vanished","label":"Vanished"})],
+        )?;
+        assert!(merged.entries.iter().any(|entry| entry.spec.id == "claude"));
+        assert!(!merged.entries.iter().any(|entry| entry.spec.id == "vanished"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn startup_plugin_merge_reuses_the_existing_registry() -> Result<()> {

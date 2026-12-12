@@ -52,7 +52,7 @@ paseo daemon config set daemon.listen 127.0.0.1:6800 --home ~/paseo-test
 paseo daemon config unset daemon.hostnames --home ~/paseo-test
 ```
 
-`get [path]` 报告已配置的值，并把缺失的字段标记为 unset。它不会创建主目录。`set` 会把输入解析为 JSON，否则当作字符串；`--string` 强制作为字面字符串。`--json` 选择输出格式。对于包含点号的动态键，请使用整个对象的 JSON。未知路径、无效值和无效的现有文件都会被拒绝，不会写入。密码使用 `set-password`。
+`get [path]` 报告已配置的值，并把缺失的字段标记为 unset。它不会创建主目录。`set` 会把输入解析为 JSON，否则当作字符串；`--string` 强制作为字面字符串。`--json` 选择输出格式。对于包含点号的动态键，请使用整个对象的 JSON。未知路径和无效值都会被拒绝，不会写入。密码使用 `set-password`。
 
 编辑成功后会保存经过校验的文件，然后在实例可达时重新加载一次。输出会区分已应用的更改、需要重启的项和部署覆盖项。已停止、未绑定或不可达的实例会报告 **saved; not applied**。重新加载失败时会报告 **saved; reload failed** 并以非零状态退出；文件仍然保存。编辑从不会隐式重启。
 
@@ -62,7 +62,7 @@ paseo daemon config unset daemon.hostnames --home ~/paseo-test
 paseo reload
 ```
 
-daemon 会在应用任何内容之前校验整个文件。它会应用运行时安全的更改，并列出仍然需要重启的设置。如果它报告了需要重启的路径，请运行：
+它会应用运行时安全的更改，并列出仍然需要重启的设置。如果它报告了需要重启的路径，请运行：
 
 ```bash
 paseo daemon restart
@@ -75,6 +75,18 @@ paseo daemon restart
 监听地址、身份验证、中继端点和 TLS、服务代理地址和日志设置需要重启。重新加载会先应用同一文件中的其他有效编辑，再报告这些路径。
 
 部署环境变量仍然具有最终决定权。当启动覆盖项阻止文件设置生效时，重新加载会在 `overrideControlledPaths` 中报告。主机名和 CORS 来源等列表仍会跨来源追加。要让文件值生效，请停止部署并在不带覆盖项的情况下重新启动。
+
+## daemon 无法使用的设置 {#settings-the-daemon-cannot-use}
+
+一个 daemon 不认识或无法接受的设置不会阻止它启动或重新加载。daemon 会在没有该设置的情况下运行，并在 `daemon.log`、`paseo reload` 的 `ignoredSettings` 以及应用中重新加载时的 **Ignored** 下列出它和原因：
+
+- 独立的设置（例如 `log.level` 或 `daemon.git.maxProcessConcurrency`）回退到默认值。
+- `daemon.agentProfiles`、`daemon.terminalProfiles` 或 `agents.metadataGeneration.providers` 中的条目会从列表中去掉。
+- `agents.providers` 下的 Provider 会被关闭，而不是用被该条目替换掉的默认值运行。
+
+文件本身不会被修改。应用或 CLI 下一次保存更改时，会写入 daemon 当前使用的配置，并先把之前的文件复制为旁边的 `config.json.invalid`。
+
+决定谁能访问 daemon 或它加载什么代码的设置绝不会被默认值替换。`version`、`daemon.listen`、`daemon.hostnames`、`daemon.trustedProxies`、`daemon.cors`、`daemon.auth`、`daemon.relay`、`daemon.mcp`、`daemon.web`、`daemon.serviceProxy`、`plugins`、`pluginsEnabled` 或 `pluginRegistries` 中的问题是错误：daemon 不会启动，重新加载也不会更改任何内容。不是有效 JSON 的文件同样如此。
 
 ## Agent Provider {#agent-providers}
 
@@ -94,10 +106,10 @@ Rust daemon 提供 API，不提供内置 Web 产品客户端。请使用原生�
 
 ## 日志 {#logging}
 
-daemon 日志默认使用独立的控制台输出和文件输出：
+daemon 只把一份日志写入文件。前台 daemon 还会把它输出到控制台：
 
-- 控制台：`info` 及以上
-- 文件（`$PASEO_HOME/daemon.log`）：`trace` 及以上
+- 级别：`info` 及以上
+- 文件：`$PASEO_HOME/daemon.log`
 - 文件轮转：单个文件最大 `10m`，除当前文件外保留 `3` 个轮转文件
 
 ```json
@@ -108,7 +120,6 @@ daemon 日志默认使用独立的控制台输出和文件输出：
       "format": "pretty"
     },
     "file": {
-      "level": "trace",
       "path": "daemon.log",
       "rotate": {
         "maxSize": "10m",
@@ -119,7 +130,7 @@ daemon 日志默认使用独立的控制台输出和文件输出：
 }
 ```
 
-旧版字段 `log.level` 和 `log.format` 仍然受支持，并映射到新的输出目标设置。
+当 `log.console` 没有设置它们时，使用 `log.level` 和 `log.format`。
 
 ## 密码验证 {#password-authentication}
 
@@ -200,14 +211,11 @@ URI 中的 `password=` 总是优先于环境变量，因此你可以全局设置
 - `PASEO_LISTEN`，覆盖 `daemon.listen`
 - `PASEO_RELAY_ENABLED`，为本次 daemon 启动启用或关闭出站中继
 - `PASEO_HOSTNAMES`，覆盖或扩展 `daemon.hostnames`
-- `PASEO_ALLOWED_HOSTS`，`PASEO_HOSTNAMES` 的已弃用别名
 - `PASEO_TRUSTED_PROXIES`，为 `X-Forwarded-*` 请求头配置受信任的反向代理范围
-- `PASEO_LOG_CONSOLE_LEVEL`，覆盖 `log.console.level`
-- `PASEO_LOG_FILE_LEVEL`，覆盖 `log.file.level`
-- `PASEO_LOG_FILE_PATH`，覆盖 `log.file.path`
+- `PASEO_LOG_LEVEL`、`PASEO_LOG_FORMAT`，覆盖 `log.level` 和 `log.format`
+- `PASEO_LOG_CONSOLE_LEVEL`、`PASEO_LOG_CONSOLE_FORMAT`，覆盖 `log.console.level` 和 `log.console.format`
 - `PASEO_LOG_FILE_ROTATE_SIZE`，覆盖 `log.file.rotate.maxSize`
 - `PASEO_LOG_FILE_ROTATE_COUNT`，覆盖 `log.file.rotate.maxFiles`
-- `PASEO_LOG`、`PASEO_LOG_FORMAT`，旧版日志覆盖项（仍受支持）
 - 外部 Agent CLI 会继承 `OPENAI_API_KEY` 等 Provider 凭据；请按照对应 Provider 的文档配置。
 
 ## Schema {#schema}

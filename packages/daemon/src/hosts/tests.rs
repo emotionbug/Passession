@@ -68,6 +68,49 @@ async fn registration_deduplicates_intent_and_preserves_ownership() {
     assert_eq!(saved, json!([]));
 }
 #[tokio::test]
+async fn invalid_saved_connection_does_not_block_other_registrations() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let app = AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    app.config
+        .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+        .await
+        .unwrap();
+    let row = |id: &str, connection: &str, enabled: bool| {
+        json!({"registrationId":id,"connection":connection,"serverId":null,"label":null,
+            "metadata":{},"source":{"id":"owner","key":id},"enabled":enabled,
+            "status":"disabled","targetDescription":"saved","lastOnlineAt":null,
+            "nextRetryAt":null,"error":null})
+    };
+    tokio::fs::write(
+        home.join("hosts.json"),
+        serde_json::to_vec(&[
+            row("broken", "127.0.0.1:0", true),
+            row("healthy", "127.0.0.1:6767", false),
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    app.transport.prepare().await.unwrap();
+    let service = &app.transport.hosts;
+    let mut changes = service.inner.changes.subscribe();
+    app.transport.start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let directory = service.list().await.unwrap();
+    assert_eq!(directory["hosts"][0]["status"], "error");
+    assert_eq!(directory["hosts"][0]["error"]["code"], "invalid_connection");
+    assert_eq!(directory["hosts"][1]["registrationId"], "healthy");
+    assert_eq!(directory["hosts"][1]["status"], "disabled");
+    app.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failed_persistence_does_not_publish_registration() {
     let directory = tempfile::tempdir().unwrap();
     tokio::fs::create_dir(directory.path().join("hosts.json"))

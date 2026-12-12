@@ -72,8 +72,6 @@ fn native_error(context: &str, error: windows::core::Error) -> PlatformError {
 }
 
 pub(crate) fn prepare_process() -> anyhow::Result<()> {
-    // Toasts attribute to this AUMID, which the installer registers.
-    unsafe { SetCurrentProcessExplicitAppUserModelID(&hstring(AUMID))? };
     Ok(())
 }
 
@@ -427,6 +425,9 @@ fn set_registry_string(
 /// `Activate`; the route waits for the first window).
 pub(crate) fn init_notifications(_shared: &Arc<Shared>) -> Result<(), PlatformError> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    // Toasts attribute to this AUMID, which the installer registers.
+    unsafe { SetCurrentProcessExplicitAppUserModelID(&hstring(AUMID)) }
+        .map_err(|error| native_error("Could not set the notification app identity", error))?;
     let backup =
         format!("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications\\Backup\\{AUMID}");
     set_registry_string(HKEY_CURRENT_USER, &backup, Some("appType"), "app:desktop")?;

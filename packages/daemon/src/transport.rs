@@ -274,7 +274,10 @@ impl TransportService {
         }
         self.hosts.initialize().await?;
         self.hub.initialize().await?;
-        self.relay.initialize().await?;
+        if let Err(error) = self.relay.initialize().await {
+            tracing::warn!(%error, "Relay startup failed; direct access remains available");
+            self.config.write().unwrap()["relayEnabled"] = Value::Bool(false);
+        }
         let listener = self
             .listener
             .lock()
@@ -1108,17 +1111,23 @@ impl TransportService {
             {
                 continue;
             }
-            let eligible = if source.is_modern() {
-                true
-            } else if event == "agent_attention_required" {
-                crate::agent::legacy_attention_eligible(&agents, &source, snapshot).await?
+            if source.is_modern() {
+                selected.push(source);
+                continue;
+            }
+            let eligible = if event == "agent_attention_required" {
+                crate::agent::legacy_attention_eligible(&agents, &source, snapshot).await
             } else {
                 terminals
                     .legacy_attention_eligible(&source, snapshot)
-                    .await?
+                    .await
             };
-            if eligible {
-                selected.push(source);
+            match eligible {
+                Ok(true) => selected.push(source),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    %error, source_id = source.source_id(), event, "Legacy attention eligibility check failed"
+                ),
             }
         }
         Ok(selected)
@@ -1281,7 +1290,7 @@ impl TransportService {
                     listen["port"].as_u64()?
                 ))
             }
-            Some("unix") | Some("pipe") => listen["path"].as_str().map(str::to_owned),
+            Some("socket") | Some("pipe") => listen["path"].as_str().map(str::to_owned),
             _ => None,
         }
     }

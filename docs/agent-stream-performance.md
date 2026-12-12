@@ -35,7 +35,7 @@ delivery preserves the complete frame rather than truncating or dropping it.
 
 OMP requests `set_event_filter` with `events: null` and `messageUpdates: "delta"`
 on initial open and runtime restart. Only an echoed `"delta"` enables that
-capability; older OMP without the acknowledgement retains full snapshots. Invalid
+capability; without the acknowledgement, Passession uses full snapshots. Invalid
 acknowledgements and transport failures remain errors. Pi is unchanged.
 
 OMP reconstruction tracks RPC message IDs and content-block indices independently,

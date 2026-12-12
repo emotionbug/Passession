@@ -360,7 +360,14 @@ impl Session {
         published
     }
     pub(super) async fn read_usage(&self) -> Result<Value> {
-        super::validate_usage(self.host.request("usage/read", json!({})).await?)
+        let result = self.host
+            .request_with_timeout("usage/read", json!({}), Duration::from_secs(10))
+            .await
+            .and_then(super::validate_usage);
+        if result.is_err() {
+            tracing::warn!(provider = %self.provider, session_id = %self.native, "Muse session usage observation failed");
+        }
+        result
     }
     async fn publish(&self, events: Vec<Value>, live: bool) -> Result<()> {
         for mut event in events {

@@ -424,17 +424,14 @@ impl CatalogService {
                 .collect::<Vec<_>>();
             futures_util::future::join_all(pending.into_iter().map(completed)).await;
         }
-        let cache = self.inner.cache.lock().unwrap();
-        if let Some(target) = cache.targets.get(&cwd) {
-            for id in selected.iter().filter(|id| {
-                cache
-                    .providers
-                    .get(*id)
-                    .is_some_and(|state| state.entry.manual_catalog())
-            }) {
-                let Some(binding) = target.bindings.get(id) else {
-                    continue;
-                };
+        // A bulk refresh reports failures through each provider's snapshot row.
+        // Retain the direct RPC error for an explicit, single manual refresh.
+        if let Some([id]) = providers {
+            let cache = self.inner.cache.lock().unwrap();
+            if cache.providers.get(id).is_some_and(|state| state.entry.manual_catalog())
+                && let Some(target) = cache.targets.get(&cwd)
+                && let Some(binding) = target.bindings.get(id)
+            {
                 let record = binding
                     .failure
                     .as_ref()

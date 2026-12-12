@@ -250,12 +250,18 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
   log: {
     level, format,
     console: { level, format },
-    file: { level, path, rotate: { maxSize, maxFiles } }
+    file: { path, rotate: { maxSize, maxFiles } }
   }
 }
 ```
 
 All fields are optional with sensible defaults.
+
+Writes validate the whole document. A read leaves out what this build cannot use and reports it,
+so one stale or mistyped setting does not stop the daemon; settings that decide who can reach the
+daemon or what it loads fail the read instead. `schema::recover_persisted` owns both lists, and
+[Configuration](../public-docs/configuration.md#settings-the-daemon-cannot-use) describes what the
+user sees. A save that replaces a file read this way first copies it to `config.json.invalid`.
 
 Managed plugins appear as directory sources in `config.json`; it owns the active path and enabled
 state. `plugins/sources.json` is written atomically and stores only managed kind and the Git acquisition
@@ -308,7 +314,6 @@ Each entry may include a Paseo-tool policy:
 Absent `paseoTools`, or absent fields within it, means Paseo tools are enabled and all tools are
 allowed. `enabled: false` disables the provider's Paseo catalog; `disabledTools` lists exact tool
 IDs to omit. The policy covers the core and browser catalog, not the voice-only `speak` tool.
-Browser tools also require `daemon.browserTools.enabled` and a connected browser host.
 This policy controls the catalog presented to an agent. It is not an authorization boundary for
 agents that can access the host through a shell.
 
@@ -343,15 +348,13 @@ requests.
 
 Environment variables override `config.json`:
 
-| Environment variable                 | Setting                  |
-| ------------------------------------ | ------------------------ |
-| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond`  |
-| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency`  |
-| `PASEO_GIT_CONCURRENCY`              | Legacy concurrency alias |
+| Environment variable                 | Setting                 |
+| ------------------------------------ | ----------------------- |
+| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond` |
+| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency` |
 
-`PASEO_GIT_MAX_PROCESS_CONCURRENCY` wins when it and the legacy alias are both set. Run `paseo reload`
-after changing `config.json`. Environment changes require a daemon restart; the launch environment
-remains authoritative during reload.
+Run `paseo reload` after changing `config.json`. Environment changes require a daemon restart; the
+launch environment remains authoritative during reload.
 
 ---
 

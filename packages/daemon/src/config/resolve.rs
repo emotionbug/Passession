@@ -6,42 +6,6 @@ use serde_json::{Map, Value, json};
 
 const RELAY_ENDPOINT: &str = "relay.paseo.sh:443";
 const APP_BASE_URL: &str = "https://app.paseo.sh";
-const CONFIG_ENV: &[&str] = &[
-    "MCP_DEBUG",
-    "PASEO_ALLOWED_HOSTS",
-    "PASEO_APP_BASE_URL",
-    "PASEO_CORS_ORIGINS",
-    "PASEO_GIT_CONCURRENCY",
-    "PASEO_GIT_MAX_PROCESSES_PER_SECOND",
-    "PASEO_GIT_MAX_PROCESS_CONCURRENCY",
-    "PASEO_HOSTNAMES",
-    "PASEO_LISTEN",
-    "PASEO_LOG",
-    "PASEO_LOG_CONSOLE_FORMAT",
-    "PASEO_LOG_CONSOLE_LEVEL",
-    "PASEO_LOG_FILE_LEVEL",
-    "PASEO_LOG_FILE_PATH",
-    "PASEO_LOG_FILE_ROTATE_COUNT",
-    "PASEO_LOG_FILE_ROTATE_SIZE",
-    "PASEO_LOG_FORMAT",
-    "PASEO_LOG_LEVEL",
-    "PASEO_LOG_ROTATE_COUNT",
-    "PASEO_LOG_ROTATE_SIZE",
-    "PASEO_PASSWORD",
-    "PASEO_PLUGIN_REGISTRY",
-    "PASEO_RELAY_ENABLED",
-    "PASEO_RELAY_ENDPOINT",
-    "PASEO_RELAY_PUBLIC_ENDPOINT",
-    "PASEO_RELAY_PUBLIC_USE_TLS",
-    "PASEO_RELAY_USE_TLS",
-    "PASEO_SERVICE_PROXY_ENABLED",
-    "PASEO_SERVICE_PROXY_LISTEN",
-    "PASEO_SERVICE_PROXY_PUBLIC_BASE_URL",
-    "PASEO_TRUSTED_PROXIES",
-    "PASEO_WEB_ENABLED",
-    "PORT",
-    "PASEO_NODE_ENV",
-];
 
 fn ev<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key).map(String::as_str)
@@ -257,7 +221,6 @@ pub fn resolve_with_options(
         "maxProcessesPerSecond": positive(ev(env, "PASEO_GIT_MAX_PROCESSES_PER_SECOND"))
             .unwrap_or_else(|| defaulted(persisted, "/daemon/git/maxProcessesPerSecond", json!(64))),
         "maxProcessConcurrency": positive(ev(env, "PASEO_GIT_MAX_PROCESS_CONCURRENCY"))
-            .or_else(|| positive(ev(env, "PASEO_GIT_CONCURRENCY")))
             .unwrap_or_else(|| defaulted(persisted, "/daemon/git/maxProcessConcurrency", json!(8))),
     });
     let mut controlled: BTreeSet<String> = override_paths_for(env).into_iter().collect();
@@ -281,7 +244,6 @@ pub fn resolve_with_options(
     let mut resolved = json!({
         "listen": present(cli, "/listen").cloned().unwrap_or_else(|| json!(daemon_listen(persisted, ev(env, "PASEO_LISTEN"), ev(env, "PORT")))),
         "tray": cli["tray"].as_bool().or_else(|| persisted.pointer("/daemon/tray").and_then(Value::as_bool)).unwrap_or(true),
-        "paseoHome": home,
         "corsAllowedOrigins": cors(persisted, env),
         "hostnames": hostnames(persisted, env, cli),
         "trustedProxies": trusted_proxies(env).unwrap_or_else(|| defaulted(persisted, "/daemon/trustedProxies", json!(["loopback"]))),
@@ -289,16 +251,10 @@ pub fn resolve_with_options(
         "mcpInjectIntoAgents": present(cli, "/mcpInjectIntoAgents").cloned().unwrap_or_else(|| defaulted(persisted, "/daemon/mcp/injectIntoAgents", json!(false))),
         "webEnabled": boolean(ev(env, "PASEO_WEB_ENABLED")).map(Value::Bool).unwrap_or_else(|| defaulted(persisted, "/daemon/web/enabled", json!(false))),
         "git": git,
-        "autoArchiveAfterMerge": defaulted(persisted, "/daemon/autoArchiveAfterMerge", json!(false)),
         "enableTerminalAgentHooks": defaulted(persisted, "/daemon/enableTerminalAgentHooks", json!(false)),
         "appendSystemPrompt": defaulted(persisted, "/daemon/appendSystemPrompt", json!("")),
         "pluginsEnabled": defaulted(persisted, "/pluginsEnabled", json!(true)),
         "idleRuntimeTimeoutMs": defaulted(persisted, "/agents/idleRuntimeTimeoutMs", json!(3_600_000)),
-        "mcpDebug": ev(env, "MCP_DEBUG") == Some("1"),
-        "isDev": ev(env, "PASEO_NODE_ENV") == Some("development"),
-        "agentStoragePath": home.join("agents"),
-        "staticDir": "public",
-        "agentClients": {},
         "relayEnabled": relay_enabled.map(Value::Bool).unwrap_or_else(|| defaulted(persisted, "/daemon/relay/enabled", json!(fallback))),
         "relayEnabledMutable": relay_enabled.is_none(),
         "relayRequireProtectedSecurity": defaulted(persisted, "/daemon/relay/requireProtectedSecurity", json!(false)),
@@ -309,7 +265,6 @@ pub fn resolve_with_options(
         "serviceProxy": service_proxy,
         "appBaseUrl": pick(env, "PASEO_APP_BASE_URL", persisted, "/app/baseUrl", json!(APP_BASE_URL)),
         "configReload": {
-            "env": env.iter().filter(|(key, _)| CONFIG_ENV.contains(&key.as_str())).collect::<BTreeMap<_, _>>(),
             "overrideControlledPaths": controlled.into_iter().collect::<Vec<_>>(),
             "relayEnabledFallback": fallback,
             "startupPersisted": persisted,
@@ -423,7 +378,7 @@ fn cors(persisted: &Value, env: &BTreeMap<String, String>) -> Value {
 }
 fn hostnames(persisted: &Value, env: &BTreeMap<String, String>, cli: &Value) -> Value {
     let configured = persisted.pointer("/daemon/hostnames");
-    let from_env = ev(env, "PASEO_HOSTNAMES").or_else(|| ev(env, "PASEO_ALLOWED_HOSTS"));
+    let from_env = ev(env, "PASEO_HOSTNAMES");
     if configured.and_then(Value::as_bool) == Some(true)
         || from_env.is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
         || cli.get("hostnames").and_then(Value::as_bool) == Some(true)
@@ -481,35 +436,17 @@ fn set_path(target: &mut Value, path: &[&str], value: Value) {
 }
 fn log_overrides(env: &BTreeMap<String, String>) -> Vec<(Vec<&'static str>, Value)> {
     let mut result = Vec::new();
+    // The log file belongs to the supervisor, which reads `log.file` from the stored
+    // configuration and `PASEO_LOG_FILE_ROTATE_SIZE`/`PASEO_LOG_FILE_ROTATE_COUNT` itself.
     for (key, path, format) in [
         ("PASEO_LOG_LEVEL", vec!["level"], false),
         ("PASEO_LOG_FORMAT", vec!["format"], true),
         ("PASEO_LOG_CONSOLE_LEVEL", vec!["console", "level"], false),
         ("PASEO_LOG_CONSOLE_FORMAT", vec!["console", "format"], true),
-        ("PASEO_LOG_FILE_LEVEL", vec!["file", "level"], false),
     ] {
-        let raw = ev(env, key).or_else(|| {
-            (key == "PASEO_LOG_LEVEL")
-                .then(|| ev(env, "PASEO_LOG"))
-                .flatten()
-        });
-        if let Some(value) = log_enum(raw, format) {
+        if let Some(value) = log_enum(ev(env, key), format) {
             result.push((path, value));
         }
-    }
-    for (key, path) in [
-        ("PASEO_LOG_FILE_PATH", vec!["file", "path"]),
-        (
-            "PASEO_LOG_FILE_ROTATE_SIZE",
-            vec!["file", "rotate", "maxSize"],
-        ),
-    ] {
-        if let Some(value) = nonempty(ev(env, key)) {
-            result.push((path, json!(value)));
-        }
-    }
-    if let Some(value) = positive(ev(env, "PASEO_LOG_FILE_ROTATE_COUNT")) {
-        result.push((vec!["file", "rotate", "maxFiles"], value));
     }
     result
 }
@@ -536,13 +473,8 @@ fn override_paths_for(env: &BTreeMap<String, String>) -> Vec<String> {
         positive(ev(env, "PASEO_GIT_MAX_PROCESSES_PER_SECOND")).is_some(),
         "daemon.git.maxProcessesPerSecond",
     );
-    // Source ownership chooses the legacy variable only when the new variable is absent.
     add(
-        positive(
-            ev(env, "PASEO_GIT_MAX_PROCESS_CONCURRENCY")
-                .or_else(|| ev(env, "PASEO_GIT_CONCURRENCY")),
-        )
-        .is_some(),
+        positive(ev(env, "PASEO_GIT_MAX_PROCESS_CONCURRENCY")).is_some(),
         "daemon.git.maxProcessConcurrency",
     );
     add(
@@ -584,7 +516,6 @@ pub fn mutable(resolved: &Value) -> Value {
         "app":{"baseUrl":defaulted(resolved,"/appBaseUrl",json!(APP_BASE_URL))},
         "providers":defaulted(resolved,"/providerOverrides",json!({})),
         "metadataGeneration":{"providers":defaulted(resolved,"/metadataGeneration/providers",json!([]))},
-        "autoArchiveAfterMerge":defaulted(resolved,"/autoArchiveAfterMerge",json!(false)),
         "idleRuntimeTimeoutMs":defaulted(resolved,"/idleRuntimeTimeoutMs",json!(3_600_000)),
         "enableTerminalAgentHooks":defaulted(resolved,"/enableTerminalAgentHooks",json!(false)),
         "appendSystemPrompt":defaulted(resolved,"/appendSystemPrompt",json!("")),
@@ -643,7 +574,6 @@ pub fn apply_mutable(resolved: &Value, mutable: &Value) -> Value {
         ("providerOverrides", "/providers"),
         ("metadataGeneration", "/metadataGeneration"),
         ("idleRuntimeTimeoutMs", "/idleRuntimeTimeoutMs"),
-        ("autoArchiveAfterMerge", "/autoArchiveAfterMerge"),
         ("enableTerminalAgentHooks", "/enableTerminalAgentHooks"),
         ("appendSystemPrompt", "/appendSystemPrompt"),
         ("pluginsEnabled", "/pluginsEnabled"),

@@ -1,4 +1,4 @@
-use super::{Inner, Session, Transport, catalog, launch};
+use super::{Inner, Session, Transport, catalog, history::ForkJournal, launch, thinking_selector};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -43,7 +43,11 @@ pub(in crate::providers::pi_omp) const COMMANDS: &[(&str, &str, &str)] = &[
         "Cycle through the model's native OMP thinking levels",
         "",
     ),
-    ("handoff", "Hand off with an OMP summary", "[instructions]"),
+    (
+        "handoff",
+        "Hand off with an OMP summary, or save a brief without a model call",
+        "[--local | instructions]",
+    ),
     (
         "clear",
         "Clear the conversation context in place, keeping the session",
@@ -69,6 +73,9 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
         "resume" | "new" | "delete" | "branch" | "rewind" | "tree" => Some(
             "This OMP command can replace the conversation behind this agent. Open or import another Passession agent instead.",
         ),
+        "move" | "cd" | "wt" | "worktree" => Some(
+            "This OMP command would move the session outside this agent's working directory. Open a Passession agent in the target folder or worktree instead.",
+        ),
         "kiro-login" => Some(
             "Sign in privately in Settings → Providers on a direct owner connection, or use /kiro-login in standalone OMP. Shared sessions cannot handle device codes.",
         ),
@@ -88,7 +95,16 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
     }
 }
 
+/// OMP 19.5 `/handoff --local` writes a brief from the transcript without a model call or a
+/// compaction. OMP runs it as an ordinary prompt; the handoff request has no such option.
+pub(super) fn local_handoff(name: &str, args: &str) -> bool {
+    name.eq_ignore_ascii_case("handoff") && args == "--local"
+}
+
 pub(super) fn is_control(name: &str, args: &str) -> bool {
+    if local_handoff(name, args) {
+        return false;
+    }
     identity_block(name, args).is_some()
         || COMMANDS.iter().any(|(command, _, _)| *command == name)
         || name == "todo"
@@ -289,7 +305,7 @@ impl Inner {
         Ok(native)
     }
 
-    async fn publish_control_state(&self, native: &Value) -> Result<()> {
+    pub(super) async fn publish_control_state(&self, native: &Value) -> Result<()> {
         if self.require_idle(native, "refreshing accounts").is_ok() {
             let discover = self.state.lock().unwrap().commands.is_none();
             if discover {
@@ -311,8 +327,8 @@ impl Inner {
                 state.config["model"] = json!(model);
                 event["model"] = state.config["model"].clone();
             }
-            if state.config["thinkingOptionId"] != state.native["thinkingLevel"] {
-                state.config["thinkingOptionId"] = state.native["thinkingLevel"].clone();
+            if state.config["thinkingOptionId"] != *thinking_selector(&state.native) {
+                state.config["thinkingOptionId"] = thinking_selector(&state.native).clone();
                 event["thinkingOptionId"] = state.config["thinkingOptionId"].clone();
             }
             event
@@ -655,11 +671,8 @@ impl Session {
                 let rpc = if name == "next-model" {
                     "cycle_model"
                 } else {
-                    let result = runtime
-                        .request(json!({"type":"get_available_thinking_levels"}))
-                        .await?;
                     ensure!(
-                        rows(&result, "levels")?.len() > 1,
+                        native["thinkingLevels"].as_array().is_none_or(|levels| levels.len() > 1),
                         "The current OMP model has no alternate thinking levels"
                     );
                     "cycle_thinking_level"
@@ -679,7 +692,7 @@ impl Session {
                 } else {
                     format!(
                         "OMP thinking level: {}.",
-                        state["thinkingLevel"]
+                        thinking_selector(&state)
                             .as_str()
                             .context("OMP did not report the new thinking level")?
                     )
@@ -701,36 +714,28 @@ impl Session {
 
     /// OMP's `/clear`: the model's context starts empty while the session, its settings and
     /// its transcript stay, so the conversation shown here keeps its rows above a marker.
-    /// The request exists since OMP 19.3 (`clear_context`).
     async fn native_clear(&self) -> Result<()> {
         let _gate = self.inner.lock_operation().await?;
         let native = self.inner.refresh().await?;
         self.inner.require_idle(&native, "clearing the context")?;
-        if let Err(error) = self
-            .inner
+        self.inner
             .runtime()?
             .request(json!({"type":"clear_context"}))
             .await
-        {
-            if error.to_string().contains("Unknown command") {
-                bail!(
-                    "This OMP cannot clear its context from Passession. Update OMP to 19.3 or later."
-                );
-            }
-            bail!("Failed to clear the OMP context: {error}");
-        }
+            .context("Failed to clear the OMP context")?;
         self.inner.emit(json!({"type":"timeline","provider":self.inner.spec.id,"item":{"type":"compaction","status":"completed","trigger":"clear"}})).await?;
         let after = self
             .inner
             .refresh()
             .await
             .context("OMP cleared its context, but the session state could not be read")?;
-        self.inner.publish_control_state(&after).await
+        self.inner.publish_control_state(&after).await?;
+        self.inner.poll_usage(None).await;
+        Ok(())
     }
 
     async fn native_handoff(&self, runtime: &Transport, instructions: &str) -> Result<()> {
         let _gate = self.inner.lock_operation().await?;
-        let before = self.inner.refresh().await?;
         self.inner.state.lock().unwrap().live = true;
         let seen = self.inner.compaction_end_count();
         let mut command = json!({"type":"handoff"});
@@ -738,31 +743,17 @@ impl Session {
             command["customInstructions"] = json!(instructions);
         }
         let result = runtime.request_with_timeout(command, None).await;
-        // 18.22.1 may adopt a new native transcript; 19 hands off by compacting in
-        // place and reports it as a manual compaction. get_state, not savedPath,
-        // describes the current live owner.
         let after = self.inner.refresh().await;
-        if let Ok(after) = &after
-            && (after["sessionId"] != before["sessionId"]
-                || after["sessionFile"] != before["sessionFile"])
-        {
-            {
-                let mut state = self.inner.state.lock().unwrap();
-                state.branch = None;
-                state.account = None;
-                state.shown_queue = None;
-                state.update_features();
-            }
-            self.inner.emit(json!({"type":"thread_started","provider":self.inner.spec.id,"sessionId":after["sessionId"]})).await?;
-        }
         if let Err(error) = result {
             // A compacting handoff already showed its outcome with OMP's reason.
             if !self.inner.native_compaction_settled(seen).await {
                 bail!("Failed to hand off the OMP conversation: {error}");
             }
         }
-        let after = after.context("OMP handed off, but the new session state could not be read")?;
-        self.inner.publish_control_state(&after).await
+        let after = after.context("OMP handed off, but the session state could not be read")?;
+        self.inner.publish_control_state(&after).await?;
+        self.inner.poll_usage(None).await;
+        Ok(())
     }
 
     async fn edit_todo(&self, runtime: &Transport, args: &str) -> Result<String> {
@@ -857,13 +848,15 @@ impl Session {
         let original_name = original
             .to_str()
             .context("Invalid OMP source transcript path")?;
+        let stage = tempfile::Builder::new()
+            .prefix(".passession-fork-")
+            .tempdir_in(original.parent().context("Invalid OMP session directory")?)?;
         let (fork, mut events) = Transport::spawn(
             launch::command(
                 &self.inner.spec,
                 &config,
                 &self.inner.context,
-                Some(original_name),
-                None,
+                Some(launch::Source::Fork(original_name, stage.path())),
                 None,
             )?,
             launch::timeout(&self.inner.spec, &config),
@@ -874,24 +867,32 @@ impl Session {
         let result = async {
             fork.negotiate(launch::ready_timeout(&self.inner.spec, &config)).await?;
             let initial = fork.request(json!({"type":"get_state"})).await?;
-            ensure!(initial["sessionId"] == source_id && initial["sessionFile"] == original_name, "The fork worker did not open the source conversation");
-            ensure!(initial["messageCount"] == source["messageCount"],
-                "The OMP session file does not match the live transcript yet; the source was not forked");
-            let mut command = json!({"type":"fork"});
-            if let Some(entry) = entry {
-                command["entryId"] = json!(entry);
-            }
-            let response = fork.request(command).await?;
-            ensure!(response["cancelled"] == false, "OMP did not complete the native fork");
-            let forked = fork.request(json!({"type":"get_state"})).await?;
-            let file = forked["sessionFile"].as_str().map(Path::new).filter(|path| path.is_absolute() && *path != original)
-                .context("OMP did not return a distinct native fork file")?;
-            ensure!(forked["sessionId"].is_string() && forked["sessionId"] != source_id, "OMP did not create a new session id for the fork");
-            Ok::<_, anyhow::Error>(file.to_path_buf())
-        }.await;
+            let snapshot = ForkJournal::from_state(&initial, stage.path())?;
+            ensure!(snapshot.id != source_id, "OMP reused the source session id");
+            ensure!(
+                initial["messageCount"] == source["messageCount"],
+                "The OMP session file does not match the live transcript yet; the source was not forked"
+            );
+            let cut = if let Some(entry) = entry {
+                let response = fork.request(json!({"type":"fork","entryId":entry})).await?;
+                ensure!(response["cancelled"] == false, "OMP did not complete the native fork");
+                let state = fork.request(json!({"type":"get_state"})).await?;
+                let cut = ForkJournal::from_state(&state, stage.path())?;
+                ensure!(
+                    cut.id != source_id && cut.id != snapshot.id && cut.path != snapshot.path,
+                    "OMP did not create a separate entry fork"
+                );
+                Some(cut)
+            } else {
+                None
+            };
+            fork.finish_omp().await?;
+            Ok::<_, anyhow::Error>((snapshot, cut))
+        }
+        .await;
         let close = fork.close().await;
         drain.abort();
-        let file = result?;
+        let (snapshot, cut) = result?;
         close?;
         let still_original = self.inner.refresh().await?;
         ensure!(
@@ -903,12 +904,7 @@ impl Session {
                     == Some(&revision),
             "The OMP source transcript changed while forking; the fork was not imported"
         );
-        ensure!(
-            tokio::fs::metadata(&file)
-                .await
-                .is_ok_and(|meta| meta.is_file() && meta.len() > 0),
-            "OMP did not persist the native fork file"
-        );
+        let file = snapshot.publish(original, source_id, cut.as_ref()).await?;
         self.inner
             .emit(json!({"type":"omp_fork_ready","provider":self.inner.spec.id,"sessionFile":file}))
             .await
@@ -917,6 +913,33 @@ impl Session {
 
 fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
+}
+
+/// OMP restores unread input to the terminal editor on Escape. A remote
+/// session may have many composers: never insert a draft or resend on its own.
+pub(super) fn withdrawn_messages(queue: &Value) -> Option<String> {
+    use std::fmt::Write;
+    let mut message = String::new();
+    let mut images = queue["imagesDropped"] == true;
+    for key in ["steering", "followUp"] {
+        for entry in queue[key].as_array().into_iter().flatten() {
+            images |= entry["images"].as_array().is_some_and(|images| !images.is_empty());
+            if let Some(text) = entry["text"].as_str().filter(|s| !s.is_empty()) {
+                if text.starts_with("<paseo-system") {
+                    message.push_str("\n• A queued session message was withdrawn.");
+                } else {
+                    let _ = write!(message, "\n• {text}");
+                }
+            }
+        }
+    }
+    if images {
+        message.push_str("\nReattach any images when resending.");
+    }
+    if queue["truncated"] == true {
+        message.push_str("\nOMP could not return all of the withdrawn messages.");
+    }
+    (!message.is_empty()).then(|| format!("Stopped before OMP read these queued messages. Resend any you still want to use:{message}"))
 }
 
 async fn queue_command(inner: &Inner, runtime: &Transport, words: &[&str]) -> Result<String> {
@@ -995,11 +1018,7 @@ async fn queue_command(inner: &Inner, runtime: &Transport, words: &[&str]) -> Re
             index >= claimed,
             "OMP is already delivering that steering entry"
         );
-        (
-            "steering",
-            &steering[claimed.min(steering.len())..],
-            &steering[index],
-        )
+        ("steering", steering, &steering[index])
     } else {
         let selected = follow
             .get(index - steering.len())
@@ -1034,6 +1053,11 @@ async fn queue_command(inner: &Inner, runtime: &Transport, words: &[&str]) -> Re
         result[key] == true,
         "That OMP queue entry is no longer editable; run /queue again"
     );
+    if *action == "remove" && queue == "steering" {
+        inner.state.lock().unwrap().mapper.remove_omp_steer(
+            selected.as_str().context("Invalid OMP queue entry")?,
+        );
+    }
     Ok(format!("OMP queue entry {n} {key}."))
 }
 

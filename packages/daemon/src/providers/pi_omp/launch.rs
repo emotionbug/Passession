@@ -112,48 +112,17 @@ pub(super) fn strip_omp_session_id(args: &mut Vec<String>) {
     });
 }
 
-/// `--version` for the command behind `launch`, with the configured command's own arguments.
-pub(super) fn version_command(spec: &ProviderSpec, launch: &CommandSpec) -> CommandSpec {
-    let mut args: Vec<String> = command_prefix(spec, &launch.env)
-        .into_iter()
-        .skip(1)
-        .collect();
-    args.push("--version".into());
-    CommandSpec {
-        program: launch.program.clone(),
-        args,
-        cwd: launch.cwd.clone(),
-        env: launch.env.clone(),
-        clear_env: launch.clear_env,
-    }
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Resume(&'a str, Option<&'a str>),
+    Fork(&'a str, &'a Path),
 }
 
-/// The release a `--version` command reports (OMP prints `19.3.0`). `None` when it does not
-/// answer with one within five seconds; a caller then assumes nothing about the release.
-pub(super) async fn runtime_version(
-    command: CommandSpec,
-    cancel: tokio_util::sync::CancellationToken,
-) -> Option<semver::Version> {
-    let output = paseo_client::process::run(command, 64 * 1024, Duration::from_secs(5), cancel)
-        .await
-        .ok()?;
-    if output.status != 0 {
-        return None;
-    }
-    // The first whitespace-separated word that is a version: `19.3.0`, `omp/19.3.0`.
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .find_map(|word| {
-            semver::Version::parse(word.rsplit('/').next()?.trim_start_matches('v')).ok()
-        })
-}
-
-pub fn command(
+pub(super) fn command(
     spec: &ProviderSpec,
     config: &Value,
     context: &LaunchContext,
-    session: Option<&str>,
-    resume_model: Option<&str>,
+    session: Option<Source<'_>>,
     assets: Option<&Assets>,
 ) -> Result<CommandSpec> {
     validate_options(
@@ -168,7 +137,7 @@ pub fn command(
     {
         strip_omp_session_id(&mut argv);
     }
-    if resume_model.is_some()
+    if matches!(session, Some(Source::Resume(_, Some(_))))
         && argv.iter().any(|arg| {
             matches!(
                 arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
@@ -206,10 +175,10 @@ pub fn command(
     }
     // A saved config model is not consent to override the native session's model.
     // Only a model explicitly selected for this resume may bypass OMP's restore.
-    let model = if session.is_some() {
-        resume_model
-    } else {
-        config["model"].as_str().filter(|model| !model.is_empty())
+    let model = match session {
+        Some(Source::Resume(_, model)) => model,
+        Some(Source::Fork(..)) => None,
+        None => config["model"].as_str().filter(|model| !model.is_empty()),
     };
     if let Some(model) = model {
         argv.extend(["--model".into(), model.into()]);
@@ -222,8 +191,22 @@ pub fn command(
     }
     if config["internal"] == true || config["persistSession"] == false {
         argv.push("--no-session".into());
-    } else if let Some(path) = session {
-        argv.extend(["--session".into(), path.into()]);
+    } else if let Some(source) = session {
+        match source {
+            Source::Resume(path, _) => argv.extend(["--session".into(), path.into()]),
+            Source::Fork(path, directory) => {
+                let cwd = config["cwd"].as_str().context("Provider session requires cwd")?;
+                argv.extend(super::history::fork_profile_flag(
+                    &spec.command, path, &env, Path::new(cwd), &context.home,
+                ));
+                argv.extend([
+                    "--fork".into(),
+                    path.into(),
+                    "--session-dir".into(),
+                    directory.to_str().context("Invalid OMP fork directory")?.into(),
+                ]);
+            }
+        }
     }
     if omp {
         let prompt = system_prompt(config);
@@ -492,7 +475,7 @@ async fn extension_commands(
     probes: &CommandProbes,
 ) -> Result<Arc<[Value]>> {
     let probe_config = json!({"cwd":config["cwd"],"providerOptions":config["providerOptions"]});
-    let launch = command(spec, &probe_config, context, None, None, None)?;
+    let launch = command(spec, &probe_config, context, None, None)?;
     let key = probe_key(&launch).await;
     probes
         .get_or_load(key, &context.cancel, || async move {
@@ -646,7 +629,7 @@ pub fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProviderSpec, command, probe_key, validate_options};
+    use super::{ProviderSpec, Source, command, probe_key, validate_options};
     use paseo_client::process::CommandSpec;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::Path};
@@ -730,8 +713,10 @@ mod tests {
         let config = json!({"cwd":".","model":"known/stale","modeId":"ask"});
         let path = "path with spaces/original.jsonl";
         let model = "native/router/model:free";
-        let implicit = command(&spec, &config, &context, Some(path), None, None).unwrap();
-        let chosen = command(&spec, &config, &context, Some(path), Some(model), None).unwrap();
+        let resume = Some(Source::Resume(path, None));
+        let recovery = Some(Source::Resume(path, Some(model)));
+        let implicit = command(&spec, &config, &context, resume, None).unwrap();
+        let chosen = command(&spec, &config, &context, recovery, None).unwrap();
 
         assert!(!implicit.args.iter().any(|arg| arg == "--model"));
         assert_eq!(
@@ -750,12 +735,29 @@ mod tests {
         );
         for flag in ["--fork=another.jsonl", "--no-session"] {
             spec.command.push(flag.into());
-            assert!(command(&spec, &config, &context, Some(path), Some(model), None).is_err());
+            assert!(command(&spec, &config, &context, recovery, None).is_err());
             spec.command.pop();
         }
 
+        let mut fork_context = context.clone();
+        let home = std::env::temp_dir();
+        fork_context.env.insert(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+            home.to_str().unwrap().into(),
+        );
+        fork_context.env.insert("PI_CONFIG_DIR".into(), ".omp".into());
+        let original = home.join(".omp/profiles/team/agent/sessions/source.jsonl");
+        let fork = Some(Source::Fork(original.to_str().unwrap(), &home));
+        let worker = command(&spec, &config, &fork_context, fork, None).unwrap();
+        assert!(worker.args.iter().any(|s| s == "--profile=team"));
+        assert!(!worker.args.iter().any(|s| s == "--session" || s == "--model"));
+        spec.command.push("--profile=explicit".into());
+        let worker = command(&spec, &config, &fork_context, fork, None).unwrap();
+        assert!(!worker.args.iter().any(|s| s == "--profile=team"));
+        spec.command.pop();
+
         spec.family = "pi".into();
-        let pi = command(&spec, &config, &context, Some(path), None, None).unwrap();
+        let pi = command(&spec, &config, &context, resume, None).unwrap();
         assert_eq!(
             pi.args,
             ["--mode", "rpc", "--session", path].map(str::to_owned),
@@ -786,10 +788,11 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec();
             spec.command.extend(selector.iter().cloned());
-            let fresh = command(&spec, &config, &context, None, None, None).unwrap();
+            let fresh = command(&spec, &config, &context, None, None).unwrap();
             assert_eq!(&fresh.args[3..3 + selector.len()], selector.as_slice());
 
-            let resumed = command(&spec, &config, &context, Some(path), None, None).unwrap();
+            let resumed = command(&spec, &config, &context, Some(Source::Resume(path, None)), None)
+                .unwrap();
             assert_eq!(resumed.program, "omp");
             assert_eq!(
                 resumed.args,
@@ -810,7 +813,6 @@ mod tests {
                 &spec,
                 &json!({"cwd":".","internal":true}),
                 &context,
-                None,
                 None,
                 None,
             )

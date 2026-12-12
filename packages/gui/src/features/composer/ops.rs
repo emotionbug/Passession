@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::attachments::{SelectedFile, mime_type_for_path};
+use super::attachments::{FILE_UPLOAD_MAX_BYTES, SelectedFile, mime_type_for_path};
+use crate::common::UiContext;
 
 #[cfg(not(target_arch = "wasm32"))]
 type UploadSource = PathBuf;
@@ -58,6 +59,23 @@ impl UploadFile {
     }
 }
 
+pub(crate) fn keep_uploadable_files(ui: &mut UiContext, files: &mut Vec<UploadFile>) {
+    let mut rejected = Vec::new();
+    files.retain(|file| {
+        if file.size <= FILE_UPLOAD_MAX_BYTES {
+            return true;
+        }
+        rejected.push(super::i18n::t_args(
+            "composer.errors.fileTooLarge",
+            &[("size", "50MB"), ("fileName", &file.name)],
+        ));
+        false
+    });
+    if !rejected.is_empty() {
+        ui.toast(rejected.join("\n"), true);
+    }
+}
+
 /// SDK codes whose outcome is unknown once the request was submitted.
 fn outcome_unknown(error: &ClientError) -> bool {
     if let Some(flag) = error
@@ -96,8 +114,12 @@ pub fn envelope_error(error: anyhow::Error) -> Value {
 }
 
 /// A local failure before anything reached the daemon (definite: nothing was sent).
+fn local_failure(message: String) -> Value {
+    json!({"code": "LOCAL_ERROR", "message": message, "details": null, "outcomeUnknown": false})
+}
+
 fn local_error(message: String) -> Value {
-    json!({"ok": false, "error": {"code": "LOCAL_ERROR", "message": message, "details": null, "outcomeUnknown": false}})
+    json!({"ok": false, "error": local_failure(message)})
 }
 
 /// Wire images: retained blobs are read and base64-encoded; inline legacy images pass as-is.
@@ -170,63 +192,81 @@ pub async fn rpc_with_images(
     }
 }
 
-/// actions.ts uploadFileAttachments: upload each file in order; the uploaded files attach
-/// together once all succeed. Native files are read off the GUI thread.
+/// Upload each selected file in order, retaining other acknowledgements on failure.
 pub(crate) async fn upload_files(
     client: Arc<DaemonClient>,
     files: Vec<UploadFile>,
 ) -> anyhow::Result<Value> {
+    let single = files.len() == 1;
     let mut uploaded = Vec::with_capacity(files.len());
+    let mut errors = Vec::new();
     for UploadFile {
         source, name, mime, ..
     } in files
     {
-        #[cfg(not(target_arch = "wasm32"))]
-        let (bytes, modified) = {
-            let read = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&source)?;
-                let modified = std::fs::metadata(&source)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .map(chrono_like_rfc3339);
-                Ok::<_, std::io::Error>((bytes, modified))
-            })
-            .await;
-            match read {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => return Ok(local_error(format!("{name}: {error}"))),
-                Err(error) => return Ok(local_error(error.to_string())),
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        let (bytes, modified) = (source, None);
-        let modified = modified.unwrap_or_else(now_rfc3339);
-        // Uploads have no deadline (Flutter streamed until the host answered or the
-        // connection dropped); cancel_request drops this future.
-        let options = RequestOptions {
-            timeout: std::time::Duration::ZERO,
-            ..RequestOptions::default()
-        };
-        match client
-            .upload_file(&name, &mime, &modified, &bytes, options)
-            .await
-        {
-            Ok(response) => {
-                let file = response.get("file").cloned().unwrap_or(Value::Null);
-                if response.get("error").is_some_and(|e| !e.is_null()) || file.is_null() {
-                    let message = response
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Upload was not acknowledged")
-                        .to_owned();
-                    return Ok(local_error(message));
+        match upload_one(&client, source, &name, &mime).await {
+            Ok(file) => uploaded.push(file),
+            Err(mut error) => {
+                let message = error["message"].as_str().unwrap_or_default();
+                if !message.trim().is_empty() {
+                    error["message"] = Value::String(format!("{name}: {message}"));
                 }
-                uploaded.push(file);
+                if single {
+                    return Ok(json!({"ok": false, "error": error}));
+                }
+                errors.push(error);
             }
-            Err(error) => return Ok(envelope_error(error)),
         }
     }
-    Ok(json!({"ok": true, "payload": {"files": uploaded}}))
+    Ok(json!({"ok": true, "payload": {"files": uploaded, "errors": errors}}))
+}
+
+async fn upload_one(
+    client: &DaemonClient,
+    source: UploadSource,
+    name: &str,
+    mime: &str,
+) -> Result<Value, Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (bytes, modified) = {
+        let read = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&source)?;
+            let modified = std::fs::metadata(&source)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(chrono_like_rfc3339);
+            Ok::<_, std::io::Error>((bytes, modified))
+        })
+        .await;
+        match read {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => return Err(local_failure(error.to_string())),
+            Err(error) => return Err(local_failure(error.to_string())),
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (bytes, modified) = (source, None);
+    let modified = modified.unwrap_or_else(now_rfc3339);
+    // cancel_request drops this upload, as before for a single selection.
+    let options = RequestOptions {
+        timeout: std::time::Duration::ZERO,
+        ..RequestOptions::default()
+    };
+    match client.upload_file(name, mime, &modified, &bytes, options).await {
+        Ok(mut response) => {
+            let file = response.get_mut("file").map(Value::take).unwrap_or_default();
+            if response.get("error").is_some_and(|e| !e.is_null()) || file.is_null() {
+                let message = response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Upload was not acknowledged")
+                    .to_owned();
+                return Err(local_failure(message));
+            }
+            Ok(file)
+        }
+        Err(error) => Err(envelope_error(error)["error"].take()),
+    }
 }
 
 /// RFC 3339 UTC timestamp without pulling a date crate into the composer.

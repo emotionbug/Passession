@@ -20,6 +20,20 @@ fn plugin_handles_survive_native_cutover_without_identity_changes() {
 }
 
 #[test]
+fn malformed_acp_import_candidates_do_not_consume_the_result_limit() {
+    let response = json!({"sessions":[
+        {"title":"Missing ID"},
+        {"sessionId":""},
+        {"sessionId":"native-first","title":"First"},
+        {"sessionId":"native-second","title":"Second"}
+    ]});
+    let rows = super::importable_sessions("hoplite", &response, 1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["providerHandleId"], encode_id("native-first"));
+    assert_eq!(rows[0]["title"], "First");
+}
+
+#[test]
 fn source_catalog_uses_config_options_not_legacy_models() {
     let native = json!({"models":{"availableModels":[{"modelId":"wrong-legacy-model"}]},"modes":{"currentModeId":"code","availableModes":[{"id":"code","name":"Code"}]},"configOptions":[
         {"id":"model-selector","category":"model","type":"select","currentValue":"model-b","options":[{"group":"group-id","name":"Group","options":[{"value":"model-a","name":"A"},{"value":"model-b","name":"B"}]}]},

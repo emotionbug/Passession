@@ -44,6 +44,29 @@ fn metadata(values: Vec<String>) -> Result<Map<String, Value>> {
         })
         .collect()
 }
+fn table_source(host: &Value) -> Option<String> {
+    let id = host["source"]["id"].as_str()?;
+    let key = host["source"]["key"].as_str()?;
+    Some(format!("{id}/{key}"))
+}
+fn host_table_row(host: &Value, source: Option<String>) -> Value {
+    json!({"registrationId":host["registrationId"],"label":host["label"],
+        "serverId":host["serverId"],"enabled":host["enabled"],"status":host["status"],"source":source})
+}
+fn host_table(data: &Value) -> Result<Value> {
+    let Some(hosts) = data.as_array() else {
+        let source = table_source(data).context("Invalid host source")?;
+        return Ok(host_table_row(data, Some(source)));
+    };
+    let rows = hosts.iter().enumerate().map(|(index, host)| {
+        let source = table_source(host);
+        if source.is_none() {
+            tracing::warn!(index, "Host listing entry has an invalid source");
+        }
+        host_table_row(host, source)
+    });
+    Ok(Value::Array(rows.collect()))
+}
 pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Output> {
     let action = *path.first().context("Host command required")?;
     let client = ctx.connect().await?;
@@ -84,15 +107,29 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
             }
         };
         let table=if ctx.output.format==crate::cli::output::Format::Table&&!ctx.output.quiet {
-            let row=|host:&Value|->Result<Value>{
-                let source=host["source"]["id"].as_str().zip(host["source"]["key"].as_str()).context("Invalid host source")?;
-                Ok(json!({"registrationId":host["registrationId"],"label":host["label"],"serverId":host["serverId"],"enabled":host["enabled"],"status":host["status"],"source":format!("{}/{}",source.0,source.1)}))
-            };
-            Some(if let Some(hosts)=data.as_array(){Value::Array(hosts.iter().map(row).collect::<Result<Vec<_>>>()?)}else{row(&data)?})
+            Some(host_table(&data)?)
         }else{None};
         let mut output=Output::new(data).id("registrationId").columns(&[("ID","registrationId"),("LABEL","label"),("SERVER","serverId"),("ENABLED","enabled"),("STATUS","status"),("SOURCE","source")]);
         if let Some(table)=table{output=output.table_data(table);}Ok(output)
     }.await;
     client.close().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_table_keeps_rows_when_one_source_is_invalid() {
+        let invalid = json!({"registrationId":"bad","source":{"id":"owner"},"status":"offline"});
+        let valid = json!({"registrationId":"healthy","source":{"id":"owner","key":"device"},"status":"online"});
+        let table = host_table(&json!([&invalid, valid])).unwrap();
+        assert_eq!(table[0]["registrationId"], "bad");
+        assert_eq!(table[0]["status"], "offline");
+        assert!(table[0]["source"].is_null());
+        assert_eq!(table[1]["registrationId"], "healthy");
+        assert_eq!(table[1]["source"], "owner/device");
+        assert!(host_table(&invalid).is_err());
+    }
 }

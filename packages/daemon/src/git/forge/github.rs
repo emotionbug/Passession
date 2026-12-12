@@ -45,12 +45,19 @@ impl Context<'_> {
                 &input["limit"].as_u64().unwrap_or(20).to_string(),
             ]))
             .await?;
-        value
+        let rows = value
             .as_array()
-            .ok_or_else(|| anyhow!("gh JSON did not match the expected array schema"))?
-            .iter()
-            .map(|v| summary(v, pr))
-            .collect()
+            .ok_or_else(|| anyhow!("gh JSON did not match the expected array schema"))?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (row, value) in rows.iter().enumerate() {
+            match summary(value, pr) {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    tracing::warn!(%error, row, pull_request=pr, "Skipping invalid GitHub search result");
+                }
+            }
+        }
+        Ok(items)
     }
     pub(super) async fn github(&self, op: &str, input: &Value) -> Result<Value> {
         match op {
@@ -435,8 +442,18 @@ impl Context<'_> {
                 })
                 .collect();
             truncated |= jobs.len() >= 100 || failed.len() > 5;
-            for job in failed.into_iter().take(5) {
-                let id = number(job, "id")?;
+            for job in failed {
+                if failed_jobs.len() == 5 {
+                    break;
+                }
+                let id = match number(job, "id") {
+                    Ok(id) => id,
+                    Err(error) => {
+                        tracing::warn!(%error, check_run_id=n, "Skipping GitHub job with invalid identity");
+                        truncated = true;
+                        continue;
+                    }
+                };
                 let key = format!(
                     "{}:{}:{path}:{id}:{}",
                     environment_hash(self.env),
@@ -452,9 +469,23 @@ impl Context<'_> {
                         let (tail, truncated) = tail_log(&text);
                         Ok::<_, anyhow::Error>(json!({"logTail":tail,"logTruncated":truncated}))
                     })
-                    .await?;
-                truncated |= b(log, "logTruncated");
-                failed_jobs.push(json!({"jobId":id,"name":s(job,"name"),"status":job["status"],"conclusion":job["conclusion"],"url":job["html_url"],"logTail":log["logTail"],"logTruncated":log["logTruncated"]}));
+                    .await;
+                let (tail, log_truncated) = match log {
+                    Ok(log) => (s(log, "logTail"), b(log, "logTruncated")),
+                    Err(error)
+                        if !self.cancel.is_cancelled()
+                            && auth_state(&error) == "error"
+                            && !error.downcast_ref::<ForgeError>().is_some_and(|failure| {
+                                classify_remote_failure("gh", &failure.stderr) == "forbidden"
+                            }) =>
+                    {
+                        tracing::warn!(%error, check_run_id=n, job_id=id, "Could not read GitHub job log");
+                        ("", true)
+                    }
+                    Err(error) => return Err(error),
+                };
+                truncated |= log_truncated;
+                failed_jobs.push(json!({"jobId":id,"name":s(job,"name"),"status":job["status"],"conclusion":job["conclusion"],"url":job["html_url"],"logTail":tail,"logTruncated":log_truncated}));
             }
         }
         Ok(
@@ -503,13 +534,20 @@ impl Context<'_> {
             Err(e) if auth_state(&e) == "error" => "https".into(),
             Err(e) => return Err(e),
         };
-        let values = array(&data).iter().map(|v| {
+        let rows = data
+            .as_array()
+            .ok_or_else(|| anyhow!("gh JSON did not match the expected array schema"))?;
+        let mut values = Vec::with_capacity(rows.len());
+        for (row, v) in rows.iter().enumerate() {
             let full = v["nameWithOwner"].as_str().or(v["fullName"].as_str()).unwrap_or("").trim();
-            if !full.contains('/') { bail!("GitHub repository is missing owner identity: {full}"); }
+            if !full.contains('/') {
+                tracing::warn!(row, "Skipping GitHub repository without owner identity");
+                continue;
+            }
             let ssh = v["sshUrl"].as_str().map(str::to_owned).unwrap_or_else(|| format!("git@github.com:{full}.git"));
             let id = v["id"].as_str().map(str::to_owned).unwrap_or_else(|| v["id"].to_string());
-            Ok(json!({"id":id.trim(),"name":s(v,"name").trim(),"nameWithOwner":full,"description":v["description"],"visibility":if b(v,"isPrivate") {"private"} else {"public"},"updatedAt":s(v,"updatedAt"),"cloneUrl":if protocol=="ssh" {ssh.trim()} else {s(v,"url").trim()}}))
-        }).collect::<Result<Vec<_>>>()?;
+            values.push(json!({"id":id.trim(),"name":s(v,"name").trim(),"nameWithOwner":full,"description":v["description"],"visibility":if b(v,"isPrivate") {"private"} else {"public"},"updatedAt":s(v,"updatedAt"),"cloneUrl":if protocol=="ssh" {ssh.trim()} else {s(v,"url").trim()}}));
+        }
         Ok(values.into())
     }
 }

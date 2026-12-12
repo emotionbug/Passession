@@ -505,6 +505,59 @@ async fn corrupt_checkpoint_is_an_error_and_starts_no_preparation() {
 }
 
 #[tokio::test]
+async fn lagged_subscription_recovers_healthy_timeline_after_corrupt_checkpoint() {
+    let (root, app) = fixture().await;
+    let epoch = store_agent(&app, PARENT, root.path(), &messages(1)).await;
+    let blocked = "00000000-0000-4000-8000-000000000000";
+    let path = app.agents.timeline_path(blocked).unwrap();
+    std::fs::write(&path, b"not a timeline database").unwrap();
+    let (source, mut output) = RequestContext::attach(crate::transport::SourceConfig {
+        id: "lagged-timeline-source".into(),
+        session_id: "lagged-timeline-session".into(),
+        client_id: "lagged-timeline-client".into(),
+        capabilities: saved_reads(),
+        principal: json!({"id":"owner","kind":"owner"}),
+        permissions: Arc::new(std::sync::RwLock::new(
+            ["workspace.read".to_owned()].into_iter().collect(),
+        )),
+        routed: false,
+        app_version: None,
+        cancel: CancellationToken::new(),
+    });
+    let message = json!({
+        "type":"agent.timeline.set_subscription.request","requestId":"subscribe","agentIds":[blocked,PARENT]
+    });
+    let request = source.for_request(message.clone());
+    assert!(app.agents.handle(&request, &message).await.unwrap());
+    // No yield after the listener is spawned: overrun the 2048-entry channel
+    // before it can read the first event.
+    let event = Arc::new(json!({"type":"test_event"}));
+    for _ in 0..2049 {
+        app.agents.events.send(event.clone()).unwrap();
+    }
+
+    let initial = output.recv().await.unwrap();
+    let OutboundFrame::Text(text) = &initial.frame else {
+        panic!("expected timeline subscription response");
+    };
+    let response: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(response["message"]["type"], "agent.timeline.set_subscription.response");
+    let replacement = tokio::time::timeout(Duration::from_secs(2), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let OutboundFrame::Text(text) = &replacement.frame else {
+        panic!("expected healthy timeline replacement");
+    };
+    let response: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(response["message"]["type"], "agent.timeline.replacement");
+    assert_eq!(response["message"]["payload"]["agentId"], PARENT);
+    assert_eq!(response["message"]["payload"]["epoch"], epoch);
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a timeline database");
+    source.detach();
+}
+
+#[tokio::test]
 async fn settled_preparation_serves_the_live_projection() {
     let (root, app) = fixture().await;
     let manager = &app.agents;
@@ -1468,7 +1521,7 @@ fn child_replay_reads_only_the_opened_child() {
             child_replay(events, "a", HistoryCoverage::Complete)
                 .into_iter()
                 .map(Ok),
-            true,
+            timeline::SubagentReplay::Child { id: "a", authoritative: true },
         )
         .unwrap();
     assert!(

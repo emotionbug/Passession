@@ -12,6 +12,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum SubagentReplay<'a> {
+    Parent,
+    Child { id: &'a str, authoritative: bool },
+}
+impl SubagentReplay<'_> {
+    fn skips(self, error: &SubagentStorageUnavailable) -> bool {
+        match self {
+            Self::Parent => true,
+            Self::Child { id, .. } => error.child.as_deref().is_some_and(|child| child != id),
+        }
+    }
+}
+
 pub struct SubagentDeletionResult {
     pub deleted: Vec<String>,
     pub skipped: Vec<(String, String)>,
@@ -214,15 +228,15 @@ impl SubagentStore {
     /// Replay each child as a guarded replacement, never append the same native
     /// transcript to a restored checkpoint a second time. Stored children are
     /// hydrated first so reconciliation always sees canonical rows; an
-    /// unavailable child keeps its stored bytes and is skipped. An
-    /// `authoritative` complete replay (an explicitly read native child body,
-    /// applied in order with live events) may also remove stored rows it lacks.
-    pub fn replay_history(
+    /// unavailable child keeps its stored bytes and is skipped during parent
+    /// replay. A direct child read reports its storage error, and only an
+    /// authoritative complete child read may remove stored rows it lacks.
+    pub(crate) fn replay_history(
         &mut self,
         root: Option<&Path>,
         parent: &str,
         events: impl IntoIterator<Item = Result<Value>>,
-        authoritative: bool,
+        scope: SubagentReplay<'_>,
     ) -> Result<Vec<Value>> {
         use crate::providers::api::HistoryCoverage;
         let mut timelines = BTreeMap::<String, (String, Timeline, bool)>::new();
@@ -243,13 +257,23 @@ impl SubagentStore {
             } else if event["type"] == "upsert" {
                 // Replayed history is never a new run: a deleted child stays deleted.
                 let output = match root {
-                    Some(root) => {
-                        self.apply_persisted_event(root, parent, provider, event, false)?
-                    }
-                    None => self.apply(parent, provider, event)?,
+                    Some(root) => self.apply_persisted_event(root, parent, provider, event, false),
+                    None => self.apply(parent, provider, event),
                 };
-                if !output.is_null() {
-                    outputs.push(output);
+                match output {
+                    Ok(output) if !output.is_null() => outputs.push(output),
+                    Ok(_) => {}
+                    Err(error) => {
+                        let Some(unavailable) = error.downcast_ref::<SubagentStorageUnavailable>()
+                            .filter(|unavailable| scope.skips(unavailable))
+                        else {
+                            return Err(error);
+                        };
+                        if unavailable.child.is_none() {
+                            return Ok(outputs);
+                        }
+                        tracing::warn!(%error, "Retaining unavailable subagent descriptor during history replay");
+                    }
                 }
             }
         }
@@ -260,16 +284,21 @@ impl SubagentStore {
             let key = (parent.to_owned(), id.clone());
             let stored = match root {
                 Some(root) => {
-                    self.ensure_parent(root, parent, true)?;
+                    if let Err(error) = self.ensure_parent(root, parent, true) {
+                        if matches!(scope, SubagentReplay::Parent) && error.is::<SubagentStorageUnavailable>() {
+                            return Ok(outputs);
+                        }
+                        return Err(error);
+                    }
                     if self.tombstoned(parent, &id) {
                         continue;
                     }
                     match self.ensure_child(root, parent, &id) {
                         Ok(stored) => stored,
-                        Err(error) => {
-                            tracing::warn!(parent_id=parent, subagent_id=id, %error, "Retaining unavailable subagent history: replay not applied");
+                        Err(error) if error.downcast_ref().is_some_and(|error| scope.skips(error)) => {
                             continue;
                         }
+                        Err(error) => return Err(error),
                     }
                 }
                 None => self.timelines.contains_key(&key),
@@ -279,7 +308,8 @@ impl SubagentStore {
             } else {
                 HistoryCoverage::Unverified
             };
-            let removal = authoritative && coverage == HistoryCoverage::Complete;
+            let removal = matches!(scope, SubagentReplay::Child { authoritative: true, .. })
+                && coverage == HistoryCoverage::Complete;
             if stored && !replacement.reconcile_history(&self.timelines[&key], coverage, removal)? {
                 tracing::warn!(
                     parent_id = parent,
@@ -567,13 +597,21 @@ impl SubagentStore {
                 skipped.push((id.clone(), reason.to_owned()));
                 continue;
             }
-            let transaction = self.catalog(root, parent)?.transaction()?;
-            transaction.execute("DELETE FROM children WHERE id=?1", [id])?;
-            transaction.execute(
-                "INSERT INTO tombstones(id) VALUES (?1) ON CONFLICT(id) DO NOTHING",
-                [id],
-            )?;
-            transaction.commit()?;
+            let connection = self.catalog(root, parent)?;
+            let result = (|| {
+                let transaction = connection.transaction()?;
+                transaction.execute("DELETE FROM children WHERE id=?1", [id])?;
+                transaction.execute(
+                    "INSERT INTO tombstones(id) VALUES (?1) ON CONFLICT(id) DO NOTHING",
+                    [id],
+                )?;
+                transaction.commit()
+            })();
+            if let Err(error) = result {
+                tracing::warn!(parent_id = parent, subagent_id = id, %error, "Failed to delete subagent");
+                skipped.push((id.clone(), "unavailable".to_owned()));
+                continue;
+            }
             let catalog = self
                 .catalogs
                 .get_mut(parent)
@@ -773,18 +811,17 @@ impl SubagentStore {
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
-                let encoded: Option<String> = row.get(1)?;
-                let descriptor = encoded
-                    .map(|encoded| -> Result<Value> {
-                        let descriptor: Value = serde_json::from_str(&encoded)?;
-                        ensure!(
-                            descriptor["id"] == id.as_str()
-                                && descriptor["parentAgentId"] == parent,
-                            "Subagent descriptor identity mismatch"
-                        );
-                        Ok(descriptor)
-                    })
-                    .transpose();
+                let descriptor = (|| -> Result<Option<Value>> {
+                    let Some(encoded) = row.get::<_, Option<String>>(1)? else {
+                        return Ok(None);
+                    };
+                    let descriptor: Value = serde_json::from_str(&encoded)?;
+                    ensure!(
+                        descriptor["id"] == id.as_str() && descriptor["parentAgentId"] == parent,
+                        "Subagent descriptor identity mismatch"
+                    );
+                    Ok(Some(descriptor))
+                })();
                 match descriptor {
                     Ok(descriptor) => {
                         descriptors.extend(descriptor);

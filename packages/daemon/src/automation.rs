@@ -6,7 +6,7 @@ mod store;
 mod tests;
 
 use crate::{state::AppState, transport::RequestContext};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use cron::Cadence;
 use rand::RngCore;
@@ -37,7 +37,7 @@ pub fn next_run_at(value: &Value, after: DateTime<Utc>) -> Result<DateTime<Utc>>
 
 pub struct AutomationService {
     app: Weak<AppState>,
-    store: OnceLock<Store>,
+    store: OnceLock<Result<Store>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     running: Arc<StdMutex<HashSet<String>>>,
     stop: CancellationToken,
@@ -174,9 +174,11 @@ impl AutomationService {
             .ok_or_else(|| anyhow!("Daemon is shutting down"))
     }
     fn store(&self) -> Result<&Store> {
-        self.store
-            .get()
-            .ok_or_else(|| anyhow!("Automation service is not initialized"))
+        match self.store.get() {
+            Some(Ok(store)) => Ok(store),
+            Some(Err(error)) => bail!("Schedules unavailable: {error:#}"),
+            None => bail!("Automation service is not initialized"),
+        }
     }
     fn now(&self) -> DateTime<Utc> {
         (self.clock)()
@@ -188,13 +190,31 @@ impl AutomationService {
         }
         ensure!(!self.stop.is_cancelled(), "Automation service is stopped");
         if self.store.get().is_none() {
-            let home = self.app()?.home.join("schedules");
+            let dir = self.app()?.home.join("schedules");
+            let store: Result<Store> = async {
+                let store = Store::open(dir.clone())
+                    .await
+                    .with_context(|| format!("Could not open schedule store at {}", dir.display()))?;
+                self.recover(&store)
+                    .await
+                    .context("Could not recover schedules")?;
+                self.sweep_orphans(&store)
+                    .await
+                    .context("Could not reconcile scheduled agents")?;
+                Ok(store)
+            }
+            .await;
+            if let Err(error) = &store {
+                tracing::warn!(error=%format_args!("{error:#}"), "Schedule service unavailable");
+            }
+            // Do not expose a store that failed to recover.
             self.store
-                .set(Store::open(home).await?)
+                .set(store)
                 .map_err(|_| anyhow!("Automation initialization raced"))?;
         }
-        self.recover().await?;
-        self.sweep_orphans().await?;
+        if matches!(self.store.get(), Some(Err(_))) {
+            return Ok(());
+        }
         let app = self.app.clone();
         let stop = self.stop.clone();
         *timer = Some(tokio::spawn(async move {
@@ -537,7 +557,13 @@ impl AutomationService {
         store.delete(id).await
     }
     pub async fn complete_for_agent(&self, id: &str) -> Result<usize> {
-        let store = self.store()?;
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(%error, agent_id=id, "Cannot complete schedules for archived agent");
+                return Ok(0);
+            }
+        };
         let _writer = store.writer.lock().await;
         let mut completed = 0;
         for mut s in store.list().await? {
@@ -570,7 +596,9 @@ impl AutomationService {
     pub async fn tick(&self) -> Result<()> {
         let now = self.now();
         for id in self.store()?.due_ids(now).await? {
-            self.tick_schedule(&id, now).await?;
+            if let Err(error) = self.tick_schedule(&id, now).await {
+                tracing::warn!(%error, schedule_id=%id, "Failed to process schedule");
+            }
         }
         Ok(())
     }
@@ -607,6 +635,7 @@ impl AutomationService {
     }
     async fn run(&self, id: &str, manual: bool, now: DateTime<Utc>) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "Automation service is stopped");
+        let changed = self.store()?.changed.clone();
         let reservation = {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if !running.insert(id.to_owned()) {
@@ -622,7 +651,7 @@ impl AutomationService {
             Reservation {
                 running: self.running.clone(),
                 id: id.to_owned(),
-                changed: self.store()?.changed.clone(),
+                changed,
             }
         };
         let Some((schedule, run_id)) = self.claim(id, manual, now).await? else {
@@ -771,47 +800,17 @@ impl AutomationService {
         s.updated_at = timestamp(self.now());
         store.write(&s).await
     }
-    async fn recover(&self) -> Result<()> {
-        let store = self.store()?;
+    async fn recover(&self, store: &Store) -> Result<()> {
         let now = self.now();
         let mut cleanup = Vec::new();
         {
             let _writer = store.writer.lock().await;
             for mut s in store.list().await? {
-                let mut dirty = false;
-                for run in &mut s.runs {
-                    if run.status != "running" {
-                        continue;
+                match Self::recover_schedule(store, &mut s, now).await {
+                    Ok(workspaces) => cleanup.extend(workspaces),
+                    Err(error) => {
+                        tracing::warn!(%error, schedule_id=%s.id, "Failed to recover schedule");
                     }
-                    if let Target::NewAgent { config } = &s.target
-                        && (run.agent_id.is_none()
-                            || config["archiveOnFinish"].as_bool().unwrap_or(true))
-                        && let Some(id) = run.workspace_id.as_ref().and_then(Value::as_str)
-                    {
-                        cleanup.push(id.to_owned());
-                    }
-                    run.status = "failed".into();
-                    run.ended_at = Some(timestamp(now));
-                    run.error = Some("Daemon restarted before the scheduled run completed".into());
-                    dirty = true;
-                }
-                if dirty && s.should_complete(now) {
-                    s.complete(now);
-                }
-                if s.status == "active"
-                    && let Some(next) = &s.next_run_at
-                {
-                    let next = date(next)?;
-                    if next <= now {
-                        s.next_run_at = Some(timestamp(
-                            s.cadence.advance_past(s.cadence.next(next)?, now)?,
-                        ));
-                        dirty = true;
-                    }
-                }
-                if dirty {
-                    s.updated_at = timestamp(now);
-                    store.write(&s).await?;
                 }
             }
         }
@@ -820,9 +819,50 @@ impl AutomationService {
         }
         Ok(())
     }
-    async fn sweep_orphans(&self) -> Result<()> {
+    async fn recover_schedule(
+        store: &Store,
+        s: &mut Schedule,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let mut cleanup = Vec::new();
+        let mut dirty = false;
+        for run in &mut s.runs {
+            if run.status != "running" {
+                continue;
+            }
+            if let Target::NewAgent { config } = &s.target
+                && (run.agent_id.is_none()
+                    || config["archiveOnFinish"].as_bool().unwrap_or(true))
+                && let Some(id) = run.workspace_id.as_ref().and_then(Value::as_str)
+            {
+                cleanup.push(id.to_owned());
+            }
+            run.status = "failed".into();
+            run.ended_at = Some(timestamp(now));
+            run.error = Some("Daemon restarted before the scheduled run completed".into());
+            dirty = true;
+        }
+        if dirty && s.should_complete(now) {
+            s.complete(now);
+        }
+        if s.status == "active" && let Some(next) = &s.next_run_at {
+            let next = date(next)?;
+            if next <= now {
+                s.next_run_at = Some(timestamp(
+                    s.cadence.advance_past(s.cadence.next(next)?, now)?,
+                ));
+                dirty = true;
+            }
+        }
+        if dirty {
+            s.updated_at = timestamp(now);
+            store.write(s).await?;
+        }
+        Ok(cleanup)
+    }
+
+    async fn sweep_orphans(&self, store: &Store) -> Result<()> {
         let app = self.app()?;
-        let store = self.store()?;
         for s in store.list().await? {
             let Target::Agent { agent_id } = &s.target else {
                 continue;
@@ -830,16 +870,23 @@ impl AutomationService {
             if s.status == "completed" {
                 continue;
             }
-            let record = app.agents.agent_snapshot(agent_id).await?;
-            if record.as_ref().is_none_or(|r| !r["archivedAt"].is_null()) {
-                let _writer = store.writer.lock().await;
-                if let Some(mut current) = store.get(&s.id).await?
-                    && current.status != "completed"
-                    && matches!(&current.target,Target::Agent {agent_id:id} if id==agent_id)
-                {
-                    current.complete(self.now());
-                    store.write(&current).await?;
+            let result: Result<()> = async {
+                let record = app.agents.agent_snapshot(agent_id).await?;
+                if record.as_ref().is_none_or(|r| !r["archivedAt"].is_null()) {
+                    let _writer = store.writer.lock().await;
+                    if let Some(mut current) = store.get(&s.id).await?
+                        && current.status != "completed"
+                        && matches!(&current.target,Target::Agent {agent_id:id} if id==agent_id)
+                    {
+                        current.complete(self.now());
+                        store.write(&current).await?;
+                    }
                 }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, schedule_id=%s.id, "Failed to reconcile scheduled agent");
             }
         }
         Ok(())

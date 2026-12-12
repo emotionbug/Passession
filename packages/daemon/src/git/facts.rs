@@ -134,13 +134,17 @@ fn parse_status(bytes: &[u8]) -> Result<(BranchHeader<'_>, StatusEntries)> {
             break;
         }
         if record.starts_with(b"# ") {
+            // The upstream name is read separately in its full form. Git names
+            // can contain bytes that cannot be represented on the wire.
+            if record.starts_with(b"# branch.upstream ") {
+                header.upstream = true;
+                continue;
+            }
             let text = std::str::from_utf8(record)?;
             if let Some(oid) = text.strip_prefix("# branch.oid ") {
                 header.oid = (oid != "(initial)").then_some(oid);
             } else if let Some(branch) = text.strip_prefix("# branch.head ") {
                 header.branch = (branch != "(detached)").then_some(branch);
-            } else if text.starts_with("# branch.upstream ") {
-                header.upstream = true;
             } else if let Some(ab) = text.strip_prefix("# branch.ab ")
                 && let Some((ahead, behind)) = ab.split_once(" -")
                 && let Some(ahead) = ahead.strip_prefix('+')
@@ -430,36 +434,46 @@ async fn refs_config(
         untracked: Untracked::Files,
         ignore_case: false,
     };
-    for entry in std::str::from_utf8(&output.stdout)?.split_terminator('\0') {
-        let (key, value) = entry
-            .split_once('\n')
-            .map_or((entry, None), |(key, value)| (key, Some(value)));
-        {
-            let val = value.unwrap_or_default();
-            match key {
-                "remote.origin.url" => {
-                    remote = (!val.trim().is_empty()).then(|| val.trim().to_owned())
+    for entry in output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let mut parts = entry.splitn(2, |b| *b == b'\n');
+        let key = parts.next().unwrap();
+        let value = parts.next();
+        let val = value.unwrap_or_default();
+        if key == b"remote.origin.url" {
+            remote = match std::str::from_utf8(val) {
+                Ok(url) => (!url.trim().is_empty()).then(|| url.trim().to_owned()),
+                Err(error) => {
+                    tracing::warn!(%error, checkout=%root.display(), "Git origin URL is not UTF-8");
+                    None
                 }
-                "status.showuntrackedfiles" if val.eq_ignore_ascii_case("no") => {
-                    options.untracked = Untracked::Hide
-                }
-                "status.showuntrackedfiles"
-                    if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("all") =>
-                {
-                    options.untracked = Untracked::Files
-                }
-                "status.showuntrackedfiles" => {
-                    bail!("Invalid status.showUntrackedFiles value: {val}")
-                }
-                "core.ignorecase" => {
-                    options.ignore_case = value.is_none()
-                        || val != "0"
-                            && !["false", "no", "off", ""]
-                                .iter()
-                                .any(|v| val.eq_ignore_ascii_case(v))
-                }
-                _ => {}
+            };
+            continue;
+        }
+        let val = std::str::from_utf8(val)?;
+        match key {
+            b"status.showuntrackedfiles" if val.eq_ignore_ascii_case("no") => {
+                options.untracked = Untracked::Hide
             }
+            b"status.showuntrackedfiles"
+                if val.eq_ignore_ascii_case("normal") || val.eq_ignore_ascii_case("all") =>
+            {
+                options.untracked = Untracked::Files
+            }
+            b"status.showuntrackedfiles" => {
+                bail!("Invalid status.showUntrackedFiles value: {val}")
+            }
+            b"core.ignorecase" => {
+                options.ignore_case = value.is_none()
+                    || val != "0"
+                        && !["false", "no", "off", ""]
+                            .iter()
+                            .any(|v| val.eq_ignore_ascii_case(v))
+            }
+            _ => {}
         }
     }
     Ok((remote, options))
@@ -511,20 +525,35 @@ async fn read_refs(
             // Porcelain shortens this ref. Preserve the protocol's full name
             // for differently named remotes, custom fetch refspecs and local
             // branches (and null for a missing configured upstream).
-            optional(
+            match optional(
                 root,
                 &["rev-parse", "--symbolic-full-name", "@{upstream}"],
                 env,
                 cancel.clone(),
             )
-            .await?
+            .await
+            {
+                Ok(upstream) => upstream,
+                Err(error) if !cancel.is_cancelled() => {
+                    tracing::warn!(%error, checkout=%root.display(), "Could not read Git upstream ref");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
         let counts = match (header.as_ref(), upstream.as_deref()) {
             (Some(header), Some(_)) => header.counts,
             (None, Some(upstream)) => {
-                divergence(root, "HEAD", upstream, env, cancel.clone()).await?
+                match divergence(root, "HEAD", upstream, env, cancel.clone()).await {
+                    Ok(counts) => counts,
+                    Err(error) if !cancel.is_cancelled() => {
+                        tracing::warn!(%error, checkout=%root.display(), "Could not read Git upstream divergence");
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             _ => None,
         };
@@ -535,14 +564,15 @@ async fn read_refs(
         tracking,
         operation_base_in_git_dir(root, dir, None, env, cancel.clone())
     )?;
-    let ahead_behind = base_divergence(
-        root,
-        base.as_deref(),
-        branch.as_deref(),
-        env,
-        cancel.clone(),
-    )
-    .await?;
+    let ahead_behind =
+        match base_divergence(root, base.as_deref(), branch.as_deref(), env, cancel.clone()).await {
+            Ok(counts) => counts,
+            Err(error) if !cancel.is_cancelled() => {
+                tracing::warn!(%error, checkout=%root.display(), "Could not read Git base divergence");
+                Value::Null
+            }
+            Err(error) => return Err(error),
+        };
     Ok(Refs {
         head,
         branch,
@@ -1024,6 +1054,63 @@ mod observation_tests {
             assert_eq!(observed.value(self.root()), full.value(self.root()));
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_observation_survives_an_unrepresentable_origin_url() -> Result<()> {
+        let repo = Repo::new().await?;
+        repo.write("note.txt", "tracked\n").await?;
+        repo.git(&["add", "note.txt"]).await?;
+        repo.git(&["commit", "-m", "base"]).await?;
+        repo.write("note.txt", "edited\n").await?;
+
+        let path = repo.root().join(".git/config");
+        let mut config = tokio::fs::read(&path).await?;
+        config.extend_from_slice(b"\n[remote \"origin\"]\n\turl = https://example.invalid/\xff\n");
+        tokio::fs::write(&path, config).await?;
+
+        let git = repo.full().await?.value(repo.root());
+        assert_eq!(git["currentBranch"], "main");
+        assert_eq!(git["isDirty"], true);
+        assert!(git["remoteUrl"].is_null());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_observation_keeps_dirty_status_without_an_upstream_name() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = Repo::new().await?;
+        repo.write("note.txt", "tracked\n").await?;
+        repo.git(&["add", "note.txt"]).await?;
+        repo.git(&["commit", "-m", "base"]).await?;
+        repo.write("note.txt", "edited\n").await?;
+        let head = text(
+            repo.root(),
+            &["rev-parse", "HEAD"],
+            &repo.env,
+            repo.cancel.clone(),
+        )
+        .await?;
+        let upstream = std::ffi::OsStr::from_bytes(b"upstream-\xff");
+        tokio::fs::write(
+            repo.root().join(".git/refs/heads").join(upstream),
+            format!("{head}\n"),
+        )
+        .await?;
+        let path = repo.root().join(".git/config");
+        let mut config = tokio::fs::read(&path).await?;
+        config.extend_from_slice(b"\n[branch \"main\"]\n\tremote = .\n\tmerge = refs/heads/upstream-\xff\n");
+        tokio::fs::write(&path, config).await?;
+
+        let git = repo.full().await?.value(repo.root());
+        assert_eq!(git["currentBranch"], "main");
+        assert_eq!(git["isDirty"], true);
+        assert!(git["upstreamRef"].is_null());
+        assert!(git["aheadOfOrigin"].is_null());
+        Ok(())
     }
 
     #[tokio::test]

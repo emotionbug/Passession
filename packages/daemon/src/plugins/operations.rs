@@ -298,8 +298,9 @@ impl PluginService {
     pub async fn remove_plugin(&self, id: &str) -> Result<()> {
         let _operation = self.operations.lock().await;
         self.source(id)?;
+        let managed = self.managed()?;
         self.patch_source(id, None).await?;
-        self.managed()?.remove(id).await?;
+        managed.remove(id).await?;
         let app = self.app.upgrade().context("Daemon is shutting down")?;
         let path = app.home.join("plugin-settings").join(id);
         drop(app);

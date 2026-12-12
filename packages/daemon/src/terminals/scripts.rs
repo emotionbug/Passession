@@ -567,7 +567,7 @@ impl Scripts {
             .ok_or_else(|| anyhow!("Script '{name}' did not produce a status record"))
     }
     pub async fn stop_workspace(&self, id: &str) -> Result<()> {
-        self.stop_setup(id).await?;
+        let mut failure = self.stop_setup(id).await.err();
         let names: Vec<_> = self
             .inner
             .entries
@@ -578,9 +578,12 @@ impl Scripts {
             .map(|((_, name), _)| name.clone())
             .collect();
         for name in names {
-            self.stop(id, &name).await?;
+            if let Err(error) = self.stop(id, &name).await {
+                tracing::warn!(%error, workspace_id=id, script_name=%name, "Failed to stop workspace script");
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     pub fn remove_workspace_runtime(&self, id: &str) {
         self.inner

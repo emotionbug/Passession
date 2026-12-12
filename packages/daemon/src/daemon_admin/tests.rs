@@ -244,6 +244,27 @@ fn archive_extraction_preserves_executable_and_runtime_assets() {
         );
     }
 }
+#[test]
+fn diagnostics_retains_the_available_workspace_or_project_counts() {
+    let workspace = diagnostics::workspace_section(
+        Err(anyhow::anyhow!("project lookup failed")),
+        Ok(vec![
+            json!({"kind":"worktree"}),
+            json!({"kind":"worktree","archivedAt":1}),
+        ]),
+    );
+    assert!(workspace.contains("Projects error: project lookup failed"));
+    assert!(workspace.contains("Workspaces: 1 active / 2 total"));
+    assert!(workspace.contains("Workspaces by kind: worktree=1"));
+
+    let projects = diagnostics::workspace_section(
+        Ok(vec![json!({})]),
+        Err(anyhow::anyhow!("workspace lookup failed")),
+    );
+    assert!(projects.contains("Projects: 1 active / 1 total"));
+    assert!(projects.contains("Workspaces error: workspace lookup failed"));
+}
+
 #[tokio::test]
 async fn diagnostics_tail_is_bounded_and_redacts_secrets() {
     let temp = tempfile::tempdir().unwrap();

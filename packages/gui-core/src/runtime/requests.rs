@@ -637,6 +637,16 @@ pub(crate) fn gui_request(
     response_type: String,
     timeout: Option<Duration>,
 ) {
+    let in_use = core.requests.borrow().contains_key(&request_id)
+        || core.observations.borrow().contains_key(&request_id);
+    if in_use {
+        // A correlated error would itself claim the original caller's identity.
+        core.error(
+            Some(&host_id),
+            invalid_request("Request identity is already in use"),
+        );
+        return;
+    }
     let Some(host) = core.host_for(&host_id) else {
         core.respond(
             &host_id,

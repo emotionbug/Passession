@@ -24,6 +24,7 @@ pub struct Question {
     pub question: String,
     pub header: String,
     answer_key: Option<String>,
+    verbatim: bool,
     pub options: Vec<Value>,
     pub multi_select: bool,
     pub allow_other: bool,
@@ -37,6 +38,10 @@ pub struct Question {
 }
 
 impl Question {
+    fn answer_text<'a>(&self, text: &'a str) -> &'a str {
+        if self.verbatim { text } else { text.trim() }
+    }
+
     pub fn shows_text_input(&self) -> bool {
         self.options.is_empty() || self.allow_other
     }
@@ -103,6 +108,8 @@ pub fn questions(request: &Value) -> Option<Vec<Question>> {
     }
     let mut out = Vec::new();
     let elicitation = is_elicitation(request);
+    let metadata = get(request, "metadata");
+    let omp = get(metadata, "ompAskForm") == true || get(metadata, "ompExtensionUi") == true;
     for q in raw {
         let question = q.get("question")?.as_str()?;
         let header = q.get("header")?.as_str()?;
@@ -132,6 +139,7 @@ pub fn questions(request: &Value) -> Option<Vec<Question>> {
             question: question.to_owned(),
             header: header.to_owned(),
             answer_key,
+            verbatim: elicitation || (omp && options.is_empty()),
             options: options.clone(),
             multi_select,
             allow_other: is_true(get(q, "allowOther")) || is_true(get(q, "isOther")),
@@ -196,7 +204,7 @@ impl CardState {
         if self
             .other_texts
             .get(&index)
-            .is_some_and(|t| if q.answer_key.is_some() { !t.is_empty() } else { !t.trim().is_empty() })
+            .is_some_and(|t| !q.answer_text(t).is_empty())
         {
             return true;
         }
@@ -218,7 +226,7 @@ impl CardState {
             let text = self
                 .other_texts
                 .get(&i)
-                .map(|t| t.trim().to_owned())
+                .map(|t| q.answer_text(t).to_owned())
                 .unwrap_or_default();
             if q.shows_text_input() {
                 if !text.is_empty() {
@@ -262,9 +270,7 @@ impl CardState {
                 .map(|o| str_of(get(o, "label")))
                 .collect();
             let mut entry = json!({"options": options});
-            let text = self.other_texts.get(&i).map_or("", |t| {
-                if q.answer_key.is_some() { t.as_str() } else { t.trim() }
-            });
+            let text = self.other_texts.get(&i).map_or("", |t| q.answer_text(t));
             if q.shows_text_input() && !text.is_empty() {
                 entry["other"] = json!(text);
             }
@@ -1335,8 +1341,9 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
     // The answer names its fields; the form's HTML need not travel back.
     input.remove("html");
     if dismiss {
-        let submit_empty =
-            !rules_advisory(r) && qs.iter().all(|q| q.allow_empty && q.options.is_empty());
+        let submit_empty = !rules_advisory(r)
+            && get(get(r, "metadata"), "ompExtensionUi") != true
+            && qs.iter().all(|q| q.allow_empty && q.options.is_empty());
         if !submit_empty {
             return json!({"behavior": "deny", "message": "Dismissed by user"});
         }
@@ -1349,6 +1356,26 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_dismiss_cancels_even_an_edited_optional_field_and_submit_keeps_whitespace() {
+        for metadata in [json!({"ompAskForm":true,"formRulesAdvisory":true}), json!({"ompExtensionUi":true})] {
+            let request = json!({"id":"q","kind":"question","metadata":metadata,"input":{"questions":[
+                {"question":"Edit","header":"Text","options":[],"allowEmpty":true,"defaultText":"initial"}
+            ]}});
+            let qs = questions(&request).unwrap();
+            let mut state = CardState::for_request(&request);
+            for value in ["  line one\nline two  ", "   ", ""] {
+                state.set_other(&qs[0], 0, value);
+                let input = &question_response(&request, &qs, &state, false)["updatedInput"];
+                assert_eq!(input["answers"]["Text"], value);
+                assert_eq!(input["selections"]["Text"]["other"].as_str().unwrap_or(""), value);
+                let cancel = question_response(&request, &qs, &state, true);
+                assert_eq!(cancel["behavior"], "deny");
+                assert!(cancel.get("updatedInput").is_none());
+            }
+        }
+    }
 
     #[test]
     fn provider_defaults_prefill_the_card_and_answers_keep_comma_labels() {

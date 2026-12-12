@@ -198,9 +198,6 @@ impl HostsService {
             if reported_os(&row["os"]).is_none() {
                 row["os"] = Value::Null;
             }
-            if row["enabled"] == true {
-                Target::parse(field(row, "connection")?)?;
-            }
             row["status"] = json!(if row["enabled"] == true {
                 "connecting"
             } else {

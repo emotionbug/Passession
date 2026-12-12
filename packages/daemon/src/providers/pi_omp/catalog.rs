@@ -71,8 +71,9 @@ pub fn model(model: &Value, provider: &str, omp: bool) -> Value {
     let reported: Vec<&str> = if omp {
         efforts
             .map(|efforts| {
-                std::iter::once("auto")
-                    .chain(levels.iter().copied())
+                levels[1..]
+                    .iter()
+                    .copied()
                     .filter(|level| efforts.iter().any(|v| v == *level))
                     .collect()
             })
@@ -114,7 +115,11 @@ pub fn model(model: &Value, provider: &str, omp: bool) -> Value {
     }
     .to_string();
     if omp {
-        supported.retain(|level| *level != "auto");
+        // OMP's model record lists concrete efforts only. Off and Auto
+        // are selectors, not efforts, and neither changes the model default.
+        if has_reported {
+            supported.insert(0, "off");
+        }
         supported.insert(0, "auto");
     }
     result["thinkingOptions"] = json!(
@@ -197,4 +202,23 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omp_effort_lists_do_not_hide_off_or_change_the_model_default() {
+        let entry = model(&json!({
+            "id":"one","provider":"local","reasoning":true,
+            "thinking":{"mode":"effort","efforts":["low","high"],"defaultLevel":"high"}
+        }), "omp", true);
+        let options = entry["thinkingOptions"].as_array().unwrap();
+        for level in ["off", "auto", "low", "high"] {
+            assert!(options.iter().any(|option| option["id"] == level));
+        }
+        assert!(!options.iter().any(|option| option["id"] == "medium"));
+        assert_eq!(entry["defaultThinkingOptionId"], "high");
+    }
 }

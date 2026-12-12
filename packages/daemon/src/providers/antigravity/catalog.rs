@@ -65,19 +65,21 @@ pub async fn discover(
 pub fn parse_models(output: &str, provider: &str) -> Result<Value> {
     let mut models = Vec::new();
     let mut ids = HashSet::new();
-    for line in output.trim().split('\n') {
-        let fields: Vec<_> = line.trim_end_matches('\r').split('\t').collect();
-        if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() {
-            return Err(Error::new("INVALID_CATALOG", "Invalid `agy models` output").into());
+    for (index, line) in output.trim_matches(['\r', '\n']).lines().enumerate() {
+        let Some((id, label)) = line.split_once('\t').filter(|(id, label)| {
+            !id.is_empty() && !label.is_empty() && !label.contains('\t')
+        }) else {
+            tracing::warn!(%provider, model_index = index, "Skipping malformed Antigravity model");
+            continue;
+        };
+        if !ids.insert(id) {
+            tracing::warn!(%provider, model_index = index, "Skipping duplicate Antigravity model");
+            continue;
         }
-        if !ids.insert(fields[0]) {
-            return Err(Error::new(
-                "INVALID_CATALOG",
-                format!("Duplicate Antigravity model: {}", fields[0]),
-            )
-            .into());
-        }
-        models.push(json!({"id":fields[0],"label":fields[1],"provider":provider,"isDefault":false,"thinkingOptions":[]}));
+        models.push(json!({"id":id,"label":label,"provider":provider,"isDefault":false,"thinkingOptions":[]}));
+    }
+    if models.is_empty() {
+        return Err(Error::new("INVALID_CATALOG", "Invalid `agy models` output").into());
     }
     Ok(json!({"models":models,"modes":modes(),"defaultModeId":"full-access"}))
 }

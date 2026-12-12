@@ -6,6 +6,7 @@ use std::path::Path;
 #[path = "timeline_stream.rs"]
 mod stream;
 pub use stream::{StreamCoalescer, SubagentStorageUnavailable, SubagentStore, public_subagent};
+pub(crate) use stream::SubagentReplay;
 #[path = "timeline_history.rs"]
 mod history;
 #[path = "timeline_reconcile.rs"]

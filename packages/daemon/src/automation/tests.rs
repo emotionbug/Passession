@@ -7,13 +7,83 @@ async fn service() -> (tempfile::TempDir, AutomationService) {
     assert!(
         service
             .store
-            .set(Store::open(dir.path().join("schedules")).await.unwrap())
+            .set(Ok(Store::open(dir.path().join("schedules")).await.unwrap()))
             .is_ok()
     );
     (dir, service)
 }
 fn input() -> Value {
     json!({"name":" heartbeat ","prompt":" check status ","cadence":{"type":"every","everyMs":60000},"target":{"type":"agent","agentId":"00000000-0000-4000-8000-000000000001"}})
+}
+
+#[tokio::test]
+async fn invalid_schedule_store_does_not_block_startup_or_skill_requests() -> Result<()> {
+    use crate::transport::{OutboundFrame, SourceConfig};
+    use std::sync::RwLock;
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("daemon");
+    let user_home = dir.path().join("user");
+    let bin = dir.path().join("bin");
+    tokio::fs::create_dir(&home).await?;
+    tokio::fs::create_dir(&user_home).await?;
+    let app = AppState::new(home.clone(), user_home, bin.join("paseo"));
+    let skill = bin.join("skills").join("example");
+    tokio::fs::create_dir_all(&skill).await?;
+    tokio::fs::write(skill.join("SKILL.md"), b"Example").await?;
+    app.config.initialize().await?;
+    let schedules = home.join("schedules");
+    tokio::fs::write(&schedules, b"not a directory").await?;
+
+    app.automation.initialize().await?;
+    assert_eq!(
+        app.automation
+            .complete_for_agent("00000000-0000-4000-8000-000000000001")
+            .await?,
+        0
+    );
+    let (context, mut frames) = RequestContext::attach(SourceConfig {
+        id: "automation-test".into(),
+        session_id: "automation-test".into(),
+        client_id: "automation-test".into(),
+        capabilities: json!({}),
+        principal: json!({"kind":"owner"}),
+        permissions: Arc::new(RwLock::new(
+            crate::transport::permissions::OWNER_PERMISSIONS
+                .iter()
+                .map(|permission| (*permission).to_owned())
+                .collect(),
+        )),
+        routed: false,
+        app_version: None,
+        cancel: CancellationToken::new(),
+    });
+    for kind in ["schedule/list", "agent.skills.get_status.request"] {
+        let message = json!({"type":kind, "requestId":kind});
+        let request = context.for_request(message.clone());
+        assert!(app.automation.handle(&request, &message).await?);
+        let frame = frames.recv().await.unwrap();
+        let OutboundFrame::Text(text) = &frame.frame else {
+            panic!("expected text response")
+        };
+        let response = serde_json::from_str::<Value>(text)?;
+        let response = &response["message"];
+        if kind == "schedule/list" {
+            assert_eq!(response["type"], "rpc_error");
+            assert!(
+                response["payload"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Could not open schedule store")
+            );
+        } else {
+            assert_eq!(response["type"], "agent.skills.get_status.response");
+            assert_eq!(response["payload"]["available"], json!(["example"]));
+        }
+    }
+    assert_eq!(tokio::fs::read(&schedules).await?, b"not a directory");
+    app.automation.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -79,10 +149,13 @@ async fn claim_is_durable_and_cannot_replay_after_uncertain_finalization() {
     assert!(
         restarted
             .store
-            .set(Store::open(dir.path().join("schedules")).await.unwrap())
+            .set(Ok(Store::open(dir.path().join("schedules")).await.unwrap()))
             .is_ok()
     );
-    restarted.recover().await.unwrap();
+    restarted
+        .recover(restarted.store().unwrap())
+        .await
+        .unwrap();
     let schedule = restarted.inspect(id).await.unwrap();
     assert_eq!(schedule["runs"][0]["status"], "failed");
     assert_eq!(
@@ -92,6 +165,77 @@ async fn claim_is_durable_and_cannot_replay_after_uncertain_finalization() {
     assert_eq!(schedule["nextRunAt"], "2026-10-02T12:01:00.000Z");
     assert!(restarted.claim(id, false, now).await.unwrap().is_none());
 }
+#[tokio::test]
+async fn bad_schedule_does_not_block_restart_recovery_or_later_due_schedules() {
+    let (_dir, service) = service().await;
+    let store = service.store().unwrap();
+    let now = service.now();
+    let broken = service.create(&input()).await.unwrap();
+    let healthy = service.create(&input()).await.unwrap();
+    let broken_id = broken["id"].as_str().unwrap();
+    let healthy_id = healthy["id"].as_str().unwrap();
+    service.claim(broken_id, true, now).await.unwrap().unwrap();
+    let mut broken = store.require(broken_id).await.unwrap();
+    broken.created_at = timestamp(now - chrono::Duration::minutes(1));
+    broken.next_run_at = Some("invalid deadline".into());
+    store.write(&broken).await.unwrap();
+
+    service.claim(healthy_id, true, now).await.unwrap().unwrap();
+    service.recover(store).await.unwrap();
+    let recovered = service.inspect(healthy_id).await.unwrap();
+    assert_eq!(recovered["runs"][0]["status"], "failed");
+    assert_eq!(recovered["nextRunAt"], "2026-10-01T12:01:00.000Z");
+    assert_eq!(
+        service.inspect(broken_id).await.unwrap()["runs"][0]["status"],
+        "running"
+    );
+    assert!(service.claim(broken_id, true, now).await.is_err());
+
+    let mut due = store.require(healthy_id).await.unwrap();
+    due.expires_at = Some(timestamp(now));
+    store.write(&due).await.unwrap();
+    service.tick().await.unwrap();
+    assert_eq!(
+        service.inspect(healthy_id).await.unwrap()["status"],
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn orphan_sweep_continues_after_a_schedule_cannot_be_saved() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let app = AppState::new(home.clone(), dir.path().into(), std::env::current_exe()?);
+    app.config.initialize().await?;
+    app.agents.initialize().await?;
+    let schedules = home.join("schedules");
+    let now = date("2026-10-01T12:00:00Z")?;
+    let service = AutomationService::with_clock(Arc::downgrade(&app), Arc::new(move || now));
+    assert!(
+        service
+            .store
+            .set(Ok(Store::open(schedules.clone()).await?))
+            .is_ok()
+    );
+    let store = service.store()?;
+
+    let broken = service.create(&input()).await?;
+    let broken_id = broken["id"].as_str().unwrap();
+    let mut broken = store.require(broken_id).await?;
+    broken.created_at = timestamp(now - chrono::Duration::minutes(1));
+    store.write(&broken).await?;
+    let healthy = service.create(&input()).await?;
+    let healthy_id = healthy["id"].as_str().unwrap();
+
+    let broken_path = schedules.join(format!("{broken_id}.json"));
+    tokio::fs::remove_file(&broken_path).await?;
+    tokio::fs::create_dir(&broken_path).await?;
+    service.sweep_orphans(store).await?;
+    assert_eq!(service.inspect(broken_id).await?["status"], "active");
+    assert_eq!(service.inspect(healthy_id).await?["status"], "completed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn manual_paused_runs_do_not_advance_or_complete_cadence() {
     let (_dir, service) = service().await;
@@ -145,7 +289,7 @@ async fn manual_run_outlives_its_request_and_commits_its_outcome() {
     assert!(
         service
             .store
-            .set(Store::open(app.home.join("schedules")).await.unwrap())
+            .set(Ok(Store::open(app.home.join("schedules")).await.unwrap()))
             .is_ok()
     );
     app.agents
@@ -190,6 +334,34 @@ async fn manual_run_outlives_its_request_and_commits_its_outcome() {
             .contains("no longer exists")
     );
     assert_eq!(service.inspect(&id).await.unwrap()["status"], "completed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_schedule_event_does_not_block_other_external_edits() {
+    let (dir, service) = service().await;
+    let created = service.create(&input()).await.unwrap();
+    let store = service.store().unwrap();
+    let mut schedule = store.require(created["id"].as_str().unwrap()).await.unwrap();
+    schedule.prompt = "edited externally".into();
+    let schedules = dir.path().join("schedules");
+    let path = schedules.join(format!("{}.json", schedule.id));
+    tokio::fs::write(&path, serde_json::to_vec(&schedule).unwrap())
+        .await
+        .unwrap();
+    let broken = schedules.join("broken.json");
+    std::os::unix::fs::symlink("broken.json", &broken).unwrap();
+    {
+        let _writer = store.writer.lock().await;
+        store
+            .refresh_changed_paths(HashSet::from([broken]), false)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        service.inspect(&schedule.id).await.unwrap()["prompt"],
+        "edited externally"
+    );
 }
 
 #[tokio::test]

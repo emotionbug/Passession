@@ -793,18 +793,34 @@ pub fn humanize_tool_name(name: &str) -> String {
     capitalize(&split_separators(trimmed).to_lowercase())
 }
 
-fn canonical_display(detail: &Value, cwd: Option<&str>) -> (String, Option<String>) {
+fn additional_edit_paths(metadata: &Value) -> impl Iterator<Item = &str> {
+    list(get(metadata, "additionalEditPaths")).iter().filter_map(non_empty_str)
+}
+
+fn canonical_display(
+    detail: &Value,
+    metadata: &Value,
+    cwd: Option<&str>,
+) -> (String, Option<String>) {
     let s = |key: &str| Some(str_of(get(detail, key)).to_owned());
     match str_of(get(detail, "type")) {
         "shell" => ("Shell".into(), s("command")),
-        "read" => (
-            "Read".into(),
-            Some(strip_cwd_prefix(str_of(get(detail, "filePath")), cwd)),
-        ),
-        "edit" => (
-            "Edit".into(),
-            Some(strip_cwd_prefix(str_of(get(detail, "filePath")), cwd)),
-        ),
+        "read" => {
+            let mut path = strip_cwd_prefix(str_of(get(detail, "filePath")), cwd);
+            if let Some(rev) = non_empty_str(get(metadata, "readRevision")) {
+                path.push_str(" @ ");
+                path.push_str(rev);
+            }
+            ("Read".into(), Some(path))
+        }
+        "edit" => {
+            let mut paths = strip_cwd_prefix(str_of(get(detail, "filePath")), cwd);
+            for path in additional_edit_paths(metadata) {
+                paths.push_str(", ");
+                paths.push_str(&strip_cwd_prefix(path, cwd));
+            }
+            ("Edit".into(), Some(paths))
+        }
         "write" => (
             "Write".into(),
             Some(strip_cwd_prefix(str_of(get(detail, "filePath")), cwd)),
@@ -951,31 +967,14 @@ fn path_from_shell_command(command: &str) -> Option<String> {
     Some(last.to_owned())
 }
 
-pub fn extract_tool_call_file_path(detail: &Value) -> Option<String> {
+fn extract_tool_call_file_path(detail: &Value, metadata: &Value) -> Option<String> {
     match str_of(get(detail, "type")) {
+        "read" if non_empty_str(get(metadata, "readRevision")).is_some() => None,
+        "edit" if additional_edit_paths(metadata).next().is_some() => None,
         "read" | "edit" | "write" => read_string(get(detail, "filePath")),
         "shell" => path_from_shell_command(str_of(get(detail, "command"))),
         _ => None,
     }
-}
-
-/// The image file a completed read showed the agent, by its extension; the
-/// timeline shows it under the call's row. OMP reads `image.png?q=…` to ask a
-/// vision model about the image; like Markdown image sources, the file path
-/// ends before `?` or `#`.
-pub fn read_image_path(detail: &Value, status: &str) -> Option<String> {
-    if str_of(get(detail, "type")) != "read" || status != "completed" {
-        return None;
-    }
-    let path = read_string(get(detail, "filePath"))?;
-    let file = path.split(['?', '#']).next()?;
-    let name = file.rsplit(['/', '\\']).next()?;
-    let (_, extension) = name.rsplit_once('.')?;
-    matches!(
-        extension.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
-    )
-    .then_some(path)
 }
 
 // ---- tool-call-detail-state.ts ----
@@ -1069,6 +1068,22 @@ pub struct ToolCallPresentation {
 }
 
 impl ToolCallPresentation {
+    /// A preview reads from the working tree, never from a historical revision.
+    pub fn read_image_path(&self) -> Option<&str> {
+        if get(&self.detail, "type") != "read" || self.status != "completed" {
+            return None;
+        }
+        let path = self.open_file_path.as_deref()?;
+        // OMP may suffix an image path with a vision question.
+        let file = path.split(['?', '#']).next()?;
+        let name = file.rsplit(['/', '\\']).next()?;
+        let (_, extension) = name.rsplit_once('.')?;
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg"
+        )
+        .then_some(path)
+    }
     pub fn is_plan(&self) -> bool {
         get(&self.detail, "type") == "plan"
     }
@@ -1125,7 +1140,7 @@ pub fn build_tool_call_presentation(
     let (display_name, mut summary) = match paseo {
         Some(p) => p,
         None => {
-            let (canonical_name, canonical_summary) = canonical_display(&raw_detail, cwd);
+            let (canonical_name, canonical_summary) = canonical_display(&raw_detail, metadata, cwd);
             let lower = name.trim().to_lowercase();
             let unknown = get(&raw_detail, "type") == "unknown";
             let (override_name, override_summary): (Option<&str>, Option<String>) =
@@ -1200,7 +1215,7 @@ pub fn build_tool_call_presentation(
     };
     ToolCallPresentation {
         icon: resolve_tool_call_icon(&name, Some(&detail), agent_message.is_object()),
-        open_file_path: extract_tool_call_file_path(&detail),
+        open_file_path: extract_tool_call_file_path(&detail, metadata),
         tool_name: name,
         detail,
         display_name,
@@ -1252,11 +1267,14 @@ pub fn build_overview_summary(calls: &[std::rc::Rc<Value>]) -> (OverviewSummary,
         if is_paseo_tool_name(name) || normalized.starts_with("paseo_") {
             summary.paseo_call_count += 1;
         } else if kind == "edit" || kind == "write" {
-            edited.insert(str_of(get(detail, "filePath")).to_owned());
+            edited.insert(str_of(get(detail, "filePath")));
+            if kind == "edit" {
+                edited.extend(additional_edit_paths(get(item, "metadata")));
+            }
         } else if kind == "shell" {
             summary.command_count += 1;
         } else if kind == "read" {
-            read.insert(str_of(get(detail, "filePath")).to_owned());
+            read.insert(str_of(get(detail, "filePath")));
         } else if kind == "search" || is_search_tool_name(&normalized) {
             summary.search_count += 1;
         } else {
@@ -1735,6 +1753,20 @@ mod eval_tests {
 }
 
 #[test]
+fn multi_file_edit_names_each_path_and_counts_distinct_files_across_calls() {
+    let edit = json!({"name":"edit","status":"completed","detail":{"type":"edit","filePath":"/work/a.txt"},
+        "metadata":{"additionalEditPaths":["/work/b.txt"]}});
+    let row = build_tool_call_presentation(&edit, Some("/work"), None);
+    assert_eq!(row.summary.as_deref(), Some("a.txt, b.txt"));
+    assert_eq!(row.open_file_path, None);
+    let write = json!({"name":"write","status":"completed","detail":{"type":"write","filePath":"/work/b.txt"}});
+    let single = build_tool_call_presentation(&write, Some("/work"), None);
+    assert_eq!(single.open_file_path.as_deref(), Some("/work/b.txt"));
+    let calls = [edit, write].map(|item| std::rc::Rc::new(json!({"item":item})));
+    assert_eq!(build_overview_summary(&calls).0.edited_file_count, 2);
+}
+
+#[test]
 fn tool_progress_only_overrides_running_summary() {
     for status in ["running", "executing", "completed", "failed", "canceled"] {
         let error = (status == "failed").then_some("tool failed");
@@ -1795,8 +1827,14 @@ mod read_image_tests {
 
     #[test]
     fn completed_reads_of_image_files_show_the_image() {
+        let presentation = |kind: &str, file: &str, status: &str, metadata: Value| {
+            build_tool_call_presentation(
+                &json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata}),
+                None, None,
+            )
+        };
         let path = |file: &str, status: &str| {
-            read_image_path(&json!({"type":"read","filePath":file}), status)
+            presentation("read", file, status, Value::Null).read_image_path().map(str::to_owned)
         };
         assert_eq!(
             path("/tmp/a.PNG", "completed").as_deref(),
@@ -1810,10 +1848,11 @@ mod read_image_tests {
         assert_eq!(path("/tmp/a.png", "failed"), None);
         assert_eq!(path("/tmp/png", "completed"), None);
         assert_eq!(path("/tmp/a.png.txt", "completed"), None);
-        assert_eq!(
-            read_image_path(&json!({"type":"write","filePath":"a.png"}), "completed"),
-            None
-        );
+        assert_eq!(presentation("write", "a.png", "completed", Value::Null).read_image_path(), None);
+        let historical = presentation("read", "a.png", "completed", json!({"readRevision":"HEAD~1"}));
+        assert_eq!(historical.summary.as_deref(), Some("a.png @ HEAD~1"));
+        assert_eq!(historical.open_file_path, None);
+        assert_eq!(historical.read_image_path(), None);
     }
 }
 

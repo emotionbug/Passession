@@ -313,27 +313,26 @@ async fn local(
                 }
                 .into(),
                 final_snapshot: snapshot,
-                last_message: manager.last_assistant_message(id).await?,
+                last_message: manager.last_assistant_preview(id).await,
                 reason: None,
             });
         }
-        let result = manager
-            .wait(
+        let (snapshot, permission) = manager
+            .wait_for_state(
                 &json!({"kind":"system","source":"finish-subscription"}),
                 id,
                 json!({"waitForActive":true}),
                 cancel.clone(),
             )
             .await?;
-        let snapshot = manager.agent_snapshot(id).await?;
         Ok::<_, anyhow::Error>(Outcome {
-            status: if !result["permission"].is_null() && result["permission"] != false {
+            status: if !permission.is_null() && permission != false {
                 "permission".into()
             } else {
-                result["status"].as_str().unwrap_or("idle").into()
+                snapshot["status"].as_str().unwrap_or("idle").into()
             },
-            final_snapshot: snapshot,
-            last_message: result["lastMessage"].as_str().map(str::to_owned),
+            final_snapshot: Some(snapshot),
+            last_message: manager.last_assistant_preview(id).await,
             reason: None,
         })
     };
@@ -370,11 +369,11 @@ async fn local_updates(
         }
         if event["type"] == "agent_stream" && relevant(&event["event"]) {
             let snapshot = manager.agent_snapshot(id).await?;
-            let last = manager.last_assistant_message(id).await?;
+            let last = manager.last_assistant_preview(id).await;
             buffer.observe(snapshot, Some(&event["event"]), last).await;
         } else if event["type"] == "agent_state" && event["agent"]["lifecycle"] != "idle" {
             let snapshot = manager.agent_snapshot(id).await?;
-            let last = manager.last_assistant_message(id).await?;
+            let last = manager.last_assistant_preview(id).await;
             buffer.observe(snapshot, None, last).await;
         }
     }
@@ -538,6 +537,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(manager.agent_snapshot(id).await.unwrap().unwrap()["id"], id);
+    }
+
+    #[tokio::test]
+    async fn finish_observation_reports_terminal_state_when_preview_is_unreadable() -> Result<()> {
+        use crate::agent::storage::AgentStorage;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let store = manager
+            .storage
+            .get_or_init(|| async { AgentStorage::new(app.home.clone()) })
+            .await;
+        let id = "00000000-0000-4000-8000-000000000045";
+        store.upsert(json!({
+            "id":id,"provider":"mock","cwd":root.path(),"lastStatus":"closed",
+            "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+        })).await?;
+        let path = manager.timeline_path(id)?;
+        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        tokio::fs::write(&path, b"not a timeline database").await?;
+
+        let record = FinishSubscription {
+            id: "watch".into(),
+            caller_agent_id: "parent".into(),
+            child_agent_id: id.into(),
+            server_id: None,
+            require_parent_ownership: None,
+        };
+        let observation = Observation::open(Arc::downgrade(&app), record, &CancellationToken::new());
+        let outcome = tokio::time::timeout(Duration::from_secs(1), observation.next()).await??;
+        assert_eq!(outcome.final_snapshot.unwrap()["status"], "closed");
+        assert!(outcome.last_message.is_none());
+        assert_eq!(tokio::fs::read(path).await?, b"not a timeline database");
+        observation.close().await;
+        Ok(())
     }
 
     fn permission(id: &str) -> Outcome {

@@ -885,6 +885,7 @@ impl Context<'_> {
                 },
             ));
         }
+        let has_section = requested.iter().any(|(_, result)| matches!(result, Ok(Some(_))));
         let mut items = Vec::new();
         for (kind, result) in results {
             match result {
@@ -901,11 +902,15 @@ impl Context<'_> {
                 }
                 Err(e)
                     if self.binary() != "gh"
+                        && !has_section
                         && !matches!(auth_state(&e), "cli_missing" | "unauthenticated") =>
                 {
                     return Err(e);
                 }
-                _ => {}
+                Err(error) => {
+                    tracing::warn!(%error, forge=%self.resolution.forge, kind, "Forge search section unavailable");
+                }
+                Ok(None) => {}
             }
         }
         let number = if self.binary() == "glab" {
@@ -1030,6 +1035,159 @@ fn http_status(dump: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct SearchAndCheckFixture {
+        log_error: &'static str,
+    }
+
+    #[async_trait]
+    impl ForgeIo for SearchAndCheckFixture {
+        async fn command(
+            &self,
+            spec: CommandSpec,
+            _limit: usize,
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> Result<CommandOutput> {
+            let (status, stdout, stderr) = match (
+                spec.program.as_str(),
+                spec.args[0].as_str(),
+                spec.args[1].as_str(),
+            ) {
+                ("glab", "issue", "list") => (1, "", "GitLab issues unavailable"),
+                ("glab", "mr", "list") => (0, r#"[{"iid":7,"title":"valid MR"}]"#, ""),
+                ("gh", "repo", "list") => (
+                    0,
+                    r#"[{"id":"bad","name":"missing-owner"},{"id":"good","name":"app","nameWithOwner":"org/app","url":"https://github.com/org/app"}]"#,
+                    "",
+                ),
+                ("gh", "config", "get") => (0, "https", ""),
+                ("gh", "pr", "list") => (
+                    0,
+                    r#"[{"title":"missing number"},{"number":8,"title":"valid PR"}]"#,
+                    "",
+                ),
+                ("gh", "issue", "list") => (0, r#"[{"number":3,"title":"valid issue"}]"#, ""),
+                ("gh", "api", "repos/org/app/check-runs/5") => (0, r#"{"id":5,"name":"CI"}"#, ""),
+                ("gh", "api", "repos/org/app/check-runs/5/annotations") => {
+                    (0, r#"[{"path":"src/lib.rs","message":"annotation"}]"#, "")
+                }
+                ("gh", "api", "repos/org/app/actions/runs/6/jobs") => (
+                    0,
+                    r#"{"jobs":[{"id":1,"name":"old","conclusion":"failure"},{"name":"bad","conclusion":"failure"},{"id":2,"name":"new","conclusion":"failure"}]}"#,
+                    "",
+                ),
+                ("gh", "api", "repos/org/app/actions/jobs/1/logs") => (1, "", self.log_error),
+                ("gh", "api", "repos/org/app/actions/jobs/2/logs") => (0, "useful log", ""),
+                _ => panic!("Unexpected forge command: {:?}", spec.args),
+            };
+            Ok(CommandOutput {
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.to_owned(),
+                status,
+            })
+        }
+
+        async fn http(
+            &self,
+            _request: HttpRequest,
+            _limit: usize,
+            _timeout: Duration,
+            _cancel: CancellationToken,
+        ) -> Result<HttpResponse> {
+            panic!("Unexpected forge HTTP request")
+        }
+    }
+
+    #[tokio::test]
+    async fn github_searches_keep_valid_rows_from_a_mixed_page() -> Result<()> {
+        let engine = ForgeEngine::with_io(Arc::new(SearchAndCheckFixture { log_error: "" }));
+        let ctx = Context {
+            engine: &engine,
+            cwd: Path::new("."),
+            env: &BTreeMap::new(),
+            cancel: &CancellationToken::new(),
+            resolution: &ForgeResolution {
+                forge: "github".into(),
+                host: "github.com".into(),
+                project_path: "org/app".into(),
+            },
+        };
+        let repositories = ctx.github("searchRepositories", &json!({})).await?;
+        let repositories = repositories.as_array().unwrap();
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0]["cloneUrl"], "https://github.com/org/app");
+        let results = ctx.search(&json!({})).await?;
+        let mut numbers: Vec<_> = results["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["number"].as_u64().unwrap())
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [3, 8]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forge_search_keeps_merge_requests_when_issues_fail() -> Result<()> {
+        let engine = ForgeEngine::with_io(Arc::new(SearchAndCheckFixture { log_error: "" }));
+        let ctx = Context {
+            engine: &engine,
+            cwd: Path::new("."),
+            env: &BTreeMap::new(),
+            cancel: &CancellationToken::new(),
+            resolution: &ForgeResolution {
+                forge: "gitlab".into(),
+                host: "gitlab.com".into(),
+                project_path: "org/app".into(),
+            },
+        };
+        let mixed = ctx.search(&json!({})).await?;
+        let items = mixed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["number"], 7);
+        assert_eq!(items[0]["kind"], "change_request");
+        let error = ctx.search(&json!({"kinds":["issue"]})).await.unwrap_err();
+        assert!(error_text(&error).contains("GitLab issues unavailable"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn github_check_details_keep_other_failed_jobs_when_a_log_is_missing() -> Result<()> {
+        let resolution = ForgeResolution {
+            forge: "github".into(),
+            host: "github.com".into(),
+            project_path: "org/app".into(),
+        };
+        let request = json!({"repoOwner":"org","repoName":"app","checkRunId":5,"workflowRunId":6});
+        for log_error in ["gh: Not Found (HTTP 404)", "gh: Forbidden (HTTP 403)"] {
+            let engine = ForgeEngine::with_io(Arc::new(SearchAndCheckFixture { log_error }));
+            let ctx = Context {
+                engine: &engine,
+                cwd: Path::new("."),
+                env: &BTreeMap::new(),
+                cancel: &CancellationToken::new(),
+                resolution: &resolution,
+            };
+            let result = ctx.github("getCheckDetails", &request).await;
+            if log_error.contains("403") {
+                assert!(error_text(&result.unwrap_err()).contains("HTTP 403"));
+                continue;
+            }
+            let details = result?;
+            assert_eq!(details["truncated"], true);
+            assert_eq!(details["annotations"][0]["message"], "annotation");
+            let jobs = details["failedJobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0]["jobId"], 1);
+            assert_eq!(jobs[0]["logTruncated"], true);
+            assert_eq!(jobs[1]["jobId"], 2);
+            assert_eq!(jobs[1]["logTail"], "useful log");
+            assert_eq!(jobs[1]["logTruncated"], false);
+        }
+        Ok(())
+    }
+
     #[test]
     fn tea_api_status_is_the_first_http_status_line() {
         assert_eq!(

@@ -22,7 +22,6 @@ pub const RELOADABLE: &[(&str, &str)] = &[
         "daemon.git.maxProcessConcurrency",
         "git.maxProcessConcurrency",
     ),
-    ("daemon.autoArchiveAfterMerge", "autoArchiveAfterMerge"),
     (
         "daemon.enableTerminalAgentHooks",
         "enableTerminalAgentHooks",
@@ -96,7 +95,6 @@ pub fn supported_patch(mut patch: Value, skills: bool) -> Result<Value> {
         "removeProviders",
         "metadataGeneration.providers",
         "idleRuntimeTimeoutMs",
-        "autoArchiveAfterMerge",
         "enableTerminalAgentHooks",
         "appendSystemPrompt",
         "terminalProfiles",
@@ -170,7 +168,6 @@ pub fn persist_patch(current: &Value, patch: &Value, remove: &[String]) -> Resul
         "relay.requireProtectedSecurity",
         "mcp.injectIntoAgents",
         "web.enabled",
-        "autoArchiveAfterMerge",
         "enableTerminalAgentHooks",
         "appendSystemPrompt",
         "terminalProfiles",

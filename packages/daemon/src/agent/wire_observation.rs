@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 #[path = "wire_directory.rs"]
 mod directory;
@@ -41,7 +41,7 @@ pub(super) async fn handle(
             tokio::spawn(async move {
                 let _viewers = viewers;
                 let cancel = owner.cancellation();
-                let mut pending = std::collections::VecDeque::new();
+                let mut pending = VecDeque::new();
                 loop {
                     if cancel.is_cancelled() {
                         break;
@@ -61,7 +61,9 @@ pub(super) async fn handle(
                                     match app.agents.timeline_epoch(id).await {
                                         Ok(Some(epoch)) => pending.push_back(std::sync::Arc::new(json!({"type":"timeline_replacement","agentId":id,"epoch":epoch}))),
                                         Ok(None) => {}
-                                        Err(_) => {let _ = owner.release().await; return;}
+                                        Err(error) => {
+                                            tracing::warn!(agent_id = id, %error, "Could not recover subscribed timeline epoch");
+                                        }
                                     }
                                 }
                                 continue;
@@ -89,8 +91,18 @@ pub(super) async fn handle(
                                 if !owner.context().is_modern() && event["initiatingSourceId"].as_str() == Some(owner.source_id()) {return Ok(());}
                                 owner.emit(json!({"type":"agent.timeline.replacement","payload":{"agentId":id,"epoch":event["epoch"]}})).await?;
                             } else {
-                                let timeline = app.agents.timeline(id,&json!({"direction":"tail","limit":0})).await?;
-                                let snapshot = app.agents.observe_agent_snapshot(id).await?;
+                                let replay = async {
+                                    let timeline = app.agents.timeline(id, &json!({"direction":"tail","limit":0})).await?;
+                                    let snapshot = app.agents.observe_agent_snapshot(id).await?;
+                                    Ok::<_, anyhow::Error>((timeline, snapshot))
+                                }.await;
+                                let (timeline, snapshot) = match replay {
+                                    Ok(replay) => replay,
+                                    Err(error) => {
+                                        tracing::warn!(agent_id = id, %error, "Could not replay subscribed timeline replacement");
+                                        return Ok(());
+                                    }
+                                };
                                 if let Some(rows) = timeline["rows"].as_array() {
                                     for row in rows {
                                         if supports_item(owner.context(),&row["item"]) {

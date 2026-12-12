@@ -65,26 +65,6 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
     raster_image_mime_type(path).unwrap_or("application/octet-stream")
 }
 
-/// actions.ts uploadFileAttachments: a file over the upload limit.
-#[derive(Clone, Debug)]
-pub struct FileTooLarge {
-    pub file_name: String,
-}
-
-/// Every selected file is size-checked before any upload starts.
-pub fn check_upload_sizes<'a>(
-    files: impl IntoIterator<Item = (&'a str, u64)>,
-) -> Result<(), FileTooLarge> {
-    for (name, size) in files {
-        if size > FILE_UPLOAD_MAX_BYTES {
-            return Err(FileTooLarge {
-                file_name: name.to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
 /// Hosts without forge search take the legacy GitHub attachment kinds.
 pub fn uses_legacy_forge(server_info: &Value) -> bool {
     get(get(server_info, "features"), "forgeSearch") != &Value::Bool(true)

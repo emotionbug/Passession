@@ -206,7 +206,10 @@ impl Platform {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             core: config.core.clone(),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            desktop: crate::desktop::DesktopShared::new(&config)?,
+            desktop: crate::desktop::DesktopShared::new(
+                config.app_version.clone(),
+                &crate::paths::app_paths().support_dir,
+            ),
             #[cfg(any(target_os = "android", target_os = "ios"))]
             mobile: crate::mobile::MobileShared::new(),
         });

@@ -95,6 +95,9 @@ impl AppState {
     async fn initialize(&self, options: &Value) -> Result<()> {
         self.config.initialize_with_overrides(options).await?;
         crate::logging::initialize(&self.config.snapshot()["log"])?;
+        for setting in self.config.take_startup_ignored() {
+            tracing::warn!(%setting, "Ignoring a stored daemon setting that cannot be used");
+        }
         // Under memory pressure systemd-oomd then kills the scope of the process
         // that caused it, not the daemon with every agent.
         #[cfg(target_os = "linux")]

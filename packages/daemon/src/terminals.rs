@@ -421,7 +421,7 @@ impl TerminalService {
         Ok(json!({"terminalId":id,"success":true}))
     }
     pub async fn kill_workspace(&self, id: &str) -> Result<()> {
-        self.scripts.stop_workspace(id).await?;
+        let mut failure = self.scripts.stop_workspace(id).await.err();
         let terminals: Vec<_> = self
             .terminals
             .read()
@@ -431,10 +431,13 @@ impl TerminalService {
             .map(|terminal| terminal.id.clone())
             .collect();
         for terminal in terminals {
-            self.kill(&terminal).await?;
+            if let Err(error) = self.kill(&terminal).await {
+                tracing::warn!(%error, workspace_id=id, terminal_id=%terminal, "Failed to clean up workspace terminal");
+                failure.get_or_insert(error);
+            }
         }
         self.workspace_env.write().unwrap().remove(id);
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     pub async fn script_list(&self, id: &str) -> Result<Vec<Value>> {
         self.scripts.list(id).await

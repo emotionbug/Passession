@@ -41,6 +41,85 @@ fn malformed_persisted_configuration_is_not_replaced() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"daemon\":");
 }
 
+/// A stored setting this build cannot use is left out of what is loaded and named, so the
+/// rest still loads. The file keeps it until a save replaces the file, and that save first
+/// keeps the replaced file beside it.
+#[test]
+fn unusable_settings_are_left_out_on_read_and_kept_beside_the_file_on_save() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let original = json!({
+        "version":1,
+        "daemon":{"listen":"127.0.0.1:6767","git":{"maxProcessConcurrency":"many"}},
+        "log":{"level":"verbose","format":"json"}
+    })
+    .to_string();
+    std::fs::write(&path, &original).unwrap();
+    let (loaded, ignored) = storage::read_reporting(home.path(), true, true).unwrap();
+    assert_eq!(
+        loaded,
+        json!({"version":1,"daemon":{"listen":"127.0.0.1:6767","git":{}},"log":{"format":"json"}})
+    );
+    assert_eq!(
+        ignored,
+        [
+            "daemon.git.maxProcessConcurrency: Expected number",
+            "log.level: Expected one of trace, debug, info, warn, error, fatal",
+        ]
+    );
+    assert_eq!(storage::read(home.path(), true, true).unwrap(), loaded);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let kept = home.path().join("config.json.invalid");
+    assert!(!kept.exists());
+
+    let mut edited = loaded.clone();
+    edited["daemon"]["appendSystemPrompt"] = json!("saved from the app");
+    storage::save(home.path(), &edited).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), original);
+    assert_eq!(
+        storage::read_reporting(home.path(), false, false).unwrap(),
+        (edited.clone(), vec![])
+    );
+    // A file that is usable in full is replaced without another copy.
+    std::fs::remove_file(&kept).unwrap();
+    storage::save(home.path(), &loaded).unwrap();
+    assert!(!kept.exists());
+
+    // A setting that fails closed is never left out: nothing loads.
+    std::fs::write(&path, r#"{"daemon":{"auth":{"password":"plain"},"tray":1}}"#).unwrap();
+    assert!(storage::read_reporting(home.path(), true, true).is_err());
+}
+
+/// The daemon starts and reloads with a stored setting it cannot use, runs with the rest, and
+/// names what it left out: once after startup, and in every reload report.
+#[tokio::test]
+async fn startup_and_reload_run_without_an_unusable_setting_and_name_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("daemon");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"version":1,"daemon":{"appendSystemPrompt":"kept"},"log":{"level":"verbose"}}"#,
+    )
+    .unwrap();
+    let app = crate::state::AppState::new(
+        home,
+        dir.path().join("user"),
+        dir.path().join("bin").join("paseo"),
+    );
+    app.config.initialize().await.unwrap();
+    let ignored = ["log.level: Expected one of trace, debug, info, warn, error, fatal"];
+    assert_eq!(app.config.take_startup_ignored(), ignored);
+    assert!(app.config.take_startup_ignored().is_empty());
+    assert_eq!(app.config.snapshot()["appendSystemPrompt"], "kept");
+    assert!(app.config.snapshot()["log"].get("level").is_none());
+
+    let report = app.config.reload().await.unwrap();
+    assert_eq!(report["ignoredSettings"], json!(ignored));
+    assert_eq!(report["appliedPaths"], json!([]));
+    assert_eq!(report["restartRequiredPaths"], json!([]));
+}
+
 #[test]
 fn unknown_persisted_settings_do_not_block_loading_or_change_current_settings() {
     let home = tempfile::tempdir().unwrap();

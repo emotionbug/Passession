@@ -532,5 +532,14 @@ async fn manual_omp_refresh_runs_only_target_helper_and_reads_native_models() {
     );
     assert_eq!(service.catalog("auto-omp", Some(&cwd), true).await.unwrap()["status"], "ready");
     assert!(fs::read_to_string(&auto_log).unwrap().starts_with("rpc:"));
+
+    let batch = [manual[0].clone(), "auto-omp".to_owned()];
+    service.refresh(Some(&cwd), Some(&batch), true).await.unwrap();
+    let failed = service.catalog(&manual[0], Some(&cwd), true).await.unwrap();
+    assert_eq!(failed["status"], "error");
+    assert_eq!(failed["error"], "OMP catalog refresh command must return a JSON array");
+    let healthy = service.catalog("auto-omp", Some(&cwd), true).await.unwrap();
+    assert_eq!(healthy["status"], "ready");
+    assert_eq!(healthy["models"][0]["id"], "extension/live");
     service.shutdown().await;
 }

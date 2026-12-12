@@ -22,12 +22,20 @@
             root.style.background = next.background;
         };
         setTheme(config);
-        const form = doc.querySelector("form");
+        // The OMP parser also accepts a fragment of controls without a form.
+        let form = doc.querySelector("form");
+        if (!form) {
+            form = doc.createElement("form");
+            while (doc.body.firstChild) form.appendChild(doc.body.firstChild);
+            doc.body.appendChild(form);
+        }
 
         // OMP adds a free-text Other answer to radio and checkbox groups; so does the card.
+        const otherInputs = new Map();
         for (const name of config.other) {
+            if (otherInputs.has(name)) continue;
             const group = [...doc.querySelectorAll("input[name]")].filter(
-                (input) => input.name === name && (input.type === "radio" || input.type === "checkbox"),
+                (input) => input.form === form && input.name === name && (input.type === "radio" || input.type === "checkbox"),
             );
             if (group.length === 0) continue;
             const last = group[group.length - 1];
@@ -41,7 +49,7 @@
             const text = doc.createElement("input");
             text.type = "text";
             text.placeholder = config.otherLabel;
-            text.dataset.paseoOther = name;
+            otherInputs.set(name, text);
             text.addEventListener("input", () => {
                 box.checked = text.value.trim() !== "";
             });
@@ -51,20 +59,18 @@
 
         function submit() {
             // A form whose rules are advisory is sent as it stands (`enforceRules: false`).
-            if (form && config.enforceRules !== false && !form.reportValidity()) {
+            if (config.enforceRules !== false && !doc.defaultView.HTMLFormElement.prototype.reportValidity.call(form)) {
                 post({ type: "invalid" });
                 return;
             }
-            const values = {};
-            const other = {};
-            const entries = form ? new FormData(form) : [];
+            // Every control name is data, including "constructor" and "__proto__".
+            const values = Object.create(null);
+            const other = Object.create(null);
+            const entries = new FormData(form);
             for (const [name, value] of entries) {
                 if (typeof value !== "string") continue;
-                if (value === OTHER) {
-                    const text = [...doc.querySelectorAll("input[data-paseo-other]")].find(
-                        (input) => input.dataset.paseoOther === name,
-                    );
-                    other[name] = text ? text.value : "";
+                if (value === OTHER && otherInputs.has(name)) {
+                    other[name] = otherInputs.get(name).value;
                     continue;
                 }
                 (values[name] = values[name] || []).push(value);
@@ -90,12 +96,10 @@
             },
             true,
         );
-        if (form) {
-            form.addEventListener("submit", (event) => {
-                event.preventDefault();
-                submit();
-            });
-        }
+        doc.addEventListener("submit", (event) => {
+            event.preventDefault();
+            if (event.target === form) submit();
+        });
 
         // The page is as tall as its content and never scrolls: the wheel scrolls the
         // conversation around it, except over an element that can still scroll that way.

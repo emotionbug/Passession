@@ -384,7 +384,8 @@ impl CoreHandle {
             .map_err(|_| CoreError::new("CORE_CLOSED", "Client runtime closed", false))?
     }
 
-    /// Sends one correlated request. A string `requestId` in `message` is used verbatim.
+    /// Sends one correlated request. A string `requestId` in `message` is used verbatim and must
+    /// not match an active request or observation.
     pub fn request(&self, host_id: &str, message: Value, response_type: &str) -> RequestId {
         self.request_with_timeout(
             host_id,

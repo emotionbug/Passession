@@ -104,8 +104,10 @@ impl AgentManager {
             .cloned()
             .unwrap_or(json!({}));
         merge(&mut config, &record["config"]);
-        if let Some(mode) = record.get("lastModeId").filter(|v| !v.is_null()) {
-            config["modeId"] = mode.clone();
+        // A live cell may still carry the lastModeId it was loaded from.
+        // Reload must use the effective mode, just like a cold resume.
+        if let Some(mode) = text(record, "currentModeId").or_else(|| text(record, "lastModeId")) {
+            config["modeId"] = json!(mode);
         }
         merge(&mut config, overrides);
         config["provider"] = json!(provider);
@@ -749,7 +751,7 @@ impl AgentManager {
                 let events = serde_json::Deserializer::from_reader(std::io::BufReader::new(children))
                     .into_iter::<Value>().map(|event| event.map_err(anyhow::Error::from));
                 store.lock().map_err(|_| anyhow!("Subagent lock poisoned"))?
-                    .replay_history(root.as_deref(), &id_owned, events, false)?
+                    .replay_history(root.as_deref(), &id_owned, events, timeline::SubagentReplay::Parent)?
             };
             Ok::<_, anyhow::Error>((epoch, outputs))
         })
@@ -2226,6 +2228,28 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn omp_live_reload_keeps_the_latest_approval_mode_after_a_cold_resume() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        let resumed = manager.resume(&id, json!({}), false).await?;
+        assert_eq!(resumed["currentModeId"], "ask");
+        for mode in ["write", "ask"] {
+            manager.control(&owner, &id, "set_mode", json!({"modeId":mode})).await?;
+            let reopened = manager.reload(&id, json!({}), false).await?;
+            assert_eq!(reopened["currentModeId"], mode);
+            assert_eq!(reopened["persistence"]["metadata"]["modeId"], mode);
+            assert_eq!(reopened["persistence"]["sessionId"], resumed["persistence"]["sessionId"]);
+        }
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn omp_cold_model_recovery_preserves_history_and_the_explicit_choice() -> Result<()> {
         let (root, app, id) = omp_control_fixture(None).await?;
         let manager = &app.agents;
@@ -2306,6 +2330,33 @@ pub(super) mod tests {
         assert!(items.iter().any(|item| item["text"] == "previous question"));
         let cell = manager.cell(&id).await?;
         manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_cycle_publishes_the_next_prompt_settings_before_acknowledging() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        for (command, field, expected) in [
+            ("/next-model", "model", "openai-codex/one"),
+            ("/next-thinking", "thinkingOptionId", "high"),
+            ("/NEXT-THINKING", "thinkingOptionId", "auto"),
+        ] {
+            manager
+                .send_immediate(
+                    &json!({"kind":"owner"}),
+                    &id,
+                    json!({"prompt":command, "clientMessageId":command}),
+                )
+                .await?;
+            let snapshot = manager.agent_snapshot(&id).await?.unwrap();
+            assert_eq!(snapshot["config"][field], expected);
+            assert_eq!(snapshot["runtimeInfo"][field], expected);
+        }
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
         app.providers.catalogs.shutdown().await;
         app.transport.shutdown().await?;
         Ok(())
@@ -3233,7 +3284,7 @@ pub(super) mod tests {
         let home = root.path().join("paseo");
         let original = root.path().join("original.jsonl");
         let records = [
-            json!({"type":"title","title":"History fixture","v":1}),
+            json!({"type":"title","title":"History fixture","v":1,"updatedAt":"2026-10-24T00:00:00.000Z","pad":""}),
             json!({"type":"session","version":3,"id":"native-session","cwd":root.path(),"timestamp":"2026-10-24T00:00:00.000Z"}),
             json!({"type":"model_change","id":"model","parentId":null,"model":"test/model"}),
             json!({"type":"message","id":"user-old","parentId":"model","timestamp":"2026-10-24T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"old question"}]}}),

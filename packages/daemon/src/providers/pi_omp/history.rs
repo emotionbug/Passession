@@ -6,12 +6,13 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json, value::RawValue};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
 };
 
 use super::events::{Mapper, omp_task_completions, omp_task_status};
@@ -27,7 +28,6 @@ pub struct History {
     pub descriptor: Value,
     pub timeline: Vec<Value>,
     pub subagent_events: Vec<Value>,
-    pub messages: Vec<Value>,
     /// Stream envelopes retain replay timestamps, unlike initial timeline items.
     pub events: Vec<Value>,
     /// False for a torn/invalid record, missing branch/ancestor, or missing file.
@@ -110,38 +110,173 @@ fn model_id(provider: &Value, model: &Value) -> Option<String> {
     Some(format!("{}/{}", nonempty(provider)?, nonempty(model)?))
 }
 
-fn entry_model(family: &str, entry: &Value) -> Option<String> {
+fn entry_model(entry: &Value) -> Option<String> {
     match entry["type"].as_str() {
-        Some("model_change") => model_id(&entry["provider"], &entry["modelId"]).or_else(|| {
-            (family == "omp")
-                .then(|| nonempty(&entry["model"]).map(str::to_owned))
-                .flatten()
-        }),
+        Some("model_change") => model_id(&entry["provider"], &entry["modelId"]),
         Some("message") => model_id(&entry["message"]["provider"], &entry["message"]["model"]),
         _ => None,
     }
 }
 
-fn title(family: &str, entry: &Value) -> Option<String> {
-    let value = match entry["type"].as_str() {
-        Some("session_info") => &entry["name"],
-        Some("title") if family == "omp" => &entry["title"],
-        _ => return None,
-    };
-    nonempty(value).map(str::to_owned)
+fn pi_title(entry: &Value) -> Option<String> {
+    (entry["type"] == "session_info")
+        .then(|| nonempty(&entry["name"]).map(str::to_owned))
+        .flatten()
+}
+
+fn valid_header(entry: &Value) -> bool {
+    entry["type"] == "session"
+        && entry["id"].as_str().is_some_and(|s| !s.is_empty())
+        && entry["cwd"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn title_slot(entry: &Value) -> bool {
+    entry["type"] == "title"
+        && entry["v"] == 1
+        && entry["title"].is_string()
+        && entry["updatedAt"].is_string()
+        && entry["pad"].is_string()
+        && (entry.get("source").is_none() || matches!(entry["source"].as_str(), Some("auto" | "user")))
+}
+
+fn omp_header(mut entry: Value, slot: Option<Value>) -> Option<Value> {
+    if !valid_header(&entry) {
+        return None;
+    }
+    if let Some(mut slot) = slot {
+        let fields = entry.as_object_mut().unwrap();
+        for (from, to) in [("title", "title"), ("source", "titleSource")] {
+            if nonempty(&slot[from]).is_some() {
+                fields.insert(to.into(), slot[from].take());
+            } else {
+                fields.remove(to);
+            }
+        }
+    }
+    Some(entry)
 }
 
 fn header(family: &str, chunk: &str) -> Option<Value> {
     let mut lines = chunk.lines();
-    let valid = |e: &Value| {
-        e["type"] == "session"
-            && e["id"].as_str().is_some_and(|s| !s.is_empty())
-            && e["cwd"].as_str().is_some_and(|s| !s.is_empty())
-    };
-    if family == "pi" {
-        return record(lines.next()?).filter(valid);
+    let first = record(lines.next()?);
+    if family != "omp" {
+        return first.filter(valid_header);
     }
-    lines.filter_map(record).find(valid)
+    let (first, slot) = match first {
+        Some(entry) if title_slot(&entry) => (None, Some(entry)),
+        other => (other, None),
+    };
+    omp_header(first.or_else(|| lines.find_map(record))?, slot)
+}
+
+/// A worker must never resume the live file: OMP moves a second writer to a
+/// continuation that future resumes will follow. Only publish verified native
+/// forks from the worker's private session directory.
+pub(super) struct ForkJournal {
+    pub path: PathBuf,
+    pub id: String,
+}
+
+impl ForkJournal {
+    pub fn from_state(state: &Value, directory: &Path) -> Result<Self> {
+        let path = state["sessionFile"]
+            .as_str()
+            .map(Path::new)
+            .filter(|p| {
+                p.parent() == Some(directory)
+                    && p.extension().is_some_and(|e| e == "jsonl")
+                    && p.file_stem().is_some_and(|s| s != "." && s != "..")
+            })
+            .context("OMP did not create its fork in the private session directory")?;
+        let id = nonempty(&state["sessionId"]).context("OMP did not report a fork id")?;
+        Ok(Self {
+            path: path.into(),
+            id: id.into(),
+        })
+    }
+
+    async fn open(&self, parent: &str) -> Result<(BufReader<fs::File>, String, Value)> {
+        ensure!(
+            fs::symlink_metadata(&self.path).await?.is_file(),
+            "Invalid OMP fork file"
+        );
+        let mut reader = BufReader::new(fs::File::open(&self.path).await?);
+        let mut first = String::new();
+        reader.read_line(&mut first).await?;
+        let mut header = record(&first).context("Missing OMP fork header")?;
+        if title_slot(&header) {
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            header = record(&line).context("Missing OMP fork header after title")?;
+        } else {
+            first.clear();
+        }
+        ensure!(
+            valid_header(&header)
+                && header["id"] == self.id
+                && header["parentSession"] == parent
+                && header["forkTrigger"] == "fork"
+                && header["continuationOf"].is_null(),
+            "OMP did not persist a fork of the requested conversation"
+        );
+        Ok((reader, first, header))
+    }
+
+    pub async fn publish(
+        &self,
+        original: &Path,
+        source_id: &str,
+        cut: Option<&Self>,
+    ) -> Result<PathBuf> {
+        self.open(source_id).await?;
+        let file = cut.unwrap_or(self);
+        let destination = original.with_file_name(file.path.file_name().unwrap());
+        let journal = if let Some(cut) = cut {
+            // RPC fork(entryId) points at the private snapshot by path. Keep
+            // OMP's title slot, tool batches and transcript bytes intact; only
+            // the parent must refer to the durable original.
+            let (mut reader, slot, mut header) =
+                cut.open(self.path.to_str().context("Invalid OMP snapshot path")?).await?;
+            header["parentSession"] = json!(original);
+            let path = cut.path.with_extension("publish");
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut output = options.open(&path).await?;
+            output.write_all(slot.as_bytes()).await?;
+            output.write_all(&serde_json::to_vec(&header)?).await?;
+            output.write_all(b"\n").await?;
+            tokio::io::copy(&mut reader, &mut output).await?;
+            output.flush().await?;
+            path
+        } else {
+            self.path.clone()
+        };
+        // Local spills live beside the journal. Publish the journal last,
+        // without replacing an existing conversation even on an id collision.
+        let artifacts = file.path.with_extension("");
+        let target = destination.with_extension("");
+        let has_artifacts = fs::try_exists(&artifacts).await?;
+        ensure!(
+            !fs::try_exists(&destination).await? && !fs::try_exists(&target).await?,
+            "OMP fork destination already exists"
+        );
+        if has_artifacts {
+            ensure!(
+                fs::symlink_metadata(&artifacts).await?.is_dir(),
+                "Invalid OMP fork artifacts"
+            );
+            fs::rename(&artifacts, &target).await?;
+        }
+        if let Err(error) = fs::hard_link(&journal, &destination).await {
+            if has_artifacts {
+                fs::rename(&target, &artifacts).await?;
+            }
+            return Err(error.into());
+        }
+        Ok(destination)
+    }
 }
 
 async fn chunks(path: &Path) -> Result<(String, String, SystemTime)> {
@@ -162,8 +297,44 @@ async fn chunks(path: &Path) -> Result<(String, String, SystemTime)> {
     ))
 }
 
-/// Descriptor parsing deliberately uses the same bounded head/tail windows as the providers.
+fn pi_thinking(entry: &Value) -> Option<Value> {
+    (entry["type"] == "thinking_level_change")
+        .then(|| nonempty(&entry["thinkingLevel"]).map(Value::from))
+        .flatten()
+}
+
+fn omp_path_title(path: &Path) -> Option<&str> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| !TITLE_PREFIX.is_match(s))
+        .filter(|s| !(s.len() >= 8 && s.bytes().all(|c| c.is_ascii_hexdigit())))
+}
+
 pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
+    if family == "omp" {
+        let mut journal = match OmpJournal::open(path, None).await {
+            Ok(journal) => journal,
+            Err(error) if missing_file(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut metadata = BranchMetadata::default();
+        for i in 0..journal.chain.len() {
+            if journal.has_metadata(i) {
+                metadata.observe(&journal.entry(i).await?);
+            } else {
+                metadata.previous_fallback = false;
+            }
+        }
+        return Ok(journal.descriptor(path, metadata));
+    }
+    describe_listing(family, path).await
+}
+
+/// Discovery keeps the same bounded preview windows as OMP's session picker.
+/// A selected file is described from its actual branch when imported or reopened.
+async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
     let (head, tail, mtime) = match chunks(path).await {
         Ok(v) => v,
         Err(_) => return Ok(None),
@@ -174,12 +345,10 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
     let (mut head_title, mut first, mut head_model, mut head_thinking) = (None, None, None, None);
     for (index, line) in head.lines().enumerate() {
         let Some(entry) = record(line) else { continue };
-        head_title = title(family, &entry).or(head_title);
-        head_model = entry_model(family, &entry).or(head_model);
-        if entry["type"] == "thinking_level_change" {
-            head_thinking = nonempty(&entry["thinkingLevel"])
-                .map(str::to_owned)
-                .or(head_thinking);
+        if family != "omp" {
+            head_title = pi_title(&entry).or(head_title);
+            head_model = entry_model(&entry).or(head_model);
+            head_thinking = pi_thinking(&entry).or(head_thinking);
         }
         if first.is_none() && entry["type"] == "message" && entry["message"]["role"] == "user" {
             first = descriptor_text(&entry["message"]["content"]);
@@ -196,14 +365,16 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
     let (mut tail_title, mut last, mut tail_model, mut tail_thinking) = (None, None, None, None);
     let (mut activity, mut fallback) = (None, None);
     for entry in tail.lines().rev().filter_map(record) {
-        if tail_title.is_none() {
-            tail_title = title(family, &entry);
-        }
-        if tail_model.is_none() {
-            tail_model = entry_model(family, &entry);
-        }
-        if tail_thinking.is_none() && entry["type"] == "thinking_level_change" {
-            tail_thinking = nonempty(&entry["thinkingLevel"]).map(str::to_owned);
+        if family != "omp" {
+            if tail_title.is_none() {
+                tail_title = pi_title(&entry);
+            }
+            if tail_model.is_none() {
+                tail_model = entry_model(&entry);
+            }
+            if tail_thinking.is_none() {
+                tail_thinking = pi_thinking(&entry);
+            }
         }
         let timestamp = date_ms(&entry["timestamp"]);
         if fallback.is_none() {
@@ -219,19 +390,12 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
             last = descriptor_text(&entry["message"]["content"]);
         }
     }
-    let path_title = if family == "omp" {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|s| !TITLE_PREFIX.is_match(s))
-            .filter(|s| !(s.len() >= 8 && s.bytes().all(|c| c.is_ascii_hexdigit())))
-            .map(str::to_owned)
-    } else {
-        None
-    };
+    let omp_title = (family == "omp")
+        .then(|| nonempty(&header["title"]).or_else(|| omp_path_title(path)))
+        .flatten()
+        .map(str::to_owned);
     let model = tail_model.or(head_model);
-    let thinking = tail_thinking.or(head_thinking);
+    let thinking = tail_thinking.or(head_thinking).filter(Value::is_string);
     let mut config = json!({});
     if let Some(model) = &model {
         config["model"] = json!(model);
@@ -242,7 +406,7 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
     let mtime: DateTime<Utc> = mtime.into();
     Ok(Some(json!({
         "sessionId":header["id"], "sessionFile":path, "cwd":header["cwd"],
-        "title":tail_title.or(head_title).or(path_title).or_else(|| first.clone()),
+        "title":tail_title.or(head_title).or(omp_title).or_else(|| first.clone()),
         "firstUserMessage":first, "lastUserMessage":last,
         "lastActivityAt":iso(activity.or(fallback).unwrap_or(mtime.timestamp_millis())),
         "model":model, "thinkingOptionId":thinking, "importConfig":config,
@@ -260,6 +424,10 @@ fn resolve_path(value: &str, base: &Path, home: &Path) -> PathBuf {
     } else {
         base.join(value)
     };
+    lexical_path(&path)
+}
+
+pub(crate) fn lexical_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -267,7 +435,7 @@ fn resolve_path(value: &str, base: &Path, home: &Path) -> PathBuf {
             Component::ParentDir => {
                 normalized.pop();
             }
-            _ => normalized.push(component.as_os_str()),
+            _ => normalized.push(component),
         }
     }
     normalized
@@ -335,6 +503,59 @@ fn profile(env: &BTreeMap<String, String>, explicit: Option<&str>) -> Result<Opt
         bail!("Invalid OMP profile \"{value}\"");
     }
     Ok(Some(value.to_owned()))
+}
+
+pub(crate) fn config_root(env: &BTreeMap<String, String>, cwd: &Path, home: &Path) -> PathBuf {
+    let home = env
+        .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .unwrap_or(home);
+    let config = env
+        .get("PI_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .unwrap_or(".omp");
+    // Node path.join keeps an absolute-looking config suffix beneath home.
+    lexical_path(&cwd.join(home).join(config.trim_start_matches('/')))
+}
+
+/// Only --session/--resume infer a profile from the journal. Carry it over to
+/// native commands without a resume selector, such as `usage` and `--fork`.
+pub(crate) fn session_profile_flag(
+    file: &str,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<String> {
+    let root = config_root(env, cwd, home).join("profiles");
+    let file = lexical_path(&cwd.join(file));
+    let mut components = file.components();
+    for part in root.components() {
+        let next = components.next()?;
+        if next != part
+            && !(cfg!(windows)
+                && next.as_os_str().to_str()?.eq_ignore_ascii_case(part.as_os_str().to_str()?))
+        {
+            return None;
+        }
+    }
+    let name = components.next()?.as_os_str().to_str()?;
+    components.next()?;
+    profile(env, Some(name)).ok()?.map(|name| format!("--profile={name}"))
+}
+
+pub(super) fn fork_profile_flag(
+    command: &[String],
+    file: &str,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<String> {
+    if StorageArgs::parse(command).profile.is_some() {
+        return None;
+    }
+    session_profile_flag(file, env, cwd, home)
 }
 
 async fn settings_dir(path: &Path) -> Option<String> {
@@ -540,7 +761,7 @@ pub async fn discover(
     }
     let mut out = Vec::new();
     for (file, _) in ranked {
-        let Some(desc) = describe(family, &file).await? else {
+        let Some(desc) = describe_listing(family, &file).await? else {
             continue;
         };
         if let Some(cwd) = cwd {
@@ -601,11 +822,14 @@ pub async fn resolve_session_file(
         !p.file_name()
             .is_some_and(|s| s.to_string_lossy().ends_with(&suffix))
     });
-    for file in files {
-        if let Ok((head, _, _)) = chunks(&file).await
-            && header(family, &head).is_some_and(|h| h["id"] == handle)
+    let mut head = Vec::new();
+    for path in files {
+        head.clear();
+        if let Ok(file) = fs::File::open(&path).await
+            && file.take(64 * 1024).read_to_end(&mut head).await.is_ok()
+            && header(family, &String::from_utf8_lossy(&head)).is_some_and(|h| h["id"] == handle)
         {
-            return Ok(Some(file));
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -624,24 +848,7 @@ pub fn import_persistence(
     json!({"provider":provider,"sessionId":handle,"nativeHandle":path,"metadata":metadata})
 }
 
-fn title_preamble(entry: &Value) -> bool {
-    entry["type"] == "title"
-        && entry["title"].is_string()
-        && entry.get("id").is_none()
-        && entry.get("parentId").is_none()
-        && entry.get("message").is_none()
-}
-
-/// An absent key selects the entry itself; an explicit null clears the leaf.
-fn captured_active_leaf(entry: &Value) -> Option<Option<&str>> {
-    match entry.get("activeLeafId")? {
-        Value::Null => Some(None),
-        Value::String(id) => Some(Some(id)),
-        _ => None,
-    }
-}
-
-/// Both readers select the same last-wins ID graph, including damaged branches.
+/// OMP's last captured leaf selects the branch; Pi supplies no captured leaves.
 fn active_chain<'a>(
     len: usize,
     entry: impl Fn(usize) -> (&'a str, Option<&'a str>, Option<Option<&'a str>>),
@@ -700,8 +907,6 @@ async fn active_entries_with_coverage(
     let mut entries = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         match record(line) {
-            // OMP's title preamble is file metadata, not a session-tree entry.
-            Some(entry) if title_preamble(&entry) => {}
             Some(entry) if entry["id"].is_string() => entries.push(entry),
             Some(_) => complete = false,
             None => complete = false,
@@ -713,7 +918,7 @@ async fn active_entries_with_coverage(
             (
                 entries[i]["id"].as_str().unwrap_or(""),
                 entries[i]["parentId"].as_str(),
-                captured_active_leaf(&entries[i]),
+                None,
             )
         },
         active_entry_id,
@@ -748,9 +953,16 @@ fn fallback_message(role: &str, value: &Value) -> Value {
     json!({"role":"custom","content":format!("[{role}] {text}")})
 }
 
-fn entry_message(family: &str, entry: &Value) -> Option<Value> {
+fn entry_message<'a>(family: &str, entry: &'a Value) -> Option<Cow<'a, Value>> {
     if entry["type"] == "model_usage" {
         return None;
+    }
+    if family == "omp" && entry["type"] == "branch_summary" {
+        let summary = nonempty(&entry["summary"])?;
+        return Some(Cow::Owned(json!({
+            "role":"custom","customType":"branch-summary","id":entry["id"],
+            "display":true,"content":summary
+        })));
     }
     if let Some(role) = entry["message"]["role"].as_str() {
         let message = &entry["message"];
@@ -758,7 +970,7 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
             role,
             "user" | "assistant" | "toolResult" | "custom" | "bashExecution"
         ) {
-            return Some(message.clone());
+            return Some(Cow::Borrowed(message));
         }
         if family == "pi"
             || matches!(
@@ -787,7 +999,7 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
                 return None;
             }
         }
-        return Some(fallback_message(role, message));
+        return Some(Cow::Owned(fallback_message(role, message)));
     }
     if entry["type"] == "custom_message" {
         if !entry["content"].is_string() && !entry["content"].is_array() {
@@ -799,7 +1011,7 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
                 message[key] = value.clone();
             }
         }
-        return Some(message);
+        return Some(Cow::Owned(message));
     }
     let kind = entry["type"].as_str()?;
     // Records of session state that say nothing the conversation shows: a kind missing here
@@ -821,7 +1033,6 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
                 | "mode_change"
                 | "credential_pin"
                 | "label"
-                | "branch_summary"
                 | "ttsr_injection"
                 | "tool_execution"
         )
@@ -829,15 +1040,410 @@ fn entry_message(family: &str, entry: &Value) -> Option<Value> {
     {
         return None;
     }
-    Some(fallback_message(kind, entry))
+    Some(Cow::Owned(fallback_message(kind, entry)))
+}
+
+/// Parse only links on the first pass. serde skips message payloads instead of
+/// constructing a Value for every record, including those on abandoned branches.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalRecord<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    parent_id: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present_raw")]
+    active_leaf_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    message: Option<JournalMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct JournalMessage<'a> {
+    #[serde(borrow)]
+    role: Option<&'a RawValue>,
+}
+
+fn present_raw<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+fn raw_string(value: &RawValue) -> Option<Cow<'_, str>> {
+    let raw = value.get();
+    let unquoted = raw.strip_prefix('"')?.strip_suffix('"')?;
+    if unquoted.contains('\\') {
+        serde_json::from_str::<String>(raw).ok().map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(unquoted))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    UserMessage,
+    Message,
+    Setting,
+    Other,
 }
 
 struct EntryLocation {
     id: String,
     parent: Option<String>,
+    // Absent selects the entry itself; null selects no leaf.
     captured_leaf: Option<Option<String>>,
     offset: u64,
     length: usize,
+    kind: EntryKind,
+}
+
+struct OmpJournal {
+    reader: BufReader<fs::File>,
+    bytes: Vec<u8>,
+    position: u64,
+    header: Option<Value>,
+    modified: SystemTime,
+    locations: Vec<EntryLocation>,
+    chain: Vec<usize>,
+    complete: bool,
+}
+
+fn missing_file(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+impl OmpJournal {
+    async fn open(path: &Path, active_entry_id: Option<&str>) -> Result<Self> {
+        let file = fs::File::open(path).await?;
+        let stat = file.metadata().await?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        // Match the native loader's snapshot boundary; an appending writer does
+        // not move the selected leaf while we index the original journal.
+        let mut limited = (&mut reader).take(stat.len());
+        let mut locations = Vec::new();
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        let mut complete = true;
+        let mut header = None;
+        let mut slot = None;
+        loop {
+            bytes.clear();
+            let length = limited.read_until(b'\n', &mut bytes).await?;
+            if length == 0 {
+                break;
+            }
+            let start = offset;
+            offset += length as u64;
+            let line = String::from_utf8_lossy(&bytes);
+            complete &= matches!(line, Cow::Borrowed(_));
+            let text = line.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<JournalRecord>(text) else {
+                complete = false;
+                continue;
+            };
+            if !text.starts_with('{') {
+                complete = false;
+                continue;
+            }
+            let kind = entry.kind.and_then(raw_string);
+            if header.is_none() {
+                let Some(value) = record(text) else {
+                    complete = false;
+                    continue;
+                };
+                if start == 0 && bytes.ends_with(b"\n") && title_slot(&value) {
+                    slot = Some(value);
+                    continue;
+                }
+                header = omp_header(value, slot.take());
+                if header.is_none() {
+                    // Native resume refuses a journal whose first logical
+                    // record is not the session header.
+                    break;
+                }
+                continue;
+            }
+            let Some(id) = entry.id.and_then(raw_string).filter(|id| !id.is_empty()) else {
+                complete = false;
+                continue;
+            };
+            if matches!(kind.as_deref(), None | Some("session")) {
+                complete = false;
+                continue;
+            }
+            let parent = entry.parent_id.and_then(raw_string);
+            let captured_leaf = entry.active_leaf_id.and_then(|leaf| {
+                if leaf.get() == "null" {
+                    Some(None)
+                } else {
+                    raw_string(leaf).map(|id| Some(id.into_owned()))
+                }
+            });
+            complete &= entry.parent_id.is_none() || parent.is_some();
+            complete &= entry.active_leaf_id.is_none() || captured_leaf.is_some();
+            let role = entry.message.and_then(|m| m.role).and_then(raw_string);
+            locations.push(EntryLocation {
+                id: id.into_owned(),
+                parent: parent.map(Cow::into_owned),
+                captured_leaf,
+                offset: start,
+                length,
+                kind: match kind.as_deref() {
+                    Some("message") if role.as_deref() == Some("user") => EntryKind::UserMessage,
+                    Some("message") => EntryKind::Message,
+                    Some("model_change" | "thinking_level_change") => EntryKind::Setting,
+                    _ => EntryKind::Other,
+                },
+            });
+        }
+        let (chain, complete) = active_chain(
+            locations.len(),
+            |i| {
+                let location = &locations[i];
+                (
+                    location.id.as_str(),
+                    location.parent.as_deref(),
+                    location.captured_leaf.as_ref().map(|leaf| leaf.as_deref()),
+                )
+            },
+            active_entry_id,
+            complete && header.is_some() && offset == stat.len(),
+        );
+        Ok(Self {
+            reader,
+            bytes,
+            position: offset,
+            header,
+            modified: stat.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            locations,
+            chain,
+            complete,
+        })
+    }
+
+    async fn entry(&mut self, i: usize) -> Result<Value> {
+        let location = &self.locations[self.chain[i]];
+        if self.position != location.offset {
+            self.reader.seek(std::io::SeekFrom::Start(location.offset)).await?;
+        }
+        self.bytes.resize(location.length, 0);
+        self.reader.read_exact(&mut self.bytes).await?;
+        self.position = location.offset + location.length as u64;
+        record(&String::from_utf8_lossy(&self.bytes))
+            .filter(|entry| entry["id"].as_str() == Some(location.id.as_str()))
+            .ok_or_else(|| anyhow!("OMP history entry changed during replay"))
+    }
+
+    fn has_metadata(&self, i: usize) -> bool {
+        self.locations[self.chain[i]].kind != EntryKind::Other || i + 1 == self.chain.len()
+    }
+
+    fn descriptor(&self, path: &Path, branch: BranchMetadata) -> Option<Value> {
+        let header = self.header.as_ref()?;
+        let title = nonempty(&header["title"])
+            .or_else(|| omp_path_title(path))
+            .or(branch.first.as_deref());
+        let model = branch.role_model.or(branch.default_model);
+        let thinking = if branch.thinking_from_fallback {
+            branch.pre_fallback_thinking.or(branch.thinking)
+        } else {
+            branch.thinking
+        };
+        let mut config = json!({});
+        if let Some(model) = &model {
+            config["model"] = json!(model);
+        }
+        if let Some(thinking) = &thinking {
+            config["thinkingOptionId"] = json!(thinking);
+        }
+        let activity = branch
+            .activity
+            .or(branch.last_timestamp)
+            .or_else(|| date_ms(&header["timestamp"]))
+            .unwrap_or_else(|| DateTime::<Utc>::from(self.modified).timestamp_millis());
+        let leaf = self.chain.last().map(|&i| self.locations[i].id.as_str());
+        Some(json!({
+            "sessionId":header["id"],"sessionFile":path,"cwd":header["cwd"],
+            "title":title,"firstUserMessage":branch.first,"lastUserMessage":branch.last,
+            "lastActivityAt":iso(activity),"activeBranchEntryId":leaf,
+            "model":model,"thinkingOptionId":thinking,"importConfig":config,"header":header
+        }))
+    }
+}
+
+/// Resolve a live prompt locator only against the verified active branch. A
+/// prompt on an abandoned branch or a colliding locator cannot be rewound.
+pub(super) async fn omp_rewind_entry(path: &Path, locator: &str) -> Result<String> {
+    let mut journal = OmpJournal::open(path, None).await?;
+    if !journal.complete {
+        bail!("Cannot resolve OMP rewind in an incomplete session file");
+    }
+    let mut matched = None;
+    for i in 0..journal.chain.len() {
+        if journal.locations[journal.chain[i]].kind != EntryKind::UserMessage {
+            continue;
+        }
+        let entry = journal.entry(i).await?;
+        if super::events::omp_user_locator(&entry["message"]).as_deref() == Some(locator)
+            && matched.replace(journal.chain[i]).is_some()
+        {
+            bail!("The OMP rewind prompt is ambiguous on the active branch");
+        }
+    }
+    matched
+        .map(|i| std::mem::take(&mut journal.locations[i].id))
+        .ok_or_else(|| anyhow!("The OMP rewind prompt was not found on the active branch"))
+}
+
+#[derive(Default)]
+struct BranchMetadata {
+    first: Option<String>,
+    last: Option<String>,
+    activity: Option<i64>,
+    last_timestamp: Option<i64>,
+    default_model: Option<String>,
+    role_model: Option<String>,
+    explicit_default: bool,
+    thinking: Option<String>,
+    pre_fallback_thinking: Option<String>,
+    thinking_from_fallback: bool,
+    previous_fallback: bool,
+}
+
+fn omp_model_change(entry: &Value) -> Option<String> {
+    nonempty(&entry["model"]).map(str::to_owned).or_else(|| entry_model(entry))
+}
+
+impl BranchMetadata {
+    fn observe(&mut self, entry: &Value) {
+        let timestamp = date_ms(&entry["timestamp"]);
+        self.last_timestamp = timestamp.or(self.last_timestamp);
+        let fallback = entry["type"] == "model_change" && entry["resolvedModelIsFallback"] == true;
+        match entry["type"].as_str() {
+            Some("model_change") => {
+                if fallback {
+                    if self.pre_fallback_thinking.is_none() {
+                        self.pre_fallback_thinking = self.thinking.clone();
+                    }
+                } else {
+                    self.pre_fallback_thinking = None;
+                }
+                // A fallback hop is not the model OMP restores. Ordinary role
+                // selections (including a temporary/prewalk pick) are.
+                let role = entry["role"].as_str().unwrap_or("default");
+                if role == "default" {
+                    if let Some(model) = omp_model_change(entry) {
+                        self.default_model = Some(model);
+                        self.explicit_default = true;
+                    }
+                    self.role_model = None;
+                } else if role == "fallback" {
+                    self.role_model = None;
+                } else {
+                    self.role_model = omp_model_change(entry);
+                }
+            }
+            Some("thinking_level_change") => {
+                self.thinking = Some(
+                    nonempty(&entry["configured"])
+                        .or_else(|| nonempty(&entry["thinkingLevel"]))
+                        // A recorded reset is different from no selector on this branch.
+                        .unwrap_or("off")
+                        .to_owned(),
+                );
+                self.thinking_from_fallback = self.previous_fallback;
+            }
+            Some("message") => {
+                self.activity = timestamp.or(self.activity);
+                let message = &entry["message"];
+                if message["role"] == "user" {
+                    if let Some(text) = descriptor_text(&message["content"]) {
+                        if self.first.is_none() {
+                            self.first = Some(text.clone());
+                        }
+                        self.last = Some(text);
+                    }
+                } else if message["role"] == "assistant"
+                    && !self.explicit_default
+                    && message["model"] != "<synthetic>"
+                    && let Some(model) = entry_model(entry)
+                {
+                    self.default_model = Some(model);
+                }
+            }
+            _ => {}
+        }
+        self.previous_fallback = fallback;
+    }
+}
+
+struct OmpReplay {
+    mapper: Mapper,
+    children: TranscriptCollector,
+    finished: HashMap<String, String>,
+    todo_phases: Value,
+    append_todo: bool,
+}
+
+impl OmpReplay {
+    fn new(provider: &str, bridged_tools: Option<&Value>, append_todo: bool, child: bool) -> Self {
+        let mut mapper = Mapper::new("omp", provider);
+        if child {
+            mapper = mapper.native_ids();
+        }
+        if let Some(tools) = bridged_tools {
+            mapper.set_bridged_tools(tools);
+        }
+        Self {
+            mapper,
+            children: TranscriptCollector::default(),
+            finished: HashMap::new(),
+            todo_phases: Value::Null,
+            append_todo,
+        }
+    }
+
+    fn entry(&mut self, provider: &str, path: &Path, mut entry: Value) -> Vec<Value> {
+        let (events, message) = replay_entry(&mut self.mapper, "omp", provider, &entry);
+        if let Some(message) = message {
+            self.children.observe(&message, path);
+        }
+        if entry["message"]["role"] == "toolResult"
+            && let Some(timestamp) = replay_timestamp(&entry["timestamp"])
+            && let Some(id) = entry["message"].get_mut("toolCallId")
+            && let Value::String(id) = id.take()
+        {
+            // A later result without a valid timestamp does not erase an earlier one.
+            self.finished.insert(id, timestamp);
+        }
+        if self.append_todo && let Some(phases) = committed_todo_phases(&mut entry) {
+            self.todo_phases = phases.take();
+        }
+        events
+    }
+
+    fn finish(self, provider: &str) -> impl Iterator<Item = Value> {
+        let OmpReplay {
+            children, finished, todo_phases, ..
+        } = self;
+        children.out.into_iter()
+            .map(move |transcript| {
+                let timestamp = finished.get(&transcript.tool_call).cloned();
+                let title = subagent_title(&transcript.title, None);
+                transcript.upsert(provider, transcript.status, &title, timestamp)
+            })
+            .chain(todo_from_phases(&todo_phases).map(|todo| {
+                json!({"type":"timeline","provider":provider,"item":todo})
+            }))
+    }
 }
 
 /// Only tree links survive the first pass. The second pass holds one native
@@ -849,107 +1455,25 @@ pub(super) async fn stream_omp(
     metadata: &Value,
     sink: EventSink,
 ) -> Result<(HistoryCoverage, bool)> {
-    let descriptor = describe("omp", path).await?.unwrap_or(Value::Null);
-    let file = match fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((HistoryCoverage::Unverified, true));
-        }
-        Err(error) => return Err(error.into()),
+    let mut journal = match OmpJournal::open(path, active_entry_id).await {
+        Ok(journal) => journal,
+        Err(error) if missing_file(&error) => return Ok((HistoryCoverage::Unverified, true)),
+        Err(error) => return Err(error),
     };
-    let mut reader = BufReader::new(file);
-    let mut locations = Vec::new();
-    let mut bytes = Vec::new();
-    let mut offset = 0;
-    let mut complete = descriptor.is_object();
-    loop {
-        bytes.clear();
-        let length = reader.read_until(b'\n', &mut bytes).await?;
-        if length == 0 {
-            break;
-        }
-        let line = String::from_utf8_lossy(&bytes);
-        complete &= matches!(line, Cow::Borrowed(_));
-        if !line.trim().is_empty() {
-            match record(&line) {
-                Some(entry) if title_preamble(&entry) => {}
-                Some(entry) if entry["id"].is_string() => locations.push(EntryLocation {
-                    id: entry["id"].as_str().unwrap().to_owned(),
-                    parent: entry["parentId"].as_str().map(str::to_owned),
-                    captured_leaf: captured_active_leaf(&entry).map(|leaf| leaf.map(str::to_owned)),
-                    offset,
-                    length,
-                }),
-                _ => complete = false,
-            }
-        }
-        offset += length as u64;
-    }
-    let (chain, complete) = active_chain(
-        locations.len(),
-        |i| {
-            let location = &locations[i];
-            (
-                location.id.as_str(),
-                location.parent.as_deref(),
-                location.captured_leaf.as_ref().map(|leaf| leaf.as_deref()),
-            )
-        },
-        active_entry_id,
-        complete,
-    );
-    let mut mapper = Mapper::new("omp", provider);
-    if let Some(tools) = metadata.get("bridgedTools") {
-        mapper.set_bridged_tools(tools);
-    }
-    let mut children = TranscriptCollector::default();
-    // A later result with no valid timestamp does not erase an earlier one.
-    // Keep only call IDs and timestamps, never result bodies.
-    let mut finished = HashMap::new();
-    let mut todo = None;
+    let mut replay = OmpReplay::new(provider, metadata.get("bridgedTools"), true, false);
     let mut childless = true;
-    for index in chain {
-        let location = &locations[index];
-        reader
-            .seek(std::io::SeekFrom::Start(location.offset))
-            .await?;
-        bytes.resize(location.length, 0);
-        reader.read_exact(&mut bytes).await?;
-        let entry = record(&String::from_utf8_lossy(&bytes))
-            .ok_or_else(|| anyhow!("OMP history entry changed during replay"))?;
-        if entry["message"]["role"] == "toolResult"
-            && let (Some(id), Some(timestamp)) = (
-                entry["message"]["toolCallId"].as_str(),
-                replay_timestamp(&entry["timestamp"]),
-            )
-        {
-            finished.insert(id.to_owned(), timestamp);
-        }
-        if let Some(phases) = todo_entry_phases(&entry) {
-            todo = todo_from_phases(phases);
-        }
-        let (events, message) = replay_entry(&mut mapper, "omp", provider, &entry);
-        if let Some(message) = message {
-            children.observe(&message, path);
-        }
-        for event in events {
+    for i in 0..journal.chain.len() {
+        for event in replay.entry(provider, path, journal.entry(i).await?) {
             childless &= event["type"] != "provider_subagent";
             sink.emit(event).await?;
         }
     }
-    for transcript in children.out {
-        let timestamp = finished.get(&transcript.tool_call).cloned();
-        let title = subagent_title(&transcript.title, None);
-        childless = false;
-        sink.emit(transcript.upsert(provider, transcript.status, &title, timestamp))
-            .await?;
-    }
-    if let Some(todo) = todo {
-        sink.emit(json!({"type":"timeline","provider":provider,"item":todo}))
-            .await?;
+    for event in replay.finish(provider) {
+        childless &= event["type"] != "provider_subagent";
+        sink.emit(event).await?;
     }
     Ok((
-        if complete {
+        if journal.complete {
             HistoryCoverage::Complete
         } else {
             HistoryCoverage::Unverified
@@ -1033,29 +1557,59 @@ async fn load_inner(
     append_todo: bool,
     bridged_tools: Option<&Value>,
 ) -> Result<History> {
+    if family == "omp" {
+        let mut journal = match OmpJournal::open(path, active_entry_id).await {
+            Ok(journal) => journal,
+            Err(error) if missing_file(&error) => return Ok(empty_history(Value::Null)),
+            Err(error) => return Err(error),
+        };
+        let mut history = empty_history(Value::Null);
+        let mut metadata = BranchMetadata::default();
+        let mut replay = OmpReplay::new(provider, bridged_tools, append_todo, false);
+        for i in 0..journal.chain.len() {
+            let entry = journal.entry(i).await?;
+            if journal.has_metadata(i) {
+                metadata.observe(&entry);
+            } else {
+                metadata.previous_fallback = false;
+            }
+            for event in replay.entry(provider, path, entry) {
+                push_event(&mut history, event);
+            }
+        }
+        for event in replay.finish(provider) {
+            push_event(&mut history, event);
+        }
+        history.complete = journal.complete;
+        history.descriptor = journal.descriptor(path, metadata).unwrap_or(Value::Null);
+        return Ok(history);
+    }
+
     let descriptor = describe(family, path).await?.unwrap_or(Value::Null);
+    let mut history = empty_history(descriptor);
     let (entries, complete) = match active_entries_with_coverage(path, active_entry_id).await {
         Ok(result) => result,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(empty_history(descriptor));
-        }
+        Err(error) if missing_file(&error) => return Ok(history),
         Err(error) => return Err(error),
     };
-    Ok(project(
-        family,
-        provider,
-        path,
-        descriptor,
-        &entries,
-        complete,
-        append_todo,
-        bridged_tools,
-        false,
-    ))
+    history.complete = complete && history.descriptor.is_object();
+    if history.descriptor.is_object() {
+        history.descriptor["activeBranchEntryId"] = entries
+            .last()
+            .map(|entry| entry["id"].clone())
+            .unwrap_or(Value::Null);
+    }
+    let mut mapper = Mapper::new(family, provider);
+    if let Some(tools) = bridged_tools {
+        mapper.set_bridged_tools(tools);
+    }
+    for entry in &entries {
+        let (events, _) = replay_entry(&mut mapper, family, provider, entry);
+        for event in events {
+            push_event(&mut history, event);
+        }
+    }
+    Ok(history)
 }
 
 fn empty_history(descriptor: Value) -> History {
@@ -1063,18 +1617,30 @@ fn empty_history(descriptor: Value) -> History {
         descriptor,
         timeline: Vec::new(),
         subagent_events: Vec::new(),
-        messages: Vec::new(),
         events: Vec::new(),
         complete: false,
     }
 }
 
-fn replay_entry(
+/// The context reduction a display-only OMP record stands for: the marker message of an idle
+/// pass, or the marker a shake stores with its edits. OMP 19.5 keeps shaken messages in the
+/// transcript, so that marker is the only record of the pass.
+fn compaction_marker(entry: &Value) -> Option<&Value> {
+    match (entry["type"].as_str()?, entry["customType"].as_str()?) {
+        ("custom_message", "idle-compaction-marker") => Some(&entry["details"]),
+        ("custom", "shake-delta-v1") => entry["data"]
+            .get("marker")
+            .filter(|marker| marker.is_object()),
+        _ => None,
+    }
+}
+
+fn replay_entry<'a>(
     mapper: &mut Mapper,
     family: &str,
     provider: &str,
-    entry: &Value,
-) -> (Vec<Value>, Option<Value>) {
+    entry: &'a Value,
+) -> (Vec<Value>, Option<Cow<'a, Value>>) {
     let timestamp = if family == "omp" {
         replay_timestamp(&entry["timestamp"])
     } else {
@@ -1097,11 +1663,37 @@ fn replay_entry(
         if let Some(timestamp) = timestamp {
             event["timestamp"] = json!(timestamp);
         }
+        mapper.compaction_replayed = entry["type"] == "compaction";
+        return (vec![event], None);
+    }
+    if family == "omp"
+        && let Some(marker) = compaction_marker(entry)
+    {
+        // An idle pass that wrote a compaction entry marks it right after: one divider.
+        if entry["type"] == "custom_message" && mapper.compaction_replayed {
+            return (Vec::new(), None);
+        }
+        let mut item = json!({"type":"compaction","status":"completed"});
+        // A `shake` marker does not say whether the user or OMP asked for it.
+        if matches!(
+            marker["trigger"].as_str(),
+            Some("idle-timer" | "cold-resume" | "model-switch")
+        ) {
+            item["trigger"] = json!("auto");
+        }
+        if marker["tokensBefore"].as_u64().is_some_and(|tokens| tokens > 0) {
+            item["preTokens"] = marker["tokensBefore"].clone();
+        }
+        let mut event = json!({"type":"timeline","provider":provider,"item":item});
+        if let Some(timestamp) = timestamp {
+            event["timestamp"] = json!(timestamp);
+        }
         return (vec![event], None);
     }
     let Some(message) = entry_message(family, entry) else {
         return (Vec::new(), None);
     };
+    mapper.compaction_replayed = false;
     let user_id = (message["role"] == "user")
         .then(|| entry["id"].as_str())
         .flatten();
@@ -1116,70 +1708,6 @@ fn replay_entry(
         }
     }
     (events, Some(message))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project(
-    family: &str,
-    provider: &str,
-    path: &Path,
-    descriptor: Value,
-    entries: &[Value],
-    complete: bool,
-    append_todo: bool,
-    bridged_tools: Option<&Value>,
-    // A child transcript, identified the way its live events are.
-    child: bool,
-) -> History {
-    let mut history = empty_history(descriptor);
-    history.complete = complete && history.descriptor.is_object();
-    if history.descriptor.is_object() {
-        history.descriptor["activeBranchEntryId"] = entries
-            .last()
-            .map(|e| e["id"].clone())
-            .unwrap_or(Value::Null);
-    }
-    let mut mapper = Mapper::new(family, provider);
-    if child {
-        mapper = mapper.native_ids();
-    }
-    if let Some(tools) = bridged_tools {
-        mapper.set_bridged_tools(tools);
-    }
-    for entry in entries {
-        let (events, message) = replay_entry(&mut mapper, family, provider, entry);
-        for event in events {
-            push_event(&mut history, event);
-        }
-        if let Some(message) = message {
-            history.messages.push(message);
-        }
-    }
-    if family == "omp" {
-        let finished: HashMap<&str, String> = entries
-            .iter()
-            .filter(|e| e["message"]["role"] == "toolResult")
-            .filter_map(|e| {
-                Some((
-                    e["message"]["toolCallId"].as_str()?,
-                    replay_timestamp(&e["timestamp"])?,
-                ))
-            })
-            .collect();
-        for transcript in subagent_transcripts(&history.messages, path) {
-            let timestamp = finished.get(transcript.tool_call.as_str()).cloned();
-            let title = subagent_title(&transcript.title, None);
-            let event = transcript.upsert(provider, transcript.status, &title, timestamp);
-            push_event(&mut history, event);
-        }
-        if append_todo && let Some(todo) = todo_state(entries) {
-            push_event(
-                &mut history,
-                json!({"type":"timeline","provider":provider,"item":todo}),
-            );
-        }
-    }
-    history
 }
 
 /// The opened child's rows, a title refreshed with its model, and descriptors for
@@ -1227,61 +1755,88 @@ async fn omp_child_history(
         Path::new(source["path"].as_str().ok_or_else(|| {
             anyhow!("OMP subagent '{}' has no transcript path", request.child_id)
         })?);
-    let (entries, complete) = active_entries_with_coverage(path, None)
-        .await
-        .map_err(|error| {
-            anyhow!(
-                "OMP subagent transcript {} is unavailable: {error:#}",
-                path.display()
-            )
-        })?;
-    let model = entries
-        .iter()
-        .filter_map(|e| {
-            if e["type"] == "model_change" {
-                model_id(&e["provider"], &e["modelId"])
-            } else if e["type"] == "message" && e["message"]["role"] == "assistant" {
-                model_id(
-                    &e["message"]["provider"],
-                    e["message"]
-                        .get("responseModel")
-                        .filter(|v| !v.is_null())
-                        .unwrap_or(&e["message"]["model"]),
-                )
-            } else {
-                None
-            }
-        })
-        .next_back();
-    let descriptor = describe("omp", path).await?.unwrap_or(Value::Null);
-    let child = project(
-        "omp", provider, path, descriptor, &entries, complete, false, None, true,
-    );
-    let coverage = if child.complete {
+    let mut journal = OmpJournal::open(path, None).await.map_err(|error| {
+        anyhow!(
+            "OMP subagent transcript {} is unavailable: {error:#}",
+            path.display()
+        )
+    })?;
+    let coverage = if journal.complete {
         HistoryCoverage::Complete
     } else {
         HistoryCoverage::Unverified
     };
+    let mut replay = OmpReplay::new(provider, None, false, true);
+    let mut model = None;
+    let mut shared_context = None;
+    let mut rows = Vec::new();
+    for i in 0..journal.chain.len() {
+        let entry = journal.entry(i).await?;
+        if let Some(recorded) = child_model(&entry) {
+            model = Some(recorded);
+        }
+        // Only the spawn's first populated context belongs outside the messages.
+        if shared_context.is_none()
+            && entry["type"] == "session_init"
+            && let Some(context) = entry["context"].as_str().filter(|s| !s.trim().is_empty())
+        {
+            let timestamp = replay_timestamp(&entry["timestamp"]).map(Value::String);
+            shared_context = Some(subagent_row(
+                provider,
+                &request.child_id,
+                json!({
+                    "type":"tool_call",
+                    "callId":format!("omp-shared-context:{}", request.child_id),
+                    "name":"shared_context",
+                    "status":"completed",
+                    "detail":{"type":"plain_text","text":context},
+                    "metadata":{"synthetic":true},
+                    "error":null
+                }),
+                timestamp.as_ref(),
+                coverage,
+            ));
+        }
+        for mut event in replay.entry(provider, path, entry) {
+            if event["type"] == "timeline" {
+                rows.push(subagent_row(
+                    provider,
+                    &request.child_id,
+                    event["item"].take(),
+                    event.get("timestamp"),
+                    coverage,
+                ));
+            }
+        }
+    }
     let title = subagent_title(source["title"].as_str().unwrap_or(""), model.as_deref());
     let mut events = vec![json!({"type":"provider_subagent","provider":provider,
         "event":{"type":"upsert","id":request.child_id,"title":title}})];
-    for mut event in child.events {
-        if event["type"] == "timeline" {
-            events.push(subagent_row(
-                provider,
-                &request.child_id,
-                event["item"].take(),
-                event.get("timestamp"),
-                coverage,
-            ));
-        } else if event["type"] == "provider_subagent" {
-            if event["event"]["parentSubagentId"].is_null() {
-                event["event"]["parentSubagentId"] = json!(request.child_id);
-            }
-            events.push(event);
+    events.extend(shared_context);
+    events.append(&mut rows);
+    events.extend(replay.finish(provider).map(|mut event| {
+        if event["event"]["parentSubagentId"].is_null() {
+            event["event"]["parentSubagentId"] = json!(request.child_id);
         }
-    }
+        event
+    }));
     Ok(events)
+}
+
+fn child_model(entry: &Value) -> Option<String> {
+    if entry["type"] == "model_change" {
+        omp_model_change(entry)
+    } else if entry["type"] == "message" && entry["message"]["role"] == "assistant"
+        && entry["message"]["model"] != "<synthetic>"
+    {
+        let message = &entry["message"];
+        model_id(
+            &message["provider"],
+            message.get("responseModel").filter(|v| !v.is_null()).unwrap_or(&message["model"]),
+        )
+    } else {
+        None
+    }
 }
 
 /// Complete only when every line of the file parsed and none was torn.
@@ -1373,6 +1928,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
+#[cfg(test)]
 fn subagent_transcripts(messages: &[Value], parent: &Path) -> Vec<Transcript> {
     let mut collector = TranscriptCollector::default();
     for message in messages {
@@ -1488,50 +2044,50 @@ fn subagent_title(title: &str, model: Option<&str>) -> String {
     }
 }
 
-fn todo_state(entries: &[Value]) -> Option<Value> {
-    todo_from_phases(entries.iter().rev().find_map(todo_entry_phases)?)
+fn committed_todo_phases(entry: &mut Value) -> Option<&mut Value> {
+    let message = &entry["message"];
+    let phases = if entry["type"] == "custom" && entry["customType"] == "user_todo_edit" {
+        entry.pointer_mut("/data/phases")?
+    } else if entry["type"] == "message"
+        && message["role"] == "toolResult"
+        && message["toolName"] == "todo"
+        && message["isError"] != true
+        && message["details"]["op"] != "view"
+    {
+        entry.pointer_mut("/message/details/phases")?
+    } else {
+        return None;
+    };
+    // Only committed snapshots replace the list; a successful empty snapshot
+    // clears it, while reads, failures and malformed snapshots leave it alone.
+    visit_todo_items(phases, |_, _| {})?;
+    Some(phases)
 }
 
-fn todo_entry_phases(entry: &Value) -> Option<&Value> {
-    if entry["type"] == "custom" && entry["customType"] == "user_todo_edit" {
-        return Some(&entry["data"]["phases"]);
+fn visit_todo_items(phases: &Value, mut visit: impl FnMut(&str, &str)) -> Option<()> {
+    for phase in phases.as_array()? {
+        phase["name"].as_str()?;
+        for task in phase["tasks"].as_array()? {
+            let text = task["content"].as_str()?;
+            let status = match task["status"].as_str()? {
+                "abandoned" => continue,
+                // OMP 19.5 restores the retired blocked status as pending.
+                "pending" | "blocked" => "pending",
+                status @ ("in_progress" | "completed") => status,
+                _ => return None,
+            };
+            visit(text, status);
+        }
     }
-    let message = &entry["message"];
-    if message["role"] == "toolResult" && message["toolName"] == "todo" {
-        return Some(&message["details"]["phases"]);
-    }
-    None
+    Some(())
 }
 
 pub(super) fn todo_from_phases(phases: &Value) -> Option<Value> {
-    let phases = phases.as_array()?;
-    let mut tasks = Vec::new();
-    for phase in phases {
-        phase["name"].as_str()?;
-        for task in phase["tasks"].as_array()? {
-            let content = task["content"].as_str()?;
-            let status = task["status"].as_str()?;
-            if !matches!(
-                status,
-                "pending" | "in_progress" | "completed" | "blocked" | "abandoned"
-            ) {
-                return None;
-            }
-            if task.get("blocker").is_some_and(|v| !v.is_string()) {
-                return None;
-            }
-            tasks.push((content, status, task["blocker"].as_str()));
-        }
-    }
-    if tasks.is_empty() {
-        return None;
-    }
-    Some(
-        json!({"type":"todo","items":tasks.into_iter().filter(|(_,status,_)| *status != "abandoned").map(|(content,status,blocker)| {
-        let text = if status == "blocked" { format!("{content} ({})", blocker.filter(|s| !s.is_empty()).map(|s| format!("blocked: {s}")).unwrap_or_else(|| "blocked".into())) } else { content.to_owned() };
-        json!({"text":text,"status":if matches!(status,"in_progress" | "completed") {status} else {"pending"},"completed":status == "completed"})
-    }).collect::<Vec<_>>()}),
-    )
+    let mut items = Vec::new();
+    visit_todo_items(phases, |text, status| {
+        items.push(json!({"text":text,"status":status,"completed":status == "completed"}));
+    })?;
+    (!items.is_empty()).then(|| json!({"type":"todo","items":items}))
 }
 
 pub(super) fn limit_child_item(mut item: Value) -> Value {
@@ -1697,6 +2253,140 @@ mod tests {
             .collect();
         assert_eq!(texts, ["first", "one"]);
         assert_eq!(history.timeline[0]["messageId"], "u1");
+    }
+
+    #[tokio::test]
+    async fn omp_import_restores_the_selector_instead_of_the_last_resolved_effort() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let mut log = format!("{}\n", json!({"type":"session","id":"s","cwd":directory.path()}));
+        for (index, (change, selected)) in [
+            (json!({"thinkingLevel":"low"}), "low"),
+            (json!({"thinkingLevel":"medium","configured":"auto"}), "auto"),
+            (json!({"thinkingLevel":"high","configured":"auto"}), "auto"),
+            (json!({"thinkingLevel":"high","configured":"high"}), "high"),
+            (json!({"thinkingLevel":null,"configured":null}), "off"),
+        ].into_iter().enumerate() {
+            let mut entry = change;
+            entry["type"] = json!("thinking_level_change");
+            entry["id"] = json!(index.to_string());
+            entry["parentId"] = json!(index.checked_sub(1).map(|parent| parent.to_string()));
+            log.push_str(&format!("{entry}\n"));
+            fs::write(&path, &log).await.unwrap();
+            let descriptor = describe("omp", &path).await.unwrap().unwrap();
+            assert_eq!(descriptor["thinkingOptionId"], selected);
+            assert_eq!(descriptor["importConfig"]["thinkingOptionId"], selected);
+        }
+    }
+
+    #[tokio::test]
+    async fn omp_descriptor_restores_branch_settings_not_abandoned_or_fallback_models() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("2026-04-01T00-00-00_snowflake.jsonl");
+        let entries = [
+            json!({"type":"title","v":1,"title":"Actual name","source":"user","updatedAt":"2026-04-02","pad":""}),
+            json!({"type":"session","version":3,"id":"fork","cwd":"/work","title":"Old header title",
+                "titleSource":"auto","parentSession":"parent","forkTrigger":"fork","timestamp":"2026-04-01"}),
+            json!({"type":"model_change","id":"default","parentId":null,"model":"p/chosen"}),
+            json!({"type":"thinking_level_change","id":"auto","parentId":"default","thinkingLevel":"medium","configured":"auto"}),
+            json!({"type":"message","id":"u1","parentId":"auto","message":{"role":"user","content":"first"}}),
+            json!({"type":"model_change","id":"old-model","parentId":"u1","model":"p/abandoned"}),
+            json!({"type":"thinking_level_change","id":"old-level","parentId":"old-model","thinkingLevel":"high"}),
+            json!({"type":"message","id":"u2","parentId":"old-level","message":{"role":"user","content":"old branch"}}),
+            json!({"type":"message","id":"huge","parentId":"u2","message":{"role":"toolResult","content":"x".repeat(270 * 1024)}}),
+            json!({"type":"model_change","id":"role","parentId":"u1","role":"slow","model":"p/slow"}),
+            json!({"type":"message","id":"u3","parentId":"role","message":{"role":"user","content":"active branch"}}),
+            json!({"type":"model_change","id":"fallback","parentId":"u3","role":"fallback","model":"q/transient","resolvedModelIsFallback":true}),
+            json!({"type":"thinking_level_change","id":"fallback-level","parentId":"fallback","thinkingLevel":"low"}),
+            json!({"type":"message","id":"a3","parentId":"fallback-level","timestamp":"2026-04-03",
+                "message":{"role":"assistant","model":"transient","provider":"q","content":text("current response")}}),
+            json!({"type":"title_change","id":"rename","parentId":"u2","activeLeafId":"a3","title":"Audit only"}),
+            json!({"type":"message","id":"off-branch","parentId":"missing","activeLeafId":"a3","timestamp":"2026-04-09",
+                "message":{"role":"user","content":"unreachable late record"}}),
+        ];
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let descriptor = describe("omp", &path).await.unwrap().unwrap();
+        assert_eq!(descriptor["title"], "Actual name");
+        assert_eq!(descriptor["header"]["titleSource"], "user");
+        assert_eq!(descriptor["header"]["parentSession"], "parent");
+        assert_eq!(descriptor["activeBranchEntryId"], "a3");
+        assert_eq!(descriptor["importConfig"], json!({"model":"p/chosen","thinkingOptionId":"auto"}));
+        assert_eq!(descriptor["firstUserMessage"], "first");
+        assert_eq!(descriptor["lastUserMessage"], "active branch");
+        assert_eq!(descriptor["lastActivityAt"], "2026-04-03T00:00:00.000Z");
+
+        let reopened = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+            .await.unwrap();
+        assert!(reopened.complete);
+        assert_eq!(reopened.descriptor, descriptor);
+        let selected = load_live("omp", "omp", &path, Some("u3"), &Value::Null)
+            .await.unwrap();
+        assert_eq!(selected.descriptor["model"], "p/slow");
+        assert_eq!(selected.descriptor["lastUserMessage"], "active branch");
+    }
+
+    #[tokio::test]
+    async fn omp_header_only_fork_keeps_the_new_identity_without_inheriting_selectors() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("parent.jsonl");
+        fs::write(&parent, lines(&branched_session())).await.unwrap();
+        let path = directory.path().join("2026-04-01T00-00-00_fork.jsonl");
+        fs::write(&path, lines(&[
+            json!({"type":"title","v":1,"title":"","updatedAt":"2026-04-02","pad":""}),
+            json!({"type":"session","version":3,"id":"fork","cwd":"/work","parentSession":parent,
+                "forkTrigger":"rewind","title":"superseded","titleSource":"user"}),
+        ])).await.unwrap();
+
+        let history = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+            .await.unwrap();
+        assert!(history.complete);
+        assert!(history.events.is_empty());
+        assert_eq!(history.descriptor["sessionId"], "fork");
+        for key in ["activeBranchEntryId", "model", "thinkingOptionId", "title", "lastUserMessage"] {
+            assert_eq!(history.descriptor.get(key), Some(&Value::Null), "{key}");
+        }
+        assert_eq!(history.descriptor["importConfig"], json!({}));
+        assert!(history.descriptor["header"].get("title").is_none());
+    }
+
+    #[tokio::test]
+    async fn omp_rewind_locator_matches_only_one_user_entry_on_the_active_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let message = |id: &str, parent: Value, timestamp: i64| json!({
+            "type":"message","id":id,"parentId":parent,
+            "message":{"role":"user","timestamp":timestamp,"content":text("same prompt")}
+        });
+        let first = message("first", Value::Null, 1_774_000_000_000);
+        let second = message("second", json!("first"), 1_774_000_000_001);
+        let side = message("side", json!("first"), 1_774_000_000_002);
+        let mut entries = vec![
+            json!({"type":"session","version":3,"id":"s","cwd":"/work"}),
+            first.clone(),
+            second.clone(),
+            side.clone(),
+            usage_entry("late", "side", Some(json!("second"))),
+        ];
+        let locate = |entry: &Value| super::super::events::omp_user_locator(&entry["message"]).unwrap();
+        fs::write(&path, lines(&entries)).await.unwrap();
+        for entry in [&first, &second] {
+            assert_eq!(
+                omp_rewind_entry(&path, &locate(entry)).await.unwrap(),
+                entry["id"].as_str().unwrap()
+            );
+        }
+        assert!(omp_rewind_entry(&path, &locate(&side)).await.unwrap_err().to_string().contains("not found"));
+
+        fs::write(&path, lines(&entries) + "{\"type\":\"message\",\"parentId\":\"second\"")
+            .await.unwrap();
+        assert!(omp_rewind_entry(&path, &locate(&second)).await.unwrap_err().to_string().contains("incomplete"));
+
+        let mut duplicate = second.clone();
+        duplicate["id"] = json!("duplicate");
+        duplicate["parentId"] = json!("second");
+        entries.push(duplicate);
+        fs::write(&path, lines(&entries)).await.unwrap();
+        assert!(omp_rewind_entry(&path, &locate(&second)).await.unwrap_err().to_string().contains("ambiguous"));
     }
 
     #[tokio::test]
@@ -1868,6 +2558,54 @@ mod tests {
         assert_replayed_branch("omp", &entries, None, None, &[]).await;
     }
 
+    /// OMP 19.5 compacts idle conversations by default and marks each pass, and a shake keeps
+    /// the transcript and stores its marker with the edits. Each pass is one divider: the
+    /// marker of a compaction entry repeats it, and a marker alone stands for the pass.
+    #[test]
+    fn omp_idle_and_shake_markers_replay_as_one_compaction_divider_each() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let mut items = Vec::new();
+        for entry in [
+            json!({"type":"compaction","id":"c","summary":"s","tokensBefore":120000,
+                "timestamp":"2026-01-01T00:00:01.000Z"}),
+            json!({"type":"custom","customType":"system-prompt-digest","data":"digest","id":"d"}),
+            json!({"type":"custom_message","customType":"idle-compaction-marker","id":"m",
+                "content":"idle compact (snapcompact) · 120000 → 20000 tokens","display":true,
+                "details":{"method":"snapcompact","trigger":"idle-timer","tokensBefore":120000,
+                    "tokensAfter":20000}}),
+            json!({"type":"message","id":"u","message":{"role":"user","content":"next",
+                "timestamp":1}}),
+            // Before OMP 19.5 an idle shake left only its marker message.
+            json!({"type":"custom_message","customType":"idle-compaction-marker","id":"old",
+                "content":"idle compact (shake)","display":true,
+                "details":{"method":"shake","trigger":"cold-resume","tokensBefore":90000,
+                    "tokensFreed":30000}}),
+            json!({"type":"custom","customType":"shake-delta-v1","id":"s","data":{"at":1,
+                "ops":[],"marker":{"method":"shake","trigger":"shake","tokensBefore":0,
+                    "tokensFreed":4000}}}),
+            json!({"type":"custom","customType":"shake-delta-v1","id":"t","data":{"at":2,
+                "ops":[],"marker":{"method":"spotlight","trigger":"model-switch",
+                    "tokensBefore":50000,"tokensFreed":9000}}}),
+            json!({"type":"custom","customType":"shake-delta-v1","id":"bare",
+                "data":{"at":3,"ops":[]}}),
+        ] {
+            for event in replay_entry(&mut mapper, "omp", "omp", &entry).0 {
+                if event["item"]["type"] != "user_message" {
+                    items.push(event["item"].clone());
+                }
+            }
+        }
+        assert_eq!(
+            items,
+            [
+                json!({"type":"compaction","status":"completed","preTokens":120000}),
+                json!({"type":"compaction","status":"completed","trigger":"auto","preTokens":90000}),
+                json!({"type":"compaction","status":"completed"}),
+                json!({"type":"compaction","status":"completed","trigger":"auto","preTokens":50000}),
+            ]
+        );
+    }
+
     /// `/clear` leaves a `reset_boundary` record: the conversation keeps its rows above a
     /// marker. Records of session settings show nothing, and a record this build does not
     /// know is still shown, so that it is noticed.
@@ -1892,12 +2630,14 @@ mod tests {
             "mode_change",
             "credential_pin",
             "label",
-            "branch_summary",
         ] {
             let entry = json!({"type":kind,"id":"x","parentId":"a","provider":"anthropic",
                 "hash":"digest","mode":"plan","summary":"left behind","serviceTier":null});
             assert!(replay(&mut mapper, entry).is_empty(), "{kind}");
         }
+        let report = replay(&mut mapper, json!({"type":"branch_summary","id":"summary",
+            "parentId":"a","summary":"Work retained before the rewind"}));
+        assert_eq!(report[0]["item"]["detail"]["text"], "Work retained before the rewind");
         let unknown = replay(&mut mapper, json!({"type":"later_record","id":"y"}));
         assert!(
             json!(unknown)
@@ -1991,18 +2731,62 @@ mod tests {
         ])
     }
 
-    #[test]
-    fn omp_native_controls_todo_replay_prefers_the_latest_user_edit() {
+    #[tokio::test]
+    async fn omp_replay_uses_committed_todos_and_visible_summary_on_selected_branch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
         let phases = |content: &str| json!([{"name":"Work","tasks":[{"content":content,"status":"in_progress"}]}]);
         let mut entries = vec![
-            json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":{"phases":phases("before")}}}),
-            json!({"type":"custom","customType":"user_todo_edit","data":{"phases":phases("after")}}),
+            json!({"type":"session","version":3,"id":"s","cwd":"/work","timestamp":"2026-04-01T00:00:00.000Z"}),
+            json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"root"}}),
+            json!({"type":"custom","id":"todo","parentId":"u1","customType":"user_todo_edit","data":{"phases":phases("keep")}}),
+            json!({"type":"custom","id":"off","parentId":"u1","customType":"user_todo_edit","data":{"phases":phases("abandoned branch")}}),
+            json!({"type":"message","id":"error","parentId":"todo","message":{"role":"toolResult","toolName":"todo","toolCallId":"error","isError":true,"details":{"phases":[]}}}),
+            json!({"type":"message","id":"view","parentId":"error","message":{"role":"toolResult","toolName":"todo","toolCallId":"view","details":{"op":"view","phases":phases("stale view")}}}),
+            json!({"type":"message","id":"missing","parentId":"view","message":{"role":"toolResult","toolName":"todo","toolCallId":"missing","details":{}}}),
+            json!({"type":"branch_summary","id":"summary","parentId":"missing","summary":"Rewind report"}),
+            json!({"type":"custom_message","id":"hidden","parentId":"summary","customType":"rewind-report","display":false,"content":"Hidden recap"}),
         ];
-        let todo = todo_state(&entries).unwrap();
-        assert_eq!(todo["items"][0]["text"], "after");
-        assert_eq!(todo["items"][0]["status"], "in_progress");
-        entries.push(json!({"type":"custom","customType":"user_todo_edit","data":{"phases":[]}}));
-        assert!(todo_state(&entries).is_none());
+        // Native accepts a complete final JSON object even without its newline.
+        fs::write(&path, lines(&entries).trim_end()).await.unwrap();
+        let restored = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+            .await.unwrap();
+        assert!(restored.complete);
+        assert_eq!(restored.descriptor["activeBranchEntryId"], "hidden");
+        assert_eq!(restored.timeline.last().unwrap()["items"][0]["text"], "keep");
+        assert!(restored.timeline.iter().any(|item| item["detail"]["text"] == "Rewind report"));
+        assert!(!restored.timeline.iter().any(|item| item["detail"]["text"] == "Hidden recap"));
+
+        // An attached runtime supplies the current HUD separately; journal rows are identical.
+        let live = load_live("omp", "omp", &path, None, &Value::Null).await.unwrap();
+        assert_eq!(live.events, restored.events[..restored.events.len() - 1]);
+
+        fs::write(&path, lines(&entries) + "{\"type\":\"message\",\"id\":\"torn\"").await.unwrap();
+        let recovered = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+            .await.unwrap();
+        assert!(!recovered.complete);
+        assert_eq!(recovered.events, restored.events);
+        assert_eq!(recovered.descriptor, restored.descriptor);
+
+        let (sink, mut receiver) =
+            EventSink::channel(1, tokio_util::sync::CancellationToken::new());
+        let collect = async move {
+            let mut events = Vec::new();
+            while let Some(event) = receiver.recv().await {
+                events.push(event);
+            }
+            events
+        };
+        let (coverage, events) =
+            tokio::join!(stream_omp("omp", &path, None, &Value::Null, sink), collect);
+        assert_eq!(coverage.unwrap(), (HistoryCoverage::Unverified, true));
+        assert_eq!(events, restored.events);
+
+        entries.push(json!({"type":"custom","id":"clear","parentId":"hidden","customType":"user_todo_edit","data":{"phases":[]}}));
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null)
+            .await.unwrap();
+        assert!(!cleared.timeline.iter().any(|item| item["type"] == "todo"));
     }
 
     #[tokio::test]
@@ -2078,7 +2862,7 @@ mod tests {
             (rich.clone().into_bytes(), None),
             (rich.trim_end().as_bytes().to_vec(), Some("")),
             (rich.replace('\n', "\r\n").into_bytes(), None),
-            (("{\"type\":\"title\",\"title\":\"preamble\"}\n \t\n".to_owned() + &rich).into_bytes(), None),
+            (("{\"type\":\"title\",\"v\":1,\"title\":\"preamble\",\"updatedAt\":\"2026-01-01\",\"pad\":\"\"}\n \t\n".to_owned() + &rich).into_bytes(), None),
             (children.clone().into_bytes(), None),
             ((children.clone() + &lines(&[
                 message("todo", "r1", valid_todo),
@@ -2472,6 +3256,22 @@ mod tests {
         );
     }
 
+    fn omp_child_init(id: &str, parent: Option<&str>, context: Option<&str>) -> Value {
+        let mut init = json!({
+            "type":"session_init","id":id,"parentId":parent,
+            "timestamp":"2026-01-01T00:00:00.500Z","runtime":{"version":"19.5.1"},
+            "task":"delegate","systemPrompt":["private base prompt"],"tools":["private tool"]
+        });
+        if let Some(context) = context {
+            init["context"] = json!(context);
+        }
+        init
+    }
+
+    fn child_rows(events: &[Value]) -> impl Iterator<Item = &Value> {
+        events.iter().map(|e| &e["event"]).filter(|e| e["type"] == "timeline")
+    }
+
     fn request(child: &str, parent: &Path, source: Value) -> SubagentHistoryRequest {
         SubagentHistoryRequest {
             persistence: json!({"sessionId":"parent","nativeHandle":parent}),
@@ -2560,16 +3360,41 @@ mod tests {
         fs::create_dir_all(children.join("child-b.jsonl"))
             .await
             .unwrap();
+        let path = children.join("child-a.jsonl");
+        let grand = children.join("child-a").join("grand.jsonl");
+        // The child can open before its grandchild's body is readable.
+        fs::create_dir_all(&grand).await.unwrap();
+        let context = "Use **these inputs**.\n\n  Preserve indentation.";
         fs::write(
-            children.join("child-a.jsonl"),
-            omp_session("child-a", &[("grand", "digger")], "child text"),
+            &path,
+            lines(&[
+                json!({"type":"session","version":3,"id":"child-a","cwd":"/work","parentSession":parent}),
+                json!({"type":"model_change","id":"m0","parentId":null,"model":"anthropic/claude"}),
+                omp_child_init("init", Some("m0"), Some(context)),
+                json!({"type":"message","id":"u1","parentId":"init",
+                    "message":{"role":"user","content":text("delegate")}}),
+                json!({"type":"message","id":"a1","parentId":"u1",
+                    "message":{"role":"assistant","content":[{"type":"text","text":"child text"},
+                    {"type":"toolCall","id":"task-1","name":"task","arguments":{"agent":"digger"}}]}}),
+                json!({"type":"message","id":"r1","parentId":"a1",
+                    "message":{"role":"toolResult","toolCallId":"task-1","toolName":"task",
+                    "content":text("done"),"details":{"results":[{"id":"grand","agent":"digger"}]}}}),
+                omp_child_init("other-init", Some("m0"), Some("abandoned branch context")),
+                usage_entry("usage", "other-init", Some(json!("r1"))),
+            ]),
         )
         .await
         .unwrap();
         let history = load_live("omp", "omp", &parent, None, &Value::Null)
             .await
             .unwrap();
+        assert!(child_rows(&history.subagent_events).next().is_none());
+        let standalone = load_live("omp", "omp", &path, None, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(standalone.timeline[0]["type"], "user_message");
         let source = history.subagent_events[0]["event"]["source"].clone();
+        let mut grand_source = Value::Null;
         for source in [source, Value::Null] {
             let events = child_history("omp", "omp", &request("child-a", &parent, source))
                 .await
@@ -2578,23 +3403,35 @@ mod tests {
                 events[0]["event"],
                 json!({"type":"upsert","id":"child-a","title":"reviewer · claude (anthropic)"})
             );
-            let rows: Vec<_> = events
-                .iter()
-                .filter(|e| e["event"]["type"] == "timeline")
-                .collect();
+            let rows: Vec<_> = child_rows(&events).collect();
+            assert_eq!(rows[0]["item"]["name"], "shared_context");
+            assert_eq!(
+                rows[0]["item"]["detail"],
+                json!({"type":"plain_text","text":context})
+            );
+            assert_eq!(rows[0]["timestamp"], "2026-01-01T00:00:00.500Z");
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row["item"]["type"] == "user_message")
+                    .map(|row| row["item"]["text"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["delegate"],
+                "session_init.task is already a native message"
+            );
+            assert_eq!(rows[2]["item"]["text"], "child text");
             assert!(
                 rows.iter()
-                    .any(|row| row["event"]["item"]["text"] == "child text")
+                    .all(|row| row["id"] == "child-a" && row["historyComplete"] == true)
             );
-            assert!(
-                !rows
-                    .iter()
-                    .any(|row| row["event"]["item"]["text"] == "parent text")
-            );
-            assert!(
-                rows.iter().all(|row| row["event"]["id"] == "child-a"
-                    && row["event"]["historyComplete"] == true)
-            );
+            let replay = serde_json::to_string(&events).unwrap();
+            for hidden in [
+                "parent text",
+                "private base prompt",
+                "private tool",
+                "abandoned branch context",
+            ] {
+                assert!(!replay.contains(hidden));
+            }
             let nested: Vec<_> = events
                 .iter()
                 .filter(|e| e["event"]["type"] == "upsert")
@@ -2603,11 +3440,29 @@ mod tests {
             assert_eq!(nested.len(), 1);
             assert_eq!(nested[0]["event"]["id"], "grand");
             assert_eq!(nested[0]["event"]["parentSubagentId"], "child-a");
-            assert_eq!(
-                nested[0]["event"]["source"]["path"],
-                json!(children.join("child-a").join("grand.jsonl"))
-            );
+            assert_eq!(nested[0]["event"]["source"]["path"], json!(grand));
+            grand_source = nested[0]["event"]["source"].clone();
         }
+        fs::remove_dir(&grand).await.unwrap();
+        fs::write(
+            &grand,
+            lines(&[
+                json!({"type":"session","version":3,"id":"grand","cwd":"/work","parentSession":path}),
+                omp_child_init("init", None, Some("grandchild context")),
+                json!({"type":"message","id":"u1","parentId":"init",
+                    "message":{"role":"user","content":text("delegate")}}),
+            ]),
+        )
+        .await
+        .unwrap();
+        let events = child_history("omp", "omp", &request("grand", &parent, grand_source))
+            .await
+            .unwrap();
+        let rows: Vec<_> = child_rows(&events).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["item"]["detail"]["text"], "grandchild context");
+        assert_eq!(rows[1]["item"]["text"], "delegate");
+        assert!(rows.iter().all(|row| row["id"] == "grand"));
         let sibling = child_history("omp", "omp", &request("child-b", &parent, Value::Null)).await;
         assert!(sibling.unwrap_err().to_string().contains("unavailable"));
         fs::remove_file(children.join("child-a.jsonl"))
@@ -2620,6 +3475,53 @@ mod tests {
         );
         let unknown = child_history("omp", "omp", &request("stranger", &parent, Value::Null)).await;
         assert!(unknown.is_err());
+    }
+
+    #[tokio::test]
+    async fn omp_child_shared_context_ignores_repeated_empty_and_missing_inits() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("parent.jsonl");
+        let path = directory.path().join("child.jsonl");
+        let request = request("child", &parent, json!({"path":path}));
+        let mut entries = vec![
+            json!({"type":"session","version":3,"id":"child","cwd":"/work"}),
+            omp_child_init("missing", None, None),
+            omp_child_init("blank", Some("missing"), Some(" \t\n")),
+            omp_child_init("empty", Some("blank"), Some("")),
+            json!({"type":"message","id":"u1","parentId":"empty",
+                "message":{"role":"user","content":text("delegate")}}),
+        ];
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let events = child_history("omp", "omp", &request).await.unwrap();
+        let rows: Vec<_> = child_rows(&events).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["item"]["text"], "delegate");
+
+        entries.insert(4, omp_child_init("init", Some("empty"), Some("one brief")));
+        entries[5]["parentId"] = json!("init");
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let events = child_history("omp", "omp", &request).await.unwrap();
+        let init = child_rows(&events).next().unwrap();
+        assert_eq!(init["item"]["detail"]["text"], "one brief");
+
+        let mut updated = omp_child_init("update", Some("u1"), Some("one brief"));
+        updated["timestamp"] = json!("2026-01-01T00:00:05.000Z");
+        entries.extend([
+            updated,
+            omp_child_init("later-blank", Some("update"), Some("\n")),
+            omp_child_init("later-missing", Some("later-blank"), None),
+        ]);
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let events = child_history("omp", "omp", &request).await.unwrap();
+        let rows: Vec<_> = child_rows(&events).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], init, "a prompt refresh keeps the original context row");
+        assert_eq!(rows[1]["item"]["text"], "delegate");
+
+        entries.push(usage_entry("cleared", "later-missing", Some(Value::Null)));
+        fs::write(&path, lines(&entries)).await.unwrap();
+        let events = child_history("omp", "omp", &request).await.unwrap();
+        assert!(child_rows(&events).next().is_none());
     }
 
     #[tokio::test]
@@ -2693,6 +3595,8 @@ mod tests {
 
     #[tokio::test]
     async fn omp_live_child_rows_and_file_replay_share_native_ids() {
+        use crate::agent::timeline::{SubagentReplay, SubagentStore};
+
         let directory = tempfile::tempdir().unwrap();
         let parent = directory.path().join("parent.jsonl");
         let path = directory.path().join("parent").join("child-a.jsonl");
@@ -2700,7 +3604,8 @@ mod tests {
         let message = |text_value: &str, stamp: u64| json!({"role":"assistant","content":text(text_value),"timestamp":stamp});
         fs::write(&path, lines(&[
             json!({"type":"session","id":"child-a","cwd":"/work","timestamp":"2026-01-01T00:00:00.000Z"}),
-            json!({"type":"message","id":"m1","parentId":null,"message":message("earlier", 1_000)}),
+            omp_child_init("init", None, Some("shared brief")),
+            json!({"type":"message","id":"m1","parentId":"init","message":message("earlier", 1_000)}),
             json!({"type":"message","id":"m2","parentId":"m1","message":message("latest", 2_000)}),
         ])).await.unwrap();
         // The live stream began after the child's first message: its mapper never saw it.
@@ -2718,19 +3623,22 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows: Vec<_> = replay
-            .iter()
-            .filter(|e| e["event"]["type"] == "timeline")
-            .collect();
-        let ids: Vec<_> = rows
-            .iter()
-            .map(|e| e["event"]["item"]["messageId"].clone())
-            .collect();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0], ids[1]);
-        assert_eq!(
-            rows[1]["event"]["item"], live_row["event"]["item"],
-            "the same record, read live or replayed"
-        );
+        let mut store = SubagentStore::default();
+        store.apply("parent", "omp", &live_row["event"]).unwrap();
+        store
+            .replay_history(
+                None,
+                "parent",
+                replay.into_iter().map(Ok),
+                SubagentReplay::Child { id: "child-a", authoritative: false },
+            )
+            .unwrap();
+        let page = store.fetch_timeline("parent", "child-a", &json!({})).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "the held live row is reconciled, not duplicated");
+        assert_eq!(rows[0]["item"]["detail"]["text"], "shared brief");
+        assert_eq!(rows[1]["item"]["text"], "earlier");
+        assert_ne!(rows[1]["item"]["messageId"], rows[2]["item"]["messageId"]);
+        assert_eq!(rows[2]["item"], live_row["event"]["item"]);
     }
 }

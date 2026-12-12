@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[path = "subagent_storage.rs"]
 mod persistence;
 pub use persistence::SubagentStorageUnavailable;
+pub(crate) use persistence::SubagentReplay;
 
 #[derive(Default)]
 struct Buffer {

@@ -583,7 +583,7 @@ pub fn draw_relay_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
     }
 }
 
-/// Web UI, limits and the configuration file: rows of the open card.
+/// Web UI and the configuration file: rows of the open card.
 pub fn draw_advanced_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
     let d = data(s, &host.server_id).expect("drawn after load");
     let busy = d.busy;
@@ -608,21 +608,6 @@ pub fn draw_advanced_rows(ui: &mut Ui, s: &Settings, host: &HostView) {
             hint,
         );
     }
-    let limits_id = id.clone();
-    let limits =
-        (manage && !busy).then(|| handler(move |s, env| edit_network_limits(s, env, &limits_id)));
-    ui.row(
-        row(t("settingsNative.networkLimits"))
-            .hint(t("settingsNative.networkLimitsHint"))
-            .control(
-                button(
-                    format!("daemon.{id}.limits"),
-                    t("settings.host.orchestration.systemPrompt.edit"),
-                    limits,
-                )
-                .ctl(),
-            ),
-    );
     let reload_id = id.clone();
     let reload = (manage && !busy).then(|| {
         handler(move |s, env| {
@@ -772,6 +757,8 @@ pub struct ConfigReloadSheet {
     pub applied: Vec<String>,
     pub restart: Vec<String>,
     pub overrides: Vec<String>,
+    /// Settings in the file the daemon left out, each as `path: reason`.
+    pub ignored: Vec<String>,
 }
 
 impl ConfigReloadSheet {
@@ -788,6 +775,7 @@ impl ConfigReloadSheet {
             applied: paths("appliedPaths"),
             restart: paths("restartRequiredPaths"),
             overrides: paths("overrideControlledPaths"),
+            ignored: paths("ignoredSettings"),
         }
     }
 }
@@ -824,7 +812,11 @@ pub fn config_reload_head(id: u64, p: &ConfigReloadSheet) -> SheetHead {
 
 pub fn config_reload_body(ui: &mut Ui, p: &ConfigReloadSheet) {
     let pal = ui.pal;
-    if p.applied.is_empty() && p.restart.is_empty() && p.overrides.is_empty() {
+    if p.applied.is_empty()
+        && p.restart.is_empty()
+        && p.overrides.is_empty()
+        && p.ignored.is_empty()
+    {
         let size = ui.text(
             Font::Regular,
             14.0,
@@ -837,6 +829,7 @@ pub fn config_reload_body(ui: &mut Ui, p: &ConfigReloadSheet) {
         return;
     }
     let groups = [
+        ("settingsNative.reloadIgnored", &p.ignored, pal.danger),
         (
             "settingsNative.reloadRestartRequired",
             &p.restart,
@@ -875,83 +868,6 @@ pub fn config_reload_body(ui: &mut Ui, p: &ConfigReloadSheet) {
             ui.y += size.y + 4.0;
         }
     }
-}
-
-fn wildcard_text(value: &Value) -> String {
-    if value.as_bool() == Some(true) {
-        "*".into()
-    } else {
-        lines_text(value.as_array().map(Vec::as_slice).unwrap_or(&[]))
-    }
-}
-
-fn int_text(value: &Value, fallback: i64) -> String {
-    value.as_i64().unwrap_or(fallback).to_string()
-}
-
-/// Flutter `editNetworkLimits`.
-fn edit_network_limits(s: &mut Settings, _env: &mut Env, host: &str) {
-    let config = data(s, host)
-        .map(|d| d.config.clone())
-        .unwrap_or(Value::Null);
-    let git = get(&config, "git");
-    let fields = vec![
-        SettingField::text(
-            "hostnames",
-            t("settingsNative.hostnames"),
-            wildcard_text(get(&config, "hostnames")),
-        )
-        .multiline()
-        .parse(Parse::LinesOrWildcard),
-        SettingField::text(
-            "trustedProxies",
-            t("settingsNative.trustedProxies"),
-            wildcard_text(get(&config, "trustedProxies")),
-        )
-        .multiline()
-        .parse(Parse::LinesOrWildcard),
-        SettingField::text(
-            "origins",
-            t("settingsNative.corsOrigins"),
-            lines_text(arr(get(&config, "cors"), "allowedOrigins")),
-        )
-        .multiline()
-        .parse(Parse::Lines),
-        SettingField::text(
-            "rate",
-            t("settingsNative.gitRate"),
-            int_text(get(git, "maxProcessesPerSecond"), 10),
-        )
-        .parse(Parse::PositiveInt),
-        SettingField::text(
-            "concurrency",
-            t("settingsNative.gitConcurrency"),
-            int_text(get(git, "maxProcessConcurrency"), 4),
-        )
-        .parse(Parse::PositiveInt),
-        SettingField::text(
-            "catalogRefreshTimeoutMs",
-            t("settingsNative.catalogTimeout"),
-            int_text(get(&config, "catalogRefreshTimeoutMs"), 60000),
-        )
-        .parse(Parse::PositiveInt),
-    ];
-    let host_id = host.to_string();
-    let save: FormSave = Rc::new(move |s, env, id, v| {
-        let value = json!({
-            "hostnames": v["hostnames"],
-            "trustedProxies": v["trustedProxies"],
-            "cors": {"allowedOrigins": v["origins"]},
-            "git": {"maxProcessesPerSecond": v["rate"], "maxProcessConcurrency": v["concurrency"]},
-            "catalogRefreshTimeoutMs": v["catalogRefreshTimeoutMs"],
-        });
-        patch(s, env, &host_id, value, move |s, env, result| {
-            s.form_done(env, id, result)
-        });
-    });
-    let sheet = s.next_id();
-    let form = FormSheet::new(sheet, t("settingsNative.networkLimits"), fields, save);
-    s.push_sheet(sheet, SheetKind::Form(form), 600.0);
 }
 
 /// Flutter `providerForm`: label, command lines, env, Paseo tools.

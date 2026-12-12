@@ -415,10 +415,14 @@ impl AgentStorage {
             .iter()
             .cloned()
             .collect();
+        let mut failure = None;
         for id in ids {
-            self.flush(&id).await?;
+            if let Err(error) = self.flush(&id).await {
+                tracing::warn!(agent_id = id, %error, "Failed to flush agent activity");
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     pub async fn set_title(&self, id: &str, title: &str) -> Result<()> {
         self.mutate(id, |existing| {
@@ -807,6 +811,35 @@ mod tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn activity_flush_persists_healthy_records_after_a_failed_write() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let storage = AgentStorage::new(home.path().to_owned());
+        for id in ["first", "second"] {
+            storage.upsert(record(id)).await?;
+        }
+        let (blocked, healthy) = {
+            // Stage dirty activity without starting the separate automatic flush timer.
+            let mut records = storage.records().await?.write().await;
+            for id in ["first", "second"] {
+                records.values.get_mut(id).unwrap()["updatedAt"] = json!("latest");
+                records.dirty_activity.insert(id.to_owned());
+            }
+            let mut ids = records.dirty_activity.iter().cloned();
+            (ids.next().unwrap(), ids.next().unwrap())
+        };
+        let path = home.path().join("agents/project").join(format!("{blocked}.json"));
+        let backup = path.with_extension("backup");
+        tokio::fs::rename(&path, &backup).await?;
+        tokio::fs::create_dir(&path).await?;
+
+        assert!(storage.flush_all().await.is_err());
+        assert_eq!(on_disk(home.path(), &healthy).await?["updatedAt"], "latest");
+        let before: Value = serde_json::from_slice(&tokio::fs::read(backup).await?)?;
+        assert_eq!(before["updatedAt"], "original");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn activity_timer_flushes_at_five_seconds_without_more_events() -> Result<()> {
         let home = tempfile::tempdir()?;

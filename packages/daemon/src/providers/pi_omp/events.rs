@@ -16,9 +16,74 @@ mod tools;
 
 pub use notices::custom_item;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 pub use tools::tool_item;
 use uuid::Uuid;
+
+pub(super) const OMP_USER_PREFIX: &str = "omp:user:";
+
+/// OMP stamps RPC frames with a stream id, not the journal entry id required
+/// by `branch`. The native user timestamp and content survive both projections.
+/// A rewind resolves this key to exactly one entry on the current branch.
+pub(super) fn omp_user_locator(message: &Value) -> Option<String> {
+    if message["role"] != "user" {
+        return None;
+    }
+    let timestamp = message["timestamp"].as_u64()?;
+    let mut digest = Sha256::new();
+    let mut text = |s: &str| {
+        digest.update((s.len() as u64).to_be_bytes());
+        digest.update(s);
+    };
+    let content = &message["content"];
+    if let Some(s) = content.as_str() {
+        text("text");
+        text(s);
+    } else {
+        for block in content.as_array()? {
+            let kind = block["type"].as_str()?;
+            text(kind);
+            match kind {
+                "text" => text(block["text"].as_str()?),
+                "image" => text(&image_digest(block["data"].as_str()?)?),
+                _ => return None,
+            }
+        }
+    }
+    Some(format!("{OMP_USER_PREFIX}{timestamp}:{:x}", digest.finalize()))
+}
+
+// The live frame carries base64; OMP may persist only the decoded blob's hash.
+fn image_digest(data: &str) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
+    use std::io::Read;
+
+    if let Some(hash) = data.strip_prefix("blob:sha256:") {
+        return (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase());
+    }
+    let mut reader = DecoderReader::new(data.as_bytes(), &STANDARD);
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let n = reader.read(&mut buffer).ok()?;
+        if n == 0 {
+            return Some(hex::encode(digest.finalize()));
+        }
+        digest.update(&buffer[..n]);
+    }
+}
+
+fn omp_user_text(message: &Value) -> String {
+    let content = &message["content"];
+    let text = tools::content_text(content);
+    if text.is_empty() && array(content).iter().any(|part| part["type"] == "image") {
+        "[Image]".into()
+    } else {
+        text
+    }
+}
 
 struct ToolCall<'a> {
     id: &'a str,
@@ -103,12 +168,16 @@ pub struct Mapper {
     subagent_descriptors: HashMap<String, serde_json::Map<String, Value>>,
     settled: Vec<Value>,
     terminal: Option<Value>,
+    /// OMP can stop before a follow-up model call, leaving a successful
+    /// tool call as the last assistant message instead of a provider error.
+    cost_refusal: Option<String>,
     usage: Option<Value>,
     last_todo: Option<Value>,
     assistant_index: usize,
     custom_index: usize,
     users: HashSet<String>,
     clients: VecDeque<(String, Option<String>)>,
+    awaiting_prompt_echo: bool,
     child_mappers: HashMap<String, Box<Mapper>>,
     bridged: HashMap<String, Value>,
     /// Output of a prompt that has not started the agent, held until that is
@@ -126,6 +195,9 @@ pub struct Mapper {
     native_ids: bool,
     /// Trigger of the manual compaction OMP started last: its end event omits the mode.
     manual_compaction: &'static str,
+    /// Transcript replay: a compaction entry came last, and the idle marker OMP writes
+    /// right after it would repeat its divider.
+    pub(super) compaction_replayed: bool,
 }
 impl Mapper {
     pub fn new(family: &str, provider: &str) -> Self {
@@ -142,12 +214,14 @@ impl Mapper {
             subagent_descriptors: HashMap::new(),
             settled: Vec::new(),
             terminal: None,
+            cost_refusal: None,
             usage: None,
             last_todo: None,
             assistant_index: 0,
             custom_index: 0,
             users: HashSet::new(),
             clients: VecDeque::new(),
+            awaiting_prompt_echo: false,
             child_mappers: HashMap::new(),
             bridged: HashMap::new(),
             no_turn_output: Vec::new(),
@@ -158,6 +232,7 @@ impl Mapper {
             suppress_next_start: false,
             native_ids: false,
             manual_compaction: "manual",
+            compaction_replayed: false,
         }
     }
     /// For child transcripts, read live or from their file.
@@ -182,12 +257,14 @@ impl Mapper {
     }
     pub fn begin_turn(&mut self, turn_id: &str) {
         self.turn = Some(turn_id.into());
+        self.awaiting_prompt_echo = true;
         self.started = false;
         self.turn_started = false;
         self.suppress_next_start = false;
         self.assistant = None;
         self.settled.clear();
         self.terminal = None;
+        self.cost_refusal = None;
         self.no_turn_output.clear();
         self.stream_text.clear();
         self.stream_thinking.clear();
@@ -208,8 +285,10 @@ impl Mapper {
         self.assistant = None;
         self.settled.clear();
         self.terminal = None;
+        self.cost_refusal = None;
         self.tools.clear();
         self.clients.clear();
+        self.awaiting_prompt_echo = false;
         self.no_turn_output.clear();
         self.stream_text.clear();
         self.stream_thinking.clear();
@@ -279,6 +358,25 @@ impl Mapper {
             self.clients.remove(index);
         }
     }
+    /// Native steers can be delivered ahead of follow-ups, removed or
+    /// diverted by an extension. Only the initial prompt has a fixed position.
+    fn take_omp_client(&mut self, text: &str) -> Option<(String, Option<String>)> {
+        if std::mem::take(&mut self.awaiting_prompt_echo) {
+            return self.clients.pop_front();
+        }
+        let index = self.clients.iter().position(|(sent, _)| sent == text)?;
+        self.clients.remove(index)
+    }
+
+    pub(super) fn remove_omp_steer(&mut self, text: &str) {
+        let skip = usize::from(self.awaiting_prompt_echo);
+        if let Some(index) = self.clients.iter().enumerate().skip(skip)
+            .find_map(|(index, (sent, _))| (sent == text).then_some(index))
+        {
+            self.clients.remove(index);
+        }
+    }
+
     /// OMP's user messages accepted but not yet read (`queue_update`): steering, then
     /// follow-ups, each with the client message it was sent as when its text matches one.
     fn queue(&self, frame: &Value) -> Value {
@@ -289,11 +387,9 @@ impl Mapper {
             .filter_map(Value::as_str)
             .map(|text| {
                 let mut message = json!({ "text": text });
-                let client = self
-                    .clients
-                    .iter()
-                    .enumerate()
-                    .position(|(index, (sent, _))| !matched[index] && sent == text);
+                let client = self.clients.iter().enumerate()
+                    .skip(usize::from(self.awaiting_prompt_echo))
+                    .find_map(|(index, (sent, _))| (!matched[index] && sent == text).then_some(index));
                 if let Some(index) = client {
                     matched[index] = true;
                     put(
@@ -310,13 +406,6 @@ impl Mapper {
     /// The agent's working directory, which `ask` form image paths are relative to.
     pub fn set_cwd(&mut self, cwd: &str) {
         self.permissions.set_cwd(cwd);
-    }
-    /// The OMP release this session runs, once its `--version` answered. An `ask` form's
-    /// rules became advisory in 19.2 (see `ask_form`).
-    pub fn set_runtime_version(&mut self, version: &semver::Version) {
-        self.permissions.set_advisory_form_rules(
-            self.family == "omp" && *version >= semver::Version::new(19, 2, 0),
-        );
     }
     pub fn set_bridged_tools(&mut self, tools: &Value) {
         self.bridged.clear();
@@ -584,15 +673,55 @@ impl Mapper {
                 let text=ansi.replace_all(string(&frame["text"]),"").trim().to_owned();
                 if !text.is_empty(){if self.started{out.push(self.timeline(json!({"type":"assistant_message","text":text})));}else{self.no_turn_output.push((text,None));}}
             }
-            "prompt_result" if frame["agentInvoked"]==false && self.turn.is_some() && !self.started=>{
-                if let Some((text,client))=self.clients.pop_front(){let mut item=json!({"type":"user_message","text":text});put(&mut item,"clientMessageId",client.as_deref());out.push(self.timeline(item));}
-                for (text,_) in std::mem::take(&mut self.no_turn_output){out.push(self.timeline(json!({"type":"assistant_message","text":text})));}
-                let mut event=self.event("turn_completed");if let Some(error)=first(&[&frame["error"]]){event["type"]=json!("turn_failed");event["error"]=json!(error);out.extend(self.cancel_work());}
-                self.end_turn();out.push(event);
+            "notice" if self.family == "omp" && frame["source"] == "cost-gate"
+                && frame["level"] == "error" && (self.started || self.turn.is_some())
+                && frame["message"].is_string() => {
+                // The refusal precedes both agent_end and prompt_result. The
+                // manager shows the terminal error, so don't post it twice.
+                self.cost_refusal = first(&[&frame["message"]]).map(str::to_owned);
+            }
+            "prompt_result" if self.turn.is_some() && !self.started => {
+                // OMP reports agentInvoked even for a cost refusal or abort
+                // before dispatch. Neither case has a subsequent agent_end.
+                let local = frame["agentInvoked"] == false;
+                let status = string(&frame["status"]);
+                if !local && !(self.family == "omp" && matches!(status, "error" | "aborted")) {
+                    return out;
+                }
+                if local && let Some((text, client)) = self.clients.pop_front() {
+                    let mut item = json!({"type":"user_message","text":text});
+                    put(&mut item, "clientMessageId", client.as_deref());
+                    out.push(self.timeline(item));
+                }
+                for (text, _) in std::mem::take(&mut self.no_turn_output) {
+                    out.push(self.timeline(json!({"type":"assistant_message","text":text})));
+                }
+                let mut event = self.event("turn_completed");
+                let error = first(&[&frame["error"]["message"], &frame["error"]]);
+                if status == "aborted" {
+                    event["type"] = json!("turn_canceled");
+                    event["reason"] = json!("interrupted");
+                } else if status == "error" || error.is_some() {
+                    event["type"] = json!("turn_failed");
+                    event["error"] = json!(error.or(self.cost_refusal.as_deref()).unwrap_or("Provider request failed"));
+                }
+                if event["type"] != "turn_completed" {
+                    out.extend(self.cancel_work());
+                }
+                self.end_turn();
+                out.push(event);
             }
             "agent_start"=>{self.started=true;out.extend(self.take_no_turn_rows());if let Some(id)=frame["sessionId"].as_str(){out.push(json!({"type":"thread_started","provider":self.provider,"sessionId":id}));}},
             "turn_start"=>{if self.suppress_next_start{self.suppress_next_start=false;}else if self.family=="omp"||!self.turn_started{out.push(self.event("turn_started"));}self.started=true;self.turn_started=true;out.extend(self.take_no_turn_rows());},
-            "thinking_level_changed"=>{if let Some(level)=frame["level"].as_str().filter(|s|matches!(*s,"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max")||(self.family=="omp"&&*s=="auto")){out.push(json!({"type":"thinking_option_changed","provider":self.provider,"thinkingOptionId":level}));}},
+            "thinking_level_changed" => {
+                let omp = self.family == "omp";
+                let level = if omp { super::thinking_selector(frame) } else { &frame["level"] };
+                if level.as_str().is_some_and(|s| super::launch::valid_thinking(s, omp))
+                    || (omp && level.is_null())
+                {
+                    out.push(json!({"type":"thinking_option_changed","provider":self.provider,"thinkingOptionId":level}));
+                }
+            }
             "message_start"=>{if frame["message"]["role"]=="assistant"{if self.family=="omp"{self.omp_streams.start(frame);}else{self.assistant=first(&[&frame["message"]["responseId"]]).map(str::to_owned);self.stream_text.clear();self.stream_thinking.clear();}}},
             "message_update"=>{
                 if frame.get("message").is_some_and(|m|!m.is_null()&&m["role"]!="assistant"){return out;}
@@ -612,12 +741,33 @@ impl Mapper {
             }
             "message_end"=>{
                 let message=&frame["message"];match string(&message["role"]){
-                    "assistant"=>{if self.family=="omp"{let items=self.omp_streams.finish(frame);out.extend(self.stream_events(items));}else{out.extend(self.cumulative(message));self.assistant=None;self.stream_text.clear();self.stream_thinking.clear();}self.terminal=Some(message.clone());if self.family=="omp"{for block in array(&message["content"]){if block["type"]=="toolCall"&&block["name"]=="ask"{self.permissions.start(&self.family,&self.provider,string(&block["id"]),"ask",&block["arguments"]);}}}},
-                    "custom"=>{let changes=if self.family=="omp"{self.extensions.omp_custom(message)}else{self.extensions.custom(message)};out.extend(self.subagents(changes));let id=format!("{}-custom-{}",self.provider,Uuid::new_v4());if let Some(mut item)=custom_item(&self.family,message,&id){if self.family=="omp"&&item["type"]=="user_message"{if let Some((text,client))=self.clients.pop_front(){item["text"]=json!(text);put(&mut item,"clientMessageId",client.as_deref());}else{return out;}}
+                    "assistant"=>{if self.family=="omp"{let items=self.omp_streams.finish(frame);out.extend(self.stream_events(items));}else{out.extend(self.cumulative(message));self.assistant=None;self.stream_text.clear();self.stream_thinking.clear();}self.terminal=Some(message.clone());},
+                    "custom"=>{let changes=if self.family=="omp"{self.extensions.omp_custom(message)}else{self.extensions.custom(message)};out.extend(self.subagents(changes));let id=format!("{}-custom-{}",self.provider,Uuid::new_v4());if let Some(mut item)=custom_item(&self.family,message,&id){if self.family=="omp"&&item["type"]=="user_message"{if let Some((text,client))=self.take_omp_client(string(&item["text"])){item["text"]=json!(text);put(&mut item,"clientMessageId",client.as_deref());}else{return out;}}
                         // What an extension posts while its command runs is that command's reply.
                         if self.turn.is_some()&&!self.started&&item["metadata"]["customType"].is_string(){let text=string(&item["detail"]["text"]).to_owned();self.no_turn_output.push((text,Some(item)));}else{out.push(self.timeline(item));}}},
                     "toolResult" if self.family=="omp"=>{let changes=self.extensions.omp_custom(message);out.extend(self.subagents(changes));},
-                    "user" if self.family=="omp"=>{let id=first(&[&message["id"],&message["entryId"]]);if id.is_some_and(|id|!self.users.insert(id.into())){return out;}let text=tools::content_text(&message["content"]);if !text.is_empty(){let mut item=json!({"type":"user_message","text":text});put(&mut item,"messageId",id);if let Some((_,client))=self.clients.pop_front(){put(&mut item,"clientMessageId",client.as_deref());}out.push(self.timeline(item));}},_=>{}
+                    "user" if self.family == "omp" => {
+                        let id = first(&[&message["entryId"], &message["id"]]);
+                        if id.is_some_and(|id| !self.users.insert(id.into())) {
+                            return out;
+                        }
+                        let text = omp_user_text(message);
+                        if !text.is_empty() {
+                            let mut item = json!({"type":"user_message","text":text});
+                            if let Some(id) = id {
+                                item["messageId"] = json!(id);
+                            } else if let Some(locator) = omp_user_locator(message) {
+                                item["messageId"] = Value::String(locator);
+                            }
+                            let key = if text == "[Image]" && array(&message["content"]).iter()
+                                .all(|part| part["type"] != "text") { "" } else { &text };
+                            if let Some((_, Some(client))) = self.take_omp_client(key) {
+                                item["clientMessageId"] = Value::String(client);
+                            }
+                            out.push(self.timeline(item));
+                        }
+                    }
+                    _ => {}
                 }
             }
             "tool_execution_start"=>{let id=string(&frame["toolCallId"]);let name=string(&frame["toolName"]);let args=&frame["args"];self.tools.insert(id.into(),(name.into(),args.clone()));if let Some(req)=self.permissions.start(&self.family,&self.provider,id,name,args){let mut e=self.event("permission_requested");e["request"]=req;out.push(e);}out.extend(self.tool_events(ToolCall { id, name, args },"running",&Value::Null,&Value::Null,false));},
@@ -632,6 +782,14 @@ impl Mapper {
                 let error = first(&[&frame["error"]]).unwrap_or("Unknown error");
                 out.push(self.timeline(json!({"type":"notification","level":"error",
                     "message":format!("OMP extension {extension} failed during {event}: {error}")})));
+            }
+            "extension_ui_request" if self.family == "omp"
+                && frame["method"] == "input" && frame["secret"] == true =>
+            {
+                // A permission card cannot mask this input or safely relay its resolution.
+                self.permissions.cancel_unshown(string(&frame["id"]));
+                out.push(self.timeline(json!({"type":"notification","level":"warning",
+                    "message":"Passession cannot collect this secret. Enter it in standalone OMP."})));
             }
             "extension_ui_request"=>{
                 if frame["method"]=="notify"{let message=string(&frame["message"]);if let Some(changes)=self.extensions.notification(message){out.extend(self.subagents(changes));}else if !["PASEO_ENTRY_CAPTURE ","PASEO_SUBMITTED_USER_ENTRY ","PASEO_COMMAND_RESULT "].iter().any(|prefix|message.strip_prefix(*prefix).and_then(|body|serde_json::from_str::<Value>(body).ok()).is_some_and(|v|v.is_object()))&&!message.is_empty(){out.push(self.timeline(json!({"type":"notification","level":match string(&frame["notifyType"]){"warning"=>"warning","error"=>"error",_=>"info"},"message":message})));}}
@@ -680,11 +838,23 @@ impl Mapper {
                 if self.turn.is_none()&&!(self.family=="omp"&&self.started){return out;}
                 if self.family!="omp"&&kind=="agent_end"&&frame.get("willRetry").is_some(){self.settled=array(&frame["messages"]).to_vec();return out;}
                 let messages=if kind=="agent_settled"{&self.settled[..]}else{array(&frame["messages"])};
-                let last=messages.iter().rev().find(|m|m["role"]=="assistant").cloned().or_else(||if self.family=="omp"{self.terminal.clone()}else{None});
-                if self.family=="omp"&&last.is_none(){return out;}
-                let mut e=self.event("turn_completed");if let Some(last)=last{
-                    if self.family=="omp"&&string(&last["stopReason"]).eq_ignore_ascii_case("aborted"){e["type"]=json!("turn_canceled");e["reason"]=json!("interrupted");}
-                    else if first(&[&last["errorMessage"]]).is_some(){e["type"]=json!("turn_failed");e["error"]=json!(terminal_error(&self.family,&last));}
+                let last = messages.iter().rev().find(|m| m["role"] == "assistant")
+                    .or(self.terminal.as_ref());
+                if self.family == "omp" && last.is_none() && !self.started {
+                    return out;
+                }
+                let mut e = self.event("turn_completed");
+                if let Some(refusal) = self.cost_refusal.take() {
+                    e["type"] = json!("turn_failed");
+                    e["error"] = Value::String(refusal);
+                } else if let Some(last) = last {
+                    if self.family == "omp" && string(&last["stopReason"]).eq_ignore_ascii_case("aborted") {
+                        e["type"] = json!("turn_canceled");
+                        e["reason"] = json!("interrupted");
+                    } else if first(&[&last["errorMessage"]]).is_some() || (self.family == "omp" && last["stopReason"] == "error") {
+                        e["type"] = json!("turn_failed");
+                        e["error"] = json!(terminal_error(&self.family, last));
+                    }
                 }
                 if e["type"]!="turn_completed"{out.extend(self.cancel_work());}self.end_turn();out.push(e);
             }
@@ -704,6 +874,11 @@ impl Mapper {
         out
     }
     pub fn cancel_work(&mut self) -> Vec<Value> {
+        // The manager withdraws outstanding cards on failure or interruption.
+        // An aborted OMP run does not always send a cancel for every dialog.
+        if self.family == "omp" && self.turn.is_some() {
+            self.permissions.withdraw_all();
+        }
         let calls: Vec<_> = self.tools.drain().collect();
         let mut out = Vec::new();
         for (id, (name, args)) in calls {
@@ -757,6 +932,7 @@ impl Mapper {
     pub fn close_work(&mut self) -> Vec<Value> {
         let mut out = self.cancel_work();
         if self.family == "omp" {
+            self.permissions.withdraw_all();
             let events = self.extensions.cancel();
             out.extend(self.subagents(events));
         } else {
@@ -781,14 +957,24 @@ impl Mapper {
         let mut out = Vec::new();
         match string(&message["role"]) {
             "user" => {
-                let text = tools::content_text(&message["content"]);
+                let text = if self.family == "omp" {
+                    omp_user_text(message)
+                } else {
+                    tools::content_text(&message["content"])
+                };
                 if !text.is_empty() {
                     let mut item = json!({"type":"user_message","text":text});
                     let native = self
                         .native_key(message, "user")
                         .map(|key| format!("{}-{key}", self.provider));
                     put(&mut item, "messageId", native.as_deref().or(message_id));
-                    out.push(self.timeline(item));
+                    let mut event = self.timeline(item);
+                    if self.family == "omp" && !self.native_ids && message_id.is_some()
+                        && let Some(locator) = omp_user_locator(message)
+                    {
+                        event["providerMessageId"] = Value::String(locator);
+                    }
+                    out.push(event);
                 }
             }
             "assistant" => {
@@ -919,7 +1105,6 @@ fn terminal_error(family: &str, message: &Value) -> String {
         .iter()
         .filter_map(|b| match string(&b["type"]) {
             "text" => b["text"].as_str(),
-            "thinking" => b["thinking"].as_str(),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -995,6 +1180,90 @@ mod tests {
         assert_eq!(restored["error"], finished["error"]);
     }
 
+    /// OMP 19.5 edits with `@@:open path` sections by default, and one call may change several
+    /// files: the card names the file while the edit runs, and a result for several files
+    /// keeps each file's diff under its own header. Frames recorded from OMP 19.5.0.
+    #[test]
+    fn omp_edit_cards_name_their_files_in_every_edit_syntax() {
+        let tool = |events: Vec<Value>| {
+            events
+                .into_iter()
+                .find_map(|event| {
+                    (event["item"]["type"] == "tool_call").then(|| event["item"].clone())
+                })
+                .expect("tool timeline item")
+        };
+        let mut mapper = Mapper::new("omp", "omp");
+        let started = tool(mapper.map(&json!({"type":"tool_execution_start","toolCallId":"one",
+            "toolName":"edit","args":{"input":"@@:open a.txt\n@@:find\nalpha\n@@:rep\nALPHA\n"}})));
+        assert_eq!(started["detail"]["type"], "edit");
+        assert_eq!(started["detail"]["filePath"], "a.txt");
+        let finished = tool(mapper.map(&json!({"type":"tool_execution_end","toolCallId":"one",
+            "toolName":"edit","isError":false,"result":{
+                "content":[{"type":"text","text":"[a.txt]\n1:ALPHA\n2:keep"}],
+                "details":{"diff":"-1|alpha\n+1|ALPHA\n 2|keep","firstChangedLine":1,"op":"update",
+                    "path":"/tmp/work/a.txt","oldText":"alpha\nkeep\n","newText":"ALPHA\nkeep\n"}}})));
+        assert_eq!(finished["detail"]["filePath"], "/tmp/work/a.txt");
+        assert_eq!(finished["detail"]["unifiedDiff"], "-1|alpha\n+1|ALPHA\n 2|keep");
+
+        let input = "@@:open b.txt\n@@:find\nbeta\n@@:rep\nBETA\n@@:open \"c.txt\"\n@@:find\ngamma\n@@:rep\nGAMMA\n";
+        let started = tool(mapper.map(&json!({"type":"tool_execution_start","toolCallId":"two",
+            "toolName":"edit","args":{"input":input}})));
+        assert_eq!(started["detail"]["filePath"], "b.txt");
+        assert_eq!(started["metadata"]["additionalEditPaths"], json!(["c.txt"]));
+        let finished = tool(mapper.map(&json!({"type":"tool_execution_end","toolCallId":"two",
+            "toolName":"edit","isError":false,"result":{
+                "content":[{"type":"text","text":"[b.txt]\n1:BETA\n2:keep\n\n[c.txt]\n1:GAMMA\n2:keep"}],
+                "details":{"diff":"-1|beta\n+1|BETA\n 2|keep\n-1|gamma\n+1|GAMMA\n 2|keep",
+                    "firstChangedLine":1,"perFileResults":[
+                    {"path":"/tmp/work/b.txt","diff":"-1|beta\n+1|BETA\n 2|keep","op":"update"},
+                    {"path":"/tmp/work/c.txt","diff":"-1|gamma\n+1|GAMMA\n 2|keep","op":"update"}]}}})));
+        assert_eq!(finished["status"], "completed");
+        assert_eq!(finished["detail"]["filePath"], "/tmp/work/b.txt");
+        assert_eq!(finished["metadata"]["additionalEditPaths"], json!(["/tmp/work/c.txt"]));
+        assert_eq!(
+            finished["detail"]["unifiedDiff"],
+            "@@ /tmp/work/b.txt @@\n-1|beta\n+1|BETA\n 2|keep\n@@ /tmp/work/c.txt @@\n-1|gamma\n+1|GAMMA\n 2|keep"
+        );
+
+        for (input, paths) in [
+            (input, vec!["b.txt", "c.txt"]),
+            // Rows of another syntax inside a section are file content.
+            ("@@:begin\n@@:open docs/a b.md\n@@:find\n*** Update File: no.rs\n[no.rs#1a2b]\n@@:rep\nx\n@@:end\n@@:open late.rs\n", vec!["docs/a b.md"]),
+            // A header that ends in `all` is OMP's directive, not a file.
+            ("@@:open src/a.rs\n@@:repn\nold\nnew\n@@:open all\n@@:open b.rs all\n", vec!["src/a.rs"]),
+            ("*** Edit File: \"src/a b.rs\" all\nold\n*** Edit File: src/c.rs\n*** Update File: no.rs\n", vec!["src/a b.rs", "src/c.rs"]),
+            ("*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n-old\n+new\n*** Add File: src/c.rs\n+x\n*** End Patch\n", vec!["src/a.rs", "src/b.rs", "src/c.rs"]),
+            ("[src/a.rs#1a2b]\n= 1\nnew\n[src/b.rs#3c4d]\n- 2\n[src/a.rs#1a2b]\n", vec!["src/a.rs", "src/b.rs"]),
+            ("", vec![]),
+        ] {
+            assert_eq!(tools::edit_input_paths(input), paths, "{input}");
+        }
+    }
+
+    #[test]
+    fn omp_edit_counts_applied_files_without_losing_a_failed_files_reason() {
+        let item = tool_item("omp", "partial", "edit", &json!({"input":"@@:open a\n@@:open b"}),
+            "completed", &json!({"details":{"perFileResults":[
+                {"path":"a","diff":"","isError":true,"errorText":"no match"},
+                {"path":"b","diff":"-old\n+new"}]}}), &Value::Null);
+        assert_eq!(item["detail"]["filePath"], "b");
+        assert!(item["metadata"]["additionalEditPaths"].is_null());
+        assert_eq!(item["detail"]["unifiedDiff"], "@@ a @@\nNot applied: no match\n@@ b @@\n-old\n+new");
+    }
+
+    #[test]
+    fn omp_read_preserves_the_git_revision_and_content_returned_by_omp() {
+        let args = json!({"path":"a.txt","rev":"HEAD"});
+        let started = tool_item("omp", "r", "read", &args, "running", &Value::Null, &Value::Null);
+        assert_eq!(started["metadata"]["readRevision"], "HEAD");
+        let result = json!({"content":[{"type":"text","text":"raw reply"}],
+            "details":{"rev":"HEAD","displayContent":{"text":"committed version"}}});
+        let finished = tool_item("omp", "r", "read", &json!({"path":"a.txt"}), "completed", &result, &Value::Null);
+        assert_eq!(finished["metadata"]["readRevision"], "HEAD");
+        assert_eq!(finished["detail"], json!({"type":"read","filePath":"a.txt","content":"committed version"}));
+    }
+
     /// A failed command ends with `Command exited with code N` before OMP 19.3 and with
     /// `[exit code N]` since; both carry the status in `details.exitCode`.
     #[test]
@@ -1017,6 +1286,25 @@ mod tests {
             assert_eq!(item["detail"]["exitCode"], 3, "{notice}");
             assert_eq!(item["detail"]["output"], output, "{notice}");
         }
+    }
+
+    #[test]
+    fn omp_cost_gate_overrides_a_successful_tool_message_but_not_the_next_run() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("first");
+        mapper.map(&json!({"type":"agent_start"}));
+        mapper.map(&json!({"type":"notice","level":"error","source":"cost-gate","message":"Cap reached"}));
+        let end = json!({"type":"agent_end","isTerminal":true,
+            "messages":[{"role":"assistant","stopReason":"toolUse"}]});
+        let events = mapper.map(&end);
+        assert_eq!(events.last().unwrap()["type"], "turn_failed");
+        assert_eq!(events.last().unwrap()["error"], "Cap reached");
+        mapper.begin_turn("second");
+        mapper.map(&json!({"type":"agent_start"}));
+        let warning = mapper.map(&json!({"type":"notice","level":"warning",
+            "source":"cost-gate","message":"Approaching the limit"}));
+        assert_eq!(warning[0]["item"]["message"], "Approaching the limit");
+        assert_eq!(mapper.map(&end).last().unwrap()["type"], "turn_completed");
     }
 
     #[test]
@@ -1612,6 +1900,180 @@ mod tests {
     }
 
     #[test]
+    fn omp_approval_preserves_guidance_and_keeps_single_target_details_structured() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let bash_body = "Origin: local tool\nReason: command matched an approval policy\nReview the command before proceeding.\nCommand: printf '%s\\n' hello\nprintf '%s\\n' world";
+        let events = mapper.map(&json!({
+            "type":"extension_ui_request","id":"bash","method":"select",
+            "title":format!("Allow tool: bash\n{bash_body}"),"options":["Approve","Deny"],
+        }));
+        let request = &events[0]["request"];
+        assert_eq!(request["description"], bash_body);
+        assert_eq!(
+            request["detail"],
+            json!({"type":"shell","command":"printf '%s\\n' hello\nprintf '%s\\n' world"})
+        );
+
+        let edit_body = "Reason: target not yet approved\nFile: /work/src/a.txt\nFolder: /work/src — 2 entries (0 folders, 2 files)\n  - a.txt\n  - b.txt";
+        let options = [
+            "Approve Directory: /work/src",
+            "Approve File",
+            "Always Approve Directory: /work/src",
+            "Always Approve File",
+            "Approve Once",
+            "Deny",
+        ];
+        let events = mapper.map(&json!({
+            "type":"extension_ui_request","id":"edit","method":"select","approval":true,
+            "title":format!("Allow tool: edit\n{edit_body}"),"options":options,
+        }));
+        let request = &events[0]["request"];
+        assert_eq!(request["description"], edit_body);
+        assert_eq!(
+            request["detail"],
+            json!({"type":"edit","filePath":"/work/src/a.txt"})
+        );
+
+        let header = "Reason: target not yet approved\nPath: /work/src/a.txt";
+        let content = "Keep these rows in the file preview:\nFolder: /example\nReason: file data\n";
+        let footer = "Folder: /work/src — 1 entry (0 folders, 1 file)\n  - a.txt";
+        let events = mapper.map(&json!({
+            "type":"extension_ui_request","id":"write","method":"select","approval":true,
+            "title":format!("Allow tool: write\n{header}\nContent:\n{content}\n{footer}"),"options":options,
+        }));
+        let request = &events[0]["request"];
+        assert_eq!(request["description"], format!("{header}\n{footer}"));
+        assert_eq!(
+            request["detail"],
+            json!({"type":"write","filePath":"/work/src/a.txt","content":content})
+        );
+        assert!(request["metadata"]["toolArgs"].get("content").is_none());
+
+        let events = mapper.map(&json!({
+            "type":"extension_ui_request","id":"ordinary-write","method":"select",
+            "title":format!("Allow tool: write\nPath: a.txt\nContent:\n{content}"),"options":["Approve","Deny"],
+        }));
+        assert_eq!(events[0]["request"]["description"], "Path: a.txt");
+        assert_eq!(events[0]["request"]["detail"]["content"], content);
+
+        for (name, body) in [
+            ("edit", "Reason: restricted folder\nFile: a\nMove: a → b"),
+            ("computer", "Action: click\nProvider safety checks:\n1. Confirm this action"),
+            ("mcp__local__save", "Origin: MCP server tool\nReason: review\nPath: app.txt"),
+        ] {
+            let events = mapper.map(&json!({"type":"extension_ui_request","id":name,
+                "method":"select","approval":true,"title":format!("Allow tool: {name}\n{body}"),
+                "options":["Approve","Deny"]}));
+            assert_eq!(events[0]["request"]["description"], body);
+        }
+    }
+
+    #[test]
+    fn omp_approval_rejects_invalid_actions_without_consuming_the_prompt() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let directory = "/work/build for this session";
+        let ask = json!({
+            "type":"extension_ui_request","id":"grant","method":"select","approval":true,
+            "title":format!("Allow tool: edit\nFile: {directory}/a.txt\nFolder: {directory}"),
+            "options":[format!("Approve Directory: {directory}"),"Approve File",
+                format!("Always Approve Directory: {directory}"),"Always Approve File","Approve Once","Deny"],
+        });
+        let events = mapper.map(&ask);
+        let request = &events[0]["request"];
+        let actions = request["actions"].as_array().unwrap();
+        let ids: HashSet<_> = actions.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), actions.len());
+        let labels: Vec<&Value> = actions.iter().map(|a| &a["label"]).collect();
+        let options = ask["options"].as_array().unwrap();
+        assert_eq!(
+            labels,
+            [&options[5], &options[4], &options[0], &options[1], &options[2], &options[3]]
+        );
+
+        for bad in [
+            json!({"behavior":"allow","selectedActionId":"missing"}),
+            json!({"behavior":"allow","selectedActionId":"approve_session"}),
+            json!({"behavior":"allow","selectedActionId":"deny"}),
+            json!({"behavior":"allow","selectedActionId":null}),
+            json!({"behavior":"deny","selectedActionId":actions[2]["id"]}),
+            json!({"behavior":"deny","selectedActionId":"missing"}),
+        ] {
+            assert!(mapper.permission_response("grant", &bad).is_err(), "{bad}");
+            assert_eq!(mapper.pending_permissions(), vec![request.clone()]);
+            assert!(mapper.drain_responses().is_empty());
+        }
+
+        for (index, action) in actions.iter().enumerate() {
+            if index != 0 {
+                mapper.map(&ask);
+            }
+            let response = json!({"behavior":action["behavior"],"selectedActionId":action["id"]});
+            let reply = mapper.permission_response("grant", &response).unwrap();
+            assert_eq!(
+                reply,
+                json!({"type":"extension_ui_response","id":"grant","value":action["label"]})
+            );
+            assert!(mapper.pending_permissions().is_empty());
+        }
+    }
+
+    #[test]
+    fn omp_approval_names_every_edited_file_and_follows_omp_marker() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let mut ask = |id: &str, title: &str, options: Value, marked: bool| {
+            let mut frame = json!({"type":"extension_ui_request","id":id,"method":"select",
+                "title":title,"options":options});
+            if marked {
+                frame["approval"] = json!(true);
+            }
+            mapper.map(&frame)[0]["request"].clone()
+        };
+        let session = json!(["Approve", "Approve edit for this session", "Deny"]);
+        // OMP 19.5.1's own request for one call that edits two files, and 19.5.0's unmarked one.
+        for (id, marked) in [("marked", true), ("unmarked", false)] {
+            let request = ask(id, "Allow tool: edit\nFile: a.txt\nFile: b.txt", session.clone(), marked);
+            assert_eq!(request["kind"], "tool");
+            assert_eq!(request["description"], "File: a.txt, File: b.txt");
+            assert_eq!(
+                request["detail"],
+                json!({"type":"plain_text","label":"edit","text":"File: a.txt\nFile: b.txt"})
+            );
+        }
+        let request = ask("moved", "Allow tool: edit\nFile: a.txt\nMove: a.txt → c.txt", session.clone(), true);
+        assert_eq!(request["description"], "File: a.txt, Move: a.txt → c.txt");
+        let request = ask("single", "Allow tool: edit\nFile: a.txt", session.clone(), true);
+        assert_eq!(request["detail"], json!({"type":"edit","filePath":"a.txt"}));
+        // A marked request without the rows Passession knows is still an approval, not a question.
+        let request = ask("bare", "Allow tool: edit", session.clone(), true);
+        assert_eq!(request["kind"], "tool");
+        assert_eq!(request["actions"][1]["label"], "Approve");
+        assert_ne!(ask("old", "Allow tool: edit", session, false)["kind"], "tool");
+        // The marker alone does not say what an extension's own choices mean.
+        let request = ask("extension", "Deploy now?", json!(["Approve", "Deny"]), true);
+        assert_ne!(request["kind"], "tool");
+        // Beside grants a plain "Approve" is a grant: a bare allow approves this call only.
+        let request = ask(
+            "grant",
+            "Allow tool: fetch\nURL: https://example.com",
+            json!(["Approve", "Always Approve", "Approve Once", "Deny"]),
+            true,
+        );
+        let labels: Vec<_> = request["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["label"].clone())
+            .collect();
+        assert_eq!(labels, [json!("Deny"), json!("Approve Once"), json!("Approve"), json!("Always Approve")]);
+        assert_eq!(
+            mapper
+                .permission_response("grant", &json!({"behavior":"allow"}))
+                .unwrap()["value"],
+            "Approve Once"
+        );
+    }
+
+    #[test]
     fn omp_queue_report_names_the_client_message_of_each_queued_text() {
         let mut mapper = Mapper::new("omp", "omp");
         mapper.queue_client_message("first", Some("c1"));
@@ -1629,30 +2091,50 @@ mod tests {
     }
 
     #[test]
-    fn omp_multi_answer_handles_commas_and_custom_editor() {
-        let mut mapper = Mapper::new("omp", "omp");
-        mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask","toolName":"ask","args":{"questions":[{"question":"Pick","multi":true,"options":[{"label":"A, B"},{"label":"C"}]}]}}));
-        let request = json!({"type":"extension_ui_request","id":"q1","method":"select","title":"Pick","options":["A, B","C",OTHER_FOR_TEST,"✓ Done selecting"]});
-        let events = mapper.map(&request);
-        assert_eq!(
-            events[0]["request"]["input"]["questions"][0]["multiSelect"],
-            true
-        );
-        let reply=mapper.permission_response("q1",&json!({"behavior":"allow","updatedInput":{"answers":{"Response":"A, B, C, my choice"}}})).unwrap();
-        assert_eq!(reply["value"], "A, B");
-        let mut next = request.clone();
-        next["id"] = json!("q2");
-        assert!(mapper.map(&next).is_empty());
-        assert_eq!(mapper.drain_responses()[0]["value"], "C");
-        next["id"] = json!("q3");
-        mapper.map(&next);
-        assert_eq!(mapper.drain_responses()[0]["value"], OTHER_FOR_TEST);
-        mapper.map(
-            &json!({"type":"extension_ui_request","id":"editor","method":"editor","title":"Other"}),
-        );
-        assert_eq!(mapper.drain_responses()[0]["value"], "my choice");
+    fn omp_live_and_replayed_user_turns_share_identity_without_using_stream_ids() {
+        let mut live = Mapper::new("omp", "custom-omp");
+        let mut replay = Mapper::new("omp", "custom-omp");
+        let mut ids = HashSet::new();
+        for timestamp in [1712345678000_u64, 1712345678001] {
+            let message = json!({"role":"user","content":[{"type":"text","text":"repeat"}],"timestamp":timestamp});
+            let row = live.map(&json!({"type":"message_end","messageId":"stream-1","message":message}));
+            let stored = replay.replay_message(&message, Some("journal-id"));
+            assert_eq!(stored[0]["item"]["messageId"], "journal-id");
+            assert_eq!(row[0]["item"]["messageId"], stored[0]["providerMessageId"]);
+            assert!(ids.insert(row[0]["item"]["messageId"].as_str().unwrap().to_owned()));
+        }
     }
-    const OTHER_FOR_TEST: &str = "Other (type your own)";
+
+    #[test]
+    fn omp_user_locator_survives_image_externalization_and_distinguishes_images() {
+        let locate = |data: &str| omp_user_locator(&json!({"role":"user","timestamp":123,
+            "content":[{"type":"image","mimeType":"image/png","data":data}]})).unwrap();
+        assert_eq!(locate("YWJj"), locate("blob:sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_ne!(locate("YWJj"), locate("YWJk"));
+    }
+
+    #[test]
+    fn omp_queue_edits_and_unrelated_native_input_keep_submission_ids_on_the_right_echo() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("t");
+        mapper.queue_client_message("initial", Some("first"));
+        mapper.queue_client_message("initial", Some("later"));
+        let queue = mapper.map(&json!({"type":"queue_update","steering":["initial"]}));
+        assert_eq!(queue[0]["messages"][0]["clientMessageId"], "later");
+        let user = |text: &str| json!({"type":"message_end","message":{"role":"user","content":text}});
+        assert_eq!(mapper.map(&user("expanded initial"))[0]["item"]["clientMessageId"], "first");
+        mapper.remove_omp_steer("initial");
+        mapper.queue_client_message("one", Some("c1"));
+        mapper.queue_client_message("two", Some("c2"));
+        assert!(mapper.map(&user("a native follow-up"))[0]["item"].get("clientMessageId").is_none());
+        assert_eq!(mapper.map(&user("two"))[0]["item"]["clientMessageId"], "c2");
+        assert_eq!(mapper.map(&user("one"))[0]["item"]["clientMessageId"], "c1");
+        mapper.queue_client_message("", Some("img"));
+        let image = mapper.map(&json!({"type":"message_end","message":{"role":"user",
+            "content":[{"type":"image","mimeType":"image/png","data":"AQ=="}]}}));
+        assert_eq!(image[0]["item"]["text"], "[Image]");
+        assert_eq!(image[0]["item"]["clientMessageId"], "img");
+    }
 
     #[test]
     fn rpiv_permission_can_be_answered_before_native_dialog() {
@@ -1745,10 +2227,20 @@ mod native_turn_tests {
     #[test]
     fn omp_auto_and_max_thinking_and_auto_compaction_outcomes_reach_the_app() {
         let mut omp = Mapper::new("omp", "omp");
-        for level in ["auto", "max"] {
-            let events = omp.map(&json!({"type":"thinking_level_changed","level":level}));
-            assert_eq!(events[0]["thinkingOptionId"], level);
+        for (change, expected) in [
+            (json!({"configured":"auto","thinkingLevel":"medium"}), json!("auto")),
+            (json!({"configured":"auto","thinkingLevel":"high","resolved":"high"}), json!("auto")),
+            (json!({"thinkingLevel":"high"}), json!("high")),
+            (json!({"thinkingLevel":"max"}), json!("max")),
+            (json!({}), Value::Null),
+        ] {
+            let mut frame = change;
+            frame["type"] = json!("thinking_level_changed");
+            let events = omp.map(&frame);
+            assert_eq!(events[0]["thinkingOptionId"], expected);
         }
+        let pi = Mapper::new("pi", "pi").map(&json!({"type":"thinking_level_changed","level":"high"}));
+        assert_eq!(pi[0]["thinkingOptionId"], "high");
         // Pi has no automatic level.
         assert!(
             Mapper::new("pi", "pi")

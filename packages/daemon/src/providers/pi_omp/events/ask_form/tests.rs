@@ -1,214 +1,5 @@
 use super::super::{Mapper, tool_item};
-use super::parse::{self, Kind};
-use super::{AskForm, PlanKind};
-use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
-
-const DONE_LABEL: &str = "✓ Done selecting";
-
-/// OMP's RPC fallback for an `ask` form (`tools/ask.ts` `X`, `B` and `Q`): one dialog per
-/// named field, a checkbox group toggled one option per `select`. `None` when a dialog is
-/// cancelled.
-fn omp(html: &str, mut answer: impl FnMut(Value) -> Value) -> Option<Map<String, Value>> {
-    let form = parse::parse(html);
-    let titles = form.titles();
-    let mut data = Map::new();
-    let mut next_id = 0;
-    let mut ask = |mut dialog: Value| -> Option<Value> {
-        next_id += 1;
-        dialog["type"] = json!("extension_ui_request");
-        dialog["id"] = json!(format!("dialog-{next_id}"));
-        let reply = answer(dialog);
-        (reply["cancelled"] != true).then(|| reply["value"].clone())
-    };
-    for (index, field) in form.fields.iter().enumerate() {
-        if field.name.is_empty() {
-            continue;
-        }
-        let title = &titles[index];
-        match &field.kind {
-            Kind::Choice {
-                multi,
-                other,
-                options,
-                ..
-            } => {
-                let enabled: Vec<usize> = (0..options.len())
-                    .filter(|&i| !options[i].disabled)
-                    .collect();
-                let mut labels: Vec<String> = Vec::new();
-                for &i in &enabled {
-                    let base = parse::collapse(&options[i].label);
-                    let base = if base.is_empty() {
-                        options[i].value.clone()
-                    } else {
-                        base
-                    };
-                    labels.push(dedupe(&base, &labels));
-                }
-                let other_label = other.then(|| dedupe("Other (type your own)", &labels));
-                let mut offered = labels.clone();
-                offered.extend(other_label.clone());
-                let mut checked: BTreeSet<usize> =
-                    (0..options.len()).filter(|&i| options[i].checked).collect();
-                let mut custom: Option<String> = None;
-                if *multi {
-                    loop {
-                        let count = checked.len() + usize::from(custom.is_some());
-                        let mut shown = offered.clone();
-                        if !field.required || count > 0 {
-                            shown.push(DONE_LABEL.into());
-                        }
-                        let shown_title = if count > 0 {
-                            format!("({count} selected) {title}")
-                        } else {
-                            title.clone()
-                        };
-                        let value =
-                            ask(json!({"method":"select","title":shown_title,"options":shown}))?;
-                        let value = value.as_str()?.to_owned();
-                        if value == DONE_LABEL {
-                            break;
-                        }
-                        if Some(&value) == other_label.as_ref() {
-                            if custom.take().is_some() {
-                                continue;
-                            }
-                            let text = ask(json!({"method":"input","title":title}))?;
-                            custom = Some(text.as_str().unwrap_or("").trim().to_owned())
-                                .filter(|t| !t.is_empty());
-                            continue;
-                        }
-                        let option = enabled[labels.iter().position(|l| *l == value)?];
-                        if !checked.remove(&option) {
-                            checked.insert(option);
-                        }
-                    }
-                } else {
-                    loop {
-                        let value =
-                            ask(json!({"method":"select","title":title,"options":offered}))?;
-                        let value = value.as_str()?.to_owned();
-                        if Some(&value) == other_label.as_ref() {
-                            let text = ask(json!({"method":"input","title":title}))?;
-                            let text = text.as_str().unwrap_or("").trim().to_owned();
-                            if text.is_empty() {
-                                continue;
-                            }
-                            checked.clear();
-                            custom = Some(text);
-                            break;
-                        }
-                        checked =
-                            BTreeSet::from([enabled[labels.iter().position(|l| *l == value)?]]);
-                        break;
-                    }
-                }
-                let mut values: Vec<Value> = options
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, o)| checked.contains(i) && !o.disabled)
-                    .map(|(_, o)| json!(o.value))
-                    .collect();
-                if *multi && options.len() > 1 {
-                    values.extend(custom.map(Value::from));
-                    data.insert(field.name.clone(), Value::Array(values));
-                } else if let Some(value) = custom
-                    .map(Value::from)
-                    .or_else(|| values.into_iter().next())
-                {
-                    data.insert(field.name.clone(), value);
-                }
-            }
-            Kind::Text {
-                multiline, value, ..
-            } => {
-                let editor = *multiline || !value.is_empty();
-                let mut error = None;
-                loop {
-                    let shown_title = match error {
-                        Some(error) => format!("{title} ({error})"),
-                        None => title.clone(),
-                    };
-                    let reply = if editor {
-                        ask(json!({"method":"editor","title":shown_title,"prefill":value}))?
-                    } else {
-                        ask(json!({"method":"input","title":shown_title}))?
-                    };
-                    let text = reply.as_str().unwrap_or("").to_owned();
-                    error = (field.required && text.trim().is_empty()).then_some("Required");
-                    if error.is_none() {
-                        data.insert(field.name.clone(), json!(text));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    Some(data)
-}
-
-fn dedupe(base: &str, taken: &[String]) -> String {
-    let mut candidate = base.to_owned();
-    let mut n = 2;
-    while taken.contains(&candidate) {
-        candidate = format!("{base} ({n})");
-        n += 1;
-    }
-    candidate
-}
-
-/// Paseo between OMP and the user: the form card is answered by `form`, any step-by-step card
-/// by the next of `steps`.
-struct Harness {
-    mapper: Mapper,
-    cards: Vec<Value>,
-    form: Box<dyn FnMut(&Value) -> Value>,
-    steps: Vec<Value>,
-}
-
-impl Harness {
-    fn new(html: &str, form: impl FnMut(&Value) -> Value + 'static) -> Self {
-        let mut mapper = Mapper::new("omp", "omp");
-        mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":html}}));
-        Self {
-            mapper,
-            cards: Vec::new(),
-            form: Box::new(form),
-            steps: Vec::new(),
-        }
-    }
-
-    fn answer(&mut self, dialog: Value) -> Value {
-        let events = self.mapper.map(&dialog);
-        let Some(card) = events
-            .iter()
-            .find(|e| e["type"] == "permission_requested")
-            .map(|e| e["request"].clone())
-        else {
-            let mut replies = self.mapper.drain_responses();
-            assert_eq!(
-                replies.len(),
-                1,
-                "dialog neither shown nor answered: {dialog}"
-            );
-            return replies.remove(0);
-        };
-        self.cards.push(card.clone());
-        let response = if card["metadata"]["ompAskForm"] == true {
-            (self.form)(&card)
-        } else {
-            assert!(!self.steps.is_empty(), "unexpected step card: {card}");
-            self.steps.remove(0)
-        };
-        let reply = self
-            .mapper
-            .permission_response(card["id"].as_str().unwrap(), &response)
-            .unwrap();
-        assert!(self.mapper.drain_responses().is_empty());
-        reply
-    }
-}
+use serde_json::{Value, json};
 
 /// The option of `question` whose label contains `needle`.
 fn option(card: &Value, question: usize, needle: &str) -> String {
@@ -233,24 +24,17 @@ const CLEANUP: &str = r#"<form><p>현재 여유 공간은 <strong>3.1GiB</strong
 
 #[test]
 fn form_card_unchecks_defaults_that_the_user_cleared() {
-    let mut harness = Harness::new(CLEANUP, |card| {
-        let mut selections = Map::new();
-        selections.insert(
-            header(card, 0),
-            json!({"options":[option(card, 0, "빌드 결과")]}),
-        );
-        selections.insert(
-            header(card, 1),
-            json!({"options":[option(card, 1, "최신 롤백")]}),
-        );
-        json!({"behavior":"allow","updatedInput":{"answers":{},"selections":selections}})
-    });
-    let data = omp(CLEANUP, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(data["wine"], "target");
-    assert_eq!(data["items"], json!(["latest_backup"]));
+    let mut mapper = Mapper::new("omp", "omp");
+    let card = form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response","id":"form-1","data":{"wine":"target","items":["latest_backup"]}})
+    );
+    assert!(mapper.pending_permissions().is_empty());
+    assert!(mapper.drain_responses().is_empty());
+    assert!(mapper.permission_response("form-1", &cleanup_selection(&card)).is_err());
 
-    assert_eq!(harness.cards.len(), 1, "the whole form is one card");
-    let card = &harness.cards[0];
     let items = &card["input"]["questions"][1];
     assert_eq!(items["multiSelect"], true);
     assert_eq!(items["allowOther"], true);
@@ -275,65 +59,53 @@ fn form_card_unchecks_defaults_that_the_user_cleared() {
     );
 }
 
+fn cleanup_selection(card: &Value) -> Value {
+    json!({"behavior":"allow","updatedInput":{"selections":{
+        header(card, 0): {"options":[option(card, 0, "빌드 결과")]},
+        header(card, 1): {"options":[option(card, 1, "최신 롤백")]}
+    }}})
+}
+
 #[test]
-fn untouched_form_keeps_its_defaults() {
-    let mut harness = Harness::new(
-        CLEANUP,
-        |_| json!({"behavior":"allow","updatedInput":{"answers":{}}}),
-    );
-    let data = omp(CLEANUP, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(data["wine"], "all");
+fn untouched_form_keeps_its_defaults_but_explicitly_empty_choices_do_not() {
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response("form-1",
+        &json!({"behavior":"allow","updatedInput":{"answers":{}}})).unwrap();
     assert_eq!(
-        data["items"],
-        json!(["codex_old", "pkg_caches", "old_daemon", "review"])
+        reply["data"],
+        json!({"wine":"all","items":["codex_old","pkg_caches","old_daemon","review"]})
     );
+
+    let card = form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response("form-1",
+        &json!({"behavior":"allow","updatedInput":{"selections":{
+            header(&card, 0): {"options":[]},
+            header(&card, 1): {"options":[]}
+        }}})).unwrap();
+    assert_eq!(reply["data"], json!({"items":[]}));
 }
 
 #[test]
 fn ui_updates_preserve_the_form_before_during_and_after_submission() {
     for method in ["setStatus", "setWidget", "setTitle", "setEditorText"] {
         let mut mapper = Mapper::new("omp", "omp");
-        mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":CLEANUP}}));
         let update = json!({"type":"extension_ui_request","id":"ui-update","method":method,
             "statusKey":"form-test","statusText":"Status while asking",
             "widgetKey":"form-test","widgetLines":["Widget while asking"]});
         mapper.map(&update);
-        let mut shown = 0;
-        let data = omp(CLEANUP, |dialog| {
-            let events = mapper.map(&dialog);
-            mapper.map(&update);
-            let Some(card) = events
-                .iter()
-                .find(|e| e["type"] == "permission_requested")
-                .map(|e| &e["request"])
-            else {
-                let replies = mapper.drain_responses();
-                assert_eq!(replies.len(), 1, "{method}: {dialog}");
-                return replies.into_iter().next().unwrap();
-            };
-            shown += 1;
-            assert_eq!(card["metadata"]["ompAskForm"], true, "{method}");
-            assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
-            let response = json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{
-                header(card, 0): {"options":[option(card, 0, "빌드 결과")]},
-                header(card, 1): {"options":[option(card, 1, "최신 롤백")]}
-            }}});
-            mapper
-                .permission_response(card["id"].as_str().unwrap(), &response)
-                .unwrap()
-        })
-        .unwrap_or_else(|| panic!("{method} cancelled the submitted form"));
-        assert_eq!(data["wine"], "target");
-        assert_eq!(data["items"], json!(["latest_backup"]));
-        assert_eq!(shown, 1, "{method} interrupted the form replay");
+        let card = form_card(&mut mapper, CLEANUP);
+        mapper.map(&update);
+        assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
+        let reply = mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap();
+        assert_eq!(reply["data"], json!({"wine":"target","items":["latest_backup"]}), "{method}");
+        mapper.map(&update);
         assert!(mapper.pending_permissions().is_empty());
         assert!(mapper.drain_responses().is_empty());
     }
 }
 
-#[test]
-fn joined_answers_keep_comma_labels_custom_text_and_editor_values() {
-    const HTML: &str = r#"<form>
+const JOINED: &str = r#"<form>
         <fieldset><legend>Store</legend>
           <label><input type="radio" name="store" value="sqlite" checked> SQLite: one file, no service</label>
           <label><input type="radio" name="store" value="redis"> Redis</label></fieldset>
@@ -342,93 +114,70 @@ fn joined_answers_keep_comma_labels_custom_text_and_editor_values() {
           <label><input type="checkbox" name="extras" value="c" checked> C</label></fieldset>
         <label>Days <input type="number" name="days" value="30"></label>
     </form>"#;
-    let mut harness = Harness::new(HTML, |card| {
-        json!({"behavior":"allow","updatedInput":{"answers":{
-            header(card, 0): "Postgres, managed",
-            header(card, 1): "A, B, extra, text",
-            header(card, 2): "45"
-        }}})
-    });
-    let data = omp(HTML, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(data["store"], "Postgres, managed");
-    assert_eq!(data["extras"], json!(["ab", "extra, text"]));
-    assert_eq!(data["days"], "45");
-    assert_eq!(
-        harness.cards[0]["input"]["questions"][2]["defaultText"],
-        "30"
-    );
+
+fn joined_answer(card: &Value) -> Value {
+    json!({"behavior":"allow","updatedInput":{"answers":{
+        header(card, 0): "Postgres, managed",
+        header(card, 1): "A, B, extra, text",
+        header(card, 2): "45"
+    }}})
 }
 
 #[test]
-fn validation_reprompt_is_asked_then_the_replay_resumes() {
-    const HTML: &str = r#"<form><label>Who <input type="text" name="who" required></label>
-        <fieldset><legend>Ping</legend>
-          <label><input type="checkbox" name="ping" value="a"> A</label>
-          <label><input type="checkbox" name="ping" value="b"> B</label></fieldset></form>"#;
-    let mut harness = Harness::new(HTML, |card| {
-        json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{
-            header(card, 0): {"options":[],"other":""},
-            header(card, 1): {"options":["B"]}
-        }}})
-    });
-    harness
-        .steps
-        .push(json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Kim"}}}));
-    let data = omp(HTML, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(data["who"], "Kim");
-    assert_eq!(data["ping"], json!(["b"]));
-    assert_eq!(harness.cards.len(), 2);
-    assert_eq!(
-        harness.cards[1]["input"]["questions"][0]["question"],
-        "Who (Required)"
-    );
-}
-
-#[test]
-fn unpredicted_dialog_is_asked_step_by_step_without_an_automatic_answer() {
+fn joined_answers_keep_comma_labels_custom_text_and_numeric_values() {
     let mut mapper = Mapper::new("omp", "omp");
-    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":CLEANUP}}));
-    let events = mapper.map(&json!({"type":"extension_ui_request","id":"d1","method":"select","title":"Passession Wine 범위","options":["Something else","Other (type your own)"]}));
-    let card = &events[0]["request"];
-    assert_ne!(card["metadata"]["ompAskForm"], true);
-    assert!(
-        card["input"]["questions"][0]["question"]
-            .as_str()
-            .unwrap()
-            .starts_with("Paseo could not match this OMP form step")
+    let card = form_card(&mut mapper, JOINED);
+    let reply = mapper.permission_response("form-1", &joined_answer(&card)).unwrap();
+    // The RPC host accepts numeric fields as strings and coerces them itself.
+    assert_eq!(reply["data"], json!({"store":"Postgres, managed","extras":["ab","extra, text"],"days":"45"}));
+    assert_eq!(card["input"]["questions"][2]["defaultText"], "30");
+}
+
+#[test]
+fn aborted_omp_turn_withdraws_dialogs_even_without_a_cancel_frame() {
+    let mut mapper = Mapper::new("omp", "omp");
+    mapper.begin_turn("interrupted");
+    form_card(&mut mapper, CLEANUP);
+    let events = mapper.map(&json!({"type":"agent_end","isTerminal":true,
+        "messages":[{"role":"assistant","stopReason":"aborted"}]}));
+    assert_eq!(events.last().unwrap()["type"], "turn_canceled");
+    assert!(!mapper.has_pending_permissions());
+    assert!(mapper.permission_response("form-1", &json!({"behavior":"allow"})).is_err());
+    mapper.begin_turn("next");
+    let mut dialog = form_dialog("<form><textarea name='notes'></textarea></form>");
+    dialog["id"] = json!("form-1");
+    mapper.map(&dialog);
+    let reply = mapper.permission_response("form-1", &json!({"behavior":"allow"})).unwrap();
+    assert_eq!(reply["data"], json!({"notes":""}));
+}
+
+#[test]
+fn agent_cancel_withdraws_only_its_form_card() {
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(&mut mapper, CLEANUP);
+    let mut second = form_dialog("<form><textarea name='notes'></textarea></form>");
+    second["id"] = json!("form-2");
+    mapper.map(&second);
+    let events = mapper.map(
+        &json!({"type":"extension_ui_request","id":"c1","method":"cancel","targetId":"form-1"}),
     );
+    assert_eq!(events[0]["type"], "permission_resolved");
+    assert_eq!(events[0]["requestId"], "form-1");
+    assert!(mapper.permission_response("form-1", &json!({"behavior":"allow"})).is_err());
+    assert_eq!(mapper.pending_permissions()[0]["id"], "form-2");
+    let reply = mapper.permission_response("form-2", &json!({"behavior":"allow"})).unwrap();
+    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-2","data":{"notes":""}}));
+    assert!(mapper.pending_permissions().is_empty());
     assert!(mapper.drain_responses().is_empty());
 }
 
-#[test]
-fn agent_cancel_withdraws_the_form_card() {
-    for first in [omp_first_dialog(CLEANUP), form_dialog(CLEANUP)] {
-        let mut mapper = Mapper::new("omp", "omp");
-        mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":CLEANUP}}));
-        let events = mapper.map(&first);
-        assert_eq!(events[0]["request"]["metadata"]["ompAskForm"], true);
-        let events = mapper.map(
-            &json!({"type":"extension_ui_request","id":"c1","method":"cancel","targetId":first["id"]}),
-        );
-        assert_eq!(events[0]["type"], "permission_resolved");
-        assert_eq!(events[0]["requestId"], first["id"]);
-        assert!(mapper.pending_permissions().is_empty());
-        assert!(
-            mapper
-                .permission_response(first["id"].as_str().unwrap(), &json!({"behavior":"allow"}))
-                .is_err()
-        );
-    }
-}
-
-/// OMP 19.1+ (`rpc-mode.ts` `requestRpcFormDialog`) sends the whole form as one dialog.
+/// OMP's `requestRpcFormDialog` sends the whole form as one dialog.
 fn form_dialog(html: &str) -> Value {
     json!({"type":"extension_ui_request","id":"form-1","method":"form","html":html,"timeout":300000})
 }
 
 /// The card Paseo shows for OMP's `form` dialog.
 fn form_card(mapper: &mut Mapper, html: &str) -> Value {
-    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":html}}));
     let events = mapper.map(&form_dialog(html));
     let card = events
         .iter()
@@ -458,13 +207,18 @@ fn omp_booldeck_answers_are_explicit_booleans_and_skips_are_absent() {
     assert_eq!(questions[2]["header"], "Include the fixture?");
     assert!(questions.iter().all(|q| q["allowEmpty"] == true
         && q["options"].as_array().unwrap().iter().all(|option| option["default"].is_null())));
-    let invalid = json!({"behavior":"allow","updatedInput":{
-        "selections":{header(&card, 0):{"options":["Unexpected"]}}
-    }});
-    assert!(mapper.permission_response("form-1", &invalid).is_err());
-    let answer = json!({"behavior":"allow","updatedInput":{
-        "selections":{header(&card, 0):{"options":["Keep"]},header(&card, 1):{"options":["Later"]}}
-    }});
+    for options in [json!(["Unexpected"]), json!([true]), json!(["Keep", "Drop"])] {
+        let invalid = json!({"behavior":"allow","updatedInput":{
+            "selections":{header(&card, 0):{"options":options}}
+        }});
+        assert!(mapper.permission_response("form-1", &invalid).is_err());
+        assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
+    }
+    let answer = json!({"behavior":"allow","updatedInput":{"selections":{
+        header(&card, 0): {"options":["Keep"]},
+        header(&card, 1): {"options":["Later"]},
+        header(&card, 2): {"options":[]}
+    }}});
     assert_eq!(mapper.permission_response("form-1", &answer).unwrap(),
         json!({"type":"extension_ui_response","id":"form-1","data":{"refactor":true,"docs":false}}));
     form_card(&mut mapper, HTML);
@@ -477,7 +231,6 @@ fn omp_booldeck_answers_are_explicit_booleans_and_skips_are_absent() {
 #[test]
 fn omp_form_dialogs_keep_their_ids_across_parallel_tool_events() {
     let mut mapper = Mapper::new("omp", "omp");
-    mapper.set_runtime_version(&semver::Version::new(19, 4, 2));
     let first = "<form><label>Team<input name='team'></label></form>";
     let second = "<form><label>Project<input name='project'></label></form>";
     for (id, html) in [("ask-1", first), ("ask-2", second)] {
@@ -485,7 +238,7 @@ fn omp_form_dialogs_keep_their_ids_across_parallel_tool_events() {
     }
     mapper.map(&form_dialog(first));
     mapper.map(&json!({"type":"extension_ui_request","method":"select","id":"approval",
-        "title":"Allow tool: bash\nCommand: printf hello","options":["Approve Once","Deny"]}));
+        "title":"Allow tool: bash\nCommand: printf hello","options":["Approve","Approve bash for this session","Deny"]}));
     let mut next = form_dialog(second);
     next["id"] = json!("form-2");
     mapper.map(&next);
@@ -504,8 +257,9 @@ fn omp_form_dialogs_keep_their_ids_across_parallel_tool_events() {
 }
 
 #[test]
-fn omp_malformed_booldecks_are_cancelled_without_guessing_answers() {
+fn omp_malformed_forms_are_cancelled_without_guessing_answers() {
     for html in [
+        "<form><p>No controls</p></form>",
         "<form><booldeck><card>Missing name?</card></booldeck></form>",
         "<form><booldeck><card name='dup'>First?</card><card name='dup'>Second?</card></booldeck></form>",
         "<form><input name='extra'><booldeck><card name='first'>First?</card></booldeck></form>",
@@ -519,30 +273,31 @@ fn omp_malformed_booldecks_are_cancelled_without_guessing_answers() {
 }
 
 #[test]
-fn form_dialog_answers_with_the_data_the_replay_submits() {
-    let recordings = recordings();
-    for (name, response, steps) in recorded_cases() {
-        if !steps.is_empty() {
-            continue;
-        }
-        let html = recordings[name]["html"].as_str().unwrap();
-        let replay_response = response.clone();
-        let mut harness = Harness::new(html, move |_| replay_response.clone());
-        let replayed = omp(html, |dialog| harness.answer(dialog)).unwrap();
-
-        let mut mapper = Mapper::new("omp", "omp");
-        let card = form_card(&mut mapper, html);
-        let reply = mapper
-            .permission_response(card["id"].as_str().unwrap(), &response)
-            .unwrap();
-        assert_eq!(
-            reply,
-            json!({"type":"extension_ui_response","id":"form-1","data":replayed}),
-            "{name}"
-        );
-        assert!(mapper.pending_permissions().is_empty(), "{name}");
-        assert!(mapper.drain_responses().is_empty(), "{name}");
-    }
+fn omp_legacy_question_arguments_still_arrive_as_one_native_form() {
+    // Both supported tags' recoverAskHtml rebuilds `questions` as HTML; RPC never replays
+    // its choice rows as a sequence of select/editor dialogs.
+    let args = json!({"questions":[{"id":"pick","question":"Pick","multi":true,
+        "options":[{"label":"A, B","description":"local"},{"label":"C"}],"recommended":0}]});
+    const HTML: &str = r#"<form><fieldset><legend>Pick</legend><label><input type="checkbox" name="pick" value="A, B" checked> A, B — local</label><label><input type="checkbox" name="pick" value="C"> C</label></fieldset></form>"#;
+    let mut mapper = Mapper::new("omp", "omp");
+    mapper.map(&json!({"type":"message_end","message":{"role":"assistant","content":[
+        {"type":"toolCall","id":"ask-1","name":"ask","arguments":args}
+    ]}}));
+    let card = form_card(&mut mapper, HTML);
+    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":args}));
+    assert_eq!(card["input"]["questions"][0]["options"][0],
+        json!({"label":"A, B — local","default":true}));
+    // An extension's ordinary select can independently use the same title and labels.
+    let events = mapper.map(&json!({"type":"extension_ui_request","id":"select-1",
+        "method":"select","title":"Pick","options":["A, B","Other (type your own)"]}));
+    assert_eq!(events[0]["request"]["name"], "OMP select");
+    assert_eq!(mapper.permission_response("select-1",
+        &json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Other (type your own)"}}})).unwrap(),
+        json!({"type":"extension_ui_response","id":"select-1","value":"Other (type your own)"}));
+    let reply = mapper.permission_response("form-1", &json!({"behavior":"allow",
+        "updatedInput":{"selections":{"Pick":{"options":["A, B — local","C"],"other":"my choice"}}}})).unwrap();
+    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-1","data":{"pick":["A, B","C","my choice"]}}));
+    assert!(mapper.drain_responses().is_empty());
 }
 
 #[test]
@@ -567,18 +322,11 @@ fn form_dialog_data_follows_html_form_submission() {
         });
         json!({"behavior":"allow","updatedInput":{"answers":{header(&card, 4): who},"selections":selections}})
     };
-    assert!(mapper.permission_response(id, &response("")).is_err());
-    assert_eq!(
-        mapper.pending_permissions().len(),
-        1,
-        "an empty required field keeps the card"
-    );
-
-    let reply = mapper.permission_response(id, &response("Kim")).unwrap();
+    let reply = mapper.permission_response(id, &response("")).unwrap();
     // The unchecked lone checkbox submits nothing; the disabled option never submits.
     assert_eq!(
         reply["data"],
-        json!({"agree":"yes","size":"l","tags":["y"],"who":"Kim"})
+        json!({"agree":"yes","size":"l","tags":["y"],"who":""})
     );
 
     let mut mapper = Mapper::new("omp", "omp");
@@ -627,10 +375,13 @@ fn html_form_data_answers_the_form_dialog() {
     assert_eq!(names, ["agree", "size", "tags", "who"]);
     let id = card["id"].as_str().unwrap();
 
-    let empty_who = html_answer(json!({"size":["s"],"who":[""]}), json!({}));
-    assert!(mapper.permission_response(id, &empty_who).is_err());
-    let unknown = html_answer(json!({"size":["xl"],"who":["Kim"]}), json!({}));
-    assert!(mapper.permission_response(id, &unknown).is_err());
+    for unknown in [
+        html_answer(json!({"size":["xl"]}), json!({})),
+        html_answer(json!({"tags":["x"]}), json!({})),
+        html_answer(json!({}), json!({"size":"Custom"})),
+    ] {
+        assert!(mapper.permission_response(id, &unknown).is_err());
+    }
     assert_eq!(
         mapper.pending_permissions().len(),
         1,
@@ -650,26 +401,208 @@ fn html_form_data_answers_the_form_dialog() {
 }
 
 #[test]
-fn html_form_data_drives_the_replay_of_earlier_omp() {
-    let mut harness = Harness::new(CLEANUP, |_| {
-        html_answer(
-            json!({"wine":["target"],"items":["review","codex_old"]}),
-            json!({"wine":"   ","items":"logs"}),
-        )
-    });
-    let data = omp(CLEANUP, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(data["wine"], "target");
-    assert_eq!(data["items"], json!(["codex_old", "review", "logs"]));
-    assert_eq!(harness.cards.len(), 1, "the whole form is one card");
+fn html_form_data_accepts_radio_other_and_omits_cleared_defaults() {
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response("form-1",
+        &html_answer(json!({"items":[]}), json!({"wine":"Only logs"}))).unwrap();
+    assert_eq!(reply["data"], json!({"wine":"Only logs","items":[]}));
 
-    let mut harness = Harness::new(CLEANUP, |_| {
-        html_answer(json!({"items":[]}), json!({"wine":"Only logs"}))
-    });
-    let data = omp(CLEANUP, |dialog| harness.answer(dialog)).unwrap();
-    assert_eq!(
-        data["wine"], "Only logs",
-        "Other text answers a radio group"
+    form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response("form-1", &html_answer(json!({}), json!({}))).unwrap();
+    assert_eq!(reply["data"], json!({"items":[]}));
+}
+
+#[test]
+fn omp_html_form_ignores_hidden_echoes_not_actual_answers() {
+    const HTML: &str = r#"<form>
+        <input type="hidden" name="mode" value="read">
+        <label><input type="radio" name="mode" value="read"> Read</label>
+        <label><input type="radio" name="mode" value="write"> Write</label>
+        <input type="hidden" name="tags" value="none">
+        <label><input type="checkbox" name="tags" value="a"> A</label>
+        <label><input type="checkbox" name="tags" value="b"> B</label>
+        <input type="hidden" name="notes" value="placeholder">
+        <textarea name="notes"></textarea>
+    </form>"#;
+    let mut mapper = Mapper::new("omp", "omp");
+    for (values, expected) in [
+        (
+            json!({"mode":["read"],"tags":["none"],"notes":["placeholder","  lines\n\n"]}),
+            json!({"tags":[],"notes":"  lines\n\n"}),
+        ),
+        (
+            json!({"mode":["read","read"],"tags":["none","b"],"notes":["placeholder",""]}),
+            json!({"mode":"read","tags":["b"],"notes":""}),
+        ),
+        (
+            json!({"mode":["read","write"],"tags":["none","a","b"],"notes":["placeholder","text"]}),
+            json!({"mode":"write","tags":["a","b"],"notes":"text"}),
+        ),
+    ] {
+        form_card(&mut mapper, HTML);
+        let reply = mapper
+            .permission_response("form-1", &html_answer(values, json!({})))
+            .unwrap();
+        assert_eq!(reply["data"], expected);
+    }
+}
+
+#[test]
+fn omp_forms_with_same_name_choices_accept_answers_by_question() {
+    const HTML: &str = r#"<form>
+        <label>Custom mode <input name="mode"></label>
+        <fieldset><legend>Preset</legend>
+        <label><input type="radio" name="mode" value="read"> Read</label>
+        <label><input type="radio" name="mode" value="write"> Write</label>
+        <label><input type="radio" name="mode" value="prompt"> Other preset</label>
+        </fieldset>
+    </form>"#;
+    let mut mapper = Mapper::new("omp", "omp");
+    for (options, expected) in [(json!([]), "  custom mode"), (json!(["Write"]), "write")] {
+        let card = form_card(&mut mapper, HTML);
+        assert!(card["input"].get("html").is_none());
+        let ambiguous = html_answer(json!({"mode":["  custom mode","write"]}), json!({}));
+        assert!(mapper.permission_response("form-1", &ambiguous).is_err());
+        let reply = mapper.permission_response("form-1", &json!({"behavior":"allow",
+            "updatedInput":{"selections":{
+                header(&card, 0):{"options":[],"other":"  custom mode"},
+                header(&card, 1):{"options":options}
+            }}
+        })).unwrap();
+        assert_eq!(reply["data"], json!({"mode":expected}));
+    }
+}
+
+#[test]
+fn omp_textarea_defaults_keep_intentional_blank_lines() {
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(
+        &mut mapper,
+        "<form><textarea name='notes'>\n\n  indent\n</textarea></form>",
     );
+    let reply = mapper
+        .permission_response("form-1", &json!({"behavior":"allow"}))
+        .unwrap();
+    assert_eq!(reply["data"], json!({"notes":"\n  indent\n"}));
+}
+
+#[test]
+fn omp_forms_refuse_bad_value_shapes_and_allow_a_corrected_reply() {
+    const HTML: &str = r#"<form>
+        <fieldset><legend>Mode</legend>
+        <label><input type="radio" name="mode" value="read" checked> Read</label>
+        <label><input type="radio" name="mode" value="write"> Write</label>
+        <label><input type="radio" name="mode" value="admin" disabled> Admin</label>
+        </fieldset>
+        <label>Notes <textarea name="notes">Default</textarea></label>
+    </form>"#;
+    let mut mapper = Mapper::new("omp", "omp");
+    let card = form_card(&mut mapper, HTML);
+    for wrong in [
+        json!({"behavior":"invalid"}),
+        json!({"behavior":"allow","formData":null}),
+        html_answer(json!({"mode":"write"}), json!({})),
+        html_answer(json!({"mode":[false]}), json!({})),
+        html_answer(json!({"notes":[42]}), json!({})),
+        html_answer(json!({"mode":["read","write"]}), json!({})),
+        html_answer(json!({"mode":["read"]}), json!({"mode":"custom"})),
+        html_answer(json!({}), json!({"mode":"admin"})),
+        json!({"behavior":"allow","updatedInput":{"answers":{"Unknown":"Write"}}}),
+        json!({"behavior":"allow","updatedInput":{"answers":{"Mode":true}}}),
+        json!({"behavior":"allow","updatedInput":{"selections":{"Mode":{"options":5}}}}),
+        json!({"behavior":"allow","updatedInput":{"selections":{"Mode":{"options":["Read","Write"]}}}}),
+        json!({"behavior":"allow","updatedInput":{"selections":{"Mode":{"options":["Read"],"other":"custom"}}}}),
+        json!({"behavior":"allow","updatedInput":{"selections":{"Notes":{"options":["stray"]}}}}),
+    ] {
+        assert!(mapper.permission_response("form-1", &wrong).is_err(), "{wrong}");
+        assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
+        assert!(mapper.drain_responses().is_empty());
+    }
+    let reply = mapper
+        .permission_response("form-1", &json!({"behavior":"allow","updatedInput":{
+            "selections":{"Mode":{"options":["Write"]},"Notes":{"options":[],"other":"  indent\n\n"}}
+        }}))
+        .unwrap();
+    assert_eq!(reply["data"], json!({"mode":"write","notes":"  indent\n\n"}));
+}
+
+#[test]
+fn omp_extension_dialog_retries_do_not_consume_parallel_requests() {
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(&mut mapper, CLEANUP);
+    for request in [
+        json!({"id":"select","method":"select","title":"Select","options":["A, B","C"]}),
+        json!({"id":"confirm","method":"confirm","title":"Confirm","message":"Yes or no"}),
+        json!({"id":"editor","method":"editor","title":"Edit","prefill":"Delete this"}),
+        json!({"id":"input","method":"input","title":"Add a comment","placeholder":"Optional"}),
+    ] {
+        let mut request = request;
+        request["type"] = json!("extension_ui_request");
+        mapper.map(&request);
+    }
+    let pending = mapper.pending_permissions();
+    assert_eq!(pending.len(), 5);
+    for (id, invalid) in [
+        ("select", json!({"behavior":"allow"})),
+        ("select", json!({"behavior":"allow","updatedInput":{"answers":{"Other header":"C"}}})),
+        ("select", json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Not an option"}}})),
+        ("confirm", json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Maybe"}}})),
+        ("editor", json!({"behavior":"allow","updatedInput":{"answers":{"Response":false}}})),
+    ] {
+        assert!(mapper.permission_response(id, &invalid).is_err());
+        assert_eq!(mapper.pending_permissions(), pending);
+    }
+    for (id, response, expected) in [
+        (
+            "confirm",
+            json!({"behavior":"allow","updatedInput":{"selections":{"Response":{"options":["No"]}}}}),
+            json!({"type":"extension_ui_response","id":"confirm","confirmed":false}),
+        ),
+        (
+            "editor",
+            json!({"behavior":"allow","updatedInput":{"selections":{"Response":{"options":[]}}}}),
+            json!({"type":"extension_ui_response","id":"editor","value":""}),
+        ),
+        (
+            "select",
+            json!({"behavior":"allow","updatedInput":{"answers":{"Response":"A, B"}}}),
+            json!({"type":"extension_ui_response","id":"select","value":"A, B"}),
+        ),
+        (
+            "input",
+            json!({"behavior":"deny","updatedInput":{"answers":{"Response":"unsent draft"}}}),
+            json!({"type":"extension_ui_response","id":"input","cancelled":true}),
+        ),
+    ] {
+        assert_eq!(mapper.permission_response(id, &response).unwrap(), expected);
+    }
+    assert_eq!(mapper.pending_permissions(), vec![pending[0].clone()]);
+    let reply = mapper.permission_response("form-1", &cleanup_selection(&pending[0])).unwrap();
+    assert_eq!(reply["data"], json!({"wine":"target","items":["latest_backup"]}));
+    assert!(mapper.pending_permissions().is_empty());
+}
+
+#[test]
+fn omp_secret_extension_input_is_cancelled_without_exposing_its_prompt() {
+    let mut mapper = Mapper::new("omp", "omp");
+    let card = form_card(&mut mapper, CLEANUP);
+    let events = mapper.map(&json!({"type":"extension_ui_request","id":"secret","method":"input",
+        "title":"Private title","placeholder":"Private hint","prefill":"Private value","secret":true}));
+    assert_eq!(events[0]["item"], json!({"type":"notification","level":"warning",
+        "message":"Passession cannot collect this secret. Enter it in standalone OMP."}));
+    assert_eq!(mapper.pending_permissions(), vec![card]);
+    assert_eq!(mapper.drain_responses(), vec![
+        json!({"type":"extension_ui_response","id":"secret","cancelled":true})
+    ]);
+    let oauth = mapper.map(&json!({"type":"extension_ui_request","id":"oauth","method":"input",
+        "title":"Paste the redirect URL","secret":false}));
+    assert_eq!(oauth[0]["type"], "permission_requested");
+    let reply = mapper.permission_response("oauth", &json!({"behavior":"allow","updatedInput":{
+        "answers":{"Response":"http://127.0.0.1/callback?code=example"}
+    }})).unwrap();
+    assert_eq!(reply, json!({"type":"extension_ui_response","id":"oauth",
+        "value":"http://127.0.0.1/callback?code=example"}));
 }
 
 #[test]
@@ -697,83 +630,48 @@ fn form_images_named_by_path_reach_the_card_inline() {
 
 #[test]
 fn dismissed_form_cancels_the_ask() {
-    let mut harness = Harness::new(
-        CLEANUP,
-        |_| json!({"behavior":"deny","message":"Dismissed by user"}),
-    );
-    assert!(omp(CLEANUP, |dialog| harness.answer(dialog)).is_none());
+    let mut mapper = Mapper::new("omp", "omp");
+    form_card(&mut mapper, CLEANUP);
+    let reply = mapper.permission_response(
+        "form-1", &json!({"behavior":"deny","message":"Dismissed by user"})
+    ).unwrap();
+    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-1","cancelled":true}));
+    assert!(mapper.pending_permissions().is_empty());
 }
 
 #[test]
 fn invalid_answer_keeps_the_card_pending() {
     let mut mapper = Mapper::new("omp", "omp");
-    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":CLEANUP}}));
-    let first = omp_first_dialog(CLEANUP);
-    let id = first["id"].as_str().unwrap().to_owned();
-    mapper.map(&first);
-    let card = mapper.pending_permissions()[0].clone();
-    let wrong = json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{header(&card, 1): {"options":["No such item"]}}}});
-    assert!(mapper.permission_response(&id, &wrong).is_err());
-    assert_eq!(mapper.pending_permissions().len(), 1);
+    let card = form_card(&mut mapper, CLEANUP);
+    let wrong = json!({"behavior":"allow","updatedInput":{"selections":{header(&card, 1): {"options":["No such item"]}}}});
+    assert!(mapper.permission_response("form-1", &wrong).is_err());
+    assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
+    assert!(mapper.drain_responses().is_empty());
+    assert_eq!(mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap()["data"]["wine"], "target");
 }
 
-/// OMP 19.1 fails the `ask` when the data breaks a `required` rule, so the card holds such
-/// an answer back. OMP 19.2 and later take the answer as given: a required text left empty
-/// is sent empty and a single choice left unanswered is left out.
+const ADVISORY: &str = "<form><fieldset><legend>Channel</legend>\
+    <label><input type='radio' name='channel' value='stable' required> Stable</label>\
+    <label><input type='radio' name='channel' value='beta'> Beta</label></fieldset>\
+    <label>Release name <input type='text' name='name' required pattern='[a-z]+'></label>\
+    <label>Rollout hours <input type='number' name='hours' value='36' max='48'></label></form>";
+
 #[test]
-fn rules_are_enforced_only_while_omp_enforces_them() {
-    const HTML: &str = "<form><fieldset><legend>Channel</legend>\
-        <label><input type='radio' name='channel' value='stable' required> Stable</label>\
-        <label><input type='radio' name='channel' value='beta'> Beta</label></fieldset>\
-        <label>Release name <input type='text' name='name' required pattern='[a-z]+'></label>\
-        <label>Rollout hours <input type='number' name='hours' value='36'></label></form>";
-    let card_answer = json!({"behavior":"allow","updatedInput":{"answers":{"Rollout hours":"36"}}});
-    let html_answer = json!({"behavior":"allow","formData":{"values":{"hours":["36"]},"other":{}}});
-    let allow_empty = |card: &Value| -> Vec<bool> {
-        card["input"]["questions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|question| question["allowEmpty"] == true)
-            .collect()
-    };
-
-    for version in [None, Some(semver::Version::new(19, 1, 1))] {
-        for answer in [&card_answer, &html_answer] {
-            let mut mapper = Mapper::new("omp", "omp");
-            if let Some(version) = &version {
-                mapper.set_runtime_version(version);
-            }
-            let card = form_card(&mut mapper, HTML);
-            assert!(card["metadata"].get("formRulesAdvisory").is_none());
-            assert_eq!(allow_empty(&card), [false, false, true]);
-            assert!(mapper.permission_response("form-1", answer).is_err());
-            assert_eq!(mapper.pending_permissions().len(), 1);
-        }
-    }
-
-    for answer in [&card_answer, &html_answer] {
+fn form_rules_are_advisory_from_the_first_dialog() {
+    for (answer, expected) in [
+        (json!({"behavior":"allow","updatedInput":{"answers":{}}}), json!({"name":"","hours":"36"})),
+        (html_answer(json!({"name":["UPPER 7"],"hours":["72"]}), json!({})), json!({"name":"UPPER 7","hours":"72"})),
+    ] {
         let mut mapper = Mapper::new("omp", "omp");
-        mapper.set_runtime_version(&semver::Version::new(19, 2, 0));
-        let card = form_card(&mut mapper, HTML);
+        let card = form_card(&mut mapper, ADVISORY);
         assert_eq!(card["metadata"]["formRulesAdvisory"], true);
-        assert_eq!(allow_empty(&card), [true, true, true]);
+        assert!(card["input"]["questions"].as_array().unwrap().iter().all(|q| q["allowEmpty"] == true));
         assert_eq!(
-            mapper.permission_response("form-1", answer).unwrap(),
-            json!({"type":"extension_ui_response","id":"form-1","data":{"name":"","hours":"36"}})
+            mapper.permission_response("form-1", &answer).unwrap(),
+            json!({"type":"extension_ui_response","id":"form-1","data":expected})
         );
         assert!(mapper.pending_permissions().is_empty());
     }
-}
-
-/// The first dialog OMP sends for `html`.
-fn omp_first_dialog(html: &str) -> Value {
-    let mut first = None;
-    omp(html, |dialog| {
-        first.get_or_insert(dialog);
-        json!({"cancelled":true})
-    });
-    first.unwrap()
 }
 
 #[test]
@@ -796,55 +694,18 @@ line</textarea>
         <label><input type="checkbox" name="agree"> I agree</label>
         <input type="hidden" name="secret" value="x"><button>Send</button>
     </form>"#;
-    let form = AskForm::new("ask-1", HTML).unwrap();
-    let titles: Vec<&str> = form.plans.iter().map(|p| p.title.as_str()).collect();
-    assert_eq!(
-        titles,
-        [
-            "Display name",
-            "email address",
-            "By aria",
-            "Size",
-            "Choose colours",
-            "Qty",
-            "notes",
-            "I agree"
-        ]
-    );
-    assert_eq!(form.plans[0].question, "Intro text.\n\nDisplay name");
-    let choice = |index: usize| match &form.plans[index].kind {
-        PlanKind::Choice {
-            labels,
-            defaults,
-            other,
-            ..
-        } => (labels.clone(), defaults.clone(), other.clone()),
-        PlanKind::Text { .. } => panic!("plan {index} is text"),
-    };
-    assert_eq!(
-        choice(3),
-        (
-            vec!["Small".into(), "Large".into()],
-            BTreeSet::from([0]),
-            None
-        )
-    );
-    assert_eq!(
-        choice(4),
-        (
-            vec!["Red".into(), "Red (2)".into(), "Other colour".into()],
-            BTreeSet::new(),
-            None
-        )
-    );
-    assert!(matches!(
-        &form.plans[6].kind,
-        PlanKind::Text { editor: true, value, .. } if value == "line"
-    ));
-    assert!(
-        matches!(&form.plans[1].kind, PlanKind::Text { editor: false, placeholder, .. } if placeholder == "a@b")
-    );
-    assert!(AskForm::new("ask-2", "<form><p>No controls</p></form>").is_none());
+    let mut mapper = Mapper::new("omp", "omp");
+    let card = form_card(&mut mapper, HTML);
+    let questions = card["input"]["questions"].as_array().unwrap();
+    let headers: Vec<_> = questions.iter().map(|q| q["header"].as_str().unwrap()).collect();
+    assert_eq!(headers, ["Display name", "email address", "By aria", "Size", "Choose colours", "Qty", "notes", "I agree"]);
+    assert_eq!(questions[0]["question"], "Intro text.\n\nDisplay name");
+    assert_eq!(questions[1]["placeholder"], "a@b");
+    assert_eq!(questions[6]["defaultText"], "line");
+    assert_eq!(questions[3]["allowOther"], false);
+    assert_eq!(questions[3]["options"], json!([{"label":"Small","default":true},{"label":"Large"}]));
+    assert_eq!(questions[4]["allowOther"], false);
+    assert_eq!(questions[4]["options"], json!([{"label":"Red"},{"label":"Red (2)"},{"label":"Other colour"}]));
 }
 
 #[test]
@@ -930,109 +791,29 @@ fn record_shows_what_was_asked_with_or_without_an_answer() {
     );
 }
 
-/// Card answers for the forms in `omp_rpc_dialogs.json`: the form card's response, then the
-/// answers to any step-by-step cards.
-fn recorded_cases() -> [(&'static str, Value, Vec<Value>); 4] {
-    [
-        (
-            "cleanup",
-            json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{
-                "Passession Wine 범위":{"options":["빌드 결과 target만"]},
-                "추가 정리 항목":{"options":["캐시: ~/.npm/_npx, ~/.cache/zig","과거 데몬 기록","리뷰 산출물","최신 롤백 백업"]}
-            }}}),
-            vec![],
-        ),
-        (
-            "joined",
-            json!({"behavior":"allow","updatedInput":{"answers":{
-                "Store":"Postgres, managed","Extras":"A, B, extra, text","Days":"45"
-            }}}),
-            vec![],
-        ),
-        (
-            "reprompt",
-            json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{
-                "Who":{"options":[],"other":""},"Ping":{"options":["B"]}
-            }}}),
-            vec![json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Kim"}}})],
-        ),
-        (
-            "context",
-            json!({"behavior":"allow","updatedInput":{"answers":{},"selections":{
-                "Owner":{"options":[],"other":""},"Channel":{"options":[],"other":"Nightly"}
-            }}}),
-            vec![json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Kim"}}})],
-        ),
-    ]
-}
-
-fn recordings() -> Value {
-    serde_json::from_str(include_str!("omp_rpc_dialogs.json")).unwrap()
-}
-
-/// The dialogs a real `omp --mode rpc-ui` sent for these forms, per OMP version, with its
-/// accepted answers, in the order OMP sends them: the assistant message with the `ask` call,
-/// the first dialog, then the tool's start. Paseo must send every recorded answer itself.
-#[test]
-fn replay_matches_dialogs_recorded_from_omp() {
-    let recordings = recordings();
-    for (name, form, steps) in recorded_cases() {
-        let recording = &recordings[name];
-        let html = &recording["html"];
-        for (omp, transcript) in recording["transcripts"].as_object().unwrap() {
-            let mut mapper = Mapper::new("omp", "omp");
-            mapper.map(
-                &json!({"type":"message_end","message":{"role":"assistant","content":[
-                {"type":"toolCall","id":"ask-1","name":"ask","arguments":{"html":html}}]}}),
-            );
-            let mut steps = steps.clone().into_iter();
-            let mut form_cards = 0;
-            for (index, entry) in transcript.as_array().unwrap().iter().enumerate() {
-                let dialog = &entry["dialog"];
-                let events = mapper.map(dialog);
-                if index == 0 {
-                    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":{"html":html}}));
-                }
-                let reply = match events.iter().find(|e| e["type"] == "permission_requested") {
-                    Some(event) => {
-                        let card = &event["request"];
-                        let response = if card["metadata"]["ompAskForm"] == true {
-                            form_cards += 1;
-                            form.clone()
-                        } else {
-                            steps.next().expect("a step answer")
-                        };
-                        mapper
-                            .permission_response(card["id"].as_str().unwrap(), &response)
-                            .unwrap()
-                    }
-                    None => mapper.drain_responses().pop().expect("an automatic answer"),
-                };
-                assert_eq!(
-                    reply["value"], entry["response"]["value"],
-                    "{name} on {omp}: {}",
-                    dialog["title"]
-                );
-            }
-            assert_eq!(form_cards, 1, "{name} on {omp}");
-            assert!(steps.next().is_none(), "{name} on {omp}");
-            assert!(mapper.pending_permissions().is_empty(), "{name} on {omp}");
-        }
-    }
-}
-
-/// The same forms against the installed `omp` and its configured model, through Paseo's
-/// mapper. Run after an OMP upgrade with `--ignored`; when OMP changes its dialogs, add that
-/// run's dialogs to `omp_rpc_dialogs.json` under the new version.
+/// Exercise native forms end to end against an installed OMP and its configured model.
 #[test]
 #[ignore = "drives the installed omp and its configured model"]
 fn installed_omp_accepts_paseo_answers() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
-    let recordings = recordings();
-    for (name, form, steps) in recorded_cases() {
-        let recording = &recordings[name];
-        let html = recording["html"].as_str().unwrap();
+    let cases: [(&str, fn(&Value) -> Value, Value); 3] = [
+        (CLEANUP, cleanup_selection, json!([
+            {"name":"wine","question":"Passession Wine 범위","answer":"빌드 결과 target만"},
+            {"name":"items","question":"추가 정리 항목","answer":"최신 롤백 백업"}
+        ])),
+        (JOINED, joined_answer, json!([
+            {"name":"store","question":"Store","answer":"Other: Postgres, managed"},
+            {"name":"extras","question":"Extras","answer":"A, B, Other: extra, text"},
+            {"name":"days","question":"Days","answer":"45"}
+        ])),
+        (ADVISORY, |_| json!({"behavior":"allow"}), json!([
+            {"name":"channel","question":"Channel","answer":""},
+            {"name":"name","question":"Release name","answer":""},
+            {"name":"hours","question":"Rollout hours","answer":"36"}
+        ])),
+    ];
+    for (html, response, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Command::new("omp")
             .args(["--mode", "rpc-ui", "--no-session", "--tools", "ask"])
@@ -1058,8 +839,8 @@ fn installed_omp_accepts_paseo_answers() {
         )
         .unwrap();
         let mut mapper = Mapper::new("omp", "omp");
-        let mut steps = steps.into_iter();
         let mut answers = None;
+        let mut shown = false;
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let Ok(frame) = serde_json::from_str::<Value>(&line.unwrap()) else {
                 continue;
@@ -1067,7 +848,7 @@ fn installed_omp_accepts_paseo_answers() {
             if frame["type"] == "tool_execution_start" && frame["toolName"] == "ask" {
                 assert_eq!(
                     frame["args"]["html"], html,
-                    "{name}: the model changed the form"
+                    "the model changed the form"
                 );
             }
             if frame["type"] == "tool_execution_end" && frame["toolName"] == "ask" {
@@ -1079,26 +860,20 @@ fn installed_omp_accepts_paseo_answers() {
                     continue;
                 }
                 let card = &event["request"];
-                let response = if card["metadata"]["ompAskForm"] == true {
-                    form.clone()
-                } else {
-                    steps.next().expect("a step answer")
-                };
+                assert!(!shown, "OMP presented a second dialog for one ask");
+                shown = true;
+                assert_eq!(frame["method"], "form");
+                assert_eq!(card["metadata"]["formRulesAdvisory"], true);
                 let reply = mapper
-                    .permission_response(card["id"].as_str().unwrap(), &response)
+                    .permission_response(card["id"].as_str().unwrap(), &response(card))
                     .unwrap();
                 writeln!(stdin, "{reply}").unwrap();
             }
-            for reply in mapper.drain_responses() {
-                writeln!(stdin, "{reply}").unwrap();
-            }
+            assert!(mapper.drain_responses().is_empty());
         }
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(
-            answers.expect("omp finished the ask"),
-            recording["answers"],
-            "{name}"
-        );
+        assert!(shown, "OMP did not present a form");
+        assert_eq!(answers.expect("omp finished the ask"), expected);
     }
 }

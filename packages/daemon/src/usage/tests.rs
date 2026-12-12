@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn malformed_plugin_accounts_preserve_healthy_accounts_and_mark_discovery_partial() {
+    let discovered = plugin_discovered_accounts(json!([
+        {"key":"first","input":{"locator":"first"}},
+        {"key":"invalid-label","label":7,"input":{}},
+        {"key":"path/escape","input":{}},
+        {"key":"last","harness":"Fixture","input":{"locator":"last"}}
+    ]))
+    .unwrap();
+
+    assert!(discovered.invalid_accounts);
+    let accounts: Vec<_> = discovered.accounts.iter()
+        .map(|account| (account.key.as_str(), account.input["locator"].as_str().unwrap()))
+        .collect();
+    assert_eq!(accounts, [("first", "first"), ("last", "last")]);
+}
+
+#[test]
 fn canonical_login_identity_preserves_ordered_fallbacks() {
     let first = Login {
         harness: "Codex".into(),

@@ -280,6 +280,16 @@ impl Transport {
                                 }))
                             });
                         }
+                        // Abort is a fence: old turn frames already in the spool
+                        // must reach the session before it can admit a replacement.
+                        if frame["type"] == "response" && frame["command"] == "abort_and_restore_queue"
+                            && frame["success"] == true
+                        {
+                            if events.send(frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         let pending = if frame["type"] == "response" {
                             frame["id"]
                                 .as_str()
@@ -289,6 +299,14 @@ impl Transport {
                         };
                         if let Some(reply) = pending {
                             let result = if frame["success"] == true {
+                                // A synchronous local command has no prompt_result. Queue its
+                                // completion behind command_output, never on the racing ACK task.
+                                if frame["command"] == "prompt" && frame["data"]["agentInvoked"] == false
+                                    && events.send(json!({"type":"prompt_result","id":frame["id"],
+                                        "agentInvoked":false,"status":"completed"})).await.is_err()
+                                {
+                                    break;
+                                }
                                 Ok(frame
                                     .get_mut("data")
                                     .map(Value::take)
@@ -434,12 +452,25 @@ impl Transport {
     /// before waiting for a command that itself may need operator input.
     pub(super) async fn request_admitted(
         &self,
-        mut command: Value,
+        command: Value,
         timeout: Option<Duration>,
         admission: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<(String, Value)> {
-        let started = Instant::now();
         let id = format!("req_{}", self.sequence.fetch_add(1, Ordering::Relaxed));
+        self.request_with_id(id, command, timeout, admission.map(|guard| move || drop(guard)))
+            .await
+    }
+
+    /// Foreground prompts use their turn UUID so results can be correlated
+    /// before the acknowledgement task runs. Other requests use `req_N`.
+    pub(super) async fn request_with_id(
+        &self,
+        id: String,
+        mut command: Value,
+        timeout: Option<Duration>,
+        admission: Option<impl FnOnce()>,
+    ) -> Result<(String, Value)> {
+        let started = Instant::now();
         let deadline = timeout
             .map(|timeout| {
                 started.checked_add(timeout).ok_or_else(|| {
@@ -481,7 +512,9 @@ impl Transport {
                         .is_none_or(|error| error.attempted);
                     request_failure(&id, error, attempted)
                 })?;
-            drop(admission);
+            if let Some(admitted) = admission {
+                admitted();
+            }
             let result = tokio::select! {
                 biased;
                 result = receiver => result.unwrap_or_else(|_| Err(anyhow!("JSONL request channel closed"))),
@@ -498,15 +531,23 @@ impl Transport {
         drop(pending);
         result.map(|value| (id, value))
     }
-    pub async fn stop_work(&self, command: Value) -> Result<()> {
+    pub(super) fn finish_abort(&self, mut frame: Value) {
+        if let Some(id) = frame["id"].as_str()
+            && let Some(reply) = self.pending.lock().unwrap().remove(id)
+        {
+            let _ = reply.send(Ok(frame["data"].take()));
+        }
+    }
+
+    pub async fn stop_work(&self, command: Value) -> Result<Value> {
         if self.exited.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(Value::Null);
         }
         let result = self.request(command).await;
         if self.exited.load(Ordering::Acquire) {
-            Ok(())
+            Ok(Value::Null)
         } else {
-            result.map(|_| ())
+            result
         }
     }
     pub async fn send(&self, value: &Value) -> Result<()> {
@@ -550,6 +591,21 @@ impl Transport {
             }
         }
     }
+    /// On EOF, OMP flushes the journal, finishes copying local:// spills and
+    /// releases the writer lease. A forced stop is not proof of persistence.
+    pub(super) async fn finish_omp(&self) -> Result<()> {
+        self.process.close_stdin().await?;
+        match tokio::time::timeout(self.timeout, self.process.wait()).await {
+            Ok(Ok(0)) => Ok(()),
+            Ok(Ok(code)) => bail!("OMP failed to save the session (exit {code})"),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                self.close().await?;
+                bail!("OMP did not finish saving the session in time")
+            }
+        }
+    }
+
     pub async fn close(&self) -> Result<()> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());

@@ -50558,6 +50558,12 @@
               "items": {
                 "type": "string"
               }
+            },
+            "ignoredSettings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
           "required": [

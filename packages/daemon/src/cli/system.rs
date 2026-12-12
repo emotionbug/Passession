@@ -22,7 +22,7 @@ pub fn commands() -> Vec<Command> {
             .arg(switch("relay", "relay").conflicts_with("no-relay"))
             .arg(switch("no-relay", "no-relay"))
             .arg(switch("no-mcp", "no-mcp"))
-            .arg(option("hostnames", "hostnames").alias("allowed-hosts"))
+            .arg(option("hostnames", "hostnames"))
             .arg(option("timeout", "timeout")),
     ]
 }

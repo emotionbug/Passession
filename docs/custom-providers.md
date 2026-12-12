@@ -482,7 +482,7 @@ The `command` array completely replaces the default command for that provider. T
 
 ### OMP profiles and Pi-compatible forks
 
-OMP ships as a first-class built-in provider option. It is disabled by default; enable it with:
+Passession supports OMP 19.5.0 and later. The built-in `omp` provider is disabled by default; enable it with:
 
 ```json
 {
@@ -525,6 +525,10 @@ directory itself, set `options.sessionDir` explicitly. Passession resumes saved
 agents by file, rather than asking OMP to pick a session by ID or create one.
 If you include OMP's `--session-id` in the configured command, it applies to
 the initial launch, not to catalog probes or reopenings of a saved agent.
+Change approval mode when the session is idle. Passession reopens the same
+saved conversation in the new mode. If OMP rejects the change, Passession
+tries to reopen it in the previous mode. An unsaved conversation with messages
+cannot change modes without losing its history.
 If the last model or its provider has been removed from OMP, Passession keeps
 the saved conversation and reports that it needs a model. Open that session's
 model picker and select an available replacement to continue the same history.
@@ -534,10 +538,23 @@ OMP waits 20 seconds for its initial `ready` frame and 60 seconds for later
 control-plane RPCs by default. `options.rpcTimeoutMs` overrides both deadlines.
 Passession negotiates lossless RPC v2 when OMP advertises it.
 
-OMP 19.4 can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.4.2/docs/tools/ask.md)
+OMP can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.5.0/docs/tools/ask.md)
 as well as HTML forms. Passession shows the deck's text and two choices per
 question. Any unanswered question is skipped; dismissing the dialog cancels
 the whole deck.
+For text and editor questions, **Submit** preserves whitespace and can send
+an empty response when allowed. **Dismiss** cancels the request. A rejected
+answer leaves the question open for another attempt. Enter secrets only in
+standalone OMP; Passession cancels extension requests for secret input.
+
+Stopping a turn also withdraws unread steering and follow-up messages. The
+conversation shows the returned text so you can resend it; reattach any images.
+A withdrawn message does not run automatically on the next turn.
+
+Conversation rewind switches to OMP's new branch immediately. It keeps the
+messages before the selected prompt, not the prompt itself. If the live prompt
+cannot be identified uniquely in the saved branch, Passession leaves the
+conversation unchanged. Unsaved sessions do not offer rewind.
 
 OMP account usage comes from OMP itself. For each enabled, installed OMP
 provider (the built-in `omp` and custom profiles that extend it), the daemon runs
@@ -545,8 +562,9 @@ its command with `usage --json` (12 s limit) and `usage accounts --json` (4 s
 limit) once per OMP store, and lists every OMP login as
 `OMP · <provider> · <account>` with its plan, windows, resets, balances and the
 time OMP measured them. Results are reused for up to five minutes unless a
-refresh is forced. An agent's usage is narrowed to its current model's provider
-and uses that agent's own OMP command and environment. A login that OMP disabled
+refresh is forced. Manual refresh asks OMP to refresh its own cached quota as
+well. An agent's usage is narrowed to its current model's provider and uses
+that agent's OMP command, environment and resumed profile. A login that OMP disabled
 (for example an expired grant) is shown as needing a new sign-in. A host where
 OMP is disabled or not installed has no OMP rows and no usage error. OMP's
 account inventory lists only OAuth logins, so an API key for a provider without
@@ -587,17 +605,20 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/retry-stop`, `/autoretry [on\|off]` | Stops a pending automatic retry, or shows and sets automatic retry for this session. |
 | `/subagents`, `/subagent-steer <id> <message>`, `/subagent-cancel <id>` | Lists OMP's native subagents, sends one guidance, or cancels one. |
 | `/bash <command>`, `/bash-stop` | Runs a shell command through OMP; the output is shown as a shell row and added to OMP's context. `/bash-stop` cancels it. |
-| `/next-model`, `/next-thinking` | Moves to OMP's next model or thinking level. |
+| `/next-model`, `/next-thinking` | Switches to OMP's next model or thinking level before the next prompt runs. **Auto** lets OMP choose the effort for each turn and stays selected when you reopen the agent. |
 | `/todo edit <phase.task> <new text>` | Renames a task in OMP's todo list, keeping its status and notes. OMP's other `/todo` actions work as before. |
-| `/fork` | Copies the conversation into a new Passession agent that continues from OMP's own fork, with this agent's approval mode, model, thinking level and features. This agent is not changed. The session must be saved to a file first. Works on Linux, macOS and Windows. |
-| `/handoff [instructions]` | Hands off with an OMP summary. OMP 19 replaces the conversation's context with the handoff summary in place; the agent shows it as a "Context handed off" marker, or OMP's reason if it fails. OMP 18 moves the conversation to a new session file, and the agent follows it. |
-| `/clear` | With OMP 19.3 or later, clears the model's context when the agent is idle without changing sessions or deleting the transcript. The conversation shows a "Context cleared" marker (`clear` on the compaction item's `trigger`), including on reopen or import. |
+| `/fork` or `/fork <entry-id>` | Copies a saved conversation into a new Passession agent without switching the original. Use the OMP entry ID to copy only through that message, including any paired tool results. The new agent inherits the approval mode and features and restores the model and thinking level from the copied history. Works on Linux, macOS and Windows. |
+| `/handoff [instructions]` | Replaces the conversation's context with an OMP summary in the same session. The agent shows a "Context handed off" marker, or OMP's reason if it fails. |
+| `/handoff --local` | Saves a brief of the conversation to a file on the host without calling a model, and replies with its path. The conversation and its context are unchanged. |
+| `/clear` | Clears the model's context when the agent is idle without changing sessions or deleting the transcript. The conversation shows a "Context cleared" marker (`clear` on the compaction item's `trigger`), including on reopen or import. |
 
 OMP commands that would replace or delete the session behind an agent
 (`/fresh`, `/resume`, `/new`, `/delete`, `/branch`, `/rewind`, `/tree`, and
 `/session` actions other than `info` and `pin`) are refused with a message;
-open or import another Passession agent instead. `/switch` only changes the
-model, so it stays available.
+open or import another Passession agent instead. `/move` (`/cd`) and `/wt`
+(`/worktree`) would move OMP's session without moving the agent's workspace
+or its tools. Open an agent in the target folder or worktree instead. `/switch`
+only changes the model, so it stays available.
 
 #### Kiro through OMP
 
@@ -668,7 +689,7 @@ row stays tied to the login and profile it was found with; after a new login or
 another saved profile the old row shows as unavailable rather than another
 account's quota. Usage requests opt out of Kiro content sharing.
 
-OMP's own `kiro/...` provider (OMP 18.22.2 and later) keeps its logins inside
+OMP's own `kiro/...` provider keeps its logins inside
 OMP; their credits appear in the OMP rows above, not in the `Kiro HTTP` rows.
 
 

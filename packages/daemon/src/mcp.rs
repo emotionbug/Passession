@@ -140,14 +140,14 @@ impl McpService {
                     .collect(),
             );
             if !servers.as_object().is_some_and(|s| s.contains_key("paseo")) {
-                let endpoint = app
-                    .transport
-                    .local_http_endpoint()
-                    .ok_or_else(|| anyhow!("MCP HTTP endpoint is not bound"))?;
-                let mut url =
-                    url::Url::parse(&format!("{}/mcp/agents", endpoint.trim_end_matches('/')))?;
-                url.query_pairs_mut().append_pair("callerAgentId", agent_id);
-                servers["paseo"] = json!({"type":"http","url":url.as_str(),"headers":{"Authorization":format!("Bearer {token}")}});
+                if let Some(endpoint) = app.transport.local_http_endpoint() {
+                    let mut url =
+                        url::Url::parse(&format!("{}/mcp/agents", endpoint.trim_end_matches('/')))?;
+                    url.query_pairs_mut().append_pair("callerAgentId", agent_id);
+                    servers["paseo"] = json!({"type":"http","url":url.as_str(),"headers":{"Authorization":format!("Bearer {token}")}});
+                } else {
+                    tracing::warn!(%agent_id, "Agent MCP HTTP endpoint is not bound; skipping HTTP tool injection");
+                }
             }
             executor = Some(Arc::new(BoundExecutor {
                 app: self.app.clone(),
@@ -535,6 +535,42 @@ mod tests {
         let custom = json!({"paseo":{"type":"http","url":"https://example.org/mcp"}});
         assert_eq!(strip_internal_servers(custom.clone()), custom);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_listener_preserves_native_tools_and_custom_mcp_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let app = AppState::new(root.path().join("home"), root.path().into(), root.path().join("paseo"));
+        app.config
+            .initialize_with_overrides(&json!({
+                "listen":socket, "relayEnabled":false,
+                "mcpEnabled":true, "mcpInjectIntoAgents":true,
+            }))
+            .await
+            .unwrap();
+        app.transport.initialize().await.unwrap();
+        assert_eq!(app.transport.listen_string().as_deref(), socket.to_str());
+        let launch = app
+            .mcp
+            .launch_context(
+                "test-agent",
+                &json!({"mcpServers":{"custom":{"type":"stdio","command":"example"}}}),
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(launch.mcp_servers["custom"]["command"], "example");
+        assert!(launch.mcp_servers.get("paseo").is_none());
+        let tools = launch.tool_executor.unwrap();
+        let directory = tools
+            .execute("list_connected_daemons", json!({}), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(directory["structuredContent"]["self"]["os"], std::env::consts::OS);
+        app.transport.shutdown().await.unwrap();
+    }
+
     #[test]
     fn input_errors_preserve_status_and_issues() {
         let mut input = json!({"n":"wrong"});

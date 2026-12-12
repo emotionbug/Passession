@@ -132,12 +132,12 @@ pub(super) fn timeline_error(error: &anyhow::Error, binary: &str) -> Value {
             ("forbidden", forge.message.clone())
         }
         "unauthenticated" => ("forbidden", detail),
-        "error" => (classify_timeline_failure(binary, &forge.stderr), detail),
+        "error" => (classify_remote_failure(binary, &forge.stderr), detail),
         _ => ("unknown", forge.message.clone()),
     };
     json!({"kind":kind,"message":message})
 }
-fn classify_timeline_failure(binary: &str, stderr: &str) -> &'static str {
+pub(super) fn classify_remote_failure(binary: &str, stderr: &str) -> &'static str {
     let text = stderr.to_lowercase();
     if binary == "gh" {
         if [

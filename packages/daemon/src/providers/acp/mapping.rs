@@ -51,6 +51,32 @@ pub fn selectors(options: &Value, category: &str) -> Vec<Value> {
         value
     }).collect()).unwrap_or_default()
 }
+pub(super) fn cursor_models(
+    provider: &str,
+    response: &Value,
+    current: Option<&str>,
+) -> Result<Vec<Value>> {
+    let Some(rows) = response["models"].as_array() else {
+        bail!("Cursor model catalog omitted models");
+    };
+    let mut models = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let id = row["value"].as_str().filter(|id| !id.is_empty());
+        let config_options = &row["configOptions"];
+        let (Some(id), Some(label), true) = (id, row["name"].as_str(), config_options.is_array()) else {
+            tracing::warn!(%provider, model_index = index, "Skipping malformed Cursor model");
+            continue;
+        };
+        let mut model = json!({"provider":provider,"id":id,"label":label,"isDefault":current==Some(id)});
+        apply_thinking(&mut model, &selectors(config_options, "thought_level"));
+        models.push(model);
+    }
+    if models.is_empty() && !rows.is_empty() {
+        bail!("Cursor model catalog returned no valid models");
+    }
+    Ok(models)
+}
+
 pub fn models(provider: &str, state: &Value) -> Vec<Value> {
     let thinking = selectors(&state["configOptions"], "thought_level");
     let mut result: Vec<Value> = if !array(&state["models"]["availableModels"]).is_empty() {

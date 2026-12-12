@@ -115,6 +115,7 @@ pub(crate) struct Loaded {
     pub suppressed_routes: Vec<String>,
     pub error: Option<CoreError>,
     pub writable: bool,
+    pub directory_ready: bool,
     pub written_files: HashMap<PathBuf, String>,
 }
 
@@ -301,6 +302,8 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
             fs::create_dir_all(&paths.dir).map_err(|e| io_error("Cannot create", &paths.dir, e))?;
             restrict(&paths.dir, true)?;
         }
+        loaded.directory_ready = true;
+        load_layouts(paths, &mut loaded);
         let retained = read_state(&paths.state())?;
         if version(&retained) > 1 {
             return Err(CoreError::new(
@@ -310,17 +313,15 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
             ));
         }
         loaded.retained = retained;
-        if loaded.retained.is_empty() {
-            load_layouts(paths, &mut loaded);
-            return Ok(());
-        }
         loaded.preferences = object(loaded.retained.get("preferences"));
         let rows = array(loaded.retained.get("hosts"));
         loaded.saved_hosts = host_records(&rows);
-        for row in rows {
+        let mut invalid_rows = Vec::new();
+        for (index, row) in rows.into_iter().enumerate() {
             let config = row["config"].clone();
             if !valid_config(&config) {
-                return Err(structure_error());
+                invalid_rows.push(index);
+                continue;
             }
             let server_id = row["serverId"]
                 .as_str()
@@ -350,7 +351,16 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
                 replica_error,
             });
         }
-        load_layouts(paths, &mut loaded);
+        if !invalid_rows.is_empty() {
+            loaded.writable = false;
+            loaded.error = Some(CoreError::new(
+                "STORAGE_INVALID",
+                format!(
+                    "Invalid saved host rows at indices {invalid_rows:?} in state.json; the file will not be overwritten."
+                ),
+                false,
+            ));
+        }
         loaded.suppressed_routes = array(loaded.retained.get("suppressedRoutes"))
             .into_iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
@@ -450,6 +460,11 @@ pub(crate) struct Saved {
     pub hosts: Map<String, Value>,
 }
 
+pub(crate) struct SaveOutcome {
+    pub state: Result<Option<Saved>, CoreError>,
+    pub file_errors: HashMap<PathBuf, CoreError>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// The save transaction's lock file. Windows' `LockFileEx` (behind `File::lock`) needs a
 /// handle with read or write access; an append-only handle has neither and fails with
@@ -485,9 +500,9 @@ fn lock_exclusive(file: &File) -> std::io::Result<()> {
     file.lock()
 }
 
-/// One locked save (Flutter `savePreferences` after change detection): merge `state.json`, then
-/// write each changed file.
-pub(crate) fn save(paths: &Paths, job: SaveJob) -> Result<Option<Saved>, CoreError> {
+/// One locked save (Flutter `savePreferences` after change detection). Each replacement
+/// is atomic; the state, layouts and host replicas are independent files.
+pub(crate) fn save(paths: &Paths, job: SaveJob) -> Result<SaveOutcome, CoreError> {
     #[cfg(not(target_arch = "wasm32"))]
     let _lock = {
         let path = paths.lock();
@@ -496,19 +511,16 @@ pub(crate) fn save(paths: &Paths, job: SaveJob) -> Result<Option<Saved>, CoreErr
         lock_exclusive(&lock).map_err(|e| io_error("Cannot lock", &path, e))?;
         lock
     };
-    let saved = match job.state {
-        Some(snapshot) => Some(merge_state(
-            paths,
-            snapshot,
-            &job.saved_preferences,
-            &job.saved_hosts,
-        )?),
-        None => None,
-    };
-    for (path, contents) in &job.files {
-        atomic_write(path, contents)?;
-    }
-    Ok(saved)
+    let state = job
+        .state
+        .map(|snapshot| merge_state(paths, snapshot, &job.saved_preferences, &job.saved_hosts))
+        .transpose();
+    let file_errors = job
+        .files
+        .into_iter()
+        .filter_map(|(path, contents)| atomic_write(&path, &contents).err().map(|error| (path, error)))
+        .collect();
+    Ok(SaveOutcome { state, file_errors })
 }
 
 fn merge_state(
@@ -525,17 +537,17 @@ fn merge_state(
             false,
         ));
     }
+    let latest_rows = array(latest.get("hosts"));
+    if latest_rows.iter().any(|row| !valid_config(&row["config"])) {
+        return Err(structure_error());
+    }
     let next_hosts = host_records(&snapshot.hosts);
     let merged_preferences = merge_changes(
         &object(latest.get("preferences")),
         saved_preferences,
         &snapshot.preferences,
     );
-    let merged_hosts = merge_changes(
-        &host_records(&array(latest.get("hosts"))),
-        saved_hosts,
-        &next_hosts,
-    );
+    let merged_hosts = merge_changes(&host_records(&latest_rows), saved_hosts, &next_hosts);
     let mut routes: Vec<String> = array(latest.get("suppressedRoutes"))
         .into_iter()
         .filter_map(|v| v.as_str().map(str::to_owned))
@@ -601,7 +613,8 @@ mod tests {
         fs::create_dir_all(&paths.dir).unwrap();
         let original = br#"{"version":2,"preferences":{"future":true}}"#;
         fs::write(paths.state(), original).unwrap();
-        let error = save(
+        let layout = paths.layout(MAIN_WINDOW);
+        let saved = save(
             &paths,
             SaveJob {
                 state: Some(StateSnapshot {
@@ -611,13 +624,13 @@ mod tests {
                 }),
                 saved_preferences: Map::new(),
                 saved_hosts: Map::new(),
-                files: Vec::new(),
+                files: vec![(layout.clone(), r#"{"version":2}"#.into())],
             },
         )
-        .err()
         .unwrap();
-        assert_eq!(error.code, "STORAGE_NEWER");
+        assert_eq!(saved.state.err().unwrap().code, "STORAGE_NEWER");
         assert_eq!(fs::read(paths.state()).unwrap(), original);
+        assert_eq!(fs::read_to_string(layout).unwrap(), r#"{"version":2}"#);
         let next = open_lock(&paths.lock()).unwrap();
         try_lock_exclusive(&next).unwrap();
     }
@@ -644,12 +657,42 @@ mod tests {
         let paths = Paths::new(dir.path());
         fs::create_dir_all(&paths.dir).unwrap();
         fs::write(paths.state(), b"{partial").unwrap();
+        fs::write(paths.layout(MAIN_WINDOW), br#"{"version":2}"#).unwrap();
         let loaded = load(&paths);
         assert!(loaded.error.is_some() && !loaded.writable);
+        assert_eq!(loaded.layouts[MAIN_WINDOW], json!({"version":2}));
         assert_eq!(fs::read(paths.state()).unwrap(), b"{partial");
         fs::write(paths.state(), br#"{"version":2}"#).unwrap();
         let loaded = load(&paths);
         assert_eq!(loaded.error.unwrap().code, "STORAGE_NEWER");
+    }
+
+    #[test]
+    fn invalid_saved_host_keeps_other_hosts_and_layout_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        fs::create_dir_all(&paths.dir).unwrap();
+        let original = br#"{"version":1,"hosts":[{},{"serverId":"good","config":{"id":"c","label":"Box","endpoint":"localhost:6767"}}]}"#;
+        fs::write(paths.state(), original).unwrap();
+        fs::write(paths.layout(MAIN_WINDOW), br#"{"version":2}"#).unwrap();
+        fs::write(
+            paths.replica("good"),
+            br#"{"serverId":"good","projects":[{"projectId":"p"}]}"#,
+        )
+        .unwrap();
+
+        let loaded = load(&paths);
+        assert_eq!(loaded.error.unwrap().code, "STORAGE_INVALID");
+        assert!(!loaded.writable);
+        assert_eq!(loaded.layouts[MAIN_WINDOW], json!({"version":2}));
+        assert_eq!(loaded.hosts.len(), 1);
+        let host = &loaded.hosts[0];
+        assert_eq!(host.server_id, "good");
+        assert_eq!(
+            host.replica.as_ref().unwrap().projects,
+            vec![json!({"projectId":"p"})],
+        );
+        assert_eq!(fs::read(paths.state()).unwrap(), original);
     }
 
     #[test]
@@ -680,6 +723,8 @@ mod tests {
                 files: vec![(paths.layout(MAIN_WINDOW), "{\"version\":2}".into())],
             },
         )
+        .unwrap()
+        .state
         .unwrap();
         let reloaded = load(&paths);
         assert_eq!(reloaded.preferences["future"], json!({"k":1}));

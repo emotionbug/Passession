@@ -167,7 +167,8 @@ async fn bind_target(target: Target, home: &std::path::Path) -> Result<(Bound, V
 }
 
 pub struct HttpListener {
-    listeners: Vec<(Bound, bool)>,
+    daemon: Bound,
+    service_proxy: Option<Bound>,
     handler: Arc<Handler>,
     cancel: CancellationToken,
 }
@@ -184,22 +185,33 @@ pub async fn bind(
             .as_str()
             .context("Missing daemon listen configuration")?,
     )?;
-    let (bound, listen) = bind_target(target, &state.user_home).await?;
-    let mut listeners = vec![(bound, false)];
-    if let Some(proxy_listen) = config["serviceProxy"]["listen"]
+    let (daemon, listen) = bind_target(target, &state.user_home).await?;
+    let service_proxy = if let Some(proxy_listen) = config["serviceProxy"]["standaloneListen"]
         .as_str()
         .filter(|s| !s.is_empty())
     {
-        let (bound, _) = bind_target(parse(proxy_listen)?, &state.user_home).await?;
-        listeners.push((bound, true));
-    }
+        let bound = match parse(proxy_listen) {
+            Ok(target) => bind_target(target, &state.user_home).await,
+            Err(error) => Err(error),
+        };
+        match bound {
+            Ok((listener, _)) => Some(listener),
+            Err(error) => {
+                tracing::warn!(%error, "Standalone service proxy listener unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let web_dir = std::env::var_os("PASEO_WEB_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| state.executable.parent().map(|parent| parent.join("web")));
     drop(state);
     Ok(HttpListener {
-        listeners,
+        daemon,
+        service_proxy,
         handler: Arc::new(Handler {
             app,
             transport,
@@ -233,26 +245,26 @@ impl HttpListener {
     }
     pub async fn start(self) -> Result<()> {
         let mut listeners = JoinSet::new();
-        for (bound, proxy_only) in self.listeners {
-            listeners.spawn(accept(
-                bound,
-                self.handler.clone(),
-                proxy_only,
-                self.cancel.clone(),
-            ));
+        let daemon = listeners.spawn(accept(
+            self.daemon,
+            self.handler.clone(),
+            false,
+            self.cancel.clone(),
+        ));
+        if let Some(bound) = self.service_proxy {
+            listeners.spawn(accept(bound, self.handler, true, self.cancel.clone()));
         }
         let mut result = Ok(());
-        while let Some(joined) = listeners.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    result = Err(error);
-                    self.cancel.cancel();
-                }
-                Err(error) => {
-                    result = Err(error.into());
-                    self.cancel.cancel();
-                }
+        while let Some(joined) = listeners.join_next_with_id().await {
+            let (id, outcome) = match joined {
+                Ok(value) => value,
+                Err(error) => (error.id(), Err(error.into())),
+            };
+            if id == daemon.id() {
+                result = outcome;
+                self.cancel.cancel();
+            } else if let Err(error) = outcome {
+                tracing::warn!(%error, "Standalone service proxy listener stopped");
             }
         }
         result
@@ -384,6 +396,78 @@ mod tests {
         assert!(client.is_ok());
         assert!(accepted.unwrap().1.ip().is_loopback());
     }
+    #[tokio::test]
+    async fn occupied_service_proxy_port_does_not_block_daemon_listener() {
+        use http::{Request, StatusCode};
+        use http_body_util::{BodyExt, Empty};
+        use hyper::client::conn::http1;
+        use std::time::Duration;
+
+        async fn health(address: &str) -> StatusCode {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let (mut send, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+                let connection = tokio::spawn(connection);
+                let response = send
+                    .send_request(
+                        Request::get("/api/health")
+                            .header("host", address)
+                            .header("connection", "close")
+                            .body(Empty::<bytes::Bytes>::new())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                response.into_body().collect().await.unwrap();
+                connection.await.unwrap().unwrap();
+                status
+            })
+            .await
+            .expect("health response")
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = occupied.local_addr().unwrap().to_string();
+        for (home_name, proxy_address, available) in [
+            ("available", "127.0.0.1:0", true),
+            ("occupied", address.as_str(), false),
+        ] {
+            let home = root.path().join(home_name);
+            tokio::fs::create_dir(&home).await.unwrap();
+            tokio::fs::write(
+                home.join("config.json"),
+                serde_json::to_vec(&json!({"daemon":{"serviceProxy":{"listen":proxy_address}}}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let app = AppState::new(home, root.path().into(), root.path().join("paseo"));
+            app.config
+                .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+                .await
+                .unwrap();
+            app.transport.prepare().await.unwrap();
+            let proxy = {
+                let listener = app.transport.listener.lock().await;
+                match listener.as_ref().unwrap().service_proxy.as_ref() {
+                    Some(Bound::Tcp(proxy)) => Some(proxy.local_addr().unwrap().to_string()),
+                    None => None,
+                    #[allow(unreachable_patterns)]
+                    Some(_) => panic!("expected TCP listener"),
+                }
+            };
+            assert_eq!(proxy.is_some(), available);
+            app.transport.start().await.unwrap();
+            assert_eq!(health(&app.transport.listen_string().unwrap()).await, StatusCode::OK);
+            if let Some(proxy) = proxy {
+                assert_eq!(health(&proxy).await, StatusCode::NOT_FOUND);
+            }
+            app.transport.shutdown().await.unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_socket_cleanup_does_not_unlink_replacement() {

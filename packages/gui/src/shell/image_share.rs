@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::common::paint::{Font, rect};
 use crate::common::{PanelTarget, TabPlacement, UiContext, json as j, tr, tr_count};
-use crate::features::composer::{self, blobs::BlobJob, service};
+use crate::features::composer::{self, attachments::ImageImportError, blobs::BlobJob, service};
 use crate::features::workspace::WorkspacePanelWidgetRefExt;
 use crate::theme::ControlSize;
 
@@ -89,7 +89,7 @@ struct Row {
     detail: String,
 }
 
-type ImportReply = ToUIReceiver<Result<Vec<Value>, String>>;
+type ImportReply = ToUIReceiver<Vec<Result<Value, ImageImportError>>>;
 
 struct ShareSheet {
     share: Arc<SharedImages>,
@@ -290,9 +290,25 @@ impl Sheet for ShareSheet {
             return SheetFlow::Stay;
         };
         let (destination, _) = self.import.take().unwrap();
-        match images {
-            Ok(images) => ops.run(move |shell, cx, ui| add_to_draft(shell, cx, ui, destination, images)),
-            Err(_) => ops.toast(tr("shell.imageShare.unreadable"), true),
+        let mut imported = Vec::new();
+        let mut errors = Vec::new();
+        for image in images {
+            match image {
+                Ok(image) => imported.push(image),
+                Err(ImageImportError::InvalidFile(name)) => {
+                    errors.push(format!("{name}: {}", tr("shell.imageShare.unreadable")));
+                }
+                Err(ImageImportError::Io(message)) => errors.push(message),
+                Err(ImageImportError::InvalidClipboard) => {
+                    errors.push(tr("shell.imageShare.unreadable"));
+                }
+            }
+        }
+        if !imported.is_empty() {
+            ops.run(move |shell, cx, ui| add_to_draft(shell, cx, ui, destination, imported));
+        }
+        if !errors.is_empty() {
+            ops.toast(errors.join("\n"), true);
         }
         SheetFlow::Close
     }

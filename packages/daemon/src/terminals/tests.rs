@@ -432,6 +432,41 @@ async fn script_workspace(config: Value) -> (tempfile::TempDir, Arc<AppState>, S
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn workspace_terminal_cleanup_continues_after_a_missing_script_terminal() {
+    let (root, app, id) = script_workspace(json!({"scripts": {
+        "build": {"command":"while :; do sleep 1; done","type":"script"}
+    }}))
+    .await;
+    let script = app.terminals.script_start(&id, "build").await.unwrap();
+    let script_id = script["terminalId"].as_str().unwrap();
+    let script_terminal = app.terminals.get(script_id).await.unwrap();
+    let terminal = app
+        .terminals
+        .create(CreateTerminal {
+            cwd: root.path().join("workspace"),
+            workspace_id: id.clone(),
+            name: None,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            rows: 24,
+            cols: 80,
+        })
+        .await
+        .unwrap();
+
+    app.terminals.terminals.write().unwrap().remove(script_id);
+    let cleanup = app.terminals.kill_workspace(&id).await;
+    let forgotten = app.terminals.get(&terminal.id).await.is_err();
+    script_terminal.terminate().await.unwrap();
+    app.terminals.shutdown().await.unwrap();
+
+    assert!(cleanup.unwrap_err().to_string().contains("no longer available"));
+    assert!(forgotten);
+}
+
+#[cfg(unix)]
 async fn subscribe_to_finished_script(service: &TerminalService, terminal_id: &str) {
     use crate::transport::OutboundFrame;
     use std::collections::HashSet;

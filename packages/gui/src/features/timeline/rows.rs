@@ -706,12 +706,10 @@ fn entry(
                 initially_expanded: ctx.expanded_tools,
                 force_inline: false,
                 open_file: presentation.open_file_path.clone(),
-                image: tools::read_image_path(&presentation.detail, &presentation.status).map(
-                    |path| BadgeImage {
-                        path,
-                        row: id.to_owned(),
-                    },
-                ),
+                image: presentation.read_image_path().map(|path| BadgeImage {
+                    path: path.to_owned(),
+                    row: id.to_owned(),
+                }),
                 borderless: false,
                 sheet: format!("tool:{id}"),
                 tap: None,
@@ -1959,11 +1957,9 @@ pub fn embedded_calls(
             initially_expanded: false,
             force_inline: true,
             open_file: presentation.open_file_path.clone(),
-            image: tools::read_image_path(&presentation.detail, &presentation.status).map(|path| {
-                BadgeImage {
-                    path,
-                    row: id.to_owned(),
-                }
+            image: presentation.read_image_path().map(|path| BadgeImage {
+                path: path.to_owned(),
+                row: id.to_owned(),
             }),
             borderless: false,
             sheet: String::new(),

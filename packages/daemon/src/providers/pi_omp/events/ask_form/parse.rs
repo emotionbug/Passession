@@ -1,5 +1,4 @@
-//! Field and card model of an OMP `ask` form. Older OMP releases need matching
-//! per-field dialog titles; newer releases send the entire form in one request.
+//! Field and card model of an OMP `ask` form.
 
 use super::dom::{Child, Dom, Element};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +47,6 @@ pub(super) struct Section {
 pub(super) struct Field {
     pub name: String,
     pub label: String,
-    pub required: bool,
     pub kind: Kind,
 }
 
@@ -61,7 +59,6 @@ pub(super) enum Kind {
         options: Vec<Choice>,
     },
     Text {
-        multiline: bool,
         value: String,
         placeholder: String,
     },
@@ -88,6 +85,8 @@ pub(super) struct Card {
 pub(super) struct Form {
     pub sections: Vec<Section>,
     pub fields: Vec<Field>,
+    /// Values a browser echoes along with controls of the same name.
+    pub hidden: Vec<(String, String)>,
     pub cards: Vec<Card>,
 }
 
@@ -485,7 +484,6 @@ impl<'a> Builder<'a> {
             .filter(|l| !l.is_empty())
             .unwrap_or_else(|| self.own_label(el));
         let name = el.attr("name").unwrap_or("").to_owned();
-        let required = el.attr("required").is_some();
         let placeholder = el.attr("placeholder").unwrap_or("").to_owned();
         match el.name() {
             "select" => {
@@ -513,7 +511,6 @@ impl<'a> Builder<'a> {
                 self.push(Field {
                     name,
                     label,
-                    required,
                     kind: Kind::Choice {
                         multi,
                         select: true,
@@ -523,32 +520,29 @@ impl<'a> Builder<'a> {
                 });
             }
             "textarea" => {
-                let raw: String = el.text().collect();
-                let value = raw
-                    .strip_prefix("\r\n")
-                    .or_else(|| raw.strip_prefix('\n'))
-                    .unwrap_or(&raw)
-                    .to_owned();
+                // The HTML5 tree builder already discards the first newline.
+                let value = el.text().collect();
                 self.push(Field {
                     label: or_name(label, &name),
                     name,
-                    required,
-                    kind: Kind::Text {
-                        multiline: true,
-                        value,
-                        placeholder,
-                    },
+                    kind: Kind::Text { value, placeholder },
                 });
             }
             _ => {
                 let input_type = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+                let value = el.attr("value");
+                if input_type == "hidden" {
+                    if !name.is_empty() && el.attr("disabled").is_none() {
+                        self.form.hidden.push((name, value.unwrap_or("").to_owned()));
+                    }
+                    return;
+                }
                 if matches!(
                     input_type.as_str(),
-                    "button" | "file" | "image" | "reset" | "submit" | "hidden"
+                    "button" | "file" | "image" | "reset" | "submit"
                 ) {
                     return;
                 }
-                let value = el.attr("value");
                 if matches!(input_type.as_str(), "radio" | "checkbox") {
                     let option = Choice {
                         value: value.unwrap_or("on").to_owned(),
@@ -563,7 +557,6 @@ impl<'a> Builder<'a> {
                     let key = format!("{input_type}\0{name}");
                     if let Some(&index) = self.groups.get(&key) {
                         let field = &mut self.form.fields[index];
-                        field.required |= required;
                         if let Kind::Choice { options, .. } = &mut field.kind {
                             options.push(option);
                         }
@@ -573,7 +566,6 @@ impl<'a> Builder<'a> {
                     self.push(Field {
                         name,
                         label: String::new(),
-                        required,
                         kind: Kind::Choice {
                             multi: input_type == "checkbox",
                             select: false,
@@ -586,9 +578,7 @@ impl<'a> Builder<'a> {
                 self.push(Field {
                     label: or_name(label, &name),
                     name,
-                    required,
                     kind: Kind::Text {
-                        multiline: false,
                         value: value.unwrap_or("").to_owned(),
                         placeholder,
                     },

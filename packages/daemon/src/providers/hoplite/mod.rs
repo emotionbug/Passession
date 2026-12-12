@@ -130,6 +130,23 @@ fn decode_handle(provider: &str, handle: &Value) -> Result<Value> {
     )
 }
 
+fn importable_sessions(provider: &str, response: &Value, limit: usize) -> Result<Vec<Value>> {
+    let rows = response["sessions"].as_array()
+        .ok_or_else(|| anyhow!("ACP session/list omitted sessions"))?;
+    let sessions = rows.iter().filter_map(|session| {
+        let native = super::acp::importable_session_id(provider, session)?;
+        let updated = session["updatedAt"].as_str()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|date| date.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".into());
+        Some(json!({"providerHandleId":encode_id(native),"cwd":session["cwd"],"title":session["title"],"firstPromptPreview":null,"lastPromptPreview":null,"lastActivityAt":updated}))
+    }).take(limit).collect::<Vec<_>>();
+    if sessions.is_empty() && !rows.is_empty() {
+        bail!("ACP session/list returned no valid session IDs");
+    }
+    Ok(sessions)
+}
+
 #[async_trait]
 impl AgentProvider for HopliteProvider {
     fn id(&self) -> &str {
@@ -218,13 +235,8 @@ impl AgentProvider for HopliteProvider {
             if !inner.supports_listing(){bail!("Provider '{}' does not support session.list",self.spec.id);}
             let mut params=json!({});if let Some(cwd)=options.get("cwd"){params["cwd"]=cwd.clone();}
             let response=inner.rpc.request("session/list",params,None).await?;
-            let sessions=response["sessions"].as_array().ok_or_else(||anyhow!("ACP session/list omitted sessions"))?;
             let limit=options["limit"].as_u64().filter(|limit|*limit>0).unwrap_or(u64::MAX).min(usize::MAX as u64) as usize;
-            sessions.iter().take(limit).map(|session| {
-                let native=session["sessionId"].as_str().ok_or_else(||anyhow!("ACP session/list omitted sessionId"))?;
-                let updated=session["updatedAt"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|date|date.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)).unwrap_or_else(||"1970-01-01T00:00:00.000Z".into());
-                Ok(json!({"providerHandleId":encode_id(native),"cwd":session["cwd"],"title":session["title"],"firstPromptPreview":null,"lastPromptPreview":null,"lastActivityAt":updated}))
-            }).collect::<Result<Vec<_>>>()
+            importable_sessions(&self.spec.id, &response, limit)
         }.await;
         let close = inner.close().await;
         match result {

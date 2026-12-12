@@ -46,6 +46,30 @@ fn entries<const N: usize>(items: [(&str, String); N]) -> Vec<(String, String)> 
     items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
+pub(super) fn workspace_section(projects: Result<Vec<Value>>, workspaces: Result<Vec<Value>>) -> String {
+    fn counts(items: &[Value]) -> String {
+        let active = items.iter().filter(|v| v["archivedAt"].is_null()).count();
+        format!("{active} active / {} total", items.len())
+    }
+
+    let mut rows = Vec::with_capacity(3);
+    match projects {
+        Ok(projects) => rows.push(("Projects".into(), counts(&projects))),
+        Err(error) => rows.push(("Projects error".into(), error.to_string())),
+    }
+    match workspaces {
+        Ok(workspaces) => {
+            rows.push(("Workspaces".into(), counts(&workspaces)));
+            rows.push((
+                "Workspaces by kind".into(),
+                count(workspaces.iter().filter(|v| v["archivedAt"].is_null()), "kind"),
+            ));
+        }
+        Err(error) => rows.push(("Workspaces error".into(), error.to_string())),
+    }
+    section("Workspaces", rows)
+}
+
 pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     let mut sections = vec![section(
         "Paseo diagnostics",
@@ -195,43 +219,9 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
         )),
         Err(e) => sections.push(section("Agents", entries([("Error", e.to_string())]))),
     }
-    match tokio::try_join!(app.projects.list_projects(), app.projects.list_workspaces()) {
-        Ok((projects, workspaces)) => sections.push(section(
-            "Workspaces",
-            entries([
-                (
-                    "Projects",
-                    format!(
-                        "{} active / {} total",
-                        projects
-                            .iter()
-                            .filter(|v| v["archivedAt"].is_null())
-                            .count(),
-                        projects.len()
-                    ),
-                ),
-                (
-                    "Workspaces",
-                    format!(
-                        "{} active / {} total",
-                        workspaces
-                            .iter()
-                            .filter(|v| v["archivedAt"].is_null())
-                            .count(),
-                        workspaces.len()
-                    ),
-                ),
-                (
-                    "Workspaces by kind",
-                    count(
-                        workspaces.iter().filter(|v| v["archivedAt"].is_null()),
-                        "kind",
-                    ),
-                ),
-            ]),
-        )),
-        Err(e) => sections.push(section("Workspaces", entries([("Error", e.to_string())]))),
-    }
+    let (projects, workspaces) =
+        tokio::join!(app.projects.list_projects(), app.projects.list_workspaces());
+    sections.push(workspace_section(projects, workspaces));
     match app.providers.list(None, false).await {
         Ok(providers) => sections.push(section(
             "Providers",

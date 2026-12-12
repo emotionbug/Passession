@@ -19,6 +19,7 @@ pub(crate) struct Store {
     pub paths: Paths,
     /// False after an unreadable/corrupt/newer `state.json`: it is never overwritten.
     pub writable: bool,
+    directory_ready: bool,
     pub error: Option<CoreError>,
     pub preferences: Map<String, Value>,
     /// What this store last merged into `state.json` (three-way merge base).
@@ -36,8 +37,6 @@ pub(crate) struct Store {
     pub prefs: prefs::Prefs,
     pub prefs_revisions: Map<String, Value>,
     pub layouts_revision: u64,
-    saving: bool,
-    again: bool,
     scheduled: bool,
 }
 
@@ -46,6 +45,7 @@ impl Store {
         Self {
             paths: Paths::new(state_dir),
             writable: false,
+            directory_ready: false,
             error: None,
             preferences: Map::new(),
             saved_preferences: Map::new(),
@@ -59,8 +59,6 @@ impl Store {
             prefs: prefs::Prefs::default(),
             prefs_revisions: Map::new(),
             layouts_revision: 0,
-            saving: false,
-            again: false,
             scheduled: false,
         }
     }
@@ -72,6 +70,7 @@ impl Store {
 
     pub fn apply_loaded(&mut self, loaded: &mut storage::Loaded, prefs: prefs::Prefs) {
         self.writable = loaded.writable;
+        self.directory_ready = loaded.directory_ready;
         self.error = loaded.error.take().or_else(|| prefs.error.clone());
         self.preferences = std::mem::take(&mut loaded.preferences);
         self.saved_preferences = self.preferences.clone();
@@ -192,7 +191,14 @@ async fn apply(core: &Rc<Core>, key: &str, value: Value) -> Result<(), CoreError
         };
         core.store.borrow_mut().preferences = preferences;
         core.touch();
-        return save_now(core).await;
+        if !core.store.borrow().writable {
+            return Err(CoreError::new(
+                "STORAGE_READ_ONLY",
+                "Saved app state is unreadable; preference changes are kept only in memory.",
+                false,
+            ));
+        }
+        return save_now(core, None).await;
     }
     if let Some(window) = key
         .strip_prefix("layout:")
@@ -214,7 +220,7 @@ async fn apply(core: &Rc<Core>, key: &str, value: Value) -> Result<(), CoreError
             }
         }
         core.touch();
-        return save_now(core).await;
+        return save_now(core, Some(window)).await;
     }
     Err(CoreError::new(
         "INVALID_STATE_KEY",
@@ -329,120 +335,123 @@ pub(crate) fn schedule_save(core: &Rc<Core>) {
     tokio::task::spawn_local(async move {
         tokio::time::sleep(Duration::from_millis(350)).await;
         core.store.borrow_mut().scheduled = false;
-        if let Err(error) = save_now(&core).await {
+        if let Err(error) = save_now(&core, None).await {
             storage_failed(&core, error);
         }
     });
 }
 
-/// Flutter `savePreferences`: content-addressed, serialized saves. A save requested while one
-/// runs is folded into one more pass after it.
-pub(crate) async fn save_now(core: &Rc<Core>) -> Result<(), CoreError> {
-    {
-        let mut store = core.store.borrow_mut();
-        if store.saving {
-            store.again = true;
-            return Ok(());
-        }
-        store.saving = true;
-    }
-    let mut result = Ok(());
-    loop {
-        core.store.borrow_mut().again = false;
-        if let Err(error) = save_once(core).await {
-            result = Err(error);
-        }
-        if !core.store.borrow().again {
-            break;
-        }
-    }
-    core.store.borrow_mut().saving = false;
-    result
-}
-
-async fn save_once(core: &Rc<Core>) -> Result<(), CoreError> {
-    if !core.store.borrow().writable {
-        return Ok(());
+/// Serialize app state writes. Each caller checks the latest state after the previous pass,
+/// so a flushed layout or preference save never acknowledges another file's write.
+pub(crate) async fn save_now(
+    core: &Rc<Core>,
+    requested_layout: Option<&str>,
+) -> Result<(), CoreError> {
+    let _write = core.store_write.lock().await;
+    if !core.store.borrow().directory_ready {
+        return if requested_layout.is_some() {
+            Err(CoreError::new(
+                "STORAGE_READ_ONLY",
+                "The layout directory is unavailable; changes are kept only in memory.",
+                false,
+            ))
+        } else {
+            Ok(())
+        };
     }
     let (rows, replicas) = {
         let hosts = core.hosts.borrow();
         let store = core.store.borrow();
-        let rows: Vec<Value> = hosts.iter().map(|host| host.record_json()).collect();
+        let rows = store
+            .writable
+            .then(|| hosts.iter().map(|host| host.record_json()).collect::<Vec<_>>());
         // Only a host whose directory revision moved since its replica was written is
         // serialized again.
-        let replicas: Vec<(PathBuf, u64, String)> = hosts
+        let replicas = hosts
             .iter()
             .filter_map(|host| {
-                let path = store.paths.replica(&host.server_id());
+                let server_id = host.server_id();
+                let path = store.paths.replica(&server_id);
                 let revision = host.dir.borrow().revision();
                 (store.replica_revisions.get(&path) != Some(&revision))
-                    .then(|| (path, revision, host.replica_contents()))
+                    .then(|| (server_id, path, revision, host.replica_contents()))
             })
-            .collect();
+            .collect::<Vec<_>>();
         (rows, replicas)
     };
-    let (job, encoded, layout_keys, replica_writes, layout_writes) = {
+    let (job, encoded, replica_writes, layout_writes) = {
         let mut store = core.store.borrow_mut();
-        let snapshot = json!({
-            "preferences": store.preferences,
-            "hosts": rows,
-            "suppressedRoutes": store.suppressed,
+        let (state, encoded) = rows.map_or((None, None), |hosts| {
+            let encoded = json!({
+                "preferences": store.preferences,
+                "hosts": hosts,
+                "suppressedRoutes": store.suppressed,
+            })
+            .to_string();
+            if store.written_state.as_deref() == Some(encoded.as_str()) {
+                return (None, None);
+            }
+            let state = storage::StateSnapshot {
+                preferences: store.preferences.clone(),
+                hosts,
+                suppressed_routes: store.suppressed.clone(),
+            };
+            (Some(state), Some(encoded))
         });
-        let encoded = snapshot.to_string();
-        let state_changed = store.written_state.as_deref() != Some(encoded.as_str());
         let mut files = Vec::new();
         let mut replica_writes = Vec::new();
-        for (path, revision, contents) in replicas {
+        for (server_id, path, revision, contents) in replicas {
             // Content loaded from disk is only needed until its revision is known.
             if store.written_files.get(&path) == Some(&contents) {
                 store.written_files.remove(&path);
                 store.replica_revisions.insert(path, revision);
             } else {
-                replica_writes.push((path.clone(), revision));
+                replica_writes.push((server_id, path.clone(), revision));
                 files.push((path, contents));
             }
         }
         let mut layout_writes = Vec::new();
-        let layout_keys: Vec<String> = std::mem::take(&mut store.dirty_layouts)
-            .into_iter()
-            .collect();
-        for window in &layout_keys {
-            if let Some(layout) = store.layouts.get(window) {
-                let path = store.paths.layout(window);
+        for window in std::mem::take(&mut store.dirty_layouts) {
+            if let Some(layout) = store.layouts.get(&window) {
+                let path = store.paths.layout(&window);
                 let contents = layout.to_string();
                 if store.written_files.get(&path) != Some(&contents) {
-                    layout_writes.push((path.clone(), contents.clone()));
+                    layout_writes.push((window, path.clone(), contents.clone()));
                     files.push((path, contents));
                 }
             }
         }
-        if !state_changed && files.is_empty() {
+        if state.is_none() && files.is_empty() {
             return Ok(());
         }
-        let state = state_changed.then(|| storage::StateSnapshot {
-            preferences: store.preferences.clone(),
-            hosts: snapshot["hosts"].as_array().cloned().unwrap_or_default(),
-            suppressed_routes: store.suppressed.clone(),
-        });
         let job = storage::SaveJob {
             state,
             saved_preferences: store.saved_preferences.clone(),
             saved_hosts: store.saved_hosts.clone(),
             files,
         };
-        (
-            job,
-            state_changed.then_some(encoded),
-            layout_keys,
-            replica_writes,
-            layout_writes,
-        )
+        (job, encoded, replica_writes, layout_writes)
     };
     let paths = core.store.borrow().paths.clone();
-    let outcome = write_storage(move || storage::save(&paths, job)).await?;
-    let mut store = core.store.borrow_mut();
-    match outcome {
+    let outcome = write_storage(move || storage::save(&paths, job))
+        .await
+        .and_then(|result| result);
+    let storage::SaveOutcome {
+        state,
+        mut file_errors,
+    } = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            core.store
+                .borrow_mut()
+                .dirty_layouts
+                .extend(layout_writes.into_iter().map(|(window, _, _)| window));
+            return Err(error);
+        }
+    };
+    let state_error = match state {
         Ok(saved) => {
+            let mut store = core.store.borrow_mut();
             if let Some(saved) = saved {
                 store.saved_preferences = saved.preferences;
                 store.saved_hosts = saved.hosts;
@@ -450,42 +459,54 @@ async fn save_once(core: &Rc<Core>) -> Result<(), CoreError> {
             if let Some(encoded) = encoded {
                 store.written_state = Some(encoded);
             }
-            for (path, revision) in replica_writes {
-                store.written_files.remove(&path);
-                store.replica_revisions.insert(path, revision);
-            }
-            for (path, contents) in layout_writes {
-                store.written_files.insert(path, contents);
-            }
-            Ok(())
+            None
         }
-        Err(error) => {
-            // Retry the layouts with the next save; unwritten replicas keep their old revision.
-            store.dirty_layouts.extend(layout_keys);
-            Err(error)
+        Err(error) => Some(error),
+    };
+    for (server_id, path, revision) in replica_writes {
+        if let Some(error) = file_errors.remove(&path) {
+            core.error(Some(&server_id), error);
+        } else {
+            let mut store = core.store.borrow_mut();
+            store.written_files.remove(&path);
+            store.replica_revisions.insert(path, revision);
         }
+    }
+    let mut layout_error = None;
+    for (window, path, contents) in layout_writes {
+        if let Some(error) = file_errors.remove(&path) {
+            let requested = requested_layout == Some(window.as_str());
+            core.store.borrow_mut().dirty_layouts.insert(window);
+            if requested {
+                layout_error = Some(error);
+            } else {
+                storage_failed(core, error);
+            }
+        } else {
+            core.store.borrow_mut().written_files.insert(path, contents);
+        }
+    }
+    if requested_layout.is_some() {
+        if let Some(error) = state_error {
+            storage_failed(core, error);
+        }
+        layout_error.map_or(Ok(()), Err)
+    } else {
+        state_error.map_or(Ok(()), Err)
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Flutter `_reloadSharedHosts`: rows another window/process added to `state.json`.
 pub(crate) async fn shared_hosts(core: &Rc<Core>) -> Result<Vec<storage::LoadedHost>, CoreError> {
-    let (paths, writable) = {
-        let store = core.store.borrow();
-        (store.paths.clone(), store.writable)
-    };
-    if !writable {
-        return Ok(Vec::new());
+    let paths = core.store.borrow().paths.clone();
+    let loaded = tokio::task::spawn_blocking(move || storage::load(&paths))
+        .await
+        .map_err(|error| CoreError::new("STORAGE_IO", error.to_string(), false))?;
+    if let Some(error) = loaded.error {
+        storage_failed(core, error);
     }
-    tokio::task::spawn_blocking(move || {
-        let loaded = storage::load(&paths);
-        match loaded.error {
-            Some(error) => Err(error),
-            None => Ok(loaded.hosts),
-        }
-    })
-    .await
-    .map_err(|error| CoreError::new("STORAGE_IO", error.to_string(), false))?
+    Ok(loaded.hosts)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -516,9 +537,77 @@ pub(crate) fn remember_saved_host(core: &Rc<Core>, config_id: &str, row: Value) 
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod prefs_writer_tests {
+mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn failed_replica_write_does_not_block_other_hosts_or_layout() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let queue = Arc::new(crate::events::EventQueue::new(Arc::new(|| {})));
+                let core = Core::new(
+                    crate::CoreConfig {
+                        state_dir: dir.path().to_owned(),
+                        daemon_home: None,
+                        default_endpoint: None,
+                        tailnet_key_store: None,
+                    },
+                    queue.clone(),
+                );
+                let paths = core.store.borrow().paths.clone();
+                let mut loaded = storage::load(&paths);
+                core.store
+                    .borrow_mut()
+                    .apply_loaded(&mut loaded, prefs::load(&paths));
+                for (key, id) in ["bad", "good"].into_iter().enumerate() {
+                    let config = json!({"id":id,"label":id,"endpoint":"localhost:6767"});
+                    core.hosts.borrow_mut().push(super::super::Host::new(
+                        key as u64 + 1,
+                        config.clone(),
+                        id.into(),
+                        None,
+                        vec![config],
+                        Some(storage::Replica {
+                            projects: vec![json!({"projectId":id})],
+                            workspaces: Vec::new(),
+                            agents: Vec::new(),
+                            cached_at: None,
+                        }),
+                    ));
+                }
+                std::fs::create_dir(paths.replica("bad")).unwrap();
+
+                let layout = json!({"version":2});
+                save_state(
+                    &core,
+                    "layout".into(),
+                    layout.clone(),
+                    Some("layout-write".into()),
+                )
+                .await;
+
+                let loaded = storage::load(&paths);
+                assert_eq!(loaded.layouts[MAIN_WINDOW], layout);
+                let good = loaded.hosts.iter().find(|host| host.server_id == "good").unwrap();
+                assert_eq!(
+                    good.replica.as_ref().unwrap().projects,
+                    vec![json!({"projectId":"good"})],
+                );
+                let mut events = Vec::new();
+                while queue.stage(&mut events) {}
+                assert!(events.iter().any(|event| matches!(
+                    event, crate::CoreEvent::Error { host_id: Some(id), error }
+                    if id == "bad" && error.code == "STORAGE_IO"
+                )));
+                assert!(events.iter().any(|event| matches!(
+                    event, crate::CoreEvent::Response { request_id, result: Ok(_), .. }
+                    if request_id == "layout-write"
+                )));
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn flushed_prefs_seal_exact_values_and_complete_after_write() {

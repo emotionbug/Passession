@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 /// The on-disk defaults, rather than the resolved runtime defaults.
@@ -16,16 +16,28 @@ pub fn defaults() -> Value {
 }
 
 pub fn normalize_persisted(mut value: Value) -> Result<Value> {
-    visit(&mut value, Kind::Persisted).context("Invalid persisted config")?;
+    visit(&mut value, Kind::Persisted, None).context("Invalid persisted config")?;
     Ok(value)
 }
 
+/// A stored configuration reduced to what this build can use, and what was left out of it
+/// as `path: reason`. One setting it does not know or cannot accept does not keep the daemon
+/// from starting: a standalone setting is left out, a profile is dropped from its list, and a
+/// provider is turned off. Settings that decide who can reach the daemon or which code it
+/// loads are never replaced by a default: a problem there is an error, as in
+/// `normalize_persisted`. The result always passes `normalize_persisted`.
+pub fn recover_persisted(mut value: Value) -> Result<(Value, Vec<String>)> {
+    let mut recovery = Recovery::default();
+    visit(&mut value, Kind::Persisted, Some(&mut recovery)).context("Invalid persisted config")?;
+    Ok((value, recovery.ignored))
+}
+
 pub fn normalize_patch(mut value: Value) -> Result<Value> {
-    visit(&mut value, Kind::Patch).context("Invalid daemon config patch")?;
+    visit(&mut value, Kind::Patch, None).context("Invalid daemon config patch")?;
     // Internal setters share this normalization path but use the full mutable
     // config's strict skills schema; the public patch schema leaves it unknown.
     if let Some(skills) = value.get_mut("skills") {
-        visit(skills, Kind::Skills).context("skills")?;
+        visit(skills, Kind::Skills, None).context("skills")?;
     }
     Ok(value)
 }
@@ -33,7 +45,7 @@ pub fn normalize_patch(mut value: Value) -> Result<Value> {
 /// ProviderOverrideSchema alone: map-level provider-ID/extends checks belong to
 /// normalize_persisted. Unknown override/model/policy properties are stripped.
 pub fn normalize_provider(mut value: Value) -> Result<Value> {
-    visit(&mut value, Kind::Provider)?;
+    visit(&mut value, Kind::Provider, None)?;
     Ok(value)
 }
 
@@ -157,7 +169,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("mcp", Mcp, false),
                 ("web", Web, false),
                 ("git", Git, false),
-                ("autoArchiveAfterMerge", Boolean, false),
                 ("enableTerminalAgentHooks", Boolean, false),
                 ("appendSystemPrompt", Text, false),
                 ("terminalProfiles", Array(&TerminalProfile), false),
@@ -235,7 +246,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("command", NonemptyArray(&Nonempty), false),
                 ("env", Record(&Text), false),
                 ("options", Record(&Any), false),
-                ("params", Record(&Any), false),
                 ("models", Array(&Model), false),
                 ("additionalModels", Array(&Model), false),
                 ("disallowedTools", Array(&Text), false),
@@ -315,15 +325,7 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
         ),
         FileLog => (
             Strict,
-            &[
-                (
-                    "level",
-                    Enum(&["trace", "debug", "info", "warn", "error", "fatal"]),
-                    false,
-                ),
-                ("path", Nonempty, false),
-                ("rotate", Rotate, false),
-            ],
+            &[("path", Nonempty, false), ("rotate", Rotate, false)],
         ),
         Rotate => (
             Strict,
@@ -374,7 +376,6 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
                 ("removeProviders", Array(&Nonempty), false),
                 ("metadataGeneration", PatchMetadata, false),
                 ("idleRuntimeTimeoutMs", IdleTimeout, false),
-                ("autoArchiveAfterMerge", Boolean, false),
                 ("enableTerminalAgentHooks", Boolean, false),
                 ("appendSystemPrompt", Text, false),
                 ("terminalProfiles", Array(&TerminalProfile), false),
@@ -424,15 +425,111 @@ fn shape(kind: Kind, value: &Value) -> Option<(Unknown, &'static [Field])> {
     })
 }
 
+/// What `recover_persisted` has left out so far, and where its visit is.
+#[derive(Default)]
+struct Recovery {
+    path: Vec<String>,
+    ignored: Vec<String>,
+    /// A setting that fails closed could not be used: the error reaches the caller instead
+    /// of leaving out the section that holds the setting.
+    failed_closed: bool,
+}
+
+impl Recovery {
+    fn ignore(&mut self, key: &str, reason: impl std::fmt::Display) {
+        let path = self
+            .path
+            .iter()
+            .map(String::as_str)
+            .chain([key])
+            .collect::<Vec<_>>()
+            .join(".");
+        self.ignored.push(format!("{path}: {reason}"));
+    }
+}
+
+/// Objects whose optional settings each stand alone, so that one can be left out. Any other
+/// object is one item (a profile, a provider, a model) and is used whole or not at all.
+fn standalone_settings(kind: Kind) -> bool {
+    use Kind::*;
+    matches!(
+        kind,
+        Persisted
+            | Daemon
+            | Git
+            | App
+            | Worktrees
+            | ServicePorts
+            | Agents
+            | Metadata
+            | Skills
+            | Log
+            | ConsoleLog
+            | FileLog
+            | Rotate
+    )
+}
+
+/// Lists whose items stand alone, so that one can be dropped. An item of any other list
+/// (a command line, a tool restriction) changes what the rest of the list means.
+fn standalone_items(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::TerminalProfile | Kind::AgentProfile | Kind::GenerationProvider
+    )
+}
+
+/// Settings that decide who can reach the daemon or which code it loads. A stored value
+/// that cannot be used there is never replaced by a default.
+fn fail_closed(kind: Kind, field: &str) -> bool {
+    match kind {
+        Kind::Persisted => matches!(
+            field,
+            "version" | "pluginRegistries" | "pluginsEnabled" | "plugins"
+        ),
+        Kind::Daemon => matches!(
+            field,
+            "listen"
+                | "hostnames"
+                | "trustedProxies"
+                | "mcp"
+                | "web"
+                | "cors"
+                | "relay"
+                | "serviceProxy"
+                | "auth"
+        ),
+        _ => false,
+    }
+}
+
 // Normalize owned JSON without cloning secrets or conflating absent, null, and false values.
-fn visit(value: &mut Value, kind: Kind) -> Result<()> {
+// With `recovery`, what cannot be used is left out and recorded instead of failing the visit.
+fn visit(value: &mut Value, kind: Kind, mut recovery: Option<&mut Recovery>) -> Result<()> {
     if let Some((unknown, fields)) = shape(kind, value) {
-        let object = value.as_object_mut().context("Expected object")?;
+        if !standalone_settings(kind) {
+            recovery = None;
+        }
+        let Some(object) = value.as_object_mut() else {
+            // The settings in it that fail closed cannot be read either.
+            if let Some(recovery) = recovery
+                && fields.iter().any(|(name, _, _)| fail_closed(kind, name))
+            {
+                recovery.failed_closed = true;
+            }
+            bail!("Expected object");
+        };
         if matches!(unknown, Unknown::Strict) {
-            for key in object.keys() {
-                if !fields.iter().any(|(name, _, _)| key == name) {
-                    bail!("Unrecognized key: {key}");
+            let known = |key: &String| fields.iter().any(|(name, _, _)| key == name);
+            if let Some(recovery) = recovery.as_deref_mut() {
+                let extra: Vec<String> = object.keys().filter(|key| !known(key)).cloned().collect();
+                for key in extra {
+                    // The stored order of the settings that stay is what a later save writes.
+                    object.shift_remove(&key);
+                    recovery.ignore(&key, "Unrecognized key");
                 }
+            } else if let Some(key) = object.keys().find(|key| !known(key)) {
+                bail!("Unrecognized key: {key}");
             }
         }
         for (name, _, required) in fields {
@@ -443,9 +540,33 @@ fn visit(value: &mut Value, kind: Kind) -> Result<()> {
         if matches!(unknown, Unknown::Strip) {
             object.retain(|key, _| fields.iter().any(|(name, _, _)| key == name));
         }
-        for (name, child_kind, _) in fields {
-            if let Some(child) = object.get_mut(*name) {
-                visit(child, *child_kind).with_context(|| (*name).to_owned())?;
+        for (name, child_kind, required) in fields {
+            let Some(child) = object.get_mut(*name) else {
+                continue;
+            };
+            match recovery.as_deref_mut() {
+                Some(recovery) if !*required && !fail_closed(kind, name) => {
+                    recovery.path.push((*name).to_owned());
+                    let visited = visit(child, *child_kind, Some(&mut *recovery));
+                    recovery.path.pop();
+                    match visited {
+                        Ok(()) => {}
+                        Err(error) if recovery.failed_closed => {
+                            return Err(error.context((*name).to_owned()));
+                        }
+                        Err(error) => {
+                            recovery.ignore(name, format!("{error:#}"));
+                            object.shift_remove(*name);
+                        }
+                    }
+                }
+                tolerant => {
+                    let visited = visit(child, *child_kind, None);
+                    if let (Some(recovery), Err(_)) = (tolerant, &visited) {
+                        recovery.failed_closed = true;
+                    }
+                    visited.with_context(|| (*name).to_owned())?;
+                }
             }
         }
         // Zod 4 applies defaults inside optional fields, including
@@ -470,8 +591,50 @@ fn visit(value: &mut Value, kind: Kind) -> Result<()> {
             if matches!(kind, NonemptyArray(_)) && array.is_empty() {
                 bail!("Array must contain at least 1 element(s)");
             }
-            for (index, child) in array.iter_mut().enumerate() {
-                visit(child, *child_kind).with_context(|| index.to_string())?;
+            match recovery {
+                Some(recovery) if standalone_items(*child_kind) => {
+                    // Positions as stored, so that a report names the item in the file.
+                    let mut stored = 0;
+                    array.retain_mut(|child| {
+                        let visited = visit(child, *child_kind, None);
+                        if let Err(error) = &visited {
+                            recovery.ignore(&stored.to_string(), format!("{error:#}"));
+                        }
+                        stored += 1;
+                        visited.is_ok()
+                    });
+                }
+                _ => {
+                    for (index, child) in array.iter_mut().enumerate() {
+                        visit(child, *child_kind, None).with_context(|| index.to_string())?;
+                    }
+                }
+            }
+        }
+        ProviderMap if recovery.is_some() => {
+            let recovery = recovery.expect("checked by the guard");
+            let object = value.as_object_mut().context("Expected object")?;
+            let ids: Vec<String> = object.keys().cloned().collect();
+            for id in ids {
+                let checked = if valid_id(&id) {
+                    let entry = object.get_mut(&id).expect("listed key");
+                    visit(entry, Provider, None).and_then(|()| refine_provider(&id, entry))
+                } else {
+                    Err(anyhow!(
+                        "Provider ID \"{id}\" must match /^[a-z][a-z0-9-]*$/."
+                    ))
+                };
+                let Err(error) = checked else {
+                    continue;
+                };
+                recovery.ignore(&id, format!("{error:#}"));
+                // Settings that cannot be used turn their provider off: its defaults could
+                // launch another command or drop a tool restriction the entry asked for.
+                if valid_id(&id) {
+                    object.insert(id, json!({"enabled": false}));
+                } else {
+                    object.shift_remove(&id);
+                }
             }
         }
         Record(_) | ProviderMap | Plugins => {
@@ -492,7 +655,7 @@ fn visit(value: &mut Value, kind: Kind) -> Result<()> {
                 }
             }
             for (key, child) in object.iter_mut() {
-                visit(child, child_kind).with_context(|| key.clone())?;
+                visit(child, child_kind, None).with_context(|| key.clone())?;
             }
             if matches!(kind, ProviderMap) {
                 refine_providers(object)?;
@@ -623,27 +786,31 @@ fn validate_port_range(text: &str) -> Result<()> {
 
 const BUILTINS: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
 fn refine_providers(providers: &Map<String, Value>) -> Result<()> {
-    for (id, value) in providers {
-        let extends = value
-            .get("extends")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        if let Some(extends) = extends {
-            if !BUILTINS.contains(&id.as_str())
-                && value
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .is_empty()
-            {
-                bail!("Custom provider \"{id}\" must declare label.");
-            }
-            if !BUILTINS.contains(&extends) && extends != "acp" {
-                bail!("Provider \"{id}\" extends unknown provider \"{extends}\".");
-            }
-            if extends == "acp" && value.get("command").is_none() {
-                bail!("Provider \"{id}\" extending \"acp\" must declare command.");
-            }
+    providers
+        .iter()
+        .try_for_each(|(id, value)| refine_provider(id, value))
+}
+
+fn refine_provider(id: &str, value: &Value) -> Result<()> {
+    let extends = value
+        .get("extends")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(extends) = extends {
+        if !BUILTINS.contains(&id)
+            && value
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            bail!("Custom provider \"{id}\" must declare label.");
+        }
+        if !BUILTINS.contains(&extends) && extends != "acp" {
+            bail!("Provider \"{id}\" extends unknown provider \"{extends}\".");
+        }
+        if extends == "acp" && value.get("command").is_none() {
+            bail!("Provider \"{id}\" extending \"acp\" must declare command.");
         }
     }
     Ok(())
@@ -755,6 +922,122 @@ mod tests {
         );
     }
 
+    /// One stored setting this build does not know or cannot accept does not stop the daemon:
+    /// it is left out and named, a profile is dropped from its list, and a provider is turned
+    /// off rather than run with defaults its entry replaced.
+    #[test]
+    fn recovery_leaves_out_what_cannot_be_used_and_names_it() {
+        let hash = format!("$2b$12${}", "a".repeat(53));
+        let stored = json!({
+            "version": 1,
+            "daemon": {
+                "listen": "127.0.0.1:6767",
+                "auth": {"password": hash},
+                "tray": "yes",
+                "git": {"burst": 2, "maxProcessesPerSecond": 0, "maxProcessConcurrency": 4},
+                "appendSystemPrompt": "keep",
+                "terminalProfiles": [
+                    {"id": "a", "name": "A", "command": "fish"},
+                    {"id": "b", "name": "B", "command": "zsh", "args": [1]},
+                    {"id": "c", "name": "C"}
+                ],
+                "relay": {"enabled": false}
+            },
+            "worktrees": {"servicePorts": {"range": "9-1"}},
+            "agents": {
+                "providers": {
+                    "claude": {"enabled": false},
+                    "codex": {"command": []},
+                    "wrapped": {"extends": "claude", "label": "Wrapped", "command": ["wrap", 7]},
+                    "Bad_Id": {"enabled": true}
+                },
+                "idleRuntimeTimeoutMs": -1,
+                "metadataGeneration": {"providers": [{"provider": "claude"}, {"model": "m"}]},
+                "skills": {"selection": {"mode": "some"}}
+            },
+            "log": {"level": "verbose", "file": {"level": "debug", "path": "daemon.log"}}
+        });
+        let (value, ignored) = recover_persisted(stored).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "version": 1,
+                "daemon": {
+                    "listen": "127.0.0.1:6767",
+                    "auth": {"password": hash},
+                    "git": {"maxProcessConcurrency": 4},
+                    "appendSystemPrompt": "keep",
+                    "terminalProfiles": [{"id": "a", "name": "A", "command": "fish"}],
+                    "relay": {"enabled": false}
+                },
+                "worktrees": {},
+                "agents": {
+                    "providers": {
+                        "claude": {"enabled": false},
+                        "codex": {"enabled": false},
+                        "wrapped": {"enabled": false}
+                    },
+                    "metadataGeneration": {"providers": [{"provider": "claude"}]},
+                    "skills": {}
+                },
+                "log": {"file": {"path": "daemon.log"}}
+            })
+        );
+        assert_eq!(normalize_persisted(value.clone()).unwrap(), value);
+        assert_eq!(
+            ignored,
+            [
+                "daemon.tray: Expected boolean",
+                "daemon.git.burst: Unrecognized key",
+                "daemon.git.maxProcessesPerSecond: Number must be greater than 0",
+                "daemon.terminalProfiles.1: args: 0: Expected string",
+                "daemon.terminalProfiles.2: command: Required",
+                "worktrees.servicePorts.range: Expected an inclusive TCP port range from 1-65535",
+                "worktrees.servicePorts: Expected range or portScript",
+                "agents.providers.codex: command: Array must contain at least 1 element(s)",
+                "agents.providers.wrapped: command: 1: Expected string",
+                "agents.providers.Bad_Id: Provider ID \"Bad_Id\" must match /^[a-z][a-z0-9-]*$/.",
+                "agents.idleRuntimeTimeoutMs: Number must be greater than or equal to 0",
+                "agents.metadataGeneration.providers.1: provider: Required",
+                "agents.skills.selection: mode: Expected one of all",
+                "log.level: Expected one of trace, debug, info, warn, error, fatal",
+                "log.file.level: Unrecognized key",
+            ]
+        );
+        // A configuration that is usable in full is returned as it is, with nothing named.
+        assert_eq!(recover_persisted(defaults()).unwrap(), (defaults(), vec![]));
+    }
+
+    /// Who can reach the daemon and which code it loads are never guessed from a default.
+    #[test]
+    fn recovery_fails_closed_on_access_and_plugin_settings() {
+        for stored in [
+            json!([]),
+            json!({"daemon": null}),
+            json!({"version": 2}),
+            json!({"daemon": {"listen": 6767}}),
+            json!({"daemon": {"hostnames": "all"}}),
+            json!({"daemon": {"trustedProxies": "loopback"}}),
+            json!({"daemon": {"auth": {"password": "not-a-hash"}}}),
+            json!({"daemon": {"relay": {"requireProtectedSecurty": true}}}),
+            json!({"daemon": {"mcp": {"enabled": "no"}}}),
+            json!({"daemon": {"web": {"enabled": 0}}}),
+            json!({"daemon": {"cors": {"allowedOrigins": "*"}}}),
+            json!({"daemon": {"serviceProxy": {"publicBaseUrl": "relative/path"}}}),
+            json!({"pluginsEnabled": "no"}),
+            json!({"plugins": {"good-id": {"source": "directory", "path": ""}}}),
+            json!({"pluginRegistries": {"main": {}}}),
+        ] {
+            assert!(recover_persisted(stored.clone()).is_err(), "{stored}");
+        }
+        // The section that holds such a setting is not left out to get past it.
+        let error = recover_persisted(json!({"daemon": {"tray": 1, "listen": 6767}})).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Invalid persisted config: daemon: listen: Expected string"
+        );
+    }
+
     #[test]
     fn plugin_auth_and_nested_provider_constraints() {
         let hash = format!("$2b$12${}", "a".repeat(53));
@@ -784,7 +1067,7 @@ mod tests {
         );
         assert!(normalize_persisted(json!({"plugins": {"good-id": {"source": "directory", "path": "/tmp", "unknown": true}}})).is_err());
         let provider = normalize_provider(json!({
-            "env": {"TOKEN": "secret"}, "params": {"nullable": null, "disabled": false},
+            "env": {"TOKEN": "secret"}, "options": {"nullable": null, "disabled": false},
             "models": [{"id": "m", "label": "Model", "extra": true,
                 "thinkingOptions": [{"id": "", "label": "", "isDefault": false, "extra": true}]}]
         }))
@@ -792,7 +1075,7 @@ mod tests {
         assert_eq!(
             provider,
             json!({
-                "env": {"TOKEN": "secret"}, "params": {"nullable": null, "disabled": false},
+                "env": {"TOKEN": "secret"}, "options": {"nullable": null, "disabled": false},
                 "models": [{"id": "m", "label": "Model",
                     "thinkingOptions": [{"id": "", "label": "", "isDefault": false}]}]
             })

@@ -133,11 +133,16 @@ impl PluginService {
             app.config.environment(),
         ));
         drop(app);
-        managed.initialize().await?;
-        managed.configure_registry(&config)?;
-        self.managed
-            .set(managed)
-            .map_err(|_| anyhow!("Plugin service is already initialized"))?;
+        match managed.initialize().await {
+            Ok(()) => {
+                self.managed
+                    .set(managed)
+                    .map_err(|_| anyhow!("Plugin service is already initialized"))?;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Managed plugin sources are unavailable");
+            }
+        }
         self.apply_config(&config, &json!({})).await
     }
     pub async fn apply_config(&self, next: &Value, _previous: &Value) -> Result<()> {
@@ -454,17 +459,12 @@ impl PluginService {
         scope: Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let output = self
-            .usage_worker(source_id)?
+        self.usage_worker(source_id)?
             .request(
                 json!({"type":"usage.discover","sourceId":source_id,"scope":scope}),
                 cancel,
             )
-            .await?;
-        if !output.is_array() {
-            bail!("Invalid usage discovery from {source_id}");
-        }
-        Ok(output)
+            .await
     }
     pub async fn fetch_usage(
         &self,
@@ -592,7 +592,7 @@ impl PluginService {
     fn managed(&self) -> Result<&Arc<ManagedSources>> {
         self.managed
             .get()
-            .context("Plugin service is not initialized")
+            .context("Managed plugin sources are unavailable")
     }
     async fn item(&self, id: &str) -> Result<Value> {
         self.list_plugins()

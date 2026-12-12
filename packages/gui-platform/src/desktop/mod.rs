@@ -40,7 +40,7 @@ use settings::DesktopSettings;
 use std::{
     collections::VecDeque,
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -156,24 +156,20 @@ pub(crate) struct DesktopShared {
 }
 
 impl DesktopShared {
-    pub fn new(config: &PlatformConfig) -> anyhow::Result<Self> {
-        let support = crate::paths::app_paths().support_dir.clone();
-        // Startup-only reads of a few small files (window geometry); everything
-        // else loads on workers.
-        std::fs::create_dir_all(&support)?;
+    pub fn new(app_version: String, support: &Path) -> Self {
         let log_path = support.join("desktop-main.log");
-        Ok(Self {
+        Self {
             settings: OnceCell::new(),
             daemon_start: tokio::sync::Mutex::new(()),
             daemon_runtime: OnceCell::new(),
             daemon_status: Mutex::new(Value::Null),
-            updater: updater::Updater::new(config.app_version.clone()),
+            updater: updater::Updater::new(app_version.clone()),
             app_updates: Default::default(),
             app_update_bridge_stop: Notify::new(),
             daemon_start_unblocked: AtomicBool::new(
                 std::env::var_os("PASEO_UPDATE_OPERATION_DIRECTORY").is_none(),
             ),
-            geometry: geometry::GeometryStore::load(),
+            geometry: geometry::GeometryStore::load(support),
             quit: Mutex::new(QuitState::default()),
             routes: Mutex::new(Routes::default()),
             notifications: tokio::sync::Mutex::new(VecDeque::new()),
@@ -181,8 +177,8 @@ impl DesktopShared {
             dormant: AtomicBool::new(false),
             log: Mutex::new(None),
             log_path,
-            app_version: config.app_version.clone(),
-        })
+            app_version,
+        }
     }
 
     pub async fn settings(&self) -> Result<Arc<DesktopSettings>, PlatformError> {
@@ -319,6 +315,10 @@ impl DesktopShared {
 }
 
 pub(crate) fn start(shared: &Arc<Shared>, config: &PlatformConfig) {
+    let support = &crate::paths::app_paths().support_dir;
+    if let Err(error) = std::fs::create_dir_all(support) {
+        shared.desktop.report(&format!("{}: {error}", support.display()));
+    }
     os::start_lifecycle(shared);
     if let Err(error) = os::init_notifications(shared) {
         shared.desktop.report(&error.message);
@@ -832,6 +832,22 @@ pub(crate) fn notification_clicked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_routes_remain_available_when_the_support_directory_is_blocked() {
+        let blocker = tempfile::NamedTempFile::new().unwrap();
+        let support = blocker.path().join("support");
+        let desktop = DesktopShared::new("1.0.0".into(), &support);
+        desktop.route(PlatformEvent::Route(PlatformRoute::Project {
+            path: "/project".into(),
+            server_id: None,
+        }));
+        assert!(desktop.geometry.get("main").is_none());
+        assert!(matches!(
+            desktop.routes.lock().unwrap().pending.front(),
+            Some(PlatformEvent::Route(PlatformRoute::Project { path, .. })) if path == "/project"
+        ));
+    }
 
     #[test]
     fn remote_update_handoff_respects_existing_close_decisions() {

@@ -96,26 +96,12 @@ impl MuseProvider {
             .filter(|s| s.matches_env(&env))
             .collect();
         if !sessions.is_empty() {
-            let mut newest: Option<Value> = None;
-            let observations = futures_util::future::try_join_all(
-                sessions.iter().map(|session| session.read_usage()),
-            )
-            .await?;
-            for mut response in observations {
-                if let Some(usage) = response
-                    .as_object_mut()
-                    .and_then(|object| object.remove("usage"))
-                    && newest.as_ref().is_none_or(|old| {
-                        usage["observedAtMs"].as_f64().unwrap_or(0.)
-                            > old["observedAtMs"].as_f64().unwrap_or(0.)
-                    })
-                {
-                    newest = Some(usage);
-                }
-            }
-            return Ok(newest
-                .map(|usage| json!({"usage":usage}))
-                .unwrap_or_else(|| json!({})));
+            let observations = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Muse usage request cancelled"),
+                results = futures_util::future::join_all(sessions.iter().map(|session| session.read_usage())) => results,
+            };
+            return newest_usage(observations);
         }
         let (host, _notifications) =
             Connection::spawn(&self.spec, env, None, &json!({}), cancel).await?;
@@ -452,6 +438,35 @@ pub fn usage_account_key(env: &BTreeMap<String, String>) -> String {
     hex::encode(Sha256::digest(normalized.to_string_lossy().as_bytes()))
 }
 
+fn newest_usage(observations: impl IntoIterator<Item = Result<Value>>) -> Result<Value> {
+    let mut newest: Option<Value> = None;
+    let mut failure = None;
+    for observation in observations {
+        let mut response = match observation {
+            Ok(response) => response,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
+        };
+        if let Some(usage) = response
+            .as_object_mut()
+            .and_then(|object| object.remove("usage"))
+            && newest.as_ref().is_none_or(|old| {
+                usage["observedAtMs"].as_f64().unwrap_or(0.)
+                    > old["observedAtMs"].as_f64().unwrap_or(0.)
+            })
+        {
+            newest = Some(usage);
+        }
+    }
+    match (newest, failure) {
+        (Some(usage), _) => Ok(json!({"usage":usage})),
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(json!({})),
+    }
+}
+
 fn validate_usage(response: Value) -> Result<Value> {
     if !response.is_object() {
         bail!("Invalid Muse usage response");
@@ -479,6 +494,22 @@ fn validate_usage(response: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_muse_session_keeps_newest_usage_from_healthy_sessions() {
+        let sample = |observed_at| json!({"usage":{"observedAtMs":observed_at,"tier":"Pro",
+            "window":{"resetsAtMs":100,"usedPercent":23,"windowDurationMins":60},
+            "weekly":{"resetsAtMs":200,"usedPercent":42}}});
+        let usage = newest_usage([
+            validate_usage(sample(8)),
+            Err(anyhow!("closed")),
+            validate_usage(sample(12)),
+            validate_usage(sample(10)),
+        ])
+        .unwrap();
+        assert_eq!(usage, sample(12));
+        assert!(newest_usage([Ok(json!({})), Err(anyhow!("closed"))]).is_err());
+    }
 
     fn provider() -> MuseProvider {
         MuseProvider::new(ProviderSpec {

@@ -105,9 +105,23 @@ struct Credential {
     provider: String,
     #[serde(rename = "type")]
     kind: String,
-    id: Option<u64>,
+    id: Option<i64>,
+    usage_auth_rejected: Option<u16>,
     #[serde(flatten)]
     identity: Identity,
+}
+
+impl Credential {
+    fn auth_rejection(&self) -> Option<u16> {
+        self.usage_auth_rejected
+            .filter(|status| matches!(*status, 401 | 403))
+    }
+
+    fn label(&self) -> Option<String> {
+        self.identity
+            .label()
+            .or_else(|| (self.kind == "api_key").then(|| "API key".into()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,7 +146,8 @@ struct Report {
 struct Metadata {
     #[serde(flatten)]
     identity: Identity,
-    credential_id: Option<u64>,
+    // In a broker-backed store OMP negates IDs for logins that stay local.
+    credential_id: Option<i64>,
     subscription_plan: Option<String>,
     plan_type: Option<String>,
 }
@@ -292,7 +307,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
     let mut stored = HashSet::new();
     let mut inventory_counts = HashMap::<&str, usize>::new();
     let mut stored_anonymous = HashMap::<&str, usize>::new();
-    let mut report_ids = HashMap::<String, HashSet<u64>>::new();
+    let mut report_ids = HashMap::<String, HashSet<i64>>::new();
     let mut measured_providers = HashSet::new();
     if let Some(accounts) = accounts.as_ref() {
         for account in &accounts.accounts {
@@ -306,7 +321,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
     }
     let mut add = |provider: &str,
                    identity: Option<String>,
-                   id: Option<u64>,
+                   id: Option<i64>,
                    label: Option<String>,
                    report: Value| {
         let (key, label) = if let Some(identity) = identity {
@@ -359,6 +374,22 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 "The provider rejected this login under its organization's policy, so OMP does not use it.{until}"
             )),
         );
+    }
+    // OMP can retain the last good quota after an authorization failure.
+    // For a matching identity, show the failure instead of that stale quota.
+    for credential in &usage.accounts_without_usage {
+        if let Some(status) = credential.auth_rejection()
+            && native_provider(&credential.provider)
+        {
+            measured_providers.insert(credential.provider.clone());
+            add(
+                &credential.provider,
+                credential.identity.key(&credential.provider),
+                credential.id,
+                credential.label(),
+                unavailable(json!({"kind":"rejected","status":status})),
+            );
+        }
     }
     let mut candidates = HashMap::<String, usize>::new();
     for report in &usage.reports {
@@ -424,7 +455,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
     ] {
         for credential in credentials
             .into_iter()
-            .filter(|row| native_provider(&row.provider))
+            .filter(|row| native_provider(&row.provider) && row.auth_rejection().is_none())
         {
             if credential.id.is_some_and(|id| {
                 report_ids
@@ -434,15 +465,11 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 continue;
             }
             measured_providers.insert(credential.provider.clone());
-            let label = credential
-                .identity
-                .label()
-                .or_else(|| (credential.kind == "api_key").then(|| "API key".into()));
             add(
                 &credential.provider,
                 credential.identity.key(&credential.provider),
                 credential.id,
-                label,
+                credential.label(),
                 no_quota(detail),
             );
         }
@@ -450,14 +477,6 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
     if let Some(accounts) = accounts {
         // The unscoped usage command deliberately omits providers without a
         // usage endpoint. Supplement it with the separate token-free OAuth list.
-        let mut anonymous_counts = HashMap::new();
-        for account in &accounts.accounts {
-            if account.identity_key.as_deref().and_then(nonempty).is_none() {
-                *anonymous_counts
-                    .entry(account.provider.clone())
-                    .or_insert(0) += 1;
-            }
-        }
         let mut seen = HashMap::<String, usize>::new();
         for account in accounts
             .accounts
@@ -479,11 +498,9 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 let key = identity_hash(&account.provider, &identity.to_lowercase());
                 (key, label_base, org)
             } else {
-                // Inventory has neither an ID nor an identity key to match
-                // this row to a report or derive a stable ordinal.
-                if measured_providers.contains(&account.provider)
-                    || anonymous_counts[&account.provider] != 1
-                {
+                // Do not double-count anonymous accounts when they might already
+                // have a row. If only inventory knows about them, list them all.
+                if measured_providers.contains(&account.provider) {
                     continue;
                 }
                 (

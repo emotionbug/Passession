@@ -447,32 +447,38 @@ fn nav_card(
         let mut toggled = rows.clone();
         toggled[i]["visible"] = Value::Bool(!visible);
         let toggle = persist(toggled, stored.clone());
-        let controls = Ctl::Row(
-            vec![
-                Ctl::IconButton {
-                    key: format!("pref.{pref_key}.{id}.up"),
-                    icon: Icon::ArrowUp,
-                    act: up,
-                    destructive: false,
-                    size: 32.0,
-                    tip: None,
-                },
-                Ctl::IconButton {
-                    key: format!("pref.{pref_key}.{id}.down"),
-                    icon: Icon::ArrowDown,
-                    act: down,
-                    destructive: false,
-                    size: 32.0,
-                    tip: None,
-                },
-                switch(
-                    format!("pref.{pref_key}.{id}.visible"),
-                    visible,
-                    Some(toggle),
-                ),
-            ],
-            8.0,
+        let shown = switch(
+            format!("pref.{pref_key}.{id}.visible"),
+            visible,
+            Some(toggle),
         );
+        // A list of one item has no order to change.
+        let controls = if rows.len() == 1 {
+            shown
+        } else {
+            Ctl::Row(
+                vec![
+                    Ctl::IconButton {
+                        key: format!("pref.{pref_key}.{id}.up"),
+                        icon: Icon::ArrowUp,
+                        act: up,
+                        destructive: false,
+                        size: 32.0,
+                        tip: None,
+                    },
+                    Ctl::IconButton {
+                        key: format!("pref.{pref_key}.{id}.down"),
+                        icon: Icon::ArrowDown,
+                        act: down,
+                        destructive: false,
+                        size: 32.0,
+                        tip: None,
+                    },
+                    shown,
+                ],
+                8.0,
+            )
+        };
         ui.row(
             row(nav_label(&id))
                 .one_line()

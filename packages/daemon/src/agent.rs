@@ -308,7 +308,9 @@ impl AgentManager {
             .await;
         self.restore_persisted_state().await?;
         crate::daemon_admin::update_operation::initialize_admission(&self.app()?).await?;
-        self.notifications.initialize().await?;
+        if let Err(error) = self.notifications.initialize().await {
+            tracing::warn!(%error, "Failed to restore finish subscriptions");
+        }
         self.configure_idle_runtime_timeout(
             self.app()?.config.snapshot()["idleRuntimeTimeoutMs"]
                 .as_u64()
@@ -339,16 +341,15 @@ impl AgentManager {
             }
         }
         let storage = self.storage()?;
-        let writes = futures_util::stream::iter(
-            changed
-                .into_iter()
-                .map(|record| async move { storage.upsert(record).await }),
-        )
-        .buffered(8);
+        let writes = futures_util::stream::iter(changed.into_iter().map(|record| async move {
+            let id = record["id"].as_str().unwrap().to_owned();
+            if let Err(error) = storage.upsert(record).await {
+                tracing::warn!(agent_id = id, %error, "Failed to recover agent record");
+            }
+        }))
+        .buffer_unordered(8);
         tokio::pin!(writes);
-        while let Some(result) = writes.next().await {
-            result?;
-        }
+        while writes.next().await.is_some() {}
         Ok(())
     }
     pub async fn handle(
@@ -1389,6 +1390,62 @@ mod tests {
             reopened.list().await.unwrap(),
             manager.storage().unwrap().list().await.unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn corrupt_finish_subscription_store_does_not_prevent_agent_startup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .await?;
+        app.transport.prepare().await?;
+        let path = app.home.join("finish-subscriptions.json");
+        tokio::fs::write(&path, b"not json").await?;
+        app.agents.initialize().await?;
+
+        let store = app.agents.storage()?;
+        store.upsert(json!({
+            "id":"healthy","provider":"mock","cwd":root.path(),"lastStatus":"closed",
+            "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+        })).await?;
+        assert_eq!(app.agents.list_snapshots().await?[0]["id"], "healthy");
+        assert_eq!(tokio::fs::read(path).await?, b"not json");
+        app.agents.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_other_agents_when_one_record_cannot_be_written() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let app = AppState::new(home.clone(), root.path().into(), std::env::current_exe()?);
+        let store = app
+            .agents
+            .storage
+            .get_or_init(|| async { AgentStorage::new(home.clone()) })
+            .await;
+        for (id, cwd) in [("blocked", "/blocked"), ("healthy", "/healthy")] {
+            store.upsert(json!({
+                "id":id,"provider":"mock","cwd":cwd,"lastStatus":"running",
+                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+            })).await?;
+        }
+        let path = home.join("agents/blocked/blocked.json");
+        tokio::fs::rename(&path, path.with_extension("backup")).await?;
+        tokio::fs::create_dir(&path).await?;
+
+        app.agents.restore_persisted_state().await?;
+        let reopened = AgentStorage::new(home);
+        let healthy = reopened.get("healthy").await?.unwrap();
+        assert_eq!(healthy["lastStatus"], "closed");
+        assert_eq!(healthy["lastTurnOutcome"], "turn_canceled");
+        assert_eq!(store.get("blocked").await?.unwrap()["lastStatus"], "running");
+        Ok(())
     }
 
     #[tokio::test]

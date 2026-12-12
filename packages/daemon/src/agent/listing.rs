@@ -231,6 +231,15 @@ impl AgentManager {
         })
         .await?
     }
+    pub(super) async fn last_assistant_preview(&self, id: &str) -> Option<String> {
+        match self.last_assistant_message(id).await {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(agent_id = id, %error, "Could not read assistant preview for notification");
+                None
+            }
+        }
+    }
     pub async fn activity(&self, id: &str, options: &Value) -> Result<Vec<Value>> {
         crate::activity::curate(&self.timeline_items(id).await?, options)
     }
@@ -555,67 +564,55 @@ impl AgentManager {
             query["scanLimit"] = json!(500);
         }
         let mut pending = Vec::new();
-        for spec in app.providers.specs() {
-            if filter
-                .is_some_and(|filter| !filter.iter().any(|value| value.as_str() == Some(&spec.id)))
-            {
+        for provider in app.providers.entries() {
+            let id = provider.spec.id.as_str();
+            if filter.is_some_and(|filter| !filter.iter().any(|value| value.as_str() == Some(id))) {
                 continue;
             }
-            let provider = app.providers.get(&spec.id)?;
-            if provider.capabilities()["supportsSessionListing"] != true {
+            if provider.client.capabilities()["supportsSessionListing"] != true {
                 continue;
             }
             let query = query.clone();
-            let label = app
-                .providers
-                .definition(&spec.id)
-                .and_then(|definition| definition.get("label").cloned())
-                .unwrap_or(json!(spec.id));
-            let handle = tokio::spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_secs(90),
-                    provider.list_importable_sessions(query),
-                )
-                .await
+            let handle = tokio::spawn({
+                let client = provider.client.clone();
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(90),
+                        client.list_importable_sessions(query),
+                    )
+                    .await
+                }
             });
-            pending.push((spec.id, label, handle));
+            pending.push((provider, handle));
         }
-        let mut sessions = Vec::new();
-        let mut errors = Vec::new();
-        for (provider, label, handle) in pending {
-            let found = match handle.await {
-                Ok(Ok(Ok(found))) => found,
-                Ok(Ok(Err(error))) => {
-                    errors.push(json!({"provider":provider,"message":error.to_string()}));
-                    continue;
-                }
-                Ok(Err(_)) => {
-                    errors.push(json!({"provider":provider,"message":format!("Timed out listing importable sessions for provider '{provider}' after 90000ms")}));
-                    continue;
-                }
-                Err(error) => {
-                    errors.push(json!({"provider":provider,"message":error.to_string()}));
-                    continue;
-                }
-            };
-            for mut session in found {
-                if let Some(query) = &search {
-                    let cwd = text(&session, "cwd").unwrap_or("").replace('\\', "/");
-                    let basename = cwd.rsplit('/').find(|part| !part.is_empty()).unwrap_or("");
-                    if !["title", "firstPromptPreview", "lastPromptPreview"]
-                        .iter()
-                        .filter_map(|key| text(&session, key))
-                        .chain(std::iter::once(basename))
-                        .any(|value| value.to_lowercase().contains(query))
-                    {
-                        continue;
-                    }
-                }
-                session["provider"] = json!(provider);
-                session["providerId"] = json!(provider);
-                session["providerLabel"] = label.clone();
-                sessions.push(session);
+        let mut listing = SessionListings::default();
+        for (provider, handle) in pending {
+            let id = provider.spec.id.as_str();
+            let label = text(&provider.definition, "label").unwrap_or(id);
+            match handle.await {
+                Ok(Ok(Ok(found))) => listing.add(id, label, found),
+                Ok(Ok(Err(error))) => listing.error(id, error.to_string()),
+                Ok(Err(_)) => listing.error(
+                    id,
+                    format!("Timed out listing importable sessions for provider '{id}' after 90000ms"),
+                ),
+                Err(error) => listing.error(id, error.to_string()),
             }
+        }
+        let SessionListings {
+            mut sessions,
+            errors,
+        } = listing;
+        if let Some(query) = &search {
+            sessions.retain(|session| {
+                let cwd = session["cwd"].as_str().unwrap().replace('\\', "/");
+                let basename = cwd.rsplit('/').find(|part| !part.is_empty()).unwrap_or("");
+                ["title", "firstPromptPreview", "lastPromptPreview"]
+                    .iter()
+                    .filter_map(|key| text(session, key))
+                    .chain(std::iter::once(basename))
+                    .any(|value| value.to_lowercase().contains(query))
+            });
         }
         sessions
             .sort_by(|a, b| timestamp(&b["lastActivityAt"]).cmp(&timestamp(&a["lastActivityAt"])));
@@ -643,8 +640,8 @@ impl AgentManager {
                 continue;
             }
             if imported.contains(&(
-                required(&session, "provider")?.to_owned(),
-                required(&session, "providerHandleId")?.to_owned(),
+                session["provider"].as_str().unwrap().to_owned(),
+                session["providerHandleId"].as_str().unwrap().to_owned(),
             )) {
                 filtered += 1;
                 continue;
@@ -702,6 +699,40 @@ impl AgentManager {
         }).await
     }
 }
+#[derive(Default)]
+struct SessionListings {
+    sessions: Vec<Value>,
+    errors: Vec<Value>,
+}
+impl SessionListings {
+    fn error(&mut self, provider: &str, message: String) {
+        self.errors.push(json!({"provider":provider,"message":message}));
+    }
+
+    fn add(&mut self, provider: &str, label: &str, sessions: Vec<Value>) {
+        for (index, mut session) in sessions.into_iter().enumerate() {
+            let invalid = ["providerHandleId", "cwd", "lastActivityAt"]
+                .into_iter()
+                .find(|key| !session[*key].is_string())
+                .or_else(|| {
+                    ["title", "firstPromptPreview", "lastPromptPreview"]
+                        .into_iter()
+                        .find(|key| {
+                            !session.get(*key).is_some_and(|v| v.is_null() || v.is_string())
+                        })
+                });
+            if let Some(key) = invalid {
+                self.error(provider, format!("Invalid {key} in provider session row {}", index + 1));
+                continue;
+            }
+            session["provider"] = json!(provider);
+            session["providerId"] = json!(provider);
+            session["providerLabel"] = json!(label);
+            self.sessions.push(session);
+        }
+    }
+}
+
 async fn same_cwd(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -718,6 +749,20 @@ async fn same_cwd(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_provider_session_does_not_hide_valid_rows() {
+        let row = |handle| json!({
+            "providerHandleId":handle,"cwd":"/work","title":null,
+            "firstPromptPreview":null,"lastPromptPreview":"done","lastActivityAt":"2026-01-01T00:00:00Z"
+        });
+        let mut listing = SessionListings::default();
+        listing.add("first", "First", vec![row(Value::Null), row(json!("healthy"))]);
+        listing.add("second", "Second", vec![row(json!("other"))]);
+
+        assert_eq!(listing.sessions.iter().map(|row| row["providerHandleId"].as_str().unwrap()).collect::<Vec<_>>(), ["healthy", "other"]);
+        assert_eq!(listing.errors, [json!({"provider":"first","message":"Invalid providerHandleId in provider session row 1"})]);
+    }
 
     #[test]
     fn list_page_filters_projected_snapshots_and_keeps_stable_cutoff_ties() {

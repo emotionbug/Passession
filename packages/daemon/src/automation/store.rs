@@ -340,8 +340,15 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
         );
-        let mut refresh =
+        let refresh_all =
             self.external_changed.swap(false, Ordering::AcqRel) || (!watching && poll);
+        self.refresh_changed_paths(paths, refresh_all).await
+    }
+    pub(super) async fn refresh_changed_paths(
+        &self,
+        paths: HashSet<PathBuf>,
+        mut refresh: bool,
+    ) -> Result<()> {
         if !refresh {
             let index = self.index.lock().await;
             for path in paths {
@@ -349,8 +356,9 @@ impl Store {
                     Ok(metadata) => Some((metadata.modified().ok(), metadata.len())),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => {
-                        self.external_changed.store(true, Ordering::Release);
-                        return Err(error.into());
+                        tracing::warn!(%error, file=%path.display(), "Could not inspect changed schedule path");
+                        refresh = true;
+                        break;
                     }
                 };
                 if stamp.as_ref() != index.files.get(&path) {
@@ -385,18 +393,27 @@ impl Store {
                 Ok(metadata) if metadata.is_file() => metadata,
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    seen.insert(path.clone());
+                    reject_file(&mut index, &mut invalid, &path, &error);
+                    continue;
+                }
             };
-            seen.insert(path.clone());
             let stamp = (metadata.modified().ok(), metadata.len());
             if index.files.get(&path) == Some(&stamp) {
+                seen.insert(path);
                 continue;
             }
             let bytes = match tokio::fs::read(&path).await {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    seen.insert(path.clone());
+                    reject_file(&mut index, &mut invalid, &path, &error);
+                    continue;
+                }
             };
+            seen.insert(path.clone());
             let parsed = serde_json::from_slice::<Schedule>(&bytes)
                 .map_err(anyhow::Error::from)
                 .and_then(|schedule| {
@@ -407,19 +424,12 @@ impl Store {
                     );
                     Ok(schedule)
                 });
-            if let Some(id) = path.file_stem().and_then(|id| id.to_str()) {
-                index.remove(id);
-            }
             match parsed {
                 Ok(schedule) => {
                     index.insert(schedule);
                     invalid.remove(&path);
                 }
-                Err(error) => {
-                    if invalid.insert(path.clone()) {
-                        tracing::error!(file=%path.display(),%error,"Skipping invalid schedule file");
-                    }
-                }
+                Err(error) => reject_file(&mut index, &mut invalid, &path, &error),
             }
             index.files.insert(path, stamp);
         }
@@ -434,8 +444,8 @@ impl Store {
                 index.remove(id);
             }
             index.files.remove(&path);
-            invalid.remove(&path);
         }
+        invalid.retain(|path| seen.contains(path));
         Ok(())
     }
     pub async fn next_deadline(&self, running: &HashSet<String>) -> Option<DateTime<Utc>> {
@@ -526,6 +536,22 @@ impl Store {
         Ok(())
     }
 }
+fn reject_file(
+    index: &mut Index,
+    invalid: &mut HashSet<PathBuf>,
+    path: &Path,
+    error: &dyn std::fmt::Display,
+) {
+    // Don't execute the previously indexed schedule after an unreadable external edit.
+    if let Some(id) = path.file_stem().and_then(|id| id.to_str()) {
+        index.remove(id);
+    }
+    index.files.remove(path);
+    if invalid.insert(path.to_owned()) {
+        tracing::warn!(file=%path.display(),%error,"Skipping unreadable or invalid schedule file");
+    }
+}
+
 async fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {

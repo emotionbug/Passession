@@ -136,12 +136,7 @@ impl HubService {
             }
             state.record = record;
         }
-        // Pending credentials are already durable and enrollment is explicitly idempotent.
-        if let Err(error) = self.inner.enroll_pending().await
-            && error.downcast_ref::<remote::EnrollmentRejected>().is_none()
-        {
-            return Err(error);
-        }
+        // The worker resumes durable, idempotent enrollment without delaying the listener.
         let inner = self.inner.clone();
         *self.inner.worker.lock().await = Some(tokio::spawn(async move {
             if let Err(error) = inner.run().await {
@@ -523,7 +518,10 @@ impl Inner {
             };
             (pending.clone(), state.generation)
         };
-        let result = self.remote()?.enroll(&pending).await;
+        let result = tokio::select! {
+            _ = self.stop.cancelled() => return Ok(()),
+            result = self.remote()?.enroll(&pending) => result,
+        };
         let _transaction = self.transaction.lock().await;
         if self.state.lock().await.generation != generation {
             return Ok(());

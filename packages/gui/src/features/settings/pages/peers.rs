@@ -341,7 +341,6 @@ enum Method {
 enum Field {
     Link,
     Address,
-    Port,
     Metadata,
 }
 
@@ -434,40 +433,42 @@ fn direct_connection(address: &str, port: u16, password: &str, tls: bool) -> Str
     }
 }
 
-/// The typed host name or IP address, with the port when `host:port` was typed, or the
-/// problem with it.
-fn address_of(text: &str) -> Result<(&str, Option<u16>), &'static str> {
+/// The typed host name or IP address and its port, or the problem with it. The port is the
+/// daemon's default one unless `host:port` or `[ipv6]:port` was typed.
+fn address_of(text: &str) -> Result<(&str, u16), &'static str> {
     let address = text.trim();
     if address.is_empty() {
         return Err("addressRequired");
     }
-    // One colon outside brackets is `host:port`; more are an IPv6 address.
-    let (host, port) = match address.rsplit_once(':') {
-        Some((host, port)) if !address.starts_with('[') && !host.contains(':') => {
-            let port = port.parse::<u16>().ok().filter(|port| *port != 0);
-            (host, Some(port.ok_or("addressInvalid")?))
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or("addressInvalid")?;
+        match after.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if after.is_empty() => (host, None),
+            None => return Err("addressInvalid"),
         }
-        _ => (address, None),
+    } else {
+        // One colon is `host:port`; more are an IPv6 address.
+        match address.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, Some(port)),
+            _ => (address, None),
+        }
     };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let plain = bare
+    let port = match port {
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or("addressInvalid")?,
+        None => DEFAULT_PORT,
+    };
+    let plain = host
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'));
-    if !plain || bare.is_empty() {
+    if !plain || host.is_empty() {
         return Err("addressInvalid");
     }
     Ok((host, port))
-}
-
-fn port_of(text: &str) -> Result<u16, &'static str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(DEFAULT_PORT);
-    }
-    text.parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or("portInvalid")
 }
 
 /// The connection text for what was entered, or the field to fix and why.
@@ -475,7 +476,6 @@ fn connection_of(
     method: Method,
     link: &str,
     address: &str,
-    port: &str,
     password: &str,
     tls: bool,
 ) -> Result<String, (Field, &'static str)> {
@@ -489,18 +489,7 @@ fn connection_of(
             }
         }
         Method::Address => {
-            let (host, typed_port) =
-                address_of(address).map_err(|problem| (Field::Address, problem))?;
-            let port = match typed_port {
-                Some(typed) if port.trim().is_empty() => typed,
-                typed => {
-                    let port = port_of(port).map_err(|problem| (Field::Port, problem))?;
-                    if typed.is_some_and(|typed| typed != port) {
-                        return Err((Field::Port, "portConflict"));
-                    }
-                    port
-                }
-            };
+            let (host, port) = address_of(address).map_err(|problem| (Field::Address, problem))?;
             Ok(direct_connection(host, port, password, tls))
         }
     }
@@ -649,12 +638,7 @@ pub fn body(ui: &mut Ui, id: u64, p: &PeerSheet) {
                 );
             }
             Method::Address => {
-                let port_id = field_id(id, "port");
                 let password_id = field_id(id, "password");
-                let to_port = {
-                    let port_id = port_id.clone();
-                    handler(move |_, env| env.fields.focus(&port_id))
-                };
                 let to_password = {
                     let password_id = password_id.clone();
                     handler(move |_, env| env.fields.focus(&password_id))
@@ -662,25 +646,15 @@ pub fn body(ui: &mut Ui, id: u64, p: &PeerSheet) {
                 let address = FieldSpec::new(field_id(id, "address"), "")
                     .placeholder(pt("addressPlaceholder"))
                     .enabled(enabled)
-                    .on_submit(to_port);
-                ui.form_field(
-                    Some(&pt("address")),
-                    None,
-                    p.field_error(Field::Address),
-                    address,
-                    40.0,
-                );
-                ui.gap(16.0);
-                let port = FieldSpec::new(port_id, "")
-                    .placeholder(DEFAULT_PORT.to_string())
-                    .numeric()
-                    .enabled(enabled)
                     .on_submit(to_password);
                 ui.form_field(
-                    Some(&pt("port")),
-                    None,
-                    p.field_error(Field::Port),
-                    port,
+                    Some(&pt("address")),
+                    Some(&ta(
+                        "settingsNative.peers.addressHint",
+                        &[("port", &DEFAULT_PORT.to_string())],
+                    )),
+                    p.field_error(Field::Address),
+                    address,
                     40.0,
                 );
                 ui.gap(16.0);
@@ -833,11 +807,10 @@ fn save(s: &mut Settings, env: &mut Env, id: u64) {
     // The metadata field exists once "Advanced" was opened; metadata never shown is kept.
     let metadata_shown = env.fields.exists(&field_id(id, "metadata"));
     let text = |name: &str| env.fields.text(&field_id(id, name));
-    let (label, link, address, port, password, metadata_text) = (
+    let (label, link, address, password, metadata_text) = (
         text("label"),
         text("link"),
         text("address"),
-        text("port"),
         text("password"),
         text("metadata"),
     );
@@ -850,7 +823,7 @@ fn save(s: &mut Settings, env: &mut Env, id: u64) {
     p.submit_error = None;
     p.error = None;
     let connection = if p.replace {
-        match connection_of(p.method, &link, &address, &port, &password, p.tls) {
+        match connection_of(p.method, &link, &address, &password, p.tls) {
             Ok(connection) => Some(connection),
             Err((field, problem)) => {
                 p.error = Some((field, pt(problem)));
@@ -859,7 +832,6 @@ fn save(s: &mut Settings, env: &mut Env, id: u64) {
                     match field {
                         Field::Link => "link",
                         Field::Address => "address",
-                        Field::Port => "port",
                         Field::Metadata => "metadata",
                     },
                 ));
@@ -972,39 +944,41 @@ mod tests {
 
     #[test]
     fn entered_details_name_the_field_to_fix() {
-        let link = |text| connection_of(Method::Link, text, "", "", "", false);
+        let link = |text| connection_of(Method::Link, text, "", "", false);
         assert_eq!(link("  "), Err((Field::Link, "linkRequired")));
         assert_eq!(
             link(" https://app.example/#offer=abc "),
             Ok("https://app.example/#offer=abc".into())
         );
-        let address = |address, port| connection_of(Method::Address, "", address, port, "", false);
-        assert_eq!(address("", ""), Err((Field::Address, "addressRequired")));
-        for wrong in ["ws://host", "host/path", "two words", "host:0", "host:port"] {
+        let address = |address| connection_of(Method::Address, "", address, "", false);
+        assert_eq!(address(" "), Err((Field::Address, "addressRequired")));
+        for wrong in [
+            "ws://host",
+            "host/path",
+            "two words",
+            "host:0",
+            "host:65536",
+            "host:port",
+            "host:",
+            ":7000",
+            "[fd00::1",
+            "[fd00::1]7000",
+            "[fd00::1]:",
+            "[]:7000",
+        ] {
             assert_eq!(
-                address(wrong, ""),
+                address(wrong),
                 Err((Field::Address, "addressInvalid")),
                 "{wrong}"
             );
         }
-        for wrong in ["0", "65536", "port"] {
-            assert_eq!(
-                address("host", wrong),
-                Err((Field::Port, "portInvalid")),
-                "{wrong}"
-            );
-        }
-        // A blank port is the daemon's default one.
-        assert_eq!(address(" host ", " "), Ok("host:6767".into()));
-        assert_eq!(address("[fd00::1]", "7000"), Ok("[fd00::1]:7000".into()));
-        assert_eq!(address("fd00::1", ""), Ok("[fd00::1]:6767".into()));
-        // A pasted `host:port` is taken as typed unless the port field says otherwise.
-        assert_eq!(address("192.168.0.10:7000", ""), Ok("192.168.0.10:7000".into()));
-        assert_eq!(address("host:7000", "7000"), Ok("host:7000".into()));
-        assert_eq!(
-            address("host:7000", "7001"),
-            Err((Field::Port, "portConflict"))
-        );
+        // Without a port the daemon's default one is used.
+        assert_eq!(address(" host "), Ok("host:6767".into()));
+        assert_eq!(address("192.168.0.10:7000"), Ok("192.168.0.10:7000".into()));
+        // An IPv6 address needs brackets only to carry a port.
+        assert_eq!(address("fd00::1"), Ok("[fd00::1]:6767".into()));
+        assert_eq!(address("[fd00::1]"), Ok("[fd00::1]:6767".into()));
+        assert_eq!(address("[fd00::1]:7000"), Ok("[fd00::1]:7000".into()));
     }
 
     #[test]

@@ -22,7 +22,7 @@ fn main() {
         .is_none_or(|arg| arg != "__worker")
     {
         let log = serde_json::json!({
-            "level":std::env::var("PASEO_LOG_LEVEL").or_else(|_|std::env::var("PASEO_LOG")).unwrap_or_else(|_|"warn".into()),
+            "level":std::env::var("PASEO_LOG_LEVEL").unwrap_or_else(|_|"warn".into()),
             "format":std::env::var("PASEO_LOG_FORMAT").unwrap_or_else(|_|"json".into())
         });
         if let Err(error) = paseo_daemon::logging::initialize(&log) {

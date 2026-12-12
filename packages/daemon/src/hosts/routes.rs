@@ -106,8 +106,11 @@ impl HostsService {
                 )
             })?;
         if let Err(error) = route.send(HostFrame::Binary(bytes.slice(offset..))).await {
-            route.stop("resource_limit", "Host input buffer limit reached");
-            return Err(error);
+            let failure = error.downcast_ref::<HostError>();
+            route.stop(
+                failure.map(|e| e.code.as_str()).unwrap_or("host_offline"),
+                failure.map(|e| e.message.as_str()).unwrap_or("Host transport closed"),
+            );
         }
         Ok(true)
     }
@@ -787,6 +790,41 @@ mod tests {
         let received = incoming.recv().await.unwrap();
         assert!(matches!(&received.frame,HostFrame::Binary(bytes) if bytes.as_ref()==[2,7,42]));
     }
+    #[tokio::test]
+    async fn full_binary_route_closes_only_that_route() {
+        let service = HostsService::new(Weak::new());
+        let make_route = |id: &str| {
+            let (input, incoming) = mpsc::channel(1);
+            let route = Arc::new(Route {
+                registration: id.into(),
+                source: "shared".into(),
+                scope: id.into(),
+                input,
+                cancel: CancellationToken::new(),
+                budget: service.inner.budget.clone(),
+                failure: Mutex::new(None),
+                owner: None,
+            });
+            service.inner.routes.lock().unwrap().insert(id.into(), route.clone());
+            (route, incoming)
+        };
+        let (blocked, _blocked_reader) = make_route("blocked");
+        let (healthy, mut healthy_reader) = make_route("healthy");
+        let source = context("shared");
+        let frame = encode_frame("blocked", &[2, 7, 42]).unwrap();
+        assert!(service.handle_binary(&source, frame.clone()).await.unwrap());
+        assert!(service.handle_binary(&source, frame).await.unwrap());
+
+        assert!(blocked.cancel.is_cancelled());
+        assert_eq!(blocked.failure.lock().unwrap().as_ref().unwrap().0, "resource_limit");
+        assert!(service
+            .handle_binary(&source, encode_frame("healthy", &[2, 8, 42]).unwrap())
+            .await
+            .unwrap());
+        assert!(matches!(healthy_reader.try_recv().unwrap().frame, HostFrame::Binary(bytes) if bytes.as_ref() == [2, 8, 42]));
+        assert!(!healthy.cancel.is_cancelled());
+    }
+
     #[tokio::test]
     async fn input_budget_is_reserved_before_queueing_and_released_on_drop() {
         let (input, mut incoming) = mpsc::channel(4);

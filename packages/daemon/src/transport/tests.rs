@@ -664,6 +664,71 @@ async fn rejected_upload_frame_grace_is_bounded_and_source_local() {
 }
 
 #[tokio::test]
+async fn failed_legacy_attention_lookup_keeps_authorized_subscribers() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let projects = home.join("projects");
+    tokio::fs::create_dir_all(&projects).await.unwrap();
+    tokio::fs::write(projects.join("projects.json"), b"not valid JSON")
+        .await
+        .unwrap();
+    let app = AppState::new(home, root.path().into(), root.path().join("paseo"));
+
+    let (legacy, mut legacy_output) = make_source("legacy", false);
+    let (modern, mut modern_output) = make_source("modern", true);
+    let (denied, mut denied_output) = make_source("denied", true);
+    denied.source.permissions.write().unwrap().clear();
+    let directory = make_request(&legacy, "fetch_agents_request", "directory")
+        .begin_subscription("agents", None, None)
+        .unwrap();
+    directory.activate().await.unwrap();
+    for source in [&modern, &denied] {
+        let request = make_request(source, "session.events.set_subscription.request", "events");
+        let events = request.begin_subscription("events", None, None).unwrap();
+        request.register_events(
+            &events,
+            HashSet::from(["agent_attention_required".into()]),
+            true,
+        );
+        events.activate().await.unwrap();
+    }
+    {
+        let mut registry = app.transport.sessions.lock().unwrap();
+        for source in [&legacy, &modern, &denied] {
+            registry.sessions.insert(
+                source.source_id().into(),
+                Session {
+                    id: source.session_id().into(),
+                    permissions: source.source.permissions.clone(),
+                    sources: [(source.source_id().into(), Arc::downgrade(&source.source))]
+                        .into_iter()
+                        .collect(),
+                    retained_until: None,
+                    ephemeral: false,
+                    permission_ceiling: None,
+                },
+            );
+        }
+    }
+
+    let snapshot = json!({"id":"agent","provider":"codex","status":"idle","workspaceId":"workspace"});
+    app.transport
+        .publish_attention(
+            json!({"type":"agent_attention_required","payload":{"agentId":"agent"}}),
+            &snapshot,
+            Some(modern.source_id()),
+        )
+        .await
+        .unwrap();
+    let event = json_frame(&modern_output.try_recv().unwrap());
+    assert_eq!(event["message"]["type"], "agent_attention_required");
+    assert_eq!(event["message"]["payload"]["agentId"], "agent");
+    assert_eq!(event["message"]["payload"]["shouldNotify"], true);
+    assert!(legacy_output.try_recv().is_err());
+    assert!(denied_output.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn notification_subscription_deduplicates_per_physical_source() {
     let (source, mut output) = make_source("a", true);
     for id in ["one", "two"] {
@@ -698,6 +763,41 @@ async fn notification_subscription_deduplicates_per_physical_source() {
         .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn invalid_relay_endpoint_keeps_direct_listener_available() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let app = AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    tokio::fs::create_dir(&home).await.unwrap();
+    tokio::fs::write(
+        home.join("config.json"),
+        br#"{"daemon":{"relay":{"enabled":true,"endpoint":"127.0.0.1:not-a-port"}}}"#,
+    )
+    .await
+    .unwrap();
+    app.config
+        .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
+        .await
+        .unwrap();
+    app.transport.initialize().await.unwrap();
+
+    let authority = app.transport.listen_string().unwrap();
+    let stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (socket, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_tungstenite::client_async(format!("ws://{authority}/ws"), stream),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        app.transport.pairing_payload(&json!({})).unwrap()["relayEnabled"],
+        false
+    );
+    drop(socket);
+    app.transport.shutdown().await.unwrap();
 }
 
 #[test]

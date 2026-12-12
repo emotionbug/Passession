@@ -34,6 +34,9 @@ pub struct ConfigService {
     environment: BTreeMap<String, String>,
     current: RwLock<Option<Snapshot>>,
     writer: Mutex<()>,
+    /// Stored settings the startup read left out. Logging starts from the configuration, so
+    /// they are reported once it is running.
+    startup_ignored: std::sync::Mutex<Vec<String>>,
 }
 
 impl ConfigService {
@@ -43,7 +46,13 @@ impl ConfigService {
             environment: std::env::vars().collect(),
             current: RwLock::new(None),
             writer: Mutex::new(()),
+            startup_ignored: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The stored settings startup could not use, as `path: reason`; reported once.
+    pub fn take_startup_ignored(&self) -> Vec<String> {
+        std::mem::take(&mut *self.startup_ignored.lock().expect("ignored settings poisoned"))
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -65,8 +74,8 @@ impl ConfigService {
         let user_home = app.user_home.clone();
         let environment = self.environment.clone();
         let cli = cli.clone();
-        let (persisted, resolved) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let persisted = storage::read(&home, true, true)?;
+        let (persisted, resolved, ignored) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (persisted, ignored) = storage::read_reporting(&home, true, true)?;
             let resolved = resolve::resolve_with_options(
                 &home,
                 &user_home,
@@ -75,9 +84,13 @@ impl ConfigService {
                 None,
                 &cli,
             )?;
-            Ok((persisted, resolved))
+            Ok((persisted, resolved, ignored))
         })
         .await??;
+        *self
+            .startup_ignored
+            .lock()
+            .map_err(|_| anyhow!("Configuration state poisoned"))? = ignored;
         let mutable = resolve::mutable(&resolved);
         *self
             .current
@@ -350,8 +363,8 @@ impl ConfigService {
             .pointer("/configReload/cli")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let (persisted, resolved) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let persisted = storage::read(&home, true, true)?;
+        let (persisted, resolved, ignored) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (persisted, ignored) = storage::read_reporting(&home, true, true)?;
             let resolved = resolve::resolve_with_options(
                 &home,
                 &user_home,
@@ -360,9 +373,12 @@ impl ConfigService {
                 fallback,
                 &cli,
             )?;
-            Ok((persisted, resolved))
+            Ok((persisted, resolved, ignored))
         })
         .await??;
+        for setting in &ignored {
+            tracing::warn!(%setting, "Ignoring a stored daemon setting that cannot be used");
+        }
         let mut desired = resolve::mutable(&resolved);
         set(&mut desired, "plugins", before.mutable.get("plugins"));
         let overrides: Vec<String> = resolved
@@ -437,7 +453,7 @@ impl ConfigService {
             tracing::warn!(%error,"Daemon configuration reloaded but notification failed");
         }
         Ok(
-            json!({"appliedPaths":applied,"restartRequiredPaths":restart,"overrideControlledPaths":override_paths}),
+            json!({"appliedPaths":applied,"restartRequiredPaths":restart,"overrideControlledPaths":override_paths,"ignoredSettings":ignored}),
         )
     }
 }

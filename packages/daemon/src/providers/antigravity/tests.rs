@@ -162,7 +162,7 @@ fn invalid_frames_fail_without_success_shaped_defaults() {
     }
 }
 #[test]
-fn catalogs_reject_malformed_rows_and_validate_exact_model_selection() {
+fn catalogs_require_a_valid_model_and_validate_exact_model_selection() {
     let catalog = catalog::parse_models(
         "model-low\tModel (Low)\r\nmodel-high\tModel (High)\n",
         "custom",
@@ -182,11 +182,25 @@ fn catalogs_reject_malformed_rows_and_validate_exact_model_selection() {
         "",
         "model",
         "model\tlabel\textra",
-        "model\tlabel\nmodel\tduplicate",
     ] {
         assert!(catalog::parse_models(malformed, "custom").is_err());
     }
 }
+#[test]
+fn malformed_antigravity_model_rows_leave_healthy_rows_selectable() {
+    let catalog = catalog::parse_models(
+        "model-low\tModel (Low)\nmalformed\nmodel-low\tDuplicate\nmodel-high\tModel (High)\n",
+        "custom",
+    )
+    .unwrap();
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["label"], "Model (Low)");
+    assert_eq!(models[1]["id"], "model-high");
+    assert!(catalog::validate(&json!({"model":"model-high"}), &catalog).is_ok());
+    assert!(catalog::validate(&json!({"model":"malformed"}), &catalog).is_err());
+}
+
 #[test]
 fn opaque_plugin_handles_round_trip_without_replacing_native_identity() {
     let handle = catalog::persistence("custom", "native-conversation");

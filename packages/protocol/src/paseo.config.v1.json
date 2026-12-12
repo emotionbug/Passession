@@ -15,21 +15,10 @@
         "listen": {
           "type": "string"
         },
-        "hostnames": {
-          "anyOf": [
-            {
-              "type": "boolean",
-              "const": true
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ]
+        "tray": {
+          "type": "boolean"
         },
-        "allowedHosts": {
+        "hostnames": {
           "anyOf": [
             {
               "type": "boolean",
@@ -70,14 +59,14 @@
           },
           "additionalProperties": {}
         },
-        "browserTools": {
+        "web": {
           "type": "object",
           "properties": {
             "enabled": {
               "type": "boolean"
             }
           },
-          "additionalProperties": {}
+          "additionalProperties": false
         },
         "git": {
           "type": "object",
@@ -94,9 +83,6 @@
             }
           },
           "additionalProperties": false
-        },
-        "autoArchiveAfterMerge": {
-          "type": "boolean"
         },
         "enableTerminalAgentHooks": {
           "type": "boolean"
@@ -373,13 +359,6 @@
                 },
                 "additionalProperties": {}
               },
-              "params": {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {}
-              },
               "models": {
                 "type": "array",
                 "items": {
@@ -605,10 +584,6 @@
         "file": {
           "type": "object",
           "properties": {
-            "level": {
-              "type": "string",
-              "enum": ["trace", "debug", "info", "warn", "error", "fatal"]
-            },
             "path": {
               "type": "string",
               "minLength": 1

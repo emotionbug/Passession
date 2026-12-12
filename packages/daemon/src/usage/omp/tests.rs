@@ -211,6 +211,23 @@ set -eu
 [ "$1" = --profile ] && [ "$2" = fixture ] && [ "$3" = usage ]
 shift 3
 kind=usage
+if [ "$1" = invalidate ]; then
+    shift
+    [ "$1" = --no-extensions ]
+    shift
+    if [ "$PWD" != "$GLOBAL_HOME" ]; then
+        [ "$1" = --provider ]
+        [ "$2" = kiro ]
+        shift 2
+    fi
+    [ "$#" = 0 ]
+    printf '%s\n' invalidate >> calls
+    if [ -f fail-invalidate ]; then
+        echo 'private-native-error' >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [ "$1" = accounts ]; then kind=accounts; shift; fi
 [ "$1" = --json ] && [ "$2" = --no-extensions ]
 shift 2
@@ -224,8 +241,8 @@ printf '%s\n' "$kind" >> calls
     fixture_files(&agent_home, &usage());
     let snapshot = spec("custom-omp", &script, []).command;
     let session = json!({"agentId":"agent","provider":"custom-omp","providerFamily":"omp","model":"kiro/auto","sessionKey":"session",
-        "command":snapshot,"cwd":agent_home,"env":{"HOME":agent_home,"OMP_KIRO_TRANSPORT":"http"}});
-    let context = UsageContext {
+        "command":snapshot,"cwd":agent_home,"env":{"HOME":agent_home,"GLOBAL_HOME":home.path(),"OMP_KIRO_TRANSPORT":"http"}});
+    let mut context = UsageContext {
         env: BTreeMap::from([(
             "HOME".into(),
             "/global-env-does-not-override-provider".into(),
@@ -237,6 +254,7 @@ printf '%s\n' "$kind" >> calls
                 &script,
                 [
                     ("HOME".into(), home.path().to_string_lossy().into_owned()),
+                    ("GLOBAL_HOME".into(), home.path().to_string_lossy().into_owned()),
                     ("PASEO_NODE_ENV".into(), "private-wrapper-env".into()),
                 ],
             ),
@@ -279,7 +297,7 @@ printf '%s\n' "$kind" >> calls
             .unwrap()
             .lines()
             .count(),
-        2
+        3
     );
     let request = json!({"agentId":"agent","forceRefresh":true});
     let entries = service
@@ -317,7 +335,88 @@ printf '%s\n' "$kind" >> calls
             .unwrap()
             .lines()
             .count(),
-        4
+        6
+    );
+
+    std::fs::write(agent_home.join("fail-invalidate"), "").unwrap();
+    let failed = service
+        .list_reports(&request, &context, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(failed[0]["id"], refreshed[0]["id"]);
+    assert_eq!(failed[0]["report"]["status"], "error");
+    assert!(
+        failed[0]["report"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("refresh")
+    );
+    assert!(!failed.to_string().contains("private-native-error"));
+    assert_eq!(failed[0]["lastSuccessful"]["report"], refreshed[0]["report"]);
+
+    std::fs::remove_file(agent_home.join("fail-invalidate")).unwrap();
+    let normal = json!({"agentId":"agent"});
+    let recovered = service
+        .list_reports(&normal, &context, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(recovered[0]["report"], refreshed[0]["report"]);
+
+    std::fs::write(agent_home.join("fail-invalidate"), "").unwrap();
+    changed["reports"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["provider"] != "kiro");
+    std::fs::write(agent_home.join("usage.json"), changed.to_string()).unwrap();
+    std::fs::write(agent_home.join("accounts.json"), r#"{"accounts":[]}"#).unwrap();
+    let logged_out = service
+        .list_reports(&request, &context, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(logged_out, json!([]));
+
+    std::fs::remove_file(agent_home.join("fail-invalidate")).unwrap();
+    context.sessions[0]["model"] = json!("anthropic/claude-sonnet");
+    let switched = service
+        .list_reports(&normal, &context, CancellationToken::new())
+        .await
+        .unwrap();
+    let labels: HashMap<_, _> = switched
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["account"]["label"].as_str().unwrap(),
+                row["report"]["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        HashMap::from([
+            ("OMP · anthropic · dev@example.test · personal", "unavailable"),
+            ("OMP · anthropic · dev@example.test · Work", "available"),
+            ("OMP · anthropic · expired@example.test", "unavailable"),
+        ])
+    );
+    let calls = std::fs::read_to_string(agent_home.join("calls")).unwrap();
+
+    context.sessions[0]["_runtimeUnavailable"] = json!(true);
+    let unavailable = service
+        .list_reports(&normal, &context, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(unavailable.to_string().contains("temporarily unavailable"));
+    context.sessions[0] = json!({"agentId":"agent"});
+    let absent = service
+        .list_reports(&request, &context, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(absent, json!([]));
+    assert_eq!(
+        std::fs::read_to_string(agent_home.join("calls")).unwrap(),
+        calls
     );
 }
 
@@ -332,6 +431,7 @@ async fn omp_unavailable_cli_failures_hide_raw_output() {
             std::env::vars().collect(),
             dir.path().into(),
             dir.path(),
+            None,
         )
     };
     let missing = command(
@@ -344,7 +444,7 @@ async fn omp_unavailable_cli_failures_hide_raw_output() {
     let cancel = CancellationToken::new();
     assert!(
         missing
-            .collect(&cancel)
+            .collect(&Refresh::Cached, &cancel)
             .await
             .err()
             .unwrap()
@@ -357,7 +457,7 @@ async fn omp_unavailable_cli_failures_hide_raw_output() {
             "printf '%s' private-output; printf '%s' private-error >&2; exit 0".into(),
         ],
     );
-    let error = old.collect(&cancel).await.err().unwrap();
+    let error = old.collect(&Refresh::Cached, &cancel).await.err().unwrap();
     assert!(error.contains("recognized usage JSON"));
     assert!(!error.contains("private-"));
     let oversized = command(
@@ -366,7 +466,7 @@ async fn omp_unavailable_cli_failures_hide_raw_output() {
     );
     assert!(
         oversized
-            .collect(&cancel)
+            .collect(&Refresh::Cached, &cancel)
             .await
             .err()
             .unwrap()
@@ -379,7 +479,7 @@ async fn omp_unavailable_cli_failures_hide_raw_output() {
     );
     assert!(
         cancelled
-            .collect(&cancel)
+            .collect(&Refresh::Cached, &cancel)
             .await
             .err()
             .unwrap()
@@ -464,7 +564,13 @@ async fn omp_global_discovers_distinct_custom_stores_once_and_keeps_partial_resu
         [ "$1" = usage ]; shift
         printf '%s\n' "$1" >> "$PROBE"
         if [ "${BROKEN-}" ]; then exit 22; fi
-        if [ "$1" = accounts ]; then /bin/cat accounts.json; else /bin/cat usage.json; fi
+        if [ "$1" = invalidate ]; then
+            [ "$#" = 2 ] && [ "$2" = --no-extensions ]
+        elif [ "$1" = accounts ]; then
+            /bin/cat accounts.json
+        else
+            /bin/cat usage.json
+        fi
     "#,
     )
     .unwrap();
@@ -489,7 +595,7 @@ async fn omp_global_discovers_distinct_custom_stores_once_and_keeps_partial_resu
                 .unwrap()
                 .lines()
                 .count(),
-            2
+            if id == "broken" { 2 } else { 3 }
         );
     }
     assert!(!home.join("alias").exists());
@@ -517,24 +623,24 @@ fn omp_anonymous_ids_follow_the_resolved_agent_dir_profile_and_broker() {
     std::fs::create_dir_all(first.join("relative-agent")).unwrap();
     std::fs::create_dir_all(second.join("relative-agent")).unwrap();
     let mut env = BTreeMap::from([("PI_CODING_AGENT_DIR".into(), "relative-agent".into())]);
-    let id = |env: &BTreeMap<String, String>, cwd: &Path, args: &[String]| {
+    let id = |env: &BTreeMap<String, String>, cwd: &Path, profile: Option<&str>| {
         normalize::project(
             serde_json::from_value(json!({"reports":[],"accountsWithoutUsage":[{"provider":"openrouter","type":"api_key","id":7}]})).unwrap(),
             None,
-            &store_namespace(args, env, cwd, home),
+            &store_namespace(profile, env, cwd, home),
         ).into_keys().next().unwrap()
     };
-    assert_ne!(id(&env, &first, &[]), id(&env, &second, &[]));
-    let a = id(&env, &first, &[]);
+    assert_ne!(id(&env, &first, None), id(&env, &second, None));
+    let a = id(&env, &first, None);
     env.insert(
         "PI_CODING_AGENT_DIR".into(),
         first.join("relative-agent").to_string_lossy().into_owned(),
     );
-    assert_eq!(a, id(&env, &second, &[]));
-    let profile = id(&env, &first, &["--profile=one".into()]);
-    assert_ne!(profile, id(&env, &first, &["--profile=two".into()]));
+    assert_eq!(a, id(&env, &second, None));
+    let profile = id(&env, &first, Some("one"));
+    assert_ne!(profile, id(&env, &first, Some("two")));
     env.insert("OMP_PROFILE".into(), "one".into());
-    assert_eq!(profile, id(&env, &second, &[]));
+    assert_eq!(profile, id(&env, &second, None));
     env.insert(
         "OMP_AUTH_BROKER_URL".into(),
         "https://first.example.test".into(),
@@ -543,13 +649,13 @@ fn omp_anonymous_ids_follow_the_resolved_agent_dir_profile_and_broker() {
         "OMP_AUTH_BROKER_TOKEN".into(),
         "private-broker-token".into(),
     );
-    let broker = id(&env, &first, &[]);
+    let broker = id(&env, &first, None);
     assert_ne!(profile, broker);
     env.insert(
         "OMP_AUTH_BROKER_URL".into(),
         "https://second.example.test".into(),
     );
-    assert_ne!(broker, id(&env, &first, &[]));
+    assert_ne!(broker, id(&env, &first, None));
 
     env.remove("OMP_AUTH_BROKER_URL");
     env.remove("OMP_AUTH_BROKER_TOKEN");
@@ -564,21 +670,21 @@ fn omp_anonymous_ids_follow_the_resolved_agent_dir_profile_and_broker() {
         "FIXTURE_BROKER_URL".into(),
         "https://first.example.test".into(),
     );
-    assert_eq!(broker, id(&env, &first, &[]));
+    assert_eq!(broker, id(&env, &first, None));
     env.insert(
         "FIXTURE_BROKER_URL".into(),
         "https://third.example.test".into(),
     );
-    assert_ne!(broker, id(&env, &first, &[]));
+    assert_ne!(broker, id(&env, &first, None));
 }
 
 #[test]
-fn omp_anonymous_inventory_does_not_duplicate_identified_or_ambiguous_rows() {
+fn omp_anonymous_inventory_preserves_logins_with_no_usage_rows_without_duplicates() {
     let rows = normalize::project(
         serde_json::from_value(json!({"reports":[{
-            "provider":"github-copilot","metadata":{"accountId":"known-account","credentialId":7},
+            "provider":"github-copilot","metadata":{"accountId":"known-account","credentialId":-7},
             "limits":[{"id":"quota","label":"Quota","scope":{},"amount":{"usedFraction":0.2,"unit":"percent"}}]
-        }],"accountsWithoutUsage":[{"provider":"github-copilot","id":7,"type":"oauth"}]})).unwrap(),
+        }],"accountsWithoutUsage":[{"provider":"github-copilot","id":-7,"type":"oauth"}]})).unwrap(),
         Some(serde_json::from_value(json!({"accounts":[
             {"provider":"github-copilot","identityKey":null},
             {"provider":"ambiguous","identityKey":null},
@@ -586,12 +692,22 @@ fn omp_anonymous_inventory_does_not_duplicate_identified_or_ambiguous_rows() {
         ]})).unwrap()),
         "store",
     );
-    assert_eq!(rows.len(), 1);
+    let labels: HashMap<_, _> = rows
+        .values()
+        .map(|row| (row.label.as_str(), &row.report))
+        .collect();
     assert_eq!(
-        rows.values().next().unwrap().label,
-        "OMP · github-copilot · known-account"
+        labels["OMP · github-copilot · known-account"]["status"],
+        "available"
     );
-    assert_eq!(rows.values().next().unwrap().report["status"], "available");
+    assert!(!labels.contains_key("OMP · github-copilot · OAuth account 1"));
+    assert!(!labels.contains_key("OMP · github-copilot · Account 1"));
+    for label in [
+        "OMP · ambiguous · OAuth account 1",
+        "OMP · ambiguous · OAuth account 2",
+    ] {
+        assert_eq!(labels[label]["problem"]["kind"], "no_quota");
+    }
 }
 
 #[cfg(unix)]
@@ -606,7 +722,16 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         set -eu
         [ "$1" = --profile ] && [ "$2" = fixture ] && [ "$3" = usage ]
         shift 3
-        kind=usage
+        if [ "$1" = invalidate ]; then
+            [ "$2" = --no-extensions ]
+            [ "$3" = --provider ]
+            [ "$4" = anthropic ]
+            [ "$#" = 4 ]
+            printf '%s\n' invalidate >> calls
+            /bin/cp usage.json cached-usage.json
+            exit 0
+        fi
+        kind=cached-usage
         if [ "$1" = accounts ]; then kind=accounts; shift; fi
         [ "$1" = --json ] && [ "$2" = --no-extensions ] && [ "$#" = 2 ]
         printf '%s\n' "$kind" >> calls
@@ -616,9 +741,10 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
     )
     .unwrap();
     let mut context = fixture_context(home, vec![spec("omp", &script, [])]);
-    context.sessions.push(json!({"agentId":"agent","provider":"omp","providerFamily":"omp","model":"kiro/auto","sessionKey":"session",
+    context.sessions.push(json!({"agentId":"agent","provider":"omp","providerFamily":"omp","model":"anthropic/claude-sonnet","sessionKey":"session",
         "command":context.provider_specs[0].command,"cwd":home,"env":context.env}));
     fixture_files(home, &usage());
+    std::fs::copy(home.join("usage.json"), home.join("cached-usage.json")).unwrap();
     let service = UsageService::new(home.into());
     let scoped = json!({"agentId":"agent"});
     let (global, scoped_entries) = tokio::join!(
@@ -626,7 +752,7 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         service.list_reports(&scoped, &context, CancellationToken::new()),
     );
     assert!(global.unavailable_sources.is_empty());
-    assert_eq!(scoped_entries.unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(scoped_entries.unwrap().as_array().unwrap().len(), 3);
     let read_calls = || {
         std::fs::read_to_string(home.join("calls"))
             .unwrap()
@@ -657,10 +783,16 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         .as_array()
         .unwrap()
         .iter()
+        .filter(|row| {
+            row["account"]["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("OMP · anthropic · ")
+        })
         .map(|row| &row["id"])
         .collect();
     let mut changed = usage();
-    changed["reports"][2]["fetchedAt"] = json!(1750000005000u64);
+    changed["reports"][0]["fetchedAt"] = json!(1750000005000u64);
     fixture_files(home, &changed);
     let reports = service
         .list_reports(
@@ -670,18 +802,213 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         )
         .await
         .unwrap();
-    let kiro = reports
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["account"]["label"] == "OMP · kiro · native-account")
-        .unwrap();
-    assert_eq!(kiro["successfulAt"], "2025-06-15T15:06:45.000Z");
-    assert_eq!(read_calls(), 4);
+    let changed_at = |entries: &Value| {
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["account"]["label"] == "OMP · anthropic · dev@example.test · Work")
+            .unwrap()["successfulAt"]
+            .clone()
+    };
+    assert_eq!(changed_at(&reports), "2025-06-15T15:06:45.000Z");
+    assert_eq!(read_calls(), 5);
     let scoped_entries = service
         .list_reports(&scoped, &context, CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(scoped_entries[0]["successfulAt"], kiro["successfulAt"]);
-    assert_eq!(read_calls(), 4);
+    assert_eq!(changed_at(&scoped_entries), changed_at(&reports));
+    assert_eq!(read_calls(), 5);
+}
+
+#[test]
+fn omp_usage_authorization_rejection_overrides_cached_quota_until_recovery() {
+    let mut rejected = usage();
+    rejected["accountsWithoutUsage"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "provider":"kiro","type":"oauth","accountId":"native-account",
+            "usageAuthRejected":403
+        }));
+    let project = |payload| {
+        normalize::project(
+            serde_json::from_value(payload).unwrap(),
+            Some(serde_json::from_value(accounts()).unwrap()),
+            "fixture",
+        )
+    };
+    let rows = project(rejected);
+    let (key, login) = rows
+        .iter()
+        .find(|(_, row)| row.label == "OMP · kiro · native-account")
+        .unwrap();
+    assert_eq!(
+        validate_report(login.report.clone()).unwrap(),
+        json!({"status":"unavailable","problem":{"kind":"rejected","status":403}})
+    );
+    let recovered = project(usage());
+    assert_eq!(recovered[key].report["status"], "available");
+    assert_eq!(recovered[key].report["windows"][0]["usedPct"], 12.5);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_broker_profiles_keep_local_rows_and_resume_uses_the_session_files_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = home.join("profile.sh");
+    std::fs::write(
+        &script,
+        r#"
+        set -eu
+        profile=${OMP_PROFILE-default}
+        case "$1" in
+            --profile) profile=$2; shift 2 ;;
+            --profile=*) profile=${1#--profile=}; shift ;;
+        esac
+        [ "$1" = usage ]; shift
+        if [ "$1" = invalidate ]; then
+            [ "$2" = --no-extensions ]
+            [ "$3" = --provider ]
+            [ "$4" = kiro ]
+            [ "$#" = 4 ]
+            printf '%s:%s\n' "$profile" "$4" >> "$HOME/invalidations"
+            exit 0
+        fi
+        if [ "$1" = accounts ]; then
+            printf '{"accounts":[{"provider":"kiro","identityKey":null}]}\n'
+            exit 0
+        fi
+        case "$profile" in
+            default) fraction=0.1 ;;
+            work) fraction=0.2 ;;
+            inherited) fraction=0.3 ;;
+            *) exit 1 ;;
+        esac
+        printf '{"reports":[{"provider":"kiro","metadata":{"credentialId":-7},"limits":[{"id":"quota","label":"Quota","scope":{},"amount":{"usedFraction":%s,"unit":"percent"}}]}]}\n' "$fraction"
+        "#,
+    )
+    .unwrap();
+    let mut default = spec("omp", &script, []);
+    default.command.drain(2..4);
+    default.command.push("--resume".into());
+    let mut work = spec("omp-work", &script, []);
+    work.command[3] = "work".into();
+    let mut context = fixture_context(home, vec![default, work]);
+    context.env.extend(BTreeMap::from([
+        ("PI_CONFIG_DIR".into(), "prefs".into()),
+        ("OMP_AUTH_BROKER_URL".into(), "https://broker.example.test".into()),
+        ("OMP_AUTH_BROKER_TOKEN".into(), "fixture-token".into()),
+    ]));
+    let resumed = home.join("prefs/profiles/work/agent/sessions/existing.jsonl");
+    std::fs::create_dir_all(resumed.parent().unwrap()).unwrap();
+    std::fs::write(&resumed, "").unwrap();
+    let mut live_env = context.env.clone();
+    live_env.insert("OMP_PROFILE".into(), "inherited".into());
+    context.sessions.push(json!({
+        "agentId":"agent","provider":"omp","providerFamily":"omp","model":"kiro/auto","sessionKey":"session",
+        "command":context.provider_specs[0].command,"cwd":home,"env":live_env,"sessionFile":resumed
+    }));
+    let service = UsageService::new(home.into());
+    let global = only_omp(&service, &context, false).await;
+    assert!(global.unavailable_sources.is_empty());
+    let global = global.entries.as_array().unwrap();
+    assert_eq!(global.len(), 2);
+    let by_quota = |used: f64| {
+        global.iter()
+            .find(|row| row["report"]["windows"][0]["usedPct"] == used)
+            .unwrap()
+    };
+    let work = by_quota(20.0);
+    assert_ne!(by_quota(10.0)["id"], work["id"]);
+
+    let agent = service
+        .list_reports(
+            &json!({"agentId":"agent","forceRefresh":true}),
+            &context,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent[0]["id"], work["id"]);
+    assert_eq!(agent[0]["report"]["windows"][0]["usedPct"], 20.0);
+    assert_eq!(
+        std::fs::read_to_string(home.join("invalidations")).unwrap(),
+        "work:kiro\n"
+    );
+
+    context.sessions[0]["sessionFile"] = json!(home.join("outside.jsonl"));
+    let inherited = service
+        .list_reports(
+            &json!({"agentId":"agent"}),
+            &context,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inherited[0]["report"]["windows"][0]["usedPct"], 30.0);
+
+    context.sessions[0]["command"] = json!(context.provider_specs[1].command);
+    let explicit = service
+        .list_reports(
+            &json!({"agentId":"agent"}),
+            &context,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit[0]["id"], work["id"]);
+    assert_eq!(explicit[0]["report"]["windows"][0]["usedPct"], 20.0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_partial_inventory_failure_keeps_quota_and_retries_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = home.join("inventory.sh");
+    std::fs::write(
+        &script,
+        r#"
+        set -eu
+        shift 3
+        case "$1" in
+            invalidate) exit 0 ;;
+            accounts)
+                [ ! -f no-inventory ] || exit 21
+                /bin/cat accounts.json
+                ;;
+            *) /bin/cat usage.json ;;
+        esac
+        "#,
+    )
+    .unwrap();
+    fixture_files(home, &usage());
+    let context = fixture_context(home, vec![spec("omp", &script, [])]);
+    let service = UsageService::new(home.into());
+    let account = |reports: crate::usage::UsageReports, label: &str| {
+        reports.entries.as_array().unwrap().iter()
+            .find(|row| row["account"]["label"] == label)
+            .unwrap()["report"]
+            .clone()
+    };
+    let inventory_only = "OMP · github-models · octocat";
+    let first = only_omp(&service, &context, false).await;
+    assert_eq!(account(first, inventory_only)["problem"]["kind"], "no_quota");
+    std::fs::write(home.join("no-inventory"), "").unwrap();
+
+    let partial = only_omp(&service, &context, true).await;
+    assert_eq!(partial.unavailable_sources, vec!["omp"]);
+    assert_eq!(account(partial, inventory_only)["status"], "error");
+    let still_partial = only_omp(&service, &context, false).await;
+    assert_eq!(
+        account(still_partial, "OMP · kiro · native-account")["status"],
+        "available"
+    );
+
+    std::fs::remove_file(home.join("no-inventory")).unwrap();
+    let recovered = only_omp(&service, &context, false).await;
+    assert!(recovered.unavailable_sources.is_empty());
+    assert_eq!(account(recovered, inventory_only)["problem"]["kind"], "no_quota");
 }

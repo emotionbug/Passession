@@ -211,6 +211,40 @@ fn log_tail_bounds_entries_and_utf8_without_losing_sequence() {
     assert!(message.chars().all(|character| character == '한'));
 }
 
+#[tokio::test]
+async fn corrupt_managed_registry_does_not_block_local_plugin_loading() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let home = temporary.path().join("daemon");
+    let directory = temporary.path().join("local");
+    tokio::fs::create_dir_all(home.join("plugins")).await?;
+    tokio::fs::create_dir_all(&directory).await?;
+    let registry = home.join("plugins/sources.json");
+    let corrupt = br#"{"unusable":{"kind":"not-a-source"}}"#;
+    tokio::fs::write(&registry, corrupt).await?;
+    tokio::fs::write(
+        home.join("config.json"),
+        json!({"plugins":{"local":{"source":"directory","path":directory}}}).to_string(),
+    )
+    .await?;
+    tokio::fs::write(directory.join("paseo-plugin.json"), b"{").await?;
+    let app = crate::state::AppState::new(
+        home,
+        temporary.path().join("user"),
+        temporary.path().join("bin/paseo"),
+    );
+    app.config.initialize_with_overrides(&json!({})).await?;
+    app.plugins.initialize().await?;
+
+    let local = app.plugins.item("local").await?;
+    assert_eq!(local["status"], "failed");
+    assert!(local["error"].as_str().unwrap().contains("manifest"));
+    let error = app.plugins.remove_plugin("local").await.unwrap_err();
+    assert!(error.to_string().contains("Managed plugin sources are unavailable"));
+    assert!(app.plugins.item("local").await.is_ok());
+    assert_eq!(tokio::fs::read(&registry).await?.as_slice(), corrupt);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn concurrent_handshakes_publish_in_configured_order() {
     let service = PluginService::new(Weak::new());

@@ -1,12 +1,13 @@
-//! Read-only usage CLI for OMP's own accounts, not the omp-kiro HTTP store.
+//! Usage CLI for OMP's own accounts, not the omp-kiro HTTP store.
 mod normalize;
 
 use super::{
     DiscoveredAccounts, UsageContext,
     common::{UsageAccount, UsageRuntime, UsageScope, hash_account_key},
 };
+use crate::providers::pi_omp::{config_root, lexical_path, session_profile_flag};
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{self, CommandSpec};
+use paseo_client::process::{self, CommandOutput, CommandSpec};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +26,9 @@ use tokio_util::sync::CancellationToken;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const USAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(4);
+const INVALIDATION_TIMEOUT: Duration = Duration::from_secs(6);
 const BATCH_TTL: Duration = Duration::from_secs(300);
+const INVALIDATION_FAILED: &str = "The OMP usage command could not refresh its cached quota.";
 
 #[derive(Clone, Default)]
 pub(super) struct Runtime(Arc<Launches>);
@@ -46,37 +49,68 @@ struct Launch {
     present: bool,
     namespace: String,
     batch: OnceCell<Batch>,
+    provider_batches: Mutex<HashMap<String, Arc<OnceCell<Batch>>>>,
 }
 
-type Batch = Result<Arc<normalize::Rows>, &'static str>;
+struct Collected {
+    rows: normalize::Rows,
+    inventory_error: Option<&'static str>,
+}
+
+type Batch = Result<Arc<Collected>, &'static str>;
 type Completed = Option<(Instant, Batch)>;
 type Subscriber = watch::Receiver<Completed>;
 
+#[derive(Clone, PartialEq, Eq)]
+enum Refresh {
+    Cached,
+    Provider(String),
+    All,
+}
+
+struct Slot {
+    refresh: Refresh,
+    receiver: Subscriber,
+}
+
 #[derive(Default)]
 pub(super) struct BatchCache {
-    slots: Mutex<HashMap<String, Subscriber>>,
+    slots: Mutex<HashMap<String, Slot>>,
 }
 
 impl BatchCache {
-    async fn load(&self, launch: &Arc<Launch>, force: bool, cancel: &CancellationToken) -> Batch {
+    async fn load(&self, launch: &Arc<Launch>, refresh: Refresh, cancel: &CancellationToken) -> Batch {
         if cancel.is_cancelled() {
             return Err("The OMP usage request was cancelled.");
         }
         let mut receiver = {
             let mut slots = self.slots.lock().unwrap();
-            slots.retain(|_, receiver| match &*receiver.borrow() {
-                Some((at, outcome)) => outcome.is_ok() && at.elapsed() < BATCH_TTL,
-                None => receiver.has_changed().is_ok(),
+            slots.retain(|_, slot| match &*slot.receiver.borrow() {
+                Some((at, outcome)) => {
+                    at.elapsed() < BATCH_TTL
+                        && outcome.as_ref().is_ok_and(|batch| batch.inventory_error.is_none())
+                }
+                None => slot.receiver.has_changed().is_ok(),
             });
-            if !force && let Some(receiver) = slots.get(&launch.id) {
-                receiver.clone()
+            if let Some(slot) = slots.get(&launch.id).filter(|slot| {
+                refresh == Refresh::Cached
+                    || (slot.receiver.borrow().is_none()
+                        && (slot.refresh == Refresh::All || slot.refresh == refresh))
+            }) {
+                slot.receiver.clone()
             } else {
                 let (sender, receiver) = watch::channel(None);
-                slots.insert(launch.id.clone(), receiver.clone());
+                slots.insert(
+                    launch.id.clone(),
+                    Slot {
+                        refresh: refresh.clone(),
+                        receiver: receiver.clone(),
+                    },
+                );
                 let launch = launch.clone();
                 // Any subscriber can leave without cancelling another subscriber's CLI.
                 tokio::spawn(async move {
-                    let batch = launch.collect(&CancellationToken::new()).await;
+                    let batch = launch.collect(&refresh, &CancellationToken::new()).await;
                     sender.send_replace(Some((Instant::now(), batch)));
                 });
                 receiver
@@ -117,7 +151,7 @@ impl Runtime {
             .filter_map(|spec| {
                 let mut env = context.env.clone();
                 env.extend(spec.env.clone());
-                let launch = Launch::new(&spec.command, env, home.into(), home);
+                let launch = Launch::new(&spec.command, env, home.into(), home, None);
                 if !launch.present {
                     return None;
                 }
@@ -160,7 +194,7 @@ impl Runtime {
                     .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
                     .collect();
                 let cwd = PathBuf::from(session["cwd"].as_str()?);
-                let launch = Launch::new(&command, env, cwd, home);
+                let launch = Launch::new(&command, env, cwd, home, session["sessionFile"].as_str());
                 if selected_agent.is_none() && !launch.present {
                     return None;
                 }
@@ -192,10 +226,24 @@ impl Runtime {
         &self,
         launch: &Arc<Launch>,
         cancel: &CancellationToken,
-    ) -> Result<Arc<normalize::Rows>> {
+    ) -> Result<Arc<Collected>> {
         launch
             .batch
-            .get_or_init(|| self.0.cache.load(launch, self.0.force, cancel))
+            .get_or_init(|| {
+                let refresh = if !self.0.force {
+                    Refresh::Cached
+                } else if let Some((_, provider)) = self
+                    .0
+                    .selected_agent
+                    .as_ref()
+                    .and_then(|id| self.0.agents.get(id))
+                {
+                    Refresh::Provider(provider.clone())
+                } else {
+                    Refresh::All
+                };
+                self.0.cache.load(launch, refresh, cancel)
+            })
             .await
             .clone()
             .map_err(|message| anyhow!(message))
@@ -222,9 +270,75 @@ fn native_provider(provider: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
+fn command_args(prefix: &[String]) -> (Vec<String>, Option<&str>, Option<&str>) {
+    let mut args = Vec::with_capacity(prefix.len() + 2);
+    let mut explicit_profile = None;
+    let mut resume = None;
+    let mut subcommand = true;
+    let mut prefix = prefix.iter().map(String::as_str).peekable();
+    while let Some(arg) = prefix.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        match flag {
+            "launch" if subcommand && inline.is_none() => subcommand = false,
+            "--profile" => {
+                args.push(arg.to_owned());
+                explicit_profile = inline.or_else(|| {
+                    let value = prefix.next()?;
+                    args.push(value.to_owned());
+                    Some(value)
+                });
+            }
+            "--mode" if matches!(inline, Some("rpc" | "rpc-ui")) => {}
+            "--mode"
+                if inline.is_none()
+                    && prefix.peek().is_some_and(|mode| matches!(*mode, "rpc" | "rpc-ui")) =>
+            {
+                prefix.next();
+            }
+            "--session" | "--resume" | "-r" | "--restore" => {
+                // These options belong to a session launch. In particular, a
+                // bare --resume would consume "usage" as its optional value.
+                let value = match inline {
+                    Some("") => continue,
+                    Some(value) => Some(value),
+                    None if prefix.peek().is_some_and(|value| {
+                        !value.is_empty() && !value.starts_with('-')
+                    }) => prefix.next(),
+                    None => None,
+                };
+                if value.is_some() || flag != "--restore" {
+                    resume = value;
+                }
+            }
+            "--system-prompt" | "--append-system-prompt" | "--system-prompt-template"
+                if inline.is_none() =>
+            {
+                subcommand = false;
+                args.push(arg.to_owned());
+                args.extend(prefix.next().map(str::to_owned));
+            }
+            "--" if inline.is_none() => {
+                args.push(arg.to_owned());
+                args.extend(prefix.map(str::to_owned));
+                break;
+            }
+            _ => {
+                subcommand = false;
+                args.push(arg.to_owned());
+            }
+        }
+    }
+    (args, explicit_profile, resume)
+}
+
+fn profile_name(value: &str) -> Option<&str> {
+    let name = value.trim();
+    (!matches!(name, "" | "default")).then_some(name)
+}
+
 /// OMP's CLI profile flag takes precedence over OMP_PROFILE, then PI_PROFILE.
 fn store_namespace(
-    args: &[String],
+    explicit_profile: Option<&str>,
     env: &BTreeMap<String, String>,
     cwd: &Path,
     home: &Path,
@@ -234,70 +348,40 @@ fn store_namespace(
             .map(String::as_str)
             .filter(|value| !value.is_empty())
     };
-    let mut explicit = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--profile" {
-            explicit = args.next().map(String::as_str);
-        } else if let Some(profile) = arg.strip_prefix("--profile=") {
-            explicit = Some(profile);
-        }
-    }
-    let normalized = |profile: &str| {
-        let profile = profile.trim();
-        (!matches!(profile, "" | "default")).then(|| profile.to_owned())
-    };
-    let profile = explicit
+    let profile = explicit_profile
         .or_else(|| {
             env.get("OMP_PROFILE")
                 .or_else(|| env.get("PI_PROFILE"))
                 .map(String::as_str)
         })
-        .and_then(normalized);
-    let home = value(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(Path::new)
-        .unwrap_or(home);
-    let base = cwd.join(home).join(
-        value("PI_CONFIG_DIR")
-            .unwrap_or(".omp")
-            .trim_start_matches('/'),
-    );
+        .and_then(profile_name);
+    let base = config_root(env, cwd, home);
     let profile_root = |base: &Path, profile: Option<&str>| {
         profile.map_or_else(
             || base.to_owned(),
             |profile| base.join("profiles").join(profile),
         )
     };
-    let default_agent = profile_root(&base, profile.as_deref()).join("agent");
-    let inherited_profile_dir = env
-        .get("OMP_PROFILE")
-        .and_then(|profile| normalized(profile))
-        .or_else(|| {
-            env.get("PI_PROFILE")
-                .and_then(|profile| normalized(profile))
-        })
-        .map(|profile| profile_root(&base, Some(&profile)).join("agent"));
+    let default_agent = profile_root(&base, profile).join("agent");
+    let inherited_profile_dir = value("OMP_PROFILE")
+        .and_then(profile_name)
+        .or_else(|| value("PI_PROFILE").and_then(profile_name))
+        .map(|profile| profile_root(&base, Some(profile)).join("agent"));
     let override_dir = value("PI_CODING_AGENT_DIR")
-        .map(|path| cwd.join(path))
-        .filter(|path| Some(path) != inherited_profile_dir.as_ref());
+        .filter(|path| Some(Path::new(path)) != inherited_profile_dir.as_deref())
+        .map(|path| lexical_path(&cwd.join(path)));
     let mut agent = if profile.is_none() {
         override_dir.unwrap_or_else(|| default_agent.clone())
     } else {
         default_agent.clone()
     };
+    let broker = broker_namespace(env, cwd, &agent, &profile_root(&base, profile));
     // OMP redirects default agent storage only after the XDG root has been created.
-    let profile_root_dir = profile_root(&base, profile.as_deref());
-    if let Some(identity) = broker_namespace(env, cwd, &agent, &profile_root_dir) {
-        return identity;
-    }
     if cfg!(any(target_os = "linux", target_os = "macos"))
         && agent == default_agent
         && let Some(data) = value("XDG_DATA_HOME")
     {
-        let xdg = profile_root(&cwd.join(data).join("omp"), profile.as_deref());
+        let xdg = profile_root(&lexical_path(&cwd.join(data).join("omp")), profile);
         if xdg.exists() {
             agent = xdg;
         }
@@ -306,7 +390,12 @@ fn store_namespace(
     let path = db
         .canonicalize()
         .unwrap_or_else(|_| agent.canonicalize().unwrap_or(agent).join("agent.db"));
-    hash_account_key(&json!(["local", path]).to_string())
+    // With a broker OMP still reads device-bound and otherwise unserved logins
+    // from the profile's local DB. The remote endpoint alone is not a store.
+    match broker {
+        Some(broker) => hash_account_key(&json!(["hybrid", path, broker]).to_string()),
+        None => hash_account_key(&json!(["local", path]).to_string()),
+    }
 }
 
 fn broker_namespace(
@@ -411,6 +500,7 @@ impl Launch {
         mut env: BTreeMap<String, String>,
         cwd: PathBuf,
         home: &Path,
+        session_file: Option<&str>,
     ) -> Self {
         // Match pi_omp::launch::external_env; none of the runtime control flags
         // should propagate to a standalone OMP command.
@@ -435,25 +525,28 @@ impl Launch {
                 &[][..],
             )
         };
-        let mut args = Vec::with_capacity(prefix_args.len() + 1);
-        let mut prefix_args = prefix_args.iter().peekable();
-        while let Some(arg) = prefix_args.next() {
-            if arg == "--mode"
-                && prefix_args
-                    .peek()
-                    .is_some_and(|v| matches!(v.as_str(), "rpc" | "rpc-ui"))
-            {
-                prefix_args.next();
-            } else if !matches!(arg.as_str(), "--mode=rpc" | "--mode=rpc-ui") {
-                args.push(arg.clone());
-            }
-        }
+        let (mut args, explicit_profile, resume) = command_args(prefix_args);
+        // OMP infers a named profile from the resumed file before launching.
+        // usage has no session argument; carry the inferred profile explicitly.
+        let inferred_flag = if explicit_profile.is_none() {
+            session_file
+                .or_else(|| {
+                    resume.filter(|file| file.contains(['/', '\\']) || file.ends_with(".jsonl"))
+                })
+                .and_then(|file| session_profile_flag(file, &env, &cwd, home))
+        } else {
+            None
+        };
         let (program, present) = resolve_program(&program, &env, &cwd);
         let namespace = if present {
-            store_namespace(&args, &env, &cwd, home)
+            let profile = explicit_profile.or_else(|| {
+                inferred_flag.as_deref().and_then(|flag| flag.strip_prefix("--profile="))
+            });
+            store_namespace(profile, &env, &cwd, home)
         } else {
             String::new()
         };
+        args.extend(inferred_flag);
         let id = hash_account_key(&json!([program, args, cwd, env, namespace]).to_string());
         args.push("usage".into());
         Self {
@@ -467,28 +560,20 @@ impl Launch {
                 clear_env: true,
             },
             batch: OnceCell::new(),
+            provider_batches: Mutex::default(),
             namespace,
         }
     }
 
-    async fn command<T: DeserializeOwned>(
+    async fn output(
         &self,
-        accounts: bool,
+        args: &[&str],
+        timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<T, &'static str> {
+    ) -> Result<CommandOutput, &'static str> {
         let mut command = self.command.clone();
-        if accounts {
-            command.args.push("accounts".into());
-        }
-        command
-            .args
-            .extend(["--json".into(), "--no-extensions".into()]);
-        let timeout = if accounts {
-            ACCOUNTS_TIMEOUT
-        } else {
-            USAGE_TIMEOUT
-        };
-        let output = process::run(command, MAX_OUTPUT, timeout, cancel.clone())
+        command.args.extend(args.iter().map(|arg| (*arg).to_owned()));
+        process::run(command, MAX_OUTPUT, timeout, cancel.clone())
             .await
             .map_err(|error| {
                 if cancel.is_cancelled() {
@@ -512,7 +597,16 @@ impl Launch {
                 } else {
                     "The configured OMP usage command could not be run."
                 }
-            })?;
+            })
+    }
+
+    async fn report<T: DeserializeOwned>(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<T, &'static str> {
+        let output = self.output(args, timeout, cancel).await?;
         if output.status != 0 {
             return Err(
                 "The OMP usage command failed. Check that the configured OMP supports `usage --json`.",
@@ -523,24 +617,73 @@ impl Launch {
             .map_err(|_| "OMP did not return recognized usage JSON. Update the configured OMP if it is older.")
     }
 
-    async fn collect(&self, cancel: &CancellationToken) -> Batch {
-        let (usage, accounts) =
-            tokio::join!(self.command(false, cancel), self.command(true, cancel));
-        let usage = usage?;
-        let accounts = match accounts {
-            Ok(accounts) => Some(accounts),
-            Err(_) if cancel.is_cancelled() => return Err("The OMP usage request was cancelled."),
-            Err(_) => {
-                // Older OMP may support usage without the OAuth inventory.
-                tracing::warn!("OMP OAuth account inventory unavailable");
-                None
+    async fn usage<'a>(
+        &self,
+        refresh: &'a Refresh,
+        cancel: &CancellationToken,
+    ) -> Result<(normalize::Usage, Option<&'a str>), &'static str> {
+        // Re-running `usage --json` alone still reads OMP's persisted usage cache.
+        let args = ["invalidate", "--no-extensions"];
+        let scoped;
+        let invalidate = match refresh {
+            Refresh::Cached => None,
+            Refresh::All => Some(args.as_slice()),
+            Refresh::Provider(provider) => {
+                scoped = [args[0], args[1], "--provider", provider.as_str()];
+                Some(scoped.as_slice())
             }
         };
-        Ok(Arc::new(normalize::project(
-            usage,
-            accounts,
-            &self.namespace,
-        )))
+        let failed_provider = if let Some(args) = invalidate
+            && self.output(args, INVALIDATION_TIMEOUT, cancel).await?.status != 0
+        {
+            if let Refresh::Provider(provider) = refresh {
+                Some(provider.as_str())
+            } else {
+                return Err(INVALIDATION_FAILED);
+            }
+        } else {
+            None
+        };
+        let usage = self
+            .report(&["--json", "--no-extensions"], USAGE_TIMEOUT, cancel)
+            .await?;
+        Ok((usage, failed_provider))
+    }
+
+    async fn collect(&self, refresh: &Refresh, cancel: &CancellationToken) -> Batch {
+        let (usage, accounts) = tokio::join!(
+            self.usage(refresh, cancel),
+            self.report(
+                &["accounts", "--json", "--no-extensions"],
+                ACCOUNTS_TIMEOUT,
+                cancel
+            ),
+        );
+        let (usage, failed_provider) = usage?;
+        let (accounts, inventory_error) = match accounts {
+            Ok(accounts) => (Some(accounts), None),
+            Err(_) if cancel.is_cancelled() => return Err("The OMP usage request was cancelled."),
+            Err(error) => {
+                tracing::warn!(%error, "OMP OAuth account inventory unavailable");
+                (None, Some(error))
+            }
+        };
+        let rows = normalize::project(usage, accounts, &self.namespace);
+        // A targeted invalidate also exits nonzero if OMP no longer knows
+        // the provider (for example after logout). A complete list with no
+        // rows for it can remove the old accounts without claiming a refresh.
+        if let Some(provider) = failed_provider
+            && (inventory_error.is_some()
+                || rows
+                    .values()
+                    .any(|row| row.provider.eq_ignore_ascii_case(provider)))
+        {
+            return Err(INVALIDATION_FAILED);
+        }
+        Ok(Arc::new(Collected {
+            rows,
+            inventory_error,
+        }))
     }
 }
 
@@ -580,21 +723,21 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Di
                 continue;
             }
         };
+        if rows.inventory_error.is_some() {
+            failed_omp_launches.insert(launch.id.clone());
+        }
         discovered.extend(
-            rows.iter()
+            rows.rows.iter()
                 .filter(|(_, row)| provider.is_none_or(|id| row.provider.eq_ignore_ascii_case(id)))
                 .map(|(key, row)| UsageAccount {
                     key: key.clone(),
                     label: Some(row.label.clone()),
                     harness: None,
-                    input: json!({"launchId":launch.id,"accountKey":key}),
+                    input: json!({"launchId":launch.id,"accountKey":key,"provider":row.provider}),
                 }),
         );
     }
-    Ok(DiscoveredAccounts {
-        accounts: discovered,
-        failed_omp_launches,
-    })
+    Ok(DiscoveredAccounts::new(discovered, failed_omp_launches))
 }
 
 #[derive(Deserialize)]
@@ -602,6 +745,7 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Di
 struct Input<'a> {
     launch_id: &'a str,
     account_key: &'a str,
+    provider: &'a str,
 }
 
 pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
@@ -610,15 +754,36 @@ pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
     let Some(launch) = rt.omp.0.by_id.get(input.launch_id) else {
         bail!("The configured OMP usage launch is no longer available.");
     };
-    Ok(rt
-        .omp
-        .rows(launch, &rt.cancel)
-        .await?
-        .get(input.account_key)
-        .map_or_else(
-            || normalize::no_quota("OMP no longer lists this account."),
-            |row| row.report.clone(),
-        ))
+    let rows = if let Some(batch) = launch.batch.get() {
+        // Discovery already fetched this request's global or agent-scoped batch.
+        batch.clone()
+    } else if rt.omp.0.force {
+        // A Settings row refresh carries an existing, daemon-owned locator.
+        // Group its accounts by provider without clearing other providers' quota.
+        let cell = {
+            let mut batches = launch.provider_batches.lock().unwrap();
+            batches.entry(input.provider.to_owned()).or_default().clone()
+        };
+        cell.get_or_init(|| {
+            rt.omp.0.cache.load(
+                launch,
+                Refresh::Provider(input.provider.to_owned()),
+                &rt.cancel,
+            )
+        })
+        .await
+        .clone()
+    } else {
+        Ok(rt.omp.rows(launch, &rt.cancel).await?)
+    }
+    .map_err(|message| anyhow!(message))?;
+    if let Some(row) = rows.rows.get(input.account_key) {
+        Ok(row.report.clone())
+    } else if let Some(error) = rows.inventory_error {
+        Err(anyhow!(error))
+    } else {
+        Ok(normalize::no_quota("OMP no longer lists this account."))
+    }
 }
 
 #[cfg(test)]

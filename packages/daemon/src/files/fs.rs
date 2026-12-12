@@ -333,7 +333,13 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
     let mut entries = Vec::new();
     for entry in fs::read_dir(&scope.resolved)? {
         ensure!(!cancel.is_cancelled(), "File request cancelled");
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, directory=%scope.resolved.display(), "Could not read directory entry");
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         let requested = scope.requested.join(&name);
         let result = (|| -> Result<Value> {
@@ -352,11 +358,9 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
         })();
         match result {
             Ok(entry) => entries.push(entry),
-            Err(error)
-                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    missing(e) || e.kind() == std::io::ErrorKind::PermissionDenied
-                }) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, path=%entry.path().display(), "Could not inspect directory entry");
+            }
         }
     }
     entries.sort_by(|a, b| {
@@ -1162,6 +1166,23 @@ mod tests {
         assert_eq!(folder["path"], "Users");
         assert_eq!(folder["kind"], "directory");
     }
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_keeps_siblings_of_a_symlink_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        fs::write(dir.path().join("note.txt"), "readable").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let listed = list(cwd, ".", dir.path(), &CancellationToken::new()).unwrap();
+        let paths: Vec<_> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["note.txt"]);
+    }
+
     #[test]
     fn external_paths_roundtrip_reads_lists_and_versioned_writes() {
         let dir = tempfile::tempdir().unwrap();

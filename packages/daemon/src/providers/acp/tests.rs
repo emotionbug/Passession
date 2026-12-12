@@ -15,6 +15,25 @@ fn copilot_allow_all_tracks_config_not_autopilot() {
 }
 
 #[test]
+fn malformed_cursor_model_does_not_hide_other_models() {
+    let response = json!({"models":[
+        {"value":"first","name":"First","configOptions":[]},
+        {"value":"broken","name":"Broken","configOptions":false},
+        {"value":"last","name":"Last","configOptions":[
+            {"id":"thought","category":"thought_level","type":"select","currentValue":"high",
+             "options":[{"value":"high","name":"High"}]}
+        ]}
+    ]});
+    let models = cursor_models("custom-cursor", &response, Some("last")).unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], "first");
+    assert_eq!(models[1]["id"], "last");
+    assert_eq!(models[1]["isDefault"], true);
+    assert_eq!(models[1]["thinkingOptions"][0]["id"], "high");
+    assert!(cursor_models("cursor", &json!({"models":[response["models"][1]]}), None).is_err());
+}
+
+#[test]
 fn grouped_config_options_preserve_selected_model_and_thinking() {
     let native = json!({"configOptions":[
         {"id":"models","category":"model","type":"select","currentValue":"second","options":[{"name":"group","options":[{"value":"first","name":"First"},{"value":"second","name":"Second","description":"Selected model"}]}]},

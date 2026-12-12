@@ -1079,6 +1079,16 @@ impl AgentManager {
         options: Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        let (snapshot, permission) = self.wait_for_state(actor, id, options, cancel).await?;
+        Ok(json!({"status":snapshot["status"],"permission":permission,"lastMessage":self.last_assistant_message(id).await?}))
+    }
+    pub(super) async fn wait_for_state(
+        &self,
+        actor: &Value,
+        id: &str,
+        options: Value,
+        cancel: CancellationToken,
+    ) -> Result<(Value, Value)> {
         self.authorize(actor, id).await?;
         let preparation = self.keep_runtime(id).await;
         // Start waits retain deliberate provider preparation; finish waits only
@@ -1116,9 +1126,7 @@ impl AgentManager {
                 || (start_only
                     && (snapshot["activeTurn"].is_object() || snapshot["status"] == "error"))
             {
-                return Ok(
-                    json!({"status":snapshot["status"],"permission":permission,"lastMessage":self.last_assistant_message(id).await?}),
-                );
+                return Ok((snapshot, permission));
             }
             let remaining = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
             tokio::select! {_=cancel.cancelled()=>bail!("wait_for_agent aborted"),_=async{match remaining{Some(duration)=>tokio::time::sleep(duration).await,None=>std::future::pending::<()>().await}}=>bail!("wait_for_agent timed out"),event=events.recv()=>match event{Ok(_)=>{},Err(broadcast::error::RecvError::Lagged(_))=>{},Err(_)=>bail!("Agent observation closed")}}
@@ -1798,16 +1806,19 @@ impl AgentManager {
                         key.starts_with("paseo.open-agent-tab.") && value == "true"
                     })
                 });
-            if detach {
+            let result = if detach {
                 Box::pin(self.control(
                     &json!({"kind":"system","source":"archive-cascade"}),
                     child_id,
                     "detach",
                     json!({}),
                 ))
-                .await?;
+                .await
             } else {
-                Box::pin(self.archive(actor, child_id)).await?;
+                Box::pin(self.archive(actor, child_id)).await
+            };
+            if let Err(error) = result {
+                tracing::warn!(parent_id = id, agent_id = child_id, detach, %error, "Agent archive cascade failed for child");
             }
         }
         Ok(json!({"archivedAt":archived_at}))
@@ -2041,6 +2052,43 @@ mod tests {
                 assert_eq!(path.exists(), history != "missing");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_cascade_archives_healthy_child_when_sibling_write_fails() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let store = manager
+            .storage
+            .get_or_init(|| async { AgentStorage::new(app.home.clone()) })
+            .await;
+        for (id, cwd, labels) in [
+            ("parent", "/parent", json!({})),
+            ("healthy", "/healthy", json!({"paseo.parent-agent-id":"parent"})),
+            ("blocked", "/blocked", json!({"paseo.parent-agent-id":"parent"})),
+        ] {
+            store.upsert(json!({
+                "id":id,"provider":"mock","cwd":cwd,"lastStatus":"closed","labels":labels,
+                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+            })).await?;
+        }
+        let path = app.home.join("agents/blocked/blocked.json");
+        tokio::fs::rename(&path, path.with_extension("backup")).await?;
+        tokio::fs::create_dir(&path).await?;
+        app.automation.initialize().await?;
+
+        let result = manager.archive(&json!({"kind":"owner"}), "parent").await?;
+        let restarted = AgentStorage::new(app.home.clone());
+        assert!(result["archivedAt"].is_string());
+        assert!(restarted.get("healthy").await?.unwrap()["archivedAt"].is_string());
+        assert!(store.get("blocked").await?.unwrap()["archivedAt"].is_null());
+        app.automation.shutdown().await?;
         Ok(())
     }
 

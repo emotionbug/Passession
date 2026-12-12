@@ -323,14 +323,19 @@ impl DurableLog {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(Value::Null);
-        let env_size = std::env::var("PASEO_LOG_ROTATE_SIZE").ok();
-        let size = config
-            .pointer("/log/file/rotate/maxSize")
-            .and_then(Value::as_str)
-            .or(env_size.as_deref())
+        // As for every other setting, a launch override wins over the stored value.
+        let env_size = std::env::var("PASEO_LOG_FILE_ROTATE_SIZE").ok();
+        let size = env_size
+            .as_deref()
             .and_then(parse_size)
+            .or_else(|| {
+                config
+                    .pointer("/log/file/rotate/maxSize")
+                    .and_then(Value::as_str)
+                    .and_then(parse_size)
+            })
             .unwrap_or(10 * 1024 * 1024);
-        let env_count = std::env::var("PASEO_LOG_ROTATE_COUNT")
+        let env_count = std::env::var("PASEO_LOG_FILE_ROTATE_COUNT")
             .ok()
             .and_then(|value| {
                 value
@@ -343,10 +348,12 @@ impl DurableLog {
                     .ok()
             })
             .filter(|value| *value > 0);
-        let count = config
-            .pointer("/log/file/rotate/maxFiles")
-            .and_then(Value::as_u64)
-            .or(env_count)
+        let count = env_count
+            .or_else(|| {
+                config
+                    .pointer("/log/file/rotate/maxFiles")
+                    .and_then(Value::as_u64)
+            })
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| *value > 0)
             .unwrap_or(3);

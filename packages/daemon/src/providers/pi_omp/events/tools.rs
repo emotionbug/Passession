@@ -121,15 +121,15 @@ pub fn tool_item(
             }
         }
     }
+    let mut metadata = Value::Null;
     let detail = detail(
-        family,
-        name,
-        &display_name,
-        args,
-        result,
-        status == "failed",
+        family, name, &display_name, args, result, status == "failed", &mut metadata,
     );
-    json!({"type":"tool_call","callId":call_id,"name":display_name,"status":status,"detail":detail,"error":if status == "failed" {error.clone()} else {Value::Null}})
+    let mut item = json!({"type":"tool_call","callId":call_id,"name":display_name,"status":status,"detail":detail,"error":if status == "failed" {error.clone()} else {Value::Null}});
+    if !metadata.is_null() {
+        item["metadata"] = metadata;
+    }
+    item
 }
 /// `failed`: the result's text is the row's error, which the client shows beside the detail.
 fn detail(
@@ -139,10 +139,14 @@ fn detail(
     args: &Value,
     result: &Value,
     failed: bool,
+    metadata: &mut Value,
 ) -> Value {
     let omp = family == "omp";
-    let output = text(result);
     let details = &result["details"];
+    if name == "edit" && let Some(edit) = edit_detail(omp, args, details, metadata) {
+        return edit;
+    }
+    let output = text(result);
     if omp {
         if name == "write"
             && string(&args["path"]).starts_with("xd://")
@@ -150,7 +154,7 @@ fn detail(
         {
             let decoded =
                 serde_json::from_str::<Value>(string(&args["content"])).unwrap_or(Value::Null);
-            return detail(family, display_name, display_name, &decoded, result, failed);
+            return detail(family, display_name, display_name, &decoded, result, failed, metadata);
         }
         match name {
             "task" => {
@@ -212,10 +216,12 @@ fn detail(
                     .iter()
                     .find(|v| v.is_object())
                     .unwrap_or(&Value::Null);
+                // A shell job's `label` is its whole command line; OMP 19.5 also names the
+                // step that is running, or the last one of a settled command.
                 let label = if let (Some(t), Some(s), Some(l)) = (
                     first(&[&job["type"]]),
                     first(&[&job["status"]]),
-                    first(&[&job["label"], &job["id"]]),
+                    first(&[&job["step"], &job["label"], &job["id"]]),
                 ) {
                     format!("{t} {s}: {l}")
                 } else {
@@ -368,6 +374,9 @@ fn detail(
                 put(&mut d, "result", output.as_deref());
                 return d;
             }
+            if omp {
+                put(metadata, "readRevision", first(&[&details["rev"], &args["rev"]]));
+            }
             let mut d = json!({"type":"read","filePath":path});
             put(
                 &mut d,
@@ -412,58 +421,6 @@ fn detail(
         }
         _ => json!({"type":"unknown","input":args,"output":result}),
     };
-    if name == "edit" {
-        let first_edit = &args["edits"][0];
-        let old = first_edit["oldText"]
-            .as_str()
-            .or(args["old_string"].as_str())
-            .or(args["oldString"].as_str());
-        let new = first_edit["newText"]
-            .as_str()
-            .or(args["new_string"].as_str())
-            .or(args["newString"].as_str());
-        let patch_path = if omp {
-            cached_regex!(r"(?m)^\[(.+?)#[^\]\n]+\]")
-                .captures(string(&args["input"]))
-                .map(|c| c[1].to_owned())
-        } else {
-            None
-        };
-        let override_path = if omp {
-            first(&[&details["path"], &details["filePath"]]).or(patch_path.as_deref())
-        } else {
-            None
-        };
-        let path = override_path.or_else(|| {
-            if args["edits"].is_array() || (old.is_some_and(|s| !s.is_empty()) && new.is_some()) {
-                args["path"].as_str()
-            } else {
-                None
-            }
-        });
-        if let Some(path) = path {
-            d = json!({"type":"edit","filePath":path});
-            put(
-                &mut d,
-                "oldString",
-                if override_path.is_some() {
-                    first(&[&details["oldText"], &details["old_string"]])
-                } else {
-                    old
-                },
-            );
-            put(
-                &mut d,
-                "newString",
-                if override_path.is_some() {
-                    first(&[&details["newText"], &details["new_string"]])
-                } else {
-                    new
-                },
-            );
-            put(&mut d, "unifiedDiff", details["diff"].as_str());
-        }
-    }
     if !omp
         && name == "ask_user_question"
         && details["answers"].is_array()
@@ -513,6 +470,156 @@ fn detail(
         d = json!({"type":"sub_agent","subAgentType":first(&[&args["agent"],&args["subagent_type"]]),"description":first(&[&args["description"],&args["task"],&args["prompt"]]),"log":output.as_deref().unwrap_or("").trim()});
     }
     d
+}
+fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -> Option<Value> {
+    use std::fmt::Write as _;
+
+    let (files, result_path) = if omp {
+        (array(&details["perFileResults"]), first(&[&details["path"], &details["filePath"]]))
+    } else {
+        (&[][..], None)
+    };
+    // While running, use the requested paths. Once OMP reports results, use the paths
+    // actually applied (including move destinations), not the requested or failed paths.
+    let input_paths = if omp && result_path.is_none() && files.is_empty() {
+        edit_input_paths(string(&args["input"]))
+    } else {
+        Vec::new()
+    };
+    let mut applied = files
+        .iter()
+        .filter(|file| file["isError"] != true)
+        .filter_map(|file| first(&[&file["path"]]));
+    let override_path = applied.next().or(result_path)
+        .or_else(|| input_paths.first().map(String::as_str));
+    let first_edit = &args["edits"][0];
+    let old = first_edit["oldText"].as_str()
+        .or(args["old_string"].as_str()).or(args["oldString"].as_str());
+    let new = first_edit["newText"].as_str()
+        .or(args["new_string"].as_str()).or(args["newString"].as_str());
+    let path = override_path.or_else(|| {
+        if args["edits"].is_array() || (old.is_some_and(|s| !s.is_empty()) && new.is_some()) {
+            args["path"].as_str()
+        } else {
+            None
+        }
+    })?;
+    let mut d = json!({"type":"edit","filePath":path});
+    if override_path.is_some() {
+        put(&mut d, "oldString", first(&[&details["oldText"], &details["old_string"]]));
+        put(&mut d, "newString", first(&[&details["newText"], &details["new_string"]]));
+    } else {
+        put(&mut d, "oldString", old);
+        put(&mut d, "newString", new);
+    }
+    if input_paths.len() > 1 {
+        metadata["additionalEditPaths"] = input_paths.into_iter().skip(1).collect::<Value>();
+    } else if let Some(next) = applied.next() {
+        let mut seen = std::collections::HashSet::from([path]);
+        let extra: Vec<Value> = std::iter::once(next)
+            .chain(applied)
+            .filter(|p| seen.insert(*p))
+            .map(Value::from)
+            .collect();
+        if !extra.is_empty() {
+            metadata["additionalEditPaths"] = Value::Array(extra);
+        }
+    }
+    let mut sections = String::new();
+    if files.len() > 1 {
+        for file in files {
+            let Some(path) = first(&[&file["path"]]) else { continue };
+            let failed = file["isError"] == true;
+            let key = if failed { "errorText" } else { "diff" };
+            let Some(body) = file[key].as_str().filter(|s| !s.is_empty()) else { continue };
+            if !sections.is_empty() {
+                sections.push('\n');
+            }
+            let prefix = if failed { "Not applied: " } else { "" };
+            write!(sections, "@@ {path} @@\n{prefix}{body}").unwrap();
+        }
+    }
+    if sections.is_empty() {
+        put(&mut d, "unifiedDiff", details["diff"].as_str());
+    } else {
+        d["unifiedDiff"] = Value::String(sections);
+    }
+    Some(d)
+}
+
+/// The files an OMP `edit` payload names, in order. Its first section selects the syntax:
+/// `@@:open path` (the default since OMP 19.5), `*** Edit File: path` (the earlier sloppy
+/// headers), apply-patch `*** Add|Update|Delete File: path`, otherwise hashline `[path#tag]`.
+/// Rows of another syntax further down are file content, not headers.
+pub(super) fn edit_input_paths(input: &str) -> Vec<String> {
+    fn decode(raw: &str) -> Option<String> {
+        if raw.starts_with('"') {
+            return serde_json::from_str::<String>(raw)
+                .ok()
+                .filter(|path| !path.is_empty());
+        }
+        (!raw.is_empty()).then(|| raw.to_owned())
+    }
+    // The header before a trailing `all` word, when it has one.
+    fn before_all(raw: &str) -> Option<&str> {
+        raw.rsplit_once(char::is_whitespace)
+            .filter(|(_, last)| last.eq_ignore_ascii_case("all"))
+            .map(|(path, _)| path.trim_end())
+    }
+    let lines = || {
+        input
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+    };
+    let starred =
+        cached_regex!(r"(?i)^\*{3}[ \t]+(?:(Edit|Add|Update|Delete)[ \t]+File:|Move[ \t]+to:)[ \t]*(.*)$");
+    let mut head = lines().filter(|line| !line.trim_matches([' ', '\t']).is_empty());
+    let mut first_line = head.next().unwrap_or("");
+    if cached_regex!(r"(?i)^\*{3}[ \t]+Begin Patch[ \t]*$").is_match(first_line) {
+        first_line = head.next().unwrap_or("");
+    }
+    let mut paths: Vec<String> = Vec::new();
+    let mut push = |path: Option<String>| {
+        if let Some(path) = path.filter(|path| !paths.contains(path)) {
+            paths.push(path);
+        }
+    };
+    if first_line == "@@:begin" || first_line == "@@:open" || first_line.starts_with("@@:open ") {
+        for line in lines().take_while(|line| *line != "@@:end") {
+            if let Some(raw) = line.strip_prefix("@@:open ") {
+                let raw = raw.trim();
+                // OMP reads a header ending in `all` as a directive, not as a file.
+                if before_all(raw).is_none() && !raw.eq_ignore_ascii_case("all") {
+                    push(decode(raw));
+                }
+            }
+        }
+    } else if let Some(header) = starred.captures(first_line) {
+        let sloppy = header
+            .get(1)
+            .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("edit"));
+        for line in lines() {
+            let Some(found) = starred.captures(line) else {
+                continue;
+            };
+            let edit = found
+                .get(1)
+                .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("edit"));
+            let raw = found[2].trim();
+            if sloppy && edit {
+                // `path all` replaced every match; the word is not part of the path.
+                push(decode(before_all(raw).unwrap_or(raw)));
+            } else if !sloppy && !edit {
+                push((!raw.is_empty()).then(|| raw.to_owned()));
+            }
+        }
+    } else {
+        let hashline = cached_regex!(r"^\[(.+?)#[^\]\n]+\]");
+        for line in lines() {
+            push(hashline.captures(line).map(|found| found[1].to_owned()));
+        }
+    }
+    paths
 }
 pub fn plain(label: &str, text: Option<&str>) -> Value {
     let mut d = json!({"type":"plain_text","label":label});

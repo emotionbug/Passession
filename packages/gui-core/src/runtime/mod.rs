@@ -34,6 +34,7 @@ pub(crate) struct Core {
     pub config: CoreConfig,
     queue: Arc<EventQueue>,
     pub store: RefCell<Store>,
+    store_write: tokio::sync::Mutex<()>,
     pub hosts: RefCell<Vec<Rc<Host>>>,
     /// GUI requests and operations still owed a `Response`, by request id.
     pub requests: RefCell<HashMap<RequestId, CancellationToken>>,
@@ -68,6 +69,7 @@ impl Core {
     fn new(config: CoreConfig, queue: Arc<EventQueue>) -> Rc<Self> {
         Rc::new(Self {
             store: RefCell::new(Store::new(&config.state_dir)),
+            store_write: tokio::sync::Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             tailnet: tailnet::Tailnet::new(config.tailnet_key_store.clone()),
             config,

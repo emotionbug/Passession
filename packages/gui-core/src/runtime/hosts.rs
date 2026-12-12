@@ -214,7 +214,6 @@ impl Host {
         self.link.borrow().rtt
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn reconnect_enabled(&self) -> bool {
         self.link.borrow().enabled
     }
@@ -1351,7 +1350,7 @@ pub(crate) async fn merge_into(
 }
 
 async fn save(core: &Rc<Core>) {
-    if let Err(error) = store::save_now(core).await {
+    if let Err(error) = store::save_now(core, None).await {
         core.store.borrow_mut().error = Some(error.clone());
         core.error(None, error);
     }
@@ -1401,8 +1400,14 @@ pub(crate) async fn refresh_hosts(core: &Rc<Core>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Flutter `_discoverRoutes`: online connected hosts of an origin become routed hosts.
-pub(crate) async fn discover_routes(core: &Rc<Core>, origin: &Rc<Host>, directory: Value) {
-    let rows = directory["hosts"].as_array().cloned().unwrap_or_default();
+pub(crate) fn discover_routes(core: &Rc<Core>, origin: &Rc<Host>, directory: &Value) {
+    if core.closing.get() || !core.contains(origin) {
+        return;
+    }
+    let Some(rows) = directory["hosts"].as_array() else {
+        return;
+    };
+    let origin_id = origin.server_id();
     for row in rows {
         let Some(id) = row["serverId"]
             .as_str()
@@ -1411,7 +1416,7 @@ pub(crate) async fn discover_routes(core: &Rc<Core>, origin: &Rc<Host>, director
         else {
             continue;
         };
-        let route = format!("{}/{id}", origin.server_id());
+        let route = format!("{origin_id}/{id}");
         if core.host_for(&id).is_some()
             || row["enabled"] != true
             || row["status"] != "online"
@@ -1435,34 +1440,40 @@ pub(crate) async fn discover_routes(core: &Rc<Core>, origin: &Rc<Host>, director
             core.next_key(),
             config.clone(),
             id.clone(),
-            Some(origin.server_id()),
+            Some(origin_id.clone()),
             vec![config],
             None,
         );
-        attach(core, &host);
-        match connect(core, &host).await {
-            Ok(_) if !core.closing.get() && core.host_for(&id).is_none() => {
-                match store::read_replica(core, id.clone()).await {
+        let core = core.clone();
+        let origin = origin.clone();
+        tokio::task::spawn_local(async move {
+            attach(&core, &host);
+            let result = connect(&core, &host).await;
+            if result.is_ok() {
+                match store::read_replica(&core, id.clone()).await {
                     Ok(Some(replica)) => host.dir.borrow_mut().apply_replica(replica),
                     Ok(None) => {}
-                    Err(error) => *host.error.borrow_mut() = Some(error),
+                    Err(error) => core.error(Some(&id), error),
                 }
+            }
+            if result.is_ok()
+                && !core.closing.get()
+                && core.contains(&origin)
+                && core.host_for(&id).is_none()
+            {
                 core.hosts.borrow_mut().push(host.clone());
-                directory::refresh_host(core, &host);
-                store::schedule_save(core);
-            }
-            Ok(_) => {
+                directory::refresh_host(&core, &host);
+                store::schedule_save(&core);
+            } else {
                 host.link.borrow_mut().enabled = false;
-                close_link(core, &host);
+                close_link(&core, &host);
+                if let Err(error) = result {
+                    *origin.error.borrow_mut() = Some(error);
+                }
             }
-            Err(error) => {
-                host.link.borrow_mut().enabled = false;
-                close_link(core, &host);
-                *origin.error.borrow_mut() = Some(error);
-            }
-        }
-        core.routing.borrow_mut().remove(&route);
-        core.touch();
+            core.routing.borrow_mut().remove(&route);
+            core.touch();
+        });
     }
 }
 
@@ -1855,8 +1866,208 @@ pub(crate) async fn shutdown(core: &Rc<Core>) {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    pub(in crate::runtime) async fn test_connection(
+        core: &Rc<Core>,
+        host: &Rc<Host>,
+    ) -> (Rc<Conn>, tokio::sync::mpsc::Receiver<paseo_client::transport::HostFrame>) {
+        use paseo_client::{DaemonClient, IncomingFrame, transport::HostFrame};
+        use tokio::sync::mpsc;
+        let (outgoing, mut outbound) = mpsc::channel(16);
+        let (inbound, incoming) = mpsc::channel(16);
+        let info = json!({"type":"session","message":{"type":"status","payload":{
+            "status":"server_info","protocolVersion":1,"serverId":host.server_id(),
+            "features":{"ownedSubscriptions":true,"workspaceMultiplicity":true}
+        }}});
+        inbound.send(Ok(IncomingFrame::Json(info))).await.unwrap();
+        let cancel = core.cancel.child_token();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            stop.cancelled().await;
+            drop(inbound);
+        });
+        let client = DaemonClient::from_transport(
+            outgoing,
+            incoming,
+            cancel,
+            task,
+            "test-client",
+            "test",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outbound.recv().await, Some(HostFrame::Text(_))));
+        let opened = Opened {
+            client: Arc::new(client),
+            inbound: mpsc::unbounded_channel().1,
+            control: mpsc::unbounded_channel().0,
+            liveness: Default::default(),
+            security: None,
+        };
+        let mut link = host.link.borrow_mut();
+        let conn = Conn::new(link.generation, &opened);
+        link.conn = Some(conn.clone());
+        link.status = Status::Connected;
+        (conn, outbound)
+    }
+
+    pub(in crate::runtime) async fn test_request(
+        outbound: &mut tokio::sync::mpsc::Receiver<paseo_client::transport::HostFrame>,
+    ) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("request stalled");
+        let Some(paseo_client::transport::HostFrame::Text(text)) = frame else {
+            panic!("expected a session request");
+        };
+        let mut wire: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(wire["type"], "session");
+        wire["message"].take()
+    }
+
+    #[tokio::test]
+    async fn stalled_route_does_not_delay_another_connected_host() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let core = Core::new(
+                    crate::CoreConfig {
+                        state_dir: dir.path().to_owned(),
+                        daemon_home: None,
+                        default_endpoint: None,
+                        tailnet_key_store: None,
+                    },
+                    Arc::new(crate::events::EventQueue::new(Arc::new(|| {}))),
+                );
+                let config = json!({"id":"origin","endpoint":"localhost:6767","label":"origin"});
+                let origin = Host::new(
+                    core.next_key(),
+                    config.clone(),
+                    "origin".into(),
+                    None,
+                    vec![config],
+                    None,
+                );
+                core.hosts.borrow_mut().push(origin.clone());
+                let (conn, mut outbound) = test_connection(&core, &origin).await;
+                discover_routes(&core, &origin, &json!({"hosts":[
+                    {"serverId":"slow","enabled":true,"status":"online"},
+                    {"serverId":"ready","enabled":true,"status":"online"}
+                ]}));
+                let first = test_request(&mut outbound).await;
+                let second = test_request(&mut outbound).await;
+                assert_eq!(first["type"], "hosts.route.open.request");
+                assert_eq!(second["type"], "hosts.route.open.request");
+                let (slow, ready) = if first["serverId"] == "slow" {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_eq!(slow["serverId"], "slow");
+                assert_eq!(ready["serverId"], "ready");
+                requests::handle_message(&core, &origin, &conn, json!({
+                    "type":"hosts.route.open.response",
+                    "payload":{"requestId":ready["requestId"],"routeId":"r"}
+                }));
+                let hello = test_request(&mut outbound).await;
+                assert_eq!(hello["type"], "hosts.route.frame.request");
+                assert_eq!(hello["routeId"], "r");
+                let greeting = json!({"type":"session","message":{"type":"status","payload":{
+                    "status":"server_info","protocolVersion":1,"serverId":"ready",
+                    "features":{"ownedSubscriptions":true,"workspaceMultiplicity":true}
+                }}});
+                requests::handle_message(&core, &origin, &conn, json!({
+                    "type":"hosts.route.frame",
+                    "payload":{"subscriptionId":"r","data":greeting.to_string(),"binary":false}
+                }));
+                let feed = test_request(&mut outbound).await;
+                let inner: Value = serde_json::from_str(feed["data"].as_str().unwrap()).unwrap();
+                assert_eq!(inner["message"]["type"], "session.events.set_subscription.request");
+                assert_eq!(core.host_for("ready").unwrap().origin.as_deref(), Some("origin"));
+                assert!(core.host_for("slow").is_none());
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_id_on_another_host_preserves_original_response() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let notified = Arc::new(tokio::sync::Notify::new());
+                let wake = notified.clone();
+                let queue = Arc::new(crate::events::EventQueue::new(Arc::new(move || {
+                    wake.notify_one();
+                })));
+                let core = Core::new(
+                    crate::CoreConfig {
+                        state_dir: dir.path().to_owned(),
+                        daemon_home: None,
+                        default_endpoint: None,
+                        tailnet_key_store: None,
+                    },
+                    queue.clone(),
+                );
+                for id in ["first", "second"] {
+                    let config = json!({"id":id});
+                    core.hosts.borrow_mut().push(Host::new(
+                        core.next_key(),
+                        config.clone(),
+                        id.into(),
+                        None,
+                        vec![config],
+                        None,
+                    ));
+                }
+                let host = core.host_for("first").unwrap();
+                let (conn, mut outbound) = test_connection(&core, &host).await;
+                let send = |host_id: &str| {
+                    requests::gui_request(
+                        &core,
+                        host_id.into(),
+                        "same".into(),
+                        json!({"type":"project.list.request"}),
+                        "project.list.response".into(),
+                        Some(Duration::from_secs(1)),
+                    );
+                };
+                send("first");
+                let request = test_request(&mut outbound).await;
+                send("second");
+                let mut events = Vec::new();
+                while queue.stage(&mut events) {}
+                assert!(events.iter().any(|event| matches!(
+                    event, crate::CoreEvent::Error { host_id: Some(id), error }
+                    if id == "second" && error.code == "INVALID_REQUEST"
+                )));
+                requests::handle_message(&core, &host, &conn, json!({
+                    "type":"project.list.response",
+                    "payload":{"requestId":request["requestId"],"projects":[{"projectId":"first-project"}]}
+                }));
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        while queue.stage(&mut events) {}
+                        if events.iter().any(|event| matches!(
+                            event, crate::CoreEvent::Response { host_id, request_id, result: Ok(body) }
+                            if host_id == "first" && request_id == "same"
+                                && body["projects"][0]["projectId"] == "first-project"
+                        )) {
+                            break;
+                        }
+                        notified.notified().await;
+                    }
+                })
+                .await
+                .expect("original request lost its response");
+                core.cancel.cancel();
+            })
+            .await;
+    }
 
     #[test]
     fn liveness_cadence_preserves_background_lease_and_resets_on_resume() {

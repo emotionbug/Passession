@@ -142,6 +142,46 @@ async fn legacy_disconnecting_record_never_resumes_remote_authority() {
     assert!(!path.exists());
 }
 #[tokio::test]
+async fn pending_hub_enrollment_does_not_block_transport_start_or_shutdown() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let app = crate::state::AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    app.config
+        .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let record = pending(&format!("http://{address}"));
+    record::persist(&home.join("hub-relationship.json"), &record)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), app.transport.initialize())
+        .await
+        .expect("transport must not wait for Hub")
+        .unwrap();
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("pending enrollment must be resumed")
+        .unwrap();
+    let mut first_byte = [0];
+    tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut first_byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_byte, *b"P");
+    assert_eq!(app.transport.hub.status().await["state"], "connecting");
+    // Keep the Hub socket open without sending a response.
+    tokio::time::timeout(Duration::from_secs(2), app.transport.shutdown())
+        .await
+        .expect("a stalled enrollment must not prevent shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn enrollment_retry_sends_identical_durable_id_and_verifier() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

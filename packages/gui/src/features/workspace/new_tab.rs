@@ -1867,23 +1867,21 @@ impl WaNewTabView {
                 }
             }
             Req::Images => match result.map(|v| ops::open_envelope(&v)) {
-                Ok(Ok(body)) => self
-                    .images
-                    .extend(array_of(&body, "images").iter().cloned()),
-                Ok(Err(error)) => {
-                    if let Some(name) = error.get("invalidImageFile").and_then(Value::as_str) {
-                        self.toast_upload_error(ctx, &attachments::invalid_image_file_message(name));
-                    } else {
-                        self.toast_upload_error(ctx, str_of(&error, "message"));
-                    }
+                Ok(Ok(body)) => {
+                    self.images.extend(array_of(&body, "images").iter().cloned());
+                    self.report_attachment_errors(ctx, &body);
                 }
+                Ok(Err(error)) => self.toast_upload_error(ctx, str_of(&error, "message")),
                 Err(error) => self.toast_upload_error(ctx, &error.to_string()),
             },
             #[cfg(not(target_arch = "wasm32"))]
             Req::Dropped => {
                 self.drop_pending = false;
                 match result.map(|v| ops::open_envelope(&v)) {
-                    Ok(Ok(body)) => self.attach_dropped(ctx, array_of(&body, "files")),
+                    Ok(Ok(body)) => {
+                        self.attach_dropped(ctx, array_of(&body, "files"));
+                        self.report_attachment_errors(ctx, &body);
+                    }
                     Ok(Err(error)) => self.toast_upload_error(ctx, str_of(&error, "message")),
                     Err(error) => self.toast_upload_error(ctx, &error.to_string()),
                 }
@@ -1892,9 +1890,12 @@ impl WaNewTabView {
                 self.upload_name = None;
                 match result.map(|v| ops::open_envelope(&v)) {
                     Ok(Ok(body)) => {
-                        self.attachments
-                            .extend(array_of(&body, "files").iter().cloned());
-                        self.sync_forge(cx, ctx);
+                        let files = array_of(&body, "files");
+                        if !files.is_empty() {
+                            self.attachments.extend(files.iter().cloned());
+                            self.sync_forge(cx, ctx);
+                        }
+                        self.report_attachment_errors(ctx, &body);
                     }
                     Ok(Err(error)) => self.toast_upload_error(ctx, str_of(&error, "message")),
                     Err(error) => self.toast_upload_error(ctx, &error.to_string()),
@@ -1933,6 +1934,22 @@ impl WaNewTabView {
                     target,
                 });
             }
+        }
+    }
+
+    fn report_attachment_errors(&self, ctx: &mut UiContext, body: &Value) {
+        let errors = array_of(body, "errors");
+        if !errors.is_empty() {
+            let messages: Vec<_> = errors
+                .iter()
+                .map(|error| {
+                    if let Some(name) = error.get("invalidImageFile").and_then(Value::as_str) {
+                        return attachments::invalid_image_file_message(name);
+                    }
+                    str_or(error, "message", &t("composer.errors.uploadFailed")).to_owned()
+                })
+                .collect();
+            self.toast_upload_error(ctx, &messages.join("\n"));
         }
     }
 
@@ -2300,28 +2317,7 @@ impl WaNewTabView {
                     );
                 }
                 (PlatformReq::Paste, Ok(PlatformValue::Clipboard(content))) => {
-                    if content.images.is_empty() {
-                        ctx.effects.push(UiEffect::Toast {
-                            message: t("composer.errors.noClipboardImage"),
-                            is_error: true,
-                        });
-                    } else {
-                        let images = content
-                            .images
-                            .iter()
-                            .map(|image| {
-                                attachments::clipboard_image_mime(image)
-                                    .map(|mime| encode_image(&image.bytes, mime))
-                            })
-                            .collect::<Result<Vec<_>, _>>();
-                        match images {
-                            Ok(images) => self.images.extend(images),
-                            Err(error) => ctx.effects.push(UiEffect::Toast {
-                                message: error.message(),
-                                is_error: true,
-                            }),
-                        }
-                    }
+                    self.paste_images(ctx, &content.images);
                 }
                 (PlatformReq::Paste, Err(_)) => {
                     ctx.effects.push(UiEffect::Toast {
@@ -2338,6 +2334,23 @@ impl WaNewTabView {
         }
     }
 
+    fn paste_images(&mut self, ctx: &mut UiContext, images: &[paseo_gui_platform::ClipboardImage]) {
+        if images.is_empty() {
+            ctx.toast(t("composer.errors.noClipboardImage"), true);
+            return;
+        }
+        let mut error = None;
+        for image in images {
+            match attachments::clipboard_image_mime(image) {
+                Ok(mime) => self.images.push(encode_image(&image.bytes, mime)),
+                Err(failure) => error = Some(failure),
+            }
+        }
+        if let Some(error) = error {
+            ctx.toast(error.message(), true);
+        }
+    }
+
     fn import_images(&mut self, ctx: &UiContext, files: Vec<attachments::SelectedFile>) {
         let id = ctx
             .core
@@ -2347,19 +2360,9 @@ impl WaNewTabView {
         self.pending.track_operation(id, Req::Images);
     }
 
-    /// actions.ts uploadFileAttachments: every file is size-checked before any upload starts.
-    fn upload_files(&mut self, ctx: &mut UiContext, files: Vec<ops::UploadFile>) {
-        if let Err(too_large) =
-            attachments::check_upload_sizes(files.iter().map(|f| (f.name.as_str(), f.size)))
-        {
-            let message = ta(
-                "composer.errors.fileTooLarge",
-                &[("size", "50MB"), ("fileName", &too_large.file_name)],
-            );
-            ctx.effects.push(UiEffect::Toast {
-                message,
-                is_error: true,
-            });
+    fn upload_files(&mut self, ctx: &mut UiContext, mut files: Vec<ops::UploadFile>) {
+        ops::keep_uploadable_files(ctx, &mut files);
+        if files.is_empty() {
             return;
         }
         if !self.connected {
@@ -3651,27 +3654,27 @@ impl WaNewTabView {
     }
 }
 
-/// Reads and encodes picked images off the GUI thread (`{"ok", "payload": {"images"}}`).
+/// Reads and encodes picked images off the GUI thread.
 fn encode_images(files: &[attachments::SelectedFile]) -> Value {
     let mut images = Vec::with_capacity(files.len());
+    let mut errors = Vec::new();
     for file in files {
         match encode_picked_image(file) {
             Ok(image) => images.push(image),
             Err(attachments::ImageImportError::InvalidFile(name)) => {
-                return json!({ "ok": false, "error": { "invalidImageFile": name } });
+                errors.push(json!({ "invalidImageFile": name }));
             }
-            Err(error) => {
-                return json!({ "ok": false, "error": { "message": error.message() } });
-            }
+            Err(error) => errors.push(json!({ "message": error.message() })),
         }
     }
-    json!({ "ok": true, "payload": { "images": images } })
+    json!({ "ok": true, "payload": { "images": images, "errors": errors } })
 }
 
 /// Inspects dropped files off the GUI thread before routing them to the image tray or upload.
 #[cfg(not(target_arch = "wasm32"))]
 fn stat_files(paths: Vec<std::path::PathBuf>) -> Value {
     let mut files = Vec::with_capacity(paths.len());
+    let mut errors = Vec::new();
     for path in paths {
         match StatFile::inspect(path) {
             Ok(stat) => files.push(json!({
@@ -3680,12 +3683,10 @@ fn stat_files(paths: Vec<std::path::PathBuf>) -> Value {
                 "size": stat.file.size,
                 "isImage": stat.is_image,
             })),
-            Err(error) => {
-                return json!({ "ok": false, "error": { "message": error } });
-            }
+            Err(error) => errors.push(json!({ "message": error })),
         }
     }
-    json!({ "ok": true, "payload": { "files": files } })
+    json!({ "ok": true, "payload": { "files": files, "errors": errors } })
 }
 
 /// Forgets a pending timeout; its event is then ignored.
@@ -4122,7 +4123,46 @@ mod completion_tests {
     }
 
     #[test]
-    fn new_session_local_file_operations_preserve_images_and_stat_errors() {
+    fn new_session_upload_keeps_successes_when_other_files_fail() {
+        let mut h = Harness::new(false, false);
+        let attachment = json!({"id": "good", "fileName": "valid.txt", "path": "/uploads/valid.txt"});
+        h.view.upload_name = Some("valid.txt".into());
+        h.deliver_operation(
+            Req::Upload,
+            json!({"ok": true, "payload": {
+                "files": [attachment.clone()],
+                "errors": [{"message": "gone.txt: Missing"}, {"message": "full.txt: Disk full"}]
+            }}),
+        );
+        assert_eq!(h.view.attachments, vec![attachment]);
+        assert!(h.view.upload_name.is_none());
+        assert!(h.ctx.effects.iter().any(|effect| matches!(
+            effect, UiEffect::Toast { message, is_error: true }
+                if message == "gone.txt: Missing\nfull.txt: Disk full"
+        )));
+    }
+
+    #[test]
+    fn new_session_upload_starts_for_small_file_even_if_an_oversized_file_was_selected() {
+        let mut h = Harness::new(false, false);
+        h.view.connected = true;
+        let files = [("large.txt", attachments::FILE_UPLOAD_MAX_BYTES + 1), ("small.txt", 5)]
+            .into_iter()
+            .map(|(name, size)| {
+                ops::UploadFile::from_path(
+                    h.dir.join(name), name.to_owned(), "text/plain".to_owned(), size,
+                )
+            })
+            .collect();
+        h.view.upload_files(&mut h.ctx, files);
+        assert_eq!(h.view.upload_name.as_deref(), Some("small.txt"));
+        assert!(h.ctx.effects.iter().any(|effect| matches!(
+            effect, UiEffect::Toast { message, is_error: true } if message.contains("large.txt")
+        )));
+    }
+
+    #[test]
+    fn new_session_attachment_batches_keep_good_items_and_report_failures() {
         let mut h = Harness::new(false, false);
         use base64::Engine;
         let path = h.dir.join("한글 그림");
@@ -4135,25 +4175,6 @@ mod completion_tests {
             size: bytes.len() as u64,
             temporary: false,
         };
-        h.deliver_operation(Req::Images, encode_images(&[picked]));
-        assert_eq!(
-            h.view.images,
-            vec![json!({
-                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                "mimeType": "image/png",
-                "fileName": "한글 그림.jpg",
-            })]
-        );
-        assert!(
-            !h.ctx
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, UiEffect::Toast { .. }))
-        );
-
-        let stat = stat_files(vec![path]);
-        assert_eq!(stat["payload"]["files"][0]["isImage"], true);
-
         let malformed = attachments::SelectedFile {
             path: h.dir.join("opaque.jpg"),
             name: "opaque.jpg".into(),
@@ -4162,29 +4183,53 @@ mod completion_tests {
             temporary: false,
         };
         std::fs::write(&malformed.path, "not jpg").unwrap();
-        h.deliver_operation(Req::Images, encode_images(&[malformed]));
-        assert_eq!(h.view.images.len(), 1);
+        h.deliver_operation(Req::Images, encode_images(&[malformed, picked]));
+        assert_eq!(
+            h.view.images,
+            vec![json!({
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": "image/png",
+                "fileName": "한글 그림.jpg",
+            })]
+        );
         assert!(h.ctx.effects.iter().any(|effect| matches!(
             effect, UiEffect::Toast { message, is_error: true } if message.starts_with("opaque.jpg:")
         )));
 
         let text_path = h.dir.join("한글 문서.txt");
         std::fs::write(&text_path, "attachment contents").unwrap();
+        let missing = h.dir.join("없는 문서.txt");
         h.view.connected = true;
         h.view.drop_pending = true;
-        h.deliver_operation(Req::Dropped, stat_files(vec![text_path]));
+        let stat = stat_files(vec![missing, path, text_path]);
+        assert_eq!(stat["payload"]["files"][0]["isImage"], true);
+        h.deliver_operation(Req::Dropped, stat);
         assert!(!h.view.drop_pending);
         assert_eq!(h.view.upload_name.as_deref(), Some("한글 문서.txt"));
-
-        let missing = h.dir.join("없는 문서.txt");
-        let failure = stat_files(vec![missing]);
-        let message = failure["error"]["message"].as_str().unwrap().to_owned();
-        h.view.drop_pending = true;
-        h.deliver_operation(Req::Dropped, failure);
-        assert!(!h.view.drop_pending);
-        assert!(h.view.attachments.is_empty());
         assert!(h.ctx.effects.iter().any(|effect| matches!(
-            effect, UiEffect::Toast { message: actual, is_error: true } if actual == &message
+            effect, UiEffect::Toast { message, is_error: true } if message.starts_with("없는 문서.txt:")
+        )));
+    }
+
+    #[test]
+    fn new_session_clipboard_keeps_valid_images_when_another_image_is_invalid() {
+        let mut h = Harness::new(false, false);
+        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let images = [
+            paseo_gui_platform::ClipboardImage {
+                bytes: Arc::new(b"not a PNG".to_vec()),
+                mime_type: "image/png".into(),
+            },
+            paseo_gui_platform::ClipboardImage {
+                bytes: Arc::new(png),
+                mime_type: "text/plain".into(),
+            },
+        ];
+        h.view.paste_images(&mut h.ctx, &images);
+        assert_eq!(h.view.images, vec![encode_image(&images[1].bytes, "image/png")]);
+        assert!(h.ctx.effects.iter().any(|effect| matches!(
+            effect, UiEffect::Toast { message, is_error: true }
+                if message == &t("composer.errors.pasteImageFailed")
         )));
     }
 

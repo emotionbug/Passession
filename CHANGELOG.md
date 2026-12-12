@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- OMP 19.5: `/handoff --local` saves a brief of the conversation to a file on the host without calling a model, and replies with the file's path. The conversation and its context are unchanged. Other forms of `/handoff` work as before.
+- **Reload configuration from disk** and `paseo reload` list the settings in `config.json` that the daemon could not use, each with its reason.
+
+### Changed
+
+- The daemon starts when `config.json` has a setting it does not recognize or cannot accept. It runs without that setting and names it in `daemon.log` and on reload: a standalone setting falls back to its default, an agent or terminal profile is dropped from its list, and a provider is turned off. Before, one such setting stopped the daemon, and with it the desktop app. Settings that decide who can reach the daemon or what it loads (listen address, hostnames, trusted proxies, CORS, password, relay, MCP, web UI, service proxy, plugins) still stop it. The next settings change saved by the app or CLI rewrites the file without the unusable settings, after copying the previous file to `config.json.invalid`.
+- A daemon-to-daemon connection takes its port in the address field, as `host:port` or `[ipv6]:port`. Without a port, 6767 is used. The separate port field is gone.
+- `PASEO_LOG_FILE_ROTATE_SIZE` and `PASEO_LOG_FILE_ROTATE_COUNT` now set log rotation for a foreground daemon, as documented, and override `config.json`. The undocumented `PASEO_LOG_ROTATE_SIZE` and `PASEO_LOG_ROTATE_COUNT` are no longer read.
+- **Settings → Sidebar** no longer shows reorder arrows for a list with one item.
+- Passession supports OMP 19.5.0 and later. This does not change support for Pi or remove saved conversations.
+
+### Fixed
+
+- OMP: stopping a turn withdraws unread messages and shows what to resend. Removing a queued message no longer assigns its identity to the next one.
+- OMP: rewind works on a live prompt, including repeated prompts. Reopening the agent follows the new branch, with its own model and thinking selection.
+- OMP: `/fork` and `/fork <entry-id>` work after reopening an agent or changing models. Resuming the original no longer follows an extra copy created during the fork.
+- Changing OMP approval mode keeps the same conversation file. Reloading an agent uses its current approval mode, not the one it had when opened.
+- OMP: a prompt sent immediately after `/next-model` or `/next-thinking` uses the new selection.
+- OMP: dismissed questions cancel instead of submitting empty answers. Text edits preserve whitespace, invalid answers can be corrected, and secret input stays in standalone OMP.
+- OMP: manual usage refresh also refreshes OMP's quota cache. Reopened sessions use the account store of their OMP profile.
+- OMP 19.5: file edits name their file again. OMP 19.5 changed its default edit format, and edit cards showed no file while the edit ran, or at all when one edit changed several files. An edit of several files shows each file's changes under its path.
+- OMP 19.5: a reopened or imported conversation shows a "Context compacted" marker where OMP compacted or trimmed context while idle, and after `/shake`. Before, it showed a tool card named `idle-compaction-marker`, or nothing.
+- OMP 19.5: a waiting card for a background command names the step that is running rather than the whole command line.
+- OMP: approval requests list every file and move in an edit. When OMP offers both **Approve** and **Approve Once**, the default approves only this call. The timeline lists the files in a multi-file edit and counts each distinct file once.
+- OMP 19.5.1: a Git revision read names the revision and shows the content OMP returned. Its card no longer opens or previews the working-tree file as if it were the version read.
+- OMP: **Auto** stays selected across turns, agent restarts and imports instead of being replaced by the effort OMP chose for one turn. Models that list their supported efforts also offer **Off**.
+- OMP: a prompt stopped before the model starts, including by a spending limit, no longer leaves the agent running. Local command replies appear without a five-second wait, and `/clear` and `/handoff` refresh the context meter.
+- OMP: `/move`, `/cd`, `/wt` and `/worktree` no longer move the session away from the folder the agent's tools use. Open an agent in the target folder instead.
+- OMP: approval cards keep the reason, origin and instructions supplied by OMP. Reopened subagent conversations show the context shared with the child.
+- One item that fails no longer takes the rest with it:
+  - Daemon startup: an invalid saved provider setting, a plugin that disappeared, a damaged plugin registry, an unreadable schedule store, an agent record that cannot be written, a damaged notification store, an invalid saved daemon-to-daemon connection, an invalid relay endpoint, or a busy service-proxy port no longer stops the daemon or the other providers, plugins, agents and connections. The affected item reports its own error.
+  - Agents: importing sessions lists the valid sessions of a provider when one row is malformed. Archiving an agent continues with its other subagents when one fails. A conversation still opens when one subagent's record is unreadable, and deleting subagents skips only the one that fails. A damaged checkpoint or an unreadable reply preview no longer stops live updates and finish notifications for other agents.
+  - Providers and usage: refreshing all model lists keeps the providers that succeed. A malformed model row no longer hides the other Cursor or Antigravity models. A malformed account or a failed Muse session no longer hides the usage of the others.
+  - Schedules: one schedule that cannot be read or saved no longer blocks recovery after a restart or the schedules due after it.
+  - Workspaces: a workspace list is shown when a script lookup fails for one workspace. A folder listing keeps its other entries when one cannot be read. Branch and change status are shown when the remote or upstream cannot be read. Pull request and issue searches keep valid results beside a malformed row or a failed section, and check details keep the other jobs when one log is missing. Cleaning up a workspace's terminals continues after one fails.
+  - App: attaching several images or files keeps the valid ones when another is unreadable, missing, too large, or fails to upload, and names the ones that failed. A saved host that is malformed no longer hides the other hosts and layouts. A stalled connection attempt no longer delays switching to a connection that works or connecting to another host. The commit view keeps the open file's changes when the commit list fails to load.
+  - CLI: `paseo terminal ls` and `paseo host ls` list the valid rows when one is malformed.
+- A daemon listening on a Unix socket reports that it is ready, and its agents keep their native tools and custom MCP servers.
+- `daemon.serviceProxy.listen` is honored. The daemon read the setting under another name and never opened the standalone proxy listener.
+- The editor schema for `config.json` accepts `daemon.tray` and `daemon.web`, and no longer offers settings the daemon ignores.
+
+### Removed
+
+- **Settings → your host → Daemon server → Network and Git limits.** Saving it changed nothing: the daemon never accepted those fields from the app. Allowed hostnames, trusted proxies, CORS origins and Git process limits stay in `config.json`.
+- Settings that had no effect: `daemon.autoArchiveAfterMerge`, `log.file.level`, and the environment variables `MCP_DEBUG`, `PASEO_LOG_FILE_LEVEL` and `PASEO_LOG_FILE_PATH`. A `config.json` that still has the two keys loads without them.
+- Deprecated aliases: `PASEO_ALLOWED_HOSTS` (use `PASEO_HOSTNAMES`), `PASEO_GIT_CONCURRENCY` (use `PASEO_GIT_MAX_PROCESS_CONCURRENCY`), `PASEO_LOG` (use `PASEO_LOG_LEVEL`), `paseo onboard --allowed-hosts` (use `--hostnames`), and `params` in a provider entry (use `options`).
+
 ## 0.13.64 - 2026-12-12
 
 ### Fixed

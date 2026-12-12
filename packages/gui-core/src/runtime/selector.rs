@@ -2,9 +2,9 @@
 //! probe cycle and `selectBestConnection`).
 //!
 //! Every saved connection of one host is probed. An unreachable (or credential-rejected) active
-//! connection is replaced by the fastest reachable one. A healthy active connection only yields
-//! to one that is at least 40 ms faster for three consecutive cycles. Routed hosts have a single
-//! path through their origin and get no selector.
+//! connection is replaced by a verified alternate without waiting for stalled probes. A healthy
+//! connection only yields to one at least 40 ms faster for three consecutive cycles.
+//! Routed hosts have a single path through their origin and get no selector.
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task::JoinSet};
 
 use super::{Core, Host, hosts};
 use crate::{
@@ -128,6 +128,13 @@ fn select_best(candidates: &[String], probes: &BTreeMap<String, Probe>) -> Optio
         }
     }
     best.map(|(id, _)| id.clone())
+}
+
+type ProbeOutcome = (String, Result<Option<Probe>, CoreError>);
+
+enum CycleProgress {
+    Probing,
+    Complete(Option<CoreError>),
 }
 
 pub(crate) struct Selector {
@@ -465,13 +472,13 @@ impl Selector {
             }
         }
         self.publish(&probes);
-        let mut tasks = Vec::new();
+        let mut tasks = JoinSet::new();
         for connection in to_probe {
             let selector = self.clone();
             let core = core.clone();
             let host = host.clone();
             let active = connection["id"] == active_id.as_str();
-            tasks.push(tokio::task::spawn_local(async move {
+            tasks.spawn_local(async move {
                 let id = connection["id"].as_str().unwrap_or_default().to_owned();
                 if selector.probe_version.get() != version {
                     return (id, Ok(None));
@@ -485,16 +492,26 @@ impl Selector {
                         .map(Some)
                 };
                 (id, outcome)
-            }));
+            });
         }
-        let mut auth_failure: Option<CoreError> = None;
-        for task in tasks {
-            let Ok((id, outcome)) = task.await else {
-                continue;
-            };
+        self.complete_probes(&core, &host, version, tasks, probes).await;
+    }
+
+    async fn complete_probes(
+        &self,
+        core: &Rc<Core>,
+        host: &Rc<Host>,
+        version: u64,
+        mut tasks: JoinSet<ProbeOutcome>,
+        mut probes: BTreeMap<String, Probe>,
+    ) {
+        let mut auth_failure = None;
+        let mut switched = false;
+        while let Some(task) = tasks.join_next().await {
             if self.probe_version.get() != version {
-                continue;
+                return;
             }
+            let (id, outcome) = task.expect("connection probe task failed");
             match outcome {
                 Ok(Some(probe)) => {
                     probes.insert(id, probe);
@@ -509,11 +526,19 @@ impl Selector {
                 }
             }
             self.publish(&probes);
+            if !switched && host.status() != hosts::Status::Connected {
+                switched = self.finalize(core, host, version, &probes, CycleProgress::Probing);
+            }
         }
-        if self.probe_version.get() != version || self.stopped.get() {
-            return;
+        if !switched && self.probe_version.get() == version && !self.stopped.get() {
+            self.finalize(
+                core,
+                host,
+                version,
+                &probes,
+                CycleProgress::Complete(auth_failure),
+            );
         }
-        self.finalize(&core, &host, version, &probes, auth_failure);
     }
 
     /// The active connection is measured by its own heartbeat, never by another connection.
@@ -585,45 +610,49 @@ impl Selector {
         host: &Rc<Host>,
         version: u64,
         probes: &BTreeMap<String, Probe>,
-        auth_failure: Option<CoreError>,
-    ) {
+        progress: CycleProgress,
+    ) -> bool {
+        if !host.reconnect_enabled() {
+            return false;
+        }
+        let active_id = host.config_id();
+        let active = probes.get(&active_id).copied();
+        let status = host.status();
+        let active_unavailable = status != hosts::Status::Connected
+            && (status == hosts::Status::Error
+                || active.is_some_and(|p| p.status == ProbeStatus::Unavailable)
+                || self.auth_rejected.borrow().contains(&active_id));
+        let probing = matches!(progress, CycleProgress::Probing);
+        if probing && !active_unavailable {
+            return false;
+        }
         let connections = self.connections();
         let candidates: Vec<String> = connections
             .iter()
             .filter_map(|c| c["id"].as_str().map(str::to_owned))
             .collect();
-        let active_id = host.config_id();
         let reset = |selector: &Self| {
             *selector.switch_candidate.borrow_mut() = None;
             selector.switch_hits.set(0);
         };
-        if !candidates.contains(&active_id) {
-            match select_best(&candidates, probes) {
-                Some(next) => self.switch_to(core, host, &next, version),
-                None => {
-                    if let Some(error) = auth_failure {
-                        *host.error.borrow_mut() = Some(error);
-                        core.touch();
-                    }
-                }
-            }
-            return;
-        }
-        let active = probes.get(&active_id).copied();
-        if active.is_some_and(|p| p.status == ProbeStatus::Unavailable)
-            || self.auth_rejected.borrow().contains(&active_id)
-        {
+        let active_missing = !candidates.contains(&active_id);
+        if active_missing || active_unavailable {
+            reset(self);
             if let Some(next) = select_best(&candidates, probes).filter(|next| *next != active_id) {
                 self.switch_to(core, host, &next, version);
+                return true;
             }
-            reset(self);
-            return;
+            if active_missing && let CycleProgress::Complete(Some(error)) = progress {
+                *host.error.borrow_mut() = Some(error);
+                core.touch();
+            }
+            return false;
         }
         let Some(active_latency) = active
             .filter(|p| p.status == ProbeStatus::Available)
             .and_then(|p| p.latency)
         else {
-            return;
+            return false;
         };
         let fastest = probes
             .iter()
@@ -632,11 +661,11 @@ impl Selector {
             .min_by_key(|(_, latency)| *latency);
         let Some((fastest, latency)) = fastest.filter(|(id, _)| *id != active_id) else {
             reset(self);
-            return;
+            return false;
         };
         if active_latency.saturating_sub(latency) < ADAPTIVE_SWITCH_THRESHOLD {
             reset(self);
-            return;
+            return false;
         }
         let hits = if self.switch_candidate.borrow().as_deref() == Some(fastest.as_str()) {
             self.switch_hits.get() + 1
@@ -648,7 +677,9 @@ impl Selector {
         if hits >= ADAPTIVE_SWITCH_CONSECUTIVE {
             reset(self);
             self.switch_to(core, host, &fastest, version);
+            return true;
         }
+        false
     }
 
     /// Original `switchToConnection`: stale probe cycles never activate.
@@ -765,6 +796,71 @@ mod tests {
                 assert!(selector.cycle_running.get());
                 assert!(selector.last_probed.borrow().is_empty());
                 assert!(!selector.sockets.borrow().is_cancelled());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stalled_probe_does_not_delay_failover_to_a_ready_connection() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let core = Core::new(
+                    crate::CoreConfig {
+                        state_dir: dir.path().to_owned(),
+                        daemon_home: None,
+                        default_endpoint: None,
+                        tailnet_key_store: None,
+                    },
+                    std::sync::Arc::new(crate::events::EventQueue::new(std::sync::Arc::new(|| {}))),
+                );
+                let active = json!({"id":"active"});
+                let host = Host::new(
+                    1,
+                    active.clone(),
+                    "server".into(),
+                    None,
+                    vec![active, json!({"id":"slow"}), json!({"id":"ready"})],
+                    None,
+                );
+                let selector = Selector::new(&core, &host);
+                *host.selector.borrow_mut() = Some(selector.clone());
+                selector.cycle_running.set(true);
+                core.hosts.borrow_mut().push(host.clone());
+
+                let (release, blocked) = oneshot::channel();
+                let mut probes = JoinSet::new();
+                probes.spawn_local(async move {
+                    blocked.await.unwrap();
+                    ("slow".into(), Ok(Some(Probe::UNAVAILABLE)))
+                });
+                probes.spawn_local(async {
+                    ("ready".into(), Ok(Some(Probe::available(Duration::from_millis(1)))))
+                });
+                let cycle = selector.complete_probes(
+                    &core,
+                    &host,
+                    selector.probe_version.get(),
+                    probes,
+                    BTreeMap::from([
+                        ("active".into(), Probe::UNAVAILABLE),
+                        ("slow".into(), Probe::PENDING),
+                    ]),
+                );
+                tokio::pin!(cycle);
+                let switched = tokio::time::timeout(Duration::from_secs(1), async {
+                    while host.config_id() != "ready" {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                tokio::select! {
+                    _ = &mut cycle => panic!("the slow probe should still be pending"),
+                    result = switched => result.expect("failover waited for the slow probe"),
+                }
+                assert_eq!(selector.probes_json()["slow"]["status"], "pending");
+                release.send(()).unwrap();
+                cycle.await;
+                assert_eq!(selector.probes_json()["slow"]["status"], "unavailable");
             })
             .await;
     }

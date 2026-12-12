@@ -1,15 +1,6 @@
-//! OMP's `ask` tool takes one HTML form, and Paseo shows the whole form as one question card.
-//! OMP 19.1 and later send the form as one `form` dialog, which the card answers with the
-//! form's data. Earlier OMP has no RPC form dialog and asks one dialog per field; a checkbox
-//! group becomes a `select` repeated once per toggled option, without its checked state.
-//! Paseo answers those dialogs itself, checking each one against the dialog OMP's own rules
-//! predict. A dialog that does not match stops the replay and is shown to the user, with
-//! every later one.
-//!
-//! OMP 19.1 refuses form data that breaks a field's `required`, `pattern` or range rule and
-//! fails the `ask`, so the card holds such an answer back. OMP 19.2 and later only flag those
-//! rules in their own dialog and take the answer as given ("reply to the question instead of
-//! satisfying it"); the card then lets every field be left as it is.
+//! OMP sends `ask` forms and booldecks as a single RPC `form` dialog. Each card answers
+//! that dialog with its data. OMP flags rules such as `required` and `pattern` without
+//! enforcing them on submission, but still checks the shape and option values.
 
 mod dom;
 mod images;
@@ -20,19 +11,100 @@ mod tests;
 use crate::providers::question_answers;
 use parse::{Block, Kind};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
-/// OMP's automatic free-text option of a radio or checkbox group.
-const OTHER: &str = "Other (type your own)";
-/// OMP's multi-select finish option, after a theme-dependent symbol.
-const DONE: &str = " Done selecting";
 const HEADER_CHARS: usize = 24;
+
+pub(super) fn submitted(response: &Value) -> Result<bool, String> {
+    match response["behavior"].as_str() {
+        Some("allow") => Ok(true),
+        Some("deny" | "cancel") => Ok(false),
+        _ => Err("Expected an allow or deny response to the OMP dialog".into()),
+    }
+}
+
+/// Clients can send exact selections or, for older clients and the CLI, joined answer strings.
+pub(super) struct CardAnswers<'a> {
+    selections: Option<&'a Map<String, Value>>,
+    answers: Option<&'a Map<String, Value>>,
+}
+
+pub(super) enum CardAnswer<'a> {
+    Legacy(&'a str),
+    Selection {
+        options: &'a [Value],
+        other: Option<&'a str>,
+    },
+}
+
+impl<'a> CardAnswers<'a> {
+    pub(super) fn new(response: &'a Value, known: impl Fn(&str) -> bool) -> Result<Self, String> {
+        let input = object(response.get("updatedInput"), "updatedInput")?;
+        let selections = object(input.and_then(|input| input.get("selections")), "selections")?;
+        let answers = object(input.and_then(|input| input.get("answers")), "answers")?;
+        for (header, _) in selections.into_iter().chain(answers).flatten() {
+            if !known(header) {
+                return Err(format!("No question with header “{header}”"));
+            }
+        }
+        Ok(Self { selections, answers })
+    }
+
+    pub(super) fn get(&self, header: &str) -> Result<Option<CardAnswer<'a>>, String> {
+        let invalid = || format!("Invalid answer for “{header}”");
+        if let Some(selection) = self.selections.and_then(|entries| entries.get(header)) {
+            let selection = selection.as_object().ok_or_else(invalid)?;
+            let options: &[Value] = match selection.get("options") {
+                Some(Value::Array(values)) if values.iter().all(Value::is_string) => values,
+                None if selection.contains_key("other") => &[],
+                _ => return Err(invalid()),
+            };
+            let other = selection
+                .get("other")
+                .map(|value| value.as_str().ok_or_else(invalid))
+                .transpose()?;
+            return Ok(Some(CardAnswer::Selection { options, other }));
+        }
+        self.answers
+            .and_then(|entries| entries.get(header))
+            .map(|answer| answer.as_str().map(CardAnswer::Legacy).ok_or_else(invalid))
+            .transpose()
+    }
+}
+
+impl<'a> CardAnswer<'a> {
+    pub(super) fn text(self, header: &str) -> Result<&'a str, String> {
+        match self {
+            Self::Legacy(text) => Ok(text),
+            Self::Selection { options: [], other } => Ok(other.unwrap_or("")),
+            Self::Selection { .. } => Err(format!("“{header}” expects text, not options")),
+        }
+    }
+}
+
+fn object<'a>(
+    value: Option<&'a Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    value
+        .map(|value| {
+            value
+                .as_object()
+                .ok_or_else(|| format!("“{key}” must be an object"))
+        })
+        .transpose()
+}
+
+fn nonblank(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
 
 /// Whole-form dialogs carry enough information to decode each reply without
 /// making assumptions about when individual tools start or finish.
 pub(super) enum RpcForm {
-    Fields(AskForm),
+    Fields { form: AskForm, web_form: bool },
     Deck(Deck),
 }
 
@@ -109,36 +181,50 @@ impl Deck {
             "input":{"questions":questions},"metadata":{"ompAskForm":true,"formRulesAdvisory":true}})
     }
 
-    fn submit(&self, response: &Value) -> Result<Submitted, String> {
-        if response["behavior"] != "allow" {
-            return Ok(Submitted::Cancelled);
+    fn data(&self, response: &Value) -> Result<Map<String, Value>, String> {
+        if response.get("formData").is_some() {
+            return Err("Answer the booldeck by selecting a side or skipping each card".into());
         }
+        let answers = CardAnswers::new(response, |header| self.headers.iter().any(|h| h == header))?;
         let mut data = Map::new();
         for (card, header) in self.cards.iter().zip(&self.headers) {
-            let labels = [card.yes.as_str(), card.no.as_str()];
-            if let Some(answer) = question_answers::read(response, header, &labels, false) {
-                match (answer.other, answer.options.as_slice()) {
-                    (None, []) => {}
-                    (None, [label]) if labels.contains(&label.as_str()) => {
-                        data.insert(card.name.clone(), json!(label == &card.yes));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Choose “{}” or “{}” for “{}”", card.yes, card.no, card.question
-                        ));
+            let invalid = || {
+                format!(
+                    "Choose “{}” or “{}” for “{}”", card.yes, card.no, card.question
+                )
+            };
+            let side = match answers.get(header)? {
+                None => continue,
+                Some(CardAnswer::Legacy(label)) if !label.trim().is_empty() => label,
+                Some(CardAnswer::Legacy(_)) => continue,
+                Some(CardAnswer::Selection { options, other })
+                    if other.and_then(nonblank).is_none() =>
+                {
+                    match options {
+                        [] => continue,
+                        [Value::String(label)] => label,
+                        _ => return Err(invalid()),
                     }
                 }
-            }
+                _ => return Err(invalid()),
+            };
+            let yes = if side == card.yes {
+                true
+            } else if side == card.no {
+                false
+            } else {
+                return Err(invalid());
+            };
+            data.insert(card.name.clone(), json!(yes));
         }
-        Ok(Submitted::Data(json!({"data":data})))
+        Ok(data)
     }
 }
 
 impl RpcForm {
     pub(super) fn new(
         html: &str,
-        cwd: Option<PathBuf>,
-        enforced: bool,
+        cwd: Option<&Path>,
         provider: &str,
         id: &str,
     ) -> Option<(Self, Value)> {
@@ -148,49 +234,34 @@ impl RpcForm {
             let request = deck.request(provider, id);
             return Some((Self::Deck(deck), request));
         }
-        let mut form = AskForm::from_parsed("", html, parsed)?
-            .with_cwd(cwd)
-            .with_rules(enforced);
-        let request = form.show(provider, id);
-        Some((Self::Fields(form), request))
+        let form = AskForm::from_parsed(parsed)?;
+        let web_form = form.can_use_html();
+        let request = form.request(web_form.then_some(html), cwd, provider, id);
+        Some((Self::Fields { form, web_form }, request))
     }
 
-    pub(super) fn submit(&mut self, response: &Value) -> Result<Submitted, String> {
-        match self {
-            Self::Fields(form) => form.submit(response),
-            Self::Deck(deck) => deck.submit(response),
+    pub(super) fn submit(&self, response: &Value) -> Result<Value, String> {
+        if !submitted(response)? {
+            return Ok(json!({"cancelled":true}));
         }
+        let data = match self {
+            Self::Fields { form, web_form } => {
+                if !*web_form && response.get("formData").is_some() {
+                    return Err("Answer the form by question; some fields share a name".into());
+                }
+                form.data(response)
+            }
+            Self::Deck(deck) => deck.data(response),
+        }?;
+        Ok(json!({"data":data}))
     }
 }
 
 pub(super) struct AskForm {
-    pub(super) tool: String,
-    /// The form as OMP sent it, for clients that render HTML.
-    html: String,
-    /// The agent's working directory, which image paths in the form are relative to.
-    cwd: Option<PathBuf>,
     plans: Vec<Plan>,
+    hidden: Vec<(String, String)>,
     title: String,
     trailing: Vec<String>,
-    /// The card holds back an answer that breaks a field's `required` rule (see the module
-    /// text); false once OMP itself only flags the rules.
-    enforced: bool,
-    stage: Stage,
-}
-
-enum Stage {
-    /// Waiting for OMP's first dialog: a `form` dialog, or the first per-field one.
-    Waiting,
-    /// The card is shown in place of this first dialog.
-    Shown {
-        request: String,
-        held: Value,
-    },
-    /// The card answers OMP's `form` dialog, this request, whole.
-    Form {
-        request: String,
-    },
-    Replaying(Replay),
 }
 
 /// One named field, as OMP will ask it.
@@ -206,62 +277,20 @@ struct Plan {
 enum PlanKind {
     Choice {
         multi: bool,
-        required: bool,
-        /// Dialog labels of the enabled options.
+        /// Card labels of the enabled options.
         labels: Vec<String>,
         /// The enabled options' submitted values, in the order of `labels`.
         values: Vec<String>,
+        disabled_values: Vec<String>,
         /// The form data holds an array: a checkbox group or multi-select of several options.
         array: bool,
         defaults: BTreeSet<usize>,
-        /// Checked disabled options: OMP counts them but never offers them.
-        locked: usize,
-        other: Option<String>,
+        other: bool,
     },
     Text {
-        editor: bool,
         value: String,
         placeholder: String,
-        required: bool,
     },
-}
-
-#[derive(Clone, Debug)]
-enum Target {
-    /// `None`: a single choice left unanswered, which only a form with advisory rules takes.
-    Single(Option<Pick>),
-    Multi {
-        picks: BTreeSet<usize>,
-        other: Option<String>,
-    },
-    Text(String),
-}
-
-#[derive(Clone, Debug)]
-enum Pick {
-    Option(usize),
-    Other(String),
-}
-
-pub(super) enum Step {
-    /// Show this card in place of the dialog.
-    Show(Value),
-    /// Answer the dialog with this body.
-    Reply(Value),
-    /// A validation re-prompt: show the dialog; the replay resumes after it.
-    Ask,
-    /// The form is complete; the dialog is not part of it.
-    Finished,
-    /// The dialog differs from the prediction.
-    Abandon(String),
-}
-
-pub(super) enum Submitted {
-    /// Answer the held first per-field dialog with this body; the replay continues.
-    Reply(Value),
-    /// Answer the `form` dialog with this body; the form is complete.
-    Data(Value),
-    Cancelled,
 }
 
 /// What an `ask` form asked, for the tool's record, in document order: the form's title, and
@@ -289,7 +318,7 @@ pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> 
             .collect();
         return Some((deck.title, lines.join("\n\n")));
     }
-    let form = AskForm::from_parsed("", html, parsed)?;
+    let form = AskForm::from_parsed(parsed)?;
     let mut parts: Vec<String> = form
         .plans
         .iter()
@@ -321,11 +350,7 @@ pub(super) fn record(html: &str, answers: &[Value]) -> Option<(String, String)> 
 
 impl AskForm {
     /// `None` when the form has no named control: OMP then returns without a dialog.
-    pub(super) fn new(tool: &str, html: &str) -> Option<Self> {
-        Self::from_parsed(tool, html, parse::parse(html))
-    }
-
-    fn from_parsed(tool: &str, html: &str, form: parse::Form) -> Option<Self> {
+    fn from_parsed(form: parse::Form) -> Option<Self> {
         let titles = form.titles();
         let mut contexts: Vec<Vec<String>> = vec![Vec::new(); form.fields.len()];
         let mut pending: Vec<String> = Vec::new();
@@ -394,24 +419,21 @@ impl AskForm {
                     }
                     PlanKind::Choice {
                         multi: *multi,
-                        required: field.required,
-                        locked: options.iter().filter(|o| o.disabled && o.checked).count(),
-                        other: other.then(|| unique(OTHER, &labels)),
+                        other: *other,
                         labels,
                         values,
+                        disabled_values: options
+                            .iter()
+                            .filter(|option| option.disabled)
+                            .map(|option| option.value.clone())
+                            .collect(),
                         array: *multi && options.len() > 1,
                         defaults,
                     }
                 }
-                Kind::Text {
-                    multiline,
-                    value,
-                    placeholder,
-                } => PlanKind::Text {
-                    editor: *multiline || !value.is_empty(),
+                Kind::Text { value, placeholder } => PlanKind::Text {
                     value: value.clone(),
                     placeholder: placeholder.clone(),
-                    required: field.required,
                 },
             };
             plans.push(Plan {
@@ -431,99 +453,26 @@ impl AskForm {
             .unwrap_or(&first.title)
             .to_owned();
         Some(Self {
-            tool: tool.to_owned(),
-            html: html.to_owned(),
-            cwd: None,
             plans,
+            hidden: form.hidden,
             title,
             trailing: pending,
-            enforced: true,
-            stage: Stage::Waiting,
         })
     }
 
-    /// Resolves the form's image paths against `cwd` when the card is built.
-    pub(super) fn with_cwd(mut self, cwd: Option<PathBuf>) -> Self {
-        self.cwd = cwd;
-        self
+    fn can_use_html(&self) -> bool {
+        // FormData flattens same-name values. Repeated text fields have an unambiguous last
+        // value, but separate choice fields cannot tell which control contributed a value.
+        let mut names = HashMap::new();
+        self.plans.iter().all(|plan| {
+            let choice = matches!(&plan.kind, PlanKind::Choice { .. });
+            names
+                .insert(plan.name.as_str(), choice)
+                .is_none_or(|previous| !previous && !choice)
+        })
     }
 
-    /// `enforced`: OMP refuses an answer that breaks the form's rules. Otherwise it takes the
-    /// answer as given.
-    pub(super) fn with_rules(mut self, enforced: bool) -> Self {
-        self.enforced = enforced;
-        self
-    }
-
-    pub(super) fn shows(&self, request: &str) -> bool {
-        match &self.stage {
-            Stage::Shown { request: id, .. } | Stage::Form { request: id } => id == request,
-            Stage::Waiting | Stage::Replaying(_) => false,
-        }
-    }
-
-    /// The card for OMP's `form` dialog `id`, which the card's answer settles whole.
-    pub(super) fn show(&mut self, provider: &str, id: &str) -> Value {
-        self.stage = Stage::Form {
-            request: id.to_owned(),
-        };
-        self.request(provider, id)
-    }
-
-    pub(super) fn dialog(&mut self, provider: &str, event: &Value) -> Step {
-        match &mut self.stage {
-            Stage::Waiting => {
-                let start = Replay::new(&self.plans, Vec::new());
-                if let Err(reason) = start.expected(&self.plans[0]).check(event) {
-                    return Step::Abandon(reason);
-                }
-                let id = event["id"].as_str().unwrap_or("").to_owned();
-                let request = self.request(provider, &id);
-                self.stage = Stage::Shown {
-                    request: id,
-                    held: event.clone(),
-                };
-                Step::Show(request)
-            }
-            Stage::Shown { .. } | Stage::Form { .. } => {
-                Step::Abandon("OMP asked again before the form was answered".into())
-            }
-            Stage::Replaying(replay) => replay.next(&self.plans, event),
-        }
-    }
-
-    /// Answers the `form` dialog, or the held first per-field dialog, from the card's response:
-    /// its question answers, or `formData` from a client that showed the form's HTML.
-    pub(super) fn submit(&mut self, response: &Value) -> Result<Submitted, String> {
-        let held = match &self.stage {
-            Stage::Shown { held, .. } => Some(held.clone()),
-            Stage::Form { .. } => None,
-            Stage::Waiting | Stage::Replaying(_) => {
-                return Err("The form is not waiting for an answer".into());
-            }
-        };
-        if response["behavior"] != "allow" {
-            return Ok(Submitted::Cancelled);
-        }
-        let targets = match response.get("formData") {
-            Some(form) => self.form_targets(form)?,
-            None => self.targets(response)?,
-        };
-        let Some(held) = held else {
-            return Ok(Submitted::Data(json!({ "data": self.data(&targets)? })));
-        };
-        let mut replay = Replay::new(&self.plans, targets);
-        match replay.next(&self.plans, &held) {
-            Step::Reply(body) => {
-                self.stage = Stage::Replaying(replay);
-                Ok(Submitted::Reply(body))
-            }
-            Step::Abandon(reason) => Err(reason),
-            _ => Err("The form's first step could not be answered".into()),
-        }
-    }
-
-    fn request(&self, provider: &str, id: &str) -> Value {
+    fn request(&self, html: Option<&str>, cwd: Option<&Path>, provider: &str, id: &str) -> Value {
         let last = self.plans.len() - 1;
         let questions: Vec<Value> = self
             .plans
@@ -537,7 +486,6 @@ impl AskForm {
                 match &plan.kind {
                     PlanKind::Choice {
                         multi,
-                        required,
                         labels,
                         defaults,
                         other,
@@ -554,15 +502,10 @@ impl AskForm {
                                 }
                             })
                             .collect();
-                        json!({"question":text,"header":plan.header,"name":plan.name,"options":options,"multiSelect":multi,"allowOther":other.is_some(),"allowEmpty":!self.enforced || (*multi && !required)})
+                        json!({"question":text,"header":plan.header,"name":plan.name,"options":options,"multiSelect":multi,"allowOther":other,"allowEmpty":true})
                     }
-                    PlanKind::Text {
-                        value,
-                        placeholder,
-                        required,
-                        ..
-                    } => {
-                        let mut q = json!({"question":text,"header":plan.header,"name":plan.name,"options":[],"multiSelect":false,"allowEmpty":!self.enforced || !required});
+                    PlanKind::Text { value, placeholder } => {
+                        let mut q = json!({"question":text,"header":plan.header,"name":plan.name,"options":[],"multiSelect":false,"allowEmpty":true});
                         if !placeholder.is_empty() {
                             q["placeholder"] = json!(placeholder);
                         }
@@ -574,409 +517,191 @@ impl AskForm {
                 }
             })
             .collect();
-        // A client elsewhere cannot read the agent's files: images named by path go inline.
-        let html = match &self.cwd {
-            Some(cwd) => images::inline(&self.html, cwd),
-            None => self.html.clone(),
-        };
-        let mut request = json!({"id":id,"provider":provider,"name":"OMP ask","kind":"question","title":self.title,"input":{"questions":questions,"html":html},"metadata":{"ompAskForm":true}});
-        if !self.enforced {
-            // A client showing the HTML skips the browser's own validation as well.
-            request["metadata"]["formRulesAdvisory"] = json!(true);
+        let mut request = json!({"id":id,"provider":provider,"name":"OMP ask","kind":"question","title":self.title,
+            "input":{"questions":questions},"metadata":{"ompAskForm":true,"formRulesAdvisory":true}});
+        if let Some(html) = html {
+            // A client elsewhere cannot read the agent's files: images named by path go inline.
+            let inlined = cwd.map(|cwd| images::inline(html, cwd));
+            request["input"]["html"] = json!(inlined.as_deref().unwrap_or(html));
         }
         request
     }
 
-    /// Targets from the data of the form shown as HTML: `values` holds every submitted
-    /// control value under its name (an unchecked box or unselected radio submits nothing),
-    /// `other` the text typed into the Other answer a client adds to a choice that allows one.
-    fn form_targets(&self, form: &Value) -> Result<Vec<Target>, String> {
-        self.plans
-            .iter()
-            .map(|plan| {
-                let submitted: Vec<&str> = form["values"][&plan.name]
-                    .as_array()
-                    .map(|values| values.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let custom = form["other"][&plan.name]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned);
-                match &plan.kind {
-                    PlanKind::Choice {
-                        multi,
-                        values,
-                        other,
-                        ..
-                    } => {
-                        if let Some(text) = custom.as_ref().filter(|_| other.is_none()) {
-                            return Err(format!("“{}” has no option “{text}”", plan.title));
-                        }
-                        let picks = submitted
-                            .iter()
-                            .map(|value| {
-                                values.iter().position(|v| v == value).ok_or_else(|| {
-                                    format!("“{}” has no option “{value}”", plan.title)
-                                })
-                            })
-                            .collect::<Result<BTreeSet<usize>, String>>()?;
-                        if *multi {
-                            return Ok(Target::Multi {
-                                picks,
-                                other: custom,
-                            });
-                        }
-                        match (custom, picks.first()) {
-                            (Some(text), _) => Ok(Target::Single(Some(Pick::Other(text)))),
-                            (None, Some(&index)) => Ok(Target::Single(Some(Pick::Option(index)))),
-                            (None, None) if self.enforced => {
-                                Err(format!("Answer “{}”", plan.title))
-                            }
-                            (None, None) => Ok(Target::Single(None)),
-                        }
-                    }
-                    PlanKind::Text { .. } => Ok(Target::Text(
-                        submitted.first().copied().unwrap_or_default().to_owned(),
-                    )),
-                }
-            })
-            .collect()
-    }
-
-    fn targets(&self, response: &Value) -> Result<Vec<Target>, String> {
-        self.plans
-            .iter()
-            .map(|plan| match &plan.kind {
-                PlanKind::Choice {
-                    multi,
-                    labels,
-                    defaults,
-                    other,
-                    ..
-                } => {
-                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                    let answer = question_answers::read(response, &plan.header, &refs, *multi);
-                    if let Some(text) = answer.as_ref().and_then(|a| a.other.as_ref())
-                        && other.is_none()
-                    {
-                        return Err(format!("“{}” has no option “{text}”", plan.title));
-                    }
-                    let picks = match &answer {
-                        Some(a) => a
-                            .options
-                            .iter()
-                            .map(|label| {
-                                refs.iter().position(|l| l == label).ok_or_else(|| {
-                                    format!("“{}” has no option “{label}”", plan.title)
-                                })
-                            })
-                            .collect::<Result<BTreeSet<usize>, String>>()?,
-                        None => defaults.clone(),
-                    };
-                    let custom = answer.and_then(|a| a.other);
-                    if *multi {
-                        return Ok(Target::Multi {
-                            picks,
-                            other: custom,
-                        });
-                    }
-                    let pick = match (picks.first(), custom) {
-                        (_, Some(text)) => Some(Pick::Other(text)),
-                        (Some(&index), None) => Some(Pick::Option(index)),
-                        (None, None) => defaults.first().map(|&index| Pick::Option(index)),
-                    };
-                    if pick.is_none() && self.enforced {
-                        return Err(format!("Answer “{}”", plan.title));
-                    }
-                    Ok(Target::Single(pick))
-                }
-                PlanKind::Text { value, .. } => Ok(Target::Text(
-                    question_answers::read(response, &plan.header, &[], false)
-                        .map_or_else(|| value.clone(), |a| a.other.unwrap_or_default()),
-                )),
-            })
-            .collect()
-    }
-
-    /// The form data the answers submit, in the shape OMP's `form` dialog validates: each
-    /// field's value under its name, an array for a checkbox group or multi-select of several
-    /// options, and nothing for a lone checkbox left unchecked or a single choice left
-    /// unanswered. While OMP enforces the rules, a required field left empty is refused, so
-    /// the card stays open instead of OMP failing the ask.
-    fn data(&self, targets: &[Target]) -> Result<Map<String, Value>, String> {
+    fn data(&self, response: &Value) -> Result<Map<String, Value>, String> {
         let mut data = Map::new();
-        for (plan, target) in self.plans.iter().zip(targets) {
-            let value = match (&plan.kind, target) {
-                (PlanKind::Choice { values, .. }, Target::Single(Some(Pick::Option(index)))) => {
-                    Some(json!(values[*index]))
-                }
-                (PlanKind::Choice { .. }, Target::Single(Some(Pick::Other(text)))) => {
-                    Some(json!(text))
-                }
-                (PlanKind::Choice { .. }, Target::Single(None)) => None,
-                (
-                    PlanKind::Choice {
-                        values,
-                        array,
-                        required,
-                        ..
-                    },
-                    Target::Multi { picks, other },
-                ) => {
-                    // OMP refuses an entry twice: an option value repeated, or Other text equal to one.
-                    let mut chosen: Vec<&str> = Vec::new();
-                    for entry in picks.iter().map(|&i| values[i].as_str()).chain(other.as_deref()) {
-                        if !chosen.contains(&entry) {
-                            chosen.push(entry);
-                        }
-                    }
-                    if self.enforced && *required && chosen.is_empty() {
-                        return Err(format!("Answer “{}”", plan.title));
-                    }
-                    if *array {
-                        Some(json!(chosen))
-                    } else {
-                        chosen.first().map(|value| json!(value))
+        if let Some(form) = object(response.get("formData"), "formData")? {
+            let values = object(form.get("values"), "formData.values")?
+                .ok_or_else(|| "Missing formData.values".to_owned())?;
+            let other = object(form.get("other"), "formData.other")?;
+            if let Some(other) = other {
+                for name in other.keys() {
+                    if !self.plans.iter().any(|plan| plan.name == *name) {
+                        return Err(format!("No form field with name “{name}”"));
                     }
                 }
-                (PlanKind::Text { required, .. }, Target::Text(text)) => {
-                    if self.enforced && *required && text.trim().is_empty() {
-                        return Err(format!("Answer “{}”", plan.title));
+            }
+            for plan in &self.plans {
+                let mut entries = match values.get(&plan.name) {
+                    None => Vec::new(),
+                    Some(Value::Array(values)) => values
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| format!("“{}” must carry text values", plan.title))?,
+                    _ => return Err(format!("“{}” must carry text values", plan.title)),
+                };
+                // The web view uses FormData, which includes hidden inputs. OMP already
+                // supplies their values itself; an echo is not a checked option or typed text.
+                for (_, hidden) in self.hidden.iter().filter(|(name, _)| *name == plan.name) {
+                    if let Some(index) = entries.iter().position(|value| *value == hidden.as_str()) {
+                        entries.remove(index);
                     }
-                    Some(json!(text))
                 }
-                _ => unreachable!("targets follow the plans"),
-            };
-            if let Some(value) = value {
-                data.insert(plan.name.clone(), value);
+                let custom = other
+                    .and_then(|map| map.get(&plan.name))
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .ok_or_else(|| format!("Invalid Other answer for “{}”", plan.title))
+                    })
+                    .transpose()?
+                    .and_then(nonblank);
+                if let Some(value) = plan.html_answer(&entries, custom)? {
+                    data.insert(plan.name.clone(), value);
+                }
+            }
+        } else {
+            let answers = CardAnswers::new(response, |header| {
+                self.plans.iter().any(|plan| plan.header == header)
+            })?;
+            for plan in &self.plans {
+                if let Some(value) = plan.card_answer(answers.get(&plan.header)?)? {
+                    data.insert(plan.name.clone(), value);
+                }
             }
         }
         Ok(data)
     }
 }
 
-/// Replays the submitted form through OMP's per-field dialogs.
-struct Replay {
-    targets: Vec<Target>,
-    index: usize,
-    /// OMP is asking for the custom text after its Other option was picked.
-    other_input: bool,
-    checked: BTreeSet<usize>,
-    other_set: bool,
-    /// The text field answered last, which OMP may re-ask with a validation message.
-    last_text: Option<usize>,
-}
-
-/// The dialog OMP sends next.
-struct Expected<'a> {
-    method: &'static str,
-    title: String,
-    options: Option<Vec<&'a str>>,
-    done: bool,
-    prefill: Option<&'a str>,
-}
-
-impl Expected<'_> {
-    /// The finish option's label, when the dialog matches.
-    fn check(&self, event: &Value) -> Result<Option<String>, String> {
-        let method = event["method"].as_str().unwrap_or("");
-        let title = event["title"].as_str().unwrap_or("");
-        if method != self.method || prompt_line(title) != self.title {
-            return Err(format!(
-                "expected {} “{}”, got {method} “{title}”",
-                self.method, self.title
-            ));
+impl Plan {
+    fn html_answer(&self, entries: &[&str], custom: Option<&str>) -> Result<Option<Value>, String> {
+        match &self.kind {
+            PlanKind::Text { .. } => {
+                if custom.is_some() {
+                    return Err(format!("“{}” expects text, not a choice", self.title));
+                }
+                Ok(Some(json!(entries.last().copied().unwrap_or(""))))
+            }
+            PlanKind::Choice { values, array, .. } => {
+                if !*array && entries.len() > 1 {
+                    return Err(self.single_choice_error());
+                }
+                self.choice_value(&self.picks(entries.iter().copied(), values)?, custom, false)
+            }
         }
-        if let Some(prefill) = self.prefill
-            && event["prefill"].as_str().unwrap_or("") != prefill
-        {
-            return Err(format!("unexpected prefill for “{title}”"));
-        }
-        let Some(expected) = &self.options else {
-            return Ok(None);
-        };
-        let got: Vec<&str> = event["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let count = expected.len();
-        let done = self.done.then(|| got.get(count).copied()).flatten();
-        let fits = got.len() == count + usize::from(self.done)
-            && got[..count.min(got.len())] == expected[..]
-            && done.is_none_or(|label| label.ends_with(DONE));
-        if !fits {
-            return Err(format!("unexpected options for “{title}”: {got:?}"));
-        }
-        Ok(done.map(str::to_owned))
-    }
-}
-
-impl Replay {
-    fn new(plans: &[Plan], targets: Vec<Target>) -> Self {
-        let mut replay = Self {
-            targets,
-            index: 0,
-            other_input: false,
-            checked: BTreeSet::new(),
-            other_set: false,
-            last_text: None,
-        };
-        replay.reset(plans);
-        replay
     }
 
-    fn reset(&mut self, plans: &[Plan]) {
-        self.other_input = false;
-        self.other_set = false;
-        self.checked = match plans.get(self.index).map(|p| &p.kind) {
-            Some(PlanKind::Choice {
-                multi: true,
-                defaults,
-                ..
-            }) => defaults.clone(),
-            _ => BTreeSet::new(),
-        };
-    }
-
-    fn advance(&mut self, plans: &[Plan]) {
-        self.index += 1;
-        self.reset(plans);
-    }
-
-    fn expected<'a>(&self, plan: &'a Plan) -> Expected<'a> {
-        let input = || Expected {
-            method: "input",
-            title: plan.title.clone(),
-            options: None,
-            done: false,
-            prefill: None,
-        };
-        match &plan.kind {
-            _ if self.other_input => input(),
+    fn card_answer(&self, answer: Option<CardAnswer<'_>>) -> Result<Option<Value>, String> {
+        match &self.kind {
+            PlanKind::Text { value, .. } => Ok(Some(json!(match answer {
+                Some(answer) => answer.text(&self.title)?,
+                None => value.as_str(),
+            }))),
             PlanKind::Choice {
                 multi,
-                required,
                 labels,
-                locked,
-                other,
+                defaults,
                 ..
             } => {
-                let mut options: Vec<&str> = labels.iter().map(String::as_str).collect();
-                options.extend(other.as_deref());
-                let count = self.checked.len() + locked + usize::from(self.other_set);
-                let title = if *multi && count > 0 {
-                    format!("({count} selected) {}", plan.title)
-                } else {
-                    plan.title.clone()
-                };
-                Expected {
-                    method: "select",
-                    title,
-                    options: Some(options),
-                    done: *multi && (!required || count > 0),
-                    prefill: None,
+                match answer {
+                    None => self.choice_value(defaults, None, true),
+                    Some(CardAnswer::Selection { options, other }) => {
+                        let picks =
+                            self.picks(options.iter().map(|label| label.as_str().unwrap()), labels)?;
+                        if picks.len() != options.len() {
+                            return Err(format!("“{}” selected the same option twice", self.title));
+                        }
+                        self.choice_value(&picks, other.and_then(nonblank), false)
+                    }
+                    Some(CardAnswer::Legacy(text)) => {
+                        if *multi {
+                            let refs: Vec<_> = labels.iter().map(String::as_str).collect();
+                            let answer = question_answers::split(text, &refs);
+                            let picks =
+                                self.picks(answer.options.iter().map(String::as_str), labels)?;
+                            self.choice_value(&picks, answer.other.as_deref(), false)
+                        } else if let Some(index) = labels.iter().position(|label| label == text) {
+                            self.choice_value(&BTreeSet::from([index]), None, false)
+                        } else {
+                            self.choice_value(&BTreeSet::new(), nonblank(text), false)
+                        }
+                    }
                 }
             }
-            PlanKind::Text { editor: false, .. } => input(),
-            PlanKind::Text { value, .. } => Expected {
-                method: "editor",
-                title: plan.title.clone(),
-                options: None,
-                done: false,
-                prefill: Some(value),
-            },
         }
     }
 
-    fn next(&mut self, plans: &[Plan], event: &Value) -> Step {
-        let checked = plans
-            .get(self.index)
-            .map(|plan| self.expected(plan).check(event));
-        let done = match checked {
-            Some(Ok(done)) => done,
-            mismatch => {
-                let title = prompt_line(event["title"].as_str().unwrap_or(""));
-                if let Some(previous) = self.last_text
-                    && matches!(event["method"].as_str(), Some("input" | "editor"))
-                    && title
-                        .strip_prefix(plans[previous].title.as_str())
-                        .and_then(|rest| rest.strip_prefix(" ("))
-                        .is_some_and(|rest| rest.ends_with(')'))
-                {
-                    return Step::Ask;
-                }
-                return match mismatch {
-                    Some(Err(reason)) => Step::Abandon(reason),
-                    _ => Step::Finished,
-                };
-            }
+    fn choice_value(
+        &self,
+        picks: &BTreeSet<usize>,
+        custom: Option<&str>,
+        use_defaults: bool,
+    ) -> Result<Option<Value>, String> {
+        let PlanKind::Choice {
+            values,
+            disabled_values,
+            array,
+            other,
+            ..
+        } = &self.kind else {
+            unreachable!("only choice fields have option indices")
         };
-        self.last_text = None;
-        let plan = &plans[self.index];
-        let reply = |value: &str| Step::Reply(json!({"value":value}));
-        match (&plan.kind, self.targets[self.index].clone()) {
-            (PlanKind::Choice { labels, other, .. }, Target::Single(Some(pick))) => match pick {
-                Pick::Other(text) if self.other_input => {
-                    self.advance(plans);
-                    reply(&text)
-                }
-                Pick::Other(_) => {
-                    self.other_input = true;
-                    reply(other.as_deref().unwrap_or(OTHER))
-                }
-                Pick::Option(index) => {
-                    let label = labels[index].clone();
-                    self.advance(plans);
-                    reply(&label)
-                }
-            },
-            (PlanKind::Choice { labels, other, .. }, Target::Multi { picks, other: text }) => {
-                if self.other_input {
-                    self.other_input = false;
-                    self.other_set = true;
-                    return reply(text.as_deref().unwrap_or(""));
-                }
-                if let Some(index) =
-                    (0..labels.len()).find(|i| self.checked.contains(i) != picks.contains(i))
-                {
-                    if !self.checked.remove(&index) {
-                        self.checked.insert(index);
-                    }
-                    return reply(&labels[index]);
-                }
-                if text.is_some() != self.other_set {
-                    if self.other_set {
-                        self.other_set = false;
-                    } else {
-                        self.other_input = true;
-                    }
-                    return reply(other.as_deref().unwrap_or(OTHER));
-                }
-                match done {
-                    Some(done) => {
-                        self.advance(plans);
-                        reply(&done)
-                    }
-                    None => Step::Abandon(format!("“{}” needs a selection", plan.title)),
-                }
-            }
-            (PlanKind::Text { .. }, Target::Text(text)) => {
-                self.last_text = Some(self.index);
-                self.advance(plans);
-                reply(&text)
-            }
-            _ => Step::Abandon(format!("no answer for “{}”", plan.title)),
+        if !*array && !use_defaults && (picks.len() > 1 || (!picks.is_empty() && custom.is_some())) {
+            return Err(self.single_choice_error());
         }
+        if let Some(text) = custom
+            && (!*other || (!values.iter().any(|value| value == text)
+                && disabled_values.iter().any(|value| value == text)))
+        {
+            return Err(self.unknown_option(text));
+        }
+        let mut chosen = picks.iter().map(|&i| values[i].as_str());
+        if !*array {
+            return Ok(custom.or_else(|| chosen.next()).map(|s| json!(s)));
+        }
+        // Distinct options may share a value. OMP accepts each value only once.
+        let mut entries = Vec::new();
+        for entry in chosen.chain(custom) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(Some(json!(entries)))
     }
-}
 
-/// The line of an OMP dialog title that names the step. OMP 19 puts the field's form text
-/// before it, after a blank line (`tools/ask.ts` `promptTitle`); the line itself is one line.
-fn prompt_line(title: &str) -> &str {
-    title.rsplit("\n\n").next().unwrap_or(title)
+    fn single_choice_error(&self) -> String {
+        format!("“{}” accepts only one choice", self.title)
+    }
+
+    fn picks<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a str>,
+        options: &[String],
+    ) -> Result<BTreeSet<usize>, String> {
+        entries
+            .map(|entry| {
+                options
+                    .iter()
+                    .position(|o| o == entry)
+                    .ok_or_else(|| self.unknown_option(entry))
+            })
+            .collect()
+    }
+
+    fn unknown_option(&self, option: &str) -> String {
+        format!("“{}” has no option “{option}”", self.title)
+    }
 }
 
 fn unique(base: &str, taken: &[String]) -> String {

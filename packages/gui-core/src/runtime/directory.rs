@@ -508,14 +508,22 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
     if conn.supports("pluginManagement") {
         events.push("status.plugin_catalog_changed".into());
     }
-    requests::observe_internal(
+    if let Err(error) = requests::observe_internal(
         core,
         host,
         json!({"type":"session.events.set_subscription.request","events":events,"notifications":true}),
         "session.events.set_subscription.response",
         epoch,
     )
-    .await?;
+    .await
+    {
+        if !current() || host.conn_generation() != Some(conn.generation) {
+            return Err(error);
+        }
+        core.error(Some(&actual), error.clone());
+        *host.error.borrow_mut() = Some(error);
+        // A snapshot is still useful even when its separate live event feed was refused.
+    }
     host.dir.borrow_mut().loading = false;
     core.touch();
     let background = conn.supports("backgroundWorkspaces");
@@ -595,11 +603,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
             epoch,
         )
         .await?;
-        let core = core.clone();
-        let origin = host.clone();
-        tokio::task::spawn_local(async move {
-            hosts::discover_routes(&core, &origin, snapshot["directory"].clone()).await;
-        });
+        hosts::discover_routes(core, host, &snapshot["directory"]);
     }
     store::schedule_save(core);
     Ok(())
@@ -762,14 +766,7 @@ pub(crate) fn on_message(core: &Rc<Core>, host: &Rc<Host>, _conn: &Rc<Conn>, mes
     let payload = &message["payload"];
     match kind {
         #[cfg(not(target_arch = "wasm32"))]
-        "hosts.changed" => {
-            let core = core.clone();
-            let origin = host.clone();
-            let directory = payload["directory"].clone();
-            tokio::task::spawn_local(async move {
-                hosts::discover_routes(&core, &origin, directory).await;
-            });
-        }
+        "hosts.changed" => hosts::discover_routes(core, host, &payload["directory"]),
         MAINTENANCE_EVENT => {
             let id = payload["operationId"].as_str().unwrap_or_default();
             let Some(active) = payload["active"].as_bool() else {
@@ -1113,6 +1110,67 @@ mod tests {
         let host = Host::new(1, config.clone(), "host".into(), None, vec![config], None);
         core.hosts.borrow_mut().push(host.clone());
         (core, host)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn rejected_event_feed_still_hydrates_independent_directory_lists() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (core, host) = test_host();
+                let (conn, mut outbound) = hosts::tests::test_connection(&core, &host).await;
+                host.dir.borrow_mut().apply_replica(Replica {
+                    projects: Vec::new(),
+                    workspaces: vec![json!({"id":"cached"})],
+                    agents: Vec::new(),
+                    cached_at: None,
+                });
+                let reply = |request: &Value, kind: &str, mut payload: Value| {
+                    payload["requestId"] = request["requestId"].clone();
+                    if kind == "rpc_error" {
+                        payload["requestType"] = request["type"].clone();
+                    }
+                    requests::handle_message(
+                        &core,
+                        &host,
+                        &conn,
+                        json!({"type":kind,"payload":payload}),
+                    );
+                };
+                let daemon = async {
+                    let feed = hosts::tests::test_request(&mut outbound).await;
+                    assert_eq!(feed["type"], "session.events.set_subscription.request");
+                    reply(
+                        &feed,
+                        "rpc_error",
+                        json!({"code":"FEED_UNAVAILABLE","error":"No live feed"}),
+                    );
+                    for _ in 0..3 {
+                        let request = hosts::tests::test_request(&mut outbound).await;
+                        match request["type"].as_str().unwrap() {
+                            "project.list.request" => reply(&request, "project.list.response",
+                                json!({"projects":[{"projectId":"new-project"}]})
+                            ),
+                            "fetch_workspaces_request" => reply(&request, "rpc_error",
+                                json!({"code":"WORKSPACES_UNAVAILABLE","error":"No workspace list"})
+                            ),
+                            "fetch_agents_request" => reply(&request, "fetch_agents_response",
+                                json!({"subscriptionId":"agents","entries":[{"id":"new-agent"}],"pageInfo":{"hasMore":false}})
+                            ),
+                            kind => panic!("unexpected request: {kind}"),
+                        }
+                    }
+                };
+                tokio::join!(refresh_once(&core, &host), daemon);
+                let dir = host.dir.borrow();
+                assert_eq!(dir.projects()[0]["projectId"], "new-project");
+                assert_eq!(dir.workspaces()[0]["id"], "cached");
+                assert_eq!(dir.agents().next().unwrap()["id"], "new-agent");
+                assert_eq!(dir.list_errors["workspace"].code, "WORKSPACES_UNAVAILABLE");
+                assert_eq!(host.error.borrow().as_ref().unwrap().code, "FEED_UNAVAILABLE");
+                core.cancel.cancel();
+            })
+            .await;
     }
 
     #[cfg(not(target_arch = "wasm32"))]

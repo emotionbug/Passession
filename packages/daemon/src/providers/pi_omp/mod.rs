@@ -5,6 +5,7 @@ mod events;
 pub(crate) use events::Mapper;
 pub(crate) mod extension_ui;
 mod history;
+pub(crate) use history::{config_root, lexical_path, session_profile_flag};
 mod host_tools;
 mod launch;
 mod prompt;
@@ -33,6 +34,18 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+const MINIMUM_OMP_VERSION: semver::Version = semver::Version::new(19, 5, 0);
+
+/// The effort OMP chose for this turn is not a new user selection. State uses
+/// `configuredThinkingLevel`; change events and journal entries use `configured`.
+fn thinking_selector(value: &Value) -> &Value {
+    value
+        .get("configuredThinkingLevel")
+        .or_else(|| value.get("configured"))
+        .filter(|level| level.is_string())
+        .unwrap_or(&value["thinkingLevel"])
+}
 
 pub struct JsonlProvider {
     spec: ProviderSpec,
@@ -95,7 +108,7 @@ impl JsonlProvider {
         cancel: CancellationToken,
     ) -> Result<(Arc<transport::Transport>, tokio::task::JoinHandle<()>)> {
         let context = self.context(cancel);
-        let mut command = launch::command(&self.spec, config, &context, None, None, None)?;
+        let mut command = launch::command(&self.spec, config, &context, None, None)?;
         if self.spec.family == "omp" {
             // A catalog/command probe must not open or lease the configured conversation.
             launch::strip_omp_session_id(&mut command.args);
@@ -500,6 +513,28 @@ impl AgentProvider for JsonlProvider {
             CancellationToken::new(),
         )
         .await;
+        let support = if self.spec.family == "omp" {
+            let version = output
+                .as_ref()
+                .ok()
+                .filter(|output| output.status == 0)
+                .and_then(|output| std::str::from_utf8(&output.stdout).ok())
+                .and_then(|version| {
+                    let version = version.trim();
+                    let version = version.strip_prefix("omp/").unwrap_or(version);
+                    semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
+                });
+            let status = match version {
+                Some(version) if version.cmp_precedence(&MINIMUM_OMP_VERSION).is_ge() => {
+                    "supported"
+                }
+                Some(_) => "unsupported",
+                None => "unknown",
+            };
+            format!("\nVersion support: {status} (minimum {MINIMUM_OMP_VERSION})")
+        } else {
+            String::new()
+        };
         let version = match output {
             Ok(output) if output.status == 0 => {
                 String::from_utf8_lossy(&output.stdout).trim().to_owned()
@@ -517,22 +552,6 @@ impl AgentProvider for JsonlProvider {
             &json!({"providerOptions":self.spec.options}),
         )
         .await?;
-        let support = if self.spec.family == "omp" {
-            let regex = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)")?;
-            let version = regex
-                .captures(&version)
-                .and_then(|c| semver::Version::parse(&c[0]).ok());
-            format!(
-                "\nVersion support: {} (minimum 16.3.9)",
-                version.map_or("unknown", |v| if v >= semver::Version::new(16, 3, 9) {
-                    "supported"
-                } else {
-                    "unsupported"
-                })
-            )
-        } else {
-            String::new()
-        };
         Ok(format!(
             "{}\nCommand: {program}\nVersion: {version}{support}\nSession directory: {}",
             if self.spec.family == "omp" {
@@ -572,6 +591,40 @@ impl AgentProvider for JsonlProvider {
         match error {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omp_diagnostic_reports_semver_support() {
+        let root = tempfile::tempdir().unwrap();
+        let mut fixture = fixture_provider_spec(root.path());
+        fixture.options["sessionDir"] = json!(root.path());
+        for (script, expected) in [
+            ("echo omp/19.4.2", "unsupported"),
+            ("echo omp/19.5.0-rc.1", "unsupported"),
+            ("echo omp/19.5.0", "supported"),
+            ("echo 19.5.1", "supported"),
+            ("echo omp/19.5.0+build.1", "supported"),
+            ("echo omp/19.5.0-", "unknown"),
+            ("echo 'error loading omp/19.5.0'", "unknown"),
+            ("echo omp/19.5.0; echo omp/19.5.0 >&2; exit 1", "unknown"),
+        ] {
+            let mut spec = fixture.clone();
+            spec.command = vec!["sh".into(), "-c".into(), script.into()];
+            let diagnostic = JsonlProvider::new(spec).diagnostic().await.unwrap();
+            let expected = format!("{expected} (minimum 19.5.0)");
+            assert_eq!(
+                diagnostic
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Version support: ")),
+                Some(expected.as_str()),
+                "{script}: {diagnostic}"
+            );
         }
     }
 }

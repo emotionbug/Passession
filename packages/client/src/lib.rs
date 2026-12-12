@@ -499,7 +499,13 @@ impl DaemonClient {
                     if wire["type"]=="hello.rejected" {let (code,message)=match wire["reason"].as_str(){Some("password_required")=>("AUTH_REQUIRED","Password required"),Some("incorrect_password")=>("AUTH_FAILED","Incorrect password"),_=>("INCOMPATIBLE_PROTOCOL","Incompatible protocol version")};return Err(ClientError::new(code,message).into());}
                     if wire["type"]=="pong" {continue;}
                     ensure!(wire["type"]=="session","Invalid daemon message envelope");
-                    let message=wire.get_mut("message").map(Value::take).ok_or_else(||anyhow!("Missing daemon session message"))?;
+                    let message = match wire.get_mut("message") {
+                        Some(message) if message["type"].is_string() => message.take(),
+                        _ if ready.is_some() => bail!("Missing daemon session message"),
+                        // After admission one message without a type belongs to no request:
+                        // failing the connection for it would fail every pending one.
+                        _ => continue,
+                    };
                     if message["type"]=="status" && message["payload"]["status"]=="server_info" {
                         ensure!(message["payload"]["protocolVersion"].as_u64().is_none_or(|v|v==1),"Incompatible protocol version");
                         *state.info.write().unwrap()=message["payload"].clone();if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
@@ -1239,6 +1245,54 @@ mod tests {
                 client.close().await;
             }
         }).await.expect("transport routing stalled");
+    }
+
+    #[tokio::test]
+    async fn malformed_session_message_does_not_fail_pending_requests() {
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (outgoing, mut outbound) = tokio::sync::mpsc::channel(8);
+        let (inbound, incoming) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            assert!(matches!(outbound.recv().await, Some(HostFrame::Text(_))));
+            inbound.send(Ok(incoming_json(
+                r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv"}}}"#,
+                false,
+            ))).await.unwrap();
+            for _ in 0..2 {
+                assert!(matches!(outbound.recv().await, Some(HostFrame::Text(_))));
+            }
+            for text in [
+                r#"{"type":"session"}"#,
+                r#"{"type":"session","message":{"type":"rpc_error","payload":{"requestId":"bad","code":"UNAVAILABLE"}}}"#,
+                r#"{"type":"session","message":{"type":"expected","payload":{"requestId":"good","value":42}}}"#,
+            ] {
+                inbound.send(Ok(incoming_json(text, false))).await.unwrap();
+            }
+            stop.cancelled().await;
+        });
+        let client = DaemonClient::from_transport(
+            outgoing,
+            incoming,
+            cancel,
+            task,
+            "test",
+            "cli",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let timeout = Duration::from_secs(1);
+        let (bad, good) = tokio::join!(
+            client.request(json!({"type":"request","requestId":"bad"}), "expected", timeout),
+            client.request(json!({"type":"request","requestId":"good"}), "expected", timeout),
+        );
+        assert_eq!(
+            bad.unwrap_err().downcast_ref::<ClientError>().unwrap().code,
+            "UNAVAILABLE",
+        );
+        assert_eq!(good.unwrap()["value"], 42);
+        client.close().await;
     }
 
     #[tokio::test]

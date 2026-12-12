@@ -100,7 +100,11 @@ impl FinishSubscriptions {
             reason != "error",
             Utc::now().timestamp_millis(),
         );
-        let assistant = manager.last_assistant_message(id).await?;
+        let assistant = if reason == "finished" {
+            manager.last_assistant_preview(id).await
+        } else {
+            None
+        };
         let identity = transport.identity();
         let server = identity["serverId"]
             .as_str()

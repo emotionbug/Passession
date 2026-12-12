@@ -290,24 +290,23 @@ impl DiffController {
                     return;
                 }
                 self.dirty = true;
-                let payload = match wire::git_result(result) {
-                    Ok(payload) => payload,
-                    Err(failure) => {
-                        self.error = Some(failure.message);
-                        self.loading = false;
-                        return;
+                match wire::git_result(result) {
+                    Ok(payload) => {
+                        if let Some(commit) = array(&payload, "commits")
+                            .iter()
+                            .find(|c| text(c, "sha") == self.sha)
+                        {
+                            self.finish_commit(
+                                ui,
+                                Some(text(commit, "subject").to_owned()),
+                                array(commit, "files").to_vec(),
+                            );
+                            return;
+                        }
                     }
-                };
-                if let Some(commit) = array(&payload, "commits")
-                    .iter()
-                    .find(|c| text(c, "sha") == self.sha)
-                {
-                    self.finish_commit(
-                        ui,
-                        Some(text(commit, "subject").to_owned()),
-                        array(commit, "files").to_vec(),
-                    );
-                } else if host::supports(ui, &self.host, "gitLog") {
+                    Err(failure) => self.error = Some(failure.message),
+                }
+                if host::supports(ui, &self.host, "gitLog") {
                     let request = wire::send(
                         &ui.core,
                         &self.host,
@@ -316,8 +315,10 @@ impl DiffController {
                     );
                     self.pending
                         .insert(request, Pending::CommitGet { generation });
-                } else {
+                } else if self.error.is_none() || self.files.is_empty() {
                     self.finish_commit(ui, None, Vec::new());
+                } else {
+                    self.loading = false;
                 }
             }
             Pending::CommitGet { generation } => {
@@ -325,18 +326,29 @@ impl DiffController {
                     return;
                 }
                 self.dirty = true;
-                // Preserve focused-file navigation if commit metadata could not load.
-                let (subject, files) = match wire::git_result(result) {
+                match wire::git_result(result) {
                     Ok(payload) => {
                         let commit = object(&payload, "commit");
-                        (
+                        self.finish_commit(
+                            ui,
                             Some(text(commit, "subject").to_owned()),
                             array(commit, "files").to_vec(),
-                        )
+                        );
                     }
-                    Err(_) => (None, Vec::new()),
-                };
-                self.finish_commit(ui, subject, files);
+                    Err(failure) => {
+                        if let Some(error) = self.error.as_mut() {
+                            error.push('\n');
+                            error.push_str(&failure.message);
+                        } else {
+                            self.error = Some(failure.message);
+                        }
+                        if self.files.is_empty() {
+                            self.finish_commit(ui, None, Vec::new());
+                        } else {
+                            self.loading = false;
+                        }
+                    }
+                }
             }
             Pending::FileDiff {
                 path,
@@ -379,6 +391,69 @@ impl DiffController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_metadata_failure_keeps_the_focused_patch_and_reports_the_error() {
+        use paseo_gui_core::{CoreConfig, GuiCore};
+        use std::{rc::Rc, sync::Arc};
+
+        let dir = std::env::temp_dir().join(format!("paseo-commit-patch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        let target = PanelTarget::new("commit_diff", "host", "workspace", "/repo")
+            .with_id("abcdef")
+            .with_data(json!({"focusPath": "working.rs"}));
+        for pending in [
+            Pending::Commits { generation: 0 },
+            Pending::CommitGet { generation: 0 },
+        ] {
+            let mut controller = DiffController::new(&target, &GitStore::default());
+            controller.loading = true;
+            controller.on_response(
+                &ui,
+                pending,
+                &Ok(json!({"error": "Commit metadata unavailable"})),
+            );
+            assert_eq!(controller.error.as_deref(), Some("Commit metadata unavailable"));
+            assert!(!controller.loading);
+            assert_eq!(controller.files, vec![json!({"path": "working.rs"})]);
+            let (_, request) = controller.pending.drain().next().unwrap();
+            let patch = json!({"path": "working.rs", "status": "modified", "hunks": []});
+            controller.on_response(&ui, request, &Ok(json!({"file": patch.clone()})));
+            assert_eq!(controller.patches.get("working.rs"), Some(&patch));
+        }
+
+        Rc::make_mut(&mut ui.server_infos).insert("host".into(), json!({"features": {"gitLog": true}}));
+        let mut controller = DiffController::new(&target, &GitStore::default());
+        controller.on_response(
+            &ui,
+            Pending::Commits { generation: 0 },
+            &Ok(json!({"error": "Commit list unavailable"})),
+        );
+        let (_, request) = controller.pending.drain().next().unwrap();
+        let files = vec![json!({"path": "working.rs"}), json!({"path": "another.rs"})];
+        controller.on_response(
+            &ui,
+            request,
+            &Ok(json!({"commit": {"subject": "Valid commit", "files": files}})),
+        );
+        assert_eq!(controller.subject.as_deref(), Some("Valid commit"));
+        assert_eq!(controller.files, files);
+        assert_eq!(controller.error.as_deref(), Some("Commit list unavailable"));
+
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn patch_arrivals_and_errors_revise_layout_without_invalidating_other_pending_patches() {

@@ -74,13 +74,13 @@ pub enum PanelNotice {
     /// Image blobs stored for a paste/pick/drop.
     ImagesStored {
         token: u64,
-        images: Result<Vec<Value>, ImageImportError>,
+        images: Vec<Result<Value, ImageImportError>>,
     },
     /// Dropped/picked paths were inspected.
     #[cfg(not(target_arch = "wasm32"))]
     FilesStat {
         token: u64,
-        files: Result<Vec<StatFile>, String>,
+        files: Vec<Result<StatFile, String>>,
     },
     /// An exact receipt check finished.
     CheckFinished {

@@ -22,11 +22,8 @@ pub enum Parse {
     Raw,
     /// Trimmed non-empty lines.
     Lines,
-    /// `*` means `true`, otherwise lines (hostnames / trusted proxies).
-    LinesOrWildcard,
     /// `NAME=value` lines.
     EnvPairs,
-    PositiveInt,
 }
 
 #[derive(Clone, Debug)]
@@ -99,26 +96,11 @@ impl SettingField {
     }
 }
 
-pub fn positive_integer(text: &str) -> Result<i64, String> {
-    match text.trim().parse::<i64>() {
-        Ok(number) if number > 0 => Ok(number),
-        _ => Err(t("settingsNative.positiveInteger")),
-    }
-}
-
 pub fn parse_value(parse: Parse, text: &str) -> Result<Value, String> {
     Ok(match parse {
         Parse::Raw => Value::String(text.to_string()),
         Parse::Lines => Value::Array(text_lines(text).into_iter().map(Value::String).collect()),
-        Parse::LinesOrWildcard => {
-            if text.trim() == "*" {
-                Value::Bool(true)
-            } else {
-                Value::Array(text_lines(text).into_iter().map(Value::String).collect())
-            }
-        }
         Parse::EnvPairs => Value::Object(parse_pairs(text, &t("settingsNative.useNameValue"))?),
-        Parse::PositiveInt => Value::from(positive_integer(text)?),
     })
 }
 

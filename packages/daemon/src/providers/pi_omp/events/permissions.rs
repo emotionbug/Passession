@@ -1,34 +1,18 @@
-use super::ask_form::{AskForm, RpcForm, Step, Submitted};
+use super::ask_form::{CardAnswer, CardAnswers, RpcForm, submitted};
 use super::{array, first, put, string};
-use crate::providers::question_answers;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
-const OTHER: &str = "Other (type your own)";
+use std::collections::HashMap;
 const FREEFORM: &str = "✏️ Type custom response...";
-/// Shown on OMP form steps the replay could not predict.
-const STRAY_NOTE: &str = "Paseo could not match this OMP form step, so the remaining steps are asked one at a time. Picking a checkbox item toggles it; pick the option ending in “Done selecting” to finish.";
 #[derive(Default)]
 pub struct Permissions {
     requests: Vec<Value>,
     responses: Vec<Value>,
-    ask: Vec<Value>,
-    pending: Option<Pending>,
     pi_ask: Value,
     pi_pending: Option<(String, Option<String>)>,
     rpiv: Option<Rpiv>,
-    form: Option<AskForm>,
     rpc_forms: HashMap<String, RpcForm>,
-    rpc_forms_seen: bool,
     /// The agent's working directory: `ask` form image paths are relative to it.
     cwd: Option<std::path::PathBuf>,
-    /// OMP takes a `form` dialog's answer as given, without enforcing the form's rules.
-    advisory_form_rules: bool,
-}
-struct Pending {
-    title: String,
-    selected: VecDeque<String>,
-    custom: Option<String>,
-    editor: bool,
 }
 struct Rpiv {
     id: String,
@@ -48,28 +32,20 @@ pub fn frame(id: &str, body: Value) -> Value {
 fn optional(s: &str) -> bool {
     cached_regex!(r"(?i)\b(optional|skip)\b").is_match(s)
 }
-fn matches(title: &str, q: &str) -> bool {
-    let re = cached_regex!(r"^\(\d+ selected\) ");
-    let title = re.replace(title, "");
-    title == q
-        || title
-            .strip_prefix(q)
-            .is_some_and(|s| cached_regex!(r"^ \(\d+/\d+\)$").is_match(s))
-}
 impl Permissions {
     /// The agent's working directory, which `ask` form image paths are relative to.
     pub fn set_cwd(&mut self, cwd: &str) {
         self.cwd = (!cwd.is_empty()).then(|| cwd.into());
-    }
-    /// OMP 19.2 and later only flag a form's `required`, `pattern` and range rules.
-    pub fn set_advisory_form_rules(&mut self, advisory: bool) {
-        self.advisory_form_rules = advisory;
     }
     pub fn pending(&self) -> Vec<Value> {
         self.requests.clone()
     }
     pub fn has_pending(&self) -> bool {
         !self.requests.is_empty()
+    }
+    pub(super) fn withdraw_all(&mut self) {
+        self.requests.clear();
+        self.rpc_forms.clear();
     }
     pub fn drain(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.responses)
@@ -82,20 +58,6 @@ impl Permissions {
         name: &str,
         args: &Value,
     ) -> Option<Value> {
-        if family == "omp" && name == "ask" {
-            self.ask = array(&args["questions"])
-                .iter()
-                .filter(|q| q["question"].is_string() && q["options"].is_array())
-                .cloned()
-                .collect();
-            self.pending = None;
-            if let Some(html) = args["html"].as_str()
-                && !self.rpc_forms_seen
-                && self.form.as_ref().is_none_or(|form| form.tool != id)
-            {
-                self.form = AskForm::new(id, html).map(|form| form.with_cwd(self.cwd.clone()));
-            }
-        }
         if family != "omp" {
             self.pi_ask = if name == "ask_user" {
                 args.clone()
@@ -122,13 +84,6 @@ impl Permissions {
         None
     }
     pub fn finish(&mut self, id: &str, name: &str) {
-        if name == "ask" {
-            self.ask.clear();
-            self.pending = None;
-            if self.form.as_ref().is_some_and(|form| form.tool == id) {
-                self.form = None;
-            }
-        }
         if name == "ask_user" {
             self.pi_ask = Value::Null;
             self.pi_pending = None;
@@ -146,28 +101,6 @@ impl Permissions {
         let id = string(&event["id"]);
         if method == "form" {
             return self.form_dialog(family, provider, event);
-        }
-        let mut stray = false;
-        if family == "omp"
-            && let Some(form) = self.form.as_mut()
-        {
-            match form.dialog(provider, event) {
-                Step::Show(request) => {
-                    self.requests.push(request.clone());
-                    return Some(request);
-                }
-                Step::Reply(body) => {
-                    self.responses.push(frame(id, body));
-                    return None;
-                }
-                Step::Ask => {}
-                Step::Finished => self.form = None,
-                Step::Abandon(reason) => {
-                    tracing::warn!(%reason, "OMP ask form replay stopped; showing its remaining steps one at a time");
-                    self.form = None;
-                    stray = true;
-                }
-            }
         }
         if family != "omp" {
             if let Some(r) = self.rpiv.as_mut()
@@ -193,47 +126,12 @@ impl Permissions {
                     return None;
                 }
             }
-        } else if let Some(p) = self.pending.as_mut() {
-            if p.editor && method == "editor" && p.custom.is_some() {
-                let value = p.custom.take().unwrap();
-                self.pending = None;
-                self.responses.push(frame(id, json!({"value":value})));
-                return None;
-            }
-            if !p.editor && method == "select" && matches(string(&event["title"]), &p.title) {
-                let options = array(&event["options"]);
-                let response = if p
-                    .selected
-                    .front()
-                    .is_some_and(|c| options.iter().any(|v| v.as_str() == Some(c)))
-                {
-                    json!({"value":p.selected.pop_front().unwrap()})
-                } else if p.custom.is_some() && options.iter().any(|v| v == OTHER) {
-                    p.editor = true;
-                    json!({"value":OTHER})
-                } else {
-                    let done = options
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .find(|s| s.ends_with(" Done selecting"))
-                        .map(str::to_owned);
-                    self.pending = None;
-                    done.map(|v| json!({"value":v}))
-                        .unwrap_or(json!({"cancelled":true}))
-                };
-                self.responses.push(frame(id, response));
-                return None;
-            }
         }
         let mut req = if family == "omp" {
-            approval(event, provider).or_else(|| self.ask_dialog(event, provider))
+            approval(event, provider).or_else(|| generic(event, provider, "OMP"))
         } else {
-            None
-        };
-        if req.is_none() {
-            req = generic(event, provider, if family == "omp" { "OMP" } else { "Pi" });
-        }
-        let mut req = req?;
+            generic(event, provider, "Pi")
+        }?;
         if family != "omp"
             && method == "select"
             && self.pi_ask["allowComment"] == true
@@ -264,72 +162,25 @@ impl Permissions {
                 req["metadata"]["freeformSentinel"] = json!(FREEFORM);
             }
         }
-        if stray && let Some(question) = req["input"]["questions"].get_mut(0) {
-            question["question"] =
-                json!(format!("{STRAY_NOTE}\n\n{}", string(&question["question"])));
-        }
         self.requests.push(req.clone());
         Some(req)
     }
-    /// OMP 19.1+ sends an `ask` form whole as one `form` dialog, answered with the form's data.
     fn form_dialog(&mut self, family: &str, provider: &str, event: &Value) -> Option<Value> {
         let id = string(&event["id"]);
-        self.form = None;
-        self.rpc_forms_seen = true;
         let form = if family == "omp" {
-            RpcForm::new(
-                string(&event["html"]),
-                self.cwd.clone(),
-                !self.advisory_form_rules,
-                provider,
-                id,
-            )
+            RpcForm::new(string(&event["html"]), self.cwd.as_deref(), provider, id)
         } else {
             None
         };
         let Some((form, request)) = form else {
             // OMP waits for an answer to every dialog; one Paseo cannot show is cancelled.
             tracing::warn!(family, "cancelling a form dialog Paseo cannot show");
-            self.responses.push(frame(id, json!({"cancelled":true})));
+            self.cancel_unshown(id);
             return None;
         };
         self.rpc_forms.insert(id.to_owned(), form);
         self.requests.push(request.clone());
         Some(request)
-    }
-    fn ask_dialog(&self, event: &Value, provider: &str) -> Option<Value> {
-        if event["method"] != "select" || !array(&event["options"]).iter().any(|o| o == OTHER) {
-            return None;
-        }
-        let q = self
-            .ask
-            .iter()
-            .find(|q| matches(string(&event["title"]), string(&q["question"])))?;
-        let options: Vec<Value> = array(&event["options"])
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| {
-                let label = o.as_str()?;
-                if label == OTHER || label.ends_with(" Done selecting") {
-                    return None;
-                }
-                let mut v = json!({"label":label});
-                let description = array(&q["options"])
-                    .iter()
-                    .find(|o| {
-                        o["label"] == label
-                            || o["label"].as_str()
-                                == Some(label.strip_suffix(" (Recommended)").unwrap_or(label))
-                    })
-                    .and_then(|o| o["description"].as_str())
-                    .or(event["optionDetails"][i]["description"].as_str());
-                put(&mut v, "description", description);
-                Some(v)
-            })
-            .collect();
-        Some(
-            json!({"id":event["id"],"provider":provider,"name":"OMP ask","kind":"question","title":q["question"],"input":{"questions":[{"question":q["question"],"header":"Response","options":options,"multiSelect":q["multi"]==true,"allowOther":true}]},"metadata":{"ompAsk":true,"answerHeader":"Response","optionLabels":options.iter().map(|o|o["label"].clone()).collect::<Vec<_>>()}}),
-        )
     }
     pub fn respond(&mut self, id: &str, response: &Value) -> anyhow::Result<Value> {
         let pos = self
@@ -337,35 +188,44 @@ impl Permissions {
             .iter()
             .position(|r| r["id"] == id)
             .ok_or_else(|| anyhow::anyhow!("No pending permission request with id '{id}'"))?;
-        let req = self.requests.remove(pos);
-        if req["metadata"]["ompAskForm"] == true {
-            let submitted = if let Some(form) = self.rpc_forms.get_mut(id) {
-                form.submit(response)
-            } else {
-                match self.form.as_mut() {
-                    Some(form) if form.shows(id) => form.submit(response),
-                    _ => Ok(Submitted::Cancelled),
-                }
-            };
-            return match submitted {
-                Ok(Submitted::Reply(body)) => Ok(frame(id, body)),
-                Ok(Submitted::Data(body)) => {
-                    self.rpc_forms.remove(id);
-                    Ok(frame(id, body))
-                }
-                Ok(Submitted::Cancelled) => {
-                    if self.rpc_forms.remove(id).is_none() {
-                        self.form = None;
-                    }
-                    Ok(frame(id, json!({"cancelled":true})))
-                }
-                Err(message) => {
-                    // The form still waits for a valid answer.
-                    self.requests.insert(pos, req);
-                    Err(anyhow::anyhow!(message))
-                }
-            };
+        if let Some(form) = self.rpc_forms.get(id) {
+            // A malformed answer must leave the form pending so the user can correct it.
+            let body = form.submit(response).map_err(anyhow::Error::msg)?;
+            self.rpc_forms.remove(id);
+            self.requests.remove(pos);
+            return Ok(frame(id, body));
         }
+        let req = &self.requests[pos];
+        if req["metadata"]["toolApproval"] == "omp_rpc_ui_tool_approval" {
+            let behavior = match response["behavior"].as_str() {
+                Some(behavior @ ("allow" | "deny")) => behavior,
+                _ => anyhow::bail!("Invalid OMP approval behavior"),
+            };
+            let action = match response.get("selectedActionId") {
+                Some(action) => action.as_str(),
+                None if behavior == "allow" => Some("approve"),
+                None => Some("deny"),
+            };
+            let choice = action
+                .and_then(|id| {
+                    array(&req["actions"])
+                        .iter()
+                        .find(|a| a["id"] == id && a["behavior"] == behavior)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("OMP approval action does not exist or does not match behavior")
+                })?;
+            // Validate before removing the request so a rejected answer can be corrected.
+            let reply = frame(id, json!({"value":choice["label"]}));
+            self.requests.remove(pos);
+            return Ok(reply);
+        }
+        if req["metadata"]["ompExtensionUi"] == true {
+            let body = omp_reply(req, response).map_err(anyhow::Error::msg)?;
+            self.requests.remove(pos);
+            return Ok(frame(id, body));
+        }
+        let req = self.requests.remove(pos);
         let allow = response["behavior"] == "allow";
         let answers = &response["updatedInput"]["answers"];
         let answer = answers
@@ -385,19 +245,6 @@ impl Permissions {
             }
             return Ok(Value::Null);
         }
-        if req["metadata"]["toolApproval"] == "omp_rpc_ui_tool_approval" {
-            // The chosen action names one of OMP's own approval labels.
-            let value = if allow {
-                response["selectedActionId"]
-                    .as_str()
-                    .and_then(|action| req["metadata"]["approveValues"][action].as_str())
-                    .or_else(|| req["metadata"]["approveValue"].as_str())
-                    .unwrap_or("Approve")
-            } else {
-                "Deny"
-            };
-            return Ok(frame(id, json!({ "value": value })));
-        }
         if req["metadata"]["combinedAskUser"] == "ask_user_select_optional_comment" {
             let Some(selected) = answers["Response"].as_str().filter(|_| allow) else {
                 self.pi_pending = None;
@@ -416,36 +263,6 @@ impl Permissions {
                 json!({"value":if custom{FREEFORM}else{selected}}),
             ));
         }
-        if req["metadata"]["ompAsk"] == true {
-            let labels: Vec<&str> = array(&req["metadata"]["optionLabels"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            let multi = req["input"]["questions"][0]["multiSelect"] == true;
-            let Some(answer) =
-                question_answers::read(response, "Response", &labels, multi).filter(|_| allow)
-            else {
-                self.pending = None;
-                return Ok(frame(id, json!({"cancelled":true})));
-            };
-            let mut selected: VecDeque<String> = answer.options.into();
-            let custom = answer.other;
-            if selected.is_empty() && custom.is_none() {
-                return Ok(frame(id, json!({"cancelled":true})));
-            }
-            let value = selected.pop_front().unwrap_or_else(|| OTHER.into());
-            if multi || custom.is_some() {
-                self.pending = Some(Pending {
-                    title: string(&req["title"]).into(),
-                    selected,
-                    editor: value == OTHER,
-                    custom,
-                });
-            } else {
-                self.pending = None;
-            }
-            return Ok(frame(id, json!({"value":value})));
-        }
         Ok(frame(
             id,
             match answer.filter(|_| allow) {
@@ -457,18 +274,61 @@ impl Permissions {
             },
         ))
     }
+    pub(super) fn cancel_unshown(&mut self, id: &str) {
+        self.responses.push(frame(id, json!({"cancelled":true})));
+    }
+
     /// OMP withdrew a dialog (timeout or abort): drops the card shown for it.
     pub fn cancel(&mut self, event: &Value) -> Option<String> {
         let target = event["targetId"].as_str()?;
         let index = self.requests.iter().position(|r| r["id"] == target)?;
         self.requests.remove(index);
         self.rpc_forms.remove(target);
-        if self.form.as_ref().is_some_and(|form| form.shows(target)) {
-            self.form = None;
-        }
         Some(target.to_owned())
     }
 }
+fn omp_reply(request: &Value, response: &Value) -> Result<Value, String> {
+    if !submitted(response)? {
+        return Ok(json!({"cancelled":true}));
+    }
+    let header = string(&request["metadata"]["answerHeader"]);
+    let answers = CardAnswers::new(response, |key| key == header)?;
+    let answer = answers
+        .get(header)?
+        .ok_or_else(|| format!("Missing answer for “{header}”"))?;
+    let method = string(&request["metadata"]["extensionUiMethod"]);
+    match method {
+        "input" | "editor" => Ok(json!({"value":answer.text(header)?})),
+        "confirm" | "select" => {
+            let invalid = || format!("Choose one option for “{}”", string(&request["title"]));
+            let label = match answer {
+                CardAnswer::Legacy(label) => label,
+                CardAnswer::Selection {
+                    options: [Value::String(label)],
+                    other,
+                } if other.is_none_or(|text| text.trim().is_empty()) => label,
+                _ => return Err(invalid()),
+            };
+            if method == "confirm" {
+                let label = label.trim();
+                if label.eq_ignore_ascii_case("yes") {
+                    return Ok(json!({"confirmed":true}));
+                }
+                if label.eq_ignore_ascii_case("no") {
+                    return Ok(json!({"confirmed":false}));
+                }
+            } else if array(&request["input"]["questions"][0]["options"])
+                .iter()
+                .any(|option| option["label"] == label)
+            {
+                return Ok(json!({"value":label}));
+            }
+            Err(invalid())
+        }
+        _ => unreachable!("only answerable extension dialogs have ompExtensionUi metadata"),
+    }
+}
+
 fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
     let method = string(&event["method"]);
     let mut options = Vec::new();
@@ -499,7 +359,13 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
             if !p.is_empty() {
                 extra["placeholder"] = json!(p);
             }
-            if optional(p) {
+            if label == "OMP" {
+                extra["allowEmpty"] = json!(true);
+                if optional(p) {
+                    extra["dismissLabel"] = json!("Skip");
+                }
+                event["title"].as_str().unwrap_or("Enter a value").into()
+            } else if optional(p) {
                 extra["allowEmpty"] = json!(true);
                 extra["dismissLabel"] = json!("Skip");
                 if cached_regex!(r"(?i)\bcomment\b")
@@ -515,6 +381,7 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
         }
         "editor" => {
             if label == "OMP" {
+                extra["allowEmpty"] = json!(true);
                 put(&mut extra, "defaultText", event["prefill"].as_str());
             }
             event["title"].as_str().unwrap_or("Edit text").into()
@@ -534,109 +401,184 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
     q.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    Some(
-        json!({"id":event["id"],"provider":provider,"name":format!("{label} {method}"),"kind":"question","title":title,"input":{"questions":[q]},"metadata":{"extensionUiMethod":method,"answerHeader":"Response"}}),
-    )
+    let mut request =
+        json!({"id":event["id"],"provider":provider,"name":format!("{label} {method}"),"kind":"question","title":title,"input":{"questions":[q]},"metadata":{"extensionUiMethod":method,"answerHeader":"Response"}});
+    if label == "OMP" {
+        request["metadata"]["ompExtensionUi"] = json!(true);
+    }
+    Some(request)
 }
-/// OMP's tool approval select (`approvalChoiceLabels`): optional per-file or
-/// per-directory grants, "Approve" (or "Approve Once" beside grants), an
-/// optional "Approve <subject> for this session", then "Deny".
+/// OMP's tool approval select (`approvalChoiceLabels`): optional grants (a file,
+/// a directory, or a plain "Approve" for another target), "Approve" (or
+/// "Approve Once" beside grants), an optional "Approve <subject> for this
+/// session", then "Deny". OMP 19.5.1 marks the request with `approval`; before
+/// it only the tool's own rows tell an approval from a question.
 fn approval(e: &Value, provider: &str) -> Option<Value> {
     if e["method"] != "select" {
         return None;
     }
-    let options: Vec<&str> = array(&e["options"])
+    let options = array(&e["options"])
         .iter()
-        .filter_map(Value::as_str)
-        .collect();
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
     let (&"Deny", choices) = options.split_last()? else {
         return None;
     };
-    let once = *choices
-        .iter()
-        .find(|choice| matches!(**choice, "Approve" | "Approve Once"))?;
-    if options.len() != array(&e["options"]).len()
-        || !choices
-            .iter()
-            .all(|choice| choice.starts_with("Approve") || choice.starts_with("Always Approve"))
-    {
-        return None;
-    }
     let title = e["title"].as_str()?;
     let (line, body) = title.split_once('\n').unwrap_or((title, ""));
     let name = line.trim().strip_prefix("Allow tool: ")?.trim();
+    let marked = e["approval"] == true;
+    let (choices, session) = match choices.split_last()? {
+        (&choice, before)
+            if choice
+                .strip_prefix("Approve ")
+                .and_then(|subject| subject.strip_suffix(" for this session"))
+                == Some(name) =>
+        {
+            (before, Some(choice))
+        }
+        _ => (choices, None),
+    };
+    let (&once, grants) = choices.split_last()?;
+    // Beside remembered grants a plain "Approve" is one of them, not the per-call answer.
+    let expected_once = if grants.is_empty() {
+        "Approve"
+    } else {
+        "Approve Once"
+    };
+    if once != expected_once
+        || !grants.iter().all(|choice| {
+            matches!(
+                *choice,
+                "Approve" | "Always Approve" | "Approve File" | "Always Approve File"
+            ) || choice.starts_with("Approve Directory: ")
+                || choice.starts_with("Always Approve Directory: ")
+        })
+    {
+        return None;
+    }
+    // OMP appends a folder listing after the tool's own rows when it offers a
+    // directory grant. Use the grant as evidence: a file can itself contain "Folder:".
+    let has_folder = grants
+        .iter()
+        .any(|choice| choice.starts_with("Approve Directory: "));
+    let (details, footer) = if has_folder && let Some(i) = body.rfind("\nFolder: ") {
+        (&body[..i], &body[i + 1..])
+    } else {
+        (body, "")
+    };
+    // Everything OMP wrote about the call, as text.
+    let plain = || {
+        // Text clients show only the description. A first-line summary can
+        // omit the actual operation after a reason, or an entire safety check.
+        let text = body.trim();
+        let summary = if text.starts_with("Reason:") || text.starts_with("Origin:")
+            || text.contains("Provider safety checks:") || !footer.is_empty()
+        {
+            text
+        } else {
+            text.lines().next().unwrap_or_default()
+        };
+        (
+            json!({}),
+            json!({"type":"plain_text","label":name,"text":text}),
+            summary.to_owned(),
+        )
+    };
     let (args, detail, description) = match name {
         "bash" => {
-            let captures =
-                cached_regex!(r"(?s)(?:^|\r?\n)[\t ]*Command:[\t ]?(.*)$").captures(body)?;
-            let command = captures.get(1)?.as_str();
-            if command.is_empty() {
-                return None;
+            let command = cached_regex!(r"(?s)(?:^|\r?\n)[\t ]*Command:[\t ]?(.*)$")
+                .captures(details)
+                .and_then(|captures| captures.get(1))
+                .map(|command| command.as_str())
+                .filter(|command| !command.is_empty());
+            match command {
+                Some(command) => (
+                    json!({"command":command}),
+                    json!({"type":"shell","command":command}),
+                    body.trim().to_owned(),
+                ),
+                None if marked => plain(),
+                None => return None,
             }
-            (
-                json!({"command":command}),
-                json!({"type":"shell","command":command}),
-                format!("Command: {command}"),
-            )
         }
         "edit" => {
-            let path = body.lines().find_map(|l| {
-                l.trim()
+            let targets: Vec<&str> = details
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("File:") || l.starts_with("Move:"))
+                .collect();
+            match targets.as_slice() {
+                [row] => match row
                     .strip_prefix("File:")
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })?;
-            (
-                json!({"path":path}),
-                json!({"type":"edit","filePath":path}),
-                format!("File: {path}"),
-            )
+                    .filter(|path| !path.is_empty())
+                {
+                    Some(path) => (
+                        json!({"path":path}),
+                        json!({"type":"edit","filePath":path}),
+                        body.trim().to_owned(),
+                    ),
+                    None if marked => plain(),
+                    None => return None,
+                },
+                [] if marked => plain(),
+                [] => return None,
+                // One call can change several files: the request names each of them.
+                _ => {
+                    let summary = if body.lines().count() == targets.len() {
+                        targets.join(", ")
+                    } else {
+                        body.trim().to_owned()
+                    };
+                    (json!({}), json!({"type":"plain_text","label":name,"text":body.trim()}), summary)
+                }
+            }
         }
         "write" => {
-            let lines: Vec<&str> = body.lines().collect();
-            let i = lines.iter().position(|l| l.trim().starts_with("Path:"))?;
-            let path = lines[i].trim().strip_prefix("Path:")?.trim();
-            if path.is_empty() {
-                return None;
+            let rows = || {
+                let marker = cached_regex!(
+                    r"(?ms)^[\t ]*Path:[^\r\n]*\r?\n.*?(^[\t ]*Content:[\t ]*(?:\r?\n|\z))"
+                )
+                .captures(details)?
+                .get(1)?;
+                let header = details[..marker.start()].trim();
+                let path = header
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.trim().strip_prefix("Path:"))?
+                    .trim();
+                (!path.is_empty()).then_some((path, header, &details[marker.end()..]))
+            };
+            match rows() {
+                Some((path, header, content)) => (
+                    json!({"path":path}),
+                    json!({"type":"write","filePath":path,"content":content}),
+                    if footer.is_empty() {
+                        header.to_owned()
+                    } else {
+                        format!("{header}\n{footer}")
+                    },
+                ),
+                None if marked => plain(),
+                None => return None,
             }
-            let c = lines
-                .iter()
-                .enumerate()
-                .find(|(j, l)| *j > i && l.trim() == "Content:")?
-                .0;
-            let content = lines[c + 1..].join("\n");
-            (
-                json!({"path":path,"content":content}),
-                json!({"type":"write","filePath":path,"content":content}),
-                format!("Path: {path}"),
-            )
         }
-        _ => {
-            let summary = body.lines().map(str::trim).find(|line| !line.is_empty());
-            (
-                json!({}),
-                json!({"type":"plain_text","label":name,"text":body.trim()}),
-                summary.unwrap_or_default().to_owned(),
-            )
-        }
+        _ => plain(),
     };
     // Deny, this call only, then OMP's wider approvals in its own order.
     let mut actions = vec![
         json!({"id":"deny","label":"Deny","behavior":"deny","variant":"danger","intent":"dismiss"}),
         json!({"id":"approve","label":once,"behavior":"allow","variant":"primary"}),
     ];
-    let mut values = serde_json::Map::from_iter([("approve".to_owned(), json!(once))]);
-    for (index, choice) in choices.iter().filter(|choice| **choice != once).enumerate() {
-        let id = if choice.ends_with(" for this session") {
-            "approve_session".to_owned()
-        } else {
-            format!("approve_grant_{index}")
-        };
-        actions.push(json!({"id":id,"label":choice,"behavior":"allow","variant":"secondary"}));
-        values.insert(id, json!(choice));
+    for (index, choice) in grants.iter().enumerate() {
+        actions.push(json!({"id":format!("approve_grant_{index}"),"label":choice,"behavior":"allow","variant":"secondary"}));
+    }
+    if let Some(choice) = session {
+        actions.push(json!({"id":"approve_session","label":choice,"behavior":"allow","variant":"secondary"}));
     }
     Some(
-        json!({"id":e["id"],"provider":provider,"name":name,"kind":"tool","title":format!("Allow tool: {name}"),"description":description,"detail":detail,"actions":actions,"metadata":{"extensionUiMethod":"select","toolApproval":"omp_rpc_ui_tool_approval","toolName":name,"toolArgs":args,"approveValue":once,"approveValues":values,"denyValue":"Deny"}}),
+        json!({"id":e["id"],"provider":provider,"name":name,"kind":"tool","title":format!("Allow tool: {name}"),"description":description,"detail":detail,"actions":actions,"metadata":{"extensionUiMethod":"select","toolApproval":"omp_rpc_ui_tool_approval","toolName":name,"toolArgs":args}}),
     )
 }
 fn valid_rpiv(args: &Value) -> bool {

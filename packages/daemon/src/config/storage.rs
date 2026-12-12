@@ -6,7 +6,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// What `config.json` holds that this build can use. Settings it cannot use are left out and
+/// logged (`schema::recover_persisted`); the file is not changed.
 pub fn read(home: &Path, initialize: bool, defaults_if_missing: bool) -> Result<Value> {
+    let (value, ignored) = read_reporting(home, initialize, defaults_if_missing)?;
+    for setting in &ignored {
+        tracing::warn!(%setting, "Ignoring a stored daemon setting that cannot be used");
+    }
+    Ok(value)
+}
+
+/// `read`, with the settings it left out as `path: reason` for the caller to report.
+pub fn read_reporting(
+    home: &Path,
+    initialize: bool,
+    defaults_if_missing: bool,
+) -> Result<(Value, Vec<String>)> {
     let path = home.join("config.json");
     let mut file = match fs::File::open(&path) {
         Ok(file) => file,
@@ -19,7 +34,7 @@ pub fn read(home: &Path, initialize: bool, defaults_if_missing: bool) -> Result<
             if initialize {
                 save(home, &defaults)?;
             }
-            return Ok(defaults);
+            return Ok((defaults, Vec::new()));
         }
         Err(error) => return Err(error).context("[Config] Failed to read configuration"),
     };
@@ -29,27 +44,45 @@ pub fn read(home: &Path, initialize: bool, defaults_if_missing: bool) -> Result<
     let mut raw = String::new();
     file.read_to_string(&mut raw)
         .context("[Config] Failed to read configuration")?;
-    parse_document(&path, &raw)
+    super::schema::recover_persisted(parse(&path, &raw)?)
 }
 
 /// The daemon's persisted file is JSON. Explicit YAML documents (for import/edit
 /// callers) use the same schema; a malformed JSON file is never retried as YAML.
 pub fn parse_document(path: &Path, raw: &str) -> Result<Value> {
+    super::schema::normalize_persisted(parse(path, raw)?)
+}
+
+fn parse(path: &Path, raw: &str) -> Result<Value> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let value = match path.extension().and_then(|s| s.to_str()) {
+    Ok(match path.extension().and_then(|s| s.to_str()) {
         Some("yaml" | "yml") => {
             serde_yaml::from_str(raw).context("[Config] Invalid YAML configuration")?
         }
         _ => serde_json::from_str(raw).context("[Config] Invalid JSON configuration")?,
-    };
-    super::schema::normalize_persisted(value)
+    })
 }
 
 pub fn save(home: &Path, value: &Value) -> Result<()> {
     let value = super::schema::normalize_persisted(value.clone())?;
     let mut raw = serde_json::to_vec_pretty(&value)?;
     raw.push(b'\n');
-    atomic_private_write(&home.join("config.json"), &raw)
+    let path = home.join("config.json");
+    keep_unusable(&path)?;
+    atomic_private_write(&path, &raw)
+}
+
+/// A read leaves out the settings this build cannot use, so the save that follows it would
+/// erase them from the file. The file is kept as `config.json.invalid` first.
+fn keep_unusable(path: &Path) -> Result<()> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    if parse_document(path, &raw).is_ok() {
+        return Ok(());
+    }
+    atomic_private_write(&path.with_extension("json.invalid"), raw.as_bytes())
+        .context("[Config] Failed to keep the configuration that is being replaced")
 }
 
 pub fn atomic_private_write(path: &Path, raw: &[u8]) -> Result<()> {

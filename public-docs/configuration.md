@@ -54,7 +54,7 @@ paseo daemon config set daemon.listen 127.0.0.1:6800 --home ~/paseo-test
 paseo daemon config unset daemon.hostnames --home ~/paseo-test
 ```
 
-`get [path]` reports configured values and labels missing fields unset. It does not create a home. `set` parses JSON, otherwise treats the input as a string; `--string` forces a literal string. `--json` selects output format. Use whole-object JSON for dynamic keys containing dots. Unknown paths, invalid values, and invalid existing files are rejected without writing. Passwords use `set-password`.
+`get [path]` reports configured values and labels missing fields unset. It does not create a home. `set` parses JSON, otherwise treats the input as a string; `--string` forces a literal string. `--json` selects output format. Use whole-object JSON for dynamic keys containing dots. Unknown paths and invalid values are rejected without writing. Passwords use `set-password`.
 
 A successful edit saves the validated file, then reloads once if the instance is reachable. Output distinguishes applied changes, restart requirements, and deployment overrides. A stopped/unbound/unreachable instance reports **saved; not applied**. A failed reload reports **saved; reload failed** with a nonzero exit; the file remains saved. Edits never implicitly restart.
 
@@ -64,7 +64,7 @@ After editing `config.json` directly, reload it:
 paseo reload
 ```
 
-The daemon validates the complete file before applying anything. It applies runtime-safe changes and lists any settings that still need a restart. If it reports restart-required paths, run:
+The daemon applies runtime-safe changes and lists any settings that still need a restart. If it reports restart-required paths, run:
 
 ```bash
 paseo daemon restart
@@ -77,6 +77,18 @@ New homes keep relay disabled when you remove `daemon.relay.enabled`. A daemon w
 Listen addresses, authentication, relay endpoints and TLS, service-proxy addresses, and logging require a restart. Reload applies other valid edits in the same file before reporting those paths.
 
 Deployment environment variables remain authoritative. Reload reports a changed file setting under `overrideControlledPaths` when a launch override prevents it from taking effect. List settings such as hostnames and CORS origins still append across sources. Stop and relaunch the deployment without the override to make the file value authoritative.
+
+## Settings the daemon cannot use
+
+One setting the daemon does not recognize or cannot accept does not stop it from starting or reloading. The daemon runs without that setting and names it, with the reason, in `daemon.log`, in `ignoredSettings` of `paseo reload`, and under **Ignored** when you reload from the app:
+
+- A standalone setting, such as `log.level` or `daemon.git.maxProcessConcurrency`, falls back to its default.
+- An entry of `daemon.agentProfiles`, `daemon.terminalProfiles`, or `agents.metadataGeneration.providers` is dropped from its list.
+- A provider under `agents.providers` is turned off. It is not run with defaults that its entry replaced.
+
+The file itself is not changed. The next change saved by the app or the CLI writes the configuration the daemon is running with, after copying the previous file to `config.json.invalid` next to it.
+
+Settings that decide who can reach the daemon or what code it loads are never replaced by a default. A problem in `version`, `daemon.listen`, `daemon.hostnames`, `daemon.trustedProxies`, `daemon.cors`, `daemon.auth`, `daemon.relay`, `daemon.mcp`, `daemon.web`, `daemon.serviceProxy`, `plugins`, `pluginsEnabled`, or `pluginRegistries` is an error: the daemon does not start, and a reload changes nothing. The same holds for a file that is not valid JSON.
 
 ## Agent providers
 
@@ -96,10 +108,10 @@ Retired `features.webUi` and `daemon.browserTools` settings are discarded during
 
 ## Logging
 
-Daemon logging uses separate console and file sinks by default:
+The daemon writes one log to a file. A foreground daemon also prints it to the console:
 
-- Console: `info` and above
-- File (`$PASEO_HOME/daemon.log`): `trace` and above
+- Level: `info` and above
+- File: `$PASEO_HOME/daemon.log`
 - File rotation: `10m` max file size, `3` rotated files kept alongside the active file
 
 ```json
@@ -110,7 +122,6 @@ Daemon logging uses separate console and file sinks by default:
       "format": "pretty"
     },
     "file": {
-      "level": "trace",
       "path": "daemon.log",
       "rotate": {
         "maxSize": "10m",
@@ -121,7 +132,7 @@ Daemon logging uses separate console and file sinks by default:
 }
 ```
 
-Legacy fields `log.level` and `log.format` are still supported and map to the new destination settings.
+`log.level` and `log.format` apply when `log.console` does not set them.
 
 ## Password authentication
 
@@ -206,14 +217,11 @@ Set the persisted value in `config.json`:
 - `PASEO_LISTEN`, override `daemon.listen`
 - `PASEO_RELAY_ENABLED`, enable or disable the outbound relay for this daemon launch
 - `PASEO_HOSTNAMES`, override/extend `daemon.hostnames`
-- `PASEO_ALLOWED_HOSTS`, deprecated alias for `PASEO_HOSTNAMES`
 - `PASEO_TRUSTED_PROXIES`, configure trusted reverse proxy ranges for `X-Forwarded-*` headers
-- `PASEO_LOG_CONSOLE_LEVEL`, override `log.console.level`
-- `PASEO_LOG_FILE_LEVEL`, override `log.file.level`
-- `PASEO_LOG_FILE_PATH`, override `log.file.path`
+- `PASEO_LOG_LEVEL`, `PASEO_LOG_FORMAT`, override `log.level` and `log.format`
+- `PASEO_LOG_CONSOLE_LEVEL`, `PASEO_LOG_CONSOLE_FORMAT`, override `log.console.level` and `log.console.format`
 - `PASEO_LOG_FILE_ROTATE_SIZE`, override `log.file.rotate.maxSize`
 - `PASEO_LOG_FILE_ROTATE_COUNT`, override `log.file.rotate.maxFiles`
-- `PASEO_LOG`, `PASEO_LOG_FORMAT`, legacy log overrides (still supported)
 - Provider credentials such as `OPENAI_API_KEY` are inherited by external agent CLIs; configure them according to the provider's documentation.
 
 ## Schema

@@ -188,7 +188,7 @@ fn unavailable_catalog_or_child_is_scoped_and_retains_stored_bytes() {
                 vec![json!({"provider":"codex","event":replay})]
                     .into_iter()
                     .map(Ok),
-                false,
+                SubagentReplay::Parent,
             )
             .unwrap();
         assert!(outputs.is_empty());
@@ -416,7 +416,7 @@ fn stored_pages_match_hydrated_pages_and_oversized_history_is_not_retained() {
         .collect();
     assert_eq!(
         bounded
-            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), false)
+            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), SubagentReplay::Parent)
             .unwrap()
             .len(),
         1
@@ -464,7 +464,7 @@ fn replay_reconciles_against_stored_child_that_is_not_hydrated() {
                 Some(root),
                 "parent",
                 replay(1, false).into_iter().map(Ok),
-                false
+                SubagentReplay::Parent,
             )
             .unwrap()
             .is_empty()
@@ -484,7 +484,7 @@ fn replay_reconciles_against_stored_child_that_is_not_hydrated() {
         stale[0]["event"]["item"]["text"] = json!(text);
         assert!(
             fresh
-                .replay_history(Some(root), "parent", stale.into_iter().map(Ok), false)
+                .replay_history(Some(root), "parent", stale.into_iter().map(Ok), SubagentReplay::Parent)
                 .unwrap()
                 .is_empty()
         );
@@ -507,7 +507,7 @@ fn replay_reconciles_against_stored_child_that_is_not_hydrated() {
                 Some(root),
                 "parent",
                 replay(4, true).into_iter().map(Ok),
-                false
+                SubagentReplay::Parent,
             )
             .unwrap()
             .len(),
@@ -517,6 +517,51 @@ fn replay_reconciles_against_stored_child_that_is_not_hydrated() {
     let replaced = page(&mut restarted, root, "parent", "child", json!({"limit":0}));
     assert_eq!(replaced["rows"].as_array().unwrap().len(), 4);
     assert_eq!(listed(&mut restarted, root, "parent"), 1);
+}
+
+#[test]
+fn parent_replay_preserves_unreadable_child_and_updates_siblings() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut store = SubagentStore::default();
+    upsert(&mut store, root, "parent", "garbled");
+    drop(store);
+    let catalog = root.join("parent/index.sqlite3");
+    let conn = Connection::open(catalog).unwrap();
+    conn.execute("UPDATE children SET descriptor=x'FF' WHERE id='garbled'", [])
+        .unwrap();
+
+    let events = [
+        json!({"type":"upsert","id":"garbled","status":"completed","timestamp":TIMESTAMP}),
+        json!({"type":"upsert","id":"healthy","status":"completed","timestamp":TIMESTAMP}),
+        message_event("healthy", 1),
+    ].map(|event| json!({"provider":"codex","event":event}));
+    let mut store = SubagentStore::default();
+    let outputs = store
+        .replay_history(
+            Some(root),
+            "parent",
+            events.iter().cloned().map(Ok),
+            SubagentReplay::Parent,
+        )
+        .unwrap();
+    assert_eq!(outputs[0]["subagent"]["id"], "healthy");
+    let healthy = page(&mut store, root, "parent", "healthy", json!({}));
+    assert_eq!(healthy["rows"].as_array().unwrap().len(), 1);
+
+    let error = store
+        .replay_history(
+            Some(root),
+            "parent",
+            [Ok(events[0].clone())],
+            SubagentReplay::Child { id: "garbled", authoritative: false },
+        )
+        .unwrap_err();
+    assert_eq!(scope(&error).1.as_deref(), Some("garbled"));
+    let stored: Vec<u8> = conn
+        .query_row("SELECT descriptor FROM children WHERE id='garbled'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, [0xff]);
 }
 
 fn finished(store: &mut SubagentStore, root: &Path, parent: &str, id: &str, status: &str) {
@@ -571,6 +616,36 @@ fn deleting_finished_children_removes_them_and_skips_running_or_unknown() {
     assert_eq!(result.skipped, [("x".to_owned(), "unknown".to_owned())]);
 }
 
+#[test]
+fn deleting_subagents_preserves_failed_child_and_commits_sibling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut store = SubagentStore::default();
+    for id in ["blocked", "healthy"] {
+        finished(&mut store, root, "parent", id, "completed");
+        message(&mut store, root, "parent", id, 1);
+    }
+    store
+        .catalog(root, "parent")
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER blocked_child BEFORE INSERT ON tombstones
+             WHEN NEW.id = 'blocked' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+
+    let ids = ["blocked", "healthy"].map(str::to_owned);
+    let result = store.delete_persisted(root, "parent", &ids).unwrap();
+    assert_eq!(result.deleted, ["healthy"]);
+    assert_eq!(result.skipped, [("blocked".to_owned(), "unavailable".to_owned())]);
+    drop(store);
+    let mut reopened = SubagentStore::default();
+    assert_eq!(listed(&mut reopened, root, "parent"), 1);
+    let blocked = page(&mut reopened, root, "parent", "blocked", json!({}));
+    assert_eq!(blocked["rows"].as_array().unwrap().len(), 1);
+    assert!(!timeline_path(root, "parent", "healthy").exists());
+}
+
 /// Provider history re-ingested after a daemon restart or agent resume, and
 /// late provider events, must not restore a deleted child; only a live
 /// `running` upsert (the child genuinely runs again) brings it back.
@@ -597,7 +672,7 @@ fn deleted_children_are_not_resurrected_by_replay_or_late_events() {
     ];
     assert!(
         restarted
-            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), false)
+            .replay_history(Some(root), "parent", replay.into_iter().map(Ok), SubagentReplay::Parent)
             .unwrap()
             .is_empty()
     );
@@ -609,7 +684,7 @@ fn deleted_children_are_not_resurrected_by_replay_or_late_events() {
                 vec![json!({"provider":"omp","event":timeline})]
                     .into_iter()
                     .map(Ok),
-                true
+                SubagentReplay::Child { id: "done", authoritative: true },
             )
             .unwrap()
             .is_empty()

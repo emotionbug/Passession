@@ -3,7 +3,7 @@ use super::{
     events::Mapper,
     history,
     host_tools::Router,
-    launch,
+    launch, thinking_selector,
     transport::{CommandError, RequestError, Transport},
 };
 use crate::providers::api::{
@@ -84,7 +84,6 @@ struct State {
     mapper: Mapper,
     tree_entries: Vec<Value>,
     context_entries: Vec<Value>,
-    branch: Option<String>,
     commands: Option<Vec<Value>>,
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
     features: Arc<[Value]>,
@@ -96,12 +95,12 @@ struct State {
     refresh_after_prompt: bool,
     login_responses: HashSet<String>,
     shown_queue: Option<Value>,
+    // Only the --session launch argument can select an implicit OMP profile;
+    // a newly created file under --session-dir does not change the account store.
+    resumed_file: Option<String>,
     dead: bool,
-    prompt_id: Option<String>,
-    prompt_results: HashMap<String, Value>,
     prompt_epoch: u64,
     omp_child_start_epoch: u64,
-    turn_started: bool,
     turn_has_user: bool,
     live: bool,
     settling: bool,
@@ -131,6 +130,14 @@ impl State {
         }
     }
 
+    fn busy(&self) -> bool {
+        self.active.is_some()
+            || self.mapper.active_turn_id().is_some()
+            || self.settling
+            || self.mapper.has_pending_permissions()
+            || !self.extension_results.is_empty()
+    }
+
     fn set_native(&mut self, native: Value) {
         if self.native["sessionId"] != native["sessionId"] {
             self.account = None;
@@ -140,7 +147,7 @@ impl State {
     }
 
     fn info(&self, provider: &str) -> Value {
-        json!({"provider":provider,"sessionId":self.native["sessionId"],"model":catalog::model_id(&self.native["model"]).or_else(||self.config["model"].as_str().map(str::to_owned)),"thinkingOptionId":self.native["thinkingLevel"],"modeId":self.mode,"features":self.features.as_ref()})
+        json!({"provider":provider,"sessionId":self.native["sessionId"],"model":catalog::model_id(&self.native["model"]).or_else(||self.config["model"].as_str().map(str::to_owned)),"thinkingOptionId":thinking_selector(&self.native),"modeId":self.mode,"features":self.features.as_ref()})
     }
 }
 struct Inner {
@@ -180,6 +187,15 @@ impl Drop for Inner {
         self.context.cancel.cancel();
     }
 }
+struct ModeRuntime {
+    runtime: Arc<Transport>,
+    receiver: mpsc::Receiver<Value>,
+    state: Value,
+    ui: Value,
+    notice: Option<String>,
+    router: Arc<Router>,
+}
+
 struct CompactionGuard<'a> {
     running: &'a AtomicBool,
     started: &'a AtomicBool,
@@ -310,8 +326,6 @@ impl Inner {
                     continue;
                 }
                 state.active = None;
-                state.prompt_id = None;
-                state.prompt_results.clear();
                 state.prompt_epoch += 1;
                 if std::mem::take(&mut state.settling) {
                     self.settle_changed.send_replace(());
@@ -411,42 +425,6 @@ impl Inner {
             }
             delay = next_settle_retry(delay);
         }
-    }
-    fn no_turn(self: &Arc<Self>, mut frame: Value, delay: Duration) {
-        let (turn, epoch) = {
-            let mut state = self.state.lock().unwrap();
-            state.prompt_epoch += 1;
-            (state.active.clone(), state.prompt_epoch)
-        };
-        let inner = self.clone();
-        tokio::spawn(async move {
-            if !delay.is_zero() {
-                tokio::select! {_ = inner.context.cancel.cancelled()=>return,_=tokio::time::sleep(delay)=>{}}
-            }
-            tokio::task::yield_now().await;
-            if let Some(error) = frame["error"]["message"].as_str().map(str::to_owned) {
-                frame["error"] = json!(error);
-            }
-            let events = {
-                let mut state = inner.state.lock().unwrap();
-                if inner.closed.load(Ordering::Acquire)
-                    || state.active != turn
-                    || state.prompt_epoch != epoch
-                    || state.turn_started
-                    || state.turn_has_user
-                {
-                    return;
-                }
-                state.mapper.map(&frame)
-            };
-            let refresh_controls =
-                std::mem::take(&mut inner.state.lock().unwrap().refresh_after_prompt);
-            let _ = inner.accept_events(events).await;
-            if refresh_controls {
-                inner.schedule_control_refresh(inner.generation.load(Ordering::Acquire), true);
-            }
-            inner.poll_usage(turn).await;
-        });
     }
     async fn poll_usage(&self, completed_turn: Option<String>) {
         let (turn, epoch) = {
@@ -634,6 +612,10 @@ impl Inner {
         {
             return Ok(());
         }
+        if frame["type"] == "response" && frame["command"] == "abort_and_restore_queue" {
+            self.runtime()?.finish_abort(frame);
+            return Ok(());
+        }
         if self.spec.family == "omp" && frame["type"] == "manual_compaction_end" {
             self.compaction_ends.send_modify(|ends| *ends += 1);
         }
@@ -668,36 +650,28 @@ impl Inner {
             frame = json!({"type":"prompt_result","id":frame["id"],"agentInvoked":false,"error":frame["error"]});
         }
         if frame["type"] == "prompt_result" {
-            let id = frame["id"].as_str().map(str::to_owned);
-            let matched = {
+            let (events, turn, refresh_controls) = {
                 let mut state = self.state.lock().unwrap();
-                if let Some(id) = id {
-                    if state.prompt_id.as_deref() == Some(&id) && state.active.is_some() {
-                        true
-                    } else {
-                        if state.prompt_id.is_none() && state.active.is_some() {
-                            state.prompt_results.insert(id, frame.clone());
-                        }
-                        false
-                    }
-                } else {
-                    false
+                let Some(id) = frame["id"].as_str() else {
+                    return Ok(());
+                };
+                if state.active.as_deref() != Some(id) || state.turn_has_user || state.settling {
+                    return Ok(());
                 }
+                // A result can describe a yield, not the end of a running
+                // session. Only a prompt that never started can finish here.
+                let events = state.mapper.map(&frame);
+                if events.is_empty() {
+                    return Ok(());
+                }
+                (events, state.active.clone(), std::mem::take(&mut state.refresh_after_prompt))
             };
-            if matched {
-                if frame["agentInvoked"] == false {
-                    self.no_turn(
-                        frame,
-                        if self.spec.family == "omp" {
-                            Duration::from_secs(5)
-                        } else {
-                            Duration::ZERO
-                        },
-                    );
-                } else {
-                    self.state.lock().unwrap().prompt_epoch += 1;
-                }
+            self.accept_events(events).await?;
+            if refresh_controls {
+                self.schedule_control_refresh(generation, true);
             }
+            let inner = self.clone();
+            tokio::spawn(async move { inner.poll_usage(turn).await });
             return Ok(());
         }
         let resumed = {
@@ -730,7 +704,6 @@ impl Inner {
                 self.maintenance_wake.notify_one();
             }
             if frame["type"] == "turn_start" {
-                state.turn_started = true;
                 state.prompt_epoch += 1;
             }
             if frame["type"] == "message_end" && frame["message"]["role"] == "user" {
@@ -902,6 +875,12 @@ impl Inner {
                 ("pi", "tool_execution_end") | ("omp", "subagent_lifecycle" | "subagent_progress")
             ) && !state.mapper.has_pending_poll();
             let events = state.mapper.map(&frame);
+            if kind == "thinking_level_changed"
+                && self.spec.family == "omp"
+                && let Some(change) = events.first()
+            {
+                state.config["thinkingOptionId"] = change["thinkingOptionId"].clone();
+            }
             if may_start_poll && state.mapper.has_pending_poll() {
                 self.maintenance_wake.notify_one();
             }
@@ -1162,58 +1141,25 @@ impl Inner {
             }
         }
     }
-    /// Asks the command behind `launch` which OMP release it is and tells the mapper, off the
-    /// launch path: until it answers the session assumes nothing about the release.
-    fn probe_runtime_version(self: &Arc<Self>, launch: &paseo_client::process::CommandSpec) {
-        if self.spec.family != "omp" {
-            return;
-        }
-        let command = launch::version_command(&self.spec, launch);
-        let cancel = self.context.cancel.child_token();
-        let inner = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let Some(version) = launch::runtime_version(command, cancel).await else {
-                return;
-            };
-            if let Some(inner) = inner.upgrade() {
-                inner
-                    .state
-                    .lock()
-                    .unwrap()
-                    .mapper
-                    .set_runtime_version(&version);
-            }
-        });
-    }
-    async fn restart(self: &Arc<Self>, mode: &str) -> Result<()> {
-        let (mut config, path, previous_id) = {
-            let state = self.state.lock().unwrap();
-            (
-                state.config.clone(),
-                if state.config["internal"] == true || state.config["persistSession"] == false {
-                    None
-                } else {
-                    state.native["sessionFile"].as_str().map(str::to_owned)
-                },
-                state.native["sessionId"].clone(),
-            )
-        };
-        config["modeId"] = json!(mode);
+    async fn start_mode_runtime(
+        &self,
+        config: &Value,
+        path: Option<&str>,
+        previous: &Value,
+    ) -> Result<ModeRuntime> {
         let mut command = launch::command(
             &self.spec,
-            &config,
+            config,
             &self.context,
-            path.as_deref(),
-            None,
+            path.map(|path| launch::Source::Resume(path, None)),
             self.assets.lock().unwrap().as_ref(),
         )?;
-        self.probe_runtime_version(&command);
         if let Some(name) = &self.catalog_command {
             command.env.insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
         }
         let (next, mut receiver) = Transport::spawn(
             command,
-            launch::timeout(&self.spec, &config),
+            launch::timeout(&self.spec, config),
             self.context.cancel.child_token(),
         )
         .await?;
@@ -1239,9 +1185,15 @@ impl Inner {
             (receiver, ui)
         });
         let initialized = async {
-            next.negotiate(launch::ready_timeout(&self.spec, &config))
-                .await?;
-            let (state, notice) = initialized_state(&next, &config, true, true, None).await?;
+            next.negotiate(launch::ready_timeout(&self.spec, config)).await?;
+            let (state, notice) = initialized_state(&next, config, path.is_some(), true, None).await?;
+            if path.is_some() {
+                ensure!(
+                    state["sessionId"] == previous["sessionId"]
+                        && state["sessionFile"] == previous["sessionFile"],
+                    "OMP opened a different session during the approval mode change"
+                );
+            }
             configure_message_updates(&next).await?;
             let env = launch::external_env(&self.spec, &self.context);
             let router = Router::register(
@@ -1250,7 +1202,7 @@ impl Inner {
                 Path::new(config["cwd"].as_str().unwrap_or(".")),
                 &env,
                 &self.spec.command,
-                &config,
+                config,
             )
             .await?;
             Ok::<_, anyhow::Error>((state, notice, router))
@@ -1271,7 +1223,55 @@ impl Inner {
                 return Err(error);
             }
         };
+        Ok(ModeRuntime { runtime: next, receiver, state, ui, notice, router })
+    }
+
+    async fn restart(self: &Arc<Self>, mode: &str) -> Result<()> {
+        // Fence the old process_exit until a replacement is attached. If both
+        // launches fail it still reaches the manager and ends the dead owner.
         let frames = self.frame_gate.lock().await;
+        let native = self.refresh().await?;
+        let (mut config, previous_mode) = {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                runtime_unload_readiness(&native, state.busy(), false) != UnloadReadiness::Busy,
+                "Wait for OMP to finish pending work before changing approval mode"
+            );
+            (state.config.clone(), state.mode.clone())
+        };
+        let mut path = native["sessionFile"].as_str();
+        if config["internal"] == true || config["persistSession"] == false {
+            path = None;
+        } else if let Some(file) = path
+            && !tokio::fs::try_exists(file).await?
+        {
+            // An empty new OMP session may have a name but no journal yet.
+            path = None;
+        }
+        ensure!(
+            path.is_some() || native["messageCount"] == 0,
+            "Cannot change approval mode without losing this unsaved OMP conversation"
+        );
+
+        // Starting --session while the old writer is alive redirects future
+        // resumes to a continuation. Only overlap processes for an empty draft.
+        if path.is_some() {
+            self.runtime()?.finish_omp().await?;
+        }
+        config["modeId"] = json!(mode);
+        let mut rejected = None;
+        let replacement = match self.start_mode_runtime(&config, path, &native).await {
+            Err(error) if path.is_some() && !self.closed.load(Ordering::Acquire) => {
+                config["modeId"] = json!(previous_mode);
+                let restored = self.start_mode_runtime(&config, path, &native).await.map_err(
+                    |restore| anyhow!("OMP mode change failed: {error}; could not restore the previous mode: {restore}"),
+                )?;
+                rejected = Some(error);
+                restored
+            }
+            result => result?,
+        };
+        let ModeRuntime { runtime: next, receiver, state, ui, notice, router } = replacement;
         if self.closed.load(Ordering::Acquire) {
             router.close().await;
             next.close().await.ok();
@@ -1287,9 +1287,10 @@ impl Inner {
         let ended_children = {
             let mut data = self.state.lock().unwrap();
             let ended_children = data.mapper.close_work();
+            data.mode = config["modeId"].as_str().map(str::to_owned);
             data.config = config;
-            data.mode = Some(mode.into());
             data.native = state;
+            data.resumed_file = path.map(str::to_owned);
             data.account = None;
             data.account_command_available = false;
             data.catalog_command_available = false;
@@ -1299,8 +1300,6 @@ impl Inner {
             data.login_responses.clear();
             data.update_features();
             data.dead = false;
-            data.prompt_id = None;
-            data.prompt_results.clear();
             data.prompt_epoch += 1;
             data.live = false;
             data.settling = false;
@@ -1328,11 +1327,14 @@ impl Inner {
         self.attach(receiver, generation);
         subscribe(&next).await;
         self.discover_account_bridge().await;
-        if session_id != previous_id {
+        if session_id != native["sessionId"] {
             self.emit(
                 json!({"type":"thread_started","provider":self.spec.id,"sessionId":session_id}),
             )
             .await?;
+        }
+        if let Some(error) = rejected {
+            return Err(error.context("OMP kept the previous approval mode"));
         }
         Ok(())
     }
@@ -1562,7 +1564,7 @@ impl Session {
     }
     pub async fn open(
         spec: ProviderSpec,
-        config: Value,
+        mut config: Value,
         mut context: LaunchContext,
         persistence: Option<Value>,
         options: Value,
@@ -1636,6 +1638,20 @@ impl Session {
         } else {
             None
         };
+        // If OMP edited or branched the file while we were offline, launching
+        // with the old selector would write it back over the active branch.
+        let mut restored_selection = false;
+        if omp && options["resumeModel"].as_str().is_none_or(|s| s.trim().is_empty())
+            && let Some(history) = loaded.as_ref().filter(|h| h.complete)
+        {
+            for key in ["model", "thinkingOptionId"] {
+                let selected = &history.descriptor[key];
+                if selected.is_string() && config[key] != *selected {
+                    config[key] = selected.clone();
+                    restored_selection = true;
+                }
+            }
+        }
         // Only the authenticated manager adds this option. Its value is an intent
         // marker; the adapter must launch the normalized model from config.
         let explicit_resume = if omp
@@ -1711,13 +1727,21 @@ impl Session {
                 &spec,
                 &config,
                 &context,
-                path.as_deref(),
-                explicit_resume.as_ref().map(|resume| resume.selector),
+                path.as_deref().map(|path| {
+                    launch::Source::Resume(path, explicit_resume.as_ref().map(|resume| resume.selector))
+                }),
                 assets.as_ref(),
             )?)
         };
         let native = if history_only {
-            json!({"sessionId":persistence.as_ref().unwrap()["sessionId"],"sessionFile":path,"model":history_descriptor["model"],"thinkingLevel":config["thinkingOptionId"]})
+            let model = history_descriptor["model"].as_str()
+                .and_then(|model| model.split_once('/'))
+                .map(|(provider, id)| json!({"provider":provider,"id":id}));
+            let session_id = history_descriptor.get("sessionId")
+                .unwrap_or(&persistence.as_ref().unwrap()["sessionId"]);
+            let thinking = history_descriptor["thinkingOptionId"].as_str()
+                .or_else(|| config["thinkingOptionId"].as_str());
+            json!({"sessionId":session_id,"sessionFile":path,"model":model,"thinkingLevel":thinking})
         } else {
             json!({})
         };
@@ -1749,7 +1773,6 @@ impl Session {
                 mapper,
                 tree_entries: vec![],
                 context_entries: vec![],
-                branch: None,
                 commands: None,
                 extension_results: HashMap::new(),
                 features: Arc::from([]),
@@ -1761,12 +1784,11 @@ impl Session {
                 refresh_after_prompt: false,
                 login_responses: HashSet::new(),
                 shown_queue: None,
+                resumed_file: path.as_ref().filter(|_| omp && !history_only
+                    && config["internal"] != true && config["persistSession"] != false).cloned(),
                 dead: false,
-                prompt_id: None,
-                prompt_results: HashMap::new(),
                 prompt_epoch: 0,
                 omp_child_start_epoch: 0,
-                turn_started: false,
                 turn_has_user: false,
                 live: persistence.is_none(),
                 settling: false,
@@ -1803,7 +1825,6 @@ impl Session {
             usage_command,
         });
         if let Some(mut command) = launch_command {
-            inner.probe_runtime_version(&command);
             if let Some(name) = &inner.catalog_command {
                 command.env.insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
             }
@@ -1839,8 +1860,8 @@ impl Session {
                     if let Some(model) = catalog::model_id(&native["model"]) {
                         state.config["model"] = json!(model);
                     }
-                    if native["thinkingLevel"].is_string() {
-                        state.config["thinkingOptionId"] = native["thinkingLevel"].clone();
+                    if let Some(level) = thinking_selector(&native).as_str() {
+                        state.config["thinkingOptionId"] = json!(level);
                     }
                     state.native = native;
                     state.update_features();
@@ -1886,12 +1907,14 @@ impl Session {
                 }
                 let session_id=inner.state.lock().unwrap().native["sessionId"].clone();
                 inner.emit(json!({"type":"thread_started","provider":inner.spec.id,"sessionId":session_id})).await?;
-                if omp && let Some(wanted) = config["model"].as_str() {
+                if omp {
                     let event = {
                         let state = inner.state.lock().unwrap();
-                        state.config["model"].as_str()
-                            .filter(|reported| *reported != wanted)
-                            .map(|model| json!({"type":"model_changed","provider":inner.spec.id,"model":model,"runtimeInfo":state.info(&inner.spec.id)}))
+                        let changed = restored_selection || (config["model"].is_string()
+                            && config["model"] != state.config["model"]);
+                        changed.then(|| json!({"type":"model_changed","provider":inner.spec.id,
+                            "model":state.config["model"],"thinkingOptionId":thinking_selector(&state.native),
+                            "runtimeInfo":state.info(&inner.spec.id)}))
                     };
                     if let Some(event) = event { inner.emit(event).await?; }
                 }
@@ -1914,21 +1937,15 @@ impl Session {
                 inner.context.cancel.clone(),
             ));
         }
+        let persistence_enabled = config["internal"] != true
+            && config["persistSession"] != false
+            && options["persistSession"] != false
+            && !inner.spec.command.iter()
+                .any(|arg| arg == "--no-session" || arg.starts_with("--no-session="));
         Ok(Arc::new(Self {
-            persistence_enabled: config["internal"] != true
-                && config["persistSession"] != false
-                && options["persistSession"] != false
-                && !inner
-                    .spec
-                    .command
-                    .iter()
-                    .any(|arg| arg == "--no-session" || arg.starts_with("--no-session=")),
+            persistence_enabled,
             inner,
-            capabilities: catalog::session_capabilities(
-                omp,
-                supports_mcp,
-                !history_only && config["internal"] != true && config["persistSession"] != false,
-            ),
+            capabilities: catalog::session_capabilities(omp, supports_mcp, !history_only && persistence_enabled),
             history_only,
             // This snapshot precedes runtime startup. Reading the file again after
             // startup would replay messages also waiting in the manager's live stage.
@@ -1976,7 +1993,7 @@ impl Session {
         if self.inner.spec.family == "omp"
             && let Some((name, args)) = command["message"].as_str().and_then(omp_controls::slash)
             && let Some(reason) = omp_controls::identity_block(name, args).or_else(|| {
-                name.eq_ignore_ascii_case("handoff")
+                (name.eq_ignore_ascii_case("handoff") && !omp_controls::local_handoff(name, args))
                     .then_some("Use /handoff as a standalone Passession command.")
             })
         {
@@ -1992,15 +2009,12 @@ impl Session {
         {
             let mut state = self.inner.state.lock().unwrap();
             state.active = Some(turn.clone());
-            state.prompt_id = None;
-            state.prompt_results.clear();
             state.refresh_after_prompt = self.inner.spec.family == "omp"
                 && command["message"]
                     .as_str()
                     .and_then(omp_controls::slash)
                     .is_some_and(|(name, args)| omp_controls::refresh_after_command(name, args));
             state.prompt_epoch += 1;
-            state.turn_started = false;
             state.turn_has_user = false;
             state.live = true;
             if std::mem::take(&mut state.settling) {
@@ -2027,6 +2041,9 @@ impl Session {
             let state = inner.state.lock().unwrap();
             launch::timeout(&inner.spec, &state.config)
         };
+        // Keep the operation gate until the prompt is on the wire. Waiting for
+        // the RPC *reply* here would deadlock prompts requiring permission.
+        let (written, admission) = oneshot::channel();
         tokio::spawn(async move {
             // A late result may only change state still owned by this exact
             // turn and runtime generation; a newer turn must never be ended.
@@ -2038,7 +2055,9 @@ impl Session {
             let outcome = match inner.runtime() {
                 Ok(runtime) => {
                     runtime
-                        .request_with_timeout(command, Some(request_timeout))
+                        .request_with_id(turn.clone(), command, Some(request_timeout), Some(move || {
+                            let _ = written.send(());
+                        }))
                         .await
                 }
                 Err(error) => Err(RequestError {
@@ -2064,38 +2083,19 @@ impl Session {
             }));
             match outcome {
                 Ok((id, ack)) => {
-                    let correlated = {
-                        let mut state = inner.state.lock().unwrap();
-                        if !owns(&state) {
-                            return;
-                        }
-                        state.prompt_id = Some(id.clone());
-                        state.prompt_results.remove(&id)
-                    };
-                    let is_correlated = correlated.is_some();
-                    let result=correlated.unwrap_or_else(||json!({"type":"prompt_result","id":id,"agentInvoked":ack["agentInvoked"]}));
-                    if result["agentInvoked"] == false {
-                        inner.no_turn(
-                            result,
-                            if is_correlated && inner.spec.family == "omp" {
-                                Duration::from_secs(5)
-                            } else {
-                                Duration::ZERO
-                            },
-                        );
-                    } else if result["agentInvoked"].is_null() && slash && inner.spec.family == "pi"
-                    {
+                    // Pi slash commands can omit both agentInvoked and a result.
+                    // OMP always supplies a local ACK or a correlated result.
+                    if inner.spec.family == "pi" && slash && ack["agentInvoked"].is_null() {
                         tokio::task::yield_now().await;
                         if let Ok(native) = inner.refresh().await
                             && native["isStreaming"] != true
                             && native["isCompacting"] != true
                             && native["queuedMessageCount"].as_u64().unwrap_or(0) == 0
-                            && owns(&inner.state.lock().unwrap())
                         {
-                            inner.no_turn(
-                                json!({"type":"prompt_result","agentInvoked":false}),
-                                Duration::ZERO,
-                            );
+                            let _ = inner.frame(
+                                json!({"type":"prompt_result","id":id,"agentInvoked":false}),
+                                generation,
+                            ).await;
                         }
                     }
                 }
@@ -2115,6 +2115,7 @@ impl Session {
                 }
             }
         });
+        let _ = admission.await;
         Ok(json!({"turnId":return_turn}))
     }
 }
@@ -2175,6 +2176,9 @@ impl AgentSession for Session {
         }
         let state = self.inner.state.lock().unwrap();
         let mut usage = json!({"provider":self.inner.spec.id,"providerFamily":self.inner.spec.family,"cwd":state.config["cwd"],"env":self.inner.usage_env,"command":self.inner.usage_command,"sessionKey":self.inner.usage_key});
+        if let Some(file) = &state.resumed_file {
+            usage["sessionFile"] = json!(file);
+        }
         if let Some(model) = catalog::model_id(&state.native["model"]) {
             usage["model"] = json!(model);
         }
@@ -2208,11 +2212,7 @@ impl AgentSession for Session {
         if state.dead {
             return UnloadReadiness::Unknown;
         }
-        let adapter_busy = state.active.is_some()
-            || state.mapper.active_turn_id().is_some()
-            || state.settling
-            || state.mapper.has_pending_permissions()
-            || !state.extension_results.is_empty()
+        let adapter_busy = state.busy()
             || self.inner.manual_compaction.load(Ordering::Acquire)
             || self
                 .inner
@@ -2253,13 +2253,15 @@ impl AgentSession for Session {
     }
     async fn steer_active_turn(&self, prompt: Value, options: Value) -> Result<Value> {
         let expected = options["expectedTurnId"].as_str();
-        if self.inner.closed.load(Ordering::Acquire)
-            || self.inner.state.lock().unwrap().active.as_deref() != expected
-        {
-            return Ok(json!({"status":"unavailable"}));
-        }
-        let model = self.inner.state.lock().unwrap().native["model"].clone();
-        let mut command = super::prompt::convert(&prompt, &model)?;
+        let mut command = {
+            let state = self.inner.state.lock().unwrap();
+            if self.inner.closed.load(Ordering::Acquire) || state.active.is_none()
+                || state.active.as_deref() != expected
+            {
+                return Ok(json!({"status":"unavailable"}));
+            }
+            super::prompt::convert(&prompt, &state.native["model"])?
+        };
         if command["message"]
             .as_str()
             .is_some_and(|s| s.trim_start().starts_with('/'))
@@ -2272,35 +2274,26 @@ impl AgentSession for Session {
             .inner
             .runtime()
             .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
+        let text = command["message"].as_str().unwrap_or_default().to_owned();
+        let client = options["clientMessageId"].as_str();
         if omp {
-            self.inner
-                .state
-                .lock()
-                .unwrap()
-                .mapper
-                .queue_client_message(
-                    command["message"].as_str().unwrap_or(""),
-                    options["clientMessageId"].as_str(),
-                );
-        }
-        if let Err(error) = runtime.request(command.clone()).await {
-            if omp {
-                self.inner
-                    .state
-                    .lock()
-                    .unwrap()
-                    .mapper
-                    .forget_client_message(
-                        command["message"].as_str().unwrap_or(""),
-                        options["clientMessageId"].as_str(),
-                    );
-            }
-            if omp
-                && error
-                    .downcast_ref::<super::transport::CommandError>()
-                    .is_some()
-            {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.active.as_deref() != expected {
                 return Ok(json!({"status":"unavailable"}));
+            }
+            state.mapper.queue_client_message(&text, client);
+        }
+        if let Err(error) = runtime.request(command).await {
+            if omp {
+                let mut state = self.inner.state.lock().unwrap();
+                if state.active.as_deref() == expected {
+                    state.mapper.forget_client_message(&text, client);
+                }
+                // "unavailable" tells the manager to interrupt and retry as a
+                // new prompt. An explicit rejection is not permission to do so.
+                if error.is::<CommandError>() {
+                    return Err(PromptDeliveryError::rejected(error.to_string()));
+                }
             }
             let text = error.to_string().to_lowercase();
             if text.contains("unknown command")
@@ -2318,19 +2311,20 @@ impl AgentSession for Session {
             }
             return Err(error);
         }
-        if self.inner.state.lock().unwrap().active.as_deref() != expected {
-            return Ok(json!({"status":"unavailable"}));
-        }
-        if !omp {
-            self.inner
-                .state
-                .lock()
-                .unwrap()
-                .mapper
-                .queue_client_message(
-                    command["message"].as_str().unwrap_or(""),
-                    options["clientMessageId"].as_str(),
-                );
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.active.as_deref() != expected {
+                // A terminal frame can overtake the ACK. OMP already owns the
+                // input; neither submit it twice nor dismiss a new turn's cards.
+                return Ok(if omp {
+                    json!({"status":"accepted","recordsOnDelivery":true})
+                } else {
+                    json!({"status":"unavailable"})
+                });
+            }
+            if !omp {
+                state.mapper.queue_client_message(&text, client);
+            }
         }
         if options["clearPendingPermissions"] == true {
             for request in self.pending_permissions() {
@@ -2406,11 +2400,10 @@ impl AgentSession for Session {
         if self.inner.spec.family == "omp" {
             let before = self.history_revision().await;
             let mut coverage = HistoryCoverage::Unverified;
-            let (path, branch, metadata, phases) = {
+            let (path, metadata, phases) = {
                 let state = self.inner.state.lock().unwrap();
                 (
                     state.native["sessionFile"].as_str().map(str::to_owned),
-                    state.branch.clone(),
                     json!({"bridgedTools":state.bridged_tools}),
                     state.native["todoPhases"].clone(),
                 )
@@ -2420,7 +2413,7 @@ impl AgentSession for Session {
                     "omp",
                     self.provider(),
                     Path::new(&path),
-                    branch.as_deref(),
+                    None,
                     &metadata,
                 )
                 .await?;
@@ -2567,14 +2560,25 @@ impl AgentSession for Session {
                 return Err(error);
             }
         }
-        runtime.stop_work(json!({"type":"abort"})).await?;
+        let restored = if self.inner.spec.family == "omp" {
+            let queue = runtime.stop_work(json!({"type":"abort_and_restore_queue"})).await?;
+            omp_controls::withdrawn_messages(&queue)
+        } else {
+            runtime.stop_work(json!({"type":"abort"})).await?;
+            None
+        };
+        let _frames = self.inner.frame_gate.lock().await;
         let (turn, events) = {
             let mut state = self.inner.state.lock().unwrap();
+            state.shown_queue = None;
             let events = state.mapper.cancel_work();
             state.mapper.end_turn();
             (state.active.clone(), events)
         };
         self.inner.accept_events(events).await?;
+        if let Some(message) = restored {
+            self.inner.warn(message).await?;
+        }
         if let Some(turn) = turn {
             self.inner.accept_events(vec![json!({"type":"turn_canceled","provider":self.provider(),"turnId":turn,"reason":"interrupted"})]).await?;
         }
@@ -2670,8 +2674,12 @@ impl AgentSession for Session {
             .runtime()?
             .request(json!({"type":"set_thinking_level","level":level}))
             .await?;
-        self.inner.refresh().await?;
-        self.inner.state.lock().unwrap().config["thinkingOptionId"] = json!(level);
+        let native = self.inner.refresh().await?;
+        self.inner.state.lock().unwrap().config["thinkingOptionId"] = if self.inner.spec.family == "omp" {
+            thinking_selector(&native).clone()
+        } else {
+            json!(level)
+        };
         Ok(None)
     }
     async fn set_feature(&self, feature: &str, value: Value) -> Result<()> {
@@ -2730,6 +2738,15 @@ impl AgentSession for Session {
             );
         }
         if self.inner.spec.family == "omp" {
+            let entry;
+            let id = if id.starts_with(super::events::OMP_USER_PREFIX) {
+                let file = self.inner.state.lock().unwrap().native["sessionFile"]
+                    .as_str().ok_or_else(|| anyhow!("OMP session file unavailable"))?.to_owned();
+                entry = history::omp_rewind_entry(Path::new(&file), id).await?;
+                entry.as_str()
+            } else {
+                id
+            };
             let result = self
                 .inner
                 .runtime()?
@@ -2741,7 +2758,21 @@ impl AgentSession for Session {
             if !result["text"].is_string() {
                 bail!("OMP branch response did not include restored prompt text");
             }
-            self.inner.state.lock().unwrap().branch = Some(id.into());
+            // OMP switches journals. The selected prompt is excluded from the
+            // new file, so it can never be the replay leaf of that file.
+            self.initial_history.lock().unwrap().take();
+            self.replay_revision.lock().unwrap().take();
+            {
+                let mut state = self.inner.state.lock().unwrap();
+                state.mapper.end_turn();
+                state.shown_queue = None;
+            }
+            let native = self.inner.refresh().await?;
+            self.inner.emit(json!({"type":"thread_started","provider":self.provider(),
+                "sessionId":native["sessionId"]})).await?;
+            self.inner.publish_control_state(&native).await?;
+            self.inner.poll_usage(None).await;
+            return Ok(());
         } else {
             if self.inner.pi_file_history().await?.is_none() {
                 bail!(
@@ -2912,7 +2943,19 @@ impl AgentSession for Session {
             && prompt
                 .as_str()
                 .and_then(omp_controls::slash)
-                .is_some_and(|(name, args)| name.eq_ignore_ascii_case("clear") && args.is_empty())
+                .is_some_and(|(name, args)| {
+                    // These commands change the context, model or delivery of
+                    // the very next prompt. Never acknowledge ahead of the RPC.
+                    name.eq_ignore_ascii_case("queue")
+                        || if args.is_empty() {
+                            name.eq_ignore_ascii_case("clear")
+                                || name.eq_ignore_ascii_case("next-model")
+                                || name.eq_ignore_ascii_case("next-thinking")
+                        } else {
+                            name.eq_ignore_ascii_case("steer")
+                                || name.eq_ignore_ascii_case("follow-up")
+                        }
+                })
     }
 }
 

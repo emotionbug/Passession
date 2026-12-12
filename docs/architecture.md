@@ -107,9 +107,9 @@ Composer images live in memory for the page session; local storage is too small 
 
 ## Agent forms in web views
 
-OMP's `ask` tool sends one HTML form. The daemon shows it as a question card (`metadata.ompAskForm`) that carries the form's HTML (`input.html`) and each question's field `name`. An `<img src>` naming a file (relative to the agent's working directory, absolute, or `file:`) is inlined as a `data:` URI when the card is built, because the client may be on another machine. The daemon accepts either the card's answers or `formData` (`{values: {name: [value…]}, other: {name: text}}`) from a client that showed the HTML, maps both onto the form's fields, and answers OMP 19.1's `form` dialog or replays the per-field dialogs of earlier OMP.
+OMP's `ask` tool can send an HTML form. The daemon shows it as a question card (`metadata.ompAskForm`) that carries the form's HTML (`input.html`) and each question's field `name`. An `<img src>` naming a file (relative to the agent's working directory, absolute, or `file:`) is inlined as a `data:` URI when the card is built, because the client may be on another machine. The daemon accepts either the card's answers or `formData` (`{values: {name: [value…]}, other: {name: text}}`) from a client that showed the HTML, maps both onto the form's fields, and answers OMP's `form` dialog.
 
-OMP 19.2 and later flag rules such as required fields, patterns and number ranges without refusing the answer. The card then lets every field be left as it is; the request sets `metadata.formRulesAdvisory` so clients showing the HTML do not block submission on those rules. Dismiss still cancels the form.
+OMP flags rules such as required fields, patterns and number ranges without refusing the answer. The card lets every field be left as it is; the request sets `metadata.formRulesAdvisory` so clients showing the HTML do not block submission on those rules. Dismiss still cancels the form.
 
 Where an OS web view is available, the card shows that HTML (`paseo_gui_platform::webview`, one backend per platform behind the same `WebView` API and the shared `bridge.js`). The view is clipped by a container sized to the visible part of the card, with the page positioned inside it:
 
