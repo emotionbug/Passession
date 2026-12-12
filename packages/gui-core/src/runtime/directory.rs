@@ -632,6 +632,7 @@ fn agent_row(entry: &Value) -> Value {
     // must not retain provider task tokens or extension UI.
     if let Some(object) = row.as_object_mut() {
         object.remove("liveProviderTasks");
+        object.remove("backgroundWorkHistory");
     }
     if let Some(runtime) = row.get_mut("runtimeInfo").and_then(Value::as_object_mut)
         && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut)

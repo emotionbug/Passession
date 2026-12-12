@@ -2,13 +2,20 @@
 //! connections/picker/chooser, labels, shortcut help, import
 //! sessions; plus the welcome screen and the sessions page drawn in the content area.
 
+pub(crate) mod alerts;
+pub(crate) mod extensions;
+pub(crate) mod handoff;
 pub mod history;
 pub mod host_connections;
 pub mod host_dialog;
+pub(crate) mod inbox;
 pub mod labels;
 pub mod qr_code;
+pub(crate) mod review_center;
 pub mod shortcut_help;
+pub(crate) mod teams;
 pub mod welcome;
+pub(crate) mod workflows;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -66,6 +73,7 @@ pub struct Field {
     focus: bool,
     read_only: bool,
     plain: bool,
+    multiline: bool,
 }
 
 impl Field {
@@ -78,6 +86,7 @@ impl Field {
             focus: false,
             read_only: false,
             plain: false,
+            multiline: false,
         }
     }
 
@@ -96,6 +105,12 @@ impl Field {
     /// No fill or border: the caller paints the one field surface (search boxes with a glyph).
     pub fn plain(mut self) -> Self {
         self.plain = true;
+        self
+    }
+
+    /// Fills the height assigned in `draw` with a multiline editor.
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
         self
     }
 
@@ -149,6 +164,9 @@ impl Field {
             field.set_placeholder(cx, &self.placeholder);
             field.set_password(cx, self.password);
             field.set_read_only(cx, self.read_only);
+            if self.multiline {
+                field.set_multiline(cx, true);
+            }
             if self.plain {
                 field.set_plain(cx);
             }

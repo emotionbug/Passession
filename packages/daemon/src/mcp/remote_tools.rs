@@ -31,6 +31,53 @@ pub(super) async fn execute(
     input: Value,
     cancel: CancellationToken,
 ) -> Result<Value> {
+    if let Some(caller) = caller
+        && matches!(name, "create_agent" | "send_agent_prompt")
+    {
+        if cancel.is_cancelled() {
+            bail!("Tool execution cancelled");
+        }
+        // Peer admission survives a closed tool call. Keep its owner alive to
+        // retire a child acknowledged after Stop instead of orphaning it.
+        let run = app.agents.notifications.delegation_id(caller).await;
+        let app = app.clone();
+        let caller = caller.to_owned();
+        let origin = origin.to_owned();
+        let name = name.to_owned();
+        return tokio::spawn(async move {
+            execute_owned(
+                &app,
+                Some(&caller),
+                &origin,
+                &name,
+                input,
+                app.cancel.child_token(),
+                Some(&run),
+            )
+            .await
+        })
+        .await?;
+    }
+    execute_owned(app, caller, origin, name, input, cancel, None).await
+}
+
+struct Submission<'a> {
+    app: &'a AppState,
+    run: Option<&'a str>,
+    registration: Option<crate::agent::notifications::FinishRegistration>,
+    submitted: bool,
+    delegated: bool,
+}
+
+async fn execute_owned(
+    app: &Arc<AppState>,
+    caller: Option<&str>,
+    origin: &str,
+    name: &str,
+    input: Value,
+    cancel: CancellationToken,
+    run: Option<&str>,
+) -> Result<Value> {
     let destination = required(&input, "serverId")?;
     if destination == origin {
         return Err(super::input_error(
@@ -38,36 +85,17 @@ pub(super) async fn execute(
         ));
     }
     let notify = caller.is_some() && input.get("notifyOnFinish") != Some(&Value::Bool(false));
-    // Install notification intent before dispatch. An unacknowledged mutation must
-    // keep that intent alive: closing the request transport does not undo admission.
-    let registration = if name == "send_agent_prompt" && notify {
-        Some(
-            app.agents
-                .register_finish_subscription(
-                    json!({
-                        "callerAgentId": caller,
-                        "childAgentId": required(&input, "agentId")?,
-                        "serverId": destination,
-                    }),
-                    true,
-                )
-                .await?,
-        )
-    } else {
-        None
+    let mut submission = Submission {
+        app,
+        run,
+        registration: None,
+        submitted: false,
+        delegated: false,
     };
-    let mut prompt_submitted = false;
     let operation = async {
         let client = app.transport.hosts.tool_client(destination, cancel).await?;
         let operation = {
-            let request = execute_remote(
-                &client,
-                caller,
-                origin,
-                name,
-                &input,
-                &mut prompt_submitted,
-            );
+            let request = execute_remote(&client, caller, origin, name, &input, &mut submission);
             tokio::pin!(request);
             loop {
                 tokio::select! {
@@ -88,11 +116,38 @@ pub(super) async fn execute(
         }
     }
     .await;
-    if let Some(registration) = registration {
-        let definite_failure = operation
-            .as_ref()
-            .err()
-            .is_some_and(|error| !prompt_submitted || error.downcast_ref::<HostError>().is_some());
+    let definite_failure = operation
+        .as_ref()
+        .err()
+        .is_some_and(|error| !submission.submitted || error.downcast_ref::<HostError>().is_some());
+    if !definite_failure
+        && submission.delegated
+        && let (Some(caller), Some(run)) = (caller, run)
+    {
+        let child = if name == "create_agent" {
+            required(
+                operation.as_ref().expect("creation returned an agent"),
+                "agentId",
+            )?
+        } else {
+            required(&input, "agentId")?
+        };
+        if !app
+            .agents
+            .notifications
+            .track_remote(caller, destination, child, run)
+            .await
+        {
+            if let Some(registration) = submission.registration {
+                registration.reject().await?;
+            }
+            app.agents
+                .stop_remote_delegation(caller, destination, child, run)
+                .await?;
+            return Ok(failure(destination, &anyhow!("Delegation interrupted")));
+        }
+    }
+    if let Some(registration) = submission.registration {
         let settled = if definite_failure {
             registration.reject().await
         } else {
@@ -114,18 +169,26 @@ pub(super) async fn execute(
                             "childAgentId": child,
                             "serverId": destination,
                             "requireParentOwnership": true,
+                            "delegationId": run,
                         }),
                         false,
                     )
                     .await;
                 if let Err(error) = registered {
-                    return Ok(failure(destination, &anyhow!(
-                        "Remote child {child} was created, but its completion notification could not be registered: {error}. Inspect this child instead of creating another."
-                    )));
+                    return Ok(failure(
+                        destination,
+                        &anyhow!(
+                            "Remote child {child} was created, but its completion notification could not be registered: {error}. Inspect this child instead of creating another."
+                        ),
+                    ));
                 }
-                structured["guidance"] = json!("Remote child created. Keep the returned serverId and agentId for follow-ups. Its completion or permission request will be reported here; do not poll.");
+                structured["guidance"] = json!(
+                    "Remote child created. Keep the returned serverId and agentId for follow-ups. Its completion or permission request will be reported here; do not poll."
+                );
             } else if name == "create_agent" && caller.is_some() {
-                structured["guidance"] = json!("Completion notifications are off. Keep serverId and agentId for get_remote_agent_status or get_remote_agent_activity.");
+                structured["guidance"] = json!(
+                    "Completion notifications are off. Keep serverId and agentId for get_remote_agent_status or get_remote_agent_activity."
+                );
             }
             structured
                 .as_object_mut()
@@ -224,12 +287,17 @@ async fn execute_remote(
     origin: &str,
     name: &str,
     input: &Value,
-    prompt_submitted: &mut bool,
+    submission: &mut Submission<'_>,
 ) -> Result<Value> {
     match name {
         "list_remote_models" => remote_models::list(client, input).await,
-        n if super::workspace_tools::is_terminal(n) || n == "run_remote_command" => remote_terminals::execute(client, n, input).await,
-        "create_agent" => create_agent(client, caller, origin, input).await,
+        n if super::workspace_tools::is_terminal(n) || n == "run_remote_command" => {
+            remote_terminals::execute(client, n, input).await
+        }
+        "create_agent" => {
+            submission.delegated = caller.is_some();
+            create_agent(client, caller, origin, input, submission.run).await
+        }
         "send_agent_prompt" => {
             let agent_id = required(input, "agentId")?;
             if caller.is_none()
@@ -254,6 +322,7 @@ async fn execute_remote(
             let agent = fetch_agent(client, agent_id).await?;
             let mut message = json!({
                 "type":"send_agent_message_request", "agentId":agent_id,
+                "toolMessage":true,
                 "text":input["prompt"], "messageId":uuid::Uuid::new_v4().to_string(),
                 "activeTurnBehavior":input.get("activeTurnBehavior").cloned().unwrap_or_else(|| json!(if caller.is_some() {"steer"} else {"interrupt"})),
             });
@@ -271,11 +340,32 @@ async fn execute_remote(
                 message["sourceAgentId"] = json!(caller);
                 message["sourceAgentServerId"] = json!(origin);
                 copy_fields(&mut message, input, &[("sessionMode", "sessionMode")]);
+                submission.delegated = agent["labels"]["paseo.parent-agent-id"] == caller
+                    && agent["labels"]["paseo.parent-server-id"] == origin;
+                if submission.delegated {
+                    require_feature(
+                        client,
+                        "qualifiedDelegationStop",
+                        "Update the host to support stopping delegated work.",
+                    )?;
+                    message["delegationId"] = json!(submission.run);
+                }
+                // Install intent before dispatch. A transport loss does not
+                // establish whether the destination accepted the mutation.
+                if input["notifyOnFinish"] != false {
+                    submission.registration = Some(submission.app.agents.register_finish_subscription(
+                        json!({
+                            "callerAgentId":caller, "childAgentId":agent_id, "serverId":input["serverId"],
+                            "requireParentOwnership":submission.delegated,
+                            "delegationId":message["delegationId"],
+                        }), true,
+                    ).await?);
+                }
             }
-            *prompt_submitted = true;
+            submission.submitted = true;
             let response = request(client, message, "send_agent_message_response").await?;
             if response.get("accepted") != Some(&Value::Bool(true)) {
-                *prompt_submitted = false;
+                submission.submitted = false;
                 bail!(
                     "{}",
                     response
@@ -374,6 +464,7 @@ async fn create_agent(
     caller: Option<&str>,
     origin: &str,
     input: &Value,
+    run: Option<&str>,
 ) -> Result<Value> {
     const ALLOWED: &[&str] = &[
         "serverId",
@@ -442,6 +533,14 @@ async fn create_agent(
         "type":if modern {"agent.create.request"} else {"create_agent_request"},
         "config":config,"labels":labels,"initialPrompt":prompt,
     });
+    if let Some(run) = run {
+        require_feature(
+            client,
+            "qualifiedDelegationStop",
+            "Update the host to support stopping delegated work.",
+        )?;
+        message["delegationId"] = json!(run);
+    }
     if modern {
         message["idempotencyKey"] = input
             .get("idempotencyKey")

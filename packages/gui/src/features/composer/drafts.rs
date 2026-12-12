@@ -66,6 +66,34 @@ pub fn receipt_can_retry(receipt: &Value) -> bool {
         && get(receipt, "dismissed") != &Value::Bool(true)
 }
 
+/// A second Enter while an interjection is still being admitted must wait for that
+/// exact send, not for the parent to go idle. Future prompts keep their FIFO order.
+pub(super) fn enqueue(draft: &Value, message: Value, interject: bool) -> Vec<Value> {
+    let mut queue = maps(get(draft, "queue"));
+    let mut item = message;
+    item["state"] = json!("queued");
+    item["createdAt"] = json!(super::ops::now_rfc3339());
+    if interject {
+        item["sendNext"] = json!(true);
+        let index = queue
+            .iter()
+            .position(|q| {
+                q["sendNext"] != true && !matches!(s(&q["state"]), "sending" | "unacknowledged")
+            })
+            .unwrap_or(queue.len());
+        queue.insert(index, item);
+    } else {
+        queue.push(item);
+    }
+    queue
+}
+
+pub(super) fn hold_message(message: &mut Value) {
+    remove(message, "sendNext");
+    message["state"] = json!("blocked");
+    message["error"] = json!(super::i18n::t("composer.delivery.modelRecoveryHeld"));
+}
+
 /// The behavior is part of the daemon's durable request fingerprint. Once an attempt has
 /// begun, even an omitted behavior must be replayed unchanged.
 pub fn queued_message_for_delivery(message: &Value, active_turn_behavior: &str) -> Value {
@@ -75,6 +103,7 @@ pub fn queued_message_for_delivery(message: &Value, active_turn_behavior: &str) 
             "sending" | "unacknowledged" | "rejected"
         );
     let mut out = obj(message);
+    out.remove("sendNext");
     if !attempted {
         out.insert("activeTurnBehavior".into(), json!(active_turn_behavior));
     }
@@ -184,12 +213,15 @@ impl DraftStore {
                 let queue: Vec<Value> = list_ref(get(&value, "queue"))
                     .iter()
                     .map(|item| {
-                        let mut queued = obj(item);
-                        if queued.get("state").and_then(Value::as_str) == Some("sending") {
-                            queued.insert("state".into(), json!("unacknowledged"));
-                            queued.insert("error".into(), json!(unconfirmed()));
+                        let mut queued = Value::Object(obj(item));
+                        if queued["state"] == "sending" {
+                            queued["state"] = json!("unacknowledged");
+                            queued["error"] = json!(unconfirmed());
+                        } else if queued["sendNext"] == true {
+                            // A restarted client cannot assume this is still the same run.
+                            hold_message(&mut queued);
                         }
-                        Value::Object(queued)
+                        queued
                     })
                     .collect();
                 set(&mut value, "queue", Value::Array(queue));
@@ -290,9 +322,15 @@ impl DraftStore {
         let editor = ["text", "attachments", "images"]
             .iter()
             .any(|f| fields.get(*f).is_some());
-        let delivery = ["queue", "pending", "receipts", "dismissedMessageIds"]
-            .iter()
-            .any(|f| fields.get(*f).is_some());
+        let delivery = [
+            "queue",
+            "pending",
+            "failedMessage",
+            "receipts",
+            "dismissedMessageIds",
+        ]
+        .iter()
+        .any(|f| fields.get(*f).is_some());
         if let Some(images) = fields.get("images") {
             self.replace_image_ids(key, images);
         }
@@ -704,12 +742,15 @@ mod image_tests {
         let incoming = json!({"blobId": "new", "mimeType": "image/jpeg"});
         store.load(&json!({}));
         store.update(&other, json!({"text": "other host"}));
-        store.update(&chosen, json!({
-            "text": "unsent draft",
-            "images": [previous.clone()],
-            "attachments": [{"id": "file"}],
-            "queue": [{"messageId": "existing"}]
-        }));
+        store.update(
+            &chosen,
+            json!({
+                "text": "unsent draft",
+                "images": [previous.clone()],
+                "attachments": [{"id": "file"}],
+                "queue": [{"messageId": "existing"}]
+            }),
+        );
 
         store.append_images(&chosen, vec![incoming.clone()]);
 

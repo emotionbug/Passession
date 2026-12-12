@@ -87,6 +87,9 @@ impl AgentSession for Session {
     async fn interrupt(&self) -> Result<()> {
         self.inner.interrupt().await
     }
+    async fn interrupt_user_work(&self, foreground: bool) -> Result<()> {
+        self.inner.interrupt_user_work(foreground).await
+    }
     async fn close(&self) -> Result<()> {
         self.inner.close().await?;
         self.bridge.finish().await

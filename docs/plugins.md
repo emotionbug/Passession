@@ -39,6 +39,7 @@ The root `pluginsEnabled` setting defaults to `true` when omitted; an explicit `
 - `Plugin::rpc`: async JSON handlers; authors explicitly validate application input/output.
 - `Plugin::on`/`before`: lifecycle notifications and allowed request transforms, preserving cancellation and ordering.
 - `Plugin::settings`: host-local versioned documents, migrations, revisions/conflicts and change subscriptions.
+- `Plugin::ui`: a native, data-only panel in the session’s **Extensions** menu. See [the workspace inspector](../plugin-examples/workspace-inspector/src/lib.rs) for a panel bound to a real settings document and lifecycle counter.
 - `Plugin::provider`: negotiated connections, separate send acceptance and events, permissions, sessions, timeline and optional persistence/configuration.
 - `Plugin::usage_source`: scoped account discovery and usage retrieval, with typed helpers under `paseo_plugin::usage`.
 - `Context::daemon.client`: lazy Rust client over IPC for ordinary daemon operations, not a second token/network configuration.
@@ -48,7 +49,11 @@ Details and complete author examples: [reference](../public-docs/plugins/referen
 
 ## Client compatibility boundary
 
-Protocol-defined configuration controls and standard timeline items are rendered by the Rust settings and timeline features. Executable screens, workspace/file panels, sidebar/header components, custom timeline renderers, composer components, attachment pickers and theme code are not supported plugin surfaces. Historical examples/screenshots and former SDK exports do not imply compatibility. No empty native backend or browser fallback turns a client-only plugin into a useful native extension.
+For a native panel, register `ui.view` and any `ui.action.<id>` handlers before calling `Plugin::ui`. Return `paseo_plugin::ui::Content` serialized as JSON. The client draws plain text, status badges, metric cards, progress and bar charts. Views run on panel open or refresh, so keep them read-only. Actions require confirmation. A draft action inserts reviewed text into the original session’s draft without sending a message or invoking the plugin.
+
+Only `daemon.manage` clients on hosts advertising `pluginDeclarativeUi` can list or interact with panels. Requests use the installation ID and current worker generation. Reloaded plugins require a fresh panel. View and action handlers receive null, not session context. Use public integer or toggle settings only: save changes one declared field with a revision check; private keys stay in the plugin. Plugins still have daemon-user privileges, so only install code you trust.
+
+Executable screens, workspace/file panels, sidebar/header components, custom timeline renderers, composer components, attachment pickers and theme code are not supported plugin surfaces.
 
 ## Explicit JavaScript migration
 

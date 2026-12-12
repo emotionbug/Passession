@@ -501,6 +501,14 @@ pub trait AgentSession: Send + Sync {
         response: Value,
     ) -> Result<Option<Value>>;
     async fn interrupt(&self) -> Result<()>;
+    /// Operator Stop/replacement also owns native descendants that can outlive
+    /// the foreground turn. Internal lifecycle interrupts remain foreground-only.
+    async fn interrupt_user_work(&self, foreground: bool) -> Result<()> {
+        if foreground {
+            self.interrupt().await?;
+        }
+        Ok(())
+    }
     /// Ephemeral action offers for provider tasks owned by this live runtime.
     fn provider_tasks(&self) -> Vec<Value> {
         Vec::new()

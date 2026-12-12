@@ -5,7 +5,7 @@
 //! below 720px and 16/16/12 above, 28px toolbar glyph buttons on a 6px bleed.
 
 use super::look::Look;
-use super::panel::{ComposerPanel, Item};
+use super::panel::{ComposerPanel, Item, OItem};
 use crate::common::paint::{Font, TextSpec, rect};
 use crate::common::{UiContext, accessibility, with_combo};
 use crate::features::composer::attachments::{AttachmentGlyph, describe, file_type_label};
@@ -13,6 +13,7 @@ use crate::features::composer::controls_model::*;
 use crate::features::composer::i18n::{t, t_args};
 use crate::features::composer::json::*;
 use crate::features::composer::service;
+use crate::features::composer::suggestions::Reply;
 use crate::theme::fade;
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
 use makepad_widgets::*;
@@ -139,6 +140,7 @@ impl ComposerPanel {
             .collect();
         self.st.input_cap = None;
         self.st.tray_cap = None;
+        let replies = self.reply_options(&draft);
         let (mut card_height, input_visible) = self.card_height(cx, look, &draft, content_width);
         let gaps = blocks.len() as f64 * 12.0;
         let mut total = block_heights.iter().sum::<f64>() + gaps + card_height + 16.0;
@@ -164,6 +166,22 @@ impl ComposerPanel {
                 }
             }
         }
+        let reply_gap = 6.0;
+        let reply_spec = TextSpec::new(Font::Medium, look.small(), look.p.foreground);
+        let reply_height = if replies.is_empty() || content_width < 160.0 {
+            0.0
+        } else {
+            self.painter
+                .line_height(cx, reply_spec)
+                .max(if look.compact { 44.0 } else { 30.0 })
+        };
+        let show_replies = reply_height > 0.0
+            && self
+                .slot_capacity(look)
+                .is_none_or(|cap| total + reply_height + reply_gap <= cap);
+        if show_replies {
+            total += reply_height + reply_gap;
+        }
         let r = cx.walk_turtle(Walk {
             height: Size::Fixed(total),
             ..walk
@@ -175,6 +193,16 @@ impl ComposerPanel {
             self.draw_block(cx, look, block, rect(left, y, content_width, height));
             y += height + 12.0;
         }
+        if show_replies {
+            self.draw_replies(
+                cx,
+                look,
+                replies,
+                reply_spec,
+                rect(left, y, content_width, reply_height),
+            );
+            y += reply_height + reply_gap;
+        }
         self.draw_card(
             cx,
             ui,
@@ -182,6 +210,49 @@ impl ComposerPanel {
             &draft,
             rect(left, y, content_width, card_height),
         );
+    }
+
+    fn draw_replies(
+        &mut self,
+        cx: &mut Cx2d,
+        look: &Look,
+        replies: &[Reply],
+        spec: TextSpec,
+        r: Rect,
+    ) {
+        const GAP: f64 = 6.0;
+        let count = replies.len().min(if r.size.x >= 400.0 { 3 } else { 2 });
+        let width = (r.size.x + GAP) / count as f64 - GAP;
+        let hint_tab = !look.compact && self.st.input_focused;
+        for (index, &reply) in replies[..count].iter().enumerate() {
+            let item = Item::Reply(reply);
+            let b = rect(
+                r.pos.x + index as f64 * (width + GAP),
+                r.pos.y,
+                width,
+                r.size.y,
+            );
+            let label = with_combo(
+                t(reply.keys().0),
+                (hint_tab && index == 0).then(|| "Tab".into()),
+            );
+            let bg = if self.st.hover.as_ref() == Some(&item) {
+                look.p.surface2
+            } else {
+                look.p.surface1
+            };
+            self.painter
+                .outline(cx, b, bg, look.p.border_accent, 1.0, 8.0);
+            self.painter.text_in(
+                cx,
+                rect(b.pos.x + 8.0, b.pos.y, width - 16.0, b.size.y),
+                spec,
+                &label,
+                0.5,
+            );
+            self.st.hits.push(b, item);
+            self.tip(b, label);
+        }
     }
 
     fn blocks(&self, draft: &Value) -> Vec<Block> {
@@ -347,6 +418,8 @@ impl ComposerPanel {
             let error = get(item, "error");
             let status = if error.is_null() {
                 state.clone()
+            } else if state == "blocked" {
+                display(error)
             } else {
                 format!("{state}: {}", display(error))
             };
@@ -379,7 +452,14 @@ impl ComposerPanel {
             }
             self.tip(first, t("composer.attachments.editQueuedMessage"));
         }
-        let can_send = !sending && state != "sending";
+        let ctl = self.ctl_ref();
+        let can_send = !sending
+            && state != "sending"
+            && !ctl.cancelling()
+            && ctl.connected()
+            && !ctl.checking
+            && !ctl.execution_blocked()
+            && !non_empty_obj(&ctl.draft()["pending"]);
         self.circle_button(cx, send, p.accent, "arrow-up", p.on_tertiary, can_send);
         if can_send {
             self.st.hits.push(send, Item::QueueSend(id));
@@ -1131,7 +1211,7 @@ impl ComposerPanel {
 
         // Right side: context meter + send control.
         let mut right = r.pos.x + r.size.x;
-        let send_width = self.draw_send_control(cx, ui, look, right, r.pos.y);
+        let send_width = self.draw_send_control(cx, ui, look, right, r.pos.y, false);
         right -= send_width;
         let has_agent =
             !self.ctl_ref().is_draft() && !get(&self.ctl_ref().agent.agent, "status").is_null();
@@ -1142,10 +1222,28 @@ impl ComposerPanel {
         } else {
             self.st.meter_rect = Rect::default();
         }
+        let mut controls_x = attach.pos.x + 28.0;
+        if controls_x + 28.0 <= right {
+            let quick = rect(controls_x, r.pos.y, 28.0, 28.0);
+            let hovered = self.st.hover == Some(Item::QuickPrompts);
+            if hovered {
+                self.painter.fill(cx, quick, p.surface2, 14.0);
+            }
+            self.painter.icon(
+                cx,
+                quick,
+                "bookmark",
+                glyph,
+                if hovered { p.foreground } else { p.muted },
+            );
+            self.st.hits.push(quick, Item::QuickPrompts);
+            self.tip(quick, t("quickPrompts.title"));
+            controls_x += quick.size.x;
+        }
         let controls = rect(
-            attach.pos.x + 28.0,
+            controls_x,
             r.pos.y,
-            (right - attach.pos.x - 28.0 - 4.0).max(0.0),
+            (right - controls_x - 4.0).max(0.0),
             28.0,
         );
         self.draw_agent_controls(cx, look, controls);
@@ -1184,35 +1282,35 @@ impl ComposerPanel {
     }
 
     /// input.tsx PrimaryAction. Returns the width used (with its 4px leading gap).
-    fn draw_send_control(
+    pub(super) fn draw_send_control(
         &mut self,
         cx: &mut Cx2d,
-        ui: &mut UiContext,
+        ui: &UiContext,
         look: &Look,
         right: f64,
         y: f64,
+        fullscreen: bool,
     ) -> f64 {
         let p = look.p;
         let glyph = look.glyph();
-        let (running, has_message, loading, connected, cancelling, behavior, blocked) = {
-            let ctl = self.ctl_ref();
-            let draft = ctl.draft();
-            let blocked = !ctl.initialized
-                || ctl.execution_blocked()
-                || non_empty_obj(get(&draft, "pending"))
-                || non_empty_obj(get(&draft, "failedMessage"));
-            (
-                ctl.running(),
-                ctl.has_message(),
-                ctl.sending() || ctl.uploading(),
-                ctl.connected(),
-                ctl.cancelling,
-                ctl.behavior(ui),
-                blocked,
-            )
+        let ctl = self.ctl_ref();
+        let running = ctl.running();
+        let connected = ctl.connected();
+        let cancelling = ctl.cancelling();
+        let has_message = ctl.has_message();
+        let loading = ctl.uploading() || (ctl.sending() && (!running || !has_message));
+        let behavior = ctl.behavior(ui);
+        let (icon, label) = match (running, behavior.as_str()) {
+            (true, "queue") => ("list-plus", "composer.input.queue"),
+            (true, "interrupt") => ("skip-forward", "composer.input.sendAndInterrupt"),
+            (true, "steer") => ("corner-up-right", "composer.input.sendAndSteer"),
+            _ => ("arrow-up", "composer.input.send"),
         };
-        let r = rect(right - 28.0, y, 28.0, 28.0);
-        if !has_message && running {
+        let disabled = !has_message || ctl.submission_blocked(&ctl.draft());
+        // Never turn a second press on Send into Stop while admission is pending.
+        // Keep the two targets distinct even when the editor has just cleared.
+        if running {
+            let r = rect(right - 60.0, y, 28.0, 28.0);
             let enabled = connected && !cancelling;
             self.painter.fill(
                 cx,
@@ -1237,22 +1335,24 @@ impl ComposerPanel {
                 self.painter.fill(cx, inner, look.white(), 2.0);
             }
             if enabled {
-                self.st.hits.push(r, Item::Stop);
+                if fullscreen {
+                    self.st.ohits.push(r, OItem::FullscreenStop);
+                } else {
+                    self.st.hits.push(r, Item::Stop);
+                }
             }
             let label = t("composer.cancel.interrupt");
             if cx.accessibility_enabled() {
                 self.record_accessible_control(cx, &Item::Stop, r, &label, enabled);
             }
-            let tip = with_combo(label, self.st.interrupt_shortcut.clone());
-            self.tip(r, tip);
-            return 32.0;
+            if !fullscreen {
+                self.tip(r, with_combo(label, self.st.interrupt_shortcut.clone()));
+            }
         }
-        if !has_message && !loading {
+        if !running && !has_message && !loading && !fullscreen {
             return 0.0;
         }
-        let can_press_loading = loading && running;
-        let queues = behavior == "queue" && running;
-        let disabled = !can_press_loading && (loading || !connected || blocked);
+        let r = rect(right - 28.0, y, 28.0, 28.0);
         self.painter.fill(
             cx,
             r,
@@ -1269,27 +1369,26 @@ impl ComposerPanel {
             self.painter.icon(
                 cx,
                 r,
-                "arrow-up",
+                icon,
                 glyph,
                 fade(p.on_tertiary, if disabled { 0.5 } else { 1.0 }),
             );
         }
         if !disabled {
-            self.st.hits.push(r, Item::Send);
+            if fullscreen {
+                self.st.ohits.push(r, OItem::FullscreenSend);
+            } else {
+                self.st.hits.push(r, Item::Send);
+            }
         }
-        let label = if can_press_loading {
-            t("composer.input.interruptAgent")
-        } else if queues {
-            t("composer.input.queue")
-        } else {
-            t("composer.input.send")
-        };
+        let label = t(label);
         if cx.accessibility_enabled() {
             self.record_accessible_control(cx, &Item::Send, r, &label, !disabled);
         }
-        // input.tsx DEFAULT_SEND_KEYS: the send tooltip shows Enter.
-        self.tip(r, with_combo(label, Some("Enter".into())));
-        32.0
+        if !fullscreen {
+            self.tip(r, with_combo(label, Some("Enter".into())));
+        }
+        if running { 64.0 } else { 32.0 }
     }
 
     /// agent-controls/index.tsx: model trigger, thinking, mode and features.

@@ -18,6 +18,7 @@ use crate::features::composer::json::*;
 use crate::features::composer::model_picks::ModelRef;
 use crate::features::composer::service;
 use crate::features::settings::SettingsPanelWidgetRefExt;
+use crate::features::settings::usage_model;
 use crate::theme::fade;
 use makepad_widgets::*;
 use serde_json::Value;
@@ -158,7 +159,7 @@ impl ComposerPanel {
                     identity.as_deref(),
                 );
             }
-            Overlay::Fullscreen => self.draw_fullscreen(cx, look, size),
+            Overlay::Fullscreen => self.draw_fullscreen(cx, ui, look, size),
             Overlay::Context => self.draw_context_sheet(cx, look, size),
         }
         cx.end_pass_sized_turtle();
@@ -455,13 +456,17 @@ impl ComposerPanel {
         if !(self.ctl_ref().connected() && self.ctl_ref().supports("usageSources")) {
             return y - pos.y;
         }
-        let ctl = self.ctl_ref();
-        let reports = ctl.usage_reports.clone();
-        let error = ctl.usage_error.clone();
+        let ctl = self.st.ctl.as_ref().expect("composer controller");
+        let reports = &ctl.usage_reports;
+        let error = &ctl.usage_error;
         let settled = ctl.usage_settled;
-        let refreshing = ctl.usage_refreshing.clone();
-        let failed = ctl.usage_refresh_failed.clone();
-        let message = if let Some(error) = &error {
+        let refreshing = &ctl.usage_refreshing;
+        let failed = &ctl.usage_refresh_failed;
+        let account_feature = list_ref(&ctl.agent.agent["features"])
+            .iter()
+            .find(|feature| feature["id"] == "oauth_account" && feature["type"] == "select");
+        let idle = !ctl.running();
+        let message = if let Some(error) = error {
             Some(t_args(
                 "providerUsage.agentError",
                 &[("reason", error.as_str())],
@@ -487,7 +492,45 @@ impl ComposerPanel {
             } else {
                 self.painter.paragraph_height(cx, width, detail, &message)
             };
-            return y - pos.y;
+            if reports.is_empty() {
+                return y - pos.y;
+            }
+            y += gap;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        if draw && settled && refreshing.is_empty() {
+            let next = reports
+                .iter()
+                .filter_map(|entry| usage_model::next_reset(entry, now, self.st.last_usage_reset))
+                .min();
+            if next != self.st.usage_reset {
+                cx.stop_timer(self.st.usage_timer);
+                if let Some(reset) = next {
+                    self.st.usage_timer =
+                        cx.start_timeout((reset - now).max(0) as f64 / 1000.0 + 10.0);
+                }
+                self.st.usage_reset = next;
+            }
+        }
+        let pinned = account_feature
+            .and_then(|feature| feature["value"].as_str())
+            .filter(|value| *value != "automatic");
+        if pinned.is_some() && idle {
+            let h = self.painter.line_height(cx, detail) + 8.0;
+            if draw {
+                let b = rect(pos.x, y, width, h);
+                self.painter.text_in(
+                    cx,
+                    b,
+                    TextSpec::new(Font::Medium, look.small(), p.accent),
+                    &t("usageAnalytics.release"),
+                    0.0,
+                );
+                self.st
+                    .ohits
+                    .push(b, OItem::UsageAccount("automatic".into()));
+            }
+            y += h + 4.0;
         }
         for (index, entry) in reports.iter().enumerate() {
             if index > 0 {
@@ -502,39 +545,77 @@ impl ComposerPanel {
             } else {
                 report
             };
-            let title = s_or(get(entry, "sourceLabel"), &display(get(entry, "id"))).to_owned();
+            let targets = list_ref(&entry["analytics"]["switchTargets"]);
+            let selected = pinned.is_some_and(|id| targets.iter().any(|target| target == id));
+            let active = entry["analytics"]["active"] == true;
+            let label = s(get(get(entry, "account"), "label"));
+            let source = s_or(get(entry, "sourceLabel"), s(get(entry, "id")));
+            let name = if label.is_empty() {
+                source.to_string()
+            } else if label.starts_with(source) {
+                label.to_owned()
+            } else {
+                format!("{source} · {label}")
+            };
+            let title = if active || selected {
+                let key = if active {
+                    "usageAnalytics.active"
+                } else {
+                    "usageAnalytics.pinned"
+                };
+                format!("{} · {name}", t(key))
+            } else {
+                name
+            };
+            let stale = usage_model::stale_snapshot(entry, now);
             let plan = s_or(get(shown, "planLabel"), s(get(report, "planLabel"))).to_owned();
-            let medium = TextSpec::new(Font::Medium, look.body(), p.foreground);
+            let medium = TextSpec::new(
+                Font::Medium,
+                look.body(),
+                if active || selected {
+                    p.accent
+                } else {
+                    p.foreground
+                },
+            );
             let line = self.painter.line_height(cx, medium);
-            if draw {
+            let title_width = if refreshable {
+                (width - 70.0).max(40.0)
+            } else {
+                width
+            };
+            let title_height = if draw {
                 self.painter
-                    .text_in(cx, rect(pos.x, y, width - 70.0, line), medium, &title, 0.0);
-                if refreshable {
-                    let id = get(entry, "id").clone();
-                    let busy = refreshing.contains(&id);
-                    let label = if busy {
-                        t("providerUsage.refreshing")
-                    } else {
-                        t("providerUsage.refresh")
-                    };
-                    let b = rect(pos.x + width - 64.0, y - 4.0, 64.0, line + 8.0);
-                    self.painter.text_in(
-                        cx,
-                        b,
-                        TextSpec::new(
-                            Font::Regular,
-                            look.small(),
-                            if busy { p.muted } else { p.foreground },
-                        ),
-                        &label,
-                        1.0,
-                    );
-                    if !busy {
-                        self.st.ohits.push(b, OItem::UsageRefresh(index));
-                    }
+                    .paragraph(cx, dvec2(pos.x, y), title_width, medium, &title)
+                    .y
+            } else {
+                self.painter
+                    .paragraph_height(cx, title_width, medium, &title)
+            };
+            if draw && refreshable {
+                let busy = !refreshing.is_empty() || !settled;
+                let label = if busy {
+                    t("providerUsage.refreshing")
+                } else {
+                    t("providerUsage.refresh")
+                };
+                let b = rect(pos.x + width - 64.0, y - 4.0, 64.0, line + 8.0);
+                self.painter.text_in(
+                    cx,
+                    b,
+                    TextSpec::new(
+                        Font::Regular,
+                        look.small(),
+                        if busy { p.muted } else { p.foreground },
+                    ),
+                    &label,
+                    1.0,
+                );
+                if !busy {
+                    self.st.ohits.push(b, OItem::UsageRefresh(index));
                 }
             }
-            y += line;
+            y += title_height.max(line);
             if !plan.is_empty() {
                 let h = self.painter.line_height(cx, detail);
                 if draw {
@@ -543,17 +624,40 @@ impl ComposerPanel {
                 }
                 y += h;
             }
+            if let Some(feature) = account_feature.filter(|_| {
+                !targets.is_empty() && idle && settled && refreshing.is_empty() && error.is_none()
+            }) {
+                for option in list_ref(&feature["options"]).iter().filter(|option| {
+                    targets.contains(&option["id"]) && option["id"] != feature["value"]
+                }) {
+                    let h = self.painter.line_height(cx, detail) + 12.0;
+                    if draw {
+                        let b = rect(pos.x, y, width, h);
+                        let action = if targets.len() == 1 {
+                            t("usageAnalytics.switch")
+                        } else {
+                            format!("{} · {}", t("usageAnalytics.switch"), s(&option["label"]))
+                        };
+                        self.painter.text_in(
+                            cx,
+                            b,
+                            TextSpec::new(Font::Medium, look.small(), p.accent),
+                            &action,
+                            0.0,
+                        );
+                        self.st
+                            .ohits
+                            .push(b, OItem::UsageAccount(owned(&option["id"])));
+                    }
+                    y += h;
+                }
+            }
             let remaining_mode = look.usage_remaining;
-            for window in list_ref(get(shown, "windows")) {
-                let label = s_or(get(window, "label"), s(get(window, "id"))).to_owned();
-                let used = window.get("usedPct").and_then(Value::as_f64);
-                let left = window.get("remainingPct").and_then(Value::as_f64);
-                let used = used.or(left.map(|l| 100.0 - l));
-                let shown_pct = if remaining_mode {
-                    left.or(used.map(|u| 100.0 - u))
-                } else {
-                    used
-                };
+            for window in usage_model::ordered_windows(entry, shown) {
+                let wid = s(get(window, "id"));
+                let label = usage_model::usage_label(wid, s_or(get(window, "label"), wid));
+                let used = usage_model::display_percent(window, false);
+                let shown_pct = usage_model::display_percent(window, remaining_mode);
                 let h = self.painter.line_height(cx, detail);
                 y += 4.0;
                 if draw {
@@ -575,9 +679,11 @@ impl ComposerPanel {
                         .fill(cx, rect(pos.x, y, width, 4.0), p.surface3, 2.0);
                     if let Some(pct) = used {
                         let fraction = (pct / 100.0).clamp(0.0, 1.0);
-                        let color = if pct > 90.0 {
+                        let color = if stale {
+                            p.muted
+                        } else if pct >= 100.0 {
                             p.destructive
-                        } else if pct >= 70.0 {
+                        } else if pct >= 80.0 {
                             look.amber500()
                         } else {
                             p.accent
@@ -587,12 +693,38 @@ impl ComposerPanel {
                     }
                 }
                 y += 4.0;
+                let mut summary = Vec::new();
+                if let Some(notice) = usage_model::window_notice(entry, window, stale) {
+                    summary.push(notice);
+                }
+                if let Some(reset) = usage_model::reset_label(entry, window, stale) {
+                    summary.push(reset);
+                }
+                if !stale {
+                    let points = usage_model::measured_points(entry, window);
+                    if let Some(projection) = usage_model::estimate(entry, window, &points, now) {
+                        summary.push(projection);
+                    }
+                }
+                if !summary.is_empty() {
+                    let summary = summary.join(" · ");
+                    y += if draw {
+                        self.painter
+                            .paragraph(cx, dvec2(pos.x, y), width, detail, &summary)
+                            .y
+                    } else {
+                        self.painter.paragraph_height(cx, width, detail, &summary)
+                    };
+                }
             }
             let mut messages = Vec::new();
-            if !get(report, "error").is_null() {
-                messages.push(display(get(report, "error")));
+            if let Some(problem) = usage_model::problem_summary(entry) {
+                messages.push(problem);
             }
-            if failed.contains(&get(entry, "id").clone()) {
+            if stale {
+                messages.push(t("usageAnalytics.stale"));
+            }
+            if failed.contains(get(entry, "id")) {
                 messages.push(t("providerUsage.refreshFailed"));
             }
             for message in messages {
@@ -613,6 +745,63 @@ impl ComposerPanel {
             }
         }
         y - pos.y
+    }
+
+    pub(super) fn preview_usage_account(&mut self, cx: &mut Cx, ui: &mut UiContext, value: String) {
+        let ctl = self.ctl_ref();
+        let Some(feature) = ctl
+            .features()
+            .into_iter()
+            .find(|feature| feature["id"] == "oauth_account" && feature["type"] == "select")
+        else {
+            ui.toast(t("usageAnalytics.changed"), true);
+            return;
+        };
+        let options = list_ref(&feature["options"]);
+        let Some(option) = options.iter().find(|option| option["id"] == value) else {
+            ui.toast(t("usageAnalytics.changed"), true);
+            return;
+        };
+        let agent_id = ctl.target.id.clone();
+        let agent_label = s_or(&ctl.agent.agent["title"], &agent_id).to_owned();
+        let current = if feature["value"] == "automatic" {
+            t("usageAnalytics.automatic")
+        } else {
+            options
+                .iter()
+                .find(|option| option["id"] == feature["value"])
+                .map(|option| owned(&option["label"]))
+                .unwrap_or_default()
+        };
+        let label = if value == "automatic" {
+            t("usageAnalytics.automatic")
+        } else {
+            owned(&option["label"])
+        };
+        let key = if value == "automatic" {
+            "usageAnalytics.releasePreview"
+        } else {
+            "usageAnalytics.switchPreview"
+        };
+        let prompt = t_args(
+            key,
+            &[
+                ("session", &agent_label),
+                ("from", &current),
+                ("target", &label),
+            ],
+        );
+        self.close_overlay(cx, ui);
+        self.st.meter_hover = false;
+        self.st.card_hover = false;
+        let id = crate::common::overlay::confirm(
+            ui,
+            &t("usageAnalytics.switchTitle"),
+            &prompt,
+            &t("usageAnalytics.apply"),
+            false,
+        );
+        self.st.usage_confirm = Some((id, agent_id, value, feature));
     }
 
     /// Desktop hover card above the meter (300 wide when the host reports usage).
@@ -722,13 +911,7 @@ impl ComposerPanel {
         }
     }
 
-    fn draw_sheet(
-        &mut self,
-        cx: &mut Cx2d,
-        ui: &mut UiContext,
-        look: &Look,
-        anchor: Option<Rect>,
-    ) {
+    fn draw_sheet(&mut self, cx: &mut Cx2d, ui: &mut UiContext, look: &Look, anchor: Option<Rect>) {
         let Some(Overlay::Sheet(mut state)) = self.st.overlay.take() else {
             return;
         };
@@ -818,12 +1001,8 @@ impl ComposerPanel {
             })
             .unwrap_or(0.0);
         let content_h = heights.iter().sum::<f64>() + 32.0 + error_h + empty_h;
-        let frame = model_picker_frame(
-            bounds,
-            anchor,
-            sheet_width,
-            header_h + search_h + content_h,
-        );
+        let frame =
+            model_picker_frame(bounds, anchor, sheet_width, header_h + search_h + content_h);
         self.painter
             .outline(cx, frame, p.surface0, p.border, 1.0, 16.0);
         self.st.ohits.push(frame, OItem::Panel);
@@ -1469,7 +1648,7 @@ impl ComposerPanel {
     }
 
     /// input/presentation.tsx fullscreen editor: surface1, 16px insets, 12px gaps.
-    fn draw_fullscreen(&mut self, cx: &mut Cx2d, look: &Look, size: DVec2) {
+    fn draw_fullscreen(&mut self, cx: &mut Cx2d, ui: &UiContext, look: &Look, size: DVec2) {
         let p = look.p;
         let full = rect(0.0, 0.0, size.x, size.y);
         self.painter.fill(cx, full, p.surface1, 0.0);
@@ -1523,33 +1702,14 @@ impl ComposerPanel {
                 &text,
             );
         }
-        let send = rect(
-            left + width - 28.0,
-            vp.pos.y + vp.size.y - 16.0 - 28.0,
-            28.0,
-            28.0,
-        );
-        let ctl = self.ctl_ref();
-        let empty = ctl.editor_text.trim().is_empty()
-            && !non_empty_list(get(&ctl.draft(), "attachments"))
-            && !non_empty_list(get(&ctl.draft(), "images"));
-        let enabled = !empty && !ctl.sending() && !ctl.uploading();
-        self.painter.fill(
+        self.draw_send_control(
             cx,
-            send,
-            fade(p.accent, if enabled { 1.0 } else { 0.5 }),
-            14.0,
+            ui,
+            look,
+            left + width,
+            vp.pos.y + vp.size.y - 44.0,
+            true,
         );
-        self.painter.icon(
-            cx,
-            send,
-            "arrow-up",
-            glyph,
-            fade(p.on_tertiary, if enabled { 1.0 } else { 0.5 }),
-        );
-        if enabled {
-            self.st.ohits.push(send, OItem::FullscreenSend);
-        }
     }
 
     fn draw_context_sheet(&mut self, cx: &mut Cx2d, look: &Look, size: DVec2) {
@@ -1642,6 +1802,22 @@ impl ComposerPanel {
         path: &HeapLiveIdPath,
         uid: WidgetUid,
     ) {
+        if let Event::AccessibilityAction(action) = event
+            && action.action == AccessibilityAction::Activate
+            && matches!(self.st.overlay(), Overlay::Fullscreen)
+        {
+            for (item, overlay) in [
+                (Item::Send, OItem::FullscreenSend),
+                (Item::Stop, OItem::FullscreenStop),
+            ] {
+                if self.accessibility_id(&item) == action.id
+                    && self.st.ohits.rect_of(&overlay).is_some()
+                {
+                    self.overlay_click(cx, ui, path, uid, overlay);
+                    return;
+                }
+            }
+        }
         if matches!(event, Event::Scroll(_)) {
             self.st.cancel_gestures();
         }
@@ -1775,11 +1951,16 @@ impl ComposerPanel {
                     self.apply(cx, ui, path, uid, out);
                 }
             }
+            OItem::FullscreenStop => {
+                let out = self.ctl().cancel_agent(ui);
+                self.apply(cx, ui, path, uid, out);
+            }
             OItem::FullscreenSend => {
                 self.close_overlay(cx, ui);
                 let out = self.ctl().submit(ui, None, None);
                 self.apply(cx, ui, path, uid, out);
             }
+            OItem::UsageAccount(value) => self.preview_usage_account(cx, ui, value),
             OItem::UsageRefresh(index) => {
                 if let Some(id) = self
                     .ctl_ref()
@@ -1924,6 +2105,22 @@ impl ComposerPanel {
                 }
                 self.clear_search(cx);
             }
+            RowAction::Choose(id)
+                if matches!(page, Page::Feature)
+                    && !self.ctl_ref().is_draft()
+                    && feature
+                        .as_ref()
+                        .is_some_and(|feature| feature["id"] == "oauth_account") =>
+            {
+                if feature
+                    .as_ref()
+                    .is_some_and(|feature| feature["value"] == id)
+                {
+                    self.close_overlay(cx, ui);
+                } else {
+                    self.preview_usage_account(cx, ui, id);
+                }
+            }
             RowAction::Choose(id) => {
                 let next = match page {
                     Page::Thinking => Some(model.with_thinking(&id)),
@@ -2034,7 +2231,9 @@ impl ComposerPanel {
                 let valid = e.is_over && e.was_tap() && !e.has_long_press_occurred;
                 let overlay = self.st.overlay_tap.release(self.st.ohits.at(e.abs), valid);
                 let item = self.st.tap.release(self.st.hits.at(e.abs), valid);
-                if let Some(OItem::UsageRefresh(index)) = overlay {
+                if let Some(OItem::UsageAccount(value)) = overlay {
+                    self.preview_usage_account(cx, ui, value);
+                } else if let Some(OItem::UsageRefresh(index)) = overlay {
                     if let Some(id) = self
                         .ctl_ref()
                         .usage_reports
@@ -2092,12 +2291,7 @@ mod tests {
         assert_eq!(frame, rect(156.0, 36.0, 480.0, 320.0));
 
         let shallow = rect(12.0, 24.0, 300.0, 100.0);
-        let frame = model_picker_frame(
-            shallow,
-            Some(rect(220.0, 88.0, 64.0, 28.0)),
-            300.0,
-            140.0,
-        );
+        let frame = model_picker_frame(shallow, Some(rect(220.0, 88.0, 64.0, 28.0)), 300.0, 140.0);
         assert_eq!(frame, rect(12.0, 24.0, 300.0, 60.0));
 
         let frame = model_picker_frame(bounds, None, bounds.size.x, 100.0);

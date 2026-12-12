@@ -104,6 +104,12 @@ impl AgentManager {
         } else {
             None
         };
+        let delegation = match caller_id {
+            Some(caller) if input["detached"] != true => {
+                Some(self.notifications.delegation_id(caller).await)
+            }
+            _ => None,
+        };
         let mut config = input
             .get("config")
             .filter(|v| v.is_object())
@@ -172,6 +178,7 @@ impl AgentManager {
             labels.remove("paseo.parent-agent-id");
         } else if let Some(id) = caller_id {
             labels.insert("paseo.parent-agent-id".into(), json!(id));
+            labels.remove("paseo.parent-server-id");
         }
         let caller_workspace = parent.as_ref().and_then(|p| text(p, "workspaceId"));
         let mut created_agent = None;
@@ -225,7 +232,7 @@ impl AgentManager {
             require_active(cancel)?;
             let notification = if is_mcp && input["notifyOnFinish"] == true && has_prompt {
                 if let Some(caller) = caller_id {
-                    Some(self.register_finish_subscription(json!({"childAgentId":id,"callerAgentId":caller,"requireParentOwnership":input["detached"] != true}),true).await?)
+                    Some(self.register_finish_subscription(json!({"childAgentId":id,"callerAgentId":caller,"requireParentOwnership":input["detached"] != true,"delegationId":delegation}),true).await?)
                 } else { None }
             } else { None };
             let archive_events = (input["autoArchive"] == true).then(|| self.subscribe_events());
@@ -234,6 +241,12 @@ impl AgentManager {
             let mut prompt_error = Value::Null;
             if has_prompt {
                 let mut send = json!({"prompt":prompt,"clearPendingPermissions":true,"notifyOnFinish":false});
+                send["initialPrompt"] = json!(true);
+                copy_as(&input, "delegationId", &mut send, "delegationId");
+                if let Some(delegation) = &delegation {
+                    send["delegationId"] = json!(delegation);
+                    send["delegatingAgentId"] = json!(caller_id);
+                }
                 let mut run_options = json!({});
                 for key in ["outputSchema","clientMessageId"] { copy_as(&input,key,&mut run_options,key); }
                 send["runOptions"] = run_options;

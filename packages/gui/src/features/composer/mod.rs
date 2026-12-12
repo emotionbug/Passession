@@ -19,6 +19,7 @@ pub mod model_picks;
 pub mod ops;
 pub mod service;
 pub mod state_keys;
+pub(crate) mod suggestions;
 pub mod ui;
 
 pub use controller::{AgentSnapshot, ComposerCommand, ComposerKind, ComposerTarget};
@@ -90,6 +91,10 @@ pub(crate) fn append_shared_images(
     })
 }
 
+pub(crate) fn request_stop(ui: &UiContext, host: &str, agent_id: &str) {
+    service::with(|svc| svc.request_stop(&ui.core, host, agent_id));
+}
+
 /// Pending and sending outgoing prompts of this agent not yet echoed by the timeline.
 pub fn outgoing_rows(
     host_id: &str,
@@ -99,27 +104,23 @@ pub fn outgoing_rows(
 ) -> Vec<Value> {
     let key = drafts::draft_key(host_id, workspace_id, agent_id);
     service::with(|svc| {
-        let Some(draft) = svc.drafts.peek(&key).cloned() else {
+        let Some(draft) = svc.drafts.peek(&key) else {
             return Vec::new();
         };
-        let mut outgoing = Vec::new();
-        if non_empty_obj(get(&draft, "pending")) {
-            outgoing.push(get(&draft, "pending").clone());
-        }
-        outgoing.extend(
-            maps(get(&draft, "queue"))
-                .into_iter()
-                .filter(|m| s(get(m, "state")) == "sending"),
+        let outgoing = std::iter::once(&draft["pending"]).chain(
+            list_ref(&draft["queue"])
+                .iter()
+                .filter(|m| m["state"] == "sending"),
         );
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = Vec::new();
         let mut rows = Vec::new();
         for message in outgoing {
-            let id = owned(get(&message, "messageId"));
-            if id.is_empty() || echoed(&id) || seen.contains(&id) {
+            let id = s(&message["messageId"]);
+            if id.is_empty() || echoed(id) || seen.contains(&id) {
                 continue;
             }
-            seen.push(id.clone());
-            let timestamp = s_or(get(&message, "createdAt"), "").to_owned();
+            seen.push(id);
+            let timestamp = s(&message["createdAt"]).to_owned();
             let timestamp = if timestamp.is_empty() {
                 ops::now_rfc3339()
             } else {
@@ -131,9 +132,9 @@ pub fn outgoing_rows(
                 "timestamp": timestamp,
                 "item": {
                     "type": "user_message",
-                    "text": owned(get(&message, "text")),
-                    "images": list(get(&message, "images")),
-                    "attachments": list(get(&message, "attachments")),
+                    "text": s(&message["text"]),
+                    "images": list_ref(&message["images"]),
+                    "attachments": list_ref(&message["attachments"]),
                     "clientMessageId": id,
                 },
             }));
@@ -154,9 +155,9 @@ pub fn has_pending_delivery(host_id: &str, workspace_id: &str, agent_id: &str) -
     service::with(|svc| {
         svc.drafts.peek(&key).is_some_and(|draft| {
             non_empty_obj(get(draft, "pending"))
-                || maps(get(draft, "queue"))
+                || list_ref(&draft["queue"])
                     .iter()
-                    .any(|q| matches!(s(get(q, "state")), "sending" | "unacknowledged"))
+                    .any(|q| matches!(s(&q["state"]), "sending" | "unacknowledged"))
         })
     })
 }
@@ -182,6 +183,60 @@ pub fn restore_text_if_empty(
         // The revision bump reaches the owning ComposerPanel in its `handle_event` sync;
         // guarantee it an event so it re-syncs and redraws itself.
         cx.new_next_frame();
+    }
+}
+
+/// Insert extension text into the exact session's existing draft, preserving
+/// the user's text and attachments. This does not enter the send pipeline.
+pub(crate) fn append_extension_draft(
+    cx: &mut Cx,
+    target: &crate::common::PanelTarget,
+    text: &str,
+) -> bool {
+    let Some(agent) = target.id.as_deref().filter(|_| target.kind == "agent") else {
+        return false;
+    };
+    let key = drafts::draft_key(&target.server_id, &target.workspace_id, agent);
+    let inserted = service::with(|svc| {
+        if !svc.drafts.is_loaded() {
+            return false;
+        }
+        let current = svc.drafts.field(&key, "text");
+        let draft = extension_draft_text(s(&current), text);
+        svc.drafts.update(&key, json!({"text": draft}));
+        svc.after_mutation();
+        true
+    });
+    if inserted {
+        cx.new_next_frame();
+    }
+    inserted
+}
+
+fn extension_draft_text(current: &str, addition: &str) -> String {
+    let separator = if current.is_empty() || current.ends_with("\n\n") {
+        ""
+    } else if current.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let mut draft = String::with_capacity(current.len() + separator.len() + addition.len());
+    draft.push_str(current);
+    draft.push_str(separator);
+    draft.push_str(addition);
+    draft
+}
+
+#[test]
+fn plugin_ui_draft_preserves_existing_whitespace_and_adds_a_paragraph() {
+    for (draft, expected) in [
+        ("", "점검"),
+        ("before ", "before \n\n점검"),
+        ("before\n", "before\n\n점검"),
+        ("before\n\n", "before\n\n점검"),
+    ] {
+        assert_eq!(extension_draft_text(draft, "점검"), expected);
     }
 }
 

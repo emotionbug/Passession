@@ -2,6 +2,7 @@ mod cron;
 mod execution;
 pub mod skills;
 mod store;
+mod workflow;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +44,7 @@ pub struct AutomationService {
     stop: CancellationToken,
     timer: Mutex<Option<JoinHandle<()>>>,
     skills: skills::SkillsService,
+    workflows: workflow::Service,
     skills_maintenance: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -159,6 +161,7 @@ impl AutomationService {
     ) -> Self {
         Self {
             skills: skills::SkillsService::new(app.clone()),
+            workflows: workflow::Service::default(),
             app,
             store: OnceLock::new(),
             clock,
@@ -189,6 +192,7 @@ impl AutomationService {
             return Ok(());
         }
         ensure!(!self.stop.is_cancelled(), "Automation service is stopped");
+        self.workflows.initialize(self.app.clone(), self.stop.clone()).await;
         if self.store.get().is_none() {
             let dir = self.app()?.home.join("schedules");
             let store: Result<Store> = async {
@@ -355,6 +359,7 @@ impl AutomationService {
         if let Some(task) = self.timer.lock().await.take() {
             task.await?;
         }
+        self.workflows.shutdown().await?;
         let maintenance = self.skills_maintenance.lock().unwrap().take();
         if let Some(task) = maintenance {
             task.await?;
@@ -893,6 +898,10 @@ impl AutomationService {
     }
     pub async fn handle(&self, context: &RequestContext, message: &Value) -> Result<bool> {
         let kind = message["type"].as_str().unwrap_or("");
+        if let Some(reply) = self.workflows.handle(&self.app, kind, message).await {
+            context.send(reply).await?;
+            return Ok(true);
+        }
         if !matches!(
             kind,
             "schedule/create"

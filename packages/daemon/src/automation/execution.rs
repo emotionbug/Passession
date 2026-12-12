@@ -35,7 +35,7 @@ fn title(config: &Value, prompt: &str) -> String {
         .trim()
         .to_owned()
 }
-fn output(result: &Value, agent_id: &str, new_agent: bool) -> Result<Option<String>> {
+pub(super) fn output(result: &Value, agent_id: &str, new_agent: bool) -> Result<Option<String>> {
     if result["canceled"] == true {
         bail!("Scheduled agent {agent_id} was canceled");
     }

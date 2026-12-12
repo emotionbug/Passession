@@ -352,7 +352,10 @@ impl UsageService {
             .get("forceRefresh")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let rt = self.runtime(context, cancel.clone(), agent_id, force);
+        let mut rt = self.runtime(context, cancel.clone(), agent_id, force);
+        if request["analytics"] == true {
+            rt.omp.enable_analytics();
+        }
         let sources = registered_sources(&rt)?;
         {
             let mut state = self.inner.state.lock().unwrap();
@@ -769,6 +772,62 @@ impl UsageService {
     }
 }
 
+/// Active OMP sessions' observed tokens, not provider quota or billing. Forks
+/// can contain inherited calls and are never added to cross-session totals.
+pub(crate) fn measured_usage(context: &UsageContext, agent: Option<&str>) -> Option<Value> {
+    let mut models = BTreeMap::<&str, u64>::new();
+    let mut projects = BTreeMap::<&str, u64>::new();
+    let mut sessions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut partial = false;
+    for session in &context.sessions {
+        let id = session["agentId"].as_str().unwrap_or_default();
+        if agent.is_some_and(|agent| id != agent) || session["_runtimeUnavailable"] == true {
+            continue;
+        }
+        let analytics = &session["usageAnalytics"];
+        let Some(tokens) = analytics["totalTokens"].as_u64().filter(|tokens| *tokens > 0) else {
+            continue;
+        };
+        let Some(native) = session["nativeUsageSession"].as_str() else { continue };
+        if !seen.insert(native) {
+            continue;
+        }
+        let project = session["cwd"].as_str().unwrap_or_default();
+        let label = session["usageTitle"].as_str().filter(|title| !title.trim().is_empty())
+            .unwrap_or(id);
+        partial |= analytics["partial"] == true;
+        sessions.push((label, tokens));
+        if agent.is_none() && analytics["forked"] == true {
+            partial = true;
+            continue;
+        }
+        if !project.is_empty() {
+            let total = projects.entry(project).or_default();
+            *total = total.saturating_add(tokens);
+        }
+        if let Some(rows) = analytics["models"].as_array() {
+            for row in rows {
+                if let Some((model, tokens)) = row["model"].as_str().zip(row["tokens"].as_u64()) {
+                    let total = models.entry(model).or_default();
+                    *total = total.saturating_add(tokens);
+                }
+            }
+        }
+    }
+    if sessions.is_empty() {
+        return None;
+    }
+    let top = |mut rows: Vec<(&str, u64)>| {
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        rows.into_iter().take(8).map(|(label, tokens)| {
+            json!({"label":label.replace(char::is_control, " "), "tokens":tokens})
+        }).collect::<Vec<_>>()
+    };
+    Some(json!({"sessions":top(sessions),"models":top(models.into_iter().collect()),
+        "projects":top(projects.into_iter().collect()),"partial":partial}))
+}
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -942,62 +1001,73 @@ async fn fetch_with_fallback(rt: &UsageRuntime, known: &KnownReport) -> FetchedR
     let mut attempts = FuturesOrdered::new();
     for login in &known.logins {
         attempts.push_back(async move {
-            let (report, measured_at) = match tokio::time::timeout(
-                Duration::from_secs(20),
+            let deadline = if known.source == Source::Omp { 25 } else { 20 };
+            let (report, measured_at, analytics) = match tokio::time::timeout(
+                Duration::from_secs(deadline),
                 known.source.fetch(rt, &login.input),
             )
             .await
             {
-                Ok(Ok(report)) => {
-                    let measured_at = (known.source == Source::Omp)
-                        .then(|| report["fetchedAt"].as_str().map(str::to_owned))
-                        .flatten();
+                Ok(Ok(mut report)) => {
+                    let (measured_at, analytics) = if known.source == Source::Omp {
+                        let at = report["fetchedAt"].as_str().map(str::to_owned);
+                        let analytics = report.as_object_mut().and_then(|report| report.remove("analytics"));
+                        (at, analytics)
+                    } else {
+                        (None, None)
+                    };
                     (
                         validate_report(report).unwrap_or_else(
                             |error| json!({"status":"error","error":error.to_string()}),
                         ),
                         measured_at,
+                        analytics,
                     )
                 }
-                Ok(Err(error)) => (json!({"status":"error","error":error.to_string()}), None),
+                Ok(Err(error)) => (json!({"status":"error","error":error.to_string()}), None, None),
                 Err(_) => (
                     json!({"status":"error","error":"Usage fetch timed out"}),
                     None,
+                    None,
                 ),
             };
-            (login.harness.clone(), report, measured_at)
+            (login.harness.clone(), report, measured_at, analytics)
         });
     }
     let mut errors = Vec::new();
-    while let Some((harness, report, measured_at)) = attempts.next().await {
+    while let Some((harness, report, measured_at, analytics)) = attempts.next().await {
         if report["status"] == "available" {
             return FetchedReport {
                 report,
                 measured_at,
+                analytics,
                 login_errors: None,
             };
         }
-        errors.push((json!({"harness":harness,"report":report}), measured_at));
+        errors.push((json!({"harness":harness,"report":report}), measured_at, analytics));
     }
-    let (report, measured_at) = errors.last().map_or_else(
+    let (report, measured_at, analytics) = errors.last().map_or_else(
         || {
             (
                 json!({"status":"error","error":"Usage account has no login"}),
                 None,
+                None,
             )
         },
-        |(error, measured_at)| (error["report"].clone(), measured_at.clone()),
+        |(error, measured_at, analytics)| (error["report"].clone(), measured_at.clone(), analytics.clone()),
     );
     FetchedReport {
         report,
         measured_at,
-        login_errors: Some(errors.into_iter().map(|(error, _)| error).collect()),
+        analytics,
+        login_errors: Some(errors.into_iter().map(|(error, _, _)| error).collect()),
     }
 }
 
 struct FetchedReport {
     report: Value,
     measured_at: Option<String>,
+    analytics: Option<Value>,
     login_errors: Option<Vec<Value>>,
 }
 
@@ -1014,7 +1084,10 @@ fn report_entry(
     }
     let fetched_at = outcome.measured_at.as_deref().unwrap_or(&started_at);
     let mut entry = json!({"id":id,"sourceId":known.source.id(),"sourceLabel":known.source.label(),
-        "account":account,"fetchedAt":fetched_at,"report":outcome.report});
+        "account":account,"fetchedAt":fetched_at,"observedAt":started_at,"report":outcome.report});
+    if let Some(analytics) = outcome.analytics {
+        entry["analytics"] = analytics;
+    }
     if let Some(icon) = known.source.icon() {
         entry["icon"] = json!(icon);
     }

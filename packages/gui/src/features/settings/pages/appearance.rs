@@ -21,6 +21,7 @@ use crate::features::settings::ui::draw::{Font, Icon};
 use crate::features::settings::ui::field::FieldSpec;
 use crate::features::settings::ui::kit::{BSize, Ctl, Lead, Ui, Variant, button, row};
 use crate::features::settings::ui::theme::{argb, rgb};
+use crate::theme::THEMES;
 
 const UI_FONT: &str = "pref.field.uiFontFamily";
 const MONO_FONT: &str = "pref.field.monoFontFamily";
@@ -165,24 +166,32 @@ fn family_field(
     }
 }
 
-fn theme_lead(theme: &str, swatch: Option<u32>) -> Lead {
-    match theme {
-        "light" => Lead::Icon(Icon::Sun, None),
-        "dark" => Lead::Icon(Icon::Moon, None),
-        "auto" => Lead::Icon(Icon::Monitor, None),
-        _ => Lead::Swatch(swatch.map(rgb)),
+fn theme_lead(id: &str) -> Lead {
+    if id == "auto" {
+        return Lead::Icon(Icon::Monitor, None);
+    }
+    let p = crate::theme::named_palette(id, !id.starts_with("light"));
+    Lead::Theme {
+        surface: p.surface0,
+        ink: p.foreground,
+        accent: p.accent,
     }
 }
 
 pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
     let prefs = &v.prefs;
     let muted = ui.pal.muted;
-    let theme = normalized_theme(prefs.get("theme").unwrap_or(&Value::Null));
+    let theme = normalized_theme(
+        prefs
+            .get("theme")
+            .or_else(|| prefs.get("themeMode"))
+            .unwrap_or(&Value::Null),
+    );
     ui.section_title(&t("settings.appearance.theme.title"), None, None);
     ui.card_begin();
     let options: Vec<(String, String)> = THEMES
         .iter()
-        .map(|(id, _)| {
+        .map(|&id| {
             (
                 id.to_string(),
                 t(&format!("settings.appearance.theme.options.{id}")),
@@ -191,7 +200,13 @@ pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
         .collect();
     let leads: Vec<(String, Lead, bool)> = THEMES
         .iter()
-        .map(|(id, swatch)| (id.to_string(), theme_lead(id, *swatch), *id == "zinc"))
+        .map(|&id| {
+            (
+                id.to_string(),
+                theme_lead(id),
+                matches!(id, "light" | "dark"),
+            )
+        })
         .collect();
     let pick: Pick = Rc::new(|s: &mut Settings, env: &mut Env, value: String| {
         s.save_pref(env, "theme", Some(Value::String(value)))
@@ -209,11 +224,15 @@ pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
         &theme,
         options,
         leads,
-        200.0,
+        238.0,
         true,
         pick,
     );
-    ui.row(row(t("settings.appearance.theme.title")).control(ctl));
+    ui.row(
+        row(t("settings.appearance.theme.palette"))
+            .hint(t("settings.appearance.theme.hint"))
+            .control(ctl),
+    );
     ui.card_end();
     ui.gap(24.0);
 

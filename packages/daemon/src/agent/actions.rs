@@ -4,6 +4,10 @@ use super::receipts::{
 use super::*;
 use crate::providers::api::PromptDeliveryError;
 
+mod interruption;
+use interruption::Descendants;
+pub(super) use interruption::ManagedWork;
+
 impl AgentManager {
     pub async fn send(&self, actor: &Value, id: &str, mut input: Value) -> Result<Value> {
         self.authorize(actor, id).await?;
@@ -25,11 +29,20 @@ impl AgentManager {
             };
         // Capture advisory status before admission. Once accepted, the queued
         // response must not wait on recipient delivery or its runtime locks.
-        let status = self
+        let recipient = self
             .agent_snapshot(id)
             .await?
-            .ok_or_else(|| anyhow!("Agent '{id}' not found"))?["status"]
-            .clone();
+            .ok_or_else(|| anyhow!("Agent '{id}' not found"))?;
+        let status = recipient["status"].clone();
+        let delegated = actor["kind"] == "agent"
+            && recipient["labels"]["paseo.parent-agent-id"] == caller
+            && (recipient["labels"]["paseo.parent-server-id"].is_null()
+                || recipient["labels"]["paseo.parent-server-id"]
+                    == self.app()?.transport.identity()["serverId"]);
+        if delegated {
+            input["delegatingAgentId"] = json!(caller);
+            input["delegationId"] = json!(self.notifications.delegation_id(&caller).await);
+        }
         let prompt = build_prompt(&input)?;
         self.retain_prompt_uploads(id, &prompt).await?;
         let message_id = text(&input, "messageId")
@@ -56,7 +69,10 @@ impl AgentManager {
             input["activeTurnBehavior"] = json!("steer");
         }
         let registration = if actor["kind"] == "agent" && input["notifyOnFinish"] != false {
-            Some(self.notifications.register(json!({"callerAgentId":caller,"childAgentId":id,"requireParentOwnership":false}),true).await?)
+            Some(self.notifications.register(json!({
+                "callerAgentId":caller, "childAgentId":id,
+                "requireParentOwnership":delegated, "delegationId":input["delegationId"],
+            }), true).await?)
         } else {
             None
         };
@@ -180,40 +196,27 @@ impl AgentManager {
     }
     pub async fn send_immediate(&self, actor: &Value, id: &str, input: Value) -> Result<Value> {
         let manager = self.app()?.agents.clone();
+        // Serialize direct input before asynchronous receipt preparation and
+        // task scheduling can reverse consecutive interjections.
+        let order = self
+            .agents
+            .read()
+            .await
+            .get(id)
+            .map(|cell| cell.prompt_order.clone());
+        let order = match order {
+            Some(order) => Some(order.lock_owned().await),
+            None => None,
+        };
         let actor = actor.clone();
         let id = id.to_owned();
         // Keep native admission owned after the requesting connection disappears.
-        tokio::spawn(async move { manager.send_immediate_owned(&actor, &id, input).await })
-            .await
-            .context("Agent send operation terminated")?
-    }
-    async fn send_immediate_owned(&self, actor: &Value, id: &str, input: Value) -> Result<Value> {
-        let prepared = input["preparedAgentMessage"] == true
-            && actor["kind"] == "system"
-            && actor["source"] == "agent-message-delivery";
-        let receipt_ids: Vec<String> = if prepared {
-            input["receiptIds"]
-                .as_array()
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if receipt_ids.is_empty() {
-            return self.send_immediate_gated(actor, id, input, None).await;
-        }
-        // A queued batch already crossed its durable dispatch boundary.
-        let gate = DispatchGate::new(id, receipt_ids, false);
-        let result = self
-            .send_immediate_gated(actor, id, input, Some(&gate))
-            .await;
-        self.settle_dispatch(&gate, &result).await;
-        result
+        tokio::spawn(async move {
+            let _order = order;
+            manager.send_immediate_gated(&actor, &id, input).await
+        })
+        .await
+        .context("Agent send operation terminated")?
     }
 
     async fn retain_prompt_uploads(&self, id: &str, prompt: &Value) -> Result<()> {
@@ -232,13 +235,7 @@ impl AgentManager {
         app.files.retain_uploads(id, uploads).await
     }
 
-    async fn send_immediate_gated(
-        &self,
-        actor: &Value,
-        id: &str,
-        input: Value,
-        gate: Option<&DispatchGate>,
-    ) -> Result<Value> {
+    async fn send_immediate_gated(&self, actor: &Value, id: &str, input: Value) -> Result<Value> {
         self.authorize(actor, id).await?;
         let _resident = self.keep_runtime(id).await;
         let prompt = build_prompt(&input)?;
@@ -260,20 +257,16 @@ impl AgentManager {
         } else {
             None
         };
-        let prepared = input["preparedAgentMessage"] == true
-            && actor["kind"] == "system"
-            && actor["source"] == "agent-message-delivery";
-        let operator = matches!(text(actor, "kind"), Some("owner" | "hub")) && source.is_none();
+        let operator = matches!(text(actor, "kind"), Some("owner" | "hub"))
+            && input.get("source").is_none()
+            && text(&input, "sourceAgentId").is_none();
         let message_id = text(&input, "messageId")
             .or_else(|| text(&input, "clientMessageId"))
             .map(str::to_owned);
         let request = receipt_request(&input, &prompt, source.as_ref());
         let mut run_input = input;
-        let (prompt, client_id) = if prepared {
-            (prompt, message_id.clone())
-        } else {
-            notifications::prepare_agent_message(prompt, source.as_ref(), message_id.as_deref())?
-        };
+        let (prompt, client_id) =
+            notifications::prepare_agent_message(prompt, source.as_ref(), message_id.as_deref())?;
         run_input["prompt"] = prompt;
         if let Some(client_id) = client_id {
             run_input["clientMessageId"] = json!(client_id);
@@ -282,15 +275,9 @@ impl AgentManager {
             .agent_snapshot(id)
             .await?
             .ok_or_else(|| anyhow!("Agent '{id}' not found"))?;
-        if gate.is_some() {
-            let cell = self.prepare_send(id, &run_input).await?;
-            return self
-                .dispatch_prompt_gated(id, &cell, &run_input, operator, gate)
-                .await;
-        }
         if let Some(message_id) = message_id
             .as_deref()
-            .filter(|_| !prepared && snapshot["internal"] != true)
+            .filter(|_| snapshot["internal"] != true)
         {
             let receipts = self.receipts()?;
             let owner = loop {
@@ -330,7 +317,11 @@ impl AgentManager {
     }
     /// Persist one attempt's outcome for every receipt it carried. A provider
     /// acknowledgement that arrives later is followed by a detached owner.
-    async fn settle_dispatch(&self, gate: &DispatchGate, result: &Result<Value>) -> Option<Value> {
+    pub(super) async fn settle_dispatch(
+        &self,
+        gate: &DispatchGate,
+        result: &Result<Value>,
+    ) -> Option<Value> {
         let receipts = match self.receipts() {
             Ok(receipts) => receipts.clone(),
             Err(error) => {
@@ -393,7 +384,7 @@ impl AgentManager {
         }
         first
     }
-    async fn prepare_send(&self, id: &str, input: &Value) -> Result<Arc<AgentCell>> {
+    pub(super) async fn prepare_send(&self, id: &str, input: &Value) -> Result<Arc<AgentCell>> {
         let snapshot = self
             .agent_snapshot(id)
             .await?
@@ -429,10 +420,26 @@ impl AgentManager {
         gate: Option<&DispatchGate>,
     ) -> Result<Value> {
         let mutation = cell.mutation.lock().await;
+        let mut children = None;
         let result = self
-            .dispatch_prompt_unlocked_gated(id, cell, input, operator, gate)
+            .dispatch_prompt_unlocked_gated(
+                id,
+                cell,
+                input,
+                operator.then_some(&mut children),
+                gate,
+            )
             .await;
         drop(mutation);
+        if let Some(children) = children {
+            let stopped = children.stop(self).await;
+            if let Err(error) = stopped {
+                if result.is_ok() {
+                    return Err(error);
+                }
+                tracing::error!(agent_id=id, %error, "Stopping delegated work failed");
+            }
+        }
         if result.as_ref().is_err_and(|error| {
             error
                 .downcast_ref::<crate::plugins::StaleProviderSessionError>()
@@ -440,10 +447,22 @@ impl AgentManager {
         }) {
             self.reload(id, json!({}), false).await?;
             let replacement = self.cell(id).await?;
-            let _mutation = replacement.mutation.lock().await;
-            return self
-                .dispatch_prompt_unlocked_gated(id, &replacement, input, operator, gate)
+            let mutation = replacement.mutation.lock().await;
+            let mut children = None;
+            let result = self
+                .dispatch_prompt_unlocked_gated(
+                    id,
+                    &replacement,
+                    input,
+                    operator.then_some(&mut children),
+                    gate,
+                )
                 .await;
+            drop(mutation);
+            if let Some(children) = children {
+                children.stop(self).await?;
+            }
+            return result;
         }
         result
     }
@@ -453,17 +472,18 @@ impl AgentManager {
         cell: &Arc<AgentCell>,
         input: &Value,
     ) -> Result<Value> {
-        self.dispatch_prompt_unlocked_gated(id, cell, input, false, None)
+        self.dispatch_prompt_unlocked_gated(id, cell, input, None, None)
             .await
     }
-    async fn dispatch_prompt_unlocked_gated(
+    pub(super) async fn dispatch_prompt_unlocked_gated(
         &self,
         id: &str,
         cell: &Arc<AgentCell>,
         input: &Value,
-        operator: bool,
+        user_action: Option<&mut Option<Descendants>>,
         gate: Option<&DispatchGate>,
     ) -> Result<Value> {
+        let operator = user_action.is_some();
         let work = self.update_admission.enter()?;
         let session = cell
             .data
@@ -493,14 +513,27 @@ impl AgentManager {
             }
         }
         let mut options = input.get("runOptions").cloned().unwrap_or(json!({}));
+        object(&mut options).remove("userInterjection");
         for key in ["clientMessageId", "outputSchema", "spokenInput"] {
             if let Some(value) = input.get(key) {
                 options[key] = value.clone();
             }
         }
         let client_id = text(&options, "clientMessageId").map(str::to_owned);
+        self.drain_events(cell).await?;
         let before = cell.data.lock().await.snapshot.clone();
         validate_send_identity(&before, input)?;
+        if let Some(owner) = text(input, "delegatingAgentId")
+            && (before["labels"]["paseo.parent-agent-id"] != owner
+                || !self
+                    .notifications
+                    .owns_delegation(owner, required(input, "delegationId")?)
+                    .await)
+        {
+            return Err(PromptDeliveryError::not_delivered(
+                "Delegated work was interrupted",
+            ));
+        }
         if input["requireIdle"] == true && is_busy(&before) {
             bail!("Agent {id} already has an active run");
         }
@@ -555,12 +588,22 @@ impl AgentManager {
             }
             return Ok(json!({"disposition":"out_of_band"}));
         }
+        let direct_input =
+            operator && input["toolMessage"] != true && input.get("expectedPersistence").is_none();
+        let interjection =
+            direct_input && (is_busy(&before) || input["activeTurnBehavior"] == "interrupt");
+        if interjection && let Some(children) = user_action {
+            *children = Some(Descendants::capture(self, id).await?);
+        }
         if is_busy(&before) && input["activeTurnBehavior"] == "steer" {
             let expected = text(&before, "activeTurnId").map(str::to_owned);
             let mut steer_options = options.clone();
             steer_options["expectedTurnId"] = json!(expected);
+            if interjection {
+                steer_options["userInterjection"] = json!(true);
+            }
             steer_options["clearPendingPermissions"] =
-                json!(input["clearPendingPermissions"] == true);
+                json!(interjection || input["clearPendingPermissions"] == true);
             self.begin_event_stage(cell).await?;
             if let Some(gate) = gate {
                 gate.invoke();
@@ -577,6 +620,7 @@ impl AgentManager {
             }
             let steered = steered?;
             if steered["status"] == "accepted" || steered["status"] == "steered" {
+                cell.data.lock().await.work.accepted(input, direct_input);
                 if let Some(gate) = gate {
                     gate.correlate(json!({"turnId":expected,"delivery":"steer"}));
                 }
@@ -621,7 +665,15 @@ impl AgentManager {
                 ));
             }
         }
-        let busy = { is_busy(&cell.data.lock().await.snapshot) };
+        let busy = {
+            let data = cell.data.lock().await;
+            if is_busy(&data.snapshot) && data.snapshot["activeTurnId"] != before["activeTurnId"] {
+                return Err(PromptDeliveryError::not_delivered(
+                    "Active turn changed before interruption",
+                ));
+            }
+            is_busy(&data.snapshot)
+        };
         if busy {
             // replaceAgentRun: the replacing prompt holds the agent busy while the
             // interrupted turn settles, so clients never observe an idle frame.
@@ -632,17 +684,40 @@ impl AgentManager {
                     Ok(())
                 })
                 .await?;
-                self.interrupt_cell(id, cell).await
+                self.interrupt_work(id, cell, interjection).await
             }
             .await;
-            if replaced.is_err() {
-                cell.data.lock().await.pending_replacement = false;
+            if let Err(error) = replaced {
+                let settled = {
+                    let mut data = cell.data.lock().await;
+                    let settled = run_settled(&data) && is_busy(&data.snapshot);
+                    data.pending_replacement = false;
+                    settled
+                };
+                if settled {
+                    self.update_snapshot(cell, |snapshot| {
+                        if snapshot["activeTurnId"].is_null() {
+                            snapshot["lifecycle"] = json!("idle");
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+                return Err(error);
             }
-            replaced?;
+        } else if interjection {
+            self.interrupt_work(id, cell, true).await?;
         }
         if let Err(error) = self.begin_event_stage(cell).await {
             cell.data.lock().await.pending_replacement = false;
             return Err(error);
+        }
+        if cell.data.lock().await.snapshot["activeTurnId"].is_string() {
+            cell.data.lock().await.pending_replacement = false;
+            self.release_event_stage(cell).await?;
+            return Err(PromptDeliveryError::not_delivered(
+                "Active turn changed before the replacement could start",
+            ));
         }
         let pending_id = uuid::Uuid::new_v4().to_string();
         let preparing = self
@@ -670,6 +745,7 @@ impl AgentManager {
         cell.data.lock().await.pending_replacement = false;
         match accepted {
             Ok(accepted) => {
+                cell.data.lock().await.work.accepted(input, direct_input);
                 if let (Some(gate), Some(turn_id)) = (gate, accepted["turnId"].as_str()) {
                     gate.correlate(json!({"turnId":turn_id,"delivery":"start"}));
                     if let Some(acknowledgement) = session.native_acknowledgement(turn_id) {
@@ -1015,35 +1091,45 @@ impl AgentManager {
     }
 
     async fn interrupt_cell(&self, id: &str, cell: &Arc<AgentCell>) -> Result<Value> {
-        let snapshot = cell.data.lock().await.snapshot.clone();
-        if !is_busy(&snapshot) {
+        self.interrupt_work(id, cell, false).await
+    }
+
+    async fn interrupt_work(
+        &self,
+        id: &str,
+        cell: &Arc<AgentCell>,
+        user_work: bool,
+    ) -> Result<Value> {
+        let (snapshot, session, foreground) = {
+            let data = cell.data.lock().await;
+            (
+                data.snapshot.clone(),
+                data.session.clone(),
+                !run_settled(&data),
+            )
+        };
+        if !foreground && !user_work {
             return Ok(json!({"status":"not_running"}));
         }
-        let session = cell
-            .data
-            .lock()
+        let session = session.context("Agent has no session")?;
+        let interrupt = if user_work {
+            session.interrupt_user_work(foreground)
+        } else {
+            session.interrupt()
+        };
+        let timeout = Duration::from_secs(if user_work { 12 } else { 2 });
+        let interruption = tokio::time::timeout(timeout, interrupt)
             .await
-            .session
-            .clone()
-            .ok_or_else(|| anyhow!("Agent has no session"))?;
-        let mut events = self.subscribe_events();
-        let interruption =
-            match tokio::time::timeout(Duration::from_secs(2), session.interrupt()).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!("Provider interruption timed out")),
-            };
+            .unwrap_or_else(|_| Err(anyhow!("Provider interruption timed out")));
         self.drain_events(cell).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut settled = false;
-        loop {
-            if run_settled(&*cell.data.lock().await) {
-                settled = true;
-                break;
-            }
-            tokio::select! {_=tokio::time::sleep_until(deadline)=>break,event=events.recv()=>match event{Ok(_)|Err(broadcast::error::RecvError::Lagged(_))=>{},Err(_)=>break}}
-        }
+        let settled = {
+            let data = cell.data.lock().await;
+            run_settled(&data)
+                || data.snapshot["activeTurnId"] != snapshot["activeTurnId"]
+                || data.snapshot["activeForegroundTurnId"] != snapshot["activeForegroundTurnId"]
+        };
         if let Err(error) = interruption {
-            if settled {
+            if settled && !user_work {
                 return Ok(json!({"status":"settled"}));
             }
             let message = format!(
@@ -1051,12 +1137,18 @@ impl AgentManager {
             );
             return Err(error.context(message));
         }
+        if !foreground {
+            return Ok(json!({"status":"not_running"}));
+        }
         if !settled {
             self.apply_event(id,cell,json!({"type":"turn_canceled","provider":snapshot["provider"],"reason":"interrupted","turnId":snapshot["activeTurnId"]}),false).await?;
         }
         // cancelAgentRunNow: requests still pending after an acknowledged cancel are denied.
         let (provider, pending) = {
             let data = cell.data.lock().await;
+            if data.snapshot["activeTurnId"].is_string() {
+                bail!("Active turn changed during interruption of {id}");
+            }
             (
                 data.snapshot["provider"].clone(),
                 data.snapshot["pendingPermissions"]
@@ -1080,7 +1172,9 @@ impl AgentManager {
         cancel: CancellationToken,
     ) -> Result<Value> {
         let (snapshot, permission) = self.wait_for_state(actor, id, options, cancel).await?;
-        Ok(json!({"status":snapshot["status"],"permission":permission,"lastMessage":self.last_assistant_message(id).await?}))
+        Ok(
+            json!({"status":snapshot["status"],"permission":permission,"lastMessage":self.last_assistant_message(id).await?}),
+        )
     }
     pub(super) async fn wait_for_state(
         &self,
@@ -1122,7 +1216,9 @@ impl AgentManager {
                 .and_then(|v| v.first())
                 .cloned()
                 .unwrap_or(Value::Null);
-            if (!start_only && (!is_busy(&snapshot) || !permission.is_null()))
+            if (!start_only
+                && (!is_busy(&snapshot)
+                    || (options["phase"] != "workflow-finish" && !permission.is_null())))
                 || (start_only
                     && (snapshot["activeTurn"].is_object() || snapshot["status"] == "error"))
             {
@@ -1133,10 +1229,31 @@ impl AgentManager {
         }
     }
     pub async fn schedule_run(&self, id: &str, prompt: Value) -> Result<Value> {
+        self.scheduled_turn(id, prompt, None).await
+    }
+
+    pub(crate) async fn workflow_turn(
+        &self,
+        id: &str,
+        prompt: Value,
+        stop: &CancellationToken,
+    ) -> Result<Value> {
+        self.scheduled_turn(id, prompt, Some(stop)).await
+    }
+
+    async fn scheduled_turn(
+        &self,
+        id: &str,
+        prompt: Value,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Value> {
         let _resident = self.keep_runtime(id).await;
         let actor = json!({"kind":"system","source":"schedule"});
         self.retain_prompt_uploads(id, &prompt).await?;
         let cell = self.prepare_send(id, &json!({"prompt":prompt})).await?;
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(json!({"canceled":true}));
+        }
         self.dispatch_prompt_gated(
             id,
             &cell,
@@ -1145,13 +1262,30 @@ impl AgentManager {
             None,
         )
         .await?;
-        let mut result = self
-            .wait(&actor, id, json!({}), self.app()?.cancel.child_token())
-            .await?;
-        result["finalText"] = result["lastMessage"].clone();
-        result["timeline"] = json!(self.timeline_items(id).await?);
-        result["canceled"] =
-            json!(cell.data.lock().await.snapshot["lastTurnOutcome"] == "turn_canceled");
+        let cancel = self.app()?.cancel.child_token();
+        let mut result = if let Some(stop) = stop {
+            tokio::select! {
+                biased;
+                result = self.wait(&actor, id, json!({"phase":"workflow-finish"}), cancel) => result?,
+                _ = stop.cancelled() => {
+                    // Delivery settled before cancellation could run; stopping an
+                    // initializing agent must never leave a later prompt dispatch.
+                    self.control(&actor, id, "cancel", json!({})).await?;
+                    self.wait(&actor, id, json!({"phase":"workflow-finish"}), self.app()?.cancel.child_token()).await?
+                }
+            }
+        } else {
+            self.wait(&actor, id, json!({}), cancel).await?
+        };
+        if stop.is_none() {
+            result["finalText"] = result["lastMessage"].clone();
+            result["timeline"] = json!(self.timeline_items(id).await?);
+        }
+        let outcome = &cell.data.lock().await.snapshot["lastTurnOutcome"];
+        result["canceled"] = json!(outcome == "turn_canceled");
+        if stop.is_some() {
+            result["lastTurnOutcome"] = outcome.clone();
+        }
         Ok(result)
     }
     pub async fn pending_permissions(&self) -> Result<Vec<Value>> {
@@ -1279,6 +1413,9 @@ impl AgentManager {
             return Ok(json!({"deleted":false}));
         }
         self.authorize(actor, id).await?;
+        if matches!(action, "cancel" | "interrupt") {
+            return self.stop_user_work(id, &input).await;
+        }
         if matches!(action, "reload" | "refresh" | "resume") {
             if let Ok(cell) = self.cell(id).await {
                 self.interrupt_cell(id, &cell).await?;
@@ -1295,9 +1432,7 @@ impl AgentManager {
                 )
                 .await?
             };
-            return Ok(
-                json!({"snapshot":snapshot,"timelineSize":self.timeline_size(id).await?}),
-            );
+            return Ok(json!({"snapshot":snapshot,"timelineSize":self.timeline_size(id).await?}));
         }
         if action == "archive" {
             return Box::pin(self.archive(actor, id)).await;
@@ -1381,7 +1516,8 @@ impl AgentManager {
                 .and_then(Value::as_object)
                 .filter(|labels| !labels.is_empty())
                 .cloned();
-            if action == "update" && title.is_none() && labels.is_none() {
+            let reviewed = text(&input, "acknowledgeBackgroundJob").filter(|_| action == "update");
+            if action == "update" && title.is_none() && labels.is_none() && reviewed.is_none() {
                 bail!(NOTHING_TO_UPDATE);
             }
             let live = self.cell(id).await.ok();
@@ -1432,8 +1568,15 @@ impl AgentManager {
             }
             // Live attention changes keep the activity stamp; stored-record writes
             // (workspace clear, markAgentUnread on a stored agent) stamp it.
-            let touch = !matches!(action, "clear_attention" | "mark_unread") || stored.is_some();
+            let touch = if reviewed.is_some() {
+                title.is_some() || labels.is_some()
+            } else {
+                !matches!(action, "clear_attention" | "mark_unread") || stored.is_some()
+            };
             let update = |snapshot: &mut Value| -> Result<()> {
+                if let Some(job) = reviewed {
+                    super::job_history::acknowledge(snapshot, job)?;
+                }
                 if matches!(action, "update" | "set_labels") {
                     if let Some(title) = &title {
                         snapshot["title"] = json!(title);
@@ -1506,7 +1649,6 @@ impl AgentManager {
             .clone()
             .ok_or_else(|| anyhow!("Agent has no session"))?;
         match action {
-            "cancel" | "interrupt" => self.interrupt_cell(id, &cell).await,
             "pending_permissions" => {
                 Ok(cell.data.lock().await.snapshot["pendingPermissions"].clone())
             }
@@ -1859,6 +2001,9 @@ fn receipt_request(input: &Value, prompt: &Value, source: Option<&Value>) -> Val
         if let Some(server) = source.get("serverId") {
             request["sourceAgentServerId"] = server.clone();
         }
+        if let Some(delegation) = input.get("delegationId") {
+            request["delegationId"] = delegation.clone();
+        }
     }
     if let Some(mode) = input.get("sessionMode") {
         request["sessionMode"] = mode.clone();
@@ -1891,6 +2036,253 @@ fn validate_send_identity(snapshot: &Value, input: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn managed_cell(app: &Arc<AppState>, id: &str, parent: Option<&str>) -> Arc<AgentCell> {
+        let cell = runtime::tests::staged_cell(app, id).await;
+        app.agents.release_event_stage(&cell).await.unwrap();
+        if let Some(parent) = parent {
+            cell.data.lock().await.snapshot["labels"] = json!({"paseo.parent-agent-id":parent});
+        }
+        cell
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_steer_keeps_foreground_but_stops_only_owned_descendants()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let parent = managed_cell(&app, "parent", None).await;
+        let prompt = json!({"prompt":"withhold synthetic user message until interrupted"});
+        let started = manager.send(&owner, "parent", prompt).await?;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        let grandchild = managed_cell(&app, "grandchild", Some("child")).await;
+        let foreign = managed_cell(&app, "foreign", Some("parent")).await;
+        foreign.data.lock().await.snapshot["labels"]["paseo.parent-server-id"] =
+            json!("another-host");
+        let detached = managed_cell(&app, "detached", None).await;
+        let notice = manager
+            .send_immediate(
+                &json!({"kind":"system"}),
+                "parent",
+                json!({"prompt":"another task finished","activeTurnBehavior":"steer",
+                "source":{"kind":"agent-notification","agentId":"other","event":"finished"}}),
+            )
+            .await?;
+        assert_eq!(notice["disposition"], "steered");
+        assert_eq!(
+            child.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        let steered = manager
+            .send(
+                &owner,
+                "parent",
+                json!({
+                    "prompt":"use my new instructions","activeTurnBehavior":"steer"
+                }),
+            )
+            .await?;
+        assert_eq!(steered["disposition"], "steered");
+        assert_eq!(
+            parent.data.lock().await.snapshot["activeTurnId"],
+            started["turnId"]
+        );
+        for cell in [&child, &grandchild] {
+            assert_eq!(
+                cell.data.lock().await.snapshot["lastTurnOutcome"],
+                "turn_canceled"
+            );
+        }
+        for cell in [&detached, &foreign] {
+            assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], "live-turn");
+        }
+        let replacement_child = managed_cell(&app, "replacement-child", Some("parent")).await;
+        let replaced = manager.send(&owner, "parent", json!({
+            "prompt":"withhold synthetic user message until interrupted","activeTurnBehavior":"interrupt"
+        })).await?;
+        assert_ne!(replaced["turnId"], started["turnId"]);
+        assert_eq!(
+            replacement_child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        parent
+            .sink
+            .emit(json!({"type":"permission_requested","provider":"mock",
+            "turnId":started["turnId"],"request":{"id":"late"}}))
+            .await?;
+        parent
+            .sink
+            .emit(
+                json!({"type":"timeline","provider":"mock","turnId":started["turnId"],
+            "item":{"type":"assistant_message","text":"late output"}}),
+            )
+            .await?;
+        parent
+            .sink
+            .emit(json!({"type":"turn_completed","provider":"mock","turnId":started["turnId"]}))
+            .await?;
+        manager.drain_events(&parent).await?;
+        let snapshot = parent.data.lock().await.snapshot.clone();
+        assert_eq!(snapshot["activeTurnId"], replaced["turnId"]);
+        assert_eq!(snapshot["pendingPermissions"], json!([]));
+        assert!(
+            !parent
+                .timeline
+                .lock()
+                .unwrap()
+                .rows()
+                .iter()
+                .any(|row| row["item"]["text"] == "late output")
+        );
+        manager
+            .control(&owner, "parent", "cancel", json!({}))
+            .await?;
+        for cell in [
+            parent,
+            child,
+            grandchild,
+            foreign,
+            detached,
+            replacement_child,
+        ] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_idle_stop_withdraws_queued_finish_not_other_messages()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .await?;
+        app.transport.prepare().await?;
+        let manager = &app.agents;
+        let parent = managed_cell(&app, "parent", None).await;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        manager
+            .apply_event(
+                "parent",
+                &parent,
+                json!({
+                    "type":"turn_completed","turnId":"live-turn","provider":"mock"
+                }),
+                false,
+            )
+            .await?;
+        let registration = manager
+            .register_finish_subscription(
+                json!({
+                    "callerAgentId":"parent", "childAgentId":"child", "requireParentOwnership":true
+                }),
+                true,
+            )
+            .await?;
+        let queue = &manager.message_delivery;
+        let late = queue
+            .enqueue(json!({
+                "recipientId":"parent","prompt":"stale child result",
+                "source":{"kind":"agent-notification","agentId":"child","event":"finished"}
+            }))
+            .await?;
+        manager
+            .control(&json!({"kind":"owner"}), "parent", "cancel", json!({}))
+            .await?;
+        registration.accept().await?;
+        assert!(!manager.notifications.watches_local_child("child").await);
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        assert_eq!(parent.data.lock().await.snapshot["lifecycle"], "idle");
+        let unrelated = queue
+            .enqueue(json!({
+                "recipientId":"parent","prompt":"withhold synthetic user message until interrupted",
+                "source":{"kind":"agent-message","agentId":"other"}
+            }))
+            .await?;
+        queue.shutdown().await?;
+        assert!(late.dispatched(CancellationToken::new()).await.is_err());
+        unrelated.dispatched(CancellationToken::new()).await?;
+        assert_eq!(parent.data.lock().await.snapshot["lifecycle"], "running");
+        assert!(
+            !parent
+                .timeline
+                .lock()
+                .unwrap()
+                .rows()
+                .iter()
+                .any(|row| { row["item"]["agentMessage"]["sender"]["id"] == "child" })
+        );
+        manager.notifications.shutdown().await?;
+        for cell in [parent, child] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_does_not_cancel_replaced_or_detached_children() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        let detached = managed_cell(&app, "detached", Some("parent")).await;
+        let captured = Descendants::capture(manager, "parent").await?;
+        manager
+            .apply_event(
+                "child",
+                &child,
+                json!({
+                    "type":"turn_completed","turnId":"live-turn","provider":"mock"
+                }),
+                false,
+            )
+            .await?;
+        manager
+            .apply_event(
+                "child",
+                &child,
+                json!({
+                    "type":"turn_started","turnId":"later-turn","provider":"mock"
+                }),
+                false,
+            )
+            .await?;
+        detached.data.lock().await.snapshot["labels"] = json!({});
+        captured.stop(manager).await?;
+        assert_eq!(
+            child.data.lock().await.snapshot["activeTurnId"],
+            "later-turn"
+        );
+        assert_eq!(
+            detached.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        for cell in [child, detached] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
 
     async fn finish_wire_request(
         manager: &AgentManager,
@@ -2070,13 +2462,23 @@ mod tests {
             .await;
         for (id, cwd, labels) in [
             ("parent", "/parent", json!({})),
-            ("healthy", "/healthy", json!({"paseo.parent-agent-id":"parent"})),
-            ("blocked", "/blocked", json!({"paseo.parent-agent-id":"parent"})),
+            (
+                "healthy",
+                "/healthy",
+                json!({"paseo.parent-agent-id":"parent"}),
+            ),
+            (
+                "blocked",
+                "/blocked",
+                json!({"paseo.parent-agent-id":"parent"}),
+            ),
         ] {
-            store.upsert(json!({
-                "id":id,"provider":"mock","cwd":cwd,"lastStatus":"closed","labels":labels,
-                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
-            })).await?;
+            store
+                .upsert(json!({
+                    "id":id,"provider":"mock","cwd":cwd,"lastStatus":"closed","labels":labels,
+                    "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+                }))
+                .await?;
         }
         let path = app.home.join("agents/blocked/blocked.json");
         tokio::fs::rename(&path, path.with_extension("backup")).await?;

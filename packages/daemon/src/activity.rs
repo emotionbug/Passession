@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 mod presentation;
 pub use presentation::tool_display;
 
+mod handoff;
 pub(crate) mod model;
 
 pub(crate) fn utf16_prefix(text: &str, limit: usize) -> String {
@@ -242,6 +243,15 @@ pub fn build_fork_context(input: &Value) -> Result<Value> {
     } else {
         rows.iter().collect()
     };
+    if input["structuredHandoff"] == true {
+        return Ok(json!({
+            "attachment": null,
+            "handoff": handoff::sections(selected.iter().map(|row| &row["item"])),
+            "itemCount": selected.len(),
+            "boundaryCursor": cursor,
+            "boundaryMessageId": message_id,
+        }));
+    }
     let entries = curate_projected(
         selected.iter().map(|r| &r["item"]),
         &json!({"labelAssistantMessages":true,"includeKinds":["user_message","assistant_message","tool_call"],"includeExternalToolInput":false}),

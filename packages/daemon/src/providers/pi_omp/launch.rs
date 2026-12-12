@@ -45,6 +45,7 @@ fn provider_env(
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",
         CATALOG_COMMAND_ENV,
+        crate::agent::teams::PROJECT_CONTEXT,
     ] {
         env.remove(key);
     }
@@ -209,7 +210,18 @@ pub(super) fn command(
         }
     }
     if omp {
-        let prompt = system_prompt(config);
+        let mut prompt = system_prompt(config);
+        if let (Some(project), Some(assets)) = (
+            context.env.get(crate::agent::teams::PROJECT_CONTEXT),
+            assets,
+        ) && let Some(instructions) = crate::agent::teams::prepare_omp(
+            spec, &context.home, project, assets.directory.path(), &mut argv,
+        )? {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&instructions);
+        }
         if !prompt.is_empty() {
             argv.extend(["--append-system-prompt".into(), prompt]);
         }

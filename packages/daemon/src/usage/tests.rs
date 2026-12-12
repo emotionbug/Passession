@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn measured_usage_does_not_bill_inherited_fork_records_twice_or_leak_other_sessions() {
+    let snapshot = |agent: &str, tokens: u64, forked: bool| json!({
+        "agentId":agent, "nativeUsageSession":agent, "cwd":"/work",
+        "usageAnalytics":{"models":[{"model":"omp/model", "tokens":tokens}],
+            "totalTokens":tokens,"forked":forked}
+    });
+    let context = UsageContext {
+        env: BTreeMap::new(), user_home: None, provider_specs: Vec::new(),
+        enabled_provider_ids: HashSet::new(), muse_providers: Vec::new(), plugins: None,
+        sessions: vec![snapshot("first", 23, false), snapshot("fork", 28, true),
+            snapshot("second", 42, false)],
+    };
+    let all = measured_usage(&context, None).unwrap();
+    assert_eq!(all["projects"], json!([{"label":"/work","tokens":65}]));
+    assert_eq!(all["models"], json!([{"label":"omp/model","tokens":65}]));
+    assert_eq!(all["partial"], true);
+    let scoped = measured_usage(&context, Some("fork")).unwrap();
+    assert_eq!(scoped["sessions"], json!([{"label":"fork","tokens":28}]));
+    assert_eq!(scoped["models"], json!([{"label":"omp/model","tokens":28}]));
+}
+
+#[test]
 fn malformed_plugin_accounts_preserve_healthy_accounts_and_mark_discovery_partial() {
     let discovered = plugin_discovered_accounts(json!([
         {"key":"first","input":{"locator":"first"}},

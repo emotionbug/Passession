@@ -283,7 +283,7 @@ paseo logs <id> --tail 10        # Last 10 entries
 paseo logs <id> --filter tools   # Only tool calls
 ```
 
-## Stopping an individual Claude task
+## Stopping one background job
 
 Use the full session ID and the current task token:
 
@@ -292,7 +292,7 @@ paseo tasks <session-id>
 paseo stop-task <session-id> <task-token>
 ```
 
-The list shows tasks the current Claude process offers to stop, including background shells. A token is valid only for that task run in that session. Stopping one task does not interrupt the session; Claude's normal task updates report when it settles.
+The list shows running jobs that OMP 19.5+ or Claude Code offers to stop. A token is valid only for that run in that session. Stopping one job does not interrupt the conversation. A stop request is not proof of completion; check **Background jobs** in the app for the reported outcome.
 
 ## Waiting for agents
 

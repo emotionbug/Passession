@@ -247,10 +247,25 @@ impl AgentManager {
         let cell = self.timeline_cell(id).await?;
         let snapshot = cell.data.lock().await.snapshot.clone();
         let options = options.clone();
+        let native_omp = if options["structuredHandoff"] == true
+            && snapshot["archivedAt"].is_null()
+            && let Some(provider) = text(&snapshot, "provider")
+        {
+            self.app()?
+                .providers
+                .entry(provider)
+                .is_ok_and(|entry| entry.spec.family == "omp")
+        } else {
+            false
+        };
         cell.read_timeline(move |timeline| {
-            let mut input = json!({"agentTitle":snapshot["title"],"cwd":snapshot["cwd"],"boundaryMessageId":options["boundaryMessageId"],"cursorBoundary":options.get("boundaryCursor").filter(|v|!v.is_null()).map(|cursor|json!({"cursor":cursor,"timelineEpoch":timeline.epoch()}))});
+            let mut input = json!({"agentTitle":snapshot["title"],"cwd":snapshot["cwd"],"structuredHandoff":options["structuredHandoff"],"boundaryMessageId":options["boundaryMessageId"],"cursorBoundary":options.get("boundaryCursor").filter(|v|!v.is_null()).map(|cursor|json!({"cursor":cursor,"timelineEpoch":timeline.epoch()}))});
             input["rows"] = Value::Array(timeline.all_rows()?);
-            crate::activity::build_fork_context(&input)
+            let mut result = crate::activity::build_fork_context(&input)?;
+            if result["handoff"].is_object() {
+                result["handoff"]["nativeOmp"] = json!(native_omp);
+            }
+            Ok(result)
         })
         .await
     }

@@ -109,7 +109,10 @@ impl<'a> Mcp<'a> {
     fn owner(http: &'a reqwest::Client, app: &AppState) -> Self {
         Self {
             http,
-            url: format!("{}/mcp/agents", app.transport.local_http_endpoint().unwrap()),
+            url: format!(
+                "{}/mcp/agents",
+                app.transport.local_http_endpoint().unwrap()
+            ),
             authorization: None,
         }
     }
@@ -193,27 +196,64 @@ fn assert_schema(catalog: &Value, bound: bool) {
     for name in ["list_scripts", "start_script", "stop_script"] {
         assert!(definition(catalog, name).is_none(), "unexpected {name}");
     }
-    for owner_tool in ["list_providers", "list_profiles", "list_models", "inspect_provider",
-        "create_schedule", "list_schedules", "inspect_schedule", "update_schedule", "delete_schedule",
-        "run_schedule_once", "pause_schedule", "resume_schedule", "schedule_logs"] {
-        assert_eq!(definition(catalog, owner_tool).is_some(), !bound, "{owner_tool}");
+    for owner_tool in [
+        "list_providers",
+        "list_profiles",
+        "list_models",
+        "inspect_provider",
+        "create_schedule",
+        "list_schedules",
+        "inspect_schedule",
+        "update_schedule",
+        "delete_schedule",
+        "run_schedule_once",
+        "pause_schedule",
+        "resume_schedule",
+        "schedule_logs",
+    ] {
+        assert_eq!(
+            definition(catalog, owner_tool).is_some(),
+            !bound,
+            "{owner_tool}"
+        );
     }
     for bound_tool in ["list_remote_models", "create_heartbeat", "delete_heartbeat"] {
-        assert_eq!(definition(catalog, bound_tool).is_some(), bound, "{bound_tool}");
+        assert_eq!(
+            definition(catalog, bound_tool).is_some(),
+            bound,
+            "{bound_tool}"
+        );
     }
-    assert!(definition(catalog, "run_remote_command").unwrap()["inputSchema"]["required"]
-        .as_array().unwrap().contains(&json!("serverId")));
+    assert!(
+        definition(catalog, "run_remote_command").unwrap()["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("serverId"))
+    );
     for (owner, remote) in TOOL_NAMES {
-        let (present, absent) = if bound { (remote, owner) } else { (owner, remote) };
+        let (present, absent) = if bound {
+            (remote, owner)
+        } else {
+            (owner, remote)
+        };
         assert!(definition(catalog, absent).is_none(), "unexpected {absent}");
         let tool = definition(catalog, present).unwrap_or_else(|| panic!("missing {present}"));
         let schema = &tool["inputSchema"];
-        assert_eq!(schema["properties"]["serverId"]["type"], "string", "{present}");
-        let required = schema["required"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        assert_eq!(
+            schema["properties"]["serverId"]["type"], "string",
+            "{present}"
+        );
+        let required = schema["required"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         assert_eq!(required.contains(&json!("serverId")), bound, "{present}");
         if owner == "create_agent" {
             for field in ["cwd", "provider", "title", "initialPrompt"] {
-                assert!(required.contains(&json!(field)), "{present} must require {field}");
+                assert!(
+                    required.contains(&json!(field)),
+                    "{present} must require {field}"
+                );
             }
         }
     }
@@ -231,10 +271,16 @@ fn tool_error(result: &Value) -> &str {
 #[tokio::test]
 #[ignore = "run by registered_peer_mcp_preserves_owner_tools_and_routes_bound_tools"]
 async fn peer_fixture() -> Result<()> {
-    ensure!(std::env::var(FIXTURE_ENV).as_deref() == Ok("1"), "Run the peer fixture through its parent test");
+    ensure!(
+        std::env::var(FIXTURE_ENV).as_deref() == Ok("1"),
+        "Run the peer fixture through its parent test"
+    );
     let origin = start_daemon("origin").await?;
     let peer = start_daemon("destination").await?;
-    let http = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build()?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(DEADLINE)
+        .build()?;
     let owner = Mcp::owner(&http, &origin);
     let peer_owner = Mcp::owner(&http, &peer);
     let origin_identity = origin.transport.identity();
@@ -270,8 +316,14 @@ async fn peer_fixture() -> Result<()> {
                 .into(),
         ),
     };
-    let native = launch.tool_executor.as_ref().context("Missing bound native executor")?;
-    assert_schema(&owner.request("tools/list", json!({})).await?["tools"], false);
+    let native = launch
+        .tool_executor
+        .as_ref()
+        .context("Missing bound native executor")?;
+    assert_schema(
+        &owner.request("tools/list", json!({})).await?["tools"],
+        false,
+    );
     let advertised = bound.request("tools/list", json!({})).await?;
     assert_schema(&advertised["tools"], true);
     assert_eq!(launch.tool_catalog, advertised["tools"]);
@@ -279,16 +331,45 @@ async fn peer_fixture() -> Result<()> {
     assert!(tool_error(&bound.call("list_hosts", json!({})).await?).contains("not found"));
     for surface in [&bound, &owner] {
         for name in ["list_scripts", "start_script", "stop_script"] {
-            assert!(tool_error(&surface.call(name, json!({"agentId":parent_id,"scriptName":"dev"})).await?).contains("not found"));
+            assert!(
+                tool_error(
+                    &surface
+                        .call(name, json!({"agentId":parent_id,"scriptName":"dev"}))
+                        .await?
+                )
+                .contains("not found")
+            );
         }
     }
-    assert!(tool_error(&bound.call("create_heartbeat", json!({"serverId":local_id})).await?).contains("serverId"));
-    for name in ["create_schedule", "list_models", "terminal.peer.review.request", "terminal.peer.perform.request"] {
+    assert!(
+        tool_error(
+            &bound
+                .call("create_heartbeat", json!({"serverId":local_id}))
+                .await?
+        )
+        .contains("serverId")
+    );
+    for name in [
+        "create_schedule",
+        "list_models",
+        "terminal.peer.review.request",
+        "terminal.peer.perform.request",
+    ] {
         assert!(tool_error(&bound.call(name, json!({})).await?).contains("not found"));
     }
-    assert!(tool_error(&bound.call("run_remote_command", json!({"cwd":"/","command":"pwd"})).await?).contains("serverId"));
+    assert!(
+        tool_error(
+            &bound
+                .call("run_remote_command", json!({"cwd":"/","command":"pwd"}))
+                .await?
+        )
+        .contains("serverId")
+    );
 
-    let local_history = origin.agents.observe_timeline(parent_id, &json!({})).await?;
+    let local_history = origin
+        .agents
+        .observe_timeline(parent_id, &json!({}))
+        .await?;
     let arguments = [
         create_args(&origin, "Must not launch locally"),
         json!({"agentId":parent_id,"prompt":"must not be delivered"}),
@@ -311,11 +392,17 @@ async fn peer_fixture() -> Result<()> {
         .await
         .unwrap_err();
     assert_eq!(
-        native_self.downcast_ref::<NativeToolInputError>().unwrap().status,
+        native_self
+            .downcast_ref::<NativeToolInputError>()
+            .unwrap()
+            .status,
         400
     );
     assert_eq!(
-        origin.agents.observe_timeline(parent_id, &json!({})).await?,
+        origin
+            .agents
+            .observe_timeline(parent_id, &json!({}))
+            .await?,
         local_history
     );
     for args in [json!({}), json!({"serverId":local_id})] {
@@ -359,7 +446,10 @@ async fn peer_fixture() -> Result<()> {
     assert_eq!(directory["self"]["serverId"], local_id);
     assert_eq!(directory["self"]["os"], std::env::consts::OS);
     let destination = &directory["hosts"][0];
-    assert_eq!(destination["registrationId"], enrolled["host"]["registrationId"]);
+    assert_eq!(
+        destination["registrationId"],
+        enrolled["host"]["registrationId"]
+    );
     assert_eq!(destination["label"], "Fixture destination");
     assert_eq!(destination["os"], std::env::consts::OS);
     let server_id = destination["serverId"].as_str().unwrap();
@@ -368,21 +458,43 @@ async fn peer_fixture() -> Result<()> {
 
     let model_page = timeout(DEADLINE, async {
         loop {
-            let page = bound.success("list_remote_models",
-                json!({"serverId":server_id,"provider":"mock","query":"five-minute-stream"})).await?;
-            if page["loading"] != true { return Ok::<_, anyhow::Error>(page); }
+            let page = bound
+                .success(
+                    "list_remote_models",
+                    json!({"serverId":server_id,"provider":"mock","query":"five-minute-stream"}),
+                )
+                .await?;
+            if page["loading"] != true {
+                return Ok::<_, anyhow::Error>(page);
+            }
             sleep(Duration::from_millis(30)).await;
         }
-    }).await??;
+    })
+    .await??;
     assert_eq!(model_page["serverId"], server_id);
-    assert!(model_page["models"].as_array().unwrap().iter().any(|row| row["providerModel"] == MODEL), "{model_page}");
+    assert!(
+        model_page["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["providerModel"] == MODEL),
+        "{model_page}"
+    );
 
     // A direct unauthenticated connection cannot use the legacy review RPC.
-    let mut opts = ConnectOptions::new(DaemonTarget::Endpoint { host: peer.transport.listen_string().unwrap() });
+    let mut opts = ConnectOptions::new(DaemonTarget::Endpoint {
+        host: peer.transport.listen_string().unwrap(),
+    });
     opts.client_id = Some("terminal-fixture".into());
     opts.home = Some(peer.home.clone());
     let anonymous = DaemonClient::connect(opts.clone(), CancellationToken::new()).await?;
-    let denied = anonymous.request(json!({"type":"terminal.peer.review.request"}), "terminal.peer.review.response", DEADLINE).await;
+    let denied = anonymous
+        .request(
+            json!({"type":"terminal.peer.review.request"}),
+            "terminal.peer.review.response",
+            DEADLINE,
+        )
+        .await;
     assert!(denied.is_err() || denied.unwrap()["error"].is_string());
     anonymous.close().await;
     let cwd = json!(peer.user_home);
@@ -391,21 +503,46 @@ async fn peer_fixture() -> Result<()> {
     } else {
         "pwd\nprintf 'peer fixture' >&2\nexit 7"
     };
-    let ran = bound.success("run_remote_command",
-        json!({"serverId":server_id,"cwd":cwd,"command":cmd,"timeoutSeconds":5})).await?;
+    let ran = bound
+        .success(
+            "run_remote_command",
+            json!({"serverId":server_id,"cwd":cwd,"command":cmd,"timeoutSeconds":5}),
+        )
+        .await?;
     assert_eq!(ran["serverId"], server_id);
     assert_eq!(ran["exitCode"], 7, "{ran}");
     assert_eq!(ran["stderr"], "peer fixture");
-    assert_eq!(ran["stdout"].as_str().unwrap().trim(), cwd.as_str().unwrap());
+    assert_eq!(
+        ran["stdout"].as_str().unwrap().trim(),
+        cwd.as_str().unwrap()
+    );
     assert_eq!(ran["timedOut"], false);
-    let created = bound.success("create_terminal",
-        json!({"serverId":server_id,"cwd":cwd,"name":"peer fixture"})).await?;
-    let term = created["id"].as_str().with_context(|| format!("No peer terminal: {created}"))?;
+    let created = bound
+        .success(
+            "create_terminal",
+            json!({"serverId":server_id,"cwd":cwd,"name":"peer fixture"}),
+        )
+        .await?;
+    let term = created["id"]
+        .as_str()
+        .with_context(|| format!("No peer terminal: {created}"))?;
     assert!(origin.terminals.get(term).await.is_err());
-    let directory = bound.success("list_terminals", json!({"serverId":server_id,"cwd":cwd})).await?;
-    assert!(directory["terminals"].as_array().unwrap().iter().any(|row| row["id"] == term));
-    let sent = bound.success("send_terminal_keys",
-        json!({"serverId":server_id,"terminalId":term,"keys":"peer-input","literal":true})).await?;
+    let directory = bound
+        .success("list_terminals", json!({"serverId":server_id,"cwd":cwd}))
+        .await?;
+    assert!(
+        directory["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == term)
+    );
+    let sent = bound
+        .success(
+            "send_terminal_keys",
+            json!({"serverId":server_id,"terminalId":term,"keys":"peer-input","literal":true}),
+        )
+        .await?;
     assert_eq!(sent["success"], true, "{sent}");
     timeout(DEADLINE, async {
         loop {
@@ -414,23 +551,55 @@ async fn peer_fixture() -> Result<()> {
             sleep(Duration::from_millis(20)).await;
         }
     }).await.context("Input never appeared in peer terminal")??;
-    let killed = bound.success("kill_terminal", json!({"serverId":server_id,"terminalId":term})).await?;
+    let killed = bound
+        .success(
+            "kill_terminal",
+            json!({"serverId":server_id,"terminalId":term}),
+        )
+        .await?;
     assert_eq!(killed["success"], true, "{killed}");
-    assert_eq!(bound.call("capture_terminal", json!({"serverId":server_id,"terminalId":term})).await?["isError"], true);
-    opts.local_credential = crate::transport::read_daemon_credential(&peer.home.join("local-credential")).await?;
+    assert_eq!(
+        bound
+            .call(
+                "capture_terminal",
+                json!({"serverId":server_id,"terminalId":term})
+            )
+            .await?["isError"],
+        true
+    );
+    opts.local_credential =
+        crate::transport::read_daemon_credential(&peer.home.join("local-credential")).await?;
     let operator = DaemonClient::connect(opts, CancellationToken::new()).await?;
-    let listing = operator.request(json!({"type":"terminal.peer.review.request"}),
-        "terminal.peer.review.response", DEADLINE).await?;
+    let listing = operator
+        .request(
+            json!({"type":"terminal.peer.review.request"}),
+            "terminal.peer.review.response",
+            DEADLINE,
+        )
+        .await?;
     assert_eq!(listing["result"], json!({"pending":[]}));
     assert!(listing["error"].is_null());
-    let decision = operator.request(json!({"type":"terminal.peer.review.request",
-        "id":uuid::Uuid::new_v4(),"decision":"approve"}), "terminal.peer.review.response", DEADLINE).await;
-    assert_eq!(decision.unwrap_err().to_string(), "Remote terminal requests no longer wait for review");
+    let decision = operator
+        .request(
+            json!({"type":"terminal.peer.review.request",
+        "id":uuid::Uuid::new_v4(),"decision":"approve"}),
+            "terminal.peer.review.response",
+            DEADLINE,
+        )
+        .await;
+    assert_eq!(
+        decision.unwrap_err().to_string(),
+        "Remote terminal requests no longer wait for review"
+    );
     operator.close().await;
 
     let existing_target = json!({"serverId":server_id,"agentId":existing_id});
     for name in ["get_agent_status", "get_remote_agent_status"] {
-        let surface = if name == "get_agent_status" { &owner } else { &bound };
+        let surface = if name == "get_agent_status" {
+            &owner
+        } else {
+            &bound
+        };
         let status = surface.success(name, existing_target.clone()).await?;
         assert_eq!(status["serverId"], server_id);
         assert_eq!(status["agentId"], existing_id);
@@ -448,7 +617,9 @@ async fn peer_fixture() -> Result<()> {
     assert_eq!(receipt["structuredContent"]["deliveryStatus"], "queued");
     assert_eq!(receipt["structuredContent"]["success"], true);
     wait_idle(&peer, existing_id).await?;
-    let activity = bound.success("get_remote_agent_activity", existing_target).await?;
+    let activity = bound
+        .success("get_remote_agent_activity", existing_target)
+        .await?;
     assert_eq!(activity["serverId"], server_id);
     assert_eq!(activity["agentId"], existing_id);
     let entry = activity["entries"]
@@ -523,16 +694,21 @@ async fn peer_fixture() -> Result<()> {
         )
         .await?;
     assert!(
-        activity["entries"].as_array().unwrap().iter().any(|entry|
-            entry["type"] == "user_message" && entry["text"] == INITIAL_PROMPT
-        ),
+        activity["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["type"] == "user_message" && entry["text"] == INITIAL_PROMPT),
         "{activity}"
     );
 
     // Default finish reporting reaches the parent with the child's qualified address.
     timeout(DEADLINE, async {
         loop {
-            let page = origin.agents.observe_timeline(parent_id, &json!({})).await?;
+            let page = origin
+                .agents
+                .observe_timeline(parent_id, &json!({}))
+                .await?;
             if page["rows"].as_array().unwrap().iter().any(|row| {
                 let message = &row["item"]["agentMessage"];
                 message["event"] == "finished"
@@ -546,6 +722,38 @@ async fn peer_fixture() -> Result<()> {
     })
     .await
     .context("Origin parent did not receive the qualified child finish notification")??;
+
+    // Notification policy is independent of ownership. A delegated launch
+    // without a watch still belongs to Stop; a later operator turn does not.
+    let mut args = create_args(&peer, "Pending remote child");
+    args["serverId"] = json!(server_id);
+    args["notifyOnFinish"] = json!(false);
+    args["initialPrompt"] = json!("withhold synthetic user message until interrupted");
+    let pending = bound.success("create_remote_agent", args).await?;
+    let pending_id = pending["agentId"].as_str().unwrap();
+    let owner = json!({"kind":"owner"});
+    let replacement = peer
+        .agents
+        .send(
+            &owner,
+            child_id,
+            json!({
+                "prompt":"withhold synthetic user message until interrupted"
+            }),
+        )
+        .await?;
+    origin
+        .agents
+        .control(&owner, parent_id, "cancel", json!({}))
+        .await?;
+    assert_eq!(
+        peer.agents.agent_snapshot(pending_id).await?.unwrap()["lastTurnOutcome"],
+        "turn_canceled"
+    );
+    assert_eq!(
+        peer.agents.agent_snapshot(child_id).await?.unwrap()["activeTurnId"],
+        replacement["turnId"]
+    );
 
     stop_daemon(&origin).await?;
     stop_daemon(&peer).await

@@ -43,8 +43,6 @@ pub struct NotificationsState {
     pub watched: bool,
     /// The non-prompting status query is in flight.
     pub checking: bool,
-    pub test_sent: bool,
-    pub test_error: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub loaded: bool,
@@ -456,64 +454,26 @@ pub fn draw_notifications(ui: &mut Ui, s: &Settings) {
                 .control(switch("notifications.sound", play_sound, toggle)),
         );
     }
-    let send = (!busy && granted).then(|| {
-        handler(|s, env| {
-            s.notifications.busy = true;
-            s.notifications.test_sent = false;
-            s.notifications.test_error = None;
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let id = (millis & 0x7fff_ffff) as i32;
-            let token = env.bridge.notify(
-                id,
-                "Passession".into(),
-                t("settings.notifications.testHint"),
-            );
-            s.bridge_job(token, |s, _, result| {
-                s.notifications.busy = false;
-                match result {
-                    Ok(_) => s.notifications.test_sent = true,
-                    Err(error) => s.notifications.test_error = Some(error.text()),
-                }
-            });
-        })
+    let open_history = handler(|_, env| {
+        env.ctx.push(crate::common::UiEffect::RunCommand {
+            action: "notifications.history".into(),
+            args: Value::Null,
+        });
     });
-    let hint = if granted {
-        t("settings.notifications.testHint")
-    } else {
-        t("settings.notifications.permissionRequired")
-    };
-    let label = if busy {
-        t("settings.notifications.sending")
-    } else {
-        t("settings.notifications.send")
-    };
     ui.row(
-        row(t("settings.notifications.test"))
-            .hint(hint)
+        row(t("notificationCenter.title"))
+            .hint(t("notificationCenter.settingsHint"))
             .error(state.error.clone())
-            .control(button("notifications.send", label, send).ctl()),
+            .control(
+                button(
+                    "notifications.history",
+                    t("notificationCenter.open"),
+                    Some(open_history),
+                )
+                .ctl(),
+            ),
     );
     ui.card_end();
-    if state.test_sent {
-        ui.gap(12.0);
-        ui.alert(
-            true,
-            &t("settings.notifications.sentTitle"),
-            Some(&t("settings.notifications.sentDescription")),
-            None,
-        );
-    } else if let Some(error) = &state.test_error {
-        ui.gap(12.0);
-        ui.alert(
-            false,
-            &t("settings.notifications.sendFailedTitle"),
-            Some(error),
-            None,
-        );
-    }
     ui.gap(24.0);
 }
 

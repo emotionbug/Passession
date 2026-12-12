@@ -1093,12 +1093,14 @@ impl ClaudeSession {
         }
         let mut mode_changed = None;
         let tasks_changed;
+        let task_completed;
         let mut events = {
             let mut state = self.state.lock().unwrap();
             if state.runtime.as_ref().is_none_or(|r| r.generation != runtime.generation) {
                 return Ok(());
             }
             state.tasks.observe(&frame);
+            task_completed = state.task_controls.completion(&frame);
             tasks_changed = state.task_controls.observe(&frame);
             if frame["parent_tool_use_id"].as_str().is_some() {
                 state.projection.project(&frame)
@@ -1175,6 +1177,9 @@ impl ClaudeSession {
                 state.projection.project(&frame)
             }
         };
+        if let Some(row) = task_completed {
+            events.push(json!({"type":"provider_job_history","provider":self.spec.id,"rows":[row]}));
+        }
         if tasks_changed {
             events.push(tasks::changed(&self.spec.id));
         }

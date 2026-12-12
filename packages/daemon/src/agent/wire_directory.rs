@@ -1,3 +1,4 @@
+use super::super::projection::directory_payload;
 use super::*;
 use crate::directory_sync::{agent_directory_includes, matches_agent_updates_filter};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -254,7 +255,7 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
         {
             continue;
         }
-        let agent = snapshot_payload(&raw);
+        let agent = directory_payload(&raw);
         let workspace_id = text(&agent, "workspaceId");
         if workspace_id.is_empty() {
             continue;
@@ -381,7 +382,7 @@ fn follow(
                 let (id, entry, matches) = if event["type"] == "agent_deleted" {
                     (text(&event, "agentId").to_owned(), None, false)
                 } else if event["type"] == "agent_state" || event["type"] == "agent_preparation" {
-                    let agent = snapshot_payload(&event["agent"]);
+                    let agent = directory_payload(&event["agent"]);
                     let id = text(&agent, "id").to_owned();
                     if stamps
                         .get(&id)
@@ -618,7 +619,7 @@ pub(crate) async fn legacy_attention_eligible(
     if requests.is_empty() {
         return Ok(false);
     }
-    let agent = snapshot_payload(snapshot);
+    let agent = directory_payload(snapshot);
     if !provider_visible(context, text(&agent, "provider")) {
         return Ok(false);
     }
@@ -642,6 +643,29 @@ pub(crate) async fn legacy_attention_eligible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_job_counts_exclude_output_and_stop_credentials() {
+        let mut raw = json!({"id":"a","provider":"omp","status":"idle",
+            "liveProviderTasks":[{"background":true,"token":"only_for_session"}],
+            "backgroundWorkHistory":[{"status":"failed","output":"only_for_session"},{"status":"completed"}]});
+        let listed = directory_payload(&raw);
+        assert_eq!(
+            listed["backgroundWorkSummary"],
+            json!({"running":1,"failed":1,"recent":2})
+        );
+        assert!(!listed.to_string().contains("only_for_session"));
+        let opened = snapshot_payload(&raw);
+        assert_eq!(
+            opened["backgroundWorkHistory"][0]["output"],
+            "only_for_session"
+        );
+        raw["_live"] = json!(false);
+        assert_eq!(
+            directory_payload(&raw)["backgroundWorkSummary"]["running"],
+            0
+        );
+    }
+
     #[test]
     fn unchanged_agent_and_project_upserts_are_skipped() {
         let mut sent = HashMap::new();

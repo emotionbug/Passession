@@ -5,10 +5,10 @@
 
 use makepad_widgets::*;
 use paseo_gui_platform::{
-    NotificationRequest, PermissionSettings, PermissionState, PlatformAction, PlatformError,
+    PermissionSettings, PermissionState, PlatformAction, PlatformError,
     PlatformRequestId, PlatformValue, platform,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::rpc::{Env, ReqError};
 use super::state::Settings;
@@ -184,20 +184,6 @@ impl Bridge {
     pub fn background_restrictions(&mut self) -> PlatformRequestId {
         match platform() {
             Some(handle) => handle.background_restrictions(),
-            None => self.local_failure(unavailable()),
-        }
-    }
-
-    pub fn notify(&mut self, id: i32, title: String, body: String) -> PlatformRequestId {
-        match platform() {
-            Some(handle) => handle.notify(NotificationRequest {
-                id,
-                title,
-                body: Some(body),
-                data: Map::new(),
-                event_key: None,
-                sound: None,
-            }),
             None => self.local_failure(unavailable()),
         }
     }

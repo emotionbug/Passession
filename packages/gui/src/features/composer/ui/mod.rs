@@ -8,6 +8,7 @@ pub mod layout;
 pub mod look;
 pub mod overlays;
 pub mod panel;
+mod quick_prompts;
 pub mod sheet;
 
 use makepad_widgets::Cx;

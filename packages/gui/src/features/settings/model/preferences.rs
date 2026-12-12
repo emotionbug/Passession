@@ -116,17 +116,6 @@ pub fn nav_rows(stored: &[Value], defaults: &[&str]) -> Vec<Value> {
     rows
 }
 
-pub const THEMES: &[(&str, Option<u32>)] = &[
-    ("light", Some(0xffffff)),
-    ("dark", Some(0x2d8b62)),
-    ("auto", None),
-    ("zinc", Some(0x808080)),
-    ("midnight", Some(0x4a6ba8)),
-    ("claude", Some(0xd97757)),
-    ("ghostty", Some(0x8caaee)),
-    ("pureBlack", Some(0x000000)),
-];
-
 pub const SYNTAX_THEMES: &[(&str, &str)] = &[
     ("github", "GitHub"),
     ("catppuccin", "Catppuccin"),
@@ -140,17 +129,8 @@ pub const SYNTAX_THEMES: &[(&str, &str)] = &[
 
 /// `_normalizedTheme`: legacy names map onto THEME_OPTIONS; unknown is auto.
 pub fn normalized_theme(value: &Value) -> String {
-    let theme = match value.as_str() {
-        Some("dark-zinc") => "zinc",
-        Some("dark-midnight") => "midnight",
-        Some("dark-claude") => "claude",
-        Some("dark-ghostty") => "ghostty",
-        Some("dark-pure-black") => "pureBlack",
-        Some("system") => "auto",
-        Some(name) => name,
-        None => "auto",
-    };
-    if THEMES.iter().any(|(t, _)| *t == theme) {
+    let theme = crate::theme::palette_name(value.as_str().unwrap_or_default());
+    if crate::theme::THEMES.contains(&theme) {
         theme.to_string()
     } else {
         "auto".into()

@@ -59,7 +59,24 @@ impl AgentManager {
         let env = self
             .session_environment(id, config, workspace, reason, purpose, env)
             .await?;
-        self.app()?.mcp.launch_context(id, config, env).await
+        let app = self.app()?;
+        let mut context = app.mcp.launch_context(id, config, env).await?;
+        context.env.remove(super::teams::PROJECT_CONTEXT);
+        if app
+            .providers
+            .entry(required(config, "provider")?)?
+            .spec
+            .family
+            == "omp"
+            && let Some(workspace_id) = workspace.and_then(Value::as_str)
+            && let Some(record) = app.projects.workspace(workspace_id).await?
+            && let Some(project_id) = text(&record, "projectId")
+        {
+            context
+                .env
+                .insert(super::teams::PROJECT_CONTEXT.into(), project_id.into());
+        }
+        Ok(context)
     }
     /// A provider history read beside (or without) the agent's own session. It
     /// holds no MCP grant: issuing one would revoke the live session's grant.
@@ -836,6 +853,14 @@ impl AgentManager {
         let _commit = cell.commit.lock().await;
         let (mut snapshot, ready) = {
             let data = cell.data.lock().await;
+            if !data.interrupted.is_empty() {
+                events.retain(|event| {
+                    !text(event, "turnId").is_some_and(|turn| data.interrupted.contains(turn))
+                });
+                if events.is_empty() {
+                    return Ok(());
+                }
+            }
             (data.snapshot.clone(), data.ready)
         };
         for event in &mut events {
@@ -1106,10 +1131,8 @@ impl AgentManager {
             if !from_history {
                 let mut data = cell.data.lock().await;
                 if !data.owner_ended && data.snapshot["_historyOnly"] != true {
-                    let changed = extension_ui::apply(
-                        &mut data.snapshot[extension_ui::SNAPSHOT_KEY],
-                        event,
-                    );
+                    let changed =
+                        extension_ui::apply(&mut data.snapshot[extension_ui::SNAPSHOT_KEY], event);
                     if data.snapshot[extension_ui::SNAPSHOT_KEY].is_null() {
                         object(&mut data.snapshot).remove(extension_ui::SNAPSHOT_KEY);
                     }
@@ -1120,6 +1143,26 @@ impl AgentManager {
                     }
                 }
             }
+            return Ok(());
+        }
+        // An interrupted owner can still have buffered output on its reader.
+        // Do not apply it to a replacement. Ordinary completions may still
+        // publish native identities, and replay is independent of live turns.
+        if !from_history
+            && matches!(
+                text(&event, "type"),
+                Some(
+                    "timeline"
+                        | "timeline_reconcile"
+                        | "permission_requested"
+                        | "permission_resolved"
+                        | "usage_updated"
+                        | "provider_queue_changed"
+                )
+            )
+            && let Some(turn) = text(&event, "turnId")
+            && cell.data.lock().await.interrupted.contains(turn)
+        {
             return Ok(());
         }
         if event["type"] == "timeline_reconcile" {
@@ -1138,12 +1181,28 @@ impl AgentManager {
                 .await?;
             return Ok(());
         }
+        if event["type"] == "provider_job_history" {
+            if !from_history && let Value::Array(rows) = event["rows"].take() {
+                let mut snapshot = {
+                    let data = cell.data.lock().await;
+                    if data.owner_ended || event["provider"] != data.snapshot["provider"] {
+                        return Ok(());
+                    }
+                    data.snapshot.clone()
+                };
+                if super::job_history::merge(&mut snapshot, rows) {
+                    self.commit_snapshot_locked(cell, snapshot, false).await?;
+                }
+            }
+            return Ok(());
+        }
         if event["type"] == "provider_tasks_changed" {
             // Read the current runtime at publication time, not a queued copy
             // that may already have been superseded by a terminal frame.
             if !from_history {
                 let mut data = cell.data.lock().await;
-                let tasks = data.session
+                let tasks = data
+                    .session
                     .as_ref()
                     .filter(|_| !data.owner_ended && data.snapshot["archivedAt"].is_null())
                     .map(|session| session.provider_tasks())
@@ -1312,9 +1371,14 @@ impl AgentManager {
                         if let Some(turn) = &turn
                             && !data.finalized.contains(turn)
                         {
+                            if kind == "turn_canceled" {
+                                data.interrupted.insert(turn.clone());
+                            }
                             data.finalized.push_back(turn.clone());
-                            while data.finalized.len() > 4096 {
-                                data.finalized.pop_front();
+                            if data.finalized.len() > 4096
+                                && let Some(expired) = data.finalized.pop_front()
+                            {
+                                data.interrupted.remove(&expired);
                             }
                         }
                         data.pending_replacement
@@ -2170,9 +2234,12 @@ pub(super) mod tests {
             assert_eq!(message["type"], "agent_stream");
             assert_eq!(message["seq"], json!(index + 1));
             assert_eq!(message["timestamp"], timestamp);
-            assert_eq!(message["event"], json!({
-                "type":"timeline","provider":"omp","item":item,"timestamp":timestamp,"turnId":"turn"
-            }));
+            assert_eq!(
+                message["event"],
+                json!({
+                    "type":"timeline","provider":"omp","item":item,"timestamp":timestamp,"turnId":"turn"
+                })
+            );
             contents.push(item);
         }
         assert!(observed.try_recv().is_err());
@@ -2241,11 +2308,16 @@ pub(super) mod tests {
         let resumed = manager.resume(&id, json!({}), false).await?;
         assert_eq!(resumed["currentModeId"], "ask");
         for mode in ["write", "ask"] {
-            manager.control(&owner, &id, "set_mode", json!({"modeId":mode})).await?;
+            manager
+                .control(&owner, &id, "set_mode", json!({"modeId":mode}))
+                .await?;
             let reopened = manager.reload(&id, json!({}), false).await?;
             assert_eq!(reopened["currentModeId"], mode);
             assert_eq!(reopened["persistence"]["metadata"]["modeId"], mode);
-            assert_eq!(reopened["persistence"]["sessionId"], resumed["persistence"]["sessionId"]);
+            assert_eq!(
+                reopened["persistence"]["sessionId"],
+                resumed["persistence"]["sessionId"]
+            );
         }
         manager.close_cell(&id, &manager.cell(&id).await?).await?;
         app.providers.catalogs.shutdown().await;
@@ -2755,7 +2827,11 @@ pub(super) mod tests {
     async fn omp_extension_ui_replaces_removes_and_isolates_live_cells() {
         use crate::providers::pi_omp::Mapper;
         let root = tempfile::tempdir().unwrap();
-        let app = AppState::new(root.path().join("home"), root.path().into(), std::env::current_exe().unwrap());
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe().unwrap(),
+        );
         let manager = &app.agents;
         let id = "00000000-0000-4000-8000-000000000095";
         let sibling_id = "00000000-0000-4000-8000-000000000096";
@@ -2767,15 +2843,39 @@ pub(super) mod tests {
         let mut events = manager.subscribe_events();
         let mut mapper = Mapper::new("omp", "mock");
         for (target, input) in [
-            (&cell, json!({"method":"setStatus","statusKey":"shared","statusText":"first"})),
-            (&cell, json!({"method":"setStatus","statusKey":"shared","statusText":"latest"})),
-            (&cell, json!({"method":"setStatus","statusKey":"shared","statusText":"latest"})),
-            (&sibling, json!({"method":"setStatus","statusKey":"shared","statusText":"sibling"})),
-            (&cell, json!({"method":"setWidget","widgetKey":"shared","widgetLines":["above"]})),
-            (&cell, json!({"method":"setWidget","widgetKey":"shared","widgetLines":["below"],"widgetPlacement":"belowEditor"})),
-            (&cell, json!({"method":"setWidget","widgetKey":"other","widgetLines":["kept"]})),
+            (
+                &cell,
+                json!({"method":"setStatus","statusKey":"shared","statusText":"first"}),
+            ),
+            (
+                &cell,
+                json!({"method":"setStatus","statusKey":"shared","statusText":"latest"}),
+            ),
+            (
+                &cell,
+                json!({"method":"setStatus","statusKey":"shared","statusText":"latest"}),
+            ),
+            (
+                &sibling,
+                json!({"method":"setStatus","statusKey":"shared","statusText":"sibling"}),
+            ),
+            (
+                &cell,
+                json!({"method":"setWidget","widgetKey":"shared","widgetLines":["above"]}),
+            ),
+            (
+                &cell,
+                json!({"method":"setWidget","widgetKey":"shared","widgetLines":["below"],"widgetPlacement":"belowEditor"}),
+            ),
+            (
+                &cell,
+                json!({"method":"setWidget","widgetKey":"other","widgetLines":["kept"]}),
+            ),
             (&cell, json!({"method":"setStatus","statusKey":"shared"})),
-            (&cell, json!({"method":"setWidget","widgetKey":"shared","widgetLines":null})),
+            (
+                &cell,
+                json!({"method":"setWidget","widgetKey":"shared","widgetLines":null}),
+            ),
         ] {
             let mut input = input;
             input["type"] = json!("extension_ui_request");
@@ -2793,40 +2893,87 @@ pub(super) mod tests {
         }
         assert_eq!(latest.len(), 7, "identical patches publish nothing");
         let chrome = "/runtimeInfo/extra/ompExtensionUi";
-        assert_eq!(latest[1].pointer(chrome).unwrap()["statuses"], json!({"shared":"latest"}));
-        assert_eq!(latest[3].pointer(chrome).unwrap()["widgets"], json!({
-            "shared":{"placement":"belowEditor","lines":["below"]}
-        }));
-        assert_eq!(latest[6].pointer(chrome).unwrap(), &json!({
-            "widgets":{"other":{"placement":"aboveEditor","lines":["kept"]}}
-        }));
+        assert_eq!(
+            latest[1].pointer(chrome).unwrap()["statuses"],
+            json!({"shared":"latest"})
+        );
+        assert_eq!(
+            latest[3].pointer(chrome).unwrap()["widgets"],
+            json!({
+                "shared":{"placement":"belowEditor","lines":["below"]}
+            })
+        );
+        assert_eq!(
+            latest[6].pointer(chrome).unwrap(),
+            &json!({
+                "widgets":{"other":{"placement":"aboveEditor","lines":["kept"]}}
+            })
+        );
         assert_eq!(latest[6]["updatedAt"], before);
         assert_eq!(
-            wire::snapshot_payload(&sibling.data.lock().await.snapshot).pointer(chrome).unwrap(),
+            wire::snapshot_payload(&sibling.data.lock().await.snapshot)
+                .pointer(chrome)
+                .unwrap(),
             &json!({"statuses":{"shared":"sibling"}})
         );
-        assert_eq!(manager.observe_timeline(id, &json!({"limit":0})).await.unwrap()["rows"], json!([]));
-        manager.apply_event(id, &cell, json!({"type":"omp_extension_ui","replacement":null}), true).await.unwrap();
-        assert!(wire::snapshot_payload(&cell.data.lock().await.snapshot).pointer(chrome).is_some());
+        assert_eq!(
+            manager
+                .observe_timeline(id, &json!({"limit":0}))
+                .await
+                .unwrap()["rows"],
+            json!([])
+        );
+        manager
+            .apply_event(
+                id,
+                &cell,
+                json!({"type":"omp_extension_ui","replacement":null}),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            wire::snapshot_payload(&cell.data.lock().await.snapshot)
+                .pointer(chrome)
+                .is_some()
+        );
         cell.sink
             .emit(json!({"type":"turn_completed","provider":"mock","turnId":"live-turn"}))
             .await
             .unwrap();
         manager.drain_events(&cell).await.unwrap();
-        assert!(wire::snapshot_payload(&cell.data.lock().await.snapshot).pointer(chrome).is_some());
+        assert!(
+            wire::snapshot_payload(&cell.data.lock().await.snapshot)
+                .pointer(chrome)
+                .is_some()
+        );
         cell.sink
-            .emit(json!({"type":"turn_failed","provider":"mock","sessionEnded":true,
-                "error":"provider exited"}))
+            .emit(
+                json!({"type":"turn_failed","provider":"mock","sessionEnded":true,
+                "error":"provider exited"}),
+            )
             .await
             .unwrap();
         let mut late = mapper.map(&json!({"type":"extension_ui_request","method":"setStatus",
             "statusKey":"late","statusText":"not for an ended runtime"}));
         cell.sink.emit(late.pop().unwrap()).await.unwrap();
         manager.drain_events(&cell).await.unwrap();
-        assert!(wire::snapshot_payload(&cell.data.lock().await.snapshot).pointer(chrome).is_none());
-        assert!(wire::snapshot_payload(&sibling.data.lock().await.snapshot).pointer(chrome).is_some());
+        assert!(
+            wire::snapshot_payload(&cell.data.lock().await.snapshot)
+                .pointer(chrome)
+                .is_none()
+        );
+        assert!(
+            wire::snapshot_payload(&sibling.data.lock().await.snapshot)
+                .pointer(chrome)
+                .is_some()
+        );
         manager.close_cell(id, &cell).await.unwrap();
-        assert!(wire::snapshot_payload(&cell.data.lock().await.snapshot).pointer(chrome).is_none());
+        assert!(
+            wire::snapshot_payload(&cell.data.lock().await.snapshot)
+                .pointer(chrome)
+                .is_none()
+        );
         manager.close_cell(sibling_id, &sibling).await.unwrap();
     }
 
@@ -2985,13 +3132,22 @@ pub(super) mod tests {
             assert_eq!(rows[0]["item"]["text"], "The first half, the second half.");
         }
         cell.sink
-            .emit(json!({"type":"timeline","provider":"mock","turnId":"live-turn",
+            .emit(
+                json!({"type":"timeline","provider":"mock","turnId":"live-turn",
                 "item":{"type":"user_message","text":"stop that","clientMessageId":"client",
-                    "messageId":"native-1"}}))
+                    "messageId":"native-1"}}),
+            )
             .await
             .unwrap();
         manager.drain_events(&cell).await.unwrap();
-        assert!(cell.data.lock().await.snapshot.get("queuedMessages").is_none());
+        assert!(
+            cell.data
+                .lock()
+                .await
+                .snapshot
+                .get("queuedMessages")
+                .is_none()
+        );
         {
             let timeline = cell.timeline.lock().unwrap();
             let rows = timeline.rows();
@@ -3004,13 +3160,27 @@ pub(super) mod tests {
             .queue_submitted(&cell, &json!("and this"), Some("other"))
             .await
             .unwrap();
-        assert!(cell.data.lock().await.snapshot.get("queuedMessages").is_some());
+        assert!(
+            cell.data
+                .lock()
+                .await
+                .snapshot
+                .get("queuedMessages")
+                .is_some()
+        );
         cell.sink
             .emit(json!({"type":"turn_completed","provider":"mock","turnId":"live-turn"}))
             .await
             .unwrap();
         manager.drain_events(&cell).await.unwrap();
-        assert!(cell.data.lock().await.snapshot.get("queuedMessages").is_none());
+        assert!(
+            cell.data
+                .lock()
+                .await
+                .snapshot
+                .get("queuedMessages")
+                .is_none()
+        );
         cell.cancel.cancel();
         cell.task.lock().await.take().unwrap().await.unwrap();
     }

@@ -107,7 +107,7 @@ pub(crate) struct MobileShared {
     push_requests: watch::Sender<Option<PermissionState>>,
     push_task: Mutex<Option<tokio::task::AbortHandle>>,
     routing: Mutex<Routing>,
-    handled_notifications: Mutex<HashSet<String>>,
+    handled_notifications: Mutex<VecDeque<i32>>,
 }
 
 impl MobileShared {
@@ -120,7 +120,7 @@ impl MobileShared {
             push_requests: watch::channel(None).0,
             push_task: Mutex::new(None),
             routing: Mutex::new(Routing::default()),
-            handled_notifications: Mutex::new(HashSet::new()),
+            handled_notifications: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -145,6 +145,7 @@ impl MobileShared {
     }
 
     fn report(&self, message: impl Into<String>) {
+        self.route(PlatformEvent::NotificationFailure);
         post_event(PlatformEvent::HostError {
             message: message.into(),
         });
@@ -230,20 +231,32 @@ pub(crate) fn handle_event(
 
 /// Original `_receiveTap` + `_navigateNotification`.
 fn receive_tap(shared: &Arc<Shared>, id: String, data: Map<String, Value>) {
-    if id.is_empty()
-        || !shared
-            .mobile
-            .handled_notifications
-            .lock()
-            .unwrap()
-            .insert(id)
-    {
+    let Some(route) = PlatformRoute::from_notification_data(&data) else {
+        return;
+    };
+    if id.is_empty() {
         return;
     }
-    if let Some(route) = PlatformRoute::from_notification_data(&data) {
-        // Other sessions may still wait: the shell keeps the badge at their count.
-        shared.mobile.route(PlatformEvent::Route(route));
+    let dedup = crate::notification_policy::notification_id(&id);
+    {
+        let mut handled = shared.mobile.handled_notifications.lock().unwrap();
+        if handled.contains(&dedup) {
+            return;
+        }
+        handled.push_front(dedup);
+        handled.truncate(512);
     }
+    if data.get("paseoLocal") != Some(&Value::Bool(true)) {
+        shared
+            .mobile
+            .route(PlatformEvent::PushNotificationOpened { id, data });
+    } else if let Some(key) = data.get("paseoDelivery").and_then(Value::as_str) {
+        shared
+            .mobile
+            .route(PlatformEvent::LocalNotificationOpened(key.to_owned()));
+    }
+    // Other sessions may still wait: the shell keeps the badge at their count.
+    shared.mobile.route(PlatformEvent::Route(route));
 }
 
 /// Tracks connected hosts and their revocation capability, then registers.
@@ -487,6 +500,18 @@ async fn run_push_sync<F>(
 
 /// Original `requestNotifications` after the permission step.
 async fn sync_push(shared: &Arc<Shared>, permission: PermissionState) -> Result<(), PushFailure> {
+    // A permission or provisioning failure must not hide an earlier app-owned delivery failure.
+    let background = crate::native::take_background_push_error();
+    let stored = shared.mobile.prefs.get_string(BACKGROUND_ERROR);
+    if stored.is_some() {
+        let prefs_shared = shared.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || prefs_shared.mobile.prefs.remove(BACKGROUND_ERROR))
+                .await;
+    }
+    if let Some(error) = background.or(stored) {
+        shared.mobile.report(error);
+    }
     if !shared.mobile.push_available().await? {
         return Ok(());
     }
@@ -534,18 +559,6 @@ async fn sync_push(shared: &Arc<Shared>, permission: PermissionState) -> Result<
         push.device_token = Some(device_token);
     }
     sync_hosts(shared);
-    // Background-delivery failures surface when the UI resumes.
-    let background = crate::native::take_background_push_error();
-    let stored = shared.mobile.prefs.get_string(BACKGROUND_ERROR);
-    if stored.is_some() {
-        let prefs_shared = shared.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || prefs_shared.mobile.prefs.remove(BACKGROUND_ERROR))
-                .await;
-    }
-    if let Some(error) = background.or(stored) {
-        shared.mobile.report(error);
-    }
     Ok(())
 }
 

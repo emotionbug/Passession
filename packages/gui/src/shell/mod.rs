@@ -358,6 +358,8 @@ pub struct Data {
     pub reveal_agent: Option<(String, String)>,
     /// The agent tab whose chat root reveals its pending permission/question on next draw.
     pub reveal_attention: Option<String>,
+    /// Captured session key; the panel may not be mounted until the next paint.
+    pub reveal_background: Option<String>,
     /// The layout revision the shell layers last presented.
     pub presented_layout: u64,
     /// Pending repaint of recency lists after activity-only state changes.
@@ -653,6 +655,9 @@ impl PaseoShell {
             self.invalidate_region(cx, ShellRegion::Sidebar);
             self.invalidate_region(cx, ShellRegion::Page);
             self.invalidate_region(cx, ShellRegion::Sessions);
+            if self.data.overlays.is_modal() {
+                self.invalidate_region(cx, ShellRegion::Overlays);
+            }
         } else if !delta.agent_activity.is_empty() && !self.pages_covered() {
             if self.data.chrome.sidebar_rect.size.x > 0.0 {
                 self.data.recency_sidebar |=
@@ -665,6 +670,12 @@ impl PaseoShell {
             {
                 self.data.recency_timer = cx.start_timeout(RECENCY_INTERVAL);
             }
+        }
+        if !delta.content
+            && delta.prefs_keys.contains(activity::HISTORY)
+            && self.data.overlays.is_modal()
+        {
+            self.invalidate_region(cx, ShellRegion::Overlays);
         }
         if delta.preference_panels() && matches!(self.data.page, Some(Page::Settings { .. })) {
             self.invalidate_region(cx, ShellRegion::Page);
@@ -1432,7 +1443,9 @@ mod dispatch_tests {
         panels::open_command_center(&mut cx, &palette, false);
         shell.data.command_center = Some(palette.clone());
         shell.data.command_center_open = true;
-        let back = Event::BackPressed { handled: std::cell::Cell::new(false) };
+        let back = Event::BackPressed {
+            handled: std::cell::Cell::new(false),
+        };
         let mut scope = Scope::with_data(&mut ui);
         shell.dispatch_panels(&mut cx, &back, &mut scope, false);
         shell.dispatch_panels(&mut cx, &Event::Actions(Vec::new()), &mut scope, false);

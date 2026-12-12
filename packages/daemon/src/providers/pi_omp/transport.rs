@@ -280,9 +280,18 @@ impl Transport {
                                 }))
                             });
                         }
-                        // Abort is a fence: old turn frames already in the spool
-                        // must reach the session before it can admit a replacement.
-                        if frame["type"] == "response" && frame["command"] == "abort_and_restore_queue"
+                        // Control receipts fence the preceding queue, turn and child
+                        // frames. In particular a steer may be read before its ACK.
+                        if frame["type"] == "response"
+                            && matches!(
+                                frame["command"].as_str(),
+                                Some(
+                                    "abort_and_restore_queue"
+                                        | "steer"
+                                        | "get_subagents"
+                                        | "cancel_subagent"
+                                )
+                            )
                             && frame["success"] == true
                         {
                             if events.send(frame).await.is_err() {
@@ -301,9 +310,13 @@ impl Transport {
                             let result = if frame["success"] == true {
                                 // A synchronous local command has no prompt_result. Queue its
                                 // completion behind command_output, never on the racing ACK task.
-                                if frame["command"] == "prompt" && frame["data"]["agentInvoked"] == false
-                                    && events.send(json!({"type":"prompt_result","id":frame["id"],
-                                        "agentInvoked":false,"status":"completed"})).await.is_err()
+                                if frame["command"] == "prompt"
+                                    && frame["data"]["agentInvoked"] == false
+                                    && events
+                                        .send(json!({"type":"prompt_result","id":frame["id"],
+                                        "agentInvoked":false,"status":"completed"}))
+                                        .await
+                                        .is_err()
                                 {
                                     break;
                                 }
@@ -457,8 +470,13 @@ impl Transport {
         admission: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<(String, Value)> {
         let id = format!("req_{}", self.sequence.fetch_add(1, Ordering::Relaxed));
-        self.request_with_id(id, command, timeout, admission.map(|guard| move || drop(guard)))
-            .await
+        self.request_with_id(
+            id,
+            command,
+            timeout,
+            admission.map(|guard| move || drop(guard)),
+        )
+        .await
     }
 
     /// Foreground prompts use their turn UUID so results can be correlated
@@ -531,7 +549,7 @@ impl Transport {
         drop(pending);
         result.map(|value| (id, value))
     }
-    pub(super) fn finish_abort(&self, mut frame: Value) {
+    pub(super) fn finish_control(&self, mut frame: Value) {
         if let Some(id) = frame["id"].as_str()
             && let Some(reply) = self.pending.lock().unwrap().remove(id)
         {

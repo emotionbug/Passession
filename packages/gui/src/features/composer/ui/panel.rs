@@ -10,6 +10,7 @@
 
 use super::draw::DrawComposerImage;
 use super::look::Look;
+use super::quick_prompts::PendingQuickPrompt;
 use super::sheet::SheetState;
 use crate::common::overlay::{self, MenuEntry, MenuItem};
 use crate::common::paint::{HitMap, Painter};
@@ -19,6 +20,7 @@ use crate::features::composer::controller::*;
 use crate::features::composer::i18n::t;
 use crate::features::composer::json::*;
 use crate::features::composer::service;
+use crate::features::composer::suggestions::Reply;
 use crate::features::settings::SettingsPanelWidgetRefExt;
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::*;
@@ -98,6 +100,8 @@ pub enum Item {
     RetryFailed,
     Discard,
     Suggest(usize),
+    Reply(Reply),
+    QuickPrompts,
     DismissError,
 }
 
@@ -113,7 +117,9 @@ pub enum OItem {
     RowAction(usize, usize),
     Forge(usize),
     FullscreenSend,
+    FullscreenStop,
     UsageRefresh(usize),
+    UsageAccount(String),
     /// The whole search row of a sheet or the forge picker: focuses the search editor.
     Search,
 }
@@ -173,7 +179,9 @@ pub struct PanelState {
     pub overlay_rect: Option<Rect>,
     pub overlay: Option<Overlay>,
     pub menus: HashMap<u64, Menu>,
+    pub(super) quick_prompt_overlay: Option<PendingQuickPrompt>,
     pub confirms: HashMap<u64, Value>,
+    pub usage_confirm: Option<(u64, String, String, Value)>,
     pub file_timer: Timer,
     pub forge_timer: Timer,
     pub picker_timer: Timer,
@@ -205,6 +213,9 @@ pub struct PanelState {
     pub over_meter: bool,
     pub card_hover: bool,
     pub meter_timer: Timer,
+    pub usage_timer: Timer,
+    pub usage_reset: Option<i64>,
+    pub last_usage_reset: i64,
     pub seen_revision: u64,
     pub theme_epoch: u64,
     pub applied_placeholder: String,
@@ -409,6 +420,32 @@ impl Widget for ComposerPanel {
             self.ctl().search_forge_picker(ui, &query);
             self.draw_bg.redraw(cx);
         }
+        if self.st.usage_timer.is_event(event).is_some()
+            && let Some(reset) = self.st.usage_reset.take()
+            && (self.st.meter_hover || matches!(self.st.overlay(), Overlay::Context))
+        {
+            let now = chrono::Utc::now().timestamp_millis();
+            let ctl = self.ctl_ref();
+            if ctl.connected() && ctl.usage_settled && now >= reset {
+                let due = ctl
+                    .usage_reports
+                    .iter()
+                    .find(|entry| {
+                        crate::features::settings::usage_model::next_reset(
+                            entry,
+                            now,
+                            self.st.last_usage_reset,
+                        )
+                        .is_some_and(|at| at <= now)
+                    })
+                    .map(|entry| entry["id"].clone());
+                if let Some(id) = due {
+                    self.st.last_usage_reset = now;
+                    self.ctl().refresh_usage(ui, &id);
+                }
+            }
+            self.draw_bg.redraw(cx);
+        }
         if self.st.meter_timer.is_event(event).is_some()
             && !self.st.over_meter
             && !self.st.card_hover
@@ -600,6 +637,7 @@ impl ComposerPanel {
         self.st.sheet_trigger = None;
         self.st.ohover = None;
         self.st.menus.clear();
+        self.st.usage_confirm = None;
         self.st.pending_commands.clear();
         self.st.meter_hover = false;
         self.st.over_meter = false;
@@ -607,6 +645,8 @@ impl ComposerPanel {
         cx.stop_timer(self.st.picker_timer);
         cx.stop_timer(self.st.file_timer);
         cx.stop_timer(self.st.meter_timer);
+        cx.stop_timer(self.st.usage_timer);
+        self.st.usage_reset = None;
         self.st.picker_timer = Timer::empty();
         self.st.file_timer = Timer::empty();
         self.st.meter_timer = Timer::empty();
@@ -636,6 +676,14 @@ impl ComposerPanel {
         let uid = self.widget_uid();
         let path = HeapLiveIdPath::default();
         if let Some(target) = self.st.pending_target.take() {
+            if self.ctl_ref().key != target.draft_key() {
+                self.ctl().agent.reply_activity = None;
+                self.st.last_usage_reset = 0;
+                self.st.usage_reset = None;
+                self.st.usage_confirm = None;
+                cx.stop_timer(self.st.usage_timer);
+                self.st.quick_prompt_overlay = None;
+            }
             let out = self.ctl().set_target(ui, target);
             self.st.guard = None;
             self.apply(cx, ui, &path, uid, out);
@@ -652,7 +700,11 @@ impl ComposerPanel {
                 // A ready agent clears the not-ready notice.
                 self.ctl().not_ready_notice = false;
             }
-            if was_running != self.ctl().agent.running || self.ctl().commands.is_empty() {
+            let ctl = self.ctl_ref();
+            if was_running != ctl.agent.running
+                || ctl.commands.is_empty()
+                || ctl.command_provider != s(get(&ctl.agent.agent, "provider"))
+            {
                 self.ctl().load_commands(ui);
             }
             self.draw_bg.redraw(cx);
@@ -894,6 +946,21 @@ impl ComposerPanel {
                 }
             }
         }
+        let m = ke.modifiers;
+        if !fullscreen
+            && ke.key_code == KeyCode::Tab
+            && !ke.is_repeat
+            && !m.shift
+            && !m.alt
+            && !m.control
+            && !m.logo
+            && let Some(&reply) = self.reply_options(&self.ctl_ref().draft()).first()
+            && self.st.hits.rect_of(&Item::Reply(reply)).is_some()
+            && let Some(out) = self.accept_reply(reply)
+        {
+            self.apply(cx, ui, path, uid, out);
+            return true;
+        }
         if ke.key_code == KeyCode::KeyV && ctrl_key(ke) && !ke.modifiers.shift {
             // Clipboard images become image pills; the platform pastes text natively.
             self.ctl().paste(false, true);
@@ -904,9 +971,11 @@ impl ComposerPanel {
         }
         let look_native = matches!(cx.os_type(), OsType::Ios | OsType::Android(_));
         let submit_on_enter = !look_native && !ui.compact;
-        let busy = self.ctl().sending() || self.ctl().uploading() || !self.ctl().initialized;
-        if !submit_on_enter || busy {
+        if !submit_on_enter {
             return false;
+        }
+        if ke.is_repeat || self.ctl_ref().submission_blocked(&self.ctl_ref().draft()) {
+            return true;
         }
         if fullscreen {
             // Send exits the fullscreen editor, then sends.
@@ -934,7 +1003,19 @@ impl ComposerPanel {
                 continue;
             }
             if let Some((id, _)) = overlay::result_of(command) {
-                if self.st.menus.contains_key(&id) || self.st.confirms.contains_key(&id) {
+                if self.st.menus.contains_key(&id)
+                    || self.st.confirms.contains_key(&id)
+                    || self
+                        .st
+                        .usage_confirm
+                        .as_ref()
+                        .is_some_and(|pending| pending.0 == id)
+                    || self
+                        .st
+                        .quick_prompt_overlay
+                        .as_ref()
+                        .is_some_and(|pending| pending.id == id)
+                {
                     command.handled = true;
                     commands.push(command.clone());
                 }
@@ -1000,6 +1081,35 @@ impl ComposerPanel {
         id: u64,
         args: &Value,
     ) {
+        if self
+            .st
+            .quick_prompt_overlay
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            let out = self.quick_prompt_answer(ui, args);
+            self.apply(cx, ui, path, uid, out);
+            return;
+        }
+        if self
+            .st
+            .usage_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.0 == id)
+        {
+            if let Some((_, agent_id, value, feature)) = self.st.usage_confirm.take()
+                && get(args, "confirmed") == &Value::Bool(true)
+            {
+                let ctl = self.ctl();
+                if ctl.target.id == agent_id && ctl.features().contains(&feature) {
+                    ctl.switch_usage_account(ui, &value);
+                } else {
+                    ui.toast(t("usageAnalytics.changed"), true);
+                }
+            }
+            self.draw_bg.redraw(cx);
+            return;
+        }
         if let Some(message) = self.st.confirms.remove(&id) {
             if get(args, "confirmed") == &Value::Bool(true) {
                 self.ctl().check_delivery(&message, true);
@@ -1042,6 +1152,14 @@ impl ComposerPanel {
             Menu::Mode => {
                 let next = controls.with_mode(&value);
                 self.ctl().save_config(ui, next)
+            }
+            Menu::Feature(feature)
+                if feature["id"] == "oauth_account" && !self.ctl_ref().is_draft() =>
+            {
+                if feature["value"] != value {
+                    self.preview_usage_account(cx, ui, value);
+                }
+                Outputs::default()
             }
             Menu::Feature(feature) => {
                 let next = controls.with_feature(s(get(&feature, "id")), Value::String(value));
@@ -1364,22 +1482,17 @@ impl ComposerPanel {
                 Outputs::default()
             }
             Item::Meter => {
-                if ui.compact {
+                if !self.st.meter_hover {
                     self.ctl().load_usage(ui);
-                    self.st.overlay = Some(Overlay::Context);
                 }
+                self.st.meter_hover = false;
+                self.st.overlay = Some(Overlay::Context);
                 Outputs {
                     redraw: true,
                     ..Default::default()
                 }
             }
-            Item::Send => {
-                if self.ctl_ref().running() && (sending || self.ctl_ref().uploading()) {
-                    self.ctl().cancel_agent(ui)
-                } else {
-                    self.ctl().submit(ui, None, None)
-                }
-            }
+            Item::Send => self.ctl().submit(ui, None, None),
             Item::Stop => self.ctl().cancel_agent(ui),
             Item::Expand => {
                 self.open_fullscreen(cx);
@@ -1501,6 +1614,13 @@ impl ComposerPanel {
                     redraw: true,
                     ..Default::default()
                 }
+            }
+            Item::Reply(reply) => self.accept_reply(reply).unwrap_or_default(),
+            Item::QuickPrompts => {
+                if let Some(anchor) = self.st.hits.rect_of(&Item::QuickPrompts) {
+                    self.open_quick_prompts(ui, anchor);
+                }
+                Outputs::default()
             }
             Item::Suggest(index) => match self.ctl_ref().autocomplete.options.get(index).cloned() {
                 Some(option) => self.ctl().apply_autocomplete(ui, &option),

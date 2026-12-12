@@ -1,6 +1,6 @@
 //! Original `HostPluginsPage` (`plugins-page.tsx`): global switch, source
 //! install, plugin rows with enable/reload/remove/logs and the logs sheet.
-//! Plugin-contributed settings screens are executable UI plugins and stay excluded.
+//! Data-only extension panels and their public settings live in the session's Extensions sheet.
 
 use serde_json::{Value, json};
 

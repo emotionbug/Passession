@@ -4,6 +4,11 @@
 use crate::features::composer;
 use makepad_widgets::{Cx, Texture};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+pub(super) use composer::delivery::{managed_child_running, provider_children_running};
+pub(super) use composer::request_stop;
 
 pub use composer::{
     AgentSnapshot, ComposerAction, ComposerCommand, ComposerKind, ComposerPanelWidgetRefExt,
@@ -19,14 +24,88 @@ pub(super) fn sent_attachments(
     composer::sent_message_attachments(host_id, agent_id, client_message_id)
 }
 
-/// Optimistic prompts not yet echoed by the timeline (`_streamEntries`).
-pub fn outgoing_rows(
+/// Project canonical, provider-held and optimistic copies in that order. A
+/// receipt settles delivery only; the canonical row decides transcript position.
+pub(super) fn project_outgoing(
     host_id: &str,
     workspace_id: &str,
     agent_id: &str,
-    echoed: &dyn Fn(&str) -> bool,
+    agent: &Value,
+    running: bool,
+    entries: &mut Vec<Rc<Value>>,
 ) -> Vec<Value> {
-    composer::outgoing_rows(host_id, workspace_id, agent_id, echoed)
+    let mut seen: HashSet<String> = entries
+        .iter()
+        .filter(|row| row["item"]["type"] == "user_message")
+        .filter_map(|row| {
+            row["item"]["clientMessageId"]
+                .as_str()
+                .or_else(|| row["clientMessageId"].as_str())
+                .or_else(|| row["item"]["messageId"].as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut queued = super::layout::queued_messages(agent, &seen);
+    queued.retain_mut(|entry| {
+        let Some(client) = entry["clientMessageId"].as_str() else {
+            return true;
+        };
+        if !seen.insert(client.to_owned()) {
+            return false;
+        }
+        if let Some(mut local) = sent_attachments(host_id, agent_id, client) {
+            entry["item"]["images"] = local["images"].take();
+            entry["item"]["attachments"] = local["attachments"].take();
+        }
+        true
+    });
+    for row in composer::outgoing_rows(host_id, workspace_id, agent_id, &|id| seen.contains(id)) {
+        if running || !queued.is_empty() {
+            queued.push(row);
+        } else {
+            entries.push(Rc::new(row));
+        }
+    }
+    queued
+}
+
+#[test]
+fn interjection_projection_never_splits_a_stream_or_duplicates_an_echo() {
+    use serde_json::json;
+    let agent = uuid::Uuid::new_v4().to_string();
+    let key = composer::drafts::draft_key("host", "ws", &agent);
+    composer::service::with(|svc| {
+        svc.drafts.update(
+            &key,
+            json!({
+                "pending":{"messageId":"new","text":"new"},
+                "queue":[{"state":"queued","messageId":"future","text":"later"}]
+            }),
+        );
+    });
+    let mut entries = vec![
+        Rc::new(json!({"item":{"type":"user_message","messageId":"echoed"}})),
+        Rc::new(json!({"item":{"type":"assistant_message","text":"still streaming"}})),
+    ];
+    let provider = json!({"queuedMessages":[
+        {"clientMessageId":"echoed","text":"echoed"},
+        {"clientMessageId":"old","text":"old"},
+        {"clientMessageId":"old","text":"old"}
+    ]});
+    for running in [true, false] {
+        let queue = project_outgoing("host", "ws", &agent, &provider, running, &mut entries);
+        assert_eq!(entries.last().unwrap()["item"]["text"], "still streaming");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0]["item"]["text"], "old");
+        assert_eq!(queue[1]["item"]["text"], "new");
+    }
+    entries.push(Rc::new(
+        json!({"item":{"type":"user_message","clientMessageId":"new"}}),
+    ));
+    let queue = project_outgoing("host", "ws", &agent, &provider, true, &mut entries);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["clientMessageId"], "old");
+    assert!(has_pending_delivery("host", "ws", &agent));
 }
 
 pub fn outgoing_revision() -> u64 {
@@ -134,5 +213,6 @@ pub fn snapshot(
         running,
         execution_authorized,
         has_pending_permissions,
+        ..AgentSnapshot::default()
     }
 }

@@ -547,6 +547,7 @@ fn validate_ready(message: &Value) -> Result<()> {
     if let Some(hooks) = message.get("hooks") {
         validate_hooks(hooks)?;
     }
+    super::ui::registration(message)?;
     Ok(())
 }
 

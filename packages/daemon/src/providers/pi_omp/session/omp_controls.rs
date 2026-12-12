@@ -135,6 +135,25 @@ fn label(row: &Value, key: &str) -> String {
         .replace(['\r', '\n'], " ")
 }
 
+fn take_usage_analytics(snapshot: Value) -> Option<Value> {
+    let total = snapshot["totalTokens"].as_u64()?;
+    let models = snapshot["models"]
+        .as_array()?
+        .iter()
+        .take(12)
+        .filter_map(|row| {
+            let name = row["model"].as_str()?;
+            let tokens = row["tokens"].as_u64()?;
+            (name.len() <= 1024 && tokens <= total)
+                .then(|| json!({"model":name.replace(char::is_control, " "), "tokens":tokens}))
+        })
+        .collect::<Vec<_>>();
+    Some(
+        json!({"active":snapshot["active"].as_i64(),"models":models,"totalTokens":total,
+        "partial":snapshot["partial"] == true,"forked":snapshot["forked"] == true}),
+    )
+}
+
 fn account_feature(provider: &str, snapshot: &Value) -> Option<Value> {
     let mut options = vec![json!({"id":"automatic","label":"Automatic"})];
     let mut selected = None;
@@ -199,6 +218,45 @@ impl Inner {
         }
     }
 
+    pub(super) async fn refresh_usage_analytics(&self, epoch: u64) {
+        // This query uses the native extension channel, so an in-flight
+        // control or a newer turn owns it first.
+        let Ok(_gate) = self.operation.try_lock() else {
+            return;
+        };
+        let target = {
+            let state = self.state.lock().unwrap();
+            if !state.account_command_available
+                || state.prompt_epoch != epoch
+                || state.active.is_some()
+            {
+                return;
+            }
+            state.native["model"]["provider"]
+                .as_str()
+                .zip(state.native["sessionId"].as_str())
+                .map(|(provider, session)| (provider.to_owned(), session.to_owned()))
+        };
+        let Some(((provider, session), command)) = target.zip(self.account_command()) else {
+            return;
+        };
+        let analytics = self
+            .extension(
+                &command,
+                json!({"provider":provider,"sessionId":session,"readUsage":true}),
+            )
+            .await
+            .ok()
+            .and_then(|mut reply| take_usage_analytics(reply["result"].take()));
+        let mut state = self.state.lock().unwrap();
+        if state.prompt_epoch == epoch
+            && state.native["sessionId"] == session
+            && state.native["model"]["provider"] == provider
+        {
+            state.usage_analytics = analytics.map(|analytics| (provider, session, analytics));
+        }
+    }
+
     // Only called under the session's operation gate, or during initial setup.
     async fn refresh_account(&self, selection: Option<&Value>) -> Result<()> {
         let context = {
@@ -218,6 +276,7 @@ impl Inner {
             }
             let mut state = self.state.lock().unwrap();
             state.account = None;
+            state.usage_analytics = None;
             state.update_features();
             return Ok(());
         };
@@ -237,8 +296,11 @@ impl Inner {
                 json!(id.parse::<u64>().context("Invalid OMP credential number")?)
             };
         }
-        let result = self.extension(&command, payload).await?;
+        let mut result = self.extension(&command, payload).await?;
         let feature = account_feature(&provider, &result["result"]);
+        let analytics = result
+            .pointer_mut("/result/usage")
+            .and_then(|snapshot| take_usage_analytics(snapshot.take()));
         if let Some(selection) = selection {
             ensure!(
                 feature
@@ -250,6 +312,8 @@ impl Inner {
         let mut state = self.state.lock().unwrap();
         if state.native["sessionId"] == session_id && state.native["model"]["provider"] == provider
         {
+            state.usage_analytics =
+                analytics.map(|analytics| (provider.clone(), session_id, analytics));
             state.account = feature.map(|value| (provider, value));
             state.update_features();
         }
@@ -291,12 +355,9 @@ impl Inner {
         if self.require_idle(&native, "refreshing models").is_err() {
             return false;
         }
-        self.extension(
-            command,
-            json!({"provider":provider,"modelId":model_id}),
-        )
-        .await
-        .is_ok_and(|reply| reply["result"]["refreshed"] == true)
+        self.extension(command, json!({"provider":provider,"modelId":model_id}))
+            .await
+            .is_ok_and(|reply| reply["result"]["refreshed"] == true)
     }
 
     pub(super) async fn refresh_control_state(&self) -> Result<Value> {
@@ -313,6 +374,7 @@ impl Inner {
             } else if let Err(error) = self.refresh_account(None).await {
                 let mut state = self.state.lock().unwrap();
                 state.account = None;
+                state.usage_analytics = None;
                 state.update_features();
                 tracing::debug!(%error, "OMP account picker unavailable");
             }
@@ -672,7 +734,9 @@ impl Session {
                     "cycle_model"
                 } else {
                     ensure!(
-                        native["thinkingLevels"].as_array().is_none_or(|levels| levels.len() > 1),
+                        native["thinkingLevels"]
+                            .as_array()
+                            .is_none_or(|levels| levels.len() > 1),
                         "The current OMP model has no alternate thinking levels"
                     );
                     "cycle_thinking_level"
@@ -736,7 +800,11 @@ impl Session {
 
     async fn native_handoff(&self, runtime: &Transport, instructions: &str) -> Result<()> {
         let _gate = self.inner.lock_operation().await?;
-        self.inner.state.lock().unwrap().live = true;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.operator_stopped = false;
+            state.live = true;
+        }
         let seen = self.inner.compaction_end_count();
         let mut command = json!({"type":"handoff"});
         if !instructions.is_empty() {
@@ -917,29 +985,48 @@ fn on_off(enabled: bool) -> &'static str {
 
 /// OMP restores unread input to the terminal editor on Escape. A remote
 /// session may have many composers: never insert a draft or resend on its own.
-pub(super) fn withdrawn_messages(queue: &Value) -> Option<String> {
+pub(super) fn withdrawn_messages(queue: &Value) -> Option<Value> {
     use std::fmt::Write;
-    let mut message = String::new();
+    let mut body = String::new();
+    let mut session_message = false;
     let mut images = queue["imagesDropped"] == true;
     for key in ["steering", "followUp"] {
         for entry in queue[key].as_array().into_iter().flatten() {
-            images |= entry["images"].as_array().is_some_and(|images| !images.is_empty());
+            images |= entry["images"]
+                .as_array()
+                .is_some_and(|images| !images.is_empty());
             if let Some(text) = entry["text"].as_str().filter(|s| !s.is_empty()) {
                 if text.starts_with("<paseo-system") {
-                    message.push_str("\n• A queued session message was withdrawn.");
+                    session_message = true;
                 } else {
-                    let _ = write!(message, "\n• {text}");
+                    let _ = write!(body, "\n• {text}");
                 }
             }
         }
     }
+    let truncated = queue["truncated"] == true;
+    if body.is_empty() && !images && !session_message && !truncated {
+        return None;
+    }
+    // Only the first line is UI copy. Keep the user's multiline text once,
+    // verbatim, below the fallback heading for CLI and older clients.
+    let mut message = String::from(
+        "Stopped before OMP read the queued messages. Resend any you still want to use.",
+    );
+    if session_message {
+        message.push_str(" A queued session message was withdrawn.");
+    }
     if images {
-        message.push_str("\nReattach any images when resending.");
+        message.push_str(" Reattach any images when resending.");
     }
-    if queue["truncated"] == true {
-        message.push_str("\nOMP could not return all of the withdrawn messages.");
+    if truncated {
+        message.push_str(" OMP could not return all of the withdrawn messages.");
     }
-    (!message.is_empty()).then(|| format!("Stopped before OMP read these queued messages. Resend any you still want to use:{message}"))
+    message.push_str(&body);
+    Some(json!({
+        "type":"notification","level":"warning","message":message,
+        "metadata":{"ompQueueWithdrawal":{"images":images,"truncated":truncated,"sessionMessage":session_message}}
+    }))
 }
 
 async fn queue_command(inner: &Inner, runtime: &Transport, words: &[&str]) -> Result<String> {
@@ -1054,9 +1141,12 @@ async fn queue_command(inner: &Inner, runtime: &Transport, words: &[&str]) -> Re
         "That OMP queue entry is no longer editable; run /queue again"
     );
     if *action == "remove" && queue == "steering" {
-        inner.state.lock().unwrap().mapper.remove_omp_steer(
-            selected.as_str().context("Invalid OMP queue entry")?,
-        );
+        inner
+            .state
+            .lock()
+            .unwrap()
+            .mapper
+            .remove_omp_steer(selected.as_str().context("Invalid OMP queue entry")?);
     }
     Ok(format!("OMP queue entry {n} {key}."))
 }

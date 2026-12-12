@@ -8,6 +8,7 @@ mod operations;
 mod provider;
 #[cfg(test)]
 mod tests;
+mod ui;
 mod worker;
 
 use crate::{
@@ -87,6 +88,7 @@ struct LoadedPlugin {
     generation: String,
     providers: Vec<Value>,
     usage: Vec<Value>,
+    ui: Option<Arc<paseo_protocol::plugin_ui::Contribution>>,
 }
 #[derive(Default)]
 struct LogTail {
@@ -307,6 +309,10 @@ impl PluginService {
                 bail!("Duplicate usage source ID: {source_id}");
             }
         }
+        let ui = ui::registration(&metadata)?.map(Arc::new);
+        if ui.is_some() && !paseo_protocol::plugin_ui::valid_id(id) {
+            bail!("Plugin UI requires an installation ID of at most 80 bytes");
+        }
         if worker.as_ref().is_some_and(|worker| !worker.is_live()) {
             bail!("Plugin worker closed before publication: {id}");
         }
@@ -318,6 +324,7 @@ impl PluginService {
                 generation: uuid::Uuid::new_v4().to_string(),
                 providers,
                 usage,
+                ui,
             },
         );
         Ok(())

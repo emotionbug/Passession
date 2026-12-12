@@ -387,6 +387,7 @@ fn draw_chat(ui: &mut Ui, v: &View) {
 fn nav_label(key: &str) -> String {
     t(match key {
         "new-workspace" => "sessionNavigation.newSession",
+        "inbox" => "work.inbox",
         "history" => "sidebar.sections.sessions",
         "search" => "sidebar.sections.search",
         "schedules" => "sidebar.sections.schedules",
@@ -397,6 +398,7 @@ fn nav_label(key: &str) -> String {
 fn nav_icon(key: &str) -> Icon {
     match key {
         "new-workspace" => Icon::Plus,
+        "inbox" => Icon::Bell,
         "history" => Icon::History,
         "search" => Icon::Search,
         "schedules" => Icon::CalendarClock,
@@ -496,7 +498,7 @@ fn draw_sidebar(ui: &mut Ui, s: &Settings, v: &View) {
         s,
         v,
         "sidebarNavItems",
-        &["new-workspace", "history", "search", "schedules"],
+        &["new-workspace", "inbox", "history", "search", "schedules"],
         t("settings.appearance.sidebar.header.title"),
         t("settings.appearance.sidebar.header.description"),
     );

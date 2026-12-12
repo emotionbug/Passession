@@ -24,12 +24,14 @@ pub(crate) mod event_stage;
 mod generation;
 mod history_read;
 mod idle_unload;
+mod job_history;
 mod listing;
 pub mod notifications;
 pub mod receipts;
 mod runtime;
 mod state_publications;
 pub mod storage;
+pub(crate) mod teams;
 pub mod timeline;
 mod wire;
 use event_stage::EventStage;
@@ -161,6 +163,8 @@ struct AgentData {
     ready: bool,
     history_primed: bool,
     finalized: VecDeque<String>,
+    work: actions::ManagedWork,
+    interrupted: HashSet<String>,
     resolutions: HashMap<String, Value>,
     event_error: Option<String>,
     owner_ended: bool,
@@ -183,6 +187,7 @@ struct AgentCell {
     // Directory reads can fall back to a stored record without waiting on `data`.
     // Keep the live requests available separately; the record never contains them.
     directory_permissions: StdMutex<Vec<Value>>,
+    prompt_order: Arc<Mutex<()>>,
     mutation: Mutex<()>,
     commit: Mutex<()>,
     timeline: Arc<StdMutex<Timeline>>,
@@ -238,6 +243,7 @@ pub struct AgentManager {
     child_replays: history_read::ReplayWaiters,
     /// Per-parent gates: child reads shared, parent start/replay exclusive.
     child_read_gates: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+    team_locks: storage::KeyLocks,
     events: broadcast::Sender<Arc<Value>>,
     publications: state_publications::StatePublications,
     closing: AtomicBool,
@@ -264,6 +270,7 @@ impl AgentManager {
             subagent_reads: history_read::Flights::default(),
             child_replays: history_read::ReplayWaiters::default(),
             child_read_gates: Mutex::new(HashMap::new()),
+            team_locks: storage::KeyLocks::default(),
             events,
             publications: state_publications::StatePublications::default(),
             closing: AtomicBool::new(false),
@@ -364,7 +371,9 @@ impl AgentManager {
         context: &crate::transport::RequestContext,
         message: &Value,
     ) -> Result<bool> {
-        if self.notifications.handle(context, message).await? {
+        if self.notifications.handle(context, message).await?
+            || teams::handle(self, context, message).await?
+        {
             return Ok(true);
         }
         wire::handle(self, context, message).await
@@ -432,7 +441,8 @@ impl AgentManager {
         let mut active = 0;
         for cell in cells {
             let data = cell.data.lock().await;
-            if data.session.is_some() && !data.owner_ended && data.snapshot["provider"] == provider {
+            if data.session.is_some() && !data.owner_ended && data.snapshot["provider"] == provider
+            {
                 active += 1;
             }
         }
@@ -596,6 +606,13 @@ impl AgentManager {
                 .and_then(|session| session.usage_session())
                 .unwrap_or_else(|| json!({}));
             usage["agentId"] = json!(id);
+            if usage["usageAnalytics"].is_object()
+                && let Some(title) = snapshot["title"]
+                    .as_str()
+                    .or_else(|| snapshot["config"]["title"].as_str())
+            {
+                usage["usageTitle"] = json!(title.chars().take(160).collect::<String>());
+            }
             if unavailable {
                 usage["_runtimeUnavailable"] = json!(true);
             }
@@ -755,12 +772,15 @@ impl AgentManager {
                 ready: false,
                 history_primed: history,
                 finalized: VecDeque::new(),
+                work: actions::ManagedWork::default(),
+                interrupted: HashSet::new(),
                 resolutions: HashMap::new(),
                 event_error: None,
                 owner_ended: false,
                 pending_replacement: false,
             }),
             directory_permissions: StdMutex::default(),
+            prompt_order: Arc::new(Mutex::new(())),
             mutation: Mutex::new(()),
             commit: Mutex::new(()),
             timeline: Arc::new(StdMutex::new(timeline)),
@@ -1416,10 +1436,12 @@ mod tests {
         app.agents.initialize().await?;
 
         let store = app.agents.storage()?;
-        store.upsert(json!({
-            "id":"healthy","provider":"mock","cwd":root.path(),"lastStatus":"closed",
-            "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
-        })).await?;
+        store
+            .upsert(json!({
+                "id":"healthy","provider":"mock","cwd":root.path(),"lastStatus":"closed",
+                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+            }))
+            .await?;
         assert_eq!(app.agents.list_snapshots().await?[0]["id"], "healthy");
         assert_eq!(tokio::fs::read(path).await?, b"not json");
         app.agents.shutdown().await?;
@@ -1437,10 +1459,12 @@ mod tests {
             .get_or_init(|| async { AgentStorage::new(home.clone()) })
             .await;
         for (id, cwd) in [("blocked", "/blocked"), ("healthy", "/healthy")] {
-            store.upsert(json!({
-                "id":id,"provider":"mock","cwd":cwd,"lastStatus":"running",
-                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
-            })).await?;
+            store
+                .upsert(json!({
+                    "id":id,"provider":"mock","cwd":cwd,"lastStatus":"running",
+                    "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+                }))
+                .await?;
         }
         let path = home.join("agents/blocked/blocked.json");
         tokio::fs::rename(&path, path.with_extension("backup")).await?;
@@ -1451,7 +1475,10 @@ mod tests {
         let healthy = reopened.get("healthy").await?.unwrap();
         assert_eq!(healthy["lastStatus"], "closed");
         assert_eq!(healthy["lastTurnOutcome"], "turn_canceled");
-        assert_eq!(store.get("blocked").await?.unwrap()["lastStatus"], "running");
+        assert_eq!(
+            store.get("blocked").await?.unwrap()["lastStatus"],
+            "running"
+        );
         Ok(())
     }
 

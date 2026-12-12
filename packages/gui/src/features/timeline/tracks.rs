@@ -252,6 +252,12 @@ pub(super) const TRACKS_PANELS: [TrackPanel; 3] = [
 pub struct TrackModel<'a> {
     pub tasks: &'a [Value],
     pub provider_tasks: &'a [Value],
+    pub job_history: &'a [Value],
+    pub selected_job: Option<&'a str>,
+    pub can_rerun_job: bool,
+    pub can_acknowledge_job: bool,
+    pub job_cwd: &'a str,
+    pub selected_job_context: Option<&'a str>,
     pub requested_task_stops: &'a HashSet<String>,
     pub rows: &'a [SubagentRow],
     pub delete: DeleteFinished,
@@ -266,6 +272,7 @@ pub fn visible(model: &TrackModel) -> bool {
     !model.rows.is_empty()
         || !model.tasks.is_empty()
         || !model.provider_tasks.is_empty()
+        || !model.job_history.is_empty()
         || model.delete != DeleteFinished::Idle
 }
 
@@ -418,10 +425,16 @@ pub fn draw_bar(
     let bx = x + (w - outer) * 0.5;
     let y = bottom - pill_clearance(d.look.compact) - height;
     let mut cursor = bx;
-    let background = model.provider_tasks.iter().filter(|t| task_controls::is_background(t)).count();
+    let background = model
+        .provider_tasks
+        .iter()
+        .filter(|t| task_controls::is_background(t))
+        .count();
     let live = model.provider_tasks.len() - background;
     let has_tasks = !model.tasks.is_empty() || live > 0;
-    let pills = (background > 0) as usize + has_tasks as usize
+    let has_background = background > 0 || !model.job_history.is_empty();
+    let pills = has_background as usize
+        + has_tasks as usize
         + (!model.rows.is_empty() || model.delete != DeleteFinished::Idle) as usize;
     if pills > 0 {
         // Rows scrolled under the bar fade into the page above it instead of running into
@@ -446,20 +459,31 @@ pub fn draw_bar(
     }
     let avail = (outer - 4.0 * pills.saturating_sub(1) as f64).max(80.0);
     let mut each = avail / pills.max(1) as f64;
-    if background > 0 {
+    if has_background {
         // Use the room left by short progress labels before abbreviating the
         // only label that distinguishes background jobs from running agents.
         let others = (pills - 1) as f64;
         let room = avail - others * each.min(d.look.ui(92.0));
         let count = background.to_string();
-        let full = if background == 1 {
+        let full = if background == 0 {
+            t("backgroundWork.title")
+        } else if background == 1 {
             t("backgroundWork.one")
         } else {
             ta("backgroundWork.many", &[("count", &count)])
         };
         let size = d.look.ui(12.0);
+        let status = if model.job_history.iter().any(task_controls::unreviewed) {
+            Some(StatusBucket::Failed)
+        } else if background > 0 {
+            Some(StatusBucket::Running)
+        } else {
+            None
+        };
         let segment = if d.kit.measure(cx, Font::Regular, size, 1.3, &full, None).x + 38.0 <= room {
-            (Some(StatusBucket::Running), full)
+            (status, full)
+        } else if background == 0 {
+            (None, t("jobHistory.short"))
         } else {
             (None, ta("backgroundWork.short", &[("count", &count)]))
         };
@@ -484,12 +508,19 @@ pub fn draw_bar(
     }
     if has_tasks {
         let label = if live == 0 {
-            let completed = model.tasks.iter()
-                .filter(|task| is_true(get(task, "completed")) || get(task, "status") == "completed")
+            let completed = model
+                .tasks
+                .iter()
+                .filter(|task| {
+                    is_true(get(task, "completed")) || get(task, "status") == "completed"
+                })
                 .count();
             ta(
                 "message.todo.tasksProgress",
-                &[("completed", &completed.to_string()), ("total", &model.tasks.len().to_string())],
+                &[
+                    ("completed", &completed.to_string()),
+                    ("total", &model.tasks.len().to_string()),
+                ],
             )
         } else if live == 1 {
             t("claudeTasks.activeOne")
@@ -563,22 +594,31 @@ fn panel_rows(
     );
     let mut cy = y;
     match panel {
-        TrackPanel::Background | TrackPanel::Tasks => {
+        TrackPanel::Background => {
+            cy += task_controls::draw_background(
+                cx,
+                d,
+                model,
+                rect_xywh(x + 8.0, cy, w - 16.0, row_h),
+            );
+        }
+        TrackPanel::Tasks => {
             if !model.provider_tasks.is_empty() {
                 cy += task_controls::draw(
                     cx,
                     d,
                     model.provider_tasks,
-                    panel == TrackPanel::Background,
                     model.requested_task_stops,
                     rect_xywh(x + 8.0, cy, w - 16.0, row_h),
                 );
             }
-            if panel == TrackPanel::Background {
-                return cy - y;
-            }
             if cy > y && !model.tasks.is_empty() {
-                d.kit.rect(cx, rect_xywh(x + 8.0, cy + 4.0, w - 16.0, 1.0), p.border_accent, 0.0);
+                d.kit.rect(
+                    cx,
+                    rect_xywh(x + 8.0, cy + 4.0, w - 16.0, 1.0),
+                    p.border_accent,
+                    0.0,
+                );
                 cy += 9.0;
             }
             for task in model.tasks {

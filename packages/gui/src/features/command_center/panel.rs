@@ -783,6 +783,61 @@ impl CommandCenterPanel {
             ));
         }
         out.push(root(
+            "activity-inbox",
+            4,
+            t("work.inbox"),
+            "bell",
+            &[
+                "activity",
+                "tasks",
+                "inbox",
+                "permissions",
+                "작업함",
+                "승인",
+                "백그라운드",
+            ],
+            command("activity.inbox", json!({})),
+            false,
+            "",
+        ));
+        out.push(root(
+            "alert-history",
+            4,
+            t("work.alerts"),
+            "history",
+            &["notifications", "alerts", "알림", "이력"],
+            command("notifications.history", json!({})),
+            true,
+            "",
+        ));
+        if let Some(session) = selected.as_ref().filter(|t| t.kind == "agent") {
+            out.push(root(
+                "session-tools",
+                4,
+                t("work.tools"),
+                "blocks",
+                &[
+                    "teams",
+                    "handoff",
+                    "workflows",
+                    "review",
+                    "extensions",
+                    "팀",
+                    "인계",
+                    "검토",
+                    "리뷰",
+                    "워크플로",
+                    "확장",
+                ],
+                command(
+                    "session.tools",
+                    json!({"serverId":session.server_id,"agentId":session.id}),
+                ),
+                false,
+                "",
+            ));
+        }
+        out.push(root(
             "schedules",
             5,
             t("sidebar.sections.schedules"),
@@ -1953,7 +2008,16 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
         "settings.hostSections.host",
         "layout-dashboard",
         &[
-            "host", "overview", "name", "color", "remove", "호스트", "개요", "이름", "색상", "제거",
+            "host",
+            "overview",
+            "name",
+            "color",
+            "remove",
+            "호스트",
+            "개요",
+            "이름",
+            "색상",
+            "제거",
         ],
     ),
     (
@@ -1992,15 +2056,7 @@ const SETTINGS_PAGES: &[(&str, &str, &str, &[&str])] = &[
         "host/connections",
         "settings.hostSections.connections",
         "cable",
-        &[
-            "connections",
-            "app",
-            "ssh",
-            "relay",
-            "direct",
-            "연결",
-            "앱",
-        ],
+        &["connections", "app", "ssh", "relay", "direct", "연결", "앱"],
     ),
     (
         "host/peers",

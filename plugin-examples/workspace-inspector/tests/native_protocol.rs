@@ -63,6 +63,28 @@ async fn native_provider_enforces_permission_and_serves_real_file_settings_and_h
         receive!(|m: &Value| m["requestId"] == "save")["output"]["status"],
         "saved"
     );
+    send!(json!({"type":"invoke","requestId":"ui-read","method":"ui.settings","input":{"kind":"readSettings"}}));
+    let public_settings = receive!(|m: &Value| m["requestId"] == "ui-read")["output"]["state"].clone();
+    assert_eq!(public_settings["values"], json!({"maxBytes":100}));
+    send!(json!({"type":"invoke","requestId":"ui-save","method":"ui.settings","input":{
+        "kind":"saveSetting","id":"maxBytes","value":120,"revision":public_settings["revision"]
+    }}));
+    assert_eq!(
+        receive!(|m: &Value| m["requestId"] == "ui-save")["output"]["state"]["values"],
+        json!({"maxBytes":120})
+    );
+    send!(json!({"type":"invoke","requestId":"ui-conflict","method":"ui.settings","input":{
+        "kind":"saveSetting","id":"maxBytes","value":130,"revision":public_settings["revision"]
+    }}));
+    assert_eq!(
+        receive!(|m: &Value| m["requestId"] == "ui-conflict")["output"]["status"],
+        "conflict"
+    );
+    send!(json!({"type":"invoke","requestId":"ui-view","method":"ui.view","input":null}));
+    assert_eq!(
+        receive!(|m: &Value| m["requestId"] == "ui-view")["output"]["widgets"][0]["rows"][0]["value"]["en"],
+        "120"
+    );
     send!(
         json!({"type":"hook","requestId":"event","kind":"event","name":"agent.created","input":{"agentId":"test"}})
     );
@@ -72,13 +94,18 @@ async fn native_provider_enforces_permission_and_serves_real_file_settings_and_h
         receive!(|m: &Value| m["requestId"] == "counts")["output"]["agentsCreated"],
         1
     );
+    send!(json!({"type":"invoke","requestId":"ui-counts","method":"ui.action.show-counts","input":null}));
+    assert_eq!(
+        receive!(|m: &Value| m["requestId"] == "ui-counts")["output"]["widgets"][0]["bars"][0]["value"],
+        1
+    );
     send!(
         json!({"type":"hook","requestId":"before","kind":"before","name":"agent.session_open","input":{"agentId":"test","cwd":directory.path(),"env":{"KEEP":"yes"}}})
     );
     let transformed = receive!(|m: &Value| m["requestId"] == "before");
     assert_eq!(
         transformed["output"]["env"],
-        json!({"KEEP":"yes","PASEO_INSPECT_MAX_BYTES":"100"})
+        json!({"KEEP":"yes","PASEO_INSPECT_MAX_BYTES":"120"})
     );
     send!(
         json!({"type":"invoke","requestId":"inspect","method":"file.inspect","input":{"cwd":directory.path(),"path":"notes.txt"}})

@@ -244,8 +244,15 @@ impl AppState {
         }
         let mut unavailable_agents = Vec::new();
         let mut unavailable_sources = Vec::new();
+        let mut measured_usage = None;
         let result:Result<()>=async {
             let usage_context=self.usage_context().await?;
+            if message["analytics"] == true
+                && message.get("reportIds").is_none()
+                && context.allows("workspace.read")
+            {
+                measured_usage = crate::usage::measured_usage(&usage_context, message["agentId"].as_str());
+            }
             unavailable_agents=usage_context.sessions.iter()
                 .filter(|session| session["_runtimeUnavailable"] == true)
                 .map(|session| session["agentId"].clone()).collect();
@@ -263,10 +270,14 @@ impl AppState {
             Ok(())
         }.await;
         let error = result.err().map(|error| error.to_string());
-        context.send(json!({"type":"usage.list_reports.response","payload":{
+        let mut payload = json!({
             "requestId":request,"complete":error.is_none() && unavailable_agents.is_empty() && unavailable_sources.is_empty(),
             "error":error,"unavailableAgentIds":unavailable_agents,"unavailableSourceIds":unavailable_sources
-        }})).await?;
+        });
+        if let Some(measured) = measured_usage {
+            payload["measuredUsage"] = measured;
+        }
+        context.send(json!({"type":"usage.list_reports.response","payload":payload})).await?;
         Ok(true)
     }
 

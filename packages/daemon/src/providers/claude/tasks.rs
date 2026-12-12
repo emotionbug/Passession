@@ -22,10 +22,12 @@ fn task_prefix(kind: &str) -> Option<u8> {
 fn run_clock(run: &str) -> Option<&str> {
     let (clock, nonce) = run.split_once('-')?;
     (clock.len() == 9
-        && clock.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        && clock
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
         && nonce.len() == 8
         && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(clock)
+    .then_some(clock)
 }
 
 struct Task {
@@ -35,6 +37,7 @@ struct Task {
     background: bool,
     started_at_ms: i64,
     token: Option<Uuid>,
+    tool_use_id: Option<String>,
 }
 
 /// One CLI process and one native session. The exact `task_id` never comes
@@ -53,7 +56,10 @@ impl TaskControls {
         if frame["type"] != "system" {
             if self.session.is_some()
                 && frame["parent_tool_use_id"].is_null()
-                && matches!(frame["type"].as_str(), Some("assistant" | "user" | "result" | "stream_event"))
+                && matches!(
+                    frame["type"].as_str(),
+                    Some("assistant" | "user" | "result" | "stream_event")
+                )
                 && let Some(session) = frame["session_id"].as_str().filter(|id| !id.is_empty())
                 && self.session.as_deref() != Some(session)
             {
@@ -91,17 +97,28 @@ impl TaskControls {
             return false;
         };
         let kind = frame["subtype"].as_str();
-        let run = frame["run_id"].as_str().filter(|run| run_clock(run).is_some());
+        let run = frame["run_id"]
+            .as_str()
+            .filter(|run| run_clock(run).is_some());
         let Some(run) = run else {
             // An incomplete lifecycle update cannot prove the old offer is
             // still current. It can revoke authority, never create it.
-            return matches!(kind, Some("task_started" | "task_updated" | "task_notification"))
-                && self.tasks.get_mut(id).is_some_and(|task| task.token.take().is_some());
+            return matches!(
+                kind,
+                Some("task_started" | "task_updated" | "task_notification")
+            ) && self
+                .tasks
+                .get_mut(id)
+                .is_some_and(|task| task.token.take().is_some());
         };
         let status = frame["patch"].get("status").or_else(|| frame.get("status"));
         match kind {
             Some("task_started") => {
-                if self.tasks.get(id).is_some_and(|task| run_clock(&task.run_id) >= run_clock(run)) {
+                if self
+                    .tasks
+                    .get(id)
+                    .is_some_and(|task| run_clock(&task.run_id) >= run_clock(run))
+                {
                     return false;
                 }
                 let already_visible = self.tasks.get(id).is_some_and(|task| task.token.is_some());
@@ -123,7 +140,9 @@ impl TaskControls {
                     }
                     return false;
                 }
-                let token = status.is_none_or(|status| status == "running").then(Uuid::new_v4);
+                let token = status
+                    .is_none_or(|status| status == "running")
+                    .then(Uuid::new_v4);
                 self.tasks.insert(
                     id.to_owned(),
                     Task {
@@ -133,6 +152,10 @@ impl TaskControls {
                         background: frame["is_backgrounded"] == true,
                         started_at_ms: chrono::Utc::now().timestamp_millis(),
                         token,
+                        tool_use_id: frame["tool_use_id"]
+                            .as_str()
+                            .filter(|id| id.len() <= 512)
+                            .map(str::to_owned),
                     },
                 );
                 already_visible || token.is_some()
@@ -170,6 +193,50 @@ impl TaskControls {
         }
     }
 
+    /// Use only notifications for a declared, owned run. A lost control token
+    /// or a process exit is not evidence that the task itself failed.
+    pub fn completion(&self, frame: &Value) -> Option<Value> {
+        if frame["type"] != "system"
+            || frame["subtype"] != "task_notification"
+            || frame["isReplay"] == true
+        {
+            return None;
+        }
+        let session = self.session.as_deref()?;
+        let id = frame["task_id"].as_str()?;
+        let task = self.tasks.get(id)?;
+        if frame["session_id"] != session
+            || frame["run_id"] != task.run_id
+            || !task.background
+            || !background_kind(&task.kind)
+        {
+            return None;
+        }
+        let status = match frame["status"].as_str()? {
+            "completed" => "completed",
+            "failed" => "failed",
+            "stopped" => "canceled",
+            _ => return None,
+        };
+        let description = &task.description[..task
+            .description
+            .floor_char_boundary(task.description.len().min(1024))];
+        let mut row = json!({"id":format!("claude:{session}:{id}:{}",task.run_id),"kind":task.kind,
+            "description":description,"background":true,"status":status,
+            "startedAtMs":task.started_at_ms,"finishedAtMs":chrono::Utc::now().timestamp_millis()});
+        if let Some(link) = &task.tool_use_id {
+            row["toolCallId"] = json!(link);
+        }
+        if let Some(summary) = frame["summary"].as_str().filter(|s| !s.is_empty()) {
+            row["resultSummary"] =
+                json!(&summary[..summary.floor_char_boundary(summary.len().min(4096))]);
+        }
+        if let Some(code) = frame["exit_code"].as_i64() {
+            row["exitCode"] = json!(code);
+        }
+        Some(row)
+    }
+
     pub fn invalidate(&mut self, foreground_only: bool) -> bool {
         let mut changed = false;
         for task in self.tasks.values_mut() {
@@ -181,13 +248,18 @@ impl TaskControls {
     }
 
     pub fn list(&self) -> Vec<Value> {
-        let mut tasks: Vec<_> = self.tasks.iter().filter(|(_, task)| task.token.is_some()).collect();
+        let mut tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.token.is_some())
+            .collect();
         tasks.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         tasks
             .into_iter()
             .map(|(_, task)| {
-                let mut row = json!({"token":task.token,"kind":task.kind,"description":task.description});
-                if task.background && matches!(task.kind.as_str(), "local_bash" | "monitor_mcp" | "monitor_ws" | "mcp_task") {
+                let mut row =
+                    json!({"token":task.token,"kind":task.kind,"description":task.description});
+                if task.background && background_kind(&task.kind) {
                     row["background"] = json!(true);
                     row["startedAtMs"] = json!(task.started_at_ms);
                 }
@@ -197,7 +269,10 @@ impl TaskControls {
     }
 
     pub fn take(&mut self, token: Uuid) -> Option<&str> {
-        let (id, task) = self.tasks.iter_mut().find(|(_, task)| task.token == Some(token))?;
+        let (id, task) = self
+            .tasks
+            .iter_mut()
+            .find(|(_, task)| task.token == Some(token))?;
         task.token = None;
         Some(id)
     }
@@ -206,6 +281,13 @@ impl TaskControls {
         let id = self.take(token)?;
         Some(json!({"subtype":"stop_task","task_id":id}))
     }
+}
+
+fn background_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "local_bash" | "monitor_mcp" | "monitor_ws" | "mcp_task"
+    )
 }
 
 pub(super) fn changed(provider: &str) -> Value {
@@ -229,7 +311,11 @@ mod tests {
     }
 
     fn token(controls: &TaskControls) -> Uuid {
-        controls.list()[0]["token"].as_str().unwrap().parse().unwrap()
+        controls.list()[0]["token"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
     #[test]
@@ -251,6 +337,25 @@ mod tests {
         assert!(rows[0]["background"].is_null());
         assert_eq!(rows[1]["background"], true);
         assert!(rows[1]["startedAtMs"].is_i64());
+    }
+
+    #[test]
+    fn background_history_uses_the_owned_terminal_notification() {
+        let mut controls = TaskControls::default();
+        controls.observe(&init("2.1.330"));
+        let mut first = start("b12345678", "local_bash", FIRST);
+        first["tool_use_id"] = json!("toolu_origin");
+        assert!(controls.observe(&first));
+        let mut notice = json!({"type":"system","subtype":"task_notification","session_id":"s",
+            "task_id":"b12345678","run_id":FIRST,"status":"stopped","summary":"User stopped command"});
+        let row = controls.completion(&notice).unwrap();
+        assert_eq!(row["status"], "canceled");
+        assert_eq!(row["resultSummary"], "User stopped command");
+        assert_eq!(row["toolCallId"], "toolu_origin");
+        assert!(row.get("token").is_none());
+        assert!(row.get("exitCode").is_none());
+        notice["run_id"] = json!(SECOND);
+        assert!(controls.completion(&notice).is_none());
     }
 
     #[test]
@@ -297,9 +402,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn stop_task_uses_native_request_and_only_consumes_the_selected_offer() -> anyhow::Result<()> {
+    async fn stop_task_uses_native_request_and_only_consumes_the_selected_offer()
+    -> anyhow::Result<()> {
         use super::super::ClaudeProvider;
-        use crate::providers::{api::{EventSink, LaunchContext, ProviderSpec}, registry::client::wrap_client};
+        use crate::providers::{
+            api::{EventSink, LaunchContext, ProviderSpec},
+            registry::client::wrap_client,
+        };
         use std::{sync::Arc, time::Duration};
         use tokio_util::sync::CancellationToken;
 
@@ -333,18 +442,41 @@ done
         let root = tempfile::tempdir()?;
         let cancel = CancellationToken::new();
         let (sink, mut events) = EventSink::channel(64, cancel.child_token());
-        let provider = wrap_client(Arc::new(ClaudeProvider::new(ProviderSpec {
-            id: "claude".into(), family: "claude".into(),
-            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
-            env: Default::default(), options: json!({}), defaults: json!({}),
-            runtime_settings: json!({}), configured_models: Vec::new(),
-        })), "custom-claude".into(), vec![], vec![], false, json!({}))?;
-        let session = provider.create_session(json!({"cwd":root.path()}), LaunchContext {
-            agent_id: "task-test".into(), home: root.path().into(),
-            executable: std::env::current_exe()?, env: Default::default(),
-            mcp_servers: json!({}), tool_catalog: json!([]), tool_manifest: json!([]),
-            tool_executor: None, cancel: cancel.child_token(),
-        }, json!({}), sink).await?;
+        let provider = wrap_client(
+            Arc::new(ClaudeProvider::new(ProviderSpec {
+                id: "claude".into(),
+                family: "claude".into(),
+                command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                env: Default::default(),
+                options: json!({}),
+                defaults: json!({}),
+                runtime_settings: json!({}),
+                configured_models: Vec::new(),
+            })),
+            "custom-claude".into(),
+            vec![],
+            vec![],
+            false,
+            json!({}),
+        )?;
+        let session = provider
+            .create_session(
+                json!({"cwd":root.path()}),
+                LaunchContext {
+                    agent_id: "task-test".into(),
+                    home: root.path().into(),
+                    executable: std::env::current_exe()?,
+                    env: Default::default(),
+                    mcp_servers: json!({}),
+                    tool_catalog: json!([]),
+                    tool_manifest: json!([]),
+                    tool_executor: None,
+                    cancel: cancel.child_token(),
+                },
+                json!({}),
+                sink,
+            )
+            .await?;
         session.start_turn(json!("fixture"), json!({})).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut count = 0;
@@ -352,7 +484,8 @@ done
                 let event = events.recv().await.expect("task stream closed");
                 count += usize::from(event["type"] == "provider_tasks_changed");
             }
-        }).await?;
+        })
+        .await?;
         let offers = session.provider_tasks();
         assert_eq!(offers.len(), 2);
         let offer = offers[0]["token"].as_str().unwrap().parse()?;

@@ -354,6 +354,13 @@ pub fn run_conversation_action(cx: &mut Cx, panel: &Panel, action: &str) {
     }
 }
 
+pub(super) fn open_background_work(cx: &mut Cx, ui: &mut UiContext, panel: &Panel) {
+    panel
+        .widget
+        .as_chat_panel()
+        .open_background_work(cx, ui, &panel.target);
+}
+
 /// Notification route: the chat root scrolls to its pending permission/question on next draw.
 pub fn reveal_attention(cx: &mut Cx, panel: &Panel) {
     if panel.kind == RootKind::Chat {

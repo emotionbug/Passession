@@ -14,6 +14,10 @@ use std::collections::{HashMap, HashSet};
 pub struct HostDelivery {
     /// Draft keys whose drain is in flight.
     pub busy: HashSet<String>,
+    /// Idle parents whose managed children are still running in the directory.
+    pub waiting_managed: HashSet<String>,
+    /// Invalidates an outstanding Send now receipt check when the operator stops.
+    pub stops: HashMap<String, u64>,
     /// `key:messageId` exact receipt queries issued on this connection.
     pub queried: HashSet<String>,
     pub receipt_observation: Option<String>,
@@ -25,11 +29,59 @@ pub struct HostDelivery {
     pub generation: u64,
 }
 
+pub(crate) fn managed_child_running(
+    host: &str,
+    agent_id: &str,
+    child_host: &str,
+    child: &Value,
+) -> bool {
+    let labels = &child["labels"];
+    labels["paseo.parent-agent-id"] == agent_id
+        && labels["paseo.parent-server-id"]
+            .as_str()
+            .unwrap_or(child_host)
+            == host
+        && child["archivedAt"].is_null()
+        && child["snapshotAvailability"] != "last_persisted"
+        && (child["turn"]["phase"] == "open"
+            || !child["activeTurn"].is_null()
+            || (child["turn"]["phase"].is_null() && child["status"] == "running"))
+}
+
+pub(crate) fn provider_children_running(children: &[Value]) -> bool {
+    children.iter().any(|child| child["status"] == "running")
+}
+
+fn ready_head(draft: &Value) -> Option<&Value> {
+    let queue = list_ref(&draft["queue"]);
+    if non_empty_obj(&draft["pending"])
+        || non_empty_obj(&draft["failedMessage"])
+        || queue
+            .iter()
+            .any(|item| matches!(s(&item["state"]), "sending" | "unacknowledged"))
+    {
+        return None;
+    }
+    queue.first().filter(|first| first["state"] == "queued")
+}
+
+fn idle(agent: &Value) -> bool {
+    agent["status"] == "idle"
+        && agent["activeTurn"].is_null()
+        && agent["preparation"].is_null()
+        && agent["snapshotAvailability"] != "last_persisted"
+        && !non_empty_list(&agent["pendingPermissions"])
+        && !non_empty_list(&agent["queuedMessages"])
+        && agent["archivedAt"].is_null()
+}
+
 /// Events that can make a held queue drainable (Flutter `_event`).
 fn wakes_queue(event: &Value) -> bool {
     let kind = s(get(event, "type"));
     let payload = get(event, "payload");
     kind == "agent_permission_resolved"
+        || (kind == "agent.provider_subagents.update"
+            && matches!(s(&payload["kind"]), "upsert" | "remove"))
         || (kind == "agent_update"
             && get(payload, "agent").is_object()
             && get(get(payload, "agent"), "preparation").is_null())
@@ -43,8 +95,7 @@ fn wakes_queue(event: &Value) -> bool {
 impl ComposerService {
     pub(super) fn on_host_event(&mut self, host: &str, event: &Value) {
         if self.supports(host, "agentMessageReceipts") {
-            let receipt = get(get(event, "payload"), "receipt").clone();
-            self.apply_receipt_everywhere(host, &receipt);
+            self.apply_receipt_everywhere(host, &event["payload"]["receipt"]);
         }
         let observation_ids: Vec<String> = list_ref(get(event, "observations"))
             .iter()
@@ -60,7 +111,32 @@ impl ComposerService {
             self.schedule(host);
         }
         self.creation_event(host, event, &observation_ids);
-        if wakes_queue(event) {
+        let wake = wakes_queue(event);
+        if (wake
+            || (event["type"] == "agent_stream"
+                && event["payload"]["event"]["type"] == "turn_started"))
+            && let Some(delivery) = self.delivery.get(host)
+            && !delivery.busy.is_empty()
+        {
+            // A child started (or settled) after the provider list was
+            // requested, or the parent changed turns after our idle read.
+            let payload = &event["payload"];
+            let agent_id = payload["agentId"]
+                .as_str()
+                .or_else(|| payload["agent"]["id"].as_str())
+                .or_else(|| payload["parentAgentId"].as_str())
+                .or_else(|| payload["subagent"]["parentAgentId"].as_str());
+            let stale: Vec<_> = delivery
+                .busy
+                .iter()
+                .filter(|key| key_identity(key).get(2).map(String::as_str) == agent_id)
+                .cloned()
+                .collect();
+            for key in stale {
+                self.invalidate_drain(host, &key);
+            }
+        }
+        if wake {
             self.schedule(host);
         }
     }
@@ -103,22 +179,21 @@ impl ComposerService {
                         },
                     );
                 }
-                let current = self.drafts.draft(&key).clone();
-                let mut uncertain = vec![get(&current, "pending").clone()];
-                uncertain.extend(
-                    maps(get(&current, "queue")).into_iter().filter(|item| {
-                        matches!(s(get(item, "state")), "sending" | "unacknowledged")
-                    }),
+                let current = self.drafts.draft_snapshot(&key);
+                let uncertain = std::iter::once(&current["pending"]).chain(
+                    list_ref(&current["queue"])
+                        .iter()
+                        .filter(|item| matches!(s(&item["state"]), "sending" | "unacknowledged")),
                 );
                 for message in uncertain {
-                    let id = owned(get(&message, "messageId"));
-                    if id.is_empty() || self.drafts.is_dismissed(&key, &id) {
+                    let id = s(&message["messageId"]);
+                    if id.is_empty() || self.drafts.is_dismissed(&key, id) {
                         continue;
                     }
                     if self
                         .active_sends
                         .get(&key)
-                        .is_some_and(|active| active == &id)
+                        .is_some_and(|active| active == id)
                     {
                         continue;
                     }
@@ -129,29 +204,34 @@ impl ComposerService {
                         .queried
                         .insert(format!("{key}:{id}"));
                     if fresh {
-                        self.check_receipt(host, &key, &id, false, None);
+                        self.check_receipt(host, &key, id, false, None);
                     }
                 }
             }
-            let draft = self.drafts.draft(&key).clone();
-            let queue = maps(get(&draft, "queue"));
+            let draft = self.drafts.draft_snapshot(&key);
             let busy = self
                 .delivery
                 .get(host)
                 .is_some_and(|d| d.busy.contains(&key));
-            if !queue.is_empty()
-                && !non_empty_obj(get(&draft, "pending"))
-                && s(get(&queue[0], "state")) == "queued"
-                && !busy
+            if !busy
                 && !self.active_sends.contains_key(&key)
+                && let Some(head) = ready_head(&draft)
             {
-                self.drain(host, &key);
-            } else if queue.is_empty()
+                if head["sendNext"] == true {
+                    self.send_head(host, &key);
+                } else {
+                    self.drain(host, &key);
+                }
+            } else if list_ref(&draft["queue"])
+                .iter()
+                .all(|q| q["state"] != "queued")
                 && let Some(delivery) = self.delivery.get_mut(host)
                 && let Some(observation) = delivery.observations.remove(&key)
             {
                 delivery.observed.remove(&observation);
+                self.pending.remove(&observation);
                 core.cancel_request(&observation);
+                self.invalidate_drain(host, &key);
             }
         }
     }
@@ -334,14 +414,25 @@ impl ComposerService {
         }
     }
 
-    /// A queued prompt was authorized before the user chose the replacement model. Keep it
-    /// available through the normal explicit send-now control, without auto-draining it.
-    pub(super) fn hold_queue_for_model_recovery(&mut self, host: &str, agent_id: &str) {
+    pub(super) fn invalidate_drain(&mut self, host: &str, key: &str) {
+        if let Some(delivery) = self.delivery.get_mut(host) {
+            delivery.busy.remove(key);
+            delivery.waiting_managed.remove(key);
+        }
+        self.pending.retain(|_, request| {
+            !matches!(request, Pending::DrainFetch { key: k, .. } | Pending::DrainChildren { key: k, .. } if k == key)
+        });
+    }
+
+    /// Stop and model recovery both withdraw permission to auto-drain. The
+    /// prompts stay editable and can be explicitly sent with Send now.
+    pub(super) fn hold_queue(&mut self, host: &str, agent_id: &str) {
         let mut held = false;
         for key in self.drafts.agent_keys_for_server(host) {
             if key_identity(&key).get(2).is_none_or(|id| id != agent_id) {
                 continue;
             }
+            self.invalidate_drain(host, &key);
             let mut queue = self.drafts.field(&key, "queue");
             let Some(items) = queue.as_array_mut() else {
                 continue;
@@ -349,8 +440,7 @@ impl ComposerService {
             let mut changed = false;
             for item in items {
                 if get(item, "state") == "queued" {
-                    set(item, "state", json!("blocked"));
-                    set(item, "error", json!(t("composer.delivery.modelRecoveryHeld")));
+                    hold_message(item);
                     changed = true;
                 }
             }
@@ -369,7 +459,7 @@ impl ComposerService {
 
     fn block_queue(&mut self, host: &str, key: &str, error: String) {
         let mut queue = maps(&self.drafts.field(key, "queue"));
-        if let Some(first) = queue.first_mut() {
+        if let Some(first) = queue.first_mut().filter(|q| q["state"] == "queued") {
             // A failed readiness/observation check sent nothing; preserve queue order.
             set(first, "state", json!("blocked"));
             set(first, "error", json!(error));
@@ -399,6 +489,9 @@ impl ComposerService {
                     return;
                 }
                 delivery.observed.insert(request_id.to_owned());
+                if !delivery.busy.contains(key) {
+                    return;
+                }
                 let agent = key_identity(key).get(2).cloned().unwrap_or_default();
                 let request = core.request(
                     host,
@@ -435,38 +528,125 @@ impl ComposerService {
             },
             Err(error) => return self.block_queue(host, key, error.message),
         };
-        let agent = get(&payload, "agent").clone();
-        if !non_empty_obj(&agent) {
+        let agent = &payload["agent"];
+        if !non_empty_obj(agent) {
             return self.block_queue(host, key, t("composer.errors.queuedSessionMissing"));
         }
-        let release = |service: &mut ComposerService| {
-            if let Some(delivery) = service.delivery.get_mut(host) {
-                delivery.busy.remove(key);
-            }
+        if !idle(agent) {
+            self.release_drain(host, key);
+            return;
+        }
+        // The parent can have finished its reply before its native children.
+        // Check live descriptors even when this conversation isn't mounted.
+        if self.supports(host, "providerSubagents")
+            && let Some(core) = &self.core
+        {
+            let agent_id = key_identity(key).get(2).cloned().unwrap_or_default();
+            let request = core.request(
+                host,
+                json!({"type":"agent.provider_subagents.list.request", "parentAgentId":agent_id}),
+                "agent.provider_subagents.list.response",
+            );
+            self.pending.insert(
+                request,
+                Pending::DrainChildren {
+                    host: host.to_owned(),
+                    key: key.to_owned(),
+                },
+            );
+            return;
+        }
+        self.send_head(host, key);
+    }
+
+    pub(super) fn drain_children_result(
+        &mut self,
+        host: &str,
+        key: &str,
+        result: Result<Value, CoreError>,
+    ) {
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(error) => return self.block_queue(host, key, error.message),
         };
-        // A preparing, failed or busy-observed provider is not idle evidence.
-        if s(get(&agent, "status")) != "idle"
-            || !get(&agent, "activeTurn").is_null()
-            || !get(&agent, "preparation").is_null()
-            || s(get(&agent, "snapshotAvailability")) == "last_persisted"
-            || non_empty_list(get(&agent, "pendingPermissions"))
-            || !get(&agent, "archivedAt").is_null()
+        if let Some(error) =
+            paseo_gui_core::response_error(&payload, "agent.provider_subagents.list.request")
         {
-            return release(self);
+            return self.block_queue(host, key, error.message);
         }
-        let draft = self.drafts.draft(key).clone();
-        let mut queue = maps(get(&draft, "queue"));
-        if non_empty_obj(get(&draft, "pending"))
-            || queue.is_empty()
-            || s(get(&queue[0], "state")) != "queued"
-        {
-            return release(self);
+        if provider_children_running(list_ref(&payload["subagents"])) {
+            self.release_drain(host, key);
+            return;
         }
-        // host-runtime.ts drainQueuedAgentMessage: a drained message steers.
-        let sending = queued_message_for_delivery(&queue[0], "steer");
+        self.send_head(host, key);
+    }
+
+    fn release_drain(&mut self, host: &str, key: &str) {
+        if let Some(delivery) = self.delivery.get_mut(host) {
+            delivery.busy.remove(key);
+        }
+    }
+
+    fn managed_busy(&self, host: &str, agent_id: &str) -> bool {
+        self.last_state.as_ref().is_some_and(|state| {
+            list_ref(&state["hosts"]).iter().any(|row| {
+                row["status"] == "connected"
+                    && state.directory(row).is_some_and(|directory| {
+                        directory.agents.iter().any(|child| {
+                            managed_child_running(
+                                host,
+                                agent_id,
+                                s(&row["serverId"]),
+                                crate::common::json::agent_of(child),
+                            )
+                        })
+                    })
+            })
+        })
+    }
+
+    pub(super) fn wake_managed_waiters(&mut self) {
+        let mut ready = Vec::new();
+        for (host, delivery) in &self.delivery {
+            for key in &delivery.waiting_managed {
+                let identity = key_identity(key);
+                if !self.managed_busy(host, &identity[2]) {
+                    ready.push((host.clone(), key.clone()));
+                }
+            }
+        }
+        for (host, key) in ready {
+            if let Some(delivery) = self.delivery.get_mut(&host) {
+                delivery.waiting_managed.remove(&key);
+            }
+            self.schedule(&host);
+        }
+    }
+
+    fn send_head(&mut self, host: &str, key: &str) {
+        let draft = self.drafts.draft_snapshot(key);
+        let Some(head) = ready_head(&draft) else {
+            return self.release_drain(host, key);
+        };
+        let agent_id = key_identity(key).get(2).cloned().unwrap_or_default();
+        if self.active_sends.contains_key(key) || self.stopping(host, &agent_id) {
+            return self.release_drain(host, key);
+        }
+        if head["sendNext"] != true && self.managed_busy(host, &agent_id) {
+            let delivery = self.delivery.entry(host.to_owned()).or_default();
+            delivery.waiting_managed.insert(key.to_owned());
+            delivery.busy.remove(key);
+            return;
+        }
+        let behavior = if head["sendNext"] == true {
+            s(&head["activeTurnBehavior"])
+        } else {
+            "steer"
+        };
+        let mut queue = maps(&draft["queue"]);
+        let sending = queued_message_for_delivery(head, behavior);
         queue[0] = merged(&sending, &json!({"state": "sending"}));
         self.drafts.update(key, json!({"queue": queue}));
-        let agent_id = key_identity(key).get(2).cloned().unwrap_or_default();
         self.start_send(SendJob {
             host: host.to_owned(),
             key: key.to_owned(),
@@ -475,5 +655,49 @@ impl ComposerService {
             origin: SendOrigin::Queue { drain: true },
             panel: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interjection_child_wait_is_host_scoped_and_not_idle() {
+        let mut child = json!({"status":"running","labels":{"paseo.parent-agent-id":"parent"}});
+        assert!(managed_child_running("host", "parent", "host", &child));
+        assert!(!managed_child_running(
+            "host",
+            "parent",
+            "elsewhere",
+            &child
+        ));
+        child["labels"]["paseo.parent-server-id"] = json!("host");
+        assert!(managed_child_running("host", "parent", "elsewhere", &child));
+        assert!(!managed_child_running("host", "other", "elsewhere", &child));
+        child["turn"] = json!({"phase":"closed"});
+        assert!(!managed_child_running(
+            "host",
+            "parent",
+            "elsewhere",
+            &child
+        ));
+        child["turn"] = json!({"phase":"open"});
+        child["archivedAt"] = json!("2026-01-01T01:00:00Z");
+        assert!(!managed_child_running(
+            "host",
+            "parent",
+            "elsewhere",
+            &child
+        ));
+        assert!(!idle(
+            &json!({"status":"idle","activeTurn":{"waitingFor":"background_work"}})
+        ));
+        assert!(!idle(
+            &json!({"status":"idle","queuedMessages":[{"clientMessageId":"steer"}]})
+        ));
+        assert!(idle(&json!({"status":"idle","activeTurn":null})));
+        assert!(provider_children_running(&[json!({"status":"running"})]));
+        assert!(!provider_children_running(&[json!({"status":"completed"})]));
     }
 }

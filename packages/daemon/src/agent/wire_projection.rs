@@ -2,6 +2,16 @@ use serde_json::{Map, Value, json};
 
 /// Whitelist the wire projection; configuration, owner, and provider MCP credentials remain internal.
 pub(crate) fn snapshot_payload(agent: &Value) -> Value {
+    project_snapshot(agent, true)
+}
+
+/// A directory sync can cover thousands of agents. Only a session observer
+/// needs job output and run-specific controls.
+pub(super) fn directory_payload(agent: &Value) -> Value {
+    project_snapshot(agent, false)
+}
+
+fn project_snapshot(agent: &Value, session: bool) -> Value {
     let stored = agent["_live"] == false
         || (agent.get("lifecycle").is_none() && agent.get("status").is_none());
     let config = &agent["config"];
@@ -25,7 +35,8 @@ pub(crate) fn snapshot_payload(agent: &Value) -> Value {
     );
     // Use the existing optional provider extension map. History/saved snapshots
     // cannot grant live chrome, and older clients can ignore this extra key.
-    if !stored
+    if session
+        && !stored
         && let Some(ui) = agent
             .get(crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY)
             .filter(|value| value.is_object())
@@ -70,15 +81,16 @@ pub(crate) fn snapshot_payload(agent: &Value) -> Value {
         "supportsStreaming":false,"supportsSessionPersistence":true,"supportsDynamicModes":false,"supportsMcpServers":false,
         "supportsReasoningStream":false,"supportsToolInvocations":true,"supportsRewindConversation":false,"supportsRewindFiles":false,"supportsRewindBoth":false
     }));
+    let live_jobs =
+        !stored && agent["archivedAt"].is_null() && status != "closed" && agent["internal"] != true;
     if !stored {
         out["features"] = agent
             .get("features")
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
-        if agent["archivedAt"].is_null()
-            && status != "closed"
-            && agent["internal"] != true
+        if session
+            && live_jobs
             && let Some(tasks) = agent.get("liveProviderTasks").filter(|v| v.is_array())
         {
             out["liveProviderTasks"] = tasks.clone();
@@ -110,6 +122,15 @@ pub(crate) fn snapshot_payload(agent: &Value) -> Value {
     }
     if !runtime.as_object().unwrap().is_empty() {
         out["runtimeInfo"] = runtime;
+    }
+    if agent["internal"] != true {
+        let key = crate::agent::job_history::KEY;
+        if session && let Some(history) = agent.get(key).filter(|history| history.is_array()) {
+            out[key] = history.clone();
+        }
+        if let Some(summary) = crate::agent::job_history::summary(agent, live_jobs) {
+            out["backgroundWorkSummary"] = summary;
+        }
     }
     let usage_fields = [
         "inputTokens",
@@ -310,20 +331,29 @@ mod tests {
             "runtimeInfo":{"provider":"custom-omp","sessionId":"native",
                 "extra":{"otherProviderData":true}}
         });
-        let response = |agent| json!({"type":"fetch_agent_response",
-            "payload":{"requestId":"r","agent":agent,"error":null}});
+        let response = |agent| {
+            json!({"type":"fetch_agent_response",
+            "payload":{"requestId":"r","agent":agent,"error":null}})
+        };
         validate_session(&response(snapshot_payload(&live)), Direction::Outbound).unwrap();
 
         live[SNAPSHOT_KEY] = json!({"statuses":{"ext":"Ready"}});
         let projected = snapshot_payload(&live);
         assert!(projected.get(SNAPSHOT_KEY).is_none());
-        assert_eq!(projected["runtimeInfo"]["extra"], json!({
-            "otherProviderData":true,"ompExtensionUi":{"statuses":{"ext":"Ready"}}
-        }));
+        assert_eq!(
+            projected["runtimeInfo"]["extra"],
+            json!({
+                "otherProviderData":true,"ompExtensionUi":{"statuses":{"ext":"Ready"}}
+            })
+        );
         validate_session(&response(projected), Direction::Outbound).unwrap();
 
         live["_live"] = json!(false);
-        assert!(snapshot_payload(&live)["runtimeInfo"]["extra"].get("ompExtensionUi").is_none());
+        assert!(
+            snapshot_payload(&live)["runtimeInfo"]["extra"]
+                .get("ompExtensionUi")
+                .is_none()
+        );
     }
     #[test]
     fn stream_projection_excludes_internal_lifecycle_events() {

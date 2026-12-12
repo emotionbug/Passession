@@ -281,16 +281,28 @@ pub fn resolve_initial_agent_config(
     preferences: &Value,
     providers: &[Value],
 ) -> Value {
-    let provider = s_or(get(initial, "provider"), s(get(preferences, "provider"))).to_owned();
+    let mut provider = s_or(get(initial, "provider"), s(get(preferences, "provider")));
+    // Suggest OMP only for a fresh, unconfigured draft. Never reinterpret a
+    // model belonging to another host or silently submit to another provider.
     if provider.is_empty() {
-        return config(None, "", "", "", &Value::Null);
+        let available = entry(providers, "omp").is_some_and(|omp| {
+            omp["enabled"] != false
+                && omp["status"] == "ready"
+                && list_ref(&omp["models"])
+                    .iter()
+                    .any(|m| m["isSelectable"] != false && !s(&m["id"]).is_empty())
+        });
+        if !available || !s(get(initial, "model")).is_empty() {
+            return config(None, "", "", "", &Value::Null);
+        }
+        provider = "omp";
     }
-    let prefs = provider_prefs(preferences, &provider);
-    let models = ready_models(providers, &provider);
+    let prefs = provider_prefs(preferences, provider);
+    let models = ready_models(providers, provider);
     let models_ref = models.as_deref();
     let mode_id = preferred_mode_id(
         providers,
-        &provider,
+        provider,
         s(get(initial, "modeId")),
         s(get(prefs, "mode")),
     );
@@ -345,12 +357,41 @@ pub fn resolve_initial_agent_config(
         thinking = resolve_thinking_option_id(models_ref, &model, &thinking);
     }
     config(
-        Some(&provider),
+        Some(provider),
         &model,
         &mode_id,
         &thinking,
         get(initial, "featureValues"),
     )
+}
+
+#[test]
+fn fresh_draft_prefers_usable_omp_and_never_replaces_a_saved_or_explicit_provider() {
+    let mut catalog = [
+        json!({"provider":"codex","status":"ready","models":[{"id":"other"}]}),
+        json!({"provider":"omp","status":"ready","models":[{"id":"hidden","isSelectable":false},{"id":"omp-default","isDefault":true}]}),
+    ];
+    let empty = Value::Null;
+    let fresh = resolve_initial_agent_config(&empty, &empty, &catalog);
+    assert_eq!(fresh["provider"], "omp");
+    assert_eq!(
+        effective_submit_config(&fresh, &catalog)["model"],
+        "omp-default"
+    );
+    let saved = json!({"provider":"codex"});
+    assert_eq!(
+        resolve_initial_agent_config(&empty, &saved, &catalog)["provider"],
+        "codex"
+    );
+    assert_eq!(
+        resolve_initial_agent_config(&json!({"provider":"claude"}), &saved, &catalog)["provider"],
+        "claude"
+    );
+    catalog[1]["enabled"] = json!(false);
+    assert!(resolve_initial_agent_config(&empty, &empty, &catalog)["provider"].is_null());
+    catalog[1]["enabled"] = json!(true);
+    catalog[1]["models"][1]["isSelectable"] = json!(false);
+    assert!(resolve_initial_agent_config(&empty, &empty, &catalog)["provider"].is_null());
 }
 
 /// resolve-agent-form.ts SET_PROVIDER_AND_MODEL_FROM_USER / SET_MODEL_FROM_USER.

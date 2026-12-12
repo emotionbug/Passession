@@ -13,10 +13,11 @@ use crate::features::settings::host::HostView;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{arr, get, obj, scalar_text, str_of, str_or};
 use crate::features::settings::model::preferences::sidebar_nav_preferences;
-use crate::features::settings::model::time::{is_future, relative};
+use crate::features::settings::model::time::relative;
 use crate::features::settings::model::usage::{
-    UsageView, display_percent, effective_pins, legacy_reports, problem_text, replace,
-    resolve_view, settle, supports_usage, toggle_pin, upsert, usage_label,
+    UsageView, display_percent, effective_pins, estimate, legacy_reports, measured_points,
+    next_reset, ordered_windows, problem_summary, replace, reset_label, resolve_view, settle,
+    stale_snapshot, supports_usage, toggle_pin, upsert, usage_label, window_notice,
 };
 use crate::features::settings::rpc::check_response;
 use crate::features::settings::rpc::{Env, ReqError, handler};
@@ -39,6 +40,9 @@ pub struct UsageState {
     pub refreshing: Vec<(String, String)>,
     pub refresh_states: std::collections::HashMap<String, &'static str>,
     pub refresh_streamed: Vec<(String, Value)>,
+    measured: Value,
+    reset_timer_ms: Option<i64>,
+    reset_handled_ms: i64,
 }
 
 const STALE: Duration = Duration::from_secs(60);
@@ -59,9 +63,68 @@ pub fn ensure_usage(s: &mut Settings, env: &mut Env, host: &HostView) {
         return;
     }
     if u.data.is_some() && u.updated_at.map(|at| at.elapsed() < STALE).unwrap_or(false) {
+        schedule_reset(s, env, &host.server_id);
         return;
     }
     fetch(s, env, &host.server_id, false);
+}
+
+fn schedule_reset(s: &mut Settings, env: &mut Env, host: &str) {
+    let Some(u) = s.usage.get_mut(host) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let next = u
+        .data
+        .iter()
+        .flatten()
+        .filter_map(|entry| next_reset(entry, now, u.reset_handled_ms))
+        .min();
+    let Some(reset) = next else { return };
+    if u.reset_timer_ms.is_some_and(|pending| pending <= reset) {
+        return;
+    }
+    u.reset_timer_ms = Some(reset);
+    let host = host.to_owned();
+    // One refresh after the earliest observed reset; no repeating poll.
+    s.after(
+        env,
+        ((reset - now).max(0) as f64 / 1000.0) + 10.0,
+        move |s, env| {
+            let visible = s.section.as_deref() == Some("host/usage")
+                && s.host.as_deref().map_or_else(
+                    || {
+                        env.hosts()
+                            .first()
+                            .is_some_and(|view| view.server_id == host)
+                    },
+                    |selected| selected == host,
+                );
+            let Some(u) = s.usage.get_mut(&host) else {
+                return;
+            };
+            if u.reset_timer_ms != Some(reset) {
+                return;
+            }
+            u.reset_timer_ms = None;
+            if !visible || u.fetching {
+                return;
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut due = Vec::new();
+            for entry in u.data.iter().flatten() {
+                if next_reset(entry, now, u.reset_handled_ms).is_none_or(|time| time > now) {
+                    continue;
+                }
+                due.push(str_of(entry, "id").to_owned());
+            }
+            u.reset_handled_ms = now.max(reset);
+            if !due.is_empty() {
+                refresh_reports(s, env, &host, due);
+            }
+            schedule_reset(s, env, &host);
+        },
+    );
 }
 
 fn new_request_id() -> String {
@@ -115,30 +178,36 @@ fn fetch(s: &mut Settings, env: &mut Env, host: &str, force: bool) {
     let request_id = new_request_id();
     u.request_id = Some(request_id.clone());
     u.streamed.clear();
-    let message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": force});
+    let mut message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": force});
+    if view.feature("usageAnalytics") {
+        message["analytics"] = json!(true);
+    }
     s.request_streamed(
         env,
         host,
         message,
         "usage.list_reports.response",
         Some(Duration::from_secs(60)),
-        move |s, _, result| {
+        move |s, env, result| {
             let result = result.and_then(check_response);
-            let u = s.usage.entry(host_id).or_default();
+            let u = s.usage.entry(host_id.clone()).or_default();
             u.fetching = false;
             u.request_id = None;
             let finished = std::mem::take(&mut u.streamed);
             match result {
-                Ok(r) if r.get("complete").and_then(Value::as_bool) == Some(false) => {
-                    u.error = Some(t("settingsNative.usageIncomplete"))
-                }
-                Ok(_) => {
-                    u.data = Some(settle(u.data.as_deref(), finished));
-                    u.updated_at = Some(Instant::now());
-                    u.error = None;
+                Ok(r) => {
+                    u.measured = r["measuredUsage"].clone();
+                    if r["complete"] == false {
+                        u.error = Some(t("settingsNative.usageIncomplete"));
+                    } else {
+                        u.data = Some(settle(u.data.as_deref(), finished));
+                        u.updated_at = Some(Instant::now());
+                        u.error = None;
+                    }
                 }
                 Err(error) => u.error = Some(error.text()),
             }
+            schedule_reset(s, env, &host_id);
         },
     );
 }
@@ -147,6 +216,9 @@ fn fetch(s: &mut Settings, env: &mut Env, host: &str, force: bool) {
 fn refresh_report(s: &mut Settings, env: &mut Env, host: &str, report_id: String) {
     let Some(view) = env.host(host) else { return };
     let u = s.usage.entry(host.to_string()).or_default();
+    if u.refresh_states.get(&report_id) == Some(&"pending") {
+        return;
+    }
     u.refresh_states.insert(report_id.clone(), "pending");
     let host_id = host.to_string();
     if !view.connected() || !supports_usage(&view.server_info) {
@@ -180,9 +252,27 @@ fn refresh_report(s: &mut Settings, env: &mut Env, host: &str, report_id: String
         );
         return;
     }
+    refresh_reports(s, env, host, vec![report_id]);
+}
+
+fn refresh_reports(s: &mut Settings, env: &mut Env, host: &str, ids: Vec<String>) {
+    let Some(view) = env
+        .host(host)
+        .filter(|view| view.connected() && view.feature("usageSources"))
+    else {
+        return;
+    };
+    let host_id = host.to_owned();
+    let u = s.usage.entry(host_id.clone()).or_default();
     let request_id = new_request_id();
-    u.refreshing.push((request_id.clone(), report_id.clone()));
-    let message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": true, "reportIds": [report_id.clone()]});
+    for id in &ids {
+        u.refreshing.push((request_id.clone(), id.clone()));
+        u.refresh_states.insert(id.clone(), "pending");
+    }
+    let mut message = json!({"type": "usage.list_reports.request", "requestId": request_id, "forceRefresh": true, "reportIds": ids});
+    if view.feature("usageAnalytics") {
+        message["analytics"] = json!(true);
+    }
     let rid = request_id.clone();
     s.request_streamed(
         env,
@@ -190,25 +280,33 @@ fn refresh_report(s: &mut Settings, env: &mut Env, host: &str, report_id: String
         message,
         "usage.list_reports.response",
         Some(Duration::from_secs(60)),
-        move |s, _, result: Result<Value, ReqError>| {
+        move |s, env, result: Result<Value, ReqError>| {
             let result = result.and_then(check_response);
-            let u = s.usage.entry(host_id).or_default();
+            let u = s.usage.entry(host_id.clone()).or_default();
             u.refreshing.retain(|(id, _)| *id != rid);
+            let streamed = u.streamed_for(&rid);
             match result {
                 Ok(r) if r.get("complete").and_then(Value::as_bool) != Some(false) => {
-                    let refreshed = u
-                        .streamed_for(&rid)
-                        .into_iter()
-                        .find(|r| str_of(r, "id") == report_id);
                     if let Some(data) = &mut u.data {
-                        replace(data, &report_id, refreshed);
+                        data.retain(|row| {
+                            !ids.iter().any(|id| row["id"] == *id)
+                                || streamed.iter().any(|fresh| fresh["id"] == row["id"])
+                        });
+                        for report in streamed {
+                            upsert(data, report);
+                        }
                     }
-                    u.refresh_states.remove(&report_id);
+                    for id in ids {
+                        u.refresh_states.remove(&id);
+                    }
                 }
                 _ => {
-                    u.refresh_states.insert(report_id, "failed");
+                    for id in ids {
+                        u.refresh_states.insert(id, "failed");
+                    }
                 }
             }
+            schedule_reset(s, env, &host_id);
         },
     );
 }
@@ -334,19 +432,33 @@ pub fn draw_usage(ui: &mut Ui, s: &Settings, v: &View, host: &HostView) {
             );
         }
         UsageView::Ready => {
-            let reports = u.data.clone().unwrap_or_default();
-            if reports.is_empty() {
+            let reports = u.data.as_deref().unwrap_or_default();
+            if let Some(error) = &u.error {
+                ui.tinted_alert(
+                    &format!("usage.{id}.partial"),
+                    &t("providerUsage.errorTitle"),
+                    error,
+                    None,
+                );
+                ui.gap(12.0);
+            }
+            if reports.is_empty() && !u.measured.is_object() {
                 ui.empty_card(&t("providerUsage.empty"), None, false);
             }
             let pinnable = in_sidebar(&v.prefs);
-            let prefs = obj(&v.prefs, "usage").clone();
-            let prefs = Value::Object(prefs);
+            let prefs = get(&v.prefs, "usage");
+            let pins = if pinnable {
+                effective_pins(prefs, reports)
+            } else {
+                Vec::new()
+            };
             for (i, entry) in reports.iter().enumerate() {
                 if i > 0 {
                     ui.gap(12.0);
                 }
-                draw_card(ui, u, &id, entry, &reports, &prefs, pinnable, pal);
+                draw_card(ui, u, &id, entry, &pins, prefs, pinnable, pal);
             }
+            draw_measured(ui, &u.measured);
         }
     }
     ui.gap(24.0);
@@ -358,7 +470,7 @@ fn draw_card(
     u: &UsageState,
     host: &str,
     entry: &Value,
-    reports: &[Value],
+    pins: &[Value],
     prefs: &Value,
     pinnable: bool,
     pal: crate::features::settings::ui::theme::Palette,
@@ -369,20 +481,20 @@ fn draw_card(
         .then(|| entry.get("lastSuccessful").filter(|v| !v.is_null()))
         .flatten();
     let content = if available {
-        report.clone()
+        report
     } else {
-        snapshot
-            .map(|s| get(s, "report").clone())
-            .unwrap_or(Value::Null)
+        get(get(entry, "lastSuccessful"), "report")
     };
+    let now = chrono::Utc::now().timestamp_millis();
+    let stale = stale_snapshot(entry, now);
     let id = str_of(entry, "id").to_string();
     let title = str_or(entry, "sourceLabel", &id).to_string();
     let status = str_of(report, "status");
     let remaining = str_of(prefs, "displayAs") == "remaining";
-    let pins = effective_pins(prefs, reports);
     let retained = snapshot.is_some();
     let successful_at = if available {
-        Some(str_or(entry, "successfulAt", str_of(entry, "fetchedAt")).to_string())
+        (entry["analytics"]["measuredAtKnown"] != false)
+            .then(|| str_or(entry, "successfulAt", str_of(entry, "fetchedAt")).to_string())
     } else {
         snapshot
             .and_then(|s| s.get("fetchedAt"))
@@ -401,22 +513,7 @@ fn draw_card(
             &[("relativeTime", &ago)],
         ),
     };
-    let mut messages = Vec::new();
-    if !available {
-        match entry.get("loginErrors").and_then(Value::as_array) {
-            Some(logins) => {
-                for login in logins {
-                    messages.push(format!(
-                        "{}: {}",
-                        scalar_text(get(login, "harness")),
-                        problem_text(get(login, "report"))
-                    ));
-                }
-            }
-            None => messages.push(problem_text(report)),
-        }
-    }
-    messages.retain(|m| !m.is_empty());
+    let message = problem_summary(entry);
     let (x0, w0) = (ui.x, ui.w);
     let top = ui.y;
     let bg = ui.rect(
@@ -452,7 +549,7 @@ fn draw_card(
         font: Font::Regular,
         max_w: ui.w - 160.0,
     });
-    let plan = str_of(&content, "planLabel");
+    let plan = str_of(content, "planLabel");
     if !plan.is_empty() {
         header.push(Ctl::Badge {
             label: plan.to_string(),
@@ -508,35 +605,40 @@ fn draw_card(
     ui.draw_ctl(header_ctl, dvec2(hx, hy + (hh - hs.y) / 2.0));
     ui.draw_ctl(right_ctl, dvec2(hx + ui.w - rs.x, hy + (hh - rs.y) / 2.0));
     ui.y += hh + 12.0;
-    if !messages.is_empty() {
+    if let Some(message) = message {
         ui.selectable_para(
             &format!("usage.{host}.{id}.messages"),
-            &messages.join("\n"),
+            &message,
             12.0,
             pal.danger,
         );
-        ui.gap(12.0);
+        ui.gap(8.0);
     }
-    let windows = arr(&content, "windows").to_vec();
-    let balances = arr(&content, "balances").to_vec();
+    if stale {
+        ui.para(&t("usageAnalytics.stale"), 12.0, pal.warning);
+        ui.gap(8.0);
+    }
+    let windows = ordered_windows(entry, content);
+    let balances = arr(content, "balances");
     for window in &windows {
         let pinned = pinnable
             && pins.iter().any(|p| {
                 p.get("sourceId") == entry.get("sourceId") && p.get("windowId") == window.get("id")
             });
         draw_window(
-            ui, host, entry, window, reports, prefs, remaining, retained, pinnable, pinned, pal,
+            ui, host, entry, window, prefs, remaining, stale, pinnable, pinned, pal,
         );
+        draw_window_insights(ui, entry, window, now, stale);
         ui.gap(4.0);
     }
-    for balance in &balances {
+    for balance in balances {
         draw_balance(ui, balance, pal);
         ui.gap(4.0);
     }
     if !windows.is_empty() || !balances.is_empty() {
         ui.gap(8.0);
     }
-    for detail in arr(&content, "details") {
+    for detail in arr(content, "details") {
         let value = scalar_text(get(detail, "value"));
         let vw = ui.measure(Font::Regular, 12.0, &value, None).x;
         ui.text_line(
@@ -557,25 +659,18 @@ fn draw_card(
         );
         ui.y += s.y + 4.0;
     }
-    let footer = str_of(get(entry, "account"), "label").to_string();
-    let fw = ui.measure(Font::Regular, 12.0, &freshness, None).x;
-    ui.text_line(
-        Font::Regular,
-        12.0,
-        pal.muted,
-        dvec2(ui.x, ui.y),
-        ui.w - fw - 8.0,
-        &footer,
-    );
-    let s1 = ui.text(
-        Font::Regular,
-        12.0,
-        pal.muted,
-        dvec2(ui.x + ui.w - fw, ui.y),
-        None,
-        &freshness,
-    );
-    ui.y += s1.y;
+    draw_capacity(ui, entry, stale);
+    let account = str_of(get(entry, "account"), "label");
+    if !account.is_empty() {
+        ui.selectable_para(
+            &format!("usage.{host}.{id}.account"),
+            account,
+            12.0,
+            pal.foreground,
+        );
+        ui.gap(4.0);
+    }
+    ui.para(&freshness, 12.0, pal.muted);
     if u.refresh_states.get(&id) == Some(&"failed") {
         ui.gap(8.0);
         ui.para(&t("providerUsage.refreshFailed"), 12.0, pal.danger);
@@ -590,6 +685,172 @@ fn draw_card(
     );
     ui.x = x0;
     ui.w = w0;
+}
+
+fn draw_measured(ui: &mut Ui, measured: &Value) {
+    if !measured.is_object() {
+        return;
+    }
+    ui.gap(20.0);
+    ui.section_title(&t("usageAnalytics.breakdown"), None, None);
+    ui.para(&t("usageAnalytics.scope"), 12.0, ui.pal.muted);
+    if measured["partial"] == true {
+        ui.para(&t("usageAnalytics.partial"), 12.0, ui.pal.warning);
+    }
+    for (group, key) in [
+        ("models", "usageAnalytics.models"),
+        ("sessions", "usageAnalytics.sessions"),
+        ("projects", "usageAnalytics.projects"),
+    ] {
+        let rows = arr(measured, group);
+        if rows.is_empty() {
+            continue;
+        }
+        ui.gap(12.0);
+        ui.para(&t(key), 13.0, ui.pal.foreground);
+        ui.gap(6.0);
+        for row in rows.iter().take(8) {
+            let Some(tokens) = row["tokens"].as_u64() else {
+                continue;
+            };
+            let text = ta(
+                "usageAnalytics.total",
+                &[
+                    ("label", str_of(row, "label")),
+                    ("tokens", &tokens.to_string()),
+                ],
+            );
+            ui.para(&text, 12.0, ui.pal.muted);
+            ui.gap(4.0);
+        }
+    }
+}
+
+fn draw_capacity(ui: &mut Ui, entry: &Value, stale: bool) {
+    let analytics = &entry["analytics"];
+    for stat in arr(analytics, "poolCapacity") {
+        let Some((left, total)) = stat["remainingAccounts"]
+            .as_f64()
+            .zip(stat["accounts"].as_u64())
+        else {
+            continue;
+        };
+        let meter = str_of(stat, "meter");
+        let mut label = format!(
+            "{} · {}",
+            str_of(analytics, "provider"),
+            str_of(stat, "window")
+        );
+        if !meter.is_empty() {
+            label.push_str(" · ");
+            label.push_str(meter);
+        }
+        let text = ta(
+            "usageAnalytics.capacity",
+            &[
+                ("scope", &label),
+                ("remaining", &format!("{left:.2}")),
+                ("total", &total.to_string()),
+            ],
+        );
+        ui.para(
+            &text,
+            12.0,
+            if !stale && left <= 0.0 {
+                ui.pal.danger
+            } else {
+                ui.pal.muted
+            },
+        );
+        ui.gap(6.0);
+    }
+}
+
+fn draw_window_insights(ui: &mut Ui, entry: &Value, window: &Value, now: i64, stale: bool) {
+    let pal = ui.pal;
+    let meta = &entry["analytics"]["windows"][str_of(window, "id")];
+    for (field, key) in [
+        ("modelId", "usageAnalytics.model"),
+        ("projectId", "usageAnalytics.project"),
+    ] {
+        if let Some(value) = meta[field].as_str().filter(|value| !value.is_empty()) {
+            ui.para(&ta(key, &[("name", value)]), 12.0, pal.muted);
+        }
+    }
+    if let Some(notice) = window_notice(entry, window, stale) {
+        ui.para(&notice, 12.0, pal.warning);
+        ui.gap(3.0);
+    }
+    let points = measured_points(entry, window);
+    if points.len() < 2 {
+        return;
+    }
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let span = last.at_ms.saturating_sub(first.at_ms);
+    if span <= 0 {
+        return;
+    }
+    let (w, h) = (ui.w.max(1.0), 28.0);
+    ui.rect(
+        Rect {
+            pos: dvec2(ui.x, ui.y),
+            size: dvec2(w, h),
+        },
+        pal.surface2,
+        None,
+        3.0,
+    );
+    // Positions reflect real sample times. Gaps remain empty.
+    let width = (w / points.len() as f64 * 0.7).clamp(1.0, 6.0);
+    for point in &points {
+        let x = (point.at_ms.saturating_sub(first.at_ms)) as f64 / span as f64;
+        let height = (h * point.used_pct.clamp(0.0, 100.0) / 100.0).max(1.0);
+        let fill = if stale {
+            pal.muted
+        } else if point.used_pct >= 100.0 {
+            pal.danger
+        } else if point.used_pct >= 80.0 {
+            pal.warning
+        } else {
+            pal.success
+        };
+        ui.rect(
+            Rect {
+                pos: dvec2(ui.x + (w - width) * x, ui.y + h - height),
+                size: dvec2(width, height),
+            },
+            fill,
+            None,
+            1.0,
+        );
+    }
+    ui.y += h + 4.0;
+    let span = if span < 3_600_000 {
+        ta(
+            "providerUsage.duration.minutes",
+            &[("value", &(span / 60_000).max(1).to_string())],
+        )
+    } else {
+        ta(
+            "providerUsage.duration.hours",
+            &[("value", &(span / 3_600_000).to_string())],
+        )
+    };
+    let label = ta(
+        "usageAnalytics.history",
+        &[
+            ("count", &points.len().to_string()),
+            ("span", &span),
+            ("first", &format!("{:.1}", first.used_pct)),
+            ("last", &format!("{:.1}", last.used_pct)),
+        ],
+    );
+    ui.para(&label, 12.0, pal.muted);
+    if !stale && let Some(estimate) = estimate(entry, window, &points, now) {
+        ui.para(&estimate, 12.0, pal.foreground);
+    }
+    ui.gap(4.0);
 }
 
 fn tone_color(
@@ -651,10 +912,9 @@ fn draw_window(
     host: &str,
     entry: &Value,
     window: &Value,
-    reports: &[Value],
     prefs: &Value,
     remaining: bool,
-    retained: bool,
+    stale: bool,
     pinnable: bool,
     pinned: bool,
     pal: crate::features::settings::ui::theme::Palette,
@@ -673,7 +933,7 @@ fn draw_window(
             .get("shortfallPct")
             .map(Value::is_null)
             .unwrap_or(true)
-        && (!retained || runs_out.map(is_future).unwrap_or(false));
+        && !stale;
     let trailing = if at_risk {
         relative(runs_out, false).map(|d| {
             if d.is_empty() {
@@ -683,17 +943,7 @@ fn draw_window(
             }
         })
     } else {
-        relative(window.get("resetsAt").and_then(Value::as_str), false).map(|d| {
-            if d.is_empty() {
-                t(if retained {
-                    "providerUsage.timing.resetTimePassed"
-                } else {
-                    "providerUsage.timing.resettingNow"
-                })
-            } else {
-                ta("providerUsage.timing.resetsIn", &[("duration", &d)])
-            }
-        })
+        reset_label(entry, window, stale)
     };
     let wid = str_of(window, "id").to_string();
     let key = format!("usage.{host}.{}.{wid}.pin", str_of(entry, "id"));
@@ -764,7 +1014,11 @@ fn draw_window(
     let saved_w = ui.w;
     ui.w = inner_w;
     ui.y = y + 6.0 + 16.0 + 3.0;
-    let fill = tone_color(&pal, get(window, "tone"), used);
+    let fill = if stale {
+        pal.muted
+    } else {
+        tone_color(&pal, get(window, "tone"), used)
+    };
     meter(ui, used.unwrap_or(0.0), fill, &pal);
     ui.w = saved_w;
     if pinnable {
@@ -778,9 +1032,12 @@ fn draw_window(
         let prefs = prefs.clone();
         let source = get(entry, "sourceId").clone();
         let window_id = get(window, "id").clone();
-        let reports = reports.to_vec();
+        let host = host.to_owned();
         let toggle = handler(move |s, env| {
-            let next = toggle_pin(&prefs, &source, &window_id, &reports);
+            let Some(reports) = s.usage.get(&host).and_then(|usage| usage.data.as_deref()) else {
+                return;
+            };
+            let next = toggle_pin(&prefs, &source, &window_id, reports);
             s.save_pref(env, "usage", Some(next));
         });
         ui.zone(

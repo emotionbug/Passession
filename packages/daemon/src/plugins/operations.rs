@@ -19,6 +19,8 @@ impl PluginService {
             "plugin.disable.request",
             "plugin.remove.request",
             "plugin.rpc.invoke.request",
+            "plugin.ui.list.request",
+            "plugin.ui.interact.request",
         ];
         if !OWNED.contains(&kind) {
             return Ok(false);
@@ -68,6 +70,10 @@ impl PluginService {
             }
             "plugin.rpc.invoke.request" => {
                 json!({"output":self.invoke(id,text(message,"method")?,message.get("input").cloned().unwrap_or(Value::Null),context.cancellation()).await?})
+            }
+            "plugin.ui.list.request" => self.ui_list(message["after"].as_str())?,
+            "plugin.ui.interact.request" => {
+                json!({"output":self.ui_interact(message,context.cancellation()).await?})
             }
             _ => unreachable!(),
         };

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod provider;
 mod runtime;
 mod settings;
+pub mod ui;
 pub mod usage;
 
 pub use anyhow::{Result, anyhow, bail, ensure};
@@ -58,6 +59,7 @@ pub struct Plugin {
     pub(crate) providers: BTreeMap<String, Arc<dyn provider::Provider>>,
     pub(crate) usage: BTreeMap<String, UsageSource>,
     pub(crate) settings: Vec<Settings>,
+    pub(crate) ui: Option<ui::Contribution>,
     pub(crate) cleanup: Option<Handler>,
 }
 impl Plugin {
@@ -174,14 +176,18 @@ impl Plugin {
         runtime::serve(self, reader, writer).await
     }
     pub(crate) fn metadata(&self) -> Value {
-        json!({"methods":self.methods.keys().collect::<Vec<_>>(),
+        let mut metadata = json!({"methods":self.methods.keys().collect::<Vec<_>>(),
             "hooks":{"events":self.events.keys().collect::<Vec<_>>(),"before":self.before.keys().collect::<Vec<_>>()},
             "providers":self.providers.values().map(|provider|provider.metadata()).collect::<Vec<_>>(),
             "usageSources":self.usage.values().map(|source| {
                 let mut metadata=json!({"id":source.id,"label":source.label});
                 if let Some(icon)=&source.icon {metadata["icon"]=json!(icon);}
                 metadata
-            }).collect::<Vec<_>>()})
+            }).collect::<Vec<_>>()});
+        if let Some(ui) = &self.ui {
+            metadata["ui"] = json!(ui);
+        }
+        metadata
     }
 }
 

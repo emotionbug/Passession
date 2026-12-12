@@ -1,14 +1,17 @@
 //! Transport-independent Paseo contracts. JSON Schema assets are the native wire
 //! authority; extension fields are preserved rather than discarded by DTO casts.
 //! Crypto is socket-independent and never performs application authentication.
+pub mod agent_team;
 pub mod binary_frames;
 pub mod components;
 pub mod crypto;
 pub mod helpers;
+pub mod plugin_ui;
 pub mod providers;
 pub mod routing;
 pub mod timeline;
 pub mod wire;
+pub mod workflows;
 
 /// Direct daemon WebSocket message limit; relay encryption has its own limit.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;

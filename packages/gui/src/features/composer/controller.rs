@@ -68,6 +68,16 @@ pub struct AgentSnapshot {
     pub running: bool,
     pub execution_authorized: bool,
     pub has_pending_permissions: bool,
+    pub(crate) reply_activity: Option<super::suggestions::Activity>,
+}
+
+impl AgentSnapshot {
+    pub(crate) fn with_reply_context(mut self, timeline: &[Rc<Value>]) -> Self {
+        if !self.running && !self.has_pending_permissions {
+            self.reply_activity = super::suggestions::recent_activity(timeline);
+        }
+        self
+    }
 }
 
 pub(in crate::features) fn can_recover_model(agent: &Value) -> bool {
@@ -112,7 +122,6 @@ pub enum Tag {
     AgentConfig {
         kind: String,
     },
-    Cancel,
     Archive {
         fresh: bool,
         config: Value,
@@ -161,6 +170,7 @@ pub struct Controller {
     pub providers_loaded: bool,
     pub profiles: Vec<Value>,
     pub commands: Vec<Value>,
+    pub(super) command_provider: String,
     pub draft_features: Vec<Value>,
     pub command_generation: u64,
     pub feature_generation: u64,
@@ -173,7 +183,6 @@ pub struct Controller {
     pub error: Option<String>,
     pub not_ready_notice: bool,
     pub checking: bool,
-    pub cancelling: bool,
     /// The name of the file uploading now (Flutter `uploadName`), shown on one pending pill.
     pub uploading: Vec<String>,
     upload_request: Option<String>,
@@ -192,6 +201,7 @@ pub struct Controller {
     pub editor_generation_seen: Option<i64>,
     pub fullscreen_open: bool,
     pub usage_reports: Vec<Value>,
+    usage_seen: Vec<Value>,
     pub usage_settled: bool,
     pub usage_error: Option<String>,
     pub usage_refreshing: Vec<Value>,
@@ -204,7 +214,7 @@ pub struct Controller {
     providers_request_pending: bool,
     pending_forge_searches: Vec<ForgeSearch>,
     /// A send-now that first needed an exact receipt check (Flutter awaited it).
-    pending_queue_now: Option<Value>,
+    pending_queue_now: Option<(Value, u64)>,
 }
 
 fn behavior_pref(ui: &UiContext) -> String {
@@ -241,6 +251,7 @@ impl Controller {
             providers_loaded: false,
             profiles: Vec::new(),
             commands: Vec::new(),
+            command_provider: String::new(),
             draft_features: Vec::new(),
             command_generation: 0,
             feature_generation: 0,
@@ -252,7 +263,6 @@ impl Controller {
             error: None,
             not_ready_notice: false,
             checking: false,
-            cancelling: false,
             uploading: Vec::new(),
             upload_request: None,
             upload_queue: VecDeque::new(),
@@ -266,6 +276,7 @@ impl Controller {
             editor_generation_seen: None,
             fullscreen_open: false,
             usage_reports: Vec::new(),
+            usage_seen: Vec::new(),
             usage_settled: false,
             usage_error: None,
             usage_refreshing: Vec::new(),
@@ -322,7 +333,49 @@ impl Controller {
     }
 
     pub fn running(&self) -> bool {
-        !self.is_draft() && self.agent.running
+        !self.is_draft() && (self.agent.running || self.sending())
+    }
+
+    pub(super) fn cancelling(&self) -> bool {
+        !self.is_draft() && service::with(|svc| svc.stopping(self.host(), &self.target.id))
+    }
+
+    fn stop_generation(&self) -> u64 {
+        service::with(|svc| svc.stop_generation(self.host(), &self.target.id))
+    }
+
+    fn can_follow_send(&self, draft: &Value) -> bool {
+        if !self.running() {
+            return false;
+        }
+        let awaiting_admission = |message: &Value| {
+            let id = s(&message["messageId"]);
+            !id.is_empty()
+                && matches!(
+                    s(&draft["receipts"][id]["phase"]),
+                    "queued" | "preparing" | "dispatching" | "submitted"
+                )
+        };
+        self.sending()
+            || awaiting_admission(&draft["pending"])
+            || list_ref(&draft["queue"]).iter().any(|q| {
+                q["sendNext"] == true || (q["state"] == "unacknowledged" && awaiting_admission(q))
+            })
+    }
+
+    pub(super) fn submission_blocked(&self, draft: &Value) -> bool {
+        !self.initialized
+            || !self.connected()
+            || self.execution_blocked()
+            || self.cancelling()
+            || self.uploading()
+            || non_empty_obj(&draft["failedMessage"])
+            || ((self.sending()
+                || non_empty_obj(&draft["pending"])
+                || list_ref(&draft["queue"])
+                    .iter()
+                    .any(|q| q["state"] == "unacknowledged"))
+                && !self.can_follow_send(draft))
     }
 
     /// Saved history stays readable while the provider prepares; sending waits for a live,
@@ -337,12 +390,8 @@ impl Controller {
 
     /// input/state.ts resolveActiveSendBehavior.
     pub fn behavior(&self, ui: &UiContext) -> String {
-        let value = behavior_pref(ui);
-        if value == "queue" && self.agent.has_pending_permissions {
-            "interrupt".into()
-        } else {
-            value
-        }
+        // A permission prompt holds the queue; it must not turn Queue into Interrupt.
+        behavior_pref(ui)
     }
 
     pub fn form_preferences(&self, ui: &UiContext) -> Value {
@@ -446,6 +495,22 @@ impl Controller {
             }
             return out;
         }
+        self.requests.retain(|id, tag| {
+            if matches!(tag, Tag::Usage { .. }) {
+                ui.core.cancel_request(id);
+                return false;
+            }
+            !matches!(tag, Tag::AgentConfig { kind } if kind == "oauth_account")
+        });
+        self.agent = AgentSnapshot::default();
+        self.pending_queue_now = None;
+        self.checking = false;
+        self.usage_seen.clear();
+        self.usage_reports.clear();
+        self.usage_settled = false;
+        self.usage_error = None;
+        self.usage_refresh_failed.clear();
+        self.usage_refreshing.clear();
         // An upload belongs to the previous draft; stop it rather than attach elsewhere.
         if let Some(id) = self.upload_request.take() {
             ui.core.cancel_request(&id);
@@ -479,7 +544,13 @@ impl Controller {
         }
         let draft = self.draft();
         if self.is_draft() && get(&draft, "draft") != &Value::Bool(true) {
-            self.update_draft(json!({"draft": true}));
+            // Only seed a new draft; reopening a deliberately cleared editor must
+            // not resurrect the reviewed handoff text kept in the layout target.
+            let mut fields = json!({"draft": true});
+            if let Some(prompt) = get(&self.target.data, "reviewedPrompt").as_str() {
+                fields["text"] = json!(prompt);
+            }
+            self.update_draft(fields);
         }
         if !non_empty_obj(get(&draft, "config")) && get(&self.target.data, "config").is_object() {
             self.update_draft(json!({"config": get(&self.target.data, "config")}));
@@ -700,7 +771,8 @@ impl Controller {
             &self.form_preferences(ui),
             &self.providers,
         );
-        self.update_draft(json!({"config": merged(&resolved, &json!({"cwd": self.target.cwd})), "configResolved": true}));
+        let selected = resolved["provider"].is_string();
+        self.update_draft(json!({"config": merged(&resolved, &json!({"cwd": self.target.cwd})), "configResolved": selected}));
         self.refresh_draft_features(ui, None);
         self.load_commands(ui);
     }
@@ -796,7 +868,10 @@ impl Controller {
             ));
         }
         let before = obj(get(&previous, "featureValues"));
-        if let Some(after) = get(&value, "featureValues").as_object().filter(|_| !recovery) {
+        if let Some(after) = get(&value, "featureValues")
+            .as_object()
+            .filter(|_| !recovery)
+        {
             for (id, feature_value) in after {
                 if before.get(id) == Some(feature_value) {
                     continue;
@@ -821,7 +896,7 @@ impl Controller {
             return out;
         }
         if recovery {
-            service::with(|svc| svc.hold_queue_for_model_recovery(self.host(), &self.target.id));
+            service::with(|svc| svc.hold_queue(self.host(), &self.target.id));
         }
         self.remember_preferences(ui, remembered);
         for (kind, fields) in requests {
@@ -982,7 +1057,12 @@ impl Controller {
             return;
         }
         let config = self.config();
-        let empty_provider = s(get(&config, "provider")).is_empty();
+        let provider = s(get(&config, "provider"));
+        if self.command_provider != provider {
+            self.command_provider = provider.to_owned();
+            self.commands.clear();
+        }
+        let empty_provider = provider.is_empty();
         self.autocomplete.is_draft = self.is_draft();
         self.autocomplete.draft_empty_key = (self.is_draft() && empty_provider)
             .then_some("agentAutocomplete.chooseModelForCommands");
@@ -1289,12 +1369,7 @@ impl Controller {
     }
 
     /// Picked files: all images (image picker) or all uploads (file picker).
-    pub fn picked_files(
-        &mut self,
-        ui: &mut UiContext,
-        files: Vec<SelectedFile>,
-        images: bool,
-    ) {
+    pub fn picked_files(&mut self, ui: &mut UiContext, files: Vec<SelectedFile>, images: bool) {
         if files.is_empty() {
             return;
         }
@@ -1308,8 +1383,7 @@ impl Controller {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn files_stat(&mut self, ui: &mut UiContext, files: Vec<super::blobs::StatFile>) {
-        let (images, uploads): (Vec<_>, Vec<_>) =
-            files.into_iter().partition(|f| f.is_image);
+        let (images, uploads): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.is_image);
         if !images.is_empty() {
             let list = images.into_iter().map(|f| f.file).collect();
             let token = service::with(|svc| svc.import_images(self.panel, list));
@@ -1371,7 +1445,7 @@ impl Controller {
             redraw: true,
             ..Default::default()
         };
-        if self.sending() || self.uploading() || self.is_subagent() {
+        if self.is_subagent() || !self.initialized || self.uploading() || self.cancelling() {
             return out;
         }
         if self.execution_blocked() {
@@ -1386,14 +1460,19 @@ impl Controller {
         if retry.is_none() && empty {
             return out;
         }
-        if retry.is_none()
-            && (non_empty_obj(get(&draft, "pending"))
-                || non_empty_obj(get(&draft, "failedMessage")))
-        {
+        if retry.is_none() && self.editor_text != s(&draft["text"]) {
+            // Another view submitted or changed this draft before our next draw.
+            self.sync_editor(&mut out);
+            return out;
+        }
+        if retry.is_none() && self.submission_blocked(&draft) {
             self.fail(t("composer.delivery.blocked"));
             return out;
         }
         if let Some(retry) = &retry {
+            if self.sending() || !self.connected() {
+                return out;
+            }
             let receipt = get(get(&draft, "receipts"), s(get(retry, "messageId"))).clone();
             if !self.is_draft()
                 && self.supports("agentMessageReceipts")
@@ -1426,44 +1505,31 @@ impl Controller {
         let choice = override_behavior
             .map(str::to_owned)
             .unwrap_or_else(|| self.behavior(ui));
-        let message = match retry.clone() {
-            Some(message) => message,
-            None => {
-                // The snapshot is of the persisted draft; make sure it holds the latest text.
-                service::with(|svc| {
-                    svc.drafts
-                        .update(&self.key, json!({"text": self.editor_text}))
-                });
-                let snapshot = service::with(|svc| svc.drafts.snapshot(&self.key));
-                merged(
-                    &snapshot,
-                    &json!({"activeTurnBehavior": if choice == "steer" { "steer" } else { "interrupt" }}),
-                )
-            }
-        };
-        if !self.is_draft() && self.agent.running && choice == "queue" && retry.is_none() {
-            let mut queue = maps(get(&draft, "queue"));
-            queue.push(merged(
-                &message,
-                &json!({"state": "queued", "createdAt": super::ops::now_rfc3339()}),
-            ));
-            service::with(|svc| {
-                svc.drafts.update(&self.key, json!({"queue": queue}));
-                svc.drafts.acknowledge(&self.key, &message);
-                svc.after_mutation();
+        let retrying = retry.is_some();
+        let message = retry.unwrap_or_else(|| {
+            let mut message = service::with(|svc| svc.drafts.snapshot(&self.key));
+            message["activeTurnBehavior"] = json!(if choice == "interrupt" {
+                "interrupt"
+            } else {
+                "steer"
             });
+            message
+        });
+        self.error = None;
+        self.not_ready_notice = false;
+        if self.running() && !retrying && (choice == "queue" || self.can_follow_send(&draft)) {
+            let queue = enqueue(&draft, message, choice != "queue");
+            self.update_draft(json!({"queue": queue, "text": "", "attachments": [], "images": []}));
             self.sync_editor(&mut out);
             return out;
         }
-        self.error = None;
-        self.not_ready_notice = false;
         // Submitted content stays with its exact request, separate from later edits.
         let mut fields = json!({
             "pending": merged(&message, &json!({"createdAt": super::ops::now_rfc3339()})),
             "sendError": null,
             "sendErrorMessageId": null,
         });
-        if retry.is_some() {
+        if retrying {
             set(&mut fields, "failedMessage", Value::Null);
         } else {
             set(&mut fields, "text", json!(""));
@@ -1556,7 +1622,12 @@ impl Controller {
             redraw: true,
             ..Default::default()
         };
-        if self.sending() {
+        if self.sending()
+            || self.cancelling()
+            || !self.connected()
+            || self.checking
+            || non_empty_obj(&self.draft()["pending"])
+        {
             return out;
         }
         if self.execution_blocked() {
@@ -1577,7 +1648,7 @@ impl Controller {
             if !receipt_can_retry(&receipt) {
                 // Check the exact outcome first; continue only when the host says the
                 // message was not delivered and may be retried.
-                self.pending_queue_now = Some(message.clone());
+                self.pending_queue_now = Some((message.clone(), self.stop_generation()));
                 self.check_delivery(message, false);
                 return out;
             }
@@ -1590,7 +1661,9 @@ impl Controller {
             return out;
         }
         // index.tsx handleSendQueuedNow: steer with the steer preference, else interrupt.
-        let behavior = if self.behavior(ui) == "steer" {
+        let behavior = if queue[index]["sendNext"] == true {
+            s(&queue[index]["activeTurnBehavior"])
+        } else if self.behavior(ui) == "steer" {
             "steer"
         } else {
             "interrupt"
@@ -1733,16 +1806,10 @@ impl Controller {
             focus: true,
             ..Default::default()
         };
-        if self.is_draft() || !self.agent.running || self.cancelling || !self.connected() {
-            return out;
+        if self.running() && !self.is_subagent() && self.connected() {
+            self.pending_queue_now = None;
+            super::request_stop(ui, self.host(), &self.target.id);
         }
-        self.cancelling = true;
-        self.request(
-            ui,
-            json!({"type": "cancel_agent_request", "agentId": self.target.id}),
-            "cancel_agent_response",
-            Tag::Cancel,
-        );
         out
     }
 
@@ -1751,10 +1818,21 @@ impl Controller {
         if !(self.connected() && self.supports("usageSources")) {
             return;
         }
+        if self
+            .requests
+            .values()
+            .any(|tag| matches!(tag, Tag::Usage { .. }))
+        {
+            return;
+        }
         let request = format!("rust-agent-usage-{}", uuid::Uuid::new_v4());
         self.usage_settled = false;
         self.usage_error = None;
-        let message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": false});
+        self.usage_seen.clear();
+        let mut message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": false});
+        if self.supports("usageAnalytics") {
+            message["analytics"] = json!(true);
+        }
         let id = ui
             .core
             .request(&self.target.host_id, message, "usage.list_reports.response");
@@ -1768,10 +1846,21 @@ impl Controller {
     }
 
     pub fn refresh_usage(&mut self, ui: &mut UiContext, report_id: &Value) {
+        if self
+            .requests
+            .values()
+            .any(|tag| matches!(tag, Tag::Usage { .. }))
+        {
+            return;
+        }
+        self.usage_seen.clear();
         self.usage_refreshing.push(report_id.clone());
         self.usage_refresh_failed.retain(|r| r != report_id);
         let request = format!("rust-agent-usage-refresh-{}", uuid::Uuid::new_v4());
-        let message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": true});
+        let mut message = json!({"type": "usage.list_reports.request", "requestId": request, "agentId": self.target.id, "forceRefresh": true});
+        if self.supports("usageAnalytics") {
+            message["analytics"] = json!(true);
+        }
         let id = ui
             .core
             .request(&self.target.host_id, message, "usage.list_reports.response");
@@ -1784,16 +1873,35 @@ impl Controller {
         );
     }
 
-    fn upsert_report(&mut self, report: Value) {
-        let id = get(&report, "id").clone();
-        match self.usage_reports.iter().position(|r| get(r, "id") == &id) {
-            None => self.usage_reports.push(report),
-            Some(index) => {
-                if s(get(&report, "fetchedAt")) >= s(get(&self.usage_reports[index], "fetchedAt")) {
-                    self.usage_reports[index] = report;
-                }
-            }
+    pub(super) fn switch_usage_account(&mut self, ui: &mut UiContext, account: &str) {
+        if self.is_draft()
+            || !self.connected()
+            || self.running()
+            || self.execution_blocked()
+            || self
+                .requests
+                .values()
+                .any(|tag| matches!(tag, Tag::AgentConfig { .. }))
+        {
+            ui.toast(t("usageAnalytics.wait"), true);
+            return;
         }
+        // Account selections are session-local. Don't write them into the
+        // provider preferences inherited by future drafts.
+        self.request(
+            ui,
+            json!({"type":"set_agent_feature_request","agentId":self.target.id,
+                "featureId":"oauth_account","value":account}),
+            "set_agent_feature_response",
+            Tag::AgentConfig {
+                kind: "oauth_account".into(),
+            },
+        );
+    }
+
+    fn upsert_report(&mut self, report: Value) {
+        self.usage_seen.push(get(&report, "id").clone());
+        crate::features::settings::usage_model::upsert(&mut self.usage_reports, report);
     }
 
     // ----- event processing -----
@@ -1829,7 +1937,22 @@ impl Controller {
                             "providers_snapshot_update" | "usage.list_reports.update"
                         ) =>
                 {
-                    host_events.push(event.clone());
+                    // An update and its terminal response can arrive in the
+                    // same batch. Consume updates before removing the tag.
+                    if event["type"] == "usage.list_reports.update" {
+                        let payload = get(event, "payload");
+                        let request = s(get(payload, "requestId"));
+                        if self
+                            .requests
+                            .values()
+                            .any(|tag| matches!(tag, Tag::Usage { request: r, .. } if r == request))
+                        {
+                            self.upsert_report(get(payload, "report").clone());
+                            out.redraw = true;
+                        }
+                    } else {
+                        host_events.push(event.clone());
+                    }
                 }
                 CoreEvent::Connected { host_id, .. } if host_id == &self.target.host_id => {
                     reconnected = true;
@@ -1872,16 +1995,6 @@ impl Controller {
                 return;
             }
             self.reload_providers(ui);
-        } else if kind == "usage.list_reports.update" {
-            let request = s(get(payload, "requestId"));
-            let ours = self
-                .requests
-                .values()
-                .any(|tag| matches!(tag, Tag::Usage { request: r, .. } if r == request));
-            if ours {
-                self.upsert_report(get(payload, "report").clone());
-                out.redraw = true;
-            }
         }
     }
 
@@ -1902,8 +2015,8 @@ impl Controller {
             Tag::CheckoutStatus => "checkout_status_request",
             Tag::CheckoutForge => "checkout_pr_status_request",
             Tag::ForgeAuto { .. } | Tag::ForgePicker { .. } => "forge.search.request",
+            Tag::AgentConfig { kind } if kind == "oauth_account" => "set_agent_feature_request",
             Tag::AgentConfig { .. } => "agent.config.apply.request",
-            Tag::Cancel => "cancel_agent_request",
             Tag::Archive { .. } => "archive_agent_request",
             Tag::Upload => "",
             Tag::Usage { .. } => "usage.list_reports.request",
@@ -2025,9 +2138,12 @@ impl Controller {
                     Err(error) => self.forge_picker_error = Some(error),
                 }
             }
-            Tag::AgentConfig { .. } => {
+            Tag::AgentConfig { kind } => {
                 if let Err(error) = checked {
                     ui.toast(error, true);
+                } else if kind == "oauth_account" {
+                    self.usage_reports.clear();
+                    ui.toast(t("usageAnalytics.switched"), false);
                 }
                 if !self
                     .requests
@@ -2036,14 +2152,6 @@ impl Controller {
                 {
                     out.reload_agent = Some(self.target.id.clone());
                     self.load_commands(ui);
-                }
-            }
-            Tag::Cancel => {
-                self.cancelling = false;
-                if let Err(error) = checked
-                    && !error.trim().is_empty()
-                {
-                    ui.toast(error, true);
                 }
             }
             Tag::Archive { fresh, config } => match checked {
@@ -2110,63 +2218,29 @@ impl Controller {
                     self.upload_errors.clear();
                 }
             }
-            Tag::Usage { refresh: None, .. } => match checked {
-                Ok(payload) => {
-                    if get(&payload, "complete") == &Value::Bool(false) {
-                        self.usage_error = Some(t("composer.errors.usagePartial"));
-                        return;
+            Tag::Usage { refresh, .. } => {
+                self.usage_settled = true;
+                self.usage_refreshing.clear();
+                self.usage_error = match checked {
+                    Ok(payload) if payload["complete"] == false => {
+                        Some(t("composer.errors.usagePartial"))
                     }
-                    if let Some(finished) = payload.get("reports").and_then(Value::as_array) {
-                        // model.ts settleReports: keep shown order, drop missing, append new.
-                        let mut by_id: Vec<Value> = finished.clone();
-                        let mut settled = Vec::new();
-                        for shown in &self.usage_reports {
-                            if let Some(index) =
-                                by_id.iter().position(|r| get(r, "id") == get(shown, "id"))
-                            {
-                                let arriving = by_id.remove(index);
-                                settled.push(
-                                    if s(get(&arriving, "fetchedAt")) >= s(get(shown, "fetchedAt"))
-                                    {
-                                        arriving
-                                    } else {
-                                        shown.clone()
-                                    },
-                                );
+                    Ok(payload) => {
+                        // Older hosts returned all rows with the response.
+                        if let Some(rows) = payload["reports"].as_array() {
+                            for row in rows {
+                                self.upsert_report(row.clone());
                             }
                         }
-                        settled.extend(by_id);
-                        self.usage_reports = settled;
+                        self.usage_reports
+                            .retain(|row| self.usage_seen.contains(get(row, "id")));
+                        self.usage_refresh_failed.clear();
+                        None
                     }
-                    self.usage_settled = true;
-                }
-                Err(error) => self.usage_error = Some(error),
-            },
-            Tag::Usage {
-                refresh: Some(report_id),
-                ..
-            } => {
-                self.usage_refreshing.retain(|r| r != &report_id);
-                match checked {
-                    Ok(payload) if get(&payload, "complete") != &Value::Bool(false) => {
-                        let fresh = list_ref(get(&payload, "reports"))
-                            .iter()
-                            .find(|r| get(r, "id") == &report_id)
-                            .cloned();
-                        match fresh {
-                            Some(report) => {
-                                if let Some(index) = self
-                                    .usage_reports
-                                    .iter()
-                                    .position(|r| get(r, "id") == &report_id)
-                                {
-                                    self.usage_reports[index] = report;
-                                }
-                            }
-                            None => self.usage_reports.retain(|r| get(r, "id") != &report_id),
-                        }
-                    }
-                    _ => self.usage_refresh_failed.push(report_id),
+                    Err(error) => Some(error),
+                };
+                if let Some(id) = refresh.filter(|_| self.usage_error.is_some()) {
+                    self.usage_refresh_failed.push(id);
                 }
             }
         }
@@ -2224,17 +2298,25 @@ impl Controller {
                     }
                 }
                 PanelNotice::CheckFinished {
-                    error, message_id, ..
+                    key,
+                    error,
+                    message_id,
                 } => {
+                    if !key.is_empty() && key != self.key {
+                        continue;
+                    }
                     self.checking = false;
                     let resume = self
                         .pending_queue_now
                         .take()
-                        .filter(|pending| s(get(pending, "messageId")) == message_id);
+                        .filter(|(pending, generation)| {
+                            s(&pending["messageId"]) == message_id
+                                && *generation == self.stop_generation()
+                        });
                     match error {
                         Some(error) => self.fail(error),
                         None => {
-                            if let Some(message) = resume {
+                            if let Some((message, _)) = resume {
                                 let receipt =
                                     get(get(&self.draft(), "receipts"), &message_id).clone();
                                 if receipt_can_retry(&receipt) {
@@ -2384,7 +2466,10 @@ mod tests {
         ] {
             composer.response(&mut ui, Tag::Upload, Ok(result), &mut out);
         }
-        assert_eq!(composer.uploading.first().map(String::as_str), Some("last.txt"));
+        assert_eq!(
+            composer.uploading.first().map(String::as_str),
+            Some("last.txt")
+        );
         composer.response(
             &mut ui,
             Tag::Upload,
@@ -2393,7 +2478,10 @@ mod tests {
         );
 
         assert!(!composer.uploading());
-        assert_eq!(maps(get(&composer.draft(), "attachments")), vec![first, last]);
+        assert_eq!(
+            maps(get(&composer.draft(), "attachments")),
+            vec![first, last]
+        );
         assert!(ui.effects.iter().any(|effect| matches!(
             effect, UiEffect::Toast { message, is_error: true }
                 if message == "missing.txt: File disappeared"

@@ -198,7 +198,6 @@ pub enum ActionKind {
     Archive,
     Delete,
     Detach,
-    Cancel,
     Fork,
     Rewind {
         mode: String,
@@ -230,6 +229,8 @@ pub enum ActionKind {
     StopProviderTask {
         token: String,
     },
+    RerunProviderJob,
+    AcknowledgeProviderJob,
     LookupFile {
         token: String,
         target: super::links::InlinePathTarget,
@@ -498,10 +499,11 @@ impl ChatSession {
 
     pub fn running(&self, create_handoff: bool) -> bool {
         self.execution() == ExecutionStatus::Ready
-            && (get(&self.agent, "status") == "running"
-                || !get(&self.agent, "activeTurn").is_null()
+            && ((self.agent["snapshotAvailability"] != "last_persisted"
+                && (self.agent["status"] == "running" || !self.agent["activeTurn"].is_null()))
                 || (create_handoff
-                    && (map(&self.agent).is_empty() || get(&self.agent, "status") == "idle")))
+                    && !self.live_observed
+                    && (map(&self.agent).is_empty() || self.agent["status"] == "idle")))
     }
 
     /// Sends, send-now and agent controls need a live snapshot.
@@ -1468,12 +1470,22 @@ impl ChatSession {
     // ── authoritative pages ─────────────────────────────────────────────
 
     /// session-stream-reducers.ts processTimelineResponse.
-    fn apply_page(&mut self, io: &mut Io, direction: &str, result: &mut Value, force_replace: bool) {
+    fn apply_page(
+        &mut self,
+        io: &mut Io,
+        direction: &str,
+        result: &mut Value,
+        force_replace: bool,
+    ) {
         let next_epoch = str_of(get(result, "epoch")).to_owned();
         if let Some(agent) = result.get_mut("agent").filter(|agent| agent.is_object()) {
             self.set_agent(agent.take());
         }
-        let row_key = if self.is_subagent() { "rows" } else { "entries" };
+        let row_key = if self.is_subagent() {
+            "rows"
+        } else {
+            "entries"
+        };
         let mut incoming = result
             .get_mut(row_key)
             .and_then(Value::as_array_mut)
@@ -1809,6 +1821,12 @@ impl ChatSession {
     /// permissions. A preparing/failed provider has neither, and a
     /// last-persisted observation cannot revoke or grant what live events reported.
     fn set_agent(&mut self, value: Value) {
+        if self.live_observed
+            && value["snapshotAvailability"] == "last_persisted"
+            && !value["preparation"].is_object()
+        {
+            return;
+        }
         self.agent = value;
         if get(&self.agent, "preparation").is_object() {
             self.permissions.clear();
@@ -1952,11 +1970,14 @@ impl ChatSession {
                 get(payload, "timestamp").clone()
             };
             if let Some(obj) = self.agent.as_object_mut() {
+                obj.remove("snapshotAvailability");
                 obj.insert("status".into(), json!("running"));
-                obj.insert(
-                    "activeTurn".into(),
-                    json!({"turnId": turn_id, "startedAt": started_at}),
-                );
+                if !same_turn || !active.is_object() {
+                    obj.insert(
+                        "activeTurn".into(),
+                        json!({"turnId": turn_id, "startedAt": started_at}),
+                    );
+                }
             }
             if let Some(turn_id) = turn_id {
                 let first = self
@@ -1969,6 +1990,13 @@ impl ChatSession {
                 record["startedAt"] = first;
                 Rc::make_mut(&mut self.turns).insert(turn_id, record);
             }
+        } else if ty == "turn_waiting" {
+            if let Some(active) = self.agent.get_mut("activeTurn")
+                && active.is_object()
+                && active["turnId"] == event["turnId"]
+            {
+                active["waitingFor"] = event["waitingFor"].clone();
+            }
         } else if matches!(ty, "turn_completed" | "turn_canceled" | "turn_failed") {
             // An identified terminal never closes a different identified turn.
             let turn_id = get(event, "turnId");
@@ -1980,6 +2008,7 @@ impl ChatSession {
             {
                 return;
             }
+            self.ended_create_handoff = true;
             if let Some(obj) = self.agent.as_object_mut() {
                 obj.insert(
                     "status".into(),
@@ -2261,6 +2290,41 @@ mod history_retention_tests {
         let mut session = ChatSession::new(key, true);
         session.synced = true;
         session
+    }
+
+    #[test]
+    fn interjection_wait_survives_a_duplicate_start_but_never_revives_a_stopped_run() {
+        let mut session = synced();
+        session.set_agent(json!({"status":"running","activeTurn":{"turnId":"parent"}}));
+        session.live(
+            None,
+            &Value::Null,
+            &json!({
+                "type":"turn_waiting","turnId":"parent","waitingFor":"background_work"
+            }),
+        );
+        session.live(
+            None,
+            &Value::Null,
+            &json!({"type":"turn_started","turnId":"parent"}),
+        );
+        session.live(
+            None,
+            &Value::Null,
+            &json!({"type":"turn_canceled","turnId":"previous"}),
+        );
+        assert_eq!(session.agent["activeTurn"]["waitingFor"], "background_work");
+        assert!(session.running(false));
+        session.live(
+            None,
+            &Value::Null,
+            &json!({"type":"turn_canceled","turnId":"parent"}),
+        );
+        session.set_agent(json!({
+            "status":"running","activeTurn":{"turnId":"parent"},"snapshotAvailability":"last_persisted"
+        }));
+        assert!(!session.running(true));
+        assert!(session.agent["activeTurn"].is_null());
     }
 
     fn live(session: &mut ChatSession, seq: i64, item: Value) {

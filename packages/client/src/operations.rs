@@ -140,6 +140,8 @@ operations! {
     inspect_directory_plugin => ("plugin.directory.inspect.request", "plugin.directory.inspect.response"),
     remove_plugin => ("plugin.remove.request", "plugin.remove.response"),
     invoke_plugin_rpc => ("plugin.rpc.invoke.request", "plugin.rpc.invoke.response"),
+    list_plugin_ui => ("plugin.ui.list.request", "plugin.ui.list.response"),
+    interact_with_plugin_ui => ("plugin.ui.interact.request", "plugin.ui.interact.response"),
     list_terminals => ("list_terminals_request", "list_terminals_response"),
     create_terminal => ("create_terminal_request", "create_terminal_response"),
     rename_terminal => ("terminal.rename.request", "terminal.rename.response"),

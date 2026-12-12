@@ -2089,13 +2089,12 @@ pub fn status_dot_color(
     bucket: StatusBucket,
     show_done_as_inactive: bool,
 ) -> Option<Vec4> {
-    let dark = p.is_dark;
     match bucket {
-        StatusBucket::NeedsInput => Some(theme::argb(if dark { 0xffdb932e } else { 0xffb37824 })),
-        StatusBucket::Failed => Some(theme::argb(if dark { 0xfff7796d } else { 0xfff12e2f })),
+        StatusBucket::NeedsInput => Some(p.warning),
+        StatusBucket::Failed => Some(p.danger),
         StatusBucket::Running => Some(p.running),
-        StatusBucket::Attention => Some(theme::argb(if dark { 0xff35c264 } else { 0xff299f51 })),
-        StatusBucket::Done => show_done_as_inactive.then_some(p.border),
+        StatusBucket::Attention => Some(p.success),
+        StatusBucket::Done => show_done_as_inactive.then_some(p.extra_muted),
     }
 }
 

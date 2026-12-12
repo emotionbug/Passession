@@ -1395,6 +1395,15 @@ pub fn run_command(
     action: &str,
     args: &Value,
 ) {
+    // These commands already captured their target (or are window-wide). A covered
+    // conversation must not defer them until the Settings page is dismissed.
+    if matches!(
+        action,
+        "activity.inbox" | "notifications.history" | "session.tools" | "session.handoff_at_cursor"
+    ) {
+        execute(shell, cx, ui, action, args);
+        return;
+    }
     // A page covers the workspace: there is no conversation in view to search.
     if action == "conversation.find" && shell.data.page.is_some() {
         return;
@@ -1612,17 +1621,27 @@ pub fn execute(
         "session.navigate.index" | "session.navigate.relative" => {
             navigate_session(shell, cx, ui, action, args)
         }
+        "activity.inbox" => sheets::inbox::open(shell, cx),
+        "notifications.history" => sheets::alerts::open(shell, cx, ui),
+        "session.tools" => sheets::inbox::tools(
+            shell,
+            cx,
+            ui,
+            j::text(args, "serverId"),
+            j::text(args, "agentId"),
+        ),
+        "session.handoff_at_cursor" => {
+            let target = PanelTarget::from_json(&args["target"]);
+            if target.kind == "agent" {
+                sheets::handoff::open_at_cursor(shell, cx, ui, target, args["boundary"].clone());
+            }
+        }
         "session.next-attention" => next_attention(shell, cx, ui),
         "agent.interrupt" => {
-            if let Some(target) = target.filter(|t| t.kind == "agent" && t.id.is_some()) {
-                request(
-                    shell,
-                    ui,
-                    &target.server_id,
-                    json!({ "type": "cancel_agent_request", "agentId": target.id }),
-                    "cancel_agent_response",
-                    Pending::Plain,
-                );
+            if let Some(target) = target.filter(|t| t.kind == "agent")
+                && let Some(id) = target.id.as_deref()
+            {
+                crate::features::composer::request_stop(ui, &target.server_id, id);
             }
         }
         "app.new-window" => request_new_window(),
@@ -2450,6 +2469,7 @@ pub fn click(
             }
         }
         "empty:new" | "nav:new-workspace" => new_session(shell, cx, ui),
+        "nav:inbox" => sheets::inbox::open(shell, cx),
         "nav:history" => {
             let host = selected(shell).map(|t| t.server_id).or_else(|| {
                 hosts::hosts(&state)
@@ -2727,6 +2747,7 @@ fn tab_menu(
     let compact = shell.data.compact;
     let mut entries = Vec::new();
     if agent {
+        entries.push(item("tools", tr("work.tools"), "blocks"));
         entries.push(item(
             "resume",
             tr("workspace.tabs.menu.copyResumeCommand"),
@@ -2922,6 +2943,13 @@ fn tab_menu_result(
     }
     match value {
         "terminate" => confirm_terminal_termination(shell, cx, target),
+        "tools" => sheets::inbox::tools(
+            shell,
+            cx,
+            ui,
+            &target.server_id,
+            target.id.as_deref().unwrap_or(""),
+        ),
         "resume" => copy_resume_command(shell, cx, ui, &target),
         "agentId" => copy(
             shell,
@@ -3232,6 +3260,7 @@ fn header_menu(
                 );
             }
         }
+        entries.push(item("tools", tr("work.tools"), "blocks"));
         entries.push(MenuEntry::Separator);
     }
     if shell.data.compact
@@ -3299,6 +3328,17 @@ fn header_menu_result(
         return;
     }
     match value {
+        "tools" => {
+            if let Some(target) = target {
+                sheets::inbox::tools(
+                    shell,
+                    cx,
+                    ui,
+                    &target.server_id,
+                    target.id.as_deref().unwrap_or(""),
+                );
+            }
+        }
         "rename" => {
             if let Some(target) = target {
                 rename_tab(shell, cx, ui, target);
@@ -3986,6 +4026,7 @@ pub(crate) fn session_menu(
     entries.push(MenuItem::new("rename", tr("workspace.tabs.menu.renameAgent")).entry());
     if j::is_null_or_missing(&agent, "archivedAt") {
         entries.push(MenuItem::new("reload", tr("workspace.tabs.menu.reloadAgent")).entry());
+        entries.push(item("tools", tr("work.tools"), "blocks"));
     }
     entries.push(MenuItem::new("archive", tr("agentList.archiveSheet.archive")).entry());
     menu(
@@ -4020,6 +4061,7 @@ fn session_action(
         }
     };
     match action {
+        "tools" => sheets::inbox::tools(shell, cx, ui, host_id, &agent_id),
         "open" => open_agent(shell, ui, host_id, &agent_id, None, TabPlacement::Main),
         "rename" => prompt(
             shell,
@@ -4729,17 +4771,22 @@ fn process_routes(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
     if !shell.is_main() || hosts::hosts(&ui.state).is_empty() {
         return;
     }
-    while let Some(route) = ROUTES.with(|routes| routes.borrow().front().cloned()) {
+    // Try each tap once this pass. A disconnected host must not block other hosts;
+    // do not hold the RefCell borrow across navigation (which can enqueue more taps).
+    let pending = ROUTES.with(|routes| routes.borrow().len());
+    for _ in 0..pending {
+        let Some(route) = ROUTES.with(|routes| routes.borrow_mut().pop_front()) else {
+            break;
+        };
         if !open_route(shell, cx, ui, &route) {
-            return;
+            queue_route(shell, route);
         }
-        ROUTES.with(|routes| routes.borrow_mut().pop_front());
     }
 }
 
 /// Opens `route` in this window; `false` while its host is not known (or not connected for
 /// projects) yet.
-fn open_route(
+pub(crate) fn open_route(
     shell: &mut PaseoShell,
     cx: &mut Cx,
     ui: &mut UiContext,
@@ -4787,6 +4834,14 @@ fn open_route(
                     choose_any_host(shell, cx, ui, HostPurpose::ProjectPath(path.clone()), None)
                 }
             }
+            true
+        }
+        PlatformRoute::HostUsage { server_id } => {
+            if crate::shell::activity::exact_host(&ui.state, server_id).is_none() {
+                return false;
+            }
+            overlays::dismiss_all(shell, cx, ui);
+            open_settings(shell, cx, Some(server_id.clone()), "host/usage");
             true
         }
         PlatformRoute::HostNewTab { server_id } => {

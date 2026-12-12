@@ -2357,6 +2357,7 @@
                   "type": "string",
                   "const": "update_agent_request"
                 },
+                "acknowledgeBackgroundJob": { "type": "string", "minLength": 1 },
                 "agentId": {
                   "type": "string"
                 },
@@ -3781,6 +3782,53 @@
             {
               "type": "object",
               "properties": {
+                "type": {"type": "string", "const": "plugin.ui.list.request"},
+                "requestId": {"type": "string"},
+                "after": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 80}
+              },
+              "required": ["type", "requestId"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "plugin.ui.interact.request"},
+                "requestId": {"type": "string"},
+                "pluginId": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 80},
+                "generation": {"type": "string", "minLength": 36, "maxLength": 36},
+                "interaction": {
+                  "type": "object",
+                  "oneOf": [
+                    {
+                      "properties": {"kind": {"enum": ["view", "readSettings"]}},
+                      "required": ["kind"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "properties": {
+                        "kind": {"const": "run"},
+                        "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 80}
+                      },
+                      "required": ["kind", "id"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "properties": {
+                        "kind": {"const": "saveSetting"},
+                        "id": {"type": "string", "pattern": "^[a-z][a-zA-Z0-9_-]*$", "maxLength": 80},
+                        "value": {"type": ["integer", "boolean"]},
+                        "revision": {"type": "string", "pattern": "^(missing|[a-f0-9]{64})$"}
+                      },
+                      "required": ["kind", "id", "value", "revision"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "required": ["type", "requestId", "pluginId", "generation", "interaction"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "plugin.rpc.invoke.request"
@@ -5066,6 +5114,9 @@
                   "type": "string",
                   "const": "usage.list_reports.request"
                 },
+                "analytics": {
+                  "type": "boolean"
+                },
                 "agentId": {
                   "type": "string"
                 },
@@ -5900,6 +5951,9 @@
                 "agentId": {
                   "type": "string"
                 },
+                "structuredHandoff": {
+                  "type": "boolean"
+                },
                 "boundaryCursor": {
                   "type": "object",
                   "properties": {
@@ -6033,6 +6087,46 @@
                 "value",
                 "requestId"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"const": "agent.team.get_config.request", "type": "string"},
+                "requestId": {"type": "string"},
+                "agentId": {"type": "string"}
+              },
+              "required": ["type", "requestId", "agentId"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"const": "agent.team.save_config.request", "type": "string"},
+                "requestId": {"type": "string"},
+                "agentId": {"type": "string"},
+                "revision": {"type": "string", "maxLength": 36},
+                "projectId": {"type": "string"},
+                "provider": {"type": "string"},
+                "team": {"type": "object"},
+                "nativeEnabled": {"type": "boolean"}
+              },
+              "required": ["type", "requestId", "agentId", "revision", "projectId", "provider", "team", "nativeEnabled"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"const": "agent.team.assign_role.request", "type": "string"},
+                "requestId": {"type": "string"},
+                "agentId": {"type": "string"},
+                "revision": {"type": "string", "maxLength": 36},
+                "projectId": {"type": "string"},
+                "provider": {"type": "string"},
+                "cwd": {"type": "string"},
+                "assignmentId": {"type": "string", "minLength": 36, "maxLength": 36},
+                "role": {"enum": ["lead", "explore", "implement", "review", "verify"]},
+                "title": {"type": "string", "minLength": 1, "maxLength": 256},
+                "task": {"type": "string", "minLength": 1, "maxLength": 16384}
+              },
+              "required": ["type", "requestId", "agentId", "revision", "projectId", "provider", "cwd", "assignmentId", "role", "title", "task"]
             },
             {
               "type": "object",
@@ -10703,6 +10797,62 @@
                 "requestId",
                 "room"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.list.request"},
+                "revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "requestId": {"type": "string"},
+                "workspaceId": {"type": "string", "minLength": 1},
+                "workflowId": {"type": "string", "minLength": 1}
+              },
+              "required": ["type", "requestId", "workspaceId"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.save.request"},
+                "requestId": {"type": "string"},
+                "workspaceId": {"type": "string", "minLength": 1},
+                "workflowId": {"type": "string", "minLength": 1},
+                "revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+                "definition": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "steps": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 16,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "provider": {"type": "string", "minLength": 1, "maxLength": 96},
+                          "model": {"type": ["string", "null"], "maxLength": 256},
+                          "prompt": {"type": "string", "minLength": 1, "maxLength": 8192},
+                          "requireApproval": {"type": "boolean"}
+                        },
+                        "required": ["provider", "prompt", "requireApproval"]
+                      }
+                    }
+                  },
+                  "required": ["name", "steps"]
+                }
+              },
+              "required": ["type", "requestId", "workspaceId", "workflowId", "revision", "definition"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.control.request"},
+                "requestId": {"type": "string"},
+                "workspaceId": {"type": "string", "minLength": 1},
+                "workflowId": {"type": "string", "minLength": 1},
+                "revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+                "action": {"enum": ["start", "approve", "stop", "retry", "delete"]}
+              },
+              "required": ["type", "requestId", "workspaceId", "workflowId", "revision", "action"]
             },
             {
               "type": "object",

@@ -556,10 +556,12 @@ mod tests {
             .get_or_init(|| async { AgentStorage::new(app.home.clone()) })
             .await;
         let id = "00000000-0000-4000-8000-000000000045";
-        store.upsert(json!({
-            "id":id,"provider":"mock","cwd":root.path(),"lastStatus":"closed",
-            "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
-        })).await?;
+        store
+            .upsert(json!({
+                "id":id,"provider":"mock","cwd":root.path(),"lastStatus":"closed",
+                "createdAt":"2026-10-24T00:00:00.000Z","updatedAt":"2026-10-31T00:00:00.000Z"
+            }))
+            .await?;
         let path = manager.timeline_path(id)?;
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
         tokio::fs::write(&path, b"not a timeline database").await?;
@@ -570,8 +572,10 @@ mod tests {
             child_agent_id: id.into(),
             server_id: None,
             require_parent_ownership: None,
+            delegation_id: None,
         };
-        let observation = Observation::open(Arc::downgrade(&app), record, &CancellationToken::new());
+        let observation =
+            Observation::open(Arc::downgrade(&app), record, &CancellationToken::new());
         let outcome = tokio::time::timeout(Duration::from_secs(1), observation.next()).await??;
         assert_eq!(outcome.final_snapshot.unwrap()["status"], "closed");
         assert!(outcome.last_message.is_none());

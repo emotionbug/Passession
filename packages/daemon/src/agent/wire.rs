@@ -10,8 +10,8 @@ mod observation;
 #[path = "wire_projection.rs"]
 mod projection;
 pub(crate) use observation::legacy_attention_eligible;
-pub(crate) use projection::{project_legacy_event, serialize_stream_event, snapshot_payload};
 pub(super) use projection::stream_message;
+pub(crate) use projection::{project_legacy_event, serialize_stream_event, snapshot_payload};
 
 /// Deliver durable receipt updates to event subscribers that may act on the
 /// receipt's agent. Clients refetch after reconnecting, so a lagged stream is
@@ -76,10 +76,12 @@ pub(super) async fn handle(
                         "messageId",
                         "sourceAgentId",
                         "sourceAgentServerId",
+                        "delegationId",
                         "activeTurnBehavior",
                         "sessionMode",
                         "unarchive",
                         "expectedPersistence",
+                        "toolMessage",
                     ] {
                         if let Some(value) = message.get(field) {
                             input[field] = value.clone();

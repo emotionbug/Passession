@@ -32,6 +32,8 @@ struct FinishSubscription {
     server_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     require_parent_ownership: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation_id: Option<String>,
 }
 type Pair = (String, String, Option<String>);
 impl FinishSubscription {
@@ -56,6 +58,9 @@ impl FinishSubscription {
 struct Watch {
     records: Vec<FinishSubscription>,
     cancel: CancellationToken,
+    // Shutdown still flushes admitted messages. Withdrawal must stop delivery
+    // even after the observer has handed a callback to the recipient queue.
+    withdrawn: CancellationToken,
     pending: AtomicBool,
     decision: watch::Sender<Option<bool>>,
 }
@@ -86,8 +91,21 @@ struct State {
     server_id: String,
     records: Vec<FinishSubscription>,
     watches: BTreeMap<Pair, Vec<Arc<Watch>>>,
+    delegations: BTreeMap<String, Delegation>,
     tasks: usize,
 }
+struct Delegation {
+    id: String,
+    children: HashSet<(String, String)>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct RemoteChild {
+    pub server: String,
+    pub child: String,
+    pub delegation: String,
+}
+
 struct Inner {
     app: Weak<AppState>,
     state: Mutex<State>,
@@ -174,6 +192,145 @@ impl FinishSubscriptions {
                 && watches.iter().any(|watch| !watch.cancel.is_cancelled())
         })
     }
+    // A child may outlive a turn, or opt out of notifications entirely. Keep
+    // the delegation separate from the observer until the operator intervenes.
+    pub(crate) async fn delegation_id(&self, caller: &str) -> String {
+        let mut state = self.inner.state.lock().await;
+        state
+            .delegations
+            .entry(caller.to_owned())
+            .or_insert_with(|| Delegation {
+                id: uuid::Uuid::new_v4().to_string(),
+                children: HashSet::new(),
+            })
+            .id
+            .clone()
+    }
+
+    pub(super) async fn owns_delegation(&self, caller: &str, id: &str) -> bool {
+        self.inner
+            .state
+            .lock()
+            .await
+            .delegations
+            .get(caller)
+            .is_some_and(|run| run.id == id)
+    }
+
+    pub(crate) async fn track_remote(
+        &self,
+        caller: &str,
+        server: &str,
+        child: &str,
+        delegation: &str,
+    ) -> bool {
+        let mut state = self.inner.state.lock().await;
+        let Some(run) = state
+            .delegations
+            .get_mut(caller)
+            .filter(|run| run.id == delegation)
+        else {
+            return false;
+        };
+        run.children.insert((server.to_owned(), child.to_owned()));
+        true
+    }
+
+    /// Only these stored agents can bridge a live delegation when a runtime
+    /// has been unloaded. Do not enumerate the archive or resume a provider.
+    pub(super) async fn delegation_links(&self) -> Vec<String> {
+        let state = self.inner.state.lock().await;
+        let mut links: Vec<_> = state
+            .watches
+            .keys()
+            .map(|(owner, child, server)| {
+                if server.is_none() {
+                    child.clone()
+                } else {
+                    owner.clone()
+                }
+            })
+            .collect();
+        links.extend(
+            state
+                .delegations
+                .iter()
+                .filter(|(_, run)| !run.children.is_empty())
+                .map(|(owner, _)| owner.clone()),
+        );
+        links
+    }
+
+    pub(super) async fn withdraw(
+        &self,
+        caller: &str,
+        children: &HashSet<String>,
+    ) -> (Option<String>, HashSet<RemoteChild>, Result<()>) {
+        let mut state = self.inner.state.lock().await;
+        let mut remote = HashSet::new();
+        let mut delegation = None;
+        if let Some(run) = state.delegations.remove(caller) {
+            for (server, child) in run.children {
+                remote.insert(RemoteChild {
+                    server,
+                    child,
+                    delegation: run.id.clone(),
+                });
+            }
+            delegation = Some(run.id);
+        }
+        let mut watches = Vec::new();
+        for ((parent, child, server), group) in &state.watches {
+            if parent != caller {
+                continue;
+            }
+            for watch in group {
+                let owned = match server {
+                    None => {
+                        children.contains(child)
+                            || watch
+                                .records
+                                .iter()
+                                .any(|r| r.delegation_id.is_some() && r.delegation_id == delegation)
+                    }
+                    Some(server) => {
+                        let mut owned = false;
+                        for record in &watch.records {
+                            if let Some(delegation) = &record.delegation_id {
+                                remote.insert(RemoteChild {
+                                    server: server.clone(),
+                                    child: child.clone(),
+                                    delegation: delegation.clone(),
+                                });
+                                owned = true;
+                            }
+                        }
+                        owned
+                            || watch
+                                .records
+                                .iter()
+                                .all(|r| r.require_parent_ownership == Some(true))
+                    }
+                };
+                if owned {
+                    watches.push(watch.clone());
+                }
+            }
+        }
+        let ids = watches
+            .iter()
+            .flat_map(|watch| watch.records.iter().map(|r| r.id.as_str()))
+            .collect();
+        for watch in &watches {
+            stop(&mut state, watch);
+        }
+        self.inner.changed.notify_waiters();
+        // The provider must still be stopped if durable removal fails. Surface
+        // the failure to Stop after withdrawing the live dispatches.
+        let persisted = remove_ids(&mut state, &ids).await;
+        (delegation, remote, persisted)
+    }
+
     pub async fn register(&self, mut input: Value, pending: bool) -> Result<FinishRegistration> {
         self.initialize().await?;
         input
@@ -192,6 +349,14 @@ impl FinishSubscriptions {
         }
         if record.server_id.as_deref() == Some(state.server_id.as_str()) {
             record.server_id = None;
+        }
+        if let Some(delegation) = &record.delegation_id
+            && state
+                .delegations
+                .get(&record.caller_agent_id)
+                .is_none_or(|run| run.id != *delegation)
+        {
+            bail!("Delegation was interrupted before notification registration");
         }
         let mut records = state.records.clone();
         records.push(record.clone());
@@ -285,6 +450,7 @@ fn attach(
     let watch = Arc::new(Watch {
         records,
         cancel: CancellationToken::new(),
+        withdrawn: CancellationToken::new(),
         pending: AtomicBool::new(pending),
         decision,
     });
@@ -306,6 +472,7 @@ fn attach(
 }
 fn stop(state: &mut State, watch: &Arc<Watch>) {
     watch.stop();
+    watch.withdrawn.cancel();
     let key = watch.key();
     if let Some(group) = state.watches.get_mut(&key) {
         group.retain(|other| !Arc::ptr_eq(other, watch));
@@ -480,8 +647,9 @@ async fn deliver(
     record: &FinishSubscription,
     outcome: &Outcome,
     permissions: &mut HashSet<String>,
-    cancel: &CancellationToken,
+    watch: &Watch,
 ) -> Result<bool> {
+    let cancel = &watch.cancel;
     let requests = outcome
         .final_snapshot
         .as_ref()
@@ -531,7 +699,10 @@ async fn deliver(
         let input = json!({"recipientId":record.caller_agent_id,"prompt":notification_body(record, server, title, outcome, request),
             "source":{"kind":"agent-notification","agentId":record.child_agent_id,"serverId":server,"title":title,"event":event},
             "activeTurnBehavior":"steer","unarchive":false});
-        let receipt = tokio::select! { _ = cancel.cancelled() => bail!("Finish subscription canceled"), receipt = queue.enqueue(input) => receipt? };
+        let receipt = tokio::select! {
+            _ = cancel.cancelled() => bail!("Finish subscription canceled"),
+            receipt = queue.enqueue_notification(input, watch.withdrawn.clone()) => receipt?,
+        };
         receipts.push((request_id, receipt));
     }
     // A successful permission is remembered even when another request in this checkpoint fails.
@@ -654,7 +825,7 @@ async fn run(inner: &Arc<Inner>, watch: &Arc<Watch>) {
                     &record,
                     pending.as_ref().unwrap(),
                     &mut permissions,
-                    &watch.cancel,
+                    watch,
                 )
                 .await?;
             }
@@ -705,6 +876,7 @@ mod tests {
             child_agent_id: "child".into(),
             server_id: None,
             require_parent_ownership: Some(true),
+            delegation_id: None,
         }
     }
     #[tokio::test]
@@ -761,11 +933,15 @@ mod tests {
         tokio::fs::write(&push_path, b"not json").await?;
         let service = &app.agents.notifications;
         let registration = service
-            .register(json!({"callerAgentId":"parent","childAgentId":"child"}), true)
+            .register(
+                json!({"callerAgentId":"parent","childAgentId":"child"}),
+                true,
+            )
             .await?;
 
         let path = app.home.join("finish-subscriptions.json");
-        let records: Vec<FinishSubscription> = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        let records: Vec<FinishSubscription> =
+            serde_json::from_slice(&tokio::fs::read(path).await?)?;
         assert_eq!(records[0].id, registration.watch.records[0].id);
         assert_eq!(tokio::fs::read(push_path).await?, b"not json");
         service.shutdown().await?;
@@ -782,6 +958,7 @@ mod tests {
         let watch = Watch {
             records: vec![first, next],
             cancel: CancellationToken::new(),
+            withdrawn: CancellationToken::new(),
             pending: AtomicBool::new(false),
             decision,
         };

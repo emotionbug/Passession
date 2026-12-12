@@ -11570,6 +11570,49 @@
             {
               "type": "object",
               "properties": {
+                "type": {"type": "string", "const": "plugin.ui.list.response"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "entries": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "pluginId": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 80},
+                          "generation": {"type": "string", "minLength": 36, "maxLength": 36},
+                          "ui": {"type": "object"}
+                        },
+                        "required": ["pluginId", "generation", "ui"]
+                      }
+                    },
+                    "next": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 80}
+                  },
+                  "required": ["requestId", "entries"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "plugin.ui.interact.response"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "output": {"type": "object"}
+                  },
+                  "required": ["requestId", "output"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "plugin.rpc.invoke.response"
@@ -12549,6 +12592,39 @@
                         "agent": {
                           "type": "object",
                           "properties": {
+                            "backgroundWorkSummary": {
+                              "type": "object",
+                              "properties": {
+                                "running": { "type": "integer", "minimum": 0 },
+                                "recent": { "type": "integer", "minimum": 0 },
+                                "failed": { "type": "integer", "minimum": 0 }
+                              },
+                              "required": ["running", "failed"]
+                            },
+                            "backgroundWorkHistory": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": { "type": "string" },
+                                  "kind": { "type": "string" },
+                                  "description": { "type": "string" },
+                                  "status": { "type": "string" },
+                                  "background": { "type": "boolean" },
+                                  "command": { "type": "string" },
+                                  "startedAtMs": { "type": "integer" },
+                                  "finishedAtMs": { "type": "integer" },
+                                  "reviewed": { "type": "boolean" },
+                                  "exitCode": { "type": "integer" },
+                                  "output": { "type": "string" },
+                                  "outputTruncated": { "type": "boolean" },
+                                  "resultSummary": { "type": "string" },
+                                  "toolCallId": { "type": "string" },
+                                  "rerunCwd": { "type": "string" }
+                                },
+                                "required": ["id", "kind", "description", "status", "background", "finishedAtMs"]
+                              }
+                            },
                             "liveProviderTasks": {
                               "type": "array",
                               "items": {
@@ -25912,6 +25988,39 @@
                         {
                           "type": "object",
                           "properties": {
+                            "backgroundWorkSummary": {
+                              "type": "object",
+                              "properties": {
+                                "running": { "type": "integer", "minimum": 0 },
+                                "recent": { "type": "integer", "minimum": 0 },
+                                "failed": { "type": "integer", "minimum": 0 }
+                              },
+                              "required": ["running", "failed"]
+                            },
+                            "backgroundWorkHistory": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "id": { "type": "string" },
+                                  "kind": { "type": "string" },
+                                  "description": { "type": "string" },
+                                  "status": { "type": "string" },
+                                  "background": { "type": "boolean" },
+                                  "command": { "type": "string" },
+                                  "startedAtMs": { "type": "integer" },
+                                  "finishedAtMs": { "type": "integer" },
+                                  "reviewed": { "type": "boolean" },
+                                  "exitCode": { "type": "integer" },
+                                  "output": { "type": "string" },
+                                  "outputTruncated": { "type": "boolean" },
+                                  "resultSummary": { "type": "string" },
+                                  "toolCallId": { "type": "string" },
+                                  "rerunCwd": { "type": "string" }
+                                },
+                                "required": ["id", "kind", "description", "status", "background", "finishedAtMs"]
+                              }
+                            },
                             "liveProviderTasks": {
                               "type": "array",
                               "items": {
@@ -36349,6 +36458,18 @@
                     },
                     "agentId": {
                       "type": "string"
+                    },
+                    "handoff": {
+                      "type": "object",
+                      "properties": {
+                        "nativeOmp": { "type": "boolean" },
+                        "goal": { "type": "string" },
+                        "work": { "type": "string" },
+                        "messages": { "type": "string" },
+                        "filesTests": { "type": "string" },
+                        "unresolved": { "type": "string" }
+                      },
+                      "required": ["goal", "work", "messages", "filesTests", "unresolved"]
                     },
                     "attachment": {
                       "anyOf": [
@@ -52784,6 +52905,77 @@
             {
               "type": "object",
               "properties": {
+                "type": {"const": "agent.team.get_config.response", "type": "string"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "success": {"type": "boolean"},
+                    "error": {"type": ["string", "null"]},
+                    "revision": {"type": "string"},
+                    "team": {"type": "object"},
+                    "nativeEnabled": {"type": "boolean"},
+                    "nativeSupported": {"type": "boolean"},
+                    "nativeNames": {"type": "object"},
+                    "provider": {"type": "string"},
+                    "projectId": {"type": "string"},
+                    "project": {"type": ["string", "null"]}
+                  },
+                  "required": ["requestId", "success", "error"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"const": "agent.team.save_config.response", "type": "string"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "success": {"type": "boolean"},
+                    "error": {"type": ["string", "null"]},
+                    "revision": {"type": "string"},
+                    "team": {"type": "object"},
+                    "nativeEnabled": {"type": "boolean"},
+                    "nativeSupported": {"type": "boolean"},
+                    "nativeNames": {"type": "object"},
+                    "provider": {"type": "string"},
+                    "projectId": {"type": "string"},
+                    "project": {"type": ["string", "null"]}
+                  },
+                  "required": ["requestId", "success", "error"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"const": "agent.team.assign_role.response", "type": "string"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "success": {"type": "boolean"},
+                    "error": {"type": ["string", "null"]},
+                    "agentId": {"type": "string"},
+                    "initialPromptStarted": {"type": "boolean"},
+                    "assignmentError": {"type": ["string", "null"]},
+                    "selectedModel": {"type": "string"},
+                    "selectedEffort": {"type": ["string", "null"]},
+                    "reportedModel": {"type": ["string", "null"]},
+                    "reportedEffort": {"type": ["string", "null"]}
+                  },
+                  "required": ["requestId", "success", "error"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "agent.config.apply.response"
@@ -64402,6 +64594,12 @@
                         "fetchedAt": {
                           "type": "string"
                         },
+                        "observedAt": {
+                          "type": "string"
+                        },
+                        "analytics": {
+                          "type": "object"
+                        },
                         "sourceId": {
                           "type": "string"
                         },
@@ -65005,6 +65203,9 @@
                 "payload": {
                   "type": "object",
                   "properties": {
+                    "measuredUsage": {
+                      "type": "object"
+                    },
                     "requestId": {
                       "type": "string"
                     },
@@ -65744,6 +65945,9 @@
                         "needs_input"
                       ]
                     },
+                    "timestamp": {
+                      "type": "string"
+                    },
                     "title": {
                       "type": "string"
                     },
@@ -66328,6 +66532,55 @@
                 "type",
                 "payload"
               ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.list.response"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "error": {"type": ["string", "null"]},
+                    "unchanged": {"type": "boolean"},
+                    "workflows": {"type": "array", "items": {"type": "object"}}
+                  },
+                  "required": ["requestId", "error"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.save.response"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "error": {"type": ["string", "null"]},
+                    "workflow": {"type": "object"}
+                  },
+                  "required": ["requestId", "error"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {"type": "string", "const": "automation.workflow.control.response"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "error": {"type": ["string", "null"]},
+                    "workflow": {"type": ["object", "null"]}
+                  },
+                  "required": ["requestId", "error"]
+                }
+              },
+              "required": ["type", "payload"]
             },
             {
               "type": "object",

@@ -317,6 +317,9 @@ pub enum PlatformRoute {
         path: String,
         server_id: Option<String>,
     },
+    HostUsage {
+        server_id: String,
+    },
     HostNewTab {
         server_id: String,
     },
@@ -346,6 +349,11 @@ impl PlatformRoute {
                 server_id,
                 agent_id,
             });
+        }
+        if data.get("paseoLocal") == Some(&Value::Bool(true))
+            && text("destination").as_deref() == Some("usage")
+        {
+            return Some(Self::HostUsage { server_id });
         }
         Some(Self::HostNewTab { server_id })
     }
@@ -389,6 +397,14 @@ pub enum TailnetControl {
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
     Route(PlatformRoute),
+    LocalNotificationOpened(String),
+    /// A remote mobile push was opened. Locally generated notifications are recorded on send.
+    PushNotificationOpened {
+        id: String,
+        data: Map<String, Value>,
+    },
+    /// Registration or app-owned delivery failed; no private diagnostic data is retained.
+    NotificationFailure,
     SharedImages(Result<Arc<SharedImages>, ImageShareError>),
     ConnectionLink {
         url: String,

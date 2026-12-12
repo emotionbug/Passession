@@ -1,6 +1,9 @@
 //! A real local-file provider: every provider read requires a permission response.
 //! RPC reads are explicitly requested by the caller and use the same bounded reader.
 use paseo_plugin::provider::{Connection, Events, Metadata, Provider};
+use paseo_plugin::ui::{
+    Action, Badge, Bar, Content, Contribution, Metric, Setting, SettingKind, Text, Tone, Widget,
+};
 use paseo_plugin::{
     Context, Plugin, Result, Settings, SettingsDefinition, anyhow, async_trait, bail, ensure,
 };
@@ -51,10 +54,12 @@ pub fn plugin() -> Result<Plugin> {
             Ok(Value::Null)
         }
     })?;
+    let rpc_counter = created.clone();
     plugin.rpc("lifecycle.counts", move |_, _| {
-        let count = created.load(Ordering::Relaxed);
+        let count = rpc_counter.load(Ordering::Relaxed);
         async move { Ok(json!({"agentsCreated":count})) }
     })?;
+    register_ui(&mut plugin, settings.clone(), created)?;
     let hook_settings = settings.clone();
     plugin.before("agent.session_open", move |input, _| {
         let settings = hook_settings.clone();
@@ -70,6 +75,73 @@ pub fn plugin() -> Result<Plugin> {
     })?;
     plugin.provider(Inspector { settings })?;
     Ok(plugin)
+}
+
+fn register_ui(plugin: &mut Plugin, settings: Settings, created: Arc<AtomicU64>) -> Result<()> {
+    plugin.rpc("ui.view", move |_, _| {
+        let settings = settings.clone();
+        async move {
+            let bytes = limit(&settings).await?;
+            Ok(serde_json::to_value(Content {
+                widgets: vec![
+                    Widget::Card {
+                        title: Text::bilingual("File inspection", "파일 검사"),
+                        rows: vec![Metric {
+                            label: Text::bilingual("Current byte limit", "현재 바이트 제한"),
+                            value: Text { en: bytes.to_string(), ko: None },
+                        }],
+                    },
+                    Widget::Progress {
+                        label: Text::bilingual("Configured share of the 1 MiB maximum", "최대 1 MiB 대비 설정 비율"),
+                        percent: (bytes * 100 / 1048576) as u8,
+                    },
+                ],
+            })?)
+        }
+    })?;
+    plugin.rpc("ui.action.show-counts", move |_, _| {
+        let observed = created.load(Ordering::Relaxed);
+        async move {
+            Ok(serde_json::to_value(Content {
+                widgets: vec![Widget::Chart {
+                    title: Text::bilingual("Since plugin startup", "플러그인 시작 이후"),
+                    bars: vec![Bar {
+                        label: Text::bilingual("Agent creations observed", "관찰한 에이전트 생성 수"),
+                        value: u32::try_from(observed).unwrap_or(u32::MAX),
+                    }],
+                }],
+            })?)
+        }
+    })?;
+    plugin.ui(Contribution {
+        title: Text::bilingual("Workspace Inspector", "작업 공간 검사기"),
+        description: Some(Text::bilingual(
+            "Review this host's inspection settings and lifecycle totals. No session content is read by this panel.",
+            "이 호스트의 검사 설정과 수명 주기 집계를 확인합니다. 이 패널은 세션 내용을 읽지 않습니다.",
+        )),
+        badge: Some(Badge {
+            text: Text::bilingual("Local inspection", "로컬 검사"),
+            tone: Tone::Neutral,
+        }),
+        live: true,
+        actions: vec![
+            Action::Rpc { id: "show-counts".into(), label: Text::bilingual("Show lifecycle totals", "수명 주기 집계 보기") },
+            Action::Draft {
+                id: "review-workspace".into(),
+                label: Text::bilingual("Draft a workspace review", "작업 공간 검토 초안 작성"),
+                text: Text::bilingual(
+                    "Review the current workspace. Summarize its purpose, entry points, and developer setup. Do not modify files.",
+                    "현재 작업 공간을 검토하세요. 목적, 주요 진입점, 개발 환경 설정을 요약하고 파일은 수정하지 마세요.",
+                ),
+            },
+        ],
+        settings: vec![Setting {
+            id: "maxBytes".into(),
+            label: Text::bilingual("Maximum bytes per inspected file", "검사할 파일의 최대 바이트 수"),
+            control: SettingKind::Integer { min: 1, max: 1048576 },
+        }],
+    }, Some("inspection"))?;
+    Ok(())
 }
 
 async fn limit(settings: &Settings) -> Result<u64> {

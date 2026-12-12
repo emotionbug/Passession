@@ -20,6 +20,11 @@ fn plan(
 ) -> Plan {
     let mut latest: Option<(usize, i64)> = None;
     for (index, state) in states.iter().enumerate() {
+        // A background mobile connection can survive while the runtime is suspended. It
+        // must not win local delivery and prevent the OS from receiving the push.
+        if state["deviceType"] == "mobile" && state["appVisible"] == false {
+            continue;
+        }
         let Some(activity) = state["lastActivityAt"]
             .as_str()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -112,7 +117,7 @@ impl FinishSubscriptions {
         let permission = snapshot["pendingPermissions"]
             .as_array()
             .and_then(|requests| requests.last());
-        let notification = agent_payload(
+        let mut notification = agent_payload(
             reason,
             server,
             workspace,
@@ -120,6 +125,7 @@ impl FinishSubscriptions {
             assistant.as_deref(),
             permission,
         );
+        notification["data"]["attentionAt"] = timestamp.into();
         if decision.push
             && let Err(error) = self.push.enqueue(notification.clone()).await
         {
@@ -183,7 +189,10 @@ impl FinishSubscriptions {
         let server = identity["serverId"]
             .as_str()
             .context("Daemon server identity unavailable")?;
-        let mut data = json!({"serverId":server,"terminalId":id,"cwd":cwd});
+        let timestamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut data = json!({
+            "serverId":server,"terminalId":id,"cwd":cwd,"reason":reason,"attentionAt":timestamp
+        });
         if let Some(workspace) = terminal["workspaceId"].as_str().filter(|s| !s.is_empty()) {
             data["workspaceId"] = json!(workspace);
         }
@@ -200,7 +209,7 @@ impl FinishSubscriptions {
             );
         }
         let mut payload = data;
-        payload["reason"] = json!(reason);
+        payload["timestamp"] = timestamp.into();
         payload["title"] = json!(title);
         payload["body"] = json!(body);
         payload["shouldNotify"] = json!(false);
@@ -372,6 +381,27 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn notification_plan_does_not_select_background_mobile_sockets() {
+        let now = 1_700_000_000_000;
+        let mut mobile = state(now, false, "a");
+        mobile["deviceType"] = "mobile".into();
+        let desktop = state(now - 100, false, "b");
+        assert_eq!(
+            plan(&[mobile.clone()], "focusedAgentId", "a", true, now),
+            Plan { recipient: None, push: true },
+        );
+        assert_eq!(
+            plan(&[desktop.clone(), mobile.clone()], "focusedAgentId", "a", true, now),
+            Plan { recipient: Some(0), push: false },
+        );
+        mobile["appVisible"] = true.into();
+        assert_eq!(
+            plan(&[desktop, mobile], "focusedAgentId", "a", true, now),
+            Plan { recipient: None, push: false },
+        );
+    }
+
     #[test]
     fn previews_preserve_message_content_without_markdown() {
         let payload = agent_payload(

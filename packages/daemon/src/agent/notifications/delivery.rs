@@ -33,15 +33,23 @@ impl MessageReceipt {
         }
     }
 }
+struct Scope {
+    sender: String,
+    server: Option<String>,
+    delegation: Option<String>,
+    withdrawn: CancellationToken,
+}
+
 struct Admitted {
     input: Value,
     id: String,
     complete: watch::Sender<Option<DispatchResult>>,
+    scope: Arc<Scope>,
     _permit: OwnedSemaphorePermit,
 }
 struct Recipient {
     pending: Vec<Admitted>,
-    inflight: Vec<MessageReceipt>,
+    inflight: Vec<(MessageReceipt, Arc<Scope>)>,
     batch_started: Instant,
     deadline: Instant,
     changed: Arc<Notify>,
@@ -94,6 +102,15 @@ impl AgentMessageDelivery {
             })
     }
     pub async fn enqueue(&self, input: Value) -> Result<MessageReceipt> {
+        self.enqueue_notification(input, CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn enqueue_notification(
+        &self,
+        input: Value,
+        withdrawn: CancellationToken,
+    ) -> Result<MessageReceipt> {
         let permit = self
             .inner
             .capacity
@@ -101,12 +118,23 @@ impl AgentMessageDelivery {
             .acquire_owned()
             .await
             .context("Agent message delivery is closed")?;
-        self.enqueue_reserved(input, permit).await
+        self.enqueue_scoped(input, permit, withdrawn).await
     }
+
     pub(crate) async fn enqueue_reserved(
+        &self,
+        input: Value,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<MessageReceipt> {
+        self.enqueue_scoped(input, permit, CancellationToken::new())
+            .await
+    }
+
+    async fn enqueue_scoped(
         &self,
         mut input: Value,
         permit: OwnedSemaphorePermit,
+        withdrawn: CancellationToken,
     ) -> Result<MessageReceipt> {
         let recipient_id = input["recipientId"]
             .as_str()
@@ -153,6 +181,15 @@ impl AgentMessageDelivery {
             recipient.batch_started = now;
         }
         recipient.pending.push(Admitted {
+            scope: Arc::new(Scope {
+                sender: input["source"]["agentId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                server: input["source"]["serverId"].as_str().map(str::to_owned),
+                delegation: input["delegationId"].as_str().map(str::to_owned),
+                withdrawn,
+            }),
             input,
             id,
             complete,
@@ -168,6 +205,34 @@ impl AgentMessageDelivery {
         }
         Ok(receipt)
     }
+    /// Include messages that have left the quiet window but are still waiting
+    /// for the recipient's mutation lock. Never cancel a whole mixed batch.
+    pub(in crate::agent) async fn withdraw(
+        &self,
+        recipient: &str,
+        sender: &str,
+        server: Option<&str>,
+        delegation: Option<&str>,
+    ) {
+        let state = self.inner.state.lock().await;
+        let Some(recipient) = state.recipients.get(recipient) else {
+            return;
+        };
+        for scope in recipient
+            .pending
+            .iter()
+            .map(|m| &m.scope)
+            .chain(recipient.inflight.iter().map(|(_, scope)| scope))
+        {
+            if scope.sender == sender
+                && scope.server.as_deref() == server
+                && delegation.is_none_or(|id| scope.delegation.as_deref() == Some(id))
+            {
+                scope.withdrawn.cancel();
+            }
+        }
+    }
+
     pub async fn wait_for_dispatch(
         &self,
         recipient_id: &str,
@@ -182,7 +247,11 @@ impl AgentMessageDelivery {
                 .recipients
                 .get(recipient_id)
                 .map(|recipient| {
-                    let mut receipts = recipient.inflight.clone();
+                    let mut receipts: Vec<_> = recipient
+                        .inflight
+                        .iter()
+                        .map(|(receipt, _)| receipt.clone())
+                        .collect();
                     receipts.extend(recipient.pending.iter().map(|m| MessageReceipt {
                         message_id: m.id.clone(),
                         result: m.complete.subscribe(),
@@ -218,12 +287,13 @@ impl AgentMessageDelivery {
 }
 fn conflicts(group: &[Admitted], mode: Option<&str>, message: &Admitted) -> bool {
     !group.is_empty()
-        && (message.input["activeTurnBehavior"]
-            .as_str()
-            .unwrap_or("steer")
-            != group[0].input["activeTurnBehavior"]
+        && (message.scope.delegation != group[0].scope.delegation
+            || message.input["activeTurnBehavior"]
                 .as_str()
                 .unwrap_or("steer")
+                != group[0].input["activeTurnBehavior"]
+                    .as_str()
+                    .unwrap_or("steer")
             || mode
                 .zip(message.input["sessionMode"].as_str())
                 .is_some_and(|(a, b)| a != b))
@@ -247,7 +317,7 @@ fn segment(messages: Vec<Admitted>) -> Vec<Vec<Admitted>> {
     }
     groups
 }
-fn batch_request(messages: &mut [Admitted]) -> Value {
+fn batch_request(messages: &[Admitted]) -> Value {
     let text_only = messages.iter().all(|m| m.input["prompt"].is_string());
     let prompt = if text_only {
         json!(
@@ -259,18 +329,19 @@ fn batch_request(messages: &mut [Admitted]) -> Value {
         )
     } else {
         let mut blocks = Vec::new();
-        for message in messages.iter_mut() {
-            match message.input["prompt"].take() {
+        for message in messages {
+            match &message.input["prompt"] {
                 Value::String(text) => blocks.push(json!({"type":"text","text":text})),
-                Value::Array(prompt) => blocks.extend(prompt),
+                Value::Array(prompt) => blocks.extend_from_slice(prompt),
                 _ => unreachable!("enqueue validates prompts"),
             }
         }
         Value::Array(blocks)
     };
-    let mut request = json!({"prompt":prompt,"preparedAgentMessage":true,
+    let mut request = json!({"prompt":prompt,
         "clientMessageId":messages[0].id,"messageIds":messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
-        "receiptIds":messages.iter().filter(|m| m.input["receipted"] == true).map(|m| &m.id).collect::<Vec<_>>(),
+        "delegationId":messages[0].scope.delegation,
+        "delegatingAgentId":messages[0].input["delegatingAgentId"],
         "activeTurnBehavior":messages[0].input["activeTurnBehavior"].as_str().unwrap_or("steer"),
         "clearPendingPermissions":messages.iter().any(|m| m.input["clearPendingPermissions"] == true),
         "unarchive":messages.iter().any(|m| m.input["unarchive"] != false)});
@@ -316,9 +387,14 @@ async fn run_recipient(inner: Arc<Inner>, recipient_id: String) {
             let messages = std::mem::take(&mut recipient.pending);
             recipient.inflight = messages
                 .iter()
-                .map(|m| MessageReceipt {
-                    message_id: m.id.clone(),
-                    result: m.complete.subscribe(),
+                .map(|m| {
+                    (
+                        MessageReceipt {
+                            message_id: m.id.clone(),
+                            result: m.complete.subscribe(),
+                        },
+                        m.scope.clone(),
+                    )
                 })
                 .collect();
             messages
@@ -330,24 +406,9 @@ async fn run_recipient(inner: Arc<Inner>, recipient_id: String) {
             if messages.is_empty() {
                 continue;
             }
-            let request = batch_request(&mut messages);
-            let result = async {
-                let manager = inner
-                    .app
-                    .upgrade()
-                    .context("Daemon is shutting down")?
-                    .agents
-                    .clone();
-                manager
-                    .send_immediate(
-                        &json!({"kind":"system","source":"agent-message-delivery"}),
-                        &recipient_id,
-                        request,
-                    )
-                    .await
-            }
-            .await
-            .map_err(|error: anyhow::Error| error.to_string());
+            let result = dispatch_batch(&inner, &recipient_id, &mut messages)
+                .await
+                .map_err(|error| error.to_string());
             if let Err(error) = &result {
                 tracing::warn!(recipient_id, error, "Agent message delivery failed");
             }
@@ -360,6 +421,77 @@ async fn run_recipient(inner: Arc<Inner>, recipient_id: String) {
         }
     }
 }
+async fn dispatch_batch(inner: &Inner, id: &str, messages: &mut Vec<Admitted>) -> Result<Value> {
+    use crate::agent::receipts::Settlement;
+
+    let manager = inner
+        .app
+        .upgrade()
+        .context("Daemon is shutting down")?
+        .agents
+        .clone();
+    let _resident = manager.keep_runtime(id).await;
+    let mut gate = None;
+    let result = async {
+        let mut retried = false;
+        loop {
+            let Some(first) = messages.iter().find(|m| !m.scope.withdrawn.is_cancelled()) else {
+                bail!("Delegated work was interrupted");
+            };
+            let cell = manager.prepare_send(id, &first.input).await?;
+            let mutation = cell.mutation.lock().await;
+            // A Stop can win the lock while this batch waits. Retire only the
+            // withdrawn inputs and settle each receipt before releasing it.
+            for message in messages.extract_if(.., |m| m.scope.withdrawn.is_cancelled()) {
+                let reason = "Delegated work was interrupted";
+                if message.input["receipted"] == true {
+                    manager
+                        .receipts()?
+                        .settle(id, &message.id, Settlement::NotDelivered(reason.into()))
+                        .await?;
+                }
+                message.complete.send_replace(Some(Err(reason.into())));
+            }
+            if messages.is_empty() {
+                return Ok(Value::Null);
+            }
+            let input = batch_request(messages);
+            gate = dispatch_gate(id, messages);
+            let result = manager
+                .dispatch_prompt_unlocked_gated(id, &cell, &input, None, gate.as_ref())
+                .await;
+            drop(mutation);
+            if retried
+                || !result.as_ref().is_err_and(|error| {
+                    error
+                        .downcast_ref::<crate::plugins::StaleProviderSessionError>()
+                        .is_some()
+                })
+            {
+                return result;
+            }
+            retried = true;
+            gate = None;
+            manager.reload(id, json!({}), false).await?;
+        }
+    }
+    .await;
+    if let Some(gate) = gate.or_else(|| dispatch_gate(id, messages)) {
+        manager.settle_dispatch(&gate, &result).await;
+    }
+    result
+}
+
+fn dispatch_gate(id: &str, messages: &[Admitted]) -> Option<crate::agent::receipts::DispatchGate> {
+    use crate::agent::receipts::DispatchGate;
+    let ids = messages
+        .iter()
+        .filter(|m| m.input["receipted"] == true)
+        .map(|m| m.id.clone())
+        .collect::<Vec<_>>();
+    (!ids.is_empty()).then(|| DispatchGate::new(id, ids, false))
+}
+
 async fn cross_dispatch_boundary(
     inner: &Inner,
     recipient_id: &str,
@@ -454,15 +586,21 @@ mod tests {
                 input["sessionMode"] = json!(mode);
             }
             messages.push(Admitted {
+                scope: Arc::new(Scope {
+                    sender: "sender".into(),
+                    server: None,
+                    delegation: None,
+                    withdrawn: CancellationToken::new(),
+                }),
                 input,
                 id: id.to_owned(),
                 complete,
                 _permit: capacity.clone().acquire_owned().await.unwrap(),
             });
         }
-        let mut groups = segment(messages);
+        let groups = segment(messages);
         assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2]);
-        let request = batch_request(&mut groups[2]);
+        let request = batch_request(&groups[2]);
         assert_eq!(request["sessionMode"], "full");
         assert_eq!(request["prompt"], "3\n\n4");
         assert_eq!(request["messageIds"], json!(["3", "4"]));

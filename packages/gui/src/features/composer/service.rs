@@ -92,9 +92,13 @@ pub enum PanelNotice {
 
 pub(super) enum Pending {
     /// `save_state_flushed`; on success continue with `then`.
-    Flush { then: AfterFlush },
+    Flush {
+        then: AfterFlush,
+    },
     /// Send operation envelope.
-    Send { job: SendJob },
+    Send {
+        job: SendJob,
+    },
     /// Exact receipt query (`agent.message_receipt.get|dismiss`).
     Receipt {
         host: String,
@@ -104,11 +108,27 @@ pub(super) enum Pending {
         panel: Option<u64>,
     },
     /// Owned session.events subscription for receipt updates.
-    ReceiptObservation { host: String },
+    ReceiptObservation {
+        host: String,
+    },
     /// Timeline subscription that wakes the queue drain for one draft key.
-    TimelineObservation { host: String, key: String },
+    TimelineObservation {
+        host: String,
+        key: String,
+    },
     /// fetch_agent before draining a queue.
-    DrainFetch { host: String, key: String },
+    DrainFetch {
+        host: String,
+        key: String,
+    },
+    DrainChildren {
+        host: String,
+        key: String,
+    },
+    Stop {
+        host: String,
+        agent_id: String,
+    },
     /// Creation lifecycle request.
     Creation {
         draft_key: String,
@@ -302,7 +322,7 @@ pub struct ComposerService {
     next_panel: u64,
     persist_error: Option<String>,
     save_timer: DraftSaveTimer,
-    last_state: Option<Arc<CoreState>>,
+    pub(super) last_state: Option<Arc<CoreState>>,
 }
 
 impl ComposerService {
@@ -566,6 +586,7 @@ impl ComposerService {
             if let Some(error) = state_keys::storage_error(&ui.state) {
                 self.persist_error = Some(error);
             }
+            self.wake_managed_waiters();
         }
         if self.drafts.is_loaded() && !self.collected {
             self.collected = true;
@@ -728,6 +749,20 @@ impl ComposerService {
                 self.timeline_observation_result(&host, &key, request_id, result)
             }
             Pending::DrainFetch { host, key } => self.drain_fetch_result(&host, &key, result),
+            Pending::DrainChildren { host, key } => self.drain_children_result(&host, &key, result),
+            Pending::Stop { .. } => {
+                let error = match result {
+                    Ok(payload) => paseo_gui_core::response_error(&payload, "cancel_agent_request"),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    self.effects.push(UiEffect::Toast {
+                        message: error.message,
+                        is_error: true,
+                    });
+                }
+                self.bump();
+            }
             Pending::Creation { draft_key, step } => {
                 self.creation_response(host, &draft_key, request_id, step, result)
             }
@@ -735,17 +770,118 @@ impl ComposerService {
         self.after_mutation();
     }
 
+    pub(super) fn stopping(&self, host: &str, agent_id: &str) -> bool {
+        self.pending.values().any(|request| {
+            matches!(request, Pending::Stop { host: h, agent_id: a } if h == host && a == agent_id)
+        })
+    }
+
+    pub(super) fn stop_generation(&self, host: &str, agent_id: &str) -> u64 {
+        self.delivery
+            .get(host)
+            .and_then(|d| d.stops.get(agent_id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The operator, not a stream terminal, owns this barrier. Stop is shared
+    /// across panes and shortcuts, including the interval before the next draw.
+    pub(super) fn request_stop(&mut self, core: &CoreHandle, host: &str, agent_id: &str) {
+        if self.stopping(host, agent_id) {
+            return;
+        }
+        self.pause_delivery(host, agent_id);
+        let id = core.request(
+            host,
+            json!({"type": "cancel_agent_request", "agentId": agent_id}),
+            "cancel_agent_response",
+        );
+        self.pending.insert(
+            id,
+            Pending::Stop {
+                host: host.to_owned(),
+                agent_id: agent_id.to_owned(),
+            },
+        );
+        self.bump();
+    }
+
+    fn pause_delivery(&mut self, host: &str, agent_id: &str) {
+        let delivery = self.delivery.entry(host.to_owned()).or_default();
+        *delivery.stops.entry(agent_id.to_owned()).or_default() += 1;
+        let mut unsent = Vec::new();
+        for (id, request) in &mut self.pending {
+            match request {
+                Pending::Flush { then } if matches!(&*then, AfterFlush::Send(job) if job.host == host && job.agent_id == agent_id) =>
+                {
+                    // Keep observing the write, but strip its dispatch continuation.
+                    if let AfterFlush::Send(job) =
+                        std::mem::replace(then, AfterFlush::Nothing { panel: None })
+                    {
+                        unsent.push(job);
+                    }
+                }
+                Pending::Send { job } if job.host == host && job.agent_id == agent_id => {
+                    // An image may still be encoding. If the RPC already crossed
+                    // the boundary, its receipt remains the delivery authority.
+                    if let Some(core) = &self.core {
+                        core.cancel_request(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for job in unsent {
+            let key = &job.key;
+            let id = s(&job.message["messageId"]);
+            if self.active_send(key) != Some(id) {
+                continue;
+            }
+            self.active_sends.remove(key);
+            let previously_attempted = self.drafts.draft(key)["receipts"][id].is_object();
+            let mut queue = maps(&self.drafts.field(key, "queue"));
+            let mut fields = json!({});
+            match job.origin {
+                SendOrigin::Pending if self.drafts.owns_pending(key, &job.message) => {
+                    let mut item = job.message;
+                    if previously_attempted {
+                        item["deliveryAttempted"] = json!(true);
+                    }
+                    hold_message(&mut item);
+                    queue.insert(0, item);
+                    fields["pending"] = Value::Null;
+                }
+                SendOrigin::Queue { .. } => {
+                    if let Some(item) = queue.iter_mut().find(|item| item["messageId"] == id)
+                        && item["state"] == "sending"
+                    {
+                        if !previously_attempted {
+                            remove(item, "deliveryAttempted");
+                        }
+                        hold_message(item);
+                    }
+                }
+                _ => continue,
+            }
+            fields["queue"] = Value::Array(queue);
+            self.drafts.update(key, fields);
+        }
+        self.hold_queue(host, agent_id);
+        self.after_mutation();
+    }
+
     // ----- sends -----
 
     /// Persist the job's state, then send (Flutter: `await drafts.flush()` before the RPC).
     pub fn start_send(&mut self, job: SendJob) {
+        // An idle read started before this submission is no longer authority
+        // to release another prompt, even if it arrives after the receipt.
+        self.invalidate_drain(&job.host, &job.key);
         self.active_sends.insert(
             job.key.clone(),
             s(get(&job.message, "messageId")).to_owned(),
         );
-        if job.origin == SendOrigin::Pending || matches!(job.origin, SendOrigin::Queue { .. }) {
-            self.remember_sent(&job.host, &job.agent_id, &job.message);
-        }
+        self.remember_sent(&job.host, &job.agent_id, &job.message);
         self.bump();
         self.flush_then(AfterFlush::Send(job));
         self.after_mutation();
@@ -755,6 +891,20 @@ impl ComposerService {
         let Some(core) = self.core.clone() else {
             return;
         };
+        // Dismissal or a receipt can settle this exact message during the
+        // flush. A callback for that write must not dispatch it a second time.
+        let id = &job.message["messageId"];
+        let draft = self.drafts.draft(&job.key);
+        let current = match job.origin {
+            SendOrigin::Pending => draft["pending"]["messageId"] == *id,
+            SendOrigin::Queue { .. } => list_ref(&draft["queue"])
+                .iter()
+                .any(|q| q["messageId"] == *id && q["state"] == "sending"),
+        };
+        if !current {
+            self.finish_send(&job, None);
+            return;
+        }
         let fields = agent_message_fields(&job.agent_id, &job.message);
         let images = list(get(&job.message, "images"));
         let blob_dir = self.blobs.dir().to_path_buf();
@@ -764,7 +914,7 @@ impl ComposerService {
                 "send_agent_message_request".into(),
                 "send_agent_message_response".into(),
                 fields,
-                Some(images),
+                (!images.is_empty()).then_some(images),
                 blob_dir,
                 Some(std::time::Duration::from_secs(30)),
             )
@@ -887,11 +1037,6 @@ impl ComposerService {
         let id = owned(get(&job.message, "messageId"));
         if self.active_sends.get(&job.key) == Some(&id) {
             self.active_sends.remove(&job.key);
-        }
-        if let SendOrigin::Queue { drain: true } = job.origin
-            && let Some(delivery) = self.delivery.get_mut(&job.host)
-        {
-            delivery.busy.remove(&job.key);
         }
         self.notify(
             job.panel,
@@ -1034,7 +1179,7 @@ mod queue_recovery_tests {
             (&other_host): {"queue":[first]}
         }}));
 
-        service.hold_queue_for_model_recovery("host", "agent");
+        service.hold_queue("host", "agent");
         // A readiness check already in flight still cannot auto-drain.
         service.drain_fetch_result("host", &key, Ok(json!({"agent":{"status":"idle"}})));
         let draft = service.drafts.draft(&key);
@@ -1046,6 +1191,153 @@ mod queue_recovery_tests {
         }
         assert_eq!(service.drafts.draft(&other)["queue"][0], first);
         assert_eq!(service.drafts.draft(&other_host)["queue"][0], first);
+    }
+
+    #[test]
+    fn interjection_stop_withdraws_unflushed_work_and_holds_only_this_agents_queue() {
+        let mut service = ComposerService::new();
+        let key = draft_key("host", "workspace", "parent");
+        let other = draft_key("other", "workspace", "parent");
+        let pending =
+            json!({"messageId":"now","text":"change direction","activeTurnBehavior":"steer"});
+        let later = json!({"messageId":"later","text":"afterwards","state":"queued"});
+        let uncertain = json!({"messageId":"attempted","state":"unacknowledged"});
+        service.drafts.load(&json!({"drafts": {
+            (&key): {"text":"still editing","pending":pending,"queue":[later, uncertain]},
+            (&other): {"queue":[later]}
+        }}));
+        service.active_sends.insert(key.clone(), "now".into());
+        service.pending.insert(
+            "write".into(),
+            Pending::Flush {
+                then: AfterFlush::Send(SendJob {
+                    host: "host".into(),
+                    key: key.clone(),
+                    agent_id: "parent".into(),
+                    message: pending,
+                    origin: SendOrigin::Pending,
+                    panel: None,
+                }),
+            },
+        );
+        service.pause_delivery("host", "parent");
+        // Neither a stale idle probe nor a late successful disk write can send it.
+        service.drain_fetch_result("host", &key, Ok(json!({"agent":{"status":"idle"}})));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let write = service.pending.remove("write").unwrap();
+        service.on_response(&mut cx, "host", "write", write, Ok(json!({})));
+        assert!(!service.is_sending(&key));
+        let draft = service.drafts.draft(&key);
+        assert_eq!(draft["text"], "still editing");
+        assert!(draft["pending"].is_null());
+        assert_eq!(draft["queue"][0]["text"], "change direction");
+        assert_eq!(draft["queue"][0]["state"], "blocked");
+        assert_eq!(draft["queue"][1]["messageId"], "later");
+        assert_eq!(draft["queue"][1]["state"], "blocked");
+        assert_eq!(draft["queue"][2], uncertain);
+        assert_eq!(service.drafts.draft(&other)["queue"][0], later);
+    }
+
+    #[test]
+    fn interjection_burst_preserves_behavior_and_admission_order_ahead_of_future_prompts() {
+        use crate::features::composer::controller::Controller;
+
+        let dir = std::env::temp_dir().join(format!("paseo-steer-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        let mut service = ComposerService::new();
+        service.core = Some(core.handle());
+        service.hosts.insert(
+            "host".into(),
+            HostState {
+                connected: true,
+                server_info: json!({"features":{"agentMessageReceipts":true}}),
+                ..Default::default()
+            },
+        );
+        service.drafts.load(&json!({}));
+        let previous = SERVICE.with(|slot| slot.replace(Some(service)));
+        let mut ctl = Controller::new(1);
+        ctl.target.host_id = "host".into();
+        ctl.target.workspace_id = "ws".into();
+        ctl.target.id = "agent".into();
+        ctl.key = ctl.target.draft_key();
+        ctl.initialized = true;
+        ctl.agent.execution_authorized = true;
+        ctl.agent.running = true;
+        for (text, mode) in [
+            ("first", "steer"),
+            ("later", "queue"),
+            ("second", "interrupt"),
+            ("third", "steer"),
+        ] {
+            ctl.editor_changed(text, text.len());
+            ctl.submit(&mut ui, None, Some(mode));
+        }
+        // A duplicate click does not re-submit the previous editor generation.
+        ctl.submit(&mut ui, None, None);
+        let mut service = SERVICE.with(|slot| slot.replace(previous).unwrap());
+        let key = &ctl.key;
+        let draft = service.drafts.draft(key);
+        assert_eq!(draft["pending"]["text"], "first");
+        assert_eq!(draft["pending"]["activeTurnBehavior"], "steer");
+        assert_eq!(draft["queue"].as_array().unwrap().len(), 3);
+        assert_eq!(draft["queue"][0]["text"], "second");
+        assert_eq!(draft["queue"][1]["text"], "third");
+        assert_eq!(draft["queue"][2]["text"], "later");
+        let first = draft["pending"]["messageId"].clone();
+        let second = draft["queue"][0]["messageId"].clone();
+        let acknowledge = |service: &mut ComposerService, id: &Value| {
+            let request = service
+                .pending
+                .iter()
+                .find_map(|(req, pending)| {
+                    matches!(pending, Pending::Flush { then: AfterFlush::Send(job) }
+                    if job.message["messageId"] == *id)
+                    .then(|| req.clone())
+                })
+                .unwrap();
+            let Pending::Flush {
+                then: AfterFlush::Send(job),
+            } = service.pending.remove(&request).unwrap()
+            else {
+                unreachable!()
+            };
+            service.send_succeeded(
+                job,
+                &json!({"receipt": {
+                    "agentId":"agent","messageId":id,"revision":1,"phase":"accepted"
+                }}),
+            );
+        };
+        acknowledge(&mut service, &first);
+        let draft = service.drafts.draft(key);
+        assert_eq!(draft["queue"][0]["state"], "sending");
+        assert_eq!(draft["queue"][0]["activeTurnBehavior"], "interrupt");
+        assert_eq!(draft["queue"][1]["state"], "queued");
+        acknowledge(&mut service, &second);
+        let draft = service.drafts.draft(key);
+        assert_eq!(draft["queue"][0]["text"], "third");
+        assert_eq!(draft["queue"][0]["activeTurnBehavior"], "steer");
+        assert_eq!(draft["queue"][0]["state"], "sending");
+        assert_eq!(draft["queue"][1]["state"], "queued");
+        service.pause_delivery("host", "agent");
+        let draft = service.drafts.draft(key);
+        assert_eq!(draft["queue"][0]["state"], "blocked");
+        assert_eq!(draft["queue"][1]["state"], "blocked");
+        drop(service);
+        drop(ui);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

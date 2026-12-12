@@ -1,4 +1,5 @@
 //! Usage CLI for OMP's own accounts, not the omp-kiro HTTP store.
+mod analytics;
 mod normalize;
 
 use super::{
@@ -39,6 +40,9 @@ struct Launches {
     agents: HashMap<String, (Arc<Launch>, String)>,
     by_id: HashMap<String, Arc<Launch>>,
     selected_agent: Option<String>,
+    selected_credential: Option<i64>,
+    oauth_targets: HashSet<String>,
+    analytics: bool,
     cache: Arc<BatchCache>,
     force: bool,
 }
@@ -55,6 +59,7 @@ struct Launch {
 struct Collected {
     rows: normalize::Rows,
     inventory_error: Option<&'static str>,
+    history: OnceCell<Option<analytics::History>>,
 }
 
 type Batch = Result<Arc<Collected>, &'static str>;
@@ -205,14 +210,27 @@ impl Runtime {
                 Some((agent.to_owned(), (launch, provider.to_owned())))
             })
             .collect();
+        let session = selected_agent.and_then(|id| {
+            context.sessions.iter().find(|session| session["agentId"] == id)
+        });
+        let selected_credential = session.and_then(|session| session["activeUsageCredential"].as_i64());
+        let oauth_targets = session.and_then(|session| session["oauthTargets"].as_array())
+            .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         Self(Arc::new(Launches {
             global,
             agents,
             by_id,
             selected_agent: selected_agent.map(str::to_owned),
+            selected_credential,
+            oauth_targets,
+            analytics: false,
             cache,
             force,
         }))
+    }
+
+    pub(super) fn enable_analytics(&mut self) {
+        Arc::get_mut(&mut self.0).expect("usage runtime not shared yet").analytics = true;
     }
 
     pub(super) fn has_scoped_launch(&self) -> bool {
@@ -683,6 +701,7 @@ impl Launch {
         Ok(Arc::new(Collected {
             rows,
             inventory_error,
+            history: OnceCell::new(),
         }))
     }
 }
@@ -778,7 +797,52 @@ pub(super) async fn fetch(rt: &UsageRuntime, input: &Value) -> Result<Value> {
     }
     .map_err(|message| anyhow!(message))?;
     if let Some(row) = rows.rows.get(input.account_key) {
-        Ok(row.report.clone())
+        let mut report = row.report.clone();
+        if rt.omp.0.analytics {
+            let active = rt.omp.0.selected_credential.is_some_and(|credential| {
+                row.credentials.contains(&credential)
+                    && !rows.rows.values().any(|other| {
+                        !std::ptr::eq(other, row) && other.provider == row.provider
+                            && other.credentials.contains(&credential)
+                    })
+            });
+            let history = if report["status"] == "available" && row.identity.is_some() {
+                rows.history.get_or_init(|| async {
+                    // History reads local or broker snapshots only. Cache even
+                    // an unsupported command for this batch; never retry per row.
+                    launch.report(
+                        &["--history", "--days", "7", "--json", "--no-extensions"],
+                        ACCOUNTS_TIMEOUT,
+                        &rt.cancel,
+                    ).await.ok()
+                }).await.as_ref().map(|history| {
+                    analytics::series(row, history, chrono::Utc::now().timestamp_millis())
+                })
+            } else {
+                None
+            };
+            let windows = report.as_object_mut().and_then(|report| report.remove("windowMetadata"));
+            let capacity = report.as_object_mut().and_then(|report| report.remove("poolCapacity"));
+            // A quota report may include API keys or credentials from an
+            // account that can no longer accept requests. Only advertise
+            // target IDs the live session currently offers for OAuth.
+            let switch_targets = row.credentials.iter()
+                .filter(|_| !rt.omp.0.oauth_targets.is_empty() && report["authFailure"] != true)
+                .map(|id| format!("{}/{id}", row.provider))
+                .filter(|target| rt.omp.0.oauth_targets.contains(target))
+                .collect::<Vec<_>>();
+            report["analytics"] = json!({
+                "active":active,
+                "authFailure":report["authFailure"] == true,
+                "switchTargets":switch_targets,
+                "provider":row.provider,
+                "windows":windows,
+                "poolCapacity":capacity,
+                "history":history,
+                "measuredAtKnown":report["fetchedAt"].is_string(),
+            });
+        }
+        Ok(report)
     } else if let Some(error) = rows.inventory_error {
         Err(anyhow!(error))
     } else {

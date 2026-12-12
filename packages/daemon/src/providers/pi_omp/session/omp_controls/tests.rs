@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
 const MODEL_SWITCH_FIXTURE: &str = "--paseo-model-switch-fixture";
 const CLEAR_REFUSED_FIXTURE: &str = "--paseo-clear-refused-fixture";
+const INTERRUPT_FIXTURE: &str = "--paseo-interrupt-fixture";
 
 #[test]
 #[ignore = "subprocess protocol fixture"]
@@ -24,7 +25,9 @@ fn fake_native_omp() {
     let arg = |flag| args.lines().skip_while(|part| *part != flag).nth(1);
     let secondary = arg("--session").is_some();
     let owner = root.join("exclusive-owner");
-    let exclusive = args.lines().any(|arg| arg == "--paseo-exclusive-session-fixture");
+    let exclusive = args
+        .lines()
+        .any(|arg| arg == "--paseo-exclusive-session-fixture");
     if exclusive {
         if arg("--approval-mode") == Some("write") && root.join("reject-write").exists() {
             return;
@@ -56,7 +59,10 @@ fn fake_native_omp() {
     let mut native_id = "source";
     let mut file = root.join("source.jsonl");
     if let Some(source) = arg("--fork") {
-        assert!(!secondary, "resuming a leased source creates a continuation");
+        assert!(
+            !secondary,
+            "resuming a leased source creates a continuation"
+        );
         assert_eq!(Path::new(source), file);
         assert_eq!(arg("--session-id"), None);
         let stage = Path::new(arg("--session-dir").unwrap());
@@ -74,6 +80,12 @@ fn fake_native_omp() {
     let mut previous_prompt = Value::Null;
     let mut queue_prompt = false;
     let mut pending_steer = None;
+    let interrupt_fixture = args.lines().any(|arg| arg == INTERRUPT_FIXTURE);
+    let mut old_child = interrupt_fixture;
+    let mut finishing_child = false;
+    let mut redirected = false;
+    let mut cancelled_jobs = false;
+    let mut abort_count = 0;
     let mut fast = false;
     let removed_model = secondary && root.join("kiro-removed").is_file();
     if removed_model {
@@ -159,12 +171,15 @@ fn fake_native_omp() {
         );
     };
     if args.lines().any(|arg| arg == "--paseo-background-fixture") {
-        let jobs = json!([{"token":job_token,"type":"bash","description":"Run tests",
-            "command":"cargo test","startedAtMs":1777777777000i64}]);
+        let jobs = json!({"running":[{"jobId":"tests","token":job_token,"type":"bash","description":"Run tests",
+            "command":"cargo test","status":"running","startedAtMs":1777777777000i64}],"recent":[]});
         inventory(jobs.clone());
         inventory(jobs);
     }
-    if args.lines().any(|arg| arg == "--paseo-extension-ui-fixture") {
+    if args
+        .lines()
+        .any(|arg| arg == "--paseo-extension-ui-fixture")
+    {
         let (key, text) = if arg("--approval-mode") == Some("always-ask") {
             ("fresh", "new process")
         } else {
@@ -211,8 +226,11 @@ fn fake_native_omp() {
                 respond(&q, state);
             }
             "get_session_stats" if context_tokens.is_some() => {
-                respond(&q, json!({"tokens":{"input":42000},"cost":0.25,
-                    "contextUsage":{"tokens":context_tokens,"contextWindow":100000}}));
+                respond(
+                    &q,
+                    json!({"tokens":{"input":42000},"cost":0.25,
+                    "contextUsage":{"tokens":context_tokens,"contextWindow":100000}}),
+                );
             }
             "get_session_stats" if fixture_usage.is_some() => {
                 let input = fixture_usage.as_mut().unwrap();
@@ -227,7 +245,9 @@ fn fake_native_omp() {
                     models.push(json!({"provider":"kiro","id":"one","name":"Inherited"}));
                 }
                 if model_switch && provider != "kiro-existing-team" {
-                    models.push(json!({"provider":"kiro-existing-team","id":"one","name":"Existing pin"}));
+                    models.push(
+                        json!({"provider":"kiro-existing-team","id":"one","name":"Existing pin"}),
+                    );
                 }
                 if models_changed {
                     models.push(
@@ -270,7 +290,10 @@ fn fake_native_omp() {
                     }
                     "kiro-absent-team" => {
                         absent_model_requests += 1;
-                        assert_eq!(absent_model_requests, 1, "unsupported refresh must not retry");
+                        assert_eq!(
+                            absent_model_requests, 1,
+                            "unsupported refresh must not retry"
+                        );
                         error(&q, "Model not found: kiro-absent-team/one");
                         continue;
                     }
@@ -330,25 +353,62 @@ fn fake_native_omp() {
                 queue_prompt = true;
                 respond(&q, json!({"agentInvoked":true}));
                 println!("{}", json!({"type":"agent_start"}));
-                println!("{}", json!({"type":"message_end","message":{
-                    "role":"user","content":"queue fixture","timestamp":42}}));
+                println!(
+                    "{}",
+                    json!({"type":"message_end","message":{
+                    "role":"user","content":"queue fixture","timestamp":42}})
+                );
             }
-            "steer" if queue_prompt && q["message"] == "refuse" => {
+            "steer" if interrupt_fixture && q["message"] == "redirect" => {
+                assert!(
+                    old_child && !cancelled_jobs,
+                    "the paused run must receive its steer first"
+                );
+                redirected = true;
+                println!("{}", json!({"type":"agent_start"}));
+                println!("{}", json!({"type":"turn_start"}));
+                println!(
+                    "{}",
+                    json!({"type":"message_end","message":{"role":"user","content":"redirect","steering":true}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"subagent_lifecycle","payload":{
+                    "id":"next","parentToolCallId":"new-call","status":"started"}})
+                );
+                respond(&q, Value::Null);
+            }
+            "steer" if (queue_prompt || interrupt_fixture) && q["message"] == "refuse" => {
                 error(&q, "Rejected by the native input handler");
             }
             "steer" if queue_prompt => {
                 pending_steer = Some(q["message"].clone());
-                println!("{}", json!({"type":"queue_update","steering":[q["message"]]}));
+                println!(
+                    "{}",
+                    json!({"type":"queue_update","steering":[q["message"]]})
+                );
                 respond(&q, Value::Null);
             }
             "abort_and_restore_queue" => {
+                assert!(bash.is_none(), "do not abort an unrelated idle shell");
+                abort_count += 1;
+                if abort_count > 1 {
+                    println!("{}", notice("late", "Late continuation aborted".into()));
+                }
                 let mut restored = json!({"steering":[],"followUp":[]});
                 if let Some(text) = pending_steer.take() {
-                    restored["steering"] = json!([{"text":text,"images":[{"data":"private-bytes"}]}]);
+                    restored["steering"] =
+                        json!([{"text":text,"images":[{"data":"private-bytes"}]}]);
                     restored["followUp"] = json!([{"text":"another message"}]);
-                    println!("{}", json!({"type":"queue_update","steering":[],"followUp":[]}));
-                    println!("{}", json!({"type":"agent_end","isTerminal":true,"messages":[
-                        {"role":"assistant","stopReason":"aborted","content":[]}]}));
+                    println!(
+                        "{}",
+                        json!({"type":"queue_update","steering":[],"followUp":[]})
+                    );
+                    println!(
+                        "{}",
+                        json!({"type":"agent_end","isTerminal":true,"messages":[
+                        {"role":"assistant","stopReason":"aborted","content":[]}]})
+                    );
                 }
                 queue_prompt = false;
                 respond(&q, restored);
@@ -364,14 +424,20 @@ fn fake_native_omp() {
                 respond(&q, json!({"cancelled":false,"text":"queue fixture"}));
             }
             "prompt" if q["message"] == "/handoff --local" => {
-                println!("{}", json!({"type":"command_output","text":"Local handoff: local/0.log"}));
+                println!(
+                    "{}",
+                    json!({"type":"command_output","text":"Local handoff: local/0.log"})
+                );
                 respond(&q, json!({"agentInvoked":false}));
             }
             "prompt" if q["message"] == "cost cap" || q["message"] == "aborted" => {
                 respond(&q, Value::Null);
                 if !previous_prompt.is_null() {
-                    println!("{}", json!({"type":"prompt_result","id":previous_prompt,
-                        "agentInvoked":false,"status":"error","error":{"message":"late failure"}}));
+                    println!(
+                        "{}",
+                        json!({"type":"prompt_result","id":previous_prompt,
+                        "agentInvoked":false,"status":"error","error":{"message":"late failure"}})
+                    );
                 }
                 previous_prompt = q["id"].clone();
                 let mut result = json!({"type":"prompt_result","id":q["id"],"agentInvoked":true,"status":"aborted"});
@@ -383,10 +449,15 @@ fn fake_native_omp() {
             }
             "prompt" if q["message"] == "/failed-local" => {
                 respond(&q, Value::Null);
-                println!("{}", json!({"type":"prompt_result","id":q["id"],"agentInvoked":false,
-                    "status":"error","error":{"message":"Missing extension argument","retryable":false}}));
+                println!(
+                    "{}",
+                    json!({"type":"prompt_result","id":q["id"],"agentInvoked":false,
+                    "status":"error","error":{"message":"Missing extension argument","retryable":false}})
+                );
             }
-            "prompt" if q["message"] == "no assistant" || q["message"] == "empty provider error" => {
+            "prompt"
+                if q["message"] == "no assistant" || q["message"] == "empty provider error" =>
+            {
                 respond(&q, Value::Null);
                 println!("{}", json!({"type":"agent_start"}));
                 let mut messages = json!([]);
@@ -394,7 +465,10 @@ fn fake_native_omp() {
                     messages = json!([{"role":"assistant","stopReason":"error",
                         "content":[{"type":"thinking","thinking":"private reasoning"}]}]);
                 }
-                println!("{}", json!({"type":"agent_end","isTerminal":true,"messages":messages}));
+                println!(
+                    "{}",
+                    json!({"type":"agent_end","isTerminal":true,"messages":messages})
+                );
             }
             "prompt"
                 if matches!(
@@ -415,7 +489,10 @@ fn fake_native_omp() {
                 }
                 println!("{end}");
                 if paused {
-                    println!("{}", json!({"type":"prompt_result","id":q["id"],"agentInvoked":true,"status":"completed"}));
+                    println!(
+                        "{}",
+                        json!({"type":"prompt_result","id":q["id"],"agentInvoked":true,"status":"completed"})
+                    );
                     println!("{}", notice("pause", "Waiting for async work".into()));
                 }
             }
@@ -438,6 +515,30 @@ fn fake_native_omp() {
                 is_settled = Some(true);
                 fixture_usage = Some(4u32);
                 println!("{}", json!({"type":"session_settled"}));
+                respond(&q, Value::Null);
+            }
+            "fixture_stale_child" => {
+                println!(
+                    "{}",
+                    json!({"type":"subagent_progress","payload":{
+                    "progress":{"id":"child-42","status":"running","description":"old result"}}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"subagent_event","payload":{"id":"child-42",
+                    "event":{"type":"message_end","message":{"role":"assistant",
+                    "content":[{"type":"text","text":"old result"}]}}}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"message_end","message":{"role":"custom","display":true,
+                    "customType":"async-result","content":"old result","details":{"jobs":[
+                        {"type":"task","agentId":"child-42","status":"completed"}]}}})
+                );
+                if !redirected {
+                    println!("{}", json!({"type":"agent_start"}));
+                    println!("{}", json!({"type":"turn_start"}));
+                }
                 respond(&q, Value::Null);
             }
             "fixture_start_children" => {
@@ -500,16 +601,50 @@ fn fake_native_omp() {
                         "kiro-absent-team" => false,
                         _ => panic!("unexpected catalog refresh: {payload}"),
                     };
-                    let result = json!({"requestId":payload["requestId"],"result":{"refreshed":refreshed}});
-                    println!("{}", notice("catalog", format!("PASEO_COMMAND_RESULT {result}")));
+                    let result =
+                        json!({"requestId":payload["requestId"],"result":{"refreshed":refreshed}});
+                    println!(
+                        "{}",
+                        notice("catalog", format!("PASEO_COMMAND_RESULT {result}"))
+                    );
                 } else if bridge.as_deref() == Some(name) {
                     let payload: Value =
                         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(args).unwrap()).unwrap();
+                    if payload["taskSnapshot"] == true {
+                        let jobs = if old_child && !cancelled_jobs {
+                            json!([["child-42", "first-task"], ["missing-child", "queued-task"]])
+                        } else {
+                            json!([])
+                        };
+                        let result = json!({"requestId":payload["requestId"],"result":jobs});
+                        println!(
+                            "{}",
+                            notice("tasks", format!("PASEO_COMMAND_RESULT {result}"))
+                        );
+                        continue;
+                    }
+                    if let Some(keys) = payload.get("cancelTasks") {
+                        assert_eq!(keys, &json!(["first-task", "queued-task"]));
+                        cancelled_jobs = true;
+                        let result = json!({"requestId":payload["requestId"],"result":true});
+                        println!(
+                            "{}",
+                            notice("cancel", format!("PASEO_COMMAND_RESULT {result}"))
+                        );
+                        continue;
+                    }
                     if let Some(token) = payload.get("cancelToken") {
                         assert_eq!(token, &json!(job_token));
-                        inventory(json!([]));
+                        inventory(json!({"running":[],"recent":[{
+                            "jobId":"tests","type":"bash","description":"Run tests",
+                            "command":"cargo test","status":"cancelled","startedAtMs":1777777777000i64,
+                            "finishedAtMs":1777777778000i64,"output":"compiling\n"
+                        }]}));
                         let result = json!({"requestId":payload["requestId"],"result":true});
-                        println!("{}", notice("cancel", format!("PASEO_COMMAND_RESULT {result}")));
+                        println!(
+                            "{}",
+                            notice("cancel", format!("PASEO_COMMAND_RESULT {result}"))
+                        );
                         continue;
                     }
                     assert_eq!(payload["provider"], provider);
@@ -632,6 +767,47 @@ fn fake_native_omp() {
             "set_auto_retry" => {
                 assert_eq!(q["enabled"], false);
                 respond(&q, Value::Null);
+            }
+            "get_subagents" if interrupt_fixture => {
+                let mut roster = Vec::new();
+                if old_child {
+                    roster.push(json!({"id":"child-42","status":"running"}));
+                }
+                if redirected {
+                    roster.push(
+                        json!({"id":"next","status":"running","parentToolCallId":"new-call"}),
+                    );
+                }
+                respond(&q, json!({"subagents":roster,"aborts":abort_count}));
+                if finishing_child {
+                    old_child = false;
+                    finishing_child = false;
+                    println!(
+                        "{}",
+                        json!({"type":"subagent_lifecycle","payload":{"id":"child-42","status":"aborted"}})
+                    );
+                }
+            }
+            "cancel_subagent" if interrupt_fixture => {
+                assert!(
+                    bridge.is_none() || cancelled_jobs,
+                    "suppress task deliveries first"
+                );
+                match q["subagentId"].as_str().unwrap() {
+                    "child-42" if args.lines().any(|arg| arg == "--paseo-late-cancel") => {
+                        finishing_child = true;
+                        respond(&q, json!({"cancelled":false}));
+                    }
+                    "child-42" if args.lines().any(|arg| arg == "--paseo-refuse-cancel") => {
+                        respond(&q, json!({"cancelled":false}));
+                    }
+                    "child-42" => {
+                        old_child = false;
+                        respond(&q, json!({"cancelled":true}));
+                    }
+                    "missing-child" => respond(&q, json!({"cancelled":false})),
+                    _ => panic!("cancelled work from the new context: {q}"),
+                }
             }
             "get_subagents" => respond(
                 &q,
@@ -828,16 +1004,49 @@ async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
     let reject = root.path().join("reject-write");
     tokio::fs::write(&reject, "").await.unwrap();
     assert!(session.set_mode("write").await.is_err());
-    assert_eq!(session.current_mode().await.unwrap().as_deref(), Some("ask"));
+    assert_eq!(
+        session.current_mode().await.unwrap().as_deref(),
+        Some("ask")
+    );
     oob(&session, "/clear").await.unwrap();
     until(&mut events, |e| e["type"] == "usage_updated").await;
     tokio::fs::remove_file(reject).await.unwrap();
     session.set_mode("write").await.unwrap();
-    assert_eq!(session.current_mode().await.unwrap().as_deref(), Some("write"));
+    assert_eq!(
+        session.current_mode().await.unwrap().as_deref(),
+        Some("write")
+    );
     let handle = session.describe_persistence().unwrap();
     assert_eq!(handle["sessionId"], original["sessionId"]);
     assert_eq!(handle["nativeHandle"], original["nativeHandle"]);
     session.close().await.unwrap();
+}
+
+#[test]
+fn omp_background_history_bounds_utf8_output_without_guessing_exit_codes() {
+    let output = "한".repeat(3000);
+    let recent = json!([
+        {"jobId":"build", "type":"bash", "status":"failed", "startedAtMs":3,
+            "finishedAtMs":10, "description":"build", "output":output, "exitCode":42},
+        {"jobId":"build", "type":"bash", "status":"cancelled", "startedAtMs":11,
+            "finishedAtMs":20, "description":"build", "command":"echo preview…"},
+    ]);
+    let frame = json!({"type":"extension_ui_request","method":"setStatus","statusKey":"bridge",
+        "statusText":json!({"running":[],"recent":recent}).to_string()});
+    let inventory = super::super::background_jobs(&frame, Some("bridge")).unwrap();
+    let failed = &inventory.recent[0];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["exitCode"], 42);
+    assert_eq!(failed["outputTruncated"], true);
+    let tail = failed["output"].as_str().unwrap();
+    assert_eq!(tail.len(), 4095);
+    assert!(output.ends_with(tail));
+    let canceled = &inventory.recent[1];
+    assert_ne!(failed["id"], canceled["id"]);
+    assert_eq!(canceled["status"], "canceled");
+    assert!(canceled.get("exitCode").is_none());
+    assert!(canceled.get("rerunCwd").is_none());
+    assert!(inventory.running.is_empty());
 }
 
 #[tokio::test]
@@ -857,10 +1066,20 @@ async fn omp_background_inventory_is_live_and_stop_is_bound_to_the_offered_run()
     assert_eq!(offers[0]["command"], "cargo test");
     assert_eq!(offers[0]["startedAtMs"], 1777777777000i64);
     let token = offers[0]["token"].as_str().unwrap().parse().unwrap();
-    assert!(session.stop_provider_task(uuid::Uuid::new_v4()).await.is_err());
+    assert!(
+        session
+            .stop_provider_task(uuid::Uuid::new_v4())
+            .await
+            .is_err()
+    );
     assert_eq!(session.provider_tasks(), offers);
     assert!(session.set_mode("ask").await.is_err());
     session.stop_provider_task(token).await.unwrap();
+    let history = until(&mut events, |event| event["type"] == "provider_job_history").await;
+    assert_eq!(history["rows"][0]["id"], offers[0]["id"]);
+    assert_eq!(history["rows"][0]["status"], "canceled");
+    assert_eq!(history["rows"][0]["output"], "compiling\n");
+    assert!(history["rows"][0].get("token").is_none());
     until(&mut events, changed).await;
     assert!(session.provider_tasks().is_empty());
     assert!(session.stop_provider_task(token).await.is_err());
@@ -895,13 +1114,33 @@ async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
     use crate::providers::api::{HistoryCoverage, PromptDeliveryError, RewindTarget};
 
     let (root, session, mut events) = open_fixture(true).await;
-    let start = session.start_turn(json!("queue fixture"), json!({"clientMessageId":"second-client"})).await.unwrap();
-    let row = until(&mut events, |e| e["item"]["clientMessageId"] == "second-client").await;
+    let start = session
+        .start_turn(
+            json!("queue fixture"),
+            json!({"clientMessageId":"second-client"}),
+        )
+        .await
+        .unwrap();
+    let row = until(&mut events, |e| {
+        e["item"]["clientMessageId"] == "second-client"
+    })
+    .await;
     let locator = row["item"]["messageId"].as_str().unwrap();
     let opts = json!({"expectedTurnId":start["turnId"],"clientMessageId":"queued"});
-    let rejected = session.steer_active_turn(json!("refuse"), opts.clone()).await.unwrap_err();
-    assert!(rejected.downcast_ref::<PromptDeliveryError>().unwrap().rejected);
-    let ack = session.steer_active_turn(json!("do not run"), opts).await.unwrap();
+    let rejected = session
+        .steer_active_turn(json!("refuse"), opts.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        rejected
+            .downcast_ref::<PromptDeliveryError>()
+            .unwrap()
+            .rejected
+    );
+    let ack = session
+        .steer_active_turn(json!("do not run"), opts)
+        .await
+        .unwrap();
     assert_eq!(ack["status"], "accepted");
     let queued = until(&mut events, |e| e["type"] == "provider_queue_changed").await;
     assert_eq!(queued["messages"][0]["clientMessageId"], "queued");
@@ -917,13 +1156,20 @@ async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
             && message.contains("do not run")
         {
             assert!(message.contains("another message") && message.contains("Reattach"));
-            assert!(!message.contains("private-bytes"));
+            assert_eq!(
+                event["item"]["metadata"]["ompQueueWithdrawal"]["images"],
+                true
+            );
+            assert!(!event.to_string().contains("private-bytes"));
             withdrawn = true;
         }
     }
     assert!(withdrawn);
     assert_eq!(canceled, 1);
-    let next = session.start_turn(json!("no assistant"), json!({})).await.unwrap();
+    let next = session
+        .start_turn(json!("no assistant"), json!({}))
+        .await
+        .unwrap();
     let done = until(&mut events, |e| e["type"] == "turn_completed").await;
     assert_eq!(done["turnId"], next["turnId"]);
     let header = json!({"type":"session","version":3,"id":"source","cwd":root.path()});
@@ -931,13 +1177,27 @@ async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
         "message":{"role":"user","timestamp":41,"content":"queue fixture"}});
     let second = json!({"type":"message","id":"second","parentId":"first",
         "message":{"role":"user","timestamp":42,"content":"queue fixture"}});
-    tokio::fs::write(root.path().join("source.jsonl"), format!("{header}\n{first}\n{second}\n")).await.unwrap();
-    session.rewind(RewindTarget::Conversation, locator).await.unwrap();
+    tokio::fs::write(
+        root.path().join("source.jsonl"),
+        format!("{header}\n{first}\n{second}\n"),
+    )
+    .await
+    .unwrap();
+    session
+        .rewind(RewindTarget::Conversation, locator)
+        .await
+        .unwrap();
     let thread = until(&mut events, |e| e["type"] == "thread_started").await;
     assert_eq!(thread["sessionId"], "rewound");
-    assert_eq!(session.describe_persistence().unwrap()["nativeHandle"], json!(root.path().join("rewound.jsonl")));
+    assert_eq!(
+        session.describe_persistence().unwrap()["nativeHandle"],
+        json!(root.path().join("rewound.jsonl"))
+    );
     let (sink, mut replay) = EventSink::channel(32, CancellationToken::new());
-    assert_eq!(session.stream_history(sink).await.unwrap(), HistoryCoverage::Complete);
+    assert_eq!(
+        session.stream_history(sink).await.unwrap(),
+        HistoryCoverage::Complete
+    );
     let mut ids = Vec::new();
     while let Some(event) = replay.recv().await {
         if event["item"]["type"] == "user_message" {
@@ -951,10 +1211,14 @@ async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
 #[test]
 fn omp_stop_distinguishes_empty_and_incomplete_restore_without_exposing_envelopes() {
     assert!(withdrawn_messages(&json!({"steering":[],"followUp":[]})).is_none());
-    let warning = withdrawn_messages(&json!({"steering":[{"text":"<paseo-system>internal</paseo-system>"}],
-        "truncated":true,"imagesDropped":true})).unwrap();
-    assert!(warning.contains("Reattach") && warning.contains("could not return all"));
-    assert!(!warning.contains("internal"));
+    let warning = withdrawn_messages(
+        &json!({"steering":[{"text":"<paseo-system>internal</paseo-system>"}],
+        "truncated":true,"imagesDropped":true}),
+    )
+    .unwrap();
+    let message = warning["message"].as_str().unwrap();
+    assert!(message.contains("Reattach") && message.contains("could not return all"));
+    assert!(!warning.to_string().contains("internal"));
 }
 
 #[tokio::test]
@@ -970,8 +1234,12 @@ async fn omp_dropped_prompts_and_empty_terminal_runs_release_the_next_turn() {
     ] {
         let prompt = session.start_turn(json!(input), json!({})).await.unwrap();
         let terminal = until(&mut events, |e| {
-            matches!(e["type"].as_str(), Some("turn_completed" | "turn_failed" | "turn_canceled"))
-        }).await;
+            matches!(
+                e["type"].as_str(),
+                Some("turn_completed" | "turn_failed" | "turn_canceled")
+            )
+        })
+        .await;
         assert_eq!(terminal["turnId"], prompt["turnId"], "{input}");
         assert_eq!(terminal["type"], expected, "{input}");
         match input {
@@ -1061,6 +1329,218 @@ async fn omp_terminal_agent_end_waits_for_settlement_but_legacy_end_still_comple
     assert_eq!(completed["type"], "turn_completed");
     assert_eq!(completed["turnId"], legacy["turnId"]);
     assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| terminal_event(&event)));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_stop_withdraws_input_stops_children_and_fences_late_wakes() {
+    let (_root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
+    let runtime = session.inner.runtime().unwrap();
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_start_children"}))
+        .await
+        .unwrap();
+    let options = json!({"expectedTurnId":start["turnId"],"clientMessageId":"automation"});
+    session
+        .steer_active_turn(json!("child notification"), options)
+        .await
+        .unwrap();
+    let before = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
+    assert_eq!(before["subagents"][0]["id"], "child-42");
+    session.interrupt_user_work(true).await.unwrap();
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
+    assert_eq!(after["subagents"], json!([]));
+    assert_eq!(after["aborts"], 1);
+    let mut canceled = Vec::new();
+    let mut ended = 0;
+    while let Ok(event) = events.try_recv() {
+        if event["type"] == "turn_canceled" {
+            assert_eq!(event["turnId"], start["turnId"]);
+            ended += 1;
+        }
+        if event["event"]["status"] == "canceled" {
+            canceled.push(event["event"]["id"].as_str().unwrap().to_owned());
+        }
+    }
+    canceled.sort();
+    assert_eq!(canceled, ["child-42", "missing-child"]);
+    assert_eq!(ended, 1);
+    runtime
+        .request(json!({"type":"fixture_stale_child"}))
+        .await
+        .unwrap();
+    until(&mut events, |event| {
+        assert_ne!(event["type"], "provider_subagent");
+        assert_ne!(event["type"], "turn_started");
+        event["item"]["message"] == "Late continuation aborted"
+    })
+    .await;
+    let next = session
+        .start_turn(json!("no assistant"), json!({}))
+        .await
+        .unwrap();
+    let done = until(&mut events, |event| event["type"] == "turn_completed").await;
+    assert_eq!(done["turnId"], next["turnId"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_steer_admits_before_stopping_only_prior_tasks() {
+    let (_root, session, mut events) = open_fixture_with_args(false, &[INTERRUPT_FIXTURE]).await;
+    let runtime = session.inner.runtime().unwrap();
+    let start = session
+        .start_turn(json!("pause fixture"), json!({}))
+        .await
+        .unwrap();
+    until(&mut events, |event| event["type"] == "turn_waiting").await;
+    runtime
+        .request(json!({"type":"fixture_start_children"}))
+        .await
+        .unwrap();
+    let options = json!({"expectedTurnId":start["turnId"],"userInterjection":true,"clientMessageId":"redirect-id"});
+    assert!(
+        session
+            .steer_active_turn(json!("refuse"), options.clone())
+            .await
+            .is_err()
+    );
+    let reply = session
+        .steer_active_turn(json!("redirect"), options)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "accepted");
+    assert_eq!(reply["recordsOnDelivery"], true);
+    let message = until(&mut events, |event| {
+        assert_ne!(event["event"]["status"], "canceled");
+        event["item"]["clientMessageId"] == "redirect-id"
+    })
+    .await;
+    assert_eq!(message["item"]["text"], "redirect");
+    runtime
+        .request(json!({"type":"fixture_stale_child"}))
+        .await
+        .unwrap();
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
+    assert_eq!(after["aborts"], 0);
+    assert_eq!(
+        after["subagents"],
+        json!([{"id":"next","status":"running","parentToolCallId":"new-call"}])
+    );
+    {
+        let state = session.inner.state.lock().unwrap();
+        assert_eq!(state.active.as_deref(), start["turnId"].as_str());
+        assert_eq!(state.mapper.running_omp_children(), ["next"]);
+    }
+    runtime
+        .request(json!({"type":"fixture_terminal"}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_settle"}))
+        .await
+        .unwrap();
+    let done = until(&mut events, |event| {
+        assert_ne!(event["type"], "turn_canceled");
+        assert_ne!(event["event"]["item"]["text"], "old result");
+        assert_ne!(event["item"]["detail"]["text"], "old result");
+        event["type"] == "turn_completed"
+    })
+    .await;
+    assert_eq!(done["turnId"], start["turnId"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_stop_waits_for_a_child_exiting_after_the_first_roster_reply() {
+    let (_root, session, mut events) =
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-late-cancel"]).await;
+    let runtime = session.inner.runtime().unwrap();
+    runtime
+        .request(json!({"type":"fixture_start_children"}))
+        .await
+        .unwrap();
+    until(&mut events, |e| e["event"]["id"] == "missing-child").await;
+    session.interrupt_user_work(false).await.unwrap();
+    assert!(
+        !session
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .mapper
+            .has_running_omp_children()
+    );
+    let terminal = until(&mut events, |event| event["event"]["id"] == "child-42").await;
+    assert_eq!(terminal["event"]["status"], "canceled");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_stop_does_not_claim_success_for_a_still_live_child() {
+    let (_root, session, mut events) =
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-refuse-cancel"]).await;
+    let runtime = session.inner.runtime().unwrap();
+    runtime
+        .request(json!({"type":"fixture_start_children"}))
+        .await
+        .unwrap();
+    until(&mut events, |e| e["event"]["id"] == "missing-child").await;
+    let failure = session.interrupt_user_work(false).await.unwrap_err();
+    assert!(failure.to_string().contains("child-42"));
+    assert_eq!(
+        session
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .mapper
+            .running_omp_children(),
+        ["child-42"]
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_stop_idle_parent_cancels_native_roster_without_aborting_shell() {
+    let (_root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
+    let runtime = session.inner.runtime().unwrap();
+    let bash = tokio::spawn(
+        session
+            .clone()
+            .prepare_out_of_band(&json!("/bash fake shell command"))
+            .unwrap(),
+    );
+    until(&mut events, |event| {
+        event["item"]["message"] == "Shell started"
+    })
+    .await;
+    session.interrupt_user_work(false).await.unwrap();
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
+    assert_eq!(after["aborts"], 0);
+    assert_eq!(after["subagents"], json!([]));
+    oob(&session, "/bash-stop").await.unwrap();
+    bash.await.unwrap().unwrap();
+    let shell = until(&mut events, |event| {
+        event["item"]["detail"]["type"] == "shell"
+    })
+    .await;
+    assert_eq!(shell["item"]["detail"]["output"], "captured output");
     session.close().await.unwrap();
 }
 
@@ -1402,7 +1882,10 @@ async fn omp_native_controls_cycle_updates_model_thinking_and_account_options() 
     let changed = until(&mut events, |e| e["type"] == "model_changed").await;
     assert_eq!(changed["thinkingOptionId"], "auto");
     assert_eq!(changed["runtimeInfo"]["thinkingOptionId"], "auto");
-    until(&mut events, |e| e["item"]["message"] == "OMP thinking level: auto.").await;
+    until(&mut events, |e| {
+        e["item"]["message"] == "OMP thinking level: auto."
+    })
+    .await;
     session.close().await.unwrap();
 }
 
@@ -1416,13 +1899,22 @@ async fn omp_auto_survives_control_refresh_restart_and_pin_to_the_same_effort() 
     let usage = until(&mut events, |e| e["type"] == "usage_updated").await;
     assert_eq!(usage["usage"]["contextWindowUsedTokens"], 512);
     assert_eq!(usage["usage"]["inputTokens"], 42000);
-    assert_eq!(session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"], "auto");
+    assert_eq!(
+        session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"],
+        "auto"
+    );
     session.set_mode("ask").await.unwrap();
-    assert_eq!(session.runtime_info().await.unwrap()["thinkingOptionId"], "auto");
+    assert_eq!(
+        session.runtime_info().await.unwrap()["thinkingOptionId"],
+        "auto"
+    );
     session.set_thinking_option(Some("high")).await.unwrap();
     let selected = until(&mut events, |e| e["type"] == "thinking_option_changed").await;
     assert_eq!(selected["thinkingOptionId"], "high");
-    assert_eq!(session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"], "high");
+    assert_eq!(
+        session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"],
+        "high"
+    );
     session.close().await.unwrap();
 }
 
@@ -1442,7 +1934,10 @@ async fn omp_native_controls_fork_runs_in_separate_session_and_blocks_identity_c
     ] {
         assert!(oob(&session, command).await.is_err(), "{command}");
         let blocks = json!([{"type":"text","text":command}]);
-        assert!(session.start_turn(blocks, json!({})).await.is_err(), "{command}");
+        assert!(
+            session.start_turn(blocks, json!({})).await.is_err(),
+            "{command}"
+        );
     }
     let commands = session.list_commands().await.unwrap();
     assert!(commands.iter().any(|c| c["name"] == "add-dir"));
@@ -1456,21 +1951,41 @@ async fn omp_native_controls_fork_runs_in_separate_session_and_blocks_identity_c
     let file = root.path().join("fork.jsonl");
     assert_eq!(fork["sessionFile"], json!(file));
     let journal = tokio::fs::read_to_string(&file).await.unwrap();
-    let mut rows = journal.lines().map(|s| serde_json::from_str::<Value>(s).unwrap());
+    let mut rows = journal
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap());
     assert_eq!(rows.next().unwrap()["title"], "Child");
-    assert_eq!(rows.next().unwrap()["parentSession"], json!(root.path().join("source.jsonl")));
+    assert_eq!(
+        rows.next().unwrap()["parentSession"],
+        json!(root.path().join("source.jsonl"))
+    );
     assert_eq!(rows.next().unwrap()["id"], "user-entry");
     assert!(!root.path().join("whole.jsonl").exists());
-    assert_eq!(tokio::fs::read_to_string(root.path().join("fork/1.log")).await.unwrap(), "whole spill");
+    assert_eq!(
+        tokio::fs::read_to_string(root.path().join("fork/1.log"))
+            .await
+            .unwrap(),
+        "whole spill"
+    );
 
     oob(&session, "/fork").await.unwrap();
     let whole = until(&mut events, |e| e["type"] == "omp_fork_ready").await;
     assert_eq!(whole["sessionFile"], json!(root.path().join("whole.jsonl")));
-    assert_eq!(tokio::fs::read_to_string(root.path().join("whole/1.log")).await.unwrap(), "whole spill");
+    assert_eq!(
+        tokio::fs::read_to_string(root.path().join("whole/1.log"))
+            .await
+            .unwrap(),
+        "whole spill"
+    );
     // A repeated output filename must not replace a previous fork.
     assert!(oob(&session, "/fork").await.is_err());
-    assert!(std::fs::read_dir(root.path()).unwrap().all(|entry|
-        !entry.unwrap().file_name().to_string_lossy().starts_with(".passession-fork-")));
+    assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".passession-fork-")
+    }));
     assert_eq!(
         tokio::fs::read_to_string(root.path().join("source.jsonl"))
             .await
@@ -1491,7 +2006,10 @@ async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_e
     let mut added = None;
     let mut completed = false;
     while added.is_none() || !completed {
-        let event = until(&mut events, |e| e["type"] == "omp_catalog_changed" || e["type"] == "turn_completed").await;
+        let event = until(&mut events, |e| {
+            e["type"] == "omp_catalog_changed" || e["type"] == "turn_completed"
+        })
+        .await;
         if event["type"] == "turn_completed" {
             completed = true;
         } else {
@@ -1551,15 +2069,29 @@ async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_e
 async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
     let (root, session, mut events) = open_fixture_with_args(
         false,
-        &[MODEL_SWITCH_FIXTURE, "--trusted-extension", "fake-kiro-entry"],
+        &[
+            MODEL_SWITCH_FIXTURE,
+            "--trusted-extension",
+            "fake-kiro-entry",
+        ],
     )
     .await;
     assert!(session.inner.assets.lock().unwrap().is_none());
     let catalog_command = session.inner.catalog_command.as_deref().unwrap();
-    assert!(session.list_commands().await.unwrap().iter().all(|command| command["name"] != catalog_command));
+    assert!(
+        session
+            .list_commands()
+            .await
+            .unwrap()
+            .iter()
+            .all(|command| command["name"] != catalog_command)
+    );
     assert!(identity_block(catalog_command, "").is_some());
 
-    session.set_model(Some("kiro-existing-team/one")).await.unwrap();
+    session
+        .set_model(Some("kiro-existing-team/one"))
+        .await
+        .unwrap();
     until(&mut events, |e| e["model"] == "kiro-existing-team/one").await;
     tokio::fs::write(root.path().join("named-account-cache"), "")
         .await
@@ -1568,16 +2100,29 @@ async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
     let switched = until(&mut events, |e| e["model"] == "kiro-work-team/one").await;
     assert_eq!(switched["runtimeInfo"]["sessionId"], "source");
     for (model, error) in [
-        ("kiro-absent-team/one", "Model not found: kiro-absent-team/one"),
-        ("kiro-denied-team/one", "No API key for kiro-denied-team/one"),
+        (
+            "kiro-absent-team/one",
+            "Model not found: kiro-absent-team/one",
+        ),
+        (
+            "kiro-denied-team/one",
+            "No API key for kiro-denied-team/one",
+        ),
     ] {
         assert_eq!(
-            session.set_model(Some(model)).await.unwrap_err().to_string(),
+            session
+                .set_model(Some(model))
+                .await
+                .unwrap_err()
+                .to_string(),
             error,
         );
     }
     assert_eq!(session.native_id().as_deref(), Some("source"));
-    assert_eq!(session.runtime_info().await.unwrap()["model"], "kiro-work-team/one");
+    assert_eq!(
+        session.runtime_info().await.unwrap()["model"],
+        "kiro-work-team/one"
+    );
     session.close().await.unwrap();
 }
 
@@ -1697,7 +2242,8 @@ async fn omp_native_controls_handoff_compacts_in_place() {
 
 #[tokio::test]
 async fn omp_native_controls_clear_reports_native_refusal_without_a_marker() {
-    let (_root, session, mut events) = open_fixture_with_args(false, &[CLEAR_REFUSED_FIXTURE]).await;
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &[CLEAR_REFUSED_FIXTURE]).await;
     let refused = oob(&session, "/clear").await.unwrap_err();
     assert_eq!(
         format!("{refused:#}"),

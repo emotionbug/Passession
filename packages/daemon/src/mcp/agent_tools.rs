@@ -33,7 +33,11 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
     let mut tools = vec![
         definition(
             "create_agent",
-            if agent_scope { "Create remote agent" } else { "Create agent" },
+            if agent_scope {
+                "Create remote agent"
+            } else {
+                "Create agent"
+            },
             if agent_scope {
                 "Start a new child session on a connected daemon and dispatch its initial prompt. Returns serverId and agentId for follow-up calls without waiting for completion. To continue a session instead, use send_remote_agent_prompt."
             } else {
@@ -52,7 +56,11 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "send_agent_prompt",
-            if agent_scope { "Send remote agent prompt" } else { "Send agent prompt" },
+            if agent_scope {
+                "Send remote agent prompt"
+            } else {
+                "Send agent prompt"
+            },
             if agent_scope {
                 "Continue a session on a connected daemon without changing its parent. Use the serverId and an agents[].id from list_remote_agents. Returns a dispatch receipt, not the task result."
             } else {
@@ -68,14 +76,22 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "get_agent_status",
-            if agent_scope { "Get remote agent status" } else { "Get agent status" },
+            if agent_scope {
+                "Get remote agent status"
+            } else {
+                "Get agent status"
+            },
             "Return compact lifecycle, error, and permission status without resuming the agent. Use detail for exact snapshot fields or omitted permissions.",
             crate::activity::model::status_properties(),
             &["agentId"],
         ),
         definition(
             "list_agents",
-            if agent_scope { "List remote agents" } else { "List agents" },
+            if agent_scope {
+                "List remote agents"
+            } else {
+                "List agents"
+            },
             if agent_scope {
                 "Find existing sessions on a connected daemon. Returns agents[].id, lifecycle status, and destination serverId for follow-up status, activity, or prompts. Filter by a directory on that daemon with cwd."
             } else {
@@ -91,28 +107,44 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "cancel_agent",
-            if agent_scope { "Cancel local agent run" } else { "Cancel agent run" },
+            if agent_scope {
+                "Cancel local agent run"
+            } else {
+                "Cancel agent run"
+            },
             "Interrupt the current run of an agent on this daemon without closing its session. Returns success:false when there was no running turn.",
             id.clone(),
             &["agentId"],
         ),
         definition(
             "archive_agent",
-            if agent_scope { "Archive local agent" } else { "Archive agent" },
+            if agent_scope {
+                "Archive local agent"
+            } else {
+                "Archive agent"
+            },
             "Archive an agent on this daemon, interrupting its current run if needed. Removes it from the active list but retains its record and history.",
             id.clone(),
             &["agentId"],
         ),
         definition(
             "kill_agent",
-            if agent_scope { "Close local agent runtime" } else { "Kill agent" },
+            if agent_scope {
+                "Close local agent runtime"
+            } else {
+                "Kill agent"
+            },
             "Close the runtime of an agent on this daemon. Keeps its record and history resumable and does not archive the session.",
             id,
             &["agentId"],
         ),
         definition(
             "update_agent",
-            if agent_scope { "Update local agent" } else { "Update agent" },
+            if agent_scope {
+                "Update local agent"
+            } else {
+                "Update agent"
+            },
             "Change the name, labels, or runtime settings of an agent on this daemon. Omit fields you do not want to change.",
             json!({
                 "agentId":{"type":"string"},"name":{"type":"string"},
@@ -123,28 +155,44 @@ pub(crate) fn definitions(agent_scope: bool) -> Vec<Value> {
         ),
         definition(
             "get_agent_activity",
-            if agent_scope { "Get remote agent activity" } else { "Get agent activity" },
+            if agent_scope {
+                "Get remote agent activity"
+            } else {
+                "Get agent activity"
+            },
             "Read a bounded timeline page without loading the provider. Follow nextCursor for older pages, or use view=failures to filter each page. Use detail for exact retained items; preserve the page's agentId and serverId on subsequent requests.",
             crate::activity::model::activity_properties(),
             &["agentId"],
         ),
         definition(
             "set_agent_mode",
-            if agent_scope { "Set local agent session mode" } else { "Set agent session mode" },
+            if agent_scope {
+                "Set local agent session mode"
+            } else {
+                "Set agent session mode"
+            },
             "Switch an agent on this daemon to the specified provider-specific session mode. Returns the selected mode ID.",
             json!({"agentId":{"type":"string"},"modeId":{"type":"string"}}),
             &["agentId", "modeId"],
         ),
         definition(
             "list_pending_permissions",
-            if agent_scope { "List local pending permissions" } else { "List pending permissions" },
+            if agent_scope {
+                "List local pending permissions"
+            } else {
+                "List pending permissions"
+            },
             "List pending approval requests from live sessions on this daemon. For an authorized response, use the row's agentId and request.id with respond_to_permission.",
             json!({}),
             &[],
         ),
         definition(
             "respond_to_permission",
-            if agent_scope { "Respond to local permission" } else { "Respond to permission" },
+            if agent_scope {
+                "Respond to local permission"
+            } else {
+                "Respond to permission"
+            },
             "Approve or deny a pending request on this daemon. Use agentId and request.id from list_pending_permissions; cannot respond to requests on a connected daemon.",
             json!({
                 "agentId":{"type":"string"},"requestId":{"type":"string"},
@@ -284,6 +332,7 @@ pub(crate) async fn execute(
             // must never become additional manager authority or run options.
             retain_fields(&mut input, &["prompt", "sessionMode", "activeTurnBehavior"]);
             input["notifyOnFinish"] = json!(false);
+            input["toolMessage"] = json!(true);
             if input.get("activeTurnBehavior").is_none() {
                 input["activeTurnBehavior"] = json!("interrupt");
             }

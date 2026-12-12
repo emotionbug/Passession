@@ -25,6 +25,14 @@ paseo run --cwd ~/dev/my-app "review the changes"
 
 Agent 创建另一个 Agent 时，父子关系与目录选择相互独立。参见[并行任务](/docs/parallel-development)和 [MCP](/docs/mcp#mental-model)。
 
+## 查看需要处理的任务
+
+打开 **Work inbox** 可查看已连接主机上的会话。选择会话直接打开，或通过 **… → Session tools** 预览对话并查看子 Agent。主会话回复结束后，后台任务可能仍在运行。选择 **Background jobs** 查看最近结果并确认失败记录。**Notification history and rules** 显示此设备上被静音的事件。
+
+如果新会话没有已保存的模型选择，且 OMP 有可选模型，应用会优先推荐 OMP。**Quick prompts** 按项目保存常用提示词，选择后只填入输入框，不会发送。需要换模型时，选择 **Prepare a handoff**，检查新草稿后再发送，原会话仍会保留。
+
+要调整正在执行的任务，请发送引导消息。只想中止时，点击 **Stop**。两者都会停止上一次委派的 OMP 子任务和关联子会话。加入队列的消息只会等待发送，不会打断当前任务。停止后请检查队列再发送。若托管子会话需要独立继续，请先解除与父会话的关联。
+
 ## 项目
 
 项目是 daemon 主机上注册的根目录，可以是 Git 仓库或其他目录。**Add Project** 选择现有目录，也可以先通过克隆或创建目录流程准备目录。注册项目不会启动 Agent。

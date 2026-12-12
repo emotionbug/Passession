@@ -104,6 +104,20 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
     );
 }
 
+#[test]
+fn omp_disabled_login_beats_cached_quota_even_when_only_id_is_available() {
+    let mut payload = usage();
+    payload["disabledCredentials"] = json!([{
+        "id":4,"type":"oauth","provider":"anthropic","cause":"private-cause"
+    }]);
+    let rows = normalize::project(serde_json::from_value(payload).unwrap(), None, "fixture");
+    let matching = rows.values().filter(|row| row.credentials.contains(&4)).collect::<Vec<_>>();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].report["status"], "unavailable");
+    assert_eq!(matching[0].report["authFailure"], true);
+    assert!(!matching[0].report.to_string().contains("private-cause"));
+}
+
 /// `omp usage` 19.2 and later lists OAuth logins a provider refused under its organization's
 /// policy. OMP sends nothing through such a login, so its row says that instead of a quota,
 /// and the login is not listed twice.
@@ -418,6 +432,55 @@ printf '%s\n' "$kind" >> calls
         std::fs::read_to_string(agent_home.join("calls")).unwrap(),
         calls
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_usage_analytics_identifies_live_credentials_without_reusing_another_sessions_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let script = home.join("fixture.sh");
+    std::fs::write(&script, r#"
+        set -eu
+        [ "$3" = usage ]
+        case "$4" in
+            --history) echo history >> calls; echo '{"entries":[]}' ;;
+            accounts) echo '{"accounts":[]}' ;;
+            --json) /bin/cat usage.json ;;
+            *) exit 1 ;;
+        esac
+    "#).unwrap();
+    let mut payload = usage();
+    let mut personal = payload["reports"][0].clone();
+    personal["metadata"] = json!({
+        "credentialId":9,"email":"dev@example.test","orgId":"personal","orgName":"Personal"
+    });
+    payload["reports"].as_array_mut().unwrap().push(personal);
+    payload["accountsWithoutUsage"] = json!([]);
+    fixture_files(home, &payload);
+    let mut context = fixture_context(home, vec![spec("omp", &script, [])]);
+    for (agent, credential, target) in [("a", 4, "anthropic/4"), ("b", 9, "anthropic/9")] {
+        context.sessions.push(json!({
+            "agentId":agent,"provider":"omp","providerFamily":"omp",
+            "model":"anthropic/claude-sonnet","sessionKey":agent,
+            "command":context.provider_specs[0].command,"cwd":home,"env":context.env,
+            "activeUsageCredential":credential,"oauthTargets":[target],
+        }));
+    }
+    let service = UsageService::new(home.into());
+    for (agent, plan, target) in [("a", "Work", "anthropic/4"), ("b", "Personal", "anthropic/9")] {
+        let reports = service.list_reports(
+            &json!({"agentId":agent,"analytics":true}), &context, CancellationToken::new(),
+        ).await.unwrap();
+        let rows = reports.as_array().unwrap();
+        let active: Vec<_> = rows.iter().filter(|row| row["analytics"]["active"] == true).collect();
+        assert_eq!(active.len(), 1);
+        assert!(active[0]["account"]["label"].as_str().unwrap().ends_with(plan));
+        assert_eq!(active[0]["analytics"]["switchTargets"], json!([target]));
+        assert!(rows.iter().filter(|row| row["analytics"]["active"] != true)
+            .all(|row| row["analytics"]["switchTargets"] == json!([])));
+    }
+    assert_eq!(std::fs::read_to_string(home.join("calls")).unwrap(), "history\n");
 }
 
 #[cfg(unix)]

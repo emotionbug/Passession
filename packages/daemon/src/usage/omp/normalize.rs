@@ -16,6 +16,18 @@ pub(super) struct Usage {
     /// OAuth logins a provider refused under its organization's policy (`omp usage` 19.2+).
     #[serde(default)]
     org_policy_rejected_accounts: Vec<Rejected>,
+    #[serde(default)]
+    capacity: BTreeMap<String, Vec<Capacity>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Capacity {
+    window: String,
+    duration_ms: Option<u64>,
+    meter: Option<String>,
+    accounts: u64,
+    remaining_accounts: f64,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +160,8 @@ struct Metadata {
     identity: Identity,
     // In a broker-backed store OMP negates IDs for logins that stay local.
     credential_id: Option<i64>,
+    #[serde(default)]
+    credential_ids: Vec<i64>,
     subscription_plan: Option<String>,
     plan_type: Option<String>,
 }
@@ -156,7 +170,7 @@ struct Metadata {
 struct Limit {
     id: String,
     label: String,
-    scope: Identity,
+    scope: LimitScope,
     window: Option<Window>,
     amount: Amount,
     status: Option<String>,
@@ -164,8 +178,19 @@ struct Limit {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LimitScope {
+    #[serde(flatten)]
+    identity: Identity,
+    model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Window {
+    id: Option<String>,
     resets_at: Option<f64>,
+    reset_label: Option<String>,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -218,10 +243,16 @@ fn label(base: Option<&str>, org: Option<&str>) -> Option<String> {
     }
 }
 
-fn project_report(limits: Vec<Limit>, plan: Option<&str>) -> Value {
+fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
+    limits.sort_by_key(|limit| {
+        limit.window.as_ref().and_then(|window| window.duration_ms)
+            .or_else(|| window_duration(&limit.id))
+            .unwrap_or(u64::MAX)
+    });
     let mut windows = Vec::new();
     let mut balances = Vec::new();
     let mut details = Vec::new();
+    let mut window_metadata = serde_json::Map::new();
     for limit in limits {
         let resets_at = limit
             .window
@@ -253,6 +284,19 @@ fn project_report(limits: Vec<Limit>, plan: Option<&str>) -> Value {
                 windows.is_empty(),
                 Some(tone),
             ));
+            let source = limit.window.as_ref();
+            let duration = source.and_then(|w| w.duration_ms).or_else(|| window_duration(&id));
+            let retry_after = source.and_then(|w| w.id.as_deref()) == Some("retry-after");
+            let rolling = source.and_then(|w| w.reset_label.as_deref())
+                .is_some_and(|label| label != "resets");
+            window_metadata.insert(id.clone(), json!({
+                "durationMs": duration,
+                "status": limit.status,
+                "retryAfter": retry_after,
+                "rolling": rolling,
+                "modelId": limit.scope.model_id.as_deref().map(display_text),
+                "projectId": limit.scope.identity.project_id.as_deref().map(display_text),
+            }));
         }
         if amount.used.is_none() && amount.limit.is_none() && remaining.is_none() {
             continue;
@@ -276,7 +320,7 @@ fn project_report(limits: Vec<Limit>, plan: Option<&str>) -> Value {
     if windows.is_empty() && balances.is_empty() && details.is_empty() {
         return no_quota(NO_QUOTA);
     }
-    let mut report = json!({"status":"available","windows":windows});
+    let mut report = json!({"status":"available","windows":windows,"windowMetadata":window_metadata});
     if let Some(plan) = plan {
         report["planLabel"] = json!(display_text(plan));
     }
@@ -289,10 +333,22 @@ fn project_report(limits: Vec<Limit>, plan: Option<&str>) -> Value {
     report
 }
 
+pub(super) fn window_duration(id: &str) -> Option<u64> {
+    match id.rsplit(':').next()? {
+        "session" | "five_hour" | "5h" => Some(5 * 3_600_000),
+        "daily" | "24h" | "1d" => Some(86_400_000),
+        "weekly" | "seven_day" | "7d" => Some(7 * 86_400_000),
+        "monthly" | "monthly_credits" | "30d" => Some(30 * 86_400_000),
+        _ => None,
+    }
+}
+
 pub(super) struct Row {
     pub provider: String,
     pub label: String,
     pub report: Value,
+    pub credentials: Vec<i64>,
+    pub identity: Option<String>,
 }
 
 pub(super) type Rows = BTreeMap<String, Row>;
@@ -323,9 +379,9 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                    identity: Option<String>,
                    id: Option<i64>,
                    label: Option<String>,
-                   report: Value| {
-        let (key, label) = if let Some(identity) = identity {
-            let key = identity_hash(provider, &identity);
+                   mut report: Value| {
+        let (key, label) = if let Some(identity) = &identity {
+            let key = identity_hash(provider, identity);
             (key, label.unwrap_or_else(|| "Account".into()))
         } else {
             let ordinal = anonymous.entry(provider.to_owned()).or_default();
@@ -340,11 +396,21 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 label.unwrap_or_else(|| format!("Account {ordinal}")),
             )
         };
-        rows.entry(key).or_insert_with(|| Row {
+        let merged_ids = report.as_object_mut().and_then(|report| report.remove("credentialIds"));
+        let row = rows.entry(key).or_insert_with(|| Row {
             provider: provider.to_owned(),
             label: format!("OMP · {provider} · {label}"),
             report,
+            credentials: Vec::new(),
+            identity,
         });
+        for id in id.into_iter().chain(merged_ids.iter().flat_map(|ids| {
+            ids.as_array().into_iter().flatten().filter_map(Value::as_i64)
+        })) {
+            if !row.credentials.contains(&id) {
+                row.credentials.push(id);
+            }
+        }
     };
     // OMP sends no request through a login its provider refused under the organization's
     // policy until the block ends, so that outranks the login's quota: these rows go first.
@@ -365,31 +431,39 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
             })
             .unwrap_or_default();
         measured_providers.insert(rejected.provider.clone());
+        let mut report = no_quota(&format!(
+            "The provider rejected this login under its organization's policy, so OMP does not use it.{until}"
+        ));
+        report["authFailure"] = json!(true);
         add(
             &rejected.provider,
             rejected.identity.key(&rejected.provider),
             None,
             rejected.identity.label(),
-            no_quota(&format!(
-                "The provider rejected this login under its organization's policy, so OMP does not use it.{until}"
-            )),
+            report,
         );
     }
     // OMP can retain the last good quota after an authorization failure.
     // For a matching identity, show the failure instead of that stale quota.
-    for credential in &usage.accounts_without_usage {
-        if let Some(status) = credential.auth_rejection()
-            && native_provider(&credential.provider)
-        {
-            measured_providers.insert(credential.provider.clone());
-            add(
-                &credential.provider,
-                credential.identity.key(&credential.provider),
-                credential.id,
-                credential.label(),
-                unavailable(json!({"kind":"rejected","status":status})),
-            );
-        }
+    for credential in usage.accounts_without_usage.iter()
+        .filter(|credential| credential.auth_rejection().is_some())
+        .chain(&usage.disabled_credentials)
+        .filter(|credential| native_provider(&credential.provider))
+    {
+        let mut rejected = match credential.auth_rejection() {
+            Some(status) => unavailable(json!({"kind":"rejected","status":status})),
+            None => no_quota("This OMP login is disabled. Sign in again using /login in OMP."),
+        };
+        rejected["authFailure"] = json!(true);
+        let cached = credential.id.and_then(|id| usage.reports.iter().find(|report| {
+            report.provider == credential.provider
+                && report.metadata.as_ref().is_some_and(|meta| meta.credential_id == Some(id))
+        })).and_then(|report| report.metadata.as_ref());
+        let identity = credential.identity.key(&credential.provider)
+            .or_else(|| cached?.identity.key(&credential.provider));
+        let label = credential.label().or_else(|| cached?.identity.label());
+        measured_providers.insert(credential.provider.clone());
+        add(&credential.provider, identity, credential.id, label, rejected);
     }
     let mut candidates = HashMap::<String, usize>::new();
     for report in &usage.reports {
@@ -405,7 +479,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
             report
                 .limits
                 .iter()
-                .find_map(|limit| limit.scope.key(&report.provider))
+                .find_map(|limit| limit.scope.identity.key(&report.provider))
         });
         // Tagged reports came from a stored OMP credential. For untagged
         // broker aggregates, use the OAuth inventory when available rather
@@ -424,13 +498,16 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         let label = meta
             .identity
             .label()
-            .or_else(|| report.limits.iter().find_map(|limit| limit.scope.label()));
+            .or_else(|| report.limits.iter().find_map(|limit| limit.scope.identity.label()));
         let plan = meta
             .subscription_plan
             .as_deref()
             .and_then(nonempty)
             .or_else(|| meta.plan_type.as_deref().and_then(nonempty));
         let mut quota = project_report(report.limits, plan);
+        if !meta.credential_ids.is_empty() {
+            quota["credentialIds"] = json!(meta.credential_ids);
+        }
         if let Some(at) = report
             .fetched_at
             .and_then(|at| DateTime::from_timestamp_millis(at.trunc() as i64))
@@ -446,33 +523,23 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         measured_providers.insert(report.provider.clone());
         add(&report.provider, identity, meta.credential_id, label, quota);
     }
-    for (credentials, detail) in [
-        (usage.accounts_without_usage, NO_QUOTA),
-        (
-            usage.disabled_credentials,
-            "This OMP login is disabled. Sign in again using /login in OMP.",
-        ),
-    ] {
-        for credential in credentials
-            .into_iter()
-            .filter(|row| native_provider(&row.provider) && row.auth_rejection().is_none())
-        {
-            if credential.id.is_some_and(|id| {
-                report_ids
-                    .get(&credential.provider)
-                    .is_some_and(|ids| ids.contains(&id))
-            }) {
-                continue;
-            }
-            measured_providers.insert(credential.provider.clone());
-            add(
-                &credential.provider,
-                credential.identity.key(&credential.provider),
-                credential.id,
-                credential.label(),
-                no_quota(detail),
-            );
+    for credential in usage.accounts_without_usage
+        .into_iter()
+        .filter(|row| native_provider(&row.provider) && row.auth_rejection().is_none())
+    {
+        if credential.id.is_some_and(|id| {
+            report_ids.get(&credential.provider).is_some_and(|ids| ids.contains(&id))
+        }) {
+            continue;
         }
+        measured_providers.insert(credential.provider.clone());
+        add(
+            &credential.provider,
+            credential.identity.key(&credential.provider),
+            credential.id,
+            credential.label(),
+            no_quota(NO_QUOTA),
+        );
     }
     if let Some(accounts) = accounts {
         // The unscoped usage command deliberately omits providers without a
@@ -517,8 +584,26 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 provider: account.provider.clone(),
                 label: format!("OMP · {} · {label}", account.provider),
                 report: no_quota(NO_QUOTA),
+                credentials: Vec::new(),
+                identity: identity.map(str::to_lowercase),
             });
         }
+    }
+    for (provider, mut capacity) in usage.capacity {
+        let Some(row) = rows.values_mut()
+            .find(|row| row.provider == provider && row.report["status"] == "available")
+        else {
+            continue;
+        };
+        capacity.sort_by_key(|stat| stat.duration_ms.unwrap_or(u64::MAX));
+        row.report["poolCapacity"] = Value::Array(capacity.into_iter().take(12)
+            .filter(|stat| stat.accounts > 0 && stat.remaining_accounts >= 0.0)
+            .map(|stat| json!({
+                "window":display_text(&stat.window),
+                "meter":stat.meter.as_deref().map(display_text),
+                "accounts":stat.accounts,
+                "remainingAccounts":stat.remaining_accounts,
+            })).collect());
     }
     rows
 }

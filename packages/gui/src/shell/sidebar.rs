@@ -317,7 +317,7 @@ pub fn ordered_projects(host: &Host<'_>, stored: &[String]) -> Vec<Value> {
         .collect()
 }
 
-fn time_ms(row: &Value, field: &str) -> i64 {
+pub(super) fn time_ms(row: &Value, field: &str) -> i64 {
     DateTime::parse_from_rfc3339(j::text(row, field))
         .map(|d| d.timestamp_millis())
         .unwrap_or(0)
@@ -973,7 +973,7 @@ pub fn find_terminal(
 
 /// Session row subtitle: what the session needs from the user outranks what it is doing; a
 /// settled session keeps the daemon's own status word.
-fn agent_status_label(agent: &Value, bucket: StatusBucket) -> String {
+pub(super) fn agent_status_label(agent: &Value, bucket: StatusBucket) -> String {
     match bucket {
         StatusBucket::NeedsInput => tr("sidebar.statusBucket.needsInput"),
         StatusBucket::Failed => tr("sidebar.statusBucket.failed"),
@@ -1051,9 +1051,9 @@ pub fn status_color(p: &theme::Palette, host: &Host<'_>) -> Vec4 {
     }
 }
 
-/// Original sidebar nav rows (`sidebarNavItems`, defaults new-workspace/history/search/schedules).
+/// New entries append to a saved order without resurrecting hidden entries.
 pub fn nav_order(preferences: &Value) -> Vec<&'static str> {
-    const DEFAULTS: [&str; 4] = ["new-workspace", "history", "search", "schedules"];
+    const DEFAULTS: [&str; 5] = ["new-workspace", "inbox", "history", "search", "schedules"];
     let mut order = Vec::new();
     let mut placed = Vec::new();
     for row in j::array(preferences, "sidebarNavItems") {
@@ -1082,6 +1082,7 @@ const NARROW_SIDEBAR: f64 = 260.0;
 fn nav_item(id: &str) -> (&'static str, String) {
     match id {
         "new-workspace" => ("plus", tr("sessionNavigation.newSession")),
+        "inbox" => ("bell", tr("work.inbox")),
         "history" => ("history", tr("sidebar.sections.sessions")),
         "search" => ("search", tr("sidebar.sections.search")),
         _ => ("calendar-clock", tr("sidebar.sections.schedules")),
@@ -2415,7 +2416,7 @@ mod tests {
             json!({"sidebarNavItems": [{"key": "search"}, {"key": "history", "visible": false}]});
         assert_eq!(
             nav_order(&prefs),
-            vec!["search", "new-workspace", "schedules"]
+            vec!["search", "new-workspace", "inbox", "schedules"]
         );
     }
 

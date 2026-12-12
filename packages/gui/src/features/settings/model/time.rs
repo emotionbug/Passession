@@ -51,7 +51,3 @@ pub fn is_after(a: &str, b: &str) -> bool {
         _ => false,
     }
 }
-
-pub fn is_future(iso: &str) -> bool {
-    parse_iso(iso).map(|at| at > Utc::now()).unwrap_or(false)
-}

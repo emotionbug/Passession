@@ -144,6 +144,11 @@ pub enum Lead {
     Icon(Icon, Option<Vec4>),
     Dot(Vec4),
     Swatch(Option<Vec4>),
+    Theme {
+        surface: Vec4,
+        ink: Vec4,
+        accent: Vec4,
+    },
     Monogram(char),
 }
 
@@ -1069,6 +1074,32 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
                     None,
                     d / 2.0,
                 );
+            }
+            Lead::Theme {
+                surface,
+                ink,
+                accent,
+            } => {
+                self.rect(
+                    Rect {
+                        pos,
+                        size: dvec2(size, size),
+                    },
+                    surface,
+                    Some(self.pal.border),
+                    4.0,
+                );
+                for (y, w, color) in [(0.24, 0.62, ink), (0.53, 0.45, accent)] {
+                    self.rect(
+                        Rect {
+                            pos: pos + dvec2(0.19, y) * size,
+                            size: dvec2(size * w, size * 0.2),
+                        },
+                        color,
+                        None,
+                        1.0,
+                    );
+                }
             }
             Lead::Swatch(color) => {
                 let border = self.pal.border;

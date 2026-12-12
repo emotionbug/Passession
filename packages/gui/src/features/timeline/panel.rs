@@ -380,6 +380,7 @@ struct HostFacts {
     host_error: Option<String>,
     maintenance: Option<String>,
     labels: HashMap<String, String>,
+    managed_children_running: bool,
     /// (serverId, directory row) of every host agent (subagent tracks); the
     /// agent itself is [agent_of] the row. Shared with the directory, not copied.
     agents: Vec<(String, Arc<Value>)>,
@@ -396,9 +397,23 @@ enum Ask {
     Rename,
     Confirm(&'static str),
     ArchiveSubagent(SubagentRow),
+    RerunJob {
+        target: ChatTarget,
+        job: String,
+        command: String,
+        persistence: Value,
+    },
     DeleteFinished,
     DetachSubagent(SubagentRow),
-    Rewind { row: String, entry: Rc<Value> },
+    Rewind {
+        row: String,
+        entry: Rc<Value>,
+    },
+    ForkAt {
+        row: String,
+        target: PanelTarget,
+        boundary: Value,
+    },
     Outline,
 }
 
@@ -459,9 +474,9 @@ impl TrackMotion {
         if !compact && let Some(old) = previous {
             if old != panel && self.pair.is_none_or(|(a, b)| panel != a && panel != b) {
                 // On a third click during a crossfade keep the more visible card.
-                let outgoing = self.pair.map_or(old, |(a, b)| {
-                    if self.peer.value() < 0.5 { a } else { b }
-                });
+                let outgoing = self
+                    .pair
+                    .map_or(old, |(a, b)| if self.peer.value() < 0.5 { a } else { b });
                 self.pair = Some((outgoing, panel));
                 self.peer.snap(0.0);
             }
@@ -889,6 +904,10 @@ pub struct ChatPanel {
     #[rust]
     requested_task_stops: HashSet<String>,
     #[rust]
+    selected_job: Option<String>,
+    #[rust]
+    pending_background: bool,
+    #[rust]
     children_requested: bool,
     #[rust]
     providers: Vec<Value>,
@@ -933,7 +952,7 @@ pub struct ChatPanel {
     #[rust]
     composer_target: Option<crate::features::composer::ComposerTarget>,
     #[rust]
-    composer_version: Option<u64>,
+    composer_version: Option<(u64, bool, bool)>,
     #[rust]
     lightbox_drag: Option<DVec2>,
     /// A scroll bar thumb drag on the modal (true) or chrome canvas.
@@ -1102,6 +1121,8 @@ impl ChatPanel {
         self.delete_run = DeleteRun::default();
         self.pending_removal.clear();
         self.requested_task_stops.clear();
+        self.selected_job = None;
+        self.pending_background = false;
         self.children_requested = false;
         self.archiving = false;
         self.unarchiving = false;
@@ -1420,8 +1441,9 @@ impl ChatPanel {
                         }
                     }
                 }
-                self.requested_task_stops
-                    .retain(|token| task_controls::has_offer(task_controls::offered(&snap.agent), token));
+                self.requested_task_stops.retain(|token| {
+                    task_controls::has_offer(task_controls::offered(&snap.agent), token)
+                });
                 self.snap = Some(Rc::new(snap));
                 true
             }
@@ -1469,6 +1491,14 @@ impl ChatPanel {
                 .flat_map(|directory| directory.agents.iter())
             {
                 let agent = agent_of(raw);
+                if !facts.managed_children_running && host["status"] == "connected" {
+                    facts.managed_children_running = bridge::managed_child_running(
+                        &target.host_id,
+                        &target.agent_id,
+                        &server_id,
+                        agent,
+                    );
+                }
                 if own {
                     if let Some(id) = non_empty_str(get(agent, "id")) {
                         titles.insert(id.to_owned(), str_of(get(agent, "title")).to_owned());
@@ -1626,10 +1656,110 @@ impl ChatPanel {
         {
             return &[];
         }
-        snap
-            .filter(|snap| snap.authorized && !snap.archived)
+        snap.filter(|snap| snap.authorized && !snap.archived)
             .map(|snap| task_controls::offered(&snap.agent))
             .unwrap_or_default()
+    }
+
+    fn background_job(&self, id: &str) -> Option<&Value> {
+        let snap = self.snap.as_deref()?;
+        self.offered_provider_tasks(Some(snap))
+            .iter()
+            .chain(task_controls::history(&snap.agent))
+            .find(|job| task_controls::is_background(job) && task_controls::id(job) == id)
+    }
+
+    fn job_context(&self, call: &str) -> Option<&str> {
+        if call.is_empty() {
+            return None;
+        }
+        let matches =
+            |entry: &Value| entry["item"]["type"] == "tool_call" && entry["item"]["callId"] == call;
+        self.items.iter().find_map(|item| {
+            let RowKind::Entry { rows, index, .. } = &item.kind else {
+                return None;
+            };
+            let row = rows.get(*index)?;
+            row.group
+                .as_ref()
+                .map_or_else(
+                    || matches(&row.entry),
+                    |group| group.iter().any(|entry| matches(entry)),
+                )
+                .then_some(item.id.as_str())
+        })
+    }
+
+    fn can_acknowledge_job(&self) -> bool {
+        self.host.connected
+            && self.feature("providerJobHistory")
+            && !self.archiving
+            && self.target.as_ref().is_some_and(|t| !t.is_subagent())
+            && self
+                .snap
+                .as_ref()
+                .is_some_and(|s| s.authorized && !s.archived)
+    }
+
+    fn can_rerun_job(&self) -> bool {
+        self.host.connected
+            && self.feature("providerJobHistory")
+            && !self.archiving
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| !target.is_subagent())
+            && self.snap.as_ref().is_some_and(|snap| {
+                snap.authorized
+                    && !snap.archived
+                    && !snap.running
+                    && snap.agent["persistence"]["sessionId"].is_string()
+                    && snap.agent["persistence"]["nativeHandle"].is_string()
+            })
+    }
+
+    fn ask_rerun_job(&mut self, cx: &mut Cx, ui: &mut UiContext, id: &str) {
+        if !self.can_rerun_job() {
+            return;
+        }
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let Some(job) = self.background_job(id) else {
+            return;
+        };
+        let Some(command) = task_controls::rerunnable(job, target.cwd()).map(str::to_owned) else {
+            return;
+        };
+        let agent = &self.snap.as_ref().unwrap().agent;
+        let persistence = json!({"provider":agent["provider"],"sessionId":agent["persistence"]["sessionId"],
+            "nativeHandle":agent["persistence"]["nativeHandle"]});
+        let host = self
+            .host
+            .labels
+            .get(&target.host_id)
+            .unwrap_or(&target.host_id);
+        let body = ta(
+            "jobHistory.confirmBody",
+            &[("host", host), ("cwd", target.cwd()), ("command", &command)],
+        );
+        self.close_modal(cx, ui);
+        let ask = overlay::confirm(
+            ui,
+            &t("jobHistory.confirmTitle"),
+            &body,
+            &t("jobHistory.rerun"),
+            true,
+        );
+        self.asks.insert(
+            ask,
+            Ask::RerunJob {
+                target,
+                job: id.to_owned(),
+                command,
+                persistence,
+            },
+        );
     }
 
     fn stop_provider_task(&mut self, cx: &mut Cx, ui: &mut UiContext, token: &str) {
@@ -1642,7 +1772,9 @@ impl ChatPanel {
             .with_session(cx, ui, |s, io| {
                 s.action(
                     io,
-                    ActionKind::StopProviderTask { token: token.to_owned() },
+                    ActionKind::StopProviderTask {
+                        token: token.to_owned(),
+                    },
                     "agent.provider_tasks.stop.request",
                     "agent.provider_tasks.stop.response",
                     json!({"taskToken":token}),
@@ -1660,16 +1792,12 @@ impl ChatPanel {
             return false;
         }
         let subagent = self.target.as_ref().is_some_and(ChatTarget::is_subagent);
-        let tasks = if subagent {
-            Vec::new()
-        } else {
-            self.latest_tasks()
-        };
-        let rows = self.subagent_rows();
-        !rows.is_empty()
-            || !tasks.is_empty()
-            || !self.offered_provider_tasks(self.snap.as_deref()).is_empty()
-            || self.delete_status != DeleteFinished::Idle
+        self.delete_status != DeleteFinished::Idle
+            || !self.offered_provider_tasks(Some(snap)).is_empty()
+            || (!subagent
+                && (!task_controls::history(&snap.agent).is_empty()
+                    || !self.latest_tasks().is_empty()))
+            || !self.subagent_rows().is_empty()
     }
 
     /// agent-panel.dart `_streamRows` + `_timeline` items, oldest first.
@@ -1680,7 +1808,8 @@ impl ChatPanel {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let level = DetailLevel::from_preference(get(&self.host.preferences, "toolCallDetailLevel"));
+        let level =
+            DetailLevel::from_preference(get(&self.host.preferences, "toolCallDetailLevel"));
         let provider = str_of(get(&snap.agent, "provider")).to_owned();
         let outgoing = if target.is_subagent() {
             0
@@ -1715,48 +1844,18 @@ impl ChatPanel {
         }
         self.model_sig = Some(sig);
         let mut entries: Vec<Rc<Value>> = snap.timeline.iter().cloned().collect();
-        let mut queued: Vec<Value> = Vec::new();
-        if !target.is_subagent() {
-            let echoed: HashSet<String> = entries
-                .iter()
-                .filter_map(|row| {
-                    get(get(row, "item"), "clientMessageId")
-                        .as_str()
-                        .map(str::to_owned)
-                })
-                .collect();
-            queued = queued_messages(&snap.agent, &echoed);
-            let held: HashSet<&str> = queued
-                .iter()
-                .filter_map(|entry| get(entry, "clientMessageId").as_str())
-                .collect();
-            let mut sending = Vec::new();
-            for row in bridge::outgoing_rows(
+        let queued = if target.is_subagent() {
+            Vec::new()
+        } else {
+            bridge::project_outgoing(
                 &target.host_id,
                 &target.workspace_id,
                 &target.agent_id,
-                &|id| echoed.contains(id) || held.contains(id),
-            ) {
-                // Sent into a running turn, a message waits below the reply with the queued
-                // ones rather than splitting it, and keeps that place once it is queued.
-                if snap.running {
-                    sending.push(row);
-                } else {
-                    entries.push(Rc::new(row));
-                }
-            }
-            // The sending composer kept the images and attachments the host does not echo.
-            for entry in &mut queued {
-                let client = str_of(get(entry, "clientMessageId")).to_owned();
-                if let Some(local) =
-                    bridge::sent_attachments(&target.host_id, &target.agent_id, &client)
-                {
-                    entry["item"]["images"] = get(&local, "images").clone();
-                    entry["item"]["attachments"] = get(&local, "attachments").clone();
-                }
-            }
-            queued.extend(sending);
-        }
+                &snap.agent,
+                snap.running,
+                &mut entries,
+            )
+        };
         let rows = Rc::new(build_stream_rows(
             &entries,
             level,
@@ -1852,7 +1951,9 @@ impl ChatPanel {
                     index: i,
                     previous_tasks: previous,
                     footer_below,
-                    streaming: running && i + 1 == rows.len(),
+                    streaming: running
+                        && i + 1 == rows.len()
+                        && !agent_awaiting_background_work(&snap.agent),
                     live: i >= live_from,
                     gap_below,
                 },
@@ -2390,7 +2491,7 @@ impl ChatPanel {
                 });
             }
             "fork" => {
-                self.fork(cx, ui, None);
+                self.fork(cx, ui, json!({}));
             }
             "archive" => {
                 let id = overlay::confirm(
@@ -2424,15 +2525,9 @@ impl ChatPanel {
                 });
             }
             "cancel" => {
-                self.with_session(cx, ui, |s, io| {
-                    s.action(
-                        io,
-                        ActionKind::Cancel,
-                        "cancel_agent_request",
-                        "cancel_agent_response",
-                        json!({}),
-                    )
-                });
+                if let Some(target) = self.target.as_ref().filter(|target| !target.is_subagent()) {
+                    bridge::request_stop(ui, &target.host_id, &target.agent_id);
+                }
             }
             "usage" => {
                 self.modal = Some(Modal::Usage);
@@ -2443,29 +2538,30 @@ impl ChatPanel {
         }
     }
 
-    /// hooks/use-fork-agent.ts: the fork context pinned to `entry` (or the
-    /// whole timeline so far), opened as a new session draft in the same directory.
-    /// Whether a fork request was sent; only a sent request completes and
-    /// clears the menu's busy glyph.
-    fn fork(&mut self, cx: &mut Cx, ui: &mut UiContext, entry: Option<Rc<Value>>) -> bool {
-        let Some(snap) = self.snap.clone() else {
-            return false;
-        };
+    /// Capture the checkpoint when the row menu opens, not after an asynchronous
+    /// timeline replacement while the menu is visible.
+    fn fork_boundary(&self, entry: &Value) -> Value {
+        let mut fields = json!({});
+        if self.feature("agentForkContextCursor")
+            && let Some(epoch) = self.snap.as_ref().and_then(|s| s.epoch.as_deref())
+            && let Some(seq) = get(entry, "seqEnd").as_u64()
+        {
+            fields["boundaryCursor"] = json!({"epoch": epoch, "seq": seq});
+        }
+        if let Some(id) = get(get(entry, "item"), "messageId")
+            .as_str()
+            .filter(|id| !id.is_empty())
+        {
+            fields["boundaryMessageId"] = json!(id);
+        }
+        fields
+    }
+
+    /// A fork keeps its original attachment-only draft; handoff reviews an editable brief.
+    fn fork(&mut self, cx: &mut Cx, ui: &mut UiContext, fields: Value) -> bool {
         if !self.feature("agentForkContext") {
             self.show_failure(cx, t("message.actions.forkUnavailable"));
             return false;
-        }
-        let mut fields = json!({});
-        if let Some(entry) = &entry {
-            if self.feature("agentForkContextCursor")
-                && let Some(epoch) = &snap.epoch
-            {
-                fields["boundaryCursor"] = json!({"epoch": epoch, "seq": get(entry, "seqEnd")});
-            }
-            let message = get(get(entry, "item"), "messageId");
-            if !message.is_null() {
-                fields["boundaryMessageId"] = message.clone();
-            }
         }
         self.with_session(cx, ui, |s, io| {
             s.action(
@@ -2477,6 +2573,29 @@ impl ChatPanel {
             )
         })
         .is_some()
+    }
+
+    fn fork_from_footer(
+        &mut self,
+        cx: &mut Cx,
+        ui: &mut UiContext,
+        row: &str,
+        fields: Value,
+        completed: bool,
+    ) {
+        // A request that was never sent has no completion to clear busy.
+        if self.fork(cx, ui, fields)
+            && let Some(state) = self.row_states.get(row)
+        {
+            let mut state = state.borrow_mut();
+            if state.menu_busy.insert(if completed {
+                format!("fork:{row}")
+            } else {
+                "fork:live".into()
+            }) {
+                state.invalidate();
+            }
+        }
     }
 
     fn config(&self) -> Value {
@@ -3099,6 +3218,16 @@ impl ChatPanel {
             _ => {}
         }
         match kind {
+            ActionKind::RerunProviderJob => match result {
+                Ok(body) => {
+                    if let Some(message) = error_text(get(&body, "error")) {
+                        self.show_failure(cx, message);
+                    } else {
+                        ui.toast(t("jobHistory.requested"), false);
+                    }
+                }
+                Err(error) => self.show_failure(cx, error.message),
+            },
             ActionKind::StopProviderTask { token } => {
                 let failure = match result {
                     Ok(body) => error_text(get(&body, "error")),
@@ -3121,12 +3250,14 @@ impl ChatPanel {
                     state.invalidate();
                 }
             }
-            ActionKind::Rename | ActionKind::Detach | ActionKind::Cancel => match result {
-                Ok(_) => {
-                    self.with_session(cx, ui, |s, io| s.reload(io));
+            ActionKind::Rename | ActionKind::Detach | ActionKind::AcknowledgeProviderJob => {
+                match result {
+                    Ok(_) => {
+                        self.with_session(cx, ui, |s, io| s.reload(io));
+                    }
+                    Err(e) => self.show_failure(cx, e.message),
                 }
-                Err(e) => self.show_failure(cx, e.message),
-            },
+            }
             ActionKind::Refresh => match result {
                 Ok(_) => {
                     if !self.snap.as_ref().is_some_and(|s| s.archived) {
@@ -3525,6 +3656,34 @@ impl ChatPanel {
                     )
                 });
             }
+            Ask::RerunJob {
+                target,
+                job,
+                command,
+                persistence,
+            } => {
+                if !is_true(get(args, "confirmed")) {
+                    return;
+                }
+                if self.target.as_ref() != Some(&target)
+                    || !self.can_rerun_job()
+                    || self
+                        .background_job(&job)
+                        .and_then(|job| task_controls::rerunnable(job, target.cwd()))
+                        != Some(command.as_str())
+                {
+                    self.show_failure(cx, t("jobHistory.changed"));
+                    return;
+                }
+                self.with_session(cx, ui, |s, io| {
+                    s.action(
+                        io, ActionKind::RerunProviderJob,
+                        "send_agent_message_request", "send_agent_message_response",
+                        json!({"text":format!("/bash {command}"),"messageId":uuid::Uuid::new_v4().to_string(),
+                            "unarchive":false,"expectedPersistence":persistence,"activeTurnBehavior":"steer"}),
+                    )
+                });
+            }
             Ask::DeleteFinished => {
                 if is_true(get(args, "confirmed")) {
                     self.delete_finished(cx, ui);
@@ -3588,6 +3747,29 @@ impl ChatPanel {
                         if state.menu_busy.insert("rewind".into()) {
                             state.invalidate();
                         }
+                    }
+                }
+            }
+            Ask::ForkAt {
+                row,
+                target,
+                boundary,
+            } => {
+                if let Some(state) = self.row_states.get(&row) {
+                    let mut state = state.borrow_mut();
+                    if state.menu_open.remove(&format!("fork:{row}")) {
+                        state.invalidate();
+                    }
+                }
+                self.redraw_timeline(cx);
+                if !cancelled {
+                    match str_of(get(args, "value")) {
+                        "fork" => self.fork_from_footer(cx, ui, &row, boundary, true),
+                        "handoff" => ui.push(UiEffect::RunCommand {
+                            action: "session.handoff_at_cursor".into(),
+                            args: json!({"target": target.to_json(), "boundary": boundary}),
+                        }),
+                        _ => {}
                     }
                 }
             }
@@ -3739,20 +3921,62 @@ impl ChatPanel {
                     self.asks.insert(id, Ask::Rewind { row, entry });
                 }
                 HitTarget::ForkMenu { completed } => {
-                    let entry = if completed { self.entry_of(&row) } else { None };
-                    // A request that was never sent has no completion to clear busy.
-                    if self.fork(cx, ui, entry)
-                        && let Some(state) = self.row_states.get(&row)
+                    if !completed {
+                        self.fork_from_footer(cx, ui, &row, json!({}), false);
+                        return;
+                    }
+                    let (Some(entry), Some(chat)) = (self.entry_of(&row), self.target.as_ref())
+                    else {
+                        return;
+                    };
+                    let boundary = self.fork_boundary(&entry);
+                    if boundary.get("boundaryCursor").is_none()
+                        && boundary.get("boundaryMessageId").is_none()
                     {
+                        return;
+                    }
+                    if !self.feature("agentStructuredHandoff") {
+                        self.fork_from_footer(cx, ui, &row, boundary, true);
+                        return;
+                    }
+                    let target = PanelTarget::agent(
+                        &chat.host_id,
+                        &chat.workspace_id,
+                        chat.cwd(),
+                        &chat.agent_id,
+                        chat.title.as_deref().unwrap_or(""),
+                    );
+                    if let Some(state) = self.row_states.get(&row) {
                         let mut state = state.borrow_mut();
-                        if state.menu_busy.insert(if completed {
-                            format!("fork:{row}")
-                        } else {
-                            "fork:live".into()
-                        }) {
+                        if state.menu_open.insert(format!("fork:{row}")) {
                             state.invalidate();
                         }
                     }
+                    let id = overlay::open_menu_with(
+                        ui,
+                        rect,
+                        None,
+                        vec![
+                            MenuItem::new("fork", t("agentPanel.menu.fork"))
+                                .icon("split")
+                                .entry(),
+                            MenuItem::new("handoff", t("handoff.fromHere"))
+                                .icon("arrow-right")
+                                .entry(),
+                        ],
+                        MenuOptions {
+                            align_end: true,
+                            ..Default::default()
+                        },
+                    );
+                    self.asks.insert(
+                        id,
+                        Ask::ForkAt {
+                            row,
+                            target,
+                            boundary,
+                        },
+                    );
                 }
                 HitTarget::PermissionAction { key, action } => {
                     let Some(snap) = &self.snap else { return };
@@ -3761,7 +3985,9 @@ impl ChatPanel {
                     else {
                         return;
                     };
-                    if action == permission::OPEN_ELICITATION_URL && permission::is_elicitation(&request) {
+                    if action == permission::OPEN_ELICITATION_URL
+                        && permission::is_elicitation(&request)
+                    {
                         if let Some(url) = permission::elicitation_url(&request) {
                             ui.push(UiEffect::OpenExternal { url });
                         }
@@ -3866,6 +4092,56 @@ impl ChatPanel {
             other => {
                 if let Some(toast) = other.strip_prefix("toast:") {
                     self.dismiss_toast(cx, ui, toast);
+                } else if let Some(id) = other.strip_prefix(task_controls::INSPECT) {
+                    if self.background_job(id).is_some() {
+                        self.selected_job =
+                            (self.selected_job.as_deref() != Some(id)).then(|| id.to_owned());
+                        self.redraw_modal(cx);
+                    }
+                } else if let Some(id) = other.strip_prefix(task_controls::COPY) {
+                    if let Some(output) = self.background_job(id).and_then(task_controls::output) {
+                        cx.copy_to_clipboard(output);
+                    }
+                } else if let Some(id) = other.strip_prefix(task_controls::ACK) {
+                    if self.can_acknowledge_job()
+                        && self
+                            .background_job(id)
+                            .is_some_and(task_controls::unreviewed)
+                    {
+                        self.with_session(cx, ui, |s, io| {
+                            s.action(
+                                io,
+                                ActionKind::AcknowledgeProviderJob,
+                                "update_agent_request",
+                                "update_agent_response",
+                                json!({"acknowledgeBackgroundJob":id}),
+                            )
+                        });
+                    }
+                } else if let Some(id) = other.strip_prefix(task_controls::RERUN) {
+                    self.ask_rerun_job(cx, ui, id);
+                } else if let Some(id) = other.strip_prefix(task_controls::CONTEXT) {
+                    if let Some(job) = self.background_job(id) {
+                        if let Some(row) = job["toolCallId"]
+                            .as_str()
+                            .and_then(|call| self.job_context(call))
+                            .map(str::to_owned)
+                        {
+                            self.close_modal(cx, ui);
+                            self.scroll_to_row(cx, &row, 0.0);
+                        } else if let Some(cwd) = job["rerunCwd"]
+                            .as_str()
+                            .filter(|cwd| {
+                                self.target
+                                    .as_ref()
+                                    .is_some_and(|target| target.cwd() == *cwd)
+                            })
+                            .map(str::to_owned)
+                        {
+                            self.close_modal(cx, ui);
+                            self.finish_open(ui, None, &cwd, None, None, FileLinkIntent::Internal);
+                        }
+                    }
                 } else if let Some(token) = other.strip_prefix(task_controls::HIT_PREFIX) {
                     self.stop_provider_task(cx, ui, token);
                 } else if let Some(key) = other.strip_prefix("subagent-open:") {
@@ -3945,7 +4221,10 @@ impl ChatPanel {
     fn release_inactive_tracks(&mut self, cx: &mut Cx, active: TrackPanel) {
         for (panel, layer) in TRACKS_PANELS.into_iter().zip(&mut self.track_layers) {
             if panel != active
-                && self.track_motion.pair.is_none_or(|(a, b)| panel != a && panel != b)
+                && self
+                    .track_motion
+                    .pair
+                    .is_none_or(|(a, b)| panel != a && panel != b)
                 && let Some(mut outgoing) = layer.take()
             {
                 outgoing.release_capture(cx);
@@ -4108,14 +4387,22 @@ impl ChatPanel {
             self.composer_target = Some(next);
             self.composer_version = None;
         }
-        if let Some(snap) = &self.snap
-            && self.composer_version != Some(snap.version)
-        {
-            self.composer_version = Some(snap.version);
+        if let Some(snap) = &self.snap {
+            // Children can outlive their parent's reply. Keep Stop and queue
+            // semantics without marking the finished assistant row as streaming.
+            let busy = snap.running
+                || self.host.managed_children_running
+                || (snap.authorized && bridge::provider_children_running(&snap.subagents));
+            let version = (snap.version, busy, snap.authorized);
+            if self.composer_version == Some(version) {
+                return;
+            }
+            self.composer_version = Some(version);
             let pending = !snap.permissions.is_empty();
             composer.set_agent(
                 cx,
-                bridge::snapshot(snap.agent.clone(), snap.running, snap.authorized, pending),
+                bridge::snapshot(snap.agent.clone(), busy, snap.authorized, pending)
+                    .with_reply_context(&snap.timeline),
             );
         }
     }
@@ -4620,11 +4907,9 @@ impl Widget for ChatPanel {
                 .filter(|_| connected && !subagent)
                 .and_then(|snap| ExtensionDock::new(&snap.agent, rect.size.y, look));
             // The pane below its header is the composer dock's stationary viewport.
-            self.composer
-                .as_composer_panel()
-                .set_viewport_height(
-                    rect.size.y - extension.as_ref().map_or(0.0, ExtensionDock::height),
-                );
+            self.composer.as_composer_panel().set_viewport_height(
+                rect.size.y - extension.as_ref().map_or(0.0, ExtensionDock::height),
+            );
             let bottom = rect.pos.y + rect.size.y;
             let walk = Walk {
                 abs_pos: Some(dvec2(rect.pos.x, bottom - self.composer_h)),
@@ -4819,6 +5104,11 @@ impl Widget for ChatPanel {
             Vec::new()
         };
         let provider_tasks = self.offered_provider_tasks(snap.as_deref());
+        let job_history = snap
+            .as_deref()
+            .filter(|_| !subagent)
+            .map(|snap| task_controls::history(&snap.agent))
+            .unwrap_or_default();
         let toast = self.panel_toast();
         let prompts_active = self.active_prompt;
         let find_open = self.find_open;
@@ -4846,7 +5136,7 @@ impl Widget for ChatPanel {
         let delete_status = self.delete_status;
         if match self.modal {
             Some(Modal::Track(TrackPanel::Background)) => {
-                !provider_tasks.iter().any(task_controls::is_background)
+                job_history.is_empty() && !provider_tasks.iter().any(task_controls::is_background)
             }
             Some(Modal::Track(TrackPanel::Tasks)) => {
                 tasks.is_empty() && provider_tasks.iter().all(task_controls::is_background)
@@ -4910,6 +5200,12 @@ impl Widget for ChatPanel {
             let model = TrackModel {
                 tasks: &tasks,
                 provider_tasks,
+                job_history,
+                selected_job: self.selected_job.as_deref(),
+                can_rerun_job: self.can_rerun_job(),
+                can_acknowledge_job: self.can_acknowledge_job(),
+                job_cwd: target.cwd(),
+                selected_job_context: None,
                 requested_task_stops: &self.requested_task_stops,
                 rows: &rows,
                 delete: delete_status,
@@ -5017,8 +5313,7 @@ impl Widget for ChatPanel {
             chrome_part!(HISTORY, rect, |cx, d| chrome::history_overlay(cx, d, rect));
         }
         if let Some(toast) = &toast {
-            if let Some(card) =
-                chrome_part!(TOAST, rect, |cx, d| chrome::toast(cx, d, toast, rect))
+            if let Some(card) = chrome_part!(TOAST, rect, |cx, d| chrome::toast(cx, d, toast, rect))
             {
                 self.chrome_layers[TOAST].reach = card.pos.y + card.size.y - stream_top;
             }
@@ -5068,9 +5363,24 @@ impl Widget for ChatPanel {
         // ── the file drop backdrop, over the stream and the composer ────
         self.file_drop.draw(cx, rect);
 
+        if self.pending_background
+            && !self.track_anchors[TrackPanel::Background as usize].is_empty()
+        {
+            SignalToUI::set_ui_signal();
+        }
         // ── modal surfaces ──────────────────────────────────────────────
         if self.track_motion.panel.is_some() {
-            self.paint_tracks(cx, look, rect, &target, &tasks, provider_tasks, &rows, &host_label_fn);
+            self.paint_tracks(
+                cx,
+                look,
+                rect,
+                &target,
+                &tasks,
+                provider_tasks,
+                job_history,
+                &rows,
+                &host_label_fn,
+            );
         } else {
             self.track_overlay.release(cx);
         }
@@ -5674,6 +5984,13 @@ impl ChatPanel {
         with_store(|store| store.set_view_visible(cx, self.uid, visible));
         self.refresh_host(cx, ui);
         let changed = self.refresh_snapshot(cx);
+        if self.pending_background
+            && self.visible
+            && !self.track_anchors[TrackPanel::Background as usize].is_empty()
+        {
+            self.pending_background = false;
+            self.open_track(cx, ui, TrackPanel::Background);
+        }
 
         // Commands addressed to this tab, and overlay answers by id.
         let mut overlay_answers = Vec::new();
@@ -5733,7 +6050,9 @@ impl ChatPanel {
             self.snapshot_stale = false;
             self.on_session_changed(cx, ui);
         }
-        if let Some(Modal::Lightbox { epoch, file_route, .. }) = &self.modal
+        if let Some(Modal::Lightbox {
+            epoch, file_route, ..
+        }) = &self.modal
             && (!visible
                 || epoch.as_deref() != self.snap.as_ref().and_then(|snap| snap.epoch.as_deref())
                 || file_route
@@ -6020,6 +6339,7 @@ impl ChatPanel {
         target: &ChatTarget,
         tasks: &[Value],
         provider_tasks: &[Value],
+        job_history: &[Value],
         rows: &[SubagentRow],
         host_label: &dyn Fn(&str) -> String,
     ) {
@@ -6077,6 +6397,19 @@ impl ChatPanel {
             .map(|(a, b)| if active == a { b } else { a });
         let can_detach = self.feature("agentDetach");
         let dirty = self.track_dirty.get();
+        let can_rerun_job = self.can_rerun_job();
+        let can_acknowledge_job = self.can_acknowledge_job();
+        let selected_job_context = self
+            .selected_job
+            .as_deref()
+            .and_then(|id| {
+                provider_tasks
+                    .iter()
+                    .chain(job_history)
+                    .find(|job| task_controls::id(job) == id)
+            })
+            .and_then(|job| job["toolCallId"].as_str())
+            .filter(|call| self.job_context(call).is_some());
         let incoming_needs_hits = self.track_painted_panel != Some(active);
         let mut hit = None;
         for panel in previous.into_iter().chain(std::iter::once(active)) {
@@ -6091,8 +6424,10 @@ impl ChatPanel {
                 && (geometry_changed
                     || layer.layout.is_none()
                     || incoming_needs_hits
-                    || (!capture && (dirty || (panel == TrackPanel::Background
-                        && cx.draw_event.draw_list_will_redraw(cx, layer.list.id())))));
+                    || (!capture
+                        && (dirty
+                            || (panel == TrackPanel::Background
+                                && cx.draw_event.draw_list_will_redraw(cx, layer.list.id())))));
             if repaint {
                 self.track_dirty.set(false);
                 let texture_misses = crate::features::composer::texture_misses();
@@ -6100,6 +6435,12 @@ impl ChatPanel {
                 let model = TrackModel {
                     tasks,
                     provider_tasks,
+                    job_history,
+                    selected_job: self.selected_job.as_deref(),
+                    can_rerun_job,
+                    can_acknowledge_job,
+                    job_cwd: target.cwd(),
+                    selected_job_context,
                     requested_task_stops: &self.requested_task_stops,
                     rows,
                     delete: self.delete_status,
@@ -6413,10 +6754,8 @@ impl ChatPanel {
                         LightboxSource::user_image(entry, *index)
                             .and_then(|image| bridge::image_texture(cx, image, false))
                             .map(|texture| {
-                                let size = texture
-                                    .get_format(cx)
-                                    .vec_width_height()
-                                    .unwrap_or((1, 1));
+                                let size =
+                                    texture.get_format(cx).vec_width_height().unwrap_or((1, 1));
                                 (texture, size.0 as f64, size.1 as f64)
                             })
                     }
@@ -6889,7 +7228,8 @@ fn lightbox(
         let top = content.pos.y + content.size.y;
         let area = rect_xywh(rect.pos.x, top, rect.size.x, footer_height);
         d.kit.rect(cx, area, rgba(0xe6000000), 0.0);
-        d.canvas.add_hit(area, HitTarget::Chrome("lightbox:footer".into()));
+        d.canvas
+            .add_hit(area, HitTarget::Chrome("lightbox:footer".into()));
         if let Some((status, error)) = &status {
             let size = d.look.ui(13.0);
             let width = (area.size.x - 24.0).max(0.0);
@@ -6922,7 +7262,11 @@ fn lightbox(
                 d.kit.rect(
                     cx,
                     button,
-                    rgba(if hovered && !busy { 0x66ffffff } else { 0x33ffffff }),
+                    rgba(if hovered && !busy {
+                        0x66ffffff
+                    } else {
+                        0x33ffffff
+                    }),
                     8.0,
                 );
                 let label = t(key);
@@ -6948,6 +7292,24 @@ fn lightbox(
 }
 
 impl ChatPanelRef {
+    pub fn open_background_work(&self, cx: &mut Cx, ui: &mut UiContext, target: &PanelTarget) {
+        if let Some(mut panel) = self.borrow_mut()
+            && panel.target.as_ref().is_some_and(|chat| {
+                chat.host_id == target.server_id
+                    && Some(&chat.agent_id) == target.id.as_ref()
+                    && !chat.is_subagent()
+            })
+            && !matches!(panel.modal, Some(Modal::Track(TrackPanel::Background)))
+        {
+            if panel.track_anchors[TrackPanel::Background as usize].is_empty() {
+                panel.pending_background = true;
+                panel.redraw_chrome_part(cx, TRACKS);
+            } else {
+                panel.open_track(cx, ui, TrackPanel::Background);
+            }
+        }
+    }
+
     pub fn set_target(&self, cx: &mut Cx, target: ChatTarget) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_target(cx, target);
@@ -7233,7 +7595,8 @@ mod reading_hold_tests {
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
         let module = ChatPanel::live_type_info(&mut cx).module_id;
-        let mut panel = ChatPanel::new_from_module(&mut cx, module, live_id!(ChatPanelRoot)).unwrap();
+        let mut panel =
+            ChatPanel::new_from_module(&mut cx, module, live_id!(ChatPanelRoot)).unwrap();
         let target = ChatTarget {
             host_id: "host".into(),
             agent_id: "agent".into(),

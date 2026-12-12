@@ -431,7 +431,9 @@ fn draw_chrome(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect
         let min_main = if page_shown || layout.maximized_pane.is_some() {
             MIN_MAIN
         } else {
-            measure_split_minima(&layout.tree, &mut split_minima).x.max(MIN_MAIN)
+            measure_split_minima(&layout.tree, &mut split_minima)
+                .x
+                .max(MIN_MAIN)
         };
         side_widths(layout, body.size.x, min_main, page_shown)
     };
@@ -1374,6 +1376,10 @@ fn paint_root(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, key: &st
         ui.route = Route::from_target(&target);
         ui.target = Some(target);
         ui.tab_key = Some(key.to_string());
+        if shell.data.reveal_background.as_deref() == Some(key) {
+            shell.data.reveal_background = None;
+            panels::open_background_work(cx, ui, panel);
+        }
         ui.activity = crate::common::PanelActivity {
             visible: true,
             focused,
@@ -2890,7 +2896,10 @@ mod tests {
             .unwrap();
         layout.split_pane(&right, Axis::Vertical).unwrap();
         let mut minima = Vec::new();
-        assert_eq!(measure_split_minima(&layout.tree, &mut minima), dvec2(730.0, 325.0));
+        assert_eq!(
+            measure_split_minima(&layout.tree, &mut minima),
+            dvec2(730.0, 325.0)
+        );
         assert_eq!(minima[0], [dvec2(485.0, 160.0), dvec2(240.0, 325.0)]);
         let a = split_first(362.5, 0.2, minima[0].map(|v| v.x));
         assert_eq!(a, 242.5);

@@ -752,7 +752,7 @@ fn entry(
             } else {
                 (
                     str_or(get(item, "level"), "info"),
-                    str_of(get(item, "message")).to_owned(),
+                    notification_message(item),
                 )
             };
             let message = if kind == "error" && message.is_empty() {
@@ -1126,6 +1126,29 @@ fn speak(cx: &mut Cx2d, d: &mut Draw, message: &str, x: f64, y: f64, w: f64) -> 
     let h = hs.y + 8.0 + laidout_size(&laid).y;
     d.canvas.add_run(laid, pos, Some('\n'));
     h
+}
+
+fn notification_message(item: &Value) -> String {
+    let message = str_of(get(item, "message"));
+    let withdrawal = &item["metadata"]["ompQueueWithdrawal"];
+    if !withdrawal.is_object() {
+        return message.to_owned();
+    }
+    let mut heading = t("agentStream.withdrawn");
+    for (flag, key) in [
+        ("sessionMessage", "agentStream.withdrawnSession"),
+        ("images", "agentStream.withdrawnImages"),
+        ("truncated", "agentStream.withdrawnTruncated"),
+    ] {
+        if withdrawal[flag] == true {
+            heading.push(' ');
+            heading.push_str(&t(key));
+        }
+    }
+    if let Some(body) = message.find('\n') {
+        heading.push_str(&message[body..]);
+    }
+    heading
 }
 
 /// message.tsx Notification: tinted 6px card, 12x10 padding, 16px level glyph
@@ -2384,6 +2407,17 @@ pub fn sheet_body(
 #[cfg(test)]
 mod cache_input_tests {
     use super::*;
+
+    #[test]
+    fn omp_queue_withdrawal_preserves_multiline_input_and_reattachment_notice() {
+        let message = notification_message(&json!({
+            "message":"Fallback\n• first\n  next line\n• last",
+            "metadata":{"ompQueueWithdrawal":{"images":true}}
+        }));
+        assert!(message.ends_with("\n• first\n  next line\n• last"));
+        assert!(message.contains(&t("agentStream.withdrawnImages")));
+        assert!(!message.contains("Fallback"));
+    }
 
     fn stream_row(seq: i64, kind: &str, text: &str, turn: &str) -> StreamRow {
         StreamRow {

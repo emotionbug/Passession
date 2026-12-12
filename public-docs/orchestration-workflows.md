@@ -12,6 +12,10 @@ Ask your main agent for one of these workflows. For work on the same daemon, use
 native subagent tools when available; no Paseo tool injection is needed. For cross-daemon work,
 see [Work on another machine](#work-on-another-machine).
 
+Open **Session tools → Set up an OMP team** to choose lead, exploration, implementation, review and verification roles for this project. Native team settings apply to new OMP launches. Use a linked assignment for a role that needs a different provider.
+
+For repeatable work, choose **Workflows**. Each step starts a separate session and receives an excerpt of the previous result. Check the destination before allowing an automatic step. Closing the app does not stop the host. Review interrupted steps before retrying; the host does not replay them on restart.
+
 ## Send work to a different model
 
 Keep planning in your main chat and delegate implementation:
@@ -43,7 +47,7 @@ Choose different agents for making and judging a change:
 
 > Use a native subagent to implement the change. When it finishes, launch an independent native reviewer to check the diff for correctness, missing tests, and unnecessary complexity. Bring the review back here.
 
-Use a fresh worker for the review so it does not inherit the implementer's conversation.
+Use **Session tools → Review and verify changes** to inspect local changes, recent checks, CI and open review threads. Check the selected reviewer and open a separate draft so it does not inherit the implementer's conversation. A local test result can predate your latest edit; CI covers only pushed changes.
 
 ## Send a prompt to another agent
 

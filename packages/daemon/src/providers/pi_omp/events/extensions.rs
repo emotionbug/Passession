@@ -15,6 +15,8 @@ pub struct Extensions {
     children: Vec<Value>,
     announced_children: usize,
     states: HashMap<String, Value>,
+    // A task id is reusable; late frames still carry the spawning tool call.
+    interrupted: HashMap<String, String>,
     cards: HashMap<String, BTreeMap<usize, Card>>,
 }
 
@@ -352,6 +354,9 @@ impl Extensions {
                 let Some(id) = first(&[&row["id"]]) else {
                     continue;
                 };
+                if self.interrupted.get(id).is_some_and(|prior| prior == owner) {
+                    continue;
+                }
                 // A queued tool result may arrive after a newer native lifecycle event.
                 // It discovers missing children, but cannot regress those already observed.
                 if let Some(state) = self.states.get(id) {
@@ -379,9 +384,27 @@ impl Extensions {
         }
         out
     }
+    pub fn interrupted_delivery(&self, message: &Value) -> bool {
+        if self.interrupted.is_empty() || message["customType"] != "async-result" {
+            return false;
+        }
+        let jobs = array(&message["details"]["jobs"]);
+        !jobs.is_empty()
+            && jobs.iter().all(|job| {
+                job["type"] == "task"
+                    && first(&[&job["agentId"], &job["jobId"], &job["id"]])
+                        .is_some_and(|id| self.interrupted.contains_key(id))
+            })
+    }
+
     pub fn omp_custom(&mut self, message: &Value) -> Vec<Value> {
         let mut out = Vec::new();
         for (id, status) in super::omp_task_completions(message) {
+            // Deliveries contain no spawning call id. Once an interrupted
+            // id is reused only its new lifecycle can safely settle it.
+            if self.interrupted.contains_key(id) {
+                continue;
+            }
             let Some(state) = self.states.get_mut(id) else {
                 continue;
             };
@@ -395,6 +418,33 @@ impl Extensions {
         }
         out
     }
+    pub fn omp_owner(&self, id: &str) -> Option<&str> {
+        self.states.get(id)?["toolCallId"].as_str()
+    }
+
+    pub fn omp_stopped(&self, id: &str) -> bool {
+        self.interrupted.contains_key(id)
+            && self
+                .states
+                .get(id)
+                .is_none_or(|state| state["status"] == "canceled")
+    }
+
+    pub fn interrupt_omp_child(&mut self, id: &str, owner: &str) -> Option<Value> {
+        self.interrupted.insert(id.into(), owner.into());
+        let state = self.states.get_mut(id)?;
+        if state["toolCallId"]
+            .as_str()
+            .is_some_and(|current| current != owner)
+            || !matches!(state["status"].as_str(), Some("running" | "unobserved"))
+        {
+            return None;
+        }
+        state["status"] = json!("canceled");
+        self.finish_card(owner);
+        Some(json!({"type":"upsert","id":id,"status":"canceled"}))
+    }
+
     pub fn has_running_omp_children(&self) -> bool {
         self.states
             .values()
@@ -434,6 +484,18 @@ impl Extensions {
         };
         if id.is_empty() {
             return None;
+        }
+        if let Some(prior) = self.interrupted.get(id) {
+            let owner = string(&payload["parentToolCallId"]);
+            let fresh = !progress
+                && (payload["status"] == "started"
+                    || (payload["status"] == "running" && !owner.is_empty() && owner != prior));
+            if (!owner.is_empty() && owner == prior) || (self.omp_stopped(id) && !fresh) {
+                return None;
+            }
+            if fresh && self.omp_stopped(id) {
+                self.states.remove(id);
+            }
         }
         // Queued progress cannot reopen a finished run. A fresh lifecycle
         // start can, including when OMP revives an existing subagent ID.
@@ -595,6 +657,7 @@ impl Extensions {
         }
     }
     pub fn cancel(&mut self) -> Vec<Value> {
+        self.interrupted.clear();
         let mut out = Vec::new();
         for state in self.states.values_mut() {
             if state["status"] == "running" {

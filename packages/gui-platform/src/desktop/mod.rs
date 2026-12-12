@@ -317,7 +317,9 @@ impl DesktopShared {
 pub(crate) fn start(shared: &Arc<Shared>, config: &PlatformConfig) {
     let support = &crate::paths::app_paths().support_dir;
     if let Err(error) = std::fs::create_dir_all(support) {
-        shared.desktop.report(&format!("{}: {error}", support.display()));
+        shared
+            .desktop
+            .report(&format!("{}: {error}", support.display()));
     }
     os::start_lifecycle(shared);
     if let Err(error) = os::init_notifications(shared) {
@@ -406,11 +408,17 @@ fn handle_signal(shared: &Arc<Shared>, signal: NativeSignal) {
                 os::show_windows();
             }
         }
-        NativeSignal::NotificationClick(data) => match PlatformRoute::from_notification_data(&data)
-        {
-            Some(route) => show_route(shared, route),
-            None => os::show_windows(),
-        },
+        NativeSignal::NotificationClick(data) => {
+            if let Some(key) = data.get("paseoDelivery").and_then(|value| value.as_str()) {
+                shared
+                    .desktop
+                    .route(PlatformEvent::LocalNotificationOpened(key.to_owned()));
+            }
+            match PlatformRoute::from_notification_data(&data) {
+                Some(route) => show_route(shared, route),
+                None => os::show_windows(),
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         NativeSignal::QuitRequestedByOs => request_quit(shared, QuitReason::Quit, false),
     }
