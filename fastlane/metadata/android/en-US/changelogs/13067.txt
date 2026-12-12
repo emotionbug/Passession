@@ -1,0 +1,4 @@
+Fixed
+- Stop now waits for earlier messages in the same session and leaves the next prompt alone. A failed steer no longer cancels delegated work. If a child refuses to stop after the new instructions were accepted, the timeline warns you without asking you to send them again.
+
+Full notes: https://github.com/emotionbug/Passession/releases
