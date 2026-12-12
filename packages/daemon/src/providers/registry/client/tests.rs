@@ -106,16 +106,32 @@ fn imported_configuration_retains_native_fields_not_launch_options() {
 }
 
 #[tokio::test]
+async fn profile_model_change_precedes_the_managers_drain_barrier() {
+    let (owner, mut receiver) = EventSink::channel(2, CancellationToken::new());
+    let (_bridge, profile) = EventBridge::new("work", owner.clone());
+    profile
+        .emit(json!({"type":"model_changed","provider":"omp","model":"next"}))
+        .await
+        .unwrap();
+    owner.emit(json!({"type":"__barrier"})).await.unwrap();
+    assert_eq!(
+        receiver.recv().await.unwrap(),
+        json!({"type":"model_changed","provider":"work","model":"next"})
+    );
+    assert_eq!(receiver.recv().await.unwrap()["type"], "__barrier");
+}
+
+#[tokio::test]
 async fn event_bridge_drains_bounded_queues_in_order_on_close() {
     let (destination, mut receiver) = EventSink::channel(1, CancellationToken::new());
-    let (bridge, sink) = EventBridge::new("alias".into(), destination);
+    let (bridge, sink) = EventBridge::new("alias", destination);
     let produce = async {
         for index in 0..600 {
             sink.emit(json!({"provider":"raw","index":index}))
                 .await
                 .unwrap();
         }
-        bridge.finish().await.unwrap();
+        bridge.finish();
     };
     let consume = async {
         let mut count = 0;
@@ -133,7 +149,7 @@ async fn event_bridge_drains_bounded_queues_in_order_on_close() {
 async fn dropped_bridge_cancels_only_its_owned_sink() {
     let parent = CancellationToken::new();
     let (destination, _receiver) = EventSink::channel(1, parent.clone());
-    let (bridge, sink) = EventBridge::new("alias".into(), destination);
+    let (bridge, sink) = EventBridge::new("alias", destination);
     drop(bridge);
     assert!(sink.emit(json!({"type":"state"})).await.is_err());
     assert!(!parent.is_cancelled());

@@ -163,21 +163,67 @@ pub trait NativeToolExecutor: Send + Sync {
 /// The manager drains this receiver before creating or resuming a provider.
 #[derive(Clone)]
 pub struct EventSink {
-    sender: mpsc::Sender<Value>,
+    sender: EventSender,
     cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+enum EventSender {
+    Direct(mpsc::Sender<Value>),
+    // The session owns the destination, not any retained provider callbacks.
+    Profile(mpsc::WeakSender<Value>, Arc<str>),
+}
+
+pub(super) fn with_provider(mut value: Value, provider: &str) -> Value {
+    if !value.is_object() {
+        value = Value::Object(Default::default());
+    }
+    if value["provider"] != provider {
+        value["provider"] = Value::String(provider.to_owned());
+    }
+    value
 }
 
 impl EventSink {
     pub fn channel(capacity: usize, cancel: CancellationToken) -> (Self, mpsc::Receiver<Value>) {
         let (sender, receiver) = mpsc::channel(capacity);
-        (Self { sender, cancel }, receiver)
+        (
+            Self {
+                sender: EventSender::Direct(sender),
+                cancel,
+            },
+            receiver,
+        )
+    }
+
+    /// Profile events and the manager's drain barriers must enter the same FIFO.
+    /// With nested profiles only the outermost public name reaches the manager.
+    pub(super) fn for_provider(&self, provider: &str) -> Self {
+        let sender = match &self.sender {
+            EventSender::Direct(tx) => EventSender::Profile(tx.downgrade(), provider.into()),
+            profile => profile.clone(),
+        };
+        Self {
+            sender,
+            cancel: self.cancel.child_token(),
+        }
     }
 
     pub async fn emit(&self, event: Value) -> Result<()> {
+        let profile_tx;
+        let (sender, event) = match &self.sender {
+            EventSender::Direct(tx) => (tx, event),
+            EventSender::Profile(tx, provider) => {
+                profile_tx = tx
+                    .upgrade()
+                    .ok_or_else(|| anyhow!("provider event owner closed"))?;
+                (&profile_tx, with_provider(event, provider))
+            }
+        };
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(anyhow!("provider event owner closed")),
-            result = self.sender.send(event) => result.map_err(|_| anyhow!("provider event consumer closed")),
+            result = sender.send(event) => result.map_err(|_| anyhow!("provider event consumer closed")),
         }
     }
 

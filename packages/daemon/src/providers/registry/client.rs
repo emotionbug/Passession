@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::{
-    api::{AgentProvider, AgentSession, EventSink, ImportedSession, LaunchContext},
+    api::{AgentProvider, AgentSession, EventSink, ImportedSession, LaunchContext, with_provider},
     options,
 };
 use events::EventBridge;
@@ -61,11 +61,6 @@ fn object(value: &mut Value) -> &mut Map<String, Value> {
         *value = Value::Object(Map::new());
     }
     value.as_object_mut().expect("object initialized")
-}
-
-fn with_provider(mut value: Value, provider: &str) -> Value {
-    object(&mut value).insert("provider".into(), Value::String(provider.to_owned()));
-    value
 }
 
 fn merge_provider_options(base: &Value, overrides: Option<&Value>) -> Option<Value> {
@@ -153,7 +148,7 @@ impl AgentProvider for Client {
         options: Value,
         sink: EventSink,
     ) -> Result<Arc<dyn AgentSession>> {
-        let (bridge, sink) = EventBridge::new(self.provider.clone(), sink);
+        let (bridge, sink) = EventBridge::new(&self.provider, sink);
         let inner = self
             .inner
             .create_session(
@@ -174,7 +169,7 @@ impl AgentProvider for Client {
         options: Value,
         sink: EventSink,
     ) -> Result<Arc<dyn AgentSession>> {
-        let (bridge, sink) = EventBridge::new(self.provider.clone(), sink);
+        let (bridge, sink) = EventBridge::new(&self.provider, sink);
         let inner = self
             .inner
             .resume_session(
@@ -248,7 +243,7 @@ impl AgentProvider for Client {
     ) -> Result<ImportedSession> {
         // Provider-level defaults are launch-only, never persisted overrides.
         let stored_options = stored_config.get("providerOptions").cloned();
-        let (bridge, sink) = EventBridge::new(self.provider.clone(), sink);
+        let (bridge, sink) = EventBridge::new(&self.provider, sink);
         let mut imported = self
             .inner
             .import_session(

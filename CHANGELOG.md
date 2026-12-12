@@ -6,6 +6,7 @@
 
 - In OMP, **Stop** also stops the session's subagents when the parent has already answered. Late results no longer restart the conversation. Unread messages are shown for manual resend instead of running on their own.
 - Steering an OMP conversation stops the previous work's subagents without stopping the parent or canceling newly assigned work. Rapid messages appear in order, once each, without splitting the streaming reply.
+- With a custom OMP profile, `/next-model` and `/next-thinking` now update the displayed selection before the next prompt can be sent.
 
 ### Added
 

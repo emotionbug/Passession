@@ -1,75 +1,37 @@
 use anyhow::Result;
 use serde_json::Value;
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use std::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::with_provider;
 use crate::providers::api::{AgentSession, EventSink};
 
-/// Owns the forwarding task for exactly one public session. Dropping a canceled
-/// create/resume/import future also drops this guard, never detaching the pump.
+/// Closing a profile releases its sender even when a provider keeps a sink.
 pub(super) struct EventBridge {
     cancel: CancellationToken,
-    stop: CancellationToken,
-    task: Mutex<Option<JoinHandle<Result<()>>>>,
+    destination: Mutex<Option<EventSink>>,
 }
 
 impl EventBridge {
-    pub(super) fn new(provider: String, destination: EventSink) -> (Self, EventSink) {
-        let cancel = destination.cancellation().child_token();
-        let stop = CancellationToken::new();
-        let (sink, mut receiver) = EventSink::channel(256, cancel.clone());
-        let task_cancel = cancel.clone();
-        let task_stop = stop.clone();
-        let task = tokio::spawn(async move {
-            let _cancel_on_exit = task_cancel.clone().drop_guard();
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = task_cancel.cancelled() => return Ok(()),
-                    _ = task_stop.cancelled() => break,
-                    event = receiver.recv() => event,
-                };
-                let Some(event) = event else {
-                    return Ok(());
-                };
-                destination.emit(with_provider(event, &provider)).await?;
-            }
-            // close() stops new sends but retains every already accepted event.
-            receiver.close();
-            forward(&provider, &destination, &mut receiver).await
-        });
-        (
-            Self {
-                cancel,
-                stop,
-                task: Mutex::new(Some(task)),
-            },
-            sink,
-        )
+    pub(super) fn new(provider: &str, destination: EventSink) -> (Self, EventSink) {
+        let sink = destination.for_provider(provider);
+        let bridge = Self {
+            cancel: sink.cancellation(),
+            destination: Mutex::new(Some(destination)),
+        };
+        (bridge, sink)
     }
 
-    pub(super) async fn finish(&self) -> Result<()> {
-        let mut task = self.task.lock().await;
-        self.stop.cancel();
-        let result = match task.as_mut() {
-            Some(task) => task.await,
-            None => Ok(Ok(())),
-        };
-        task.take();
-        result?
+    pub(super) fn finish(&self) {
+        self.cancel.cancel();
+        self.destination.lock().unwrap().take();
     }
 }
 
 impl Drop for EventBridge {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
     }
 }
 

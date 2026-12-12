@@ -92,7 +92,8 @@ impl AgentSession for Session {
     }
     async fn close(&self) -> Result<()> {
         self.inner.close().await?;
-        self.bridge.finish().await
+        self.bridge.finish();
+        Ok(())
     }
     async fn list_commands(&self) -> Result<Vec<Value>> {
         self.inner.list_commands().await
