@@ -244,5 +244,5 @@ fn envelope_parts(mut envelope: Value) -> Result<(Value, u64)> {
     Ok((envelope["values"].take(), version))
 }
 fn digest(raw: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(raw))
+    hex::encode(Sha256::digest(raw))
 }

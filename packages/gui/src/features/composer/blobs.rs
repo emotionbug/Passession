@@ -97,7 +97,7 @@ impl<'a> ImageContent<'a> {
             Self::Inline(data) => {
                 #[cfg(test)]
                 INLINE_HASHES.with(|count| count.set(count.get() + 1));
-                format!("inline:{:x}", Sha256::digest(data.as_bytes()))
+                format!("inline:{}", hex::encode(Sha256::digest(data.as_bytes())))
             }
         };
         ImageIdentity {
@@ -218,7 +218,7 @@ fn store(
 ) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     let bytes = retained.as_slice();
-    let id = format!("{:x}", Sha256::digest(bytes));
+    let id = hex::encode(Sha256::digest(bytes));
     let image = json!({"blobId": id, "mimeType": mime, "byteSize": bytes.len()});
     #[cfg(target_arch = "wasm32")]
     {

@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -25,10 +25,17 @@ pub fn root() -> Result<PathBuf> {
 }
 
 pub fn read_json(path: &Path) -> Result<Value> {
-    serde_json::from_reader(
-        fs::File::open(path).with_context(|| format!("Reading {}", path.display()))?,
-    )
-    .with_context(|| format!("Parsing {}", path.display()))
+    let file = fs::File::open(path).with_context(|| format!("Reading {}", path.display()))?;
+    serde_json::from_reader(BufReader::new(file))
+        .with_context(|| format!("Parsing {}", path.display()))
+}
+
+pub(crate) fn write_json_bytes(file: &mut fs::File, value: &Value) -> Result<()> {
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
 }
 
 pub fn write_json(path: &Path, value: &Value) -> Result<()> {
@@ -36,8 +43,7 @@ pub fn write_json(path: &Path, value: &Value) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
-    temporary.write_all(b"\n")?;
+    write_json_bytes(temporary.as_file_mut(), value)?;
     // Build metadata ships with packages and must be readable by their users.
     chmod(temporary.path(), 0o644)?;
     temporary

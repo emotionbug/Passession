@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,6 +65,42 @@ func TestEncryptedState(t *testing.T) {
 		t.Fatal("tampered ciphertext accepted")
 	}
 }
+
+func TestLogoutPersistsOnlyAfterConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	store, err := openStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nodeKey ipn.StateKey = "node"
+	if err := store.WriteState(nodeKey, []byte("identity")); err != nil {
+		t.Fatal(err)
+	}
+	store.beginLogout()
+	if err := store.WriteState(nodeKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a process restart while the control request is outstanding.
+	restarted, err := openStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value, err := restarted.ReadState(nodeKey); err != nil || string(value) != "identity" {
+		t.Fatalf("unconfirmed logout lost the persisted identity: %v", err)
+	}
+	if err := store.commitLogout(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err = openStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.ReadState(nodeKey); !errors.Is(err, ipn.ErrStateNotExist) {
+		t.Fatalf("confirmed logout retained the identity: %v", err)
+	}
+}
+
 func TestRejectsPlaintextState(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "tailscaled.state"), []byte("legacy secret"), 0600); err != nil {

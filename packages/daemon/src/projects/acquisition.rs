@@ -59,7 +59,10 @@ impl ProjectService {
             .home
             .join("projects")
             .join("icons")
-            .join(format!("{:x}.bin", Sha256::digest(id.as_bytes()))))
+            .join(format!(
+                "{}.bin",
+                hex::encode(Sha256::digest(id.as_bytes()))
+            )))
     }
     pub(super) async fn remove_icon(&self, id: &str) -> Result<()> {
         match tokio::fs::remove_file(self.icon_path(id)?).await {
@@ -112,7 +115,7 @@ impl ProjectService {
         digest.update(text(&icon, "mimeType")?);
         digest.update([0]);
         digest.update(text(&icon, "data")?);
-        Ok(json!({"icon":icon,"revision":format!("{source}:{:x}",digest.finalize())}))
+        Ok(json!({"icon":icon,"revision":format!("{source}:{}", hex::encode(digest.finalize()))}))
     }
     pub(super) async fn set_icon(&self, m: &Value) -> Result<Value> {
         let _guard = self.lifecycle.lock().await;

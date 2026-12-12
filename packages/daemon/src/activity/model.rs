@@ -338,7 +338,7 @@ fn cached_window(
         Err(_) => bail!("Detail offset must be a UTF-8 character boundary"),
     };
     if with_revision && entry.revision.is_none() {
-        entry.revision = Some(format!("{:x}", Sha256::digest(entry.text.as_bytes())));
+        entry.revision = Some(hex::encode(Sha256::digest(entry.text.as_bytes())));
     }
     Ok(Serialized {
         text: text.to_owned(),
@@ -443,7 +443,7 @@ fn serialize_streaming(
     Ok(Serialized {
         text: String::from_utf8(window.bytes)?,
         total: window.total,
-        revision: window.hash.map(|hash| format!("{:x}", hash.finalize())),
+        revision: window.hash.map(|hash| hex::encode(hash.finalize())),
     })
 }
 

@@ -65,8 +65,8 @@ pub(super) async fn pipe_name(home: &Path) -> Result<String> {
             hash.update(unit.to_le_bytes());
         }
         Ok(format!(
-            r"\\.\pipe\paseo-desktop-app-v1-{:x}",
-            hash.finalize()
+            r"\\.\pipe\paseo-desktop-app-v1-{}",
+            hex::encode(hash.finalize())
         ))
     })
     .await?

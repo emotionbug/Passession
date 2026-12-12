@@ -100,7 +100,5 @@ arborium = { path = "packages/highlight/vendor/arborium" }
 arborium-sysroot = { path = "packages/highlight/vendor/arborium-sysroot" }
 # Preserve authored sequence-event order when laying out Mermaid groups.
 mermaid-rs-renderer = { path = "packages/gui/vendor/mermaid-rs-renderer" }
-# Share PNG decoding with the client: packages/gui/vendor/tiny-skia/VENDORED.md.
-tiny-skia = { path = "packages/gui/vendor/tiny-skia" }
 # Drop unused diagnostic rendering: packages/daemon/vendor/node-semver/VENDORED.md.
 node-semver = { path = "packages/daemon/vendor/node-semver" }

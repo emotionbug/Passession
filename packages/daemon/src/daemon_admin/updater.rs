@@ -685,7 +685,7 @@ pub(super) fn validate_publication(
             && provenance["inventory"]["name"] == format!("components-{}.json", inventory.channel)
             && provenance["inventory"]["size"].as_u64() == Some(bytes.len() as u64)
             && asset["size"].as_u64() == Some(bytes.len() as u64)
-            && provenance["inventory"]["sha256"] == format!("{:x}", Sha256::digest(bytes)),
+            && provenance["inventory"]["sha256"] == hex::encode(Sha256::digest(bytes)),
         "Component inventory does not match its release provenance"
     );
     provenance["runId"]
@@ -707,7 +707,7 @@ fn validate_metadata_asset(asset: &Value, bytes: &[u8], repository: &str) -> Res
     );
     if let Some(digest) = asset.get("digest").filter(|digest| !digest.is_null()) {
         anyhow::ensure!(
-            *digest == format!("sha256:{:x}", Sha256::digest(bytes)),
+            *digest == format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
             "Release metadata asset digest changed"
         );
     }
@@ -838,7 +838,7 @@ async fn verify_inventory_publication(
         validate_metadata_asset(asset, &bytes, repository)?;
         anyhow::ensure!(
             provenance["targets"][&component.component.target]
-                == format!("{:x}", Sha256::digest(&bytes)),
+                == hex::encode(Sha256::digest(&bytes)),
             "Original component target provenance digest changed"
         );
         let proof: Value = serde_json::from_slice(&bytes)?;
@@ -1093,7 +1093,7 @@ async fn download(client: &reqwest::Client, release: &Release, archive: &Path) -
     }
     file.sync_all().await?;
     drop(file);
-    if size != release.size || format!("{:x}", hash.finalize()) != release.digest {
+    if size != release.size || hex::encode(hash.finalize()) != release.digest {
         bail!("Downloaded update failed SHA256/size verification")
     }
     Ok(())
@@ -1213,7 +1213,7 @@ pub(super) fn extract(archive: &Path, root: &Path, format: &str) -> Result<()> {
         }
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
-            let path = safe_member(Path::new(entry.name()))?;
+            let path = safe_member(Path::new(entry.name()?.as_ref()))?;
             let mode = entry.unix_mode().unwrap_or(0o644);
             if mode & 0o170000 != 0 && mode & 0o170000 != 0o100000 && mode & 0o170000 != 0o040000 {
                 bail!("Runtime archives cannot contain links or special files")

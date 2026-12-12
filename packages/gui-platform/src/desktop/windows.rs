@@ -878,7 +878,7 @@ fn storage_item_for_share(
     use windows::Storage::{IStorageItem, StorageFile};
     // Marshal the file across the worker, UI and share-event apartments.
     StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
-        .and_then(|op| op.get())
+        .and_then(|op| op.join())
         .and_then(|file| file.cast::<IStorageItem>())
         .and_then(|item| windows::core::AgileReference::new(&item))
 }
@@ -905,7 +905,7 @@ pub(crate) fn share_file(
             let result = (|| -> windows::core::Result<()> {
                 let window = *own_windows()
                     .first()
-                    .ok_or_else(|| windows::core::Error::from_win32())?;
+                    .ok_or(windows::Win32::Foundation::E_HANDLE)?;
                 let interop: IDataTransferManagerInterop =
                     windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()?;
                 let manager: DataTransferManager = unsafe { interop.GetForWindow(window)? };

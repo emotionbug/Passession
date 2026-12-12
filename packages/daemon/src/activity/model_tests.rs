@@ -418,7 +418,7 @@ fn detail_cache_reuses_exact_encoding_and_revision_across_unicode_chunks() {
         assert!(cache.entries[0].revision.is_none());
         cache.entries[0].text.as_ptr()
     };
-    let revision = format!("{:x}", Sha256::digest(expected.as_bytes()));
+    let revision = hex::encode(Sha256::digest(expected.as_bytes()));
     let mut recovered = first.text;
     while recovered.len() < expected.len() {
         let offset = recovered.len();
@@ -469,7 +469,7 @@ fn detail_cache_distinguishes_order_keys_numbers_and_same_sized_mutations() {
         assert_eq!(result.text, expected);
         assert_eq!(
             result.revision,
-            Some(format!("{:x}", Sha256::digest(expected.as_bytes())))
+            Some(hex::encode(Sha256::digest(expected.as_bytes())))
         );
         assert_eq!(cache.lock().unwrap().entries.len(), index + 1);
         for previous in &variants[..index] {

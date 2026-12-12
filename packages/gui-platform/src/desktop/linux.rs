@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
-use zbus::zvariant::{OwnedValue, Value as ZValue};
+use zbus::{OwnedVariant, Variant};
 
 const BUS_NAME: &str = crate::paths::DESKTOP_APP_ID;
 const OBJECT_PATH: &str = "/sh/paseo/sessions/desktop";
@@ -79,10 +79,10 @@ struct ApplicationInterface;
 
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl ApplicationInterface {
-    async fn activate(&self, _platform_data: HashMap<String, OwnedValue>) {
+    async fn activate(&self, _platform_data: HashMap<String, OwnedVariant>) {
         deliver(NativeSignal::Activation(Activation::default()));
     }
-    async fn open(&self, uris: Vec<String>, _platform_data: HashMap<String, OwnedValue>) {
+    async fn open(&self, uris: Vec<String>, _platform_data: HashMap<String, OwnedVariant>) {
         for uri in uris {
             let activation = if uri.to_ascii_lowercase().starts_with("paseo:") {
                 Activation {
@@ -107,8 +107,8 @@ impl ApplicationInterface {
     async fn activate_action(
         &self,
         action_name: String,
-        _parameter: Vec<OwnedValue>,
-        _platform_data: HashMap<String, OwnedValue>,
+        _parameter: Vec<OwnedVariant>,
+        _platform_data: HashMap<String, OwnedVariant>,
     ) {
         if action_name == "quit" {
             deliver(NativeSignal::QuitRequestedByOs);
@@ -180,7 +180,7 @@ pub(crate) fn bootstrap(argv: &[String]) -> Bootstrap {
             return Bootstrap::Primary;
         }
         let reply = connection
-            .request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::DoNotQueue.into())
+            .request_name_with_flags(BUS_NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
             .await;
         match reply {
             Ok(
@@ -258,7 +258,7 @@ async fn start_gnome_session() -> Result<(), PlatformError> {
     .await
     .map_err(dbus_error)?;
     let startup_id = std::env::var("DESKTOP_AUTOSTART_ID").unwrap_or_default();
-    let client: zbus::zvariant::OwnedObjectPath = tokio::time::timeout(
+    let client: zbus::OwnedObjectPath = tokio::time::timeout(
         Duration::from_secs(2),
         manager.call("RegisterClient", &(DESKTOP_ENTRY, startup_id.as_str())),
     )
@@ -571,12 +571,12 @@ pub(crate) async fn show_notification(
         )
         .await
         .map_err(dbus_error)?;
-        let mut hints: HashMap<&str, ZValue<'_>> = HashMap::new();
-        hints.insert("desktop-entry", ZValue::from(DESKTOP_ENTRY));
+        let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        hints.insert("desktop-entry", Variant::from(DESKTOP_ENTRY));
         if sound {
-            hints.insert("sound-name", ZValue::from("message-new-instant"));
+            hints.insert("sound-name", Variant::from("message-new-instant"));
         } else {
-            hints.insert("suppress-sound", ZValue::from(true));
+            hints.insert("suppress-sound", Variant::from(true));
         }
         let server_id: u32 = proxy
             .call(
@@ -656,9 +656,9 @@ pub(crate) fn set_badge_count(_shared: &Arc<Shared>, count: u32, done: Completio
     BUS.spawn(async move {
         let result = async {
             let connection = session().await?;
-            let mut properties: HashMap<&str, ZValue<'_>> = HashMap::new();
-            properties.insert("count", ZValue::from(i64::from(count)));
-            properties.insert("count-visible", ZValue::from(count > 0));
+            let mut properties: HashMap<&str, Variant<'_>> = HashMap::new();
+            properties.insert("count", Variant::from(i64::from(count)));
+            properties.insert("count-visible", Variant::from(count > 0));
             connection
                 .emit_signal(
                     None::<&str>,
@@ -1205,12 +1205,12 @@ pub(crate) fn system_prefers_dark() -> bool {
         .map_err(|_| PlatformError::native("portal timeout"))?
         .map_err(dbus_error)?;
         // Read returns v(v(u)) on older portals and v(u) on newer ones.
-        let outer: OwnedValue = reply.body().deserialize().map_err(dbus_error)?;
-        let mut value: ZValue<'_> = outer.into();
-        while let ZValue::Value(inner) = value {
+        let outer: OwnedVariant = reply.body().deserialize().map_err(dbus_error)?;
+        let mut value: Variant<'_> = outer.into();
+        while let Variant::Variant(inner) = value {
             value = *inner;
         }
-        Ok(matches!(value, ZValue::U32(1)))
+        Ok(matches!(value, Variant::U32(1)))
     });
     match portal {
         Ok(dark) => dark,
@@ -1234,7 +1234,7 @@ pub(crate) fn locale() -> String {
 fn portal_setting<T: Send + 'static>(
     namespace: &'static str,
     key: &'static str,
-    extract: fn(ZValue<'_>) -> Option<T>,
+    extract: fn(Variant<'_>) -> Option<T>,
 ) -> Option<T> {
     bus_wait(async move {
         let connection = session().await?;
@@ -1251,9 +1251,9 @@ fn portal_setting<T: Send + 'static>(
         .await
         .map_err(|_| PlatformError::native("portal timeout"))?
         .map_err(dbus_error)?;
-        let outer: OwnedValue = reply.body().deserialize().map_err(dbus_error)?;
-        let mut value: ZValue<'_> = outer.into();
-        while let ZValue::Value(inner) = value {
+        let outer: OwnedVariant = reply.body().deserialize().map_err(dbus_error)?;
+        let mut value: Variant<'_> = outer.into();
+        while let Variant::Variant(inner) = value {
             value = *inner;
         }
         Ok(extract(value))
@@ -1269,7 +1269,7 @@ pub(crate) fn system_text_scale() -> crate::appearance::TextScale {
         "org.gnome.desktop.interface",
         "text-scaling-factor",
         |value| match value {
-            ZValue::F64(factor) => Some(factor),
+            Variant::F64(factor) => Some(factor),
             _ => None,
         },
     )
@@ -1280,9 +1280,9 @@ pub(crate) fn system_text_scale() -> crate::appearance::TextScale {
 /// The desktop's UI font family: KDE `kdeglobals [General] font` (portal, then
 /// the file), otherwise GNOME `font-name` through the portal.
 fn os_ui_family() -> Option<String> {
-    fn string(value: ZValue<'_>) -> Option<String> {
+    fn string(value: Variant<'_>) -> Option<String> {
         match value {
-            ZValue::Str(text) => Some(text.as_str().to_owned()),
+            Variant::Str(text) => Some(text.as_str().to_owned()),
             _ => None,
         }
     }

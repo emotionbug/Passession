@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit};
+use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -55,10 +55,7 @@ impl CipherState {
         }
         let mut nonce = [0; 12];
         nonce[4..].copy_from_slice(&self.nonce.to_le_bytes());
-        Ok((
-            ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key.as_ref())),
-            nonce,
-        ))
+        Ok((ChaCha20Poly1305::new((&**key).into()), nonce))
     }
 
     pub(crate) fn encrypt_detached(
@@ -72,7 +69,7 @@ impl CipherState {
         let (cipher, nonce) = self.cipher_and_nonce()?;
         self.nonce += 1; // Reservation precedes the cryptographic operation and any caller I/O.
         let tag = cipher
-            .encrypt_in_place_detached((&nonce).into(), ad, plaintext)
+            .encrypt_inout_detached((&nonce).into(), ad, plaintext.into())
             .map_err(|_| CryptoError::Authentication)?;
         Ok(tag.into())
     }
@@ -87,9 +84,11 @@ impl CipherState {
         }
         let (cipher, nonce) = self.cipher_and_nonce()?;
         let length = ciphertext.len() - TAG_BYTES;
-        let tag = chacha20poly1305::Tag::clone_from_slice(&ciphertext[length..]);
+        let (message, trailer) = ciphertext.split_at_mut(length);
+        let tag =
+            chacha20poly1305::Tag::try_from(&*trailer).map_err(|_| CryptoError::InvalidLength)?;
         cipher
-            .decrypt_in_place_detached((&nonce).into(), ad, &mut ciphertext[..length], &tag)
+            .decrypt_inout_detached((&nonce).into(), ad, message.into(), &tag)
             .map_err(|_| CryptoError::Authentication)?;
         self.nonce += 1;
         Ok(length)
@@ -210,14 +209,14 @@ impl SymmetricState {
 
 fn hmac(key: &[u8], inputs: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     // HMAC accepts keys of any size, so a 32-byte key cannot fail initialization.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts fixed-size key");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts fixed-size key");
     for input in inputs {
         mac.update(input);
     }
     let mut digest = mac.finalize().into_bytes();
     let mut result = Zeroizing::new([0; 32]);
     result.copy_from_slice(&digest);
-    digest.zeroize();
+    digest.as_mut_slice().zeroize();
     result
 }
 

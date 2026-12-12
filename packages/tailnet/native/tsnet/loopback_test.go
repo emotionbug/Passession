@@ -1,11 +1,28 @@
 package tsnet
 
 import (
+	"context"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestCancelledDialDoesNotStartNode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	s := &Server{Dir: dir, ControlURL: "http://127.0.0.1:0"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Dial(ctx, "tcp", "daemon:8080"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled dial: %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled dial initialized node state: %v", err)
+	}
+}
 
 func TestTrackedLoopbackClose(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

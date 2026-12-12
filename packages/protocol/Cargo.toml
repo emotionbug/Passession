@@ -7,17 +7,17 @@ license.workspace = true
 description = "Paseo wire contracts, shared metadata, binary frames and endpoint cryptography"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 # Keys/nonces come from crypto::keys; encryption uses detached in-place APIs.
-chacha20poly1305 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 crypto_secretbox = { version = "0.1", default-features = false, features = ["salsa20"] }
-curve25519-dalek = "4"
+curve25519-dalek = "5"
 getrandom = "0.4"
-hmac = "0.12"
-jsonschema = { version = "0.60.2", default-features = false }
+hmac = { version = "0.13", features = ["zeroize"] }
+jsonschema = { version = "0.65", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2"
 thiserror = "2"
 url = { version = "2", features = ["serde"] }

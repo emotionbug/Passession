@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::Command,
     thread,
@@ -713,105 +713,109 @@ fn elf_identity(path: &Path) -> Result<(u8, u16)> {
 
 /// `DT_NEEDED` entries of a little-endian ELF32/ELF64 shared library, read
 /// through `PT_DYNAMIC` and the `PT_LOAD` mapping of `DT_STRTAB`.
-fn elf_needed(image: &[u8]) -> Result<Vec<String>> {
-    let malformed = || anyhow::anyhow!("Malformed ELF dynamic section");
+fn elf_needed(image: impl Read + Seek) -> Result<Vec<String>> {
+    // Debug sections can be hundreds of MiB. Only the headers, dynamic entries
+    // and referenced names are needed, even for an unstripped library.
+    fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
+        let mut bytes = [0; N];
+        input.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    let mut image = BufReader::new(image);
+    let ident = read::<6>(&mut image)?;
     ensure!(
-        image.get(..4) == Some(b"\x7fELF".as_slice()) && image.get(5) == Some(&1),
+        ident[..4] == *b"\x7fELF" && ident[5] == 1,
         "Not a little-endian ELF"
     );
-    let wide = match image[4] {
+    let wide = match ident[4] {
         1 => false,
         2 => true,
         class => bail!("Unknown ELF class {class}"),
     };
-    let word = |at: usize| -> Result<u64> {
-        Ok(if wide {
-            u64::from_le_bytes(image.get(at..at + 8).ok_or_else(malformed)?.try_into()?)
-        } else {
-            u64::from(u32::from_le_bytes(
-                image.get(at..at + 4).ok_or_else(malformed)?.try_into()?,
-            ))
-        })
-    };
-    let half = |at: usize| -> Result<usize> {
-        Ok(usize::from(u16::from_le_bytes(
-            image.get(at..at + 2).ok_or_else(malformed)?.try_into()?,
-        )))
-    };
+    let malformed = || anyhow::anyhow!("Malformed ELF dynamic section");
     let size = if wide { 8 } else { 4 };
-    let program_offset = word(if wide { 32 } else { 28 })? as usize;
-    let (entry_size, count) = if wide {
-        (half(54)?, half(56)?)
-    } else {
-        (half(42)?, half(44)?)
+    let word = |reader: &mut BufReader<_>| -> Result<u64> {
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes[..size])?;
+        Ok(u64::from_le_bytes(bytes))
     };
-    // (type, file offset, virtual address, file size) of every program header.
-    let mut segments = Vec::with_capacity(count);
+    image.seek(SeekFrom::Start(if wide { 32 } else { 28 }))?;
+    let program_offset = word(&mut image)?;
+    image.seek(SeekFrom::Start(if wide { 54 } else { 42 }))?;
+    let entry_size = u64::from(u16::from_le_bytes(read(&mut image)?));
+    let count = u16::from_le_bytes(read(&mut image)?);
+    let mut loads = Vec::new();
+    let mut dynamic = None;
     for index in 0..count {
         let header = program_offset
-            .checked_add(index.checked_mul(entry_size).ok_or_else(malformed)?)
+            .checked_add(u64::from(index) * entry_size)
             .ok_or_else(malformed)?;
-        let kind = u32::from_le_bytes(
-            image
-                .get(header..header + 4)
-                .ok_or_else(malformed)?
-                .try_into()?,
-        );
-        let (offset, address, file_size) = if wide {
-            (word(header + 8)?, word(header + 16)?, word(header + 32)?)
-        } else {
-            (word(header + 4)?, word(header + 8)?, word(header + 16)?)
-        };
-        segments.push((kind, offset, address, file_size));
+        image.seek(SeekFrom::Start(header))?;
+        let kind = u32::from_le_bytes(read(&mut image)?);
+        if !matches!(kind, 1 | 2) {
+            continue;
+        }
+        if wide {
+            image.seek_relative(4)?; // p_flags precedes p_offset in ELF64.
+        }
+        let offset = word(&mut image)?;
+        let address = word(&mut image)?;
+        image.seek_relative(size as i64)?; // p_paddr
+        let length = word(&mut image)?;
+        if kind == 1 {
+            loads.push((offset, address, length));
+        } else if dynamic.is_none() {
+            dynamic = Some((offset, length));
+        }
     }
-    let Some(&(_, dynamic_offset, _, dynamic_size)) =
-        segments.iter().find(|segment| segment.0 == 2)
-    else {
+    let Some((offset, length)) = dynamic else {
         return Ok(Vec::new());
     };
+    image.seek(SeekFrom::Start(offset))?;
     let mut needed = Vec::new();
     let mut string_table = None;
-    let mut at = dynamic_offset as usize;
-    let end = at
-        .checked_add(dynamic_size as usize)
-        .ok_or_else(malformed)?;
-    while at + 2 * size <= end {
-        let (tag, value) = (word(at)?, word(at + size)?);
+    let mut string_size = None;
+    for _ in 0..length / (2 * size as u64) {
+        let tag = word(&mut image)?;
+        let value = word(&mut image)?;
         match tag {
             0 => break,
             1 => needed.push(value),
             5 => string_table = Some(value),
+            10 => string_size = Some(value),
             _ => {}
         }
-        at += 2 * size;
     }
     if needed.is_empty() {
         return Ok(Vec::new());
     }
     let address = string_table.ok_or_else(malformed)?;
-    let table = segments
-        .iter()
-        .find(|&&(kind, _, start, length)| {
-            kind == 1 && address >= start && address < start + length
+    let (table, available) = loads
+        .into_iter()
+        .find_map(|(offset, base, length)| {
+            let delta = address.checked_sub(base)?;
+            let available = length.checked_sub(delta)?;
+            (available != 0).then_some((offset.checked_add(delta)?, available))
         })
-        .map(|&(_, offset, start, _)| (address - start + offset) as usize)
         .ok_or_else(malformed)?;
+    let limit = string_size.unwrap_or(available).min(available);
     needed
         .into_iter()
-        .map(|name| {
-            let start = table.checked_add(name as usize).ok_or_else(malformed)?;
-            let length = image
-                .get(start..)
-                .and_then(|rest| rest.iter().position(|&byte| byte == 0))
-                .ok_or_else(malformed)?;
-            Ok(String::from_utf8(image[start..start + length].to_vec())?)
+        .map(|index| {
+            let start = table.checked_add(index).ok_or_else(malformed)?;
+            let remaining = limit.checked_sub(index).ok_or_else(malformed)?;
+            image.seek(SeekFrom::Start(start))?;
+            let mut name = Vec::new();
+            image.by_ref().take(remaining).read_until(0, &mut name)?;
+            ensure!(name.pop() == Some(0), "Unterminated ELF dependency name");
+            Ok(String::from_utf8(name)?)
         })
         .collect()
 }
 
 /// Reject a library that would not load on the supported Android floor.
 fn ensure_android_floor(library: &Path) -> Result<()> {
-    let needed = elf_needed(&fs::read(library)?)
+    let needed = elf_needed(fs::File::open(library)?)
         .with_context(|| format!("Reading dynamic dependencies of {}", library.display()))?;
     let newer: Vec<String> = needed
         .iter()
@@ -2071,7 +2075,11 @@ mod tests {
     #[test]
     fn android_floor_rejects_newer_system_libraries() {
         assert_eq!(
-            elf_needed(&library(&["libandroid.so", "liblog.so"])).unwrap(),
+            elf_needed(std::io::Cursor::new(library(&[
+                "libandroid.so",
+                "liblog.so"
+            ])))
+            .unwrap(),
             ["libandroid.so", "liblog.so"]
         );
         let directory = tempfile::tempdir().unwrap();
@@ -2081,6 +2089,17 @@ mod tests {
         fs::write(&path, library(&["libandroid.so", "libamidi.so"])).unwrap();
         let error = ensure_android_floor(&path).unwrap_err().to_string();
         assert!(error.contains("libamidi.so (API 29)"), "{error}");
-        assert!(elf_needed(&library(&["libandroid.so"])[..0x120]).is_err());
+        let truncated = library(&["libandroid.so"]);
+        assert!(elf_needed(std::io::Cursor::new(&truncated[..0x120])).is_err());
+    }
+
+    #[test]
+    fn android_floor_rejects_a_name_ending_outside_the_string_table() {
+        let mut image = library(&["libamidi.so"]);
+        // DT_STRSZ ends just before the terminator of the forbidden name.
+        image[0x120..0x128].copy_from_slice(&10_u64.to_le_bytes());
+        image[0x128..0x130].copy_from_slice(&12_u64.to_le_bytes());
+        let error = elf_needed(std::io::Cursor::new(image)).unwrap_err();
+        assert!(error.to_string().contains("Unterminated"), "{error}");
     }
 }

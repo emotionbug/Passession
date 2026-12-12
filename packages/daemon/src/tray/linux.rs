@@ -128,8 +128,8 @@ pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -
     let offline = CancellationToken::new();
     let notify = Notifier {
         id: format!(
-            "sh.paseo.daemon.{:x}",
-            Sha256::digest(home.as_os_str().as_encoded_bytes())
+            "sh.paseo.daemon.{}",
+            hex::encode(Sha256::digest(home.as_os_str().as_encoded_bytes()))
         ),
         title,
         image: ksni::Icon {

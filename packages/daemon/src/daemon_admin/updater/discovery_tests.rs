@@ -85,8 +85,8 @@ impl GitHub {
         let proof_name = format!("provenance-{target}.json");
         let provenance = json!({"schemaVersion":2,"workflow":".github/workflows/desktop-release.yml",
             "sourceSha":source,"version":version,"channel":channel,"runId":run,
-            "inventory":{"name":inventory_name,"size":bytes.len(),"sha256":format!("{:x}", Sha256::digest(&bytes))},
-            "targets":{target:format!("{:x}", Sha256::digest(&proof))}});
+            "inventory":{"name":inventory_name,"size":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))},
+            "targets":{target:hex::encode(Sha256::digest(&proof))}});
         let provenance = serde_json::to_vec(&provenance).unwrap();
         let asset = |name: &str, size: usize| {
             json!({"name":name,"size":size,

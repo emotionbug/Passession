@@ -130,7 +130,7 @@ pub enum Scope {
 }
 
 pub fn hash_account_key(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 pub fn tone_from_used_pct(value: Option<f64>) -> Tone {
     match value {

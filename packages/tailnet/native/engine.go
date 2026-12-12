@@ -59,7 +59,6 @@ type node struct {
 	gate               chan struct{}
 	server             *tsnet.Server
 	store              *encryptedStore
-	logoutCheckpoint   []byte
 	started            bool
 	closing            sync.Once
 	closed             chan struct{}
@@ -246,16 +245,12 @@ func (n *node) call(ctx context.Context, op int) (any, error) {
 	case 4:
 		// LocalAPI waits for the control-server response to a node-key-expiry
 		// request. This does not delete the device from the admin console.
-		checkpoint, err := n.store.checkpoint()
-		if err != nil {
-			return nil, err
-		}
-		n.logoutCheckpoint = checkpoint
+		n.store.beginLogout()
 		err = lc.Logout(ctx)
 		if err == nil {
-			clear(n.logoutCheckpoint)
-			n.logoutCheckpoint = nil
-		} else {
+			err = n.store.commitLogout()
+		}
+		if err != nil {
 			n.cancel()
 		}
 		return nil, err
@@ -378,11 +373,6 @@ func (n *node) shutdown() error {
 	if n.started {
 		err = n.server.Close()
 		n.started = false
-	}
-	if n.logoutCheckpoint != nil {
-		err = errors.Join(err, n.store.restore(n.logoutCheckpoint))
-		clear(n.logoutCheckpoint)
-		n.logoutCheckpoint = nil
 	}
 	return err
 }

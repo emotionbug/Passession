@@ -76,12 +76,10 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn private_json(path: &Path, value: &serde_json::Value) -> Result<()> {
-    use std::io::Write;
     let parent = path.parent().context("JSON path has no parent")?;
     private_directory(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
-    temporary.write_all(b"\n")?;
+    crate::common::write_json_bytes(temporary.as_file_mut(), value)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())

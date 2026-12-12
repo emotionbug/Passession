@@ -109,9 +109,20 @@ fn collection_publication_binds_publisher_source_workflow_and_inventory_bytes() 
     let asset = json!({"size":bytes.len(),"uploader":{"login":"github-actions[bot]"}});
     let provenance = json!({"schemaVersion":2,"version":"2.0.0","sourceSha":"a".repeat(40),
         "channel":"stable","workflow":".github/workflows/desktop-release.yml","runId":123,
-        "inventory":{"name":"components-stable.json","size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}});
-    assert_eq!(updater::validate_publication(&inventory, &published, &asset, &asset,
-        &provenance, &bytes, "example/paseo").unwrap(), 123);
+        "inventory":{"name":"components-stable.json","size":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))}});
+    assert_eq!(
+        updater::validate_publication(
+            &inventory,
+            &published,
+            &asset,
+            &asset,
+            &provenance,
+            &bytes,
+            "example/paseo"
+        )
+        .unwrap(),
+        123
+    );
     for (pointer, value) in [
         ("/sourceSha", json!("e".repeat(40))),
         ("/workflow", json!("other.yml")),

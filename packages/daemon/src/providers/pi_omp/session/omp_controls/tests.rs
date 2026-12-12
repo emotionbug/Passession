@@ -56,8 +56,15 @@ fn fake_native_omp() {
     let catalog_bridge = model_switch.then(|| std::env::var(launch::CATALOG_COMMAND_ENV).unwrap());
     let mut cached_model_loaded = false;
     let mut absent_model_requests = 0;
-    let mut native_id = "source";
     let mut file = root.join("source.jsonl");
+    let header = arg("--session")
+        .filter(|path| Path::new(path) == file.as_path())
+        .and_then(|_| std::fs::read_to_string(&file).ok())
+        .and_then(|text| serde_json::from_str::<Value>(text.lines().next()?).ok());
+    let mut native_id = header
+        .as_ref()
+        .and_then(|h| h["id"].as_str())
+        .unwrap_or("source");
     if let Some(source) = arg("--fork") {
         assert!(
             !secondary,
@@ -449,6 +456,19 @@ fn fake_native_omp() {
             "abort_and_restore_queue" => {
                 assert!(bash.is_none(), "do not abort an unrelated idle shell");
                 abort_count += 1;
+                if args.lines().any(|arg| arg == "--paseo-stale-stop") {
+                    respond(
+                        &json!({"id":"expired","type":"abort_and_restore_queue"}),
+                        Value::Null,
+                    );
+                    respond(&json!({"id":q["id"],"type":"steer"}), Value::Null);
+                    let text = pending_steer.pop_front().unwrap();
+                    println!(
+                        "{}",
+                        json!({"type":"message_end","message":{
+                        "role":"user","content":text,"steering":true}})
+                    );
+                }
                 if std::mem::take(&mut compacting) {
                     println!("{}", json!({"type":"manual_compaction_end","aborted":true,
                         "errorMessage":"Compaction aborted"}));
@@ -1500,6 +1520,48 @@ async fn omp_terminal_agent_end_waits_for_settlement_but_legacy_end_still_comple
     assert_eq!(completed["type"], "turn_completed");
     assert_eq!(completed["turnId"], legacy["turnId"]);
     assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| terminal_event(&event)));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_stop_fences_only_at_its_matching_receipt() {
+    let (_root, session, mut events) = open_fixture_with_args(true, &["--paseo-stale-stop"]).await;
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    for (text, id) in [("already read", "read"), ("still queued", "unread")] {
+        session
+            .steer_active_turn(
+                json!(text),
+                json!({"expectedTurnId":start["turnId"],"clientMessageId":id}),
+            )
+            .await
+            .unwrap();
+    }
+    session.interrupt_user_work(true).await.unwrap();
+    let delivered = until(&mut events, |event| {
+        assert!(!terminal_event(event), "lost admitted input: {event}");
+        event["item"]["clientMessageId"] == "read"
+    })
+    .await;
+    assert_eq!(delivered["item"]["text"], "already read");
+    let returned = until(&mut events, |event| {
+        assert!(!terminal_event(event), "lost unread input: {event}");
+        event["item"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("still queued"))
+    })
+    .await;
+    assert!(
+        !returned["item"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already read")
+    );
+    let stopped = until(&mut events, terminal_event).await;
+    assert_eq!(stopped["type"], "turn_canceled");
+    assert_eq!(stopped["turnId"], start["turnId"]);
     session.close().await.unwrap();
 }
 

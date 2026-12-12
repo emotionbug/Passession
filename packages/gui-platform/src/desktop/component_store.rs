@@ -118,7 +118,7 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 /// Joins a `/`-separated store path one segment at a time. A string join keeps
 /// `/` on Windows, and a mixed-separator path never compares equal to the
@@ -237,7 +237,7 @@ impl Store {
         } else {
             raw.to_owned()
         };
-        let installation_id = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+        let installation_id = hex::encode(Sha256::digest(normalized.as_bytes()));
         let directory = crate::paths::app_paths()
             .support_dir
             .join("desktop-components")
@@ -474,8 +474,10 @@ impl Store {
         let status = &journal["status"];
         let target = Installed::deserialize(&request["targetComponents"])?;
         ensure!(
-            journal["schemaVersion"] == 2 && journal["requestDigest"] == format!("{:x}", Sha512::digest(&raw))
-                && status["schemaVersion"] == 2 && status["operationId"] == request["operationId"]
+            journal["schemaVersion"] == 2
+                && journal["requestDigest"] == hex::encode(Sha512::digest(&raw))
+                && status["schemaVersion"] == 2
+                && status["operationId"] == request["operationId"]
                 && status["restartGroup"] == request["restartGroup"]
                 && target.len() == 4 && target.iter().all(|(id, r)| *id == r.component.id)
                 && status["expectedComponents"] == json!(identities(&target))
@@ -572,7 +574,7 @@ impl Store {
         let journal: serde_json::Value = read_json(&operation.join("journal.json"), true)?;
         ensure!(
             journal["schemaVersion"] == 2
-                && journal["requestDigest"] == format!("{:x}", Sha512::digest(&raw))
+                && journal["requestDigest"] == hex::encode(Sha512::digest(&raw))
                 && journal["original"]["active"] == serde_json::to_value(&selection.active)?
                 && journal["original"]["generation"] == selection.generation
                 && journal["status"]["operationId"] == trial.operation_id
@@ -1478,7 +1480,7 @@ fn tree_digest(root: &Path) -> Result<String> {
         }
         digest.update(b"\n");
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn selected_object_base(executable: &Path) -> Result<Option<PathBuf>> {
@@ -1553,7 +1555,7 @@ mod selection_tests {
                         url: format!(
                             "https://github.com/{REPOSITORY}/releases/download/v1.0.0/{id}.tar.gz"
                         ),
-                        sha256: format!("{:x}", Sha256::digest(id.as_str().as_bytes())),
+                        sha256: hex::encode(Sha256::digest(id.as_str().as_bytes())),
                         size: 10,
                         format: "tar.gz".into(),
                         origin_tag: "v1.0.0".into(),
@@ -1577,10 +1579,7 @@ mod selection_tests {
             roots.insert(id, ".");
         }
         atomic_sync(&base_root.join("components.json"),&serde_json::json!({"schemaVersion":1,"target":target,"components":components,"roots":roots,"packages":[]})).unwrap();
-        let installation_id = format!(
-            "{:x}",
-            Sha256::digest(base_root.to_str().unwrap().as_bytes())
-        );
+        let installation_id = hex::encode(Sha256::digest(base_root.to_str().unwrap().as_bytes()));
         (
             temp,
             Store {
@@ -1670,7 +1669,7 @@ mod selection_tests {
         let manifest_path = store.base_root.join("components.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        let installed = format!("{:x}", Sha256::digest(b"upgraded app"));
+        let installed = hex::encode(Sha256::digest(b"upgraded app"));
         manifest["components"]["app"]["executableSha256"] = serde_json::json!(installed);
         atomic_sync(&manifest_path, &manifest).unwrap();
         // A manifest the installed images do not match is not a package to adopt.
@@ -1712,7 +1711,7 @@ mod selection_tests {
         assert!(child.wait().unwrap().success());
         let journal_path = directory.join("journal.json");
         let mut journal = json!({"schemaVersion":2,"launchPending":false,"launched":child_identity,
-            "requestDigest":format!("{:x}",Sha512::digest(std::fs::read(&request).unwrap())),
+            "requestDigest":hex::encode(Sha512::digest(std::fs::read(&request).unwrap())),
             "status":{"schemaVersion":2,"operationId":id,"restartGroup":"gui","helperProcess":child_identity,
                 "expectedComponents":operation["targetComponents"]}
         });

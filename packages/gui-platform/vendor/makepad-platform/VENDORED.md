@@ -15,8 +15,9 @@ and excludes this directory from the workspace members.
 ## Rust 1.100 compatibility
 
 On Linux `libc_sys::read` returns the pointer-sized signed `ssize_t`. Audio
-uses primitive limit constants. Browser builds omit native stdin and texture
-upload helpers, and the Wasm message view borrows its source explicitly.
+and the macOS marked-text range use primitive limit constants. Browser builds
+omit native stdin and texture upload helpers, and the Wasm message view
+borrows its source explicitly.
 
 ## macOS native tools
 

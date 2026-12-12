@@ -123,7 +123,7 @@ fn handoff_files(root: &Path) -> Result<BTreeMap<String, HandoffFile>> {
         safe_member(&name)?;
         #[cfg(unix)]
         let executable = {
-            use std::os::unix::fs::PermissionsExt;
+            use walkdir::os::unix::PermissionsExt;
             entry.metadata()?.permissions().mode() & 0o111 != 0
         };
         #[cfg(not(unix))]
@@ -999,7 +999,7 @@ fn extract(archive: &Path, output: &Path, format: &str) -> Result<()> {
                     matches!(mode & 0o170000, 0 | 0o100000 | 0o040000),
                     "Component archive links/devices are forbidden"
                 );
-                let name = entry.name().to_owned();
+                let name = entry.name()?.into_owned();
                 let size = entry.size();
                 let directory = entry.is_dir();
                 member(&name, size, directory, mode, &mut entry)?;

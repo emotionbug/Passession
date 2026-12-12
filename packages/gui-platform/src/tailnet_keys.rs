@@ -68,7 +68,7 @@ fn namespace_identity(namespace: &Path) -> Result<String> {
     digest.update(SERVICE.as_bytes());
     digest.update([0]);
     digest.update(canonical.as_os_str().as_encoded_bytes());
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn decode_key(bytes: Vec<u8>) -> Result<[u8; 32]> {

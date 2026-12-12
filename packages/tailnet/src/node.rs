@@ -501,8 +501,8 @@ impl Manager {
                     slot.take();
                 }
             }
-            // Upstream clears its in-memory identity even when remote logout
-            // fails. Close drains it and restores the encrypted checkpoint.
+            // Upstream changes its in-memory identity before confirmation.
+            // The native store keeps the encrypted identity intact as we drain.
             node.close()
                 .context("logout failed and encrypted state recovery is still pending")?;
             return Err(error)

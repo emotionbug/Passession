@@ -64,7 +64,7 @@ pub(crate) fn validate_android(path: &Path, arch: &str, format: &str) -> Result<
     let mut libraries = BTreeSet::new();
     for index in 0..archive.len() {
         let mut member = archive.by_index(index)?;
-        let name = member.name().to_owned();
+        let name = member.name()?.into_owned();
         ensure!(
             member.enclosed_name().is_some() && members.insert(name.clone()),
             "Unsafe or duplicate Android archive member: {name}"

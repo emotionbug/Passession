@@ -240,17 +240,26 @@ async fn missing_connection_id_is_assigned_and_legacy_ping_is_answered() {
     let mut data = server
         .socket(&format!("v=2&role=server&serverId=s&connectionId={id}"))
         .await;
-    control_ws
-        .send(Message::Text("{\"type\":\"ping\"}".into()))
-        .await
-        .unwrap();
+    let ping = Message::Text(r#"{"type":"ping"}"#.into());
+    for message in [
+        Message::Text("{".into()),
+        Message::Text(r#"{"type":["ping"]}"#.into()),
+        Message::Binary(br#"{"type":"ping"}"#.as_slice().into()),
+        ping.clone(),
+    ] {
+        control_ws.send(message).await.unwrap();
+    }
     let pong = control(&mut control_ws).await;
     assert_eq!(pong["type"], "pong");
     assert!(pong["ts"].as_u64().unwrap() > 0);
-    data.send(Message::Text("assigned".into())).await.unwrap();
-    assert_eq!(receive(&mut client).await, Message::Text("assigned".into()));
-    drop(data);
-    drop(client);
+    data.send(ping.clone()).await.unwrap();
+    assert_eq!(receive(&mut client).await, ping);
+    client.close(None).await.unwrap();
+    closed(&mut data, 1001).await;
+    assert_eq!(
+        control(&mut control_ws).await,
+        json!({"type":"disconnected","connectionId":id})
+    );
     drop(control_ws);
     server.empty().await;
 }

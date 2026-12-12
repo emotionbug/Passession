@@ -17,6 +17,7 @@ pub struct Extensions {
     states: HashMap<String, Value>,
     // A task id is reusable; late frames still carry the spawning tool call.
     interrupted: HashMap<String, String>,
+    superseded: HashMap<String, HashSet<String>>,
     cards: HashMap<String, BTreeMap<usize, Card>>,
 }
 
@@ -359,14 +360,12 @@ impl Extensions {
                 }
                 // A queued tool result may arrive after a newer native lifecycle event.
                 // It discovers missing children, but cannot regress those already observed.
-                if let Some(state) = self.states.get(id) {
-                    if state["toolCallId"].as_str().is_some_and(|id| id != owner) {
-                        self.states.remove(id);
-                    } else if !terminal
-                        || !matches!(state["status"].as_str(), Some("running" | "unobserved"))
-                    {
-                        continue;
-                    }
+                if let Some(state) = self.states.get(id)
+                    && state["toolCallId"].as_str().is_none_or(|id| id == owner)
+                    && (!terminal
+                        || !matches!(state["status"].as_str(), Some("running" | "unobserved")))
+                {
+                    continue;
                 }
                 let payload = json!({
                     "id":id,
@@ -377,7 +376,7 @@ impl Extensions {
                     "sessionFile":row["sessionFile"],
                     "status":super::omp_task_status(row, terminal)
                 });
-                if let Some(event) = self.omp_event("subagent_lifecycle", &payload) {
+                if let Some(event) = self.omp_event("task", &payload) {
                     out.push(event);
                 }
             }
@@ -490,20 +489,42 @@ impl Extensions {
             &payload["parentToolCallId"],
             &payload["progress"]["parentToolCallId"],
         ]);
+        if let Some(owner) = owner
+            && self
+                .superseded
+                .get(id)
+                .is_some_and(|old| old.contains(owner))
+        {
+            return None;
+        }
+        let start = !progress && matches!(payload["status"].as_str(), Some("started" | "running"));
         if let Some(prior) = self.interrupted.get(id) {
             if owner == Some(prior.as_str()) {
                 return None;
             }
-            if self.omp_stopped(id) {
-                // An unowned replay of "started" is not a new spawning call.
-                if progress
-                    || owner.is_none()
-                    || !matches!(payload["status"].as_str(), Some("started" | "running"))
-                {
-                    return None;
-                }
-                self.states.remove(id);
+            // An unowned replay of "started" is not a new spawning call.
+            if self.omp_stopped(id) && (!start || owner.is_none()) {
+                return None;
             }
+        }
+        // A replacement can start before cancellation is acknowledged. Its
+        // predecessor's queued lifecycle, progress and task result can still
+        // arrive afterwards, even when no interruption was recorded.
+        if let Some(owner) = owner
+            && let Some(previous) = self.states.get(id)
+            && let Some(prior) = previous["toolCallId"].as_str()
+            && prior != owner
+        {
+            // Only an explicit launch or the spawning task's own result can
+            // transfer ownership. A terminal or progress report cannot.
+            if !start && kind != "task" {
+                return None;
+            }
+            self.superseded
+                .entry(id.into())
+                .or_default()
+                .insert(prior.into());
+            self.states.remove(id);
         }
         // Queued progress cannot reopen a finished run. A fresh lifecycle
         // start can, including when OMP revives an existing subagent ID.
@@ -666,6 +687,7 @@ impl Extensions {
     }
     pub fn cancel(&mut self) -> Vec<Value> {
         self.interrupted.clear();
+        self.superseded.clear();
         let mut out = Vec::new();
         for state in self.states.values_mut() {
             if state["status"] == "running" {

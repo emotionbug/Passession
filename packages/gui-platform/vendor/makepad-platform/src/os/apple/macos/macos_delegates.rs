@@ -511,7 +511,7 @@ pub fn define_cocoa_view_class() -> *const Class {
                 }
             } else {
                 NSRange {
-                    location: i64::max_value() as u64,
+                    location: i64::MAX as u64,
                     length: 0,
                 }
             }

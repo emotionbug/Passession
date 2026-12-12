@@ -329,7 +329,7 @@ impl Updater {
             staged.insert(*id, archive);
         }
         Ok(
-            json!({"schemaVersion":2,"mode":"componentTransaction","operationId":operation,"operationDirectory":directory,"storeDirectory":store.directory,"baseRoot":store.base_root,"installationId":store.installation_id,"target":store.target,"inventoryPath":inventory_path,"manifestSha512":format!("{:x}",release.manifest_sha512),"currentGeneration":selection.generation,"current":selection.active,"targetComponents":target_components,"staged":staged,"restartGroup":plan.restart_group,"currentExecutable":component_store::canonical_path(std::env::current_exe()?).map_err(convert)?,"parentProcess":component_store::process_identity(std::process::id()).map_err(convert)?}),
+            json!({"schemaVersion":2,"mode":"componentTransaction","operationId":operation,"operationDirectory":directory,"storeDirectory":store.directory,"baseRoot":store.base_root,"installationId":store.installation_id,"target":store.target,"inventoryPath":inventory_path,"manifestSha512":hex::encode(release.manifest_sha512),"currentGeneration":selection.generation,"current":selection.active,"targetComponents":target_components,"staged":staged,"restartGroup":plan.restart_group,"currentExecutable":component_store::canonical_path(std::env::current_exe()?).map_err(convert)?,"parentProcess":component_store::process_identity(std::process::id()).map_err(convert)?}),
         )
     }
     async fn stage_archive(
@@ -675,7 +675,7 @@ impl Updater {
             || provenance["channel"] != *channel
             || provenance["inventory"]["name"] != name
             || provenance["inventory"]["size"] != bytes.len() as u64
-            || provenance["inventory"]["sha256"] != format!("{:x}", Sha256::digest(bytes))
+            || provenance["inventory"]["sha256"] != hex::encode(Sha256::digest(bytes))
         {
             return Err(error("Collection provenance digest or identity mismatch").into());
         }
@@ -712,7 +712,7 @@ impl Updater {
             let target_bytes = self
                 .metadata(metadata_url(&format!("provenance-{target}.json"))?)
                 .await?;
-            if digest.as_str() != Some(format!("{:x}", Sha256::digest(&target_bytes)).as_str()) {
+            if digest.as_str() != Some(hex::encode(Sha256::digest(&target_bytes)).as_str()) {
                 return Err(error("Target provenance digest mismatch").into());
             }
             let proof = component_store::strict_json(&target_bytes).map_err(convert)?;
@@ -1322,10 +1322,9 @@ mod tests {
                     "components": entries["components"], "packages": entries["packages"],
                     "files": [{"name": BUNDLE, "size": 123, "sha256": bundle_sha}],
                 });
-                proofs[TARGET] = json!(format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&proof).unwrap())
-                ));
+                proofs[TARGET] = json!(hex::encode(Sha256::digest(
+                    serde_json::to_vec(&proof).unwrap()
+                )));
                 self.json_reply(&format!("{base}/{target_provenance}"), &proof);
                 let mut bundle = asset(BUNDLE);
                 bundle["size"] = json!(123);
@@ -1336,7 +1335,7 @@ mod tests {
             self.json_reply(&format!("{base}/{provenance}"), &json!({
                 "schemaVersion": 2, "workflow": WORKFLOW, "version": version, "sourceSha": source,
                 "channel": channel, "runId": 1, "targets": proofs,
-                "inventory": {"name": name, "size": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes))},
+                "inventory": {"name": name, "size": bytes.len(), "sha256": hex::encode(Sha256::digest(&bytes))},
             }));
             self.reply(&format!("{base}/{name}"), "200 OK", String::new(), bytes);
             let release = json!({
@@ -1452,9 +1451,9 @@ mod tests {
         .unwrap();
         let bytes = b"release-pinned archive";
         let image = b"component image";
-        component.artifact.sha256 = format!("{:x}", Sha256::digest(bytes));
+        component.artifact.sha256 = hex::encode(Sha256::digest(bytes));
         component.artifact.size = bytes.len() as u64;
-        component.executable_sha256 = format!("{:x}", Sha256::digest(image));
+        component.executable_sha256 = hex::encode(Sha256::digest(image));
         let digest = &component.artifact.sha256;
         let asset = Url::parse(&component.artifact.url).unwrap();
         let site = TestSite::start().await;
@@ -1477,7 +1476,7 @@ mod tests {
         tree.update(b"\n");
         let receipt = json!({
             "schemaVersion": 1, "components": {"app": component}, "packages": [],
-            "treeSha512": format!("{:x}", tree.finalize()),
+            "treeSha512": hex::encode(tree.finalize()),
         });
         write_private(
             &receipts.join(format!("{digest}.json")),
@@ -1564,7 +1563,7 @@ mod tests {
         let url = format!("https://github.com{published}");
         let bytes = b"component archive fixture";
         site.reply(&published, "200 OK", String::new(), bytes.to_vec());
-        let archive = directory.join(format!("{:x}.zip", Sha256::digest(bytes)));
+        let archive = directory.join(format!("{}.zip", hex::encode(Sha256::digest(bytes))));
         updater
             .download(&url, &archive, bytes.len() as u64)
             .await

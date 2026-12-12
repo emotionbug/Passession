@@ -3,6 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use paseo_client::{
     ClientError, ConnectOptions, CursorPages, DaemonClient, DaemonTarget, ReconnectingClient,
     RequestOptions, SubscriptionEvent,
+    crypto::{Frame, KeyPair, SecureChannel, SecurityMode},
 };
 use paseo_protocol::binary_frames::{
     FileBeginMetadata, FileEncoding, FileTransferFrame, decode_file_transfer_frame,
@@ -391,10 +392,116 @@ async fn pagination_and_owned_updates_retain_bootstrap_races() -> Result<()> {
     Ok(())
 }
 
+async fn relay_greeting(
+    listener: &TcpListener,
+    key: Arc<KeyPair>,
+    mode: SecurityMode,
+    features: Value,
+) -> Result<Socket> {
+    let (tcp, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
+    let mut socket = accept_async(tcp).await?;
+    let mut offer = receive(&mut socket).await?;
+    assert_eq!(offer["type"], "e2ee_hello");
+    if mode == SecurityMode::Legacy {
+        // A pre-Noise endpoint only sees the compatible legacy portion of the offer.
+        offer.as_object_mut().unwrap().remove("protected");
+    }
+    let text = |frame| match frame {
+        Frame::Text(text) => Message::Text(text.into()),
+        Frame::Binary(_) => panic!("expected a text handshake frame"),
+    };
+    let mut channel = SecureChannel::responder(key, mode);
+    let ready = channel.receive(Frame::Text(offer.to_string()))?;
+    socket.send(text(ready.outbound.unwrap())).await?;
+    channel.acknowledge_ready();
+    let wire = tokio::time::timeout(DEADLINE, socket.next())
+        .await?
+        .unwrap()?;
+    let plain = channel
+        .receive(Frame::Text(wire.into_text()?.to_string()))?
+        .message
+        .unwrap();
+    let hello: Value = serde_json::from_slice(plain.as_bytes())?;
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["auth"]["token"], "isolated-test-credential");
+    let info = json!({"type":"session","message":{"type":"status","payload":{
+        "status":"server_info","protocolVersion":1,"features":features
+    }}});
+    let encrypted = channel.encode(Frame::Text(info.to_string()))?;
+    socket.send(text(encrypted)).await?;
+    Ok(socket)
+}
+
+#[tokio::test]
+async fn reconnect_pins_protected_relay_before_sending_credentials() -> Result<()> {
+    let (listener, mut options, _home) = fixture().await?;
+    let key = Arc::new(KeyPair::generate()?);
+    let mut url = url::Url::parse(&format!("relay://{}/daemon", listener.local_addr()?))?;
+    url.query_pairs_mut()
+        .append_pair("key", &key.export_public_key());
+    options.target = DaemonTarget::Endpoint { host: url.into() };
+    let cancel = CancellationToken::new();
+    let (mut client, mut old) = tokio::try_join!(
+        ReconnectingClient::connect(options, cancel.clone()),
+        relay_greeting(&listener, key.clone(), SecurityMode::Legacy, json!({}))
+    )?;
+    old.close(None).await?;
+    let mut protected = relay_greeting(
+        &listener,
+        key,
+        SecurityMode::Protected,
+        json!({"relayProtectedSecurity":true}),
+    )
+    .await?;
+    let active = tokio::time::timeout(DEADLINE, client.connection(&cancel)).await??;
+    assert_eq!(
+        active.server_info()["features"]["relayProtectedSecurity"],
+        true
+    );
+    protected.close(None).await?;
+
+    let (tcp, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
+    let mut downgraded = accept_async(tcp).await?;
+    assert_eq!(receive(&mut downgraded).await?["type"], "e2ee_hello");
+    downgraded
+        .send(Message::Text(r#"{"type":"e2ee_ready"}"#.into()))
+        .await?;
+    assert!(
+        matches!(
+            tokio::time::timeout(DEADLINE, downgraded.next()).await?,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ),
+        "a pinned client must close before sending its application hello"
+    );
+    client.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relay_rejects_legacy_when_daemon_advertises_protection() -> Result<()> {
+    let (listener, mut options, _home) = fixture().await?;
+    let key = Arc::new(KeyPair::generate()?);
+    options.server_public_key = Some(key.export_public_key());
+    let (client, peer) = tokio::join!(
+        DaemonClient::connect(options, CancellationToken::new()),
+        relay_greeting(
+            &listener,
+            key,
+            SecurityMode::Legacy,
+            json!({"relayProtectedSecurity":true}),
+        )
+    );
+    let _peer = peer?;
+    let Err(error) = client else {
+        panic!("legacy session admitted despite downgrade");
+    };
+    assert_eq!(code(&error), "RELAY_SECURITY_DOWNGRADE");
+    Ok(())
+}
+
 #[tokio::test]
 async fn reconnect_restores_snapshot_without_replaying_mutations() -> Result<()> {
     let (listener, options, _home) = fixture().await?;
-    let (disconnect, disconnected) = oneshot::channel();
     let (release, held) = oneshot::channel();
     let server = tokio::spawn(async move {
         let mut first = accept(&listener).await?;
@@ -405,7 +512,8 @@ async fn reconnect_restores_snapshot_without_replaying_mutations() -> Result<()>
             json!({"requestId":request["requestId"],"subscriptionId":"first","entries":[]}),
         )
         .await?;
-        let _ = disconnected.await;
+        let mutation = receive(&mut first).await?;
+        assert_eq!(mutation["message"]["type"], "workspace.mark_unread.request");
         first.close(None).await?;
         drop(first);
         let mut second = accept(&listener).await?;
@@ -419,6 +527,7 @@ async fn reconnect_restores_snapshot_without_replaying_mutations() -> Result<()>
         .await?;
         let request = receive(&mut second).await?["message"].clone();
         assert_eq!(request["type"], "subscription.release.request");
+        assert_eq!(request["subscriptionId"], "second");
         reply(
             &mut second,
             "subscription.release.response",
@@ -444,7 +553,17 @@ async fn reconnect_restores_snapshot_without_replaying_mutations() -> Result<()>
             ..
         }
     ));
-    let _ = disconnect.send(());
+    let error = client
+        .connection(&CancellationToken::new())
+        .await?
+        .request(
+            json!({"type":"workspace.mark_unread.request","workspaceId":"test"}),
+            "workspace.mark_unread.response",
+            DEADLINE,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "DAEMON_CONNECTION_LOST");
     assert!(matches!(
         tokio::time::timeout(DEADLINE, subscription.recv())
             .await?

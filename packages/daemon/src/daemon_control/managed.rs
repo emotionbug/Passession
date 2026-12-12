@@ -146,7 +146,7 @@ async fn probe_executable(path: &Path) -> Result<Value> {
 fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
+    std::io::copy(&mut file, &mut crate::digest::DigestWriter(&mut hash))?;
     Ok(hex::encode(hash.finalize()))
 }
 
@@ -200,7 +200,7 @@ fn process_facts(pid: u32, with_environment: bool) -> Result<Option<ProcessFacts
     if with_environment {
         kind = kind.with_environ(UpdateKind::Always);
     }
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new()?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&target), true, kind);
     let Some(process) = system.process(target[0]) else {
         return Ok(None);
@@ -254,7 +254,7 @@ pub(crate) async fn direct_access_overrides(
                 ensure!(verified()?, "Cannot verify the local daemon supervisor");
                 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
                 let pid = sysinfo::Pid::from_u32(instance.pid);
-                let mut system = sysinfo::System::new();
+                let mut system = sysinfo::System::new()?;
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&[pid]),
                     true,
@@ -325,7 +325,7 @@ fn image_path(pid: u32) -> Result<PathBuf> {
     {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
         let target = [sysinfo::Pid::from_u32(pid)];
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new()?;
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&target),
             true,
@@ -1527,7 +1527,7 @@ impl Installation {
         );
         let retain: Vec<String> = retain_operations.to_vec();
         blocking(move || {
-            keep.extend(occupied_entries(&root));
+            keep.extend(occupied_entries(&root)?);
             let mut removed = Vec::new();
             for area in ["runtimes", "staging", "executors"] {
                 let directory = root.join(area);
@@ -1580,9 +1580,9 @@ fn owned_entry(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// Store entries some process still executes from or runs in. Only process
 /// image and working-directory paths are read; no user data is inspected.
-fn occupied_entries(root: &Path) -> Vec<PathBuf> {
+fn occupied_entries(root: &Path) -> Result<Vec<PathBuf>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -1590,13 +1590,13 @@ fn occupied_entries(root: &Path) -> Vec<PathBuf> {
             .with_exe(UpdateKind::Always)
             .with_cwd(UpdateKind::Always),
     );
-    system
+    Ok(system
         .processes()
         .values()
         .flat_map(|process| [process.exe(), process.cwd()])
         .flatten()
         .filter_map(|path| owned_entry(root, path))
-        .collect()
+        .collect())
 }
 
 fn tree_size(root: &Path) -> Result<u64> {

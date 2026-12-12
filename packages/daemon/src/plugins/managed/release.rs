@@ -113,12 +113,13 @@ pub(super) fn extract_zip(bytes: &[u8], output: &Path) -> Result<()> {
     let mut total = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let path = Path::new(entry.name());
+        let name = entry.name()?;
+        let path = Path::new(name.as_ref());
         if path.as_os_str().is_empty()
             || !path
                 .components()
                 .all(|part| matches!(part, Component::Normal(_)))
-            || entry.name().contains(['\\', ':'])
+            || name.contains(['\\', ':'])
         {
             bail!("Release archive contains an unsafe path");
         }

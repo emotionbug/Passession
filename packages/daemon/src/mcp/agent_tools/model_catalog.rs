@@ -102,7 +102,10 @@ impl<'a> Request<'a> {
         let mut hash = self.model_id.is_none().then(Sha256::new);
         if let Some(hash) = &mut hash {
             hash.update(b"paseo:model-catalog:v1");
-            serde_json::to_writer(hash, &(self.provider, self.query))?;
+            serde_json::to_writer(
+                crate::digest::DigestWriter(hash),
+                &(self.provider, self.query),
+            )?;
         }
         for model in catalog {
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
@@ -131,7 +134,7 @@ impl<'a> Request<'a> {
             // Stream the matched catalog into the digest without cloning or buffering it.
             // Details and limit do not affect the revision, so pages may change their view/size.
             if let Some(hash) = &mut hash {
-                serde_json::to_writer(hash, model)?;
+                serde_json::to_writer(crate::digest::DigestWriter(hash), model)?;
             }
             if total >= offset && page.len() < self.limit {
                 page.push(model);
@@ -145,7 +148,7 @@ impl<'a> Request<'a> {
                 self.provider
             );
         }
-        let revision = hash.map(|hash| format!("{:x}", hash.finalize()));
+        let revision = hash.map(|hash| hex::encode(hash.finalize()));
         if let Some(cursor) = &self.cursor {
             ensure!(
                 Some(cursor.revision) == revision.as_deref(),

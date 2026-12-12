@@ -29,7 +29,7 @@ struct Saved {
 }
 
 fn project_key(project: &str) -> String {
-    format!("{:x}", Sha256::digest(project.as_bytes()))
+    hex::encode(Sha256::digest(project.as_bytes()))
 }
 
 fn path(home: &Path, project: &str) -> PathBuf {

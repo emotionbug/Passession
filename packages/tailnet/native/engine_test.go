@@ -156,8 +156,13 @@ func TestLocalTwoNodeSOCKS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	control := localControl(t)
-	a := testNode(t, ctx, control, "client")
 	b := testNode(t, ctx, control, "daemon")
+	peerIP, _ := b.server.TailscaleIPs()
+	control.SetDNSConfig(&tailcfg.DNSConfig{
+		Proxied:      true,
+		ExtraRecords: []tailcfg.DNSRecord{{Name: "alias.passession.test", Value: peerIP.String()}},
+	})
+	a := testNode(t, ctx, control, "client")
 	daemonIP := waitPeer(t, ctx, a, "daemon")
 	waitPeer(t, ctx, b, "client")
 	// Control-plane visibility alone does not establish a WireGuard path.
@@ -188,29 +193,33 @@ func TestLocalTwoNodeSOCKS(t *testing.T) {
 			go func() { defer c.Close(); io.Copy(c, c) }()
 		}
 	}()
-	addr, password, _, err := a.server.Loopback()
+	raw, err := a.call(ctx, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
+	proxyInfo := raw.(map[string]string)
+	addr, password := proxyInfo["endpoint"], proxyInfo["password"]
 	if c, err := socksDial(ctx, addr, "incorrect-password", "daemon:8080"); err == nil {
 		c.Close()
 		t.Fatal("proxy accepted bad credentials")
 	}
-	c, err := socksDial(ctx, addr, password, "daemon.passession.test:8080")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.SetDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.WriteString(c, "encrypted two-node echo"); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, len("encrypted two-node echo"))
-	if _, err := io.ReadFull(c, got); err != nil {
-		t.Fatal(err)
-	}
-	c.Close()
-	if string(got) != "encrypted two-node echo" {
-		t.Fatal("incorrect echo")
+	for _, destination := range []string{"daemon.passession.test:8080", "DAEMON.:8080", netip.AddrPortFrom(daemonIP, 8080).String()} {
+		c, err := socksDial(ctx, addr, password, destination)
+		if err != nil {
+			t.Fatalf("dial %s: %v", destination, err)
+		}
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(c, "encrypted two-node echo"); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len("encrypted two-node echo"))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		if string(got) != "encrypted two-node echo" {
+			t.Fatalf("incorrect echo from %s", destination)
+		}
 	}
 	// An ordinary local TCP listener must never receive selected-host traffic.
 	ordinary, err := net.Listen("tcp", "127.0.0.1:0")
@@ -226,7 +235,7 @@ func TestLocalTwoNodeSOCKS(t *testing.T) {
 			c.Close()
 		}
 	}()
-	for _, destination := range []string{ordinary.Addr().String(), "192.0.2.123:80", "missing.passession.test:80", "localhost:80"} {
+	for _, destination := range []string{ordinary.Addr().String(), "192.0.2.123:80", "missing.passession.test:80", "localhost:80", "alias.passession.test:8080"} {
 		if c, err := socksDial(ctx, addr, password, destination); err == nil {
 			c.Close()
 			t.Fatalf("non-tailnet destination accepted: %s", destination)
@@ -260,6 +269,12 @@ func TestLocalTwoNodeSOCKS(t *testing.T) {
 	}
 	if _, err := a.call(ctx, 5); err == nil {
 		t.Fatal("logged-out node yielded proxy")
+	}
+	if err := a.shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.server.Dial(ctx, "tcp", "daemon:8080"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("dial after shutdown: got %v, want closed node", err)
 	}
 }
 
@@ -323,6 +338,14 @@ func TestEncryptedIdentityRestartAndFailedLogout(t *testing.T) {
 	stop()
 	if err == nil {
 		t.Fatal("offline logout was reported confirmed")
+	}
+	select {
+	case request := <-expiryRequests:
+		if request.NodeKey != before.Self.PublicKey {
+			t.Fatal("offline logout targeted the wrong node")
+		}
+	default:
+		t.Fatal("logout failed before the simulated control outage")
 	}
 	if err := second.shutdown(); err != nil {
 		t.Fatal(err)

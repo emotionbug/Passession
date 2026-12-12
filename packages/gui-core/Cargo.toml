@@ -10,7 +10,7 @@ description = "Non-UI runtime of the Paseo GUI: host connections, directory sync
 paseo-client = { path = "../client" }
 paseo-protocol = { path = "../protocol" }
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 percent-encoding = "2"
@@ -25,7 +25,7 @@ paseo-browser = { path = "../browser" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 paseo-tailnet = { path = "../tailnet" }
-dirs = "6"
+dirs = "7"
 tokio = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]

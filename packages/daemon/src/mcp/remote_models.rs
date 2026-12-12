@@ -77,7 +77,7 @@ impl ListRequest<'_> {
         let mut revision = Sha256::new();
         revision.update(b"paseo:remote-model-catalog:v1");
         serde_json::to_writer(
-            &mut revision,
+            crate::digest::DigestWriter(&mut revision),
             &(self.server_id, self.cwd, self.provider, query.as_deref()),
         )?;
         for entry in entries {
@@ -124,7 +124,10 @@ impl ListRequest<'_> {
                 {
                     continue;
                 }
-                serde_json::to_writer(&mut revision, &(provider, id, label))?;
+                serde_json::to_writer(
+                    crate::digest::DigestWriter(&mut revision),
+                    &(provider, id, label),
+                )?;
                 if total >= offset && models.len() < self.limit {
                     let mut model = json!({"label":label});
                     model["providerModel"] = Value::String(format!("{provider}/{id}"));
@@ -133,7 +136,7 @@ impl ListRequest<'_> {
                 total += 1;
             }
         }
-        let revision = format!("{:x}", revision.finalize());
+        let revision = hex::encode(revision.finalize());
         if let Some(cursor) = &self.cursor {
             ensure!(
                 cursor.revision == revision,

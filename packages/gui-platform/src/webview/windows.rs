@@ -45,6 +45,11 @@ use windows::{
     core::{BOOL, Interface, PCWSTR, PWSTR, w},
 };
 
+// Makepad and WebView2 expose HWND through different windows-rs releases.
+fn parent_handle(window: WindowId) -> Option<HWND> {
+    window_hwnd(window).map(|handle| HWND(handle.0))
+}
+
 static RUNTIME: LazyLock<Result<(), String>> = LazyLock::new(|| {
     let mut version = PWSTR::null();
     let result =
@@ -167,7 +172,7 @@ impl WebView {
         options: WebViewOptions,
     ) -> Result<Self, String> {
         RUNTIME.as_ref().map_err(Clone::clone)?;
-        let parent = window_hwnd(window).ok_or("No Makepad window for WebView2")?;
+        let parent = parent_handle(window).ok_or("No Makepad window for WebView2")?;
         let state_override =
             std::env::var_os("PASEO_GUI_STATE_DIR").is_some_and(|dir| !dir.is_empty());
         let app_data = if state_override {
@@ -236,7 +241,7 @@ impl WebView {
     }
 
     fn advance(&mut self, cx: &mut Cx, setup: Setup) -> Result<(), windows::core::Error> {
-        if window_hwnd(self.window) != Some(self.parent) {
+        if parent_handle(self.window) != Some(self.parent) {
             return Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "The Makepad window was closed",

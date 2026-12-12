@@ -903,6 +903,10 @@ impl Inner {
             return Ok(());
         }
         if frame["type"] == "response" && frame["success"] == true {
+            // A duplicate or timed-out Stop receipt cannot fence a later run.
+            let Some(reply) = self.runtime()?.take_reply(&frame) else {
+                return Ok(());
+            };
             if frame["command"] == "abort_and_restore_queue" {
                 // The reader can see the next agent_start before the waiter
                 // resumes. Fence at the receipt, not on the waiting task.
@@ -915,7 +919,7 @@ impl Inner {
                     state.live = false;
                 }
             }
-            self.runtime()?.finish_control(frame);
+            let _ = reply.send(Ok(frame["data"].take()));
             return Ok(());
         }
         if self.spec.family == "omp" && frame["type"] == "manual_compaction_end" {
@@ -1830,15 +1834,20 @@ impl Inner {
         let initialized = async {
             next.negotiate(launch::ready_timeout(&self.spec, config))
                 .await?;
+            let resume = if let Some(file) = path {
+                Some(OmpResume {
+                    file,
+                    session_id: previous["sessionId"]
+                        .as_str()
+                        .context("Missing OMP session id during approval mode change")?
+                        .into(),
+                    model: None,
+                })
+            } else {
+                None
+            };
             let (state, notice) =
-                initialized_state(&next, config, path.is_some(), true, None).await?;
-            if path.is_some() {
-                ensure!(
-                    state["sessionId"] == previous["sessionId"]
-                        && state["sessionFile"] == previous["sessionFile"],
-                    "OMP opened a different session during the approval mode change"
-                );
-            }
+                initialized_state(&next, config, path.is_some(), true, resume.as_ref()).await?;
             configure_message_updates(&next).await?;
             let env = launch::external_env(&self.spec, &self.context);
             let router = Router::register(
@@ -2129,26 +2138,33 @@ async fn omp_subagent_roster(
         .collect()
 }
 
-struct ExplicitResume<'a> {
+struct ExplicitModel<'a> {
     selector: &'a str,
     provider: &'a str,
     model_id: &'a str,
-    file: &'a str,
-    session_id: String,
 }
 
-impl ExplicitResume<'_> {
+struct OmpResume<'a> {
+    file: &'a str,
+    session_id: String,
+    model: Option<ExplicitModel<'a>>,
+}
+
+impl OmpResume<'_> {
     fn verify(&self, state: &Value) -> Result<()> {
         ensure!(
             state["sessionId"] == self.session_id
                 && state["sessionFile"].as_str().map(Path::new) == Some(Path::new(self.file)),
             "OMP did not reopen the original session file and id; refused to resume a different session"
         );
-        ensure!(
-            state["model"]["provider"] == self.provider && state["model"]["id"] == self.model_id,
-            "OMP did not select the exact requested model {}. Select an available model to continue this same session.",
-            self.selector,
-        );
+        if let Some(model) = &self.model {
+            ensure!(
+                state["model"]["provider"] == model.provider
+                    && state["model"]["id"] == model.model_id,
+                "OMP did not select the exact requested model {}. Select an available model to continue this same session.",
+                model.selector,
+            );
+        }
         Ok(())
     }
 }
@@ -2160,21 +2176,28 @@ async fn initialized_state(
     config: &Value,
     resume: bool,
     omp: bool,
-    explicit_resume: Option<&ExplicitResume<'_>>,
+    omp_resume: Option<&OmpResume<'_>>,
 ) -> Result<(Value, Option<String>)> {
     let mut notice = None;
-    let mut state = runtime.request(json!({"type":"get_state"})).await?;
-    if let Some(resume) = explicit_resume {
-        resume.verify(&state)?;
+    // A leased journal can redirect --session to a continuation. Never
+    // restore settings on that other conversation or publish it as our own.
+    let read_state = async || -> Result<Value> {
+        let state = runtime.request(json!({"type":"get_state"})).await?;
+        if let Some(expected) = omp_resume {
+            expected.verify(&state)?;
+        }
+        Ok(state)
+    };
+    let mut state = read_state().await?;
+    if let Some(model) = omp_resume.and_then(|resume| resume.model.as_ref()) {
         // --model bypasses restoration but does not record a model_change on an
         // existing branch. The exact-match RPC records it even for the active model.
         runtime
             .request(json!({
-                "type":"set_model","provider":resume.provider,"modelId":resume.model_id,
+                "type":"set_model","provider":model.provider,"modelId":model.model_id,
             }))
             .await?;
-        state = runtime.request(json!({"type":"get_state"})).await?;
-        resume.verify(&state)?;
+        state = read_state().await?;
     } else if resume
         && let Some((provider, id)) = config["model"]
             .as_str()
@@ -2193,7 +2216,7 @@ async fn initialized_state(
             runtime
                 .request(json!({"type":"set_model","provider":provider,"modelId":id}))
                 .await?;
-            state = runtime.request(json!({"type":"get_state"})).await?;
+            state = read_state().await?;
         } else {
             let current = catalog::model_id(&state["model"])
                 .unwrap_or_else(|| "the provider's default model".into());
@@ -2342,9 +2365,9 @@ impl Session {
         }
         // Only the authenticated manager adds this option. Its value is an intent
         // marker; the adapter must launch the normalized model from config.
-        let explicit_resume = if omp
+        let explicit_model = if omp
             && !history_only
-            && let Some((path, persistence)) = path.as_deref().zip(persistence.as_ref())
+            && let Some(path) = path.as_deref()
             && options["resumeModel"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
@@ -2366,6 +2389,18 @@ impl Session {
                         .is_ok_and(|meta| meta.is_file()),
                 "The original OMP session file is unavailable for model recovery"
             );
+            Some(ExplicitModel {
+                selector,
+                provider,
+                model_id,
+            })
+        } else {
+            None
+        };
+        let omp_resume = if omp
+            && !history_only
+            && let Some((path, persistence)) = path.as_deref().zip(persistence.as_ref())
+        {
             let session_id = if let Some(id) = persistence["sessionId"]
                 .as_str()
                 .filter(|id| !id.is_empty() && *id != path)
@@ -2385,17 +2420,13 @@ impl Session {
                 descriptor["sessionId"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!("The original OMP session id is unavailable for model recovery")
-                    })?
+                    .context("The original OMP session id is unavailable for resume")?
                     .to_owned()
             };
-            Some(ExplicitResume {
-                selector,
-                provider,
-                model_id,
+            Some(OmpResume {
                 file: path,
                 session_id,
+                model: explicit_model,
             })
         } else {
             None
@@ -2420,7 +2451,10 @@ impl Session {
                 path.as_deref().map(|path| {
                     launch::Source::Resume(
                         path,
-                        explicit_resume.as_ref().map(|resume| resume.selector),
+                        omp_resume
+                            .as_ref()
+                            .and_then(|resume| resume.model.as_ref())
+                            .map(|model| model.selector),
                     )
                 }),
                 assets.as_ref(),
@@ -2547,9 +2581,9 @@ impl Session {
             )
             .await?;
             *inner.runtime.lock().unwrap() = Some(runtime.clone());
-            // The transport spools startup output while validating an explicit
-            // override, so a wrong model/session cannot publish startup events.
-            let deferred = if explicit_resume.is_some() {
+            // Spool startup output until the resumed file, id and any explicit
+            // model override are verified. A different session must publish nothing.
+            let deferred = if omp_resume.is_some() {
                 Some(receiver)
             } else {
                 inner.attach(receiver, 1);
@@ -2564,7 +2598,7 @@ impl Session {
                     &config,
                     persistence.is_some(),
                     omp,
-                    explicit_resume.as_ref(),
+                    omp_resume.as_ref(),
                 )
                 .await?;
                 {
@@ -4053,18 +4087,21 @@ mod resume_tests {
 
     #[tokio::test]
     async fn omp_resume_requires_exact_state_before_and_after_recording_model() {
-        let resume = ExplicitResume {
+        let model = ExplicitModel {
             selector: "native/router/model:free",
             provider: "native",
             model_id: "router/model:free",
-            file: "/fixture/original.jsonl",
-            session_id: "original-id".into(),
         };
         let expected = json!({
-            "sessionFile": resume.file,
-            "sessionId": resume.session_id,
-            "model": {"provider": resume.provider, "id": resume.model_id},
+            "sessionFile": "/fixture/original.jsonl",
+            "sessionId": "original-id",
+            "model": {"provider": model.provider, "id": model.model_id},
         });
+        let mut resume = OmpResume {
+            file: expected["sessionFile"].as_str().unwrap(),
+            session_id: expected["sessionId"].as_str().unwrap().into(),
+            model: None,
+        };
         let mut adjacent_model = expected.clone();
         adjacent_model["model"]["id"] = json!("router/model");
         let mut another_provider = expected.clone();
@@ -4074,6 +4111,17 @@ mod resume_tests {
         let mut another_id = expected.clone();
         another_id["sessionId"] = json!("fork-id");
 
+        for wrong in [&another_file, &another_id] {
+            let (runtime, _events) = fixture(wrong, &expected).await;
+            runtime.negotiate(Duration::from_secs(2)).await.unwrap();
+            let error = initialized_state(&runtime, &Value::Null, true, true, Some(&resume))
+                .await
+                .unwrap_err();
+            runtime.close().await.unwrap();
+            assert!(error.to_string().contains("original session file and id"));
+        }
+
+        resume.model = Some(model);
         for (before, after, error) in [
             (&expected, &expected, None),
             (&adjacent_model, &expected, Some("exact requested model")),

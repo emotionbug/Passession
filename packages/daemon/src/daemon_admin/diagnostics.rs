@@ -88,7 +88,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     let home = app.home.clone();
     let executable = app.executable.clone();
     let native = tokio::task::spawn_blocking(move || {
-        let system = sysinfo::System::new_all();
+        let system = sysinfo::System::new_all()?;
         let process = system
             .process(sysinfo::Pid::from_u32(std::process::id()))
             .context("Current process metrics unavailable")?;
@@ -122,7 +122,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
             entries([
                 (
                     "OS",
-                    sysinfo::System::long_os_version().unwrap_or_else(|| "unknown".into()),
+                    sysinfo::System::long_os_version().unwrap_or_else(|_| "unknown".into()),
                 ),
                 (
                     "Platform",
@@ -131,7 +131,8 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
                 ("CPU cores", system.cpus().len().to_string()),
                 (
                     "Load avg",
-                    format!("{:.2}, {:.2}, {:.2}", load.one, load.five, load.fifteen),
+                    load.map(|v| format!("{:.2}, {:.2}, {:.2}", v.one, v.five, v.fifteen))
+                        .unwrap_or_else(|_| "unavailable".into()),
                 ),
                 (
                     "Memory free",

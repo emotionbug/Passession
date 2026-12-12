@@ -13,16 +13,17 @@
   },
   "tailscale": {
     "repository": "https://github.com/tailscale/tailscale",
-    "version": "v1.104.7",
-    "tsnetSourceSha256": "fab4502ea304712c00fe9055b17bfac17765fe216bff41116569c0152cef6dae",
+    "version": "v1.106.5",
+    "tsnetSourceSha256": "c9882b4de500a16bb1b4df7318185336a006114c759ef67d44b8b2a10af03613",
     "license": "tsnet/LICENSE"
   },
   "toolchain": "go1.27.5",
   "changes": [
     "Portable C bridge replaces Unix-only file-descriptor transport; original upstream sources retained as reference.",
-    "Encrypted AES-256-GCM StateStore; per-process native handle registry and cancellable bounded LocalAPI.",
+    "Encrypted AES-256-GCM StateStore with logout writes staged until confirmation; per-process native handle registry and cancellable bounded LocalAPI.",
     "Local tsnet fork disables logging side files, backend varroot side files, implicit login and ambient auth/control settings.",
-    "SOCKS authentication retained; strict MagicDNS/peer routes and netstack-only TCP, no OS resolver or direct fallback.",
+    "SOCKS authentication retained; UserDialPlan with SetUserDialResolver rejecting MagicDNS misses, peer name and route checks, netstack-only TCP cancelled on shutdown. No upstream LookupIP, host DNS fallback or configurable SystemDial.",
+    "Retain getCert inline without linking the optional ACME feature; no log uploader or flusher.",
     "Root Go graph includes local integration-test dependencies; upstream graph retained verbatim under upstream/.",
     "Android C ABI accepts java.net.NetworkInterface snapshots with explicit address lists and enumeration errors; RegisterInterfaceGetter avoids forbidden Go netlink without synthetic interfaces.",
     "Android ConnectivityManager default/all-network callbacks update default route metadata and inject netmon changes; callbacks use application context and unregister after node close. No VpnService, route mutation, DNS changes, root or socket protection is used.",

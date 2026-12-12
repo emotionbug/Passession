@@ -6,19 +6,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-struct ContentDigest(Sha256);
-
-impl std::io::Write for ContentDigest {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The OMP journal has no RPC stream marker. It is an identity, not
 /// content; every other piece of metadata must still match exactly.
 fn stream_identity(item: &Value) -> Option<&Value> {
@@ -41,8 +28,8 @@ fn content_digest(item: &Value) -> String {
         Serialize,
         ser::{SerializeMap, Serializer},
     };
-    let mut digest = ContentDigest(Sha256::new());
-    let mut serializer = serde_json::Serializer::new(&mut digest);
+    let mut digest = Sha256::new();
+    let mut serializer = serde_json::Serializer::new(crate::digest::DigestWriter(&mut digest));
     if let Some(object) = item.as_object() {
         let mut map = serializer.serialize_map(None).expect("JSON item");
         for (key, value) in object {
@@ -54,7 +41,7 @@ fn content_digest(item: &Value) -> String {
     } else {
         item.serialize(&mut serializer).expect("JSON item");
     }
-    hex::encode(digest.0.finalize())
+    hex::encode(digest.finalize())
 }
 
 fn keys(row: &Value) -> Vec<String> {

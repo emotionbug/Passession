@@ -24,6 +24,7 @@ pub mod client;
 pub mod config;
 pub mod daemon_admin;
 pub mod daemon_control;
+mod digest;
 pub mod directory_sync;
 pub mod files;
 pub mod git;

@@ -594,12 +594,12 @@ fn expanded_size(archive: &Path, format: &str) -> Result<u64> {
             }
         }
         "zip" => {
-            let mut archive = zip::ZipArchive::new(File::open(archive)?)?;
+            let archive = zip::ZipArchive::new(File::open(archive)?)?;
             if archive.len() > MAX_ENTRIES {
                 bail!("Excessive runtime archive members")
             }
             for index in 0..archive.len() {
-                add(archive.by_index_raw(index)?.size())?;
+                add(archive.by_index_data(index)?.size())?;
             }
         }
         _ => bail!("Unsupported native runtime archive format"),

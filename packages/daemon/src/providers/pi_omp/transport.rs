@@ -151,8 +151,13 @@ pub struct RequestError {
     pub source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
+struct PendingReply {
+    command: String,
+    sender: oneshot::Sender<Reply>,
+}
+
 struct PendingRequest<'a> {
-    pending: &'a Mutex<HashMap<String, oneshot::Sender<Reply>>>,
+    pending: &'a Mutex<HashMap<String, PendingReply>>,
     id: &'a str,
 }
 impl Drop for PendingRequest<'_> {
@@ -177,7 +182,7 @@ fn request_failure(id: &str, source: anyhow::Error, may_have_been_sent: bool) ->
 type Reply = Result<Value>;
 pub struct Transport {
     pub process: Arc<ManagedProcess>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
+    pending: Mutex<HashMap<String, PendingReply>>,
     sequence: AtomicU64,
     closed: AtomicBool,
     exited: AtomicBool,
@@ -299,14 +304,9 @@ impl Transport {
                             }
                             continue;
                         }
-                        let pending = if frame["type"] == "response" {
-                            frame["id"]
-                                .as_str()
-                                .and_then(|id| reader.pending.lock().unwrap().remove(id))
-                        } else {
-                            None
-                        };
-                        if let Some(reply) = pending {
+                        if frame["type"] == "response"
+                            && let Some(reply) = reader.take_reply(&frame)
+                        {
                             let result = if frame["success"] == true {
                                 // A synchronous local command has no prompt_result. Queue its
                                 // completion behind command_output, never on the racing ACK task.
@@ -400,7 +400,7 @@ impl Transport {
     }
     fn fail(&self, error: &str) {
         for (_, reply) in self.pending.lock().unwrap().drain() {
-            let _ = reply.send(Err(anyhow!(error.to_owned())));
+            let _ = reply.sender.send(Err(anyhow!(error.to_owned())));
         }
     }
     fn finish_startup(&self, outcome: impl FnOnce() -> std::result::Result<Value, StartupError>) {
@@ -513,7 +513,13 @@ impl Transport {
             }
             // Exit drains this same map after setting exited; never install a
             // waiter behind that drain.
-            pending.insert(id.clone(), sender);
+            pending.insert(
+                id.clone(),
+                PendingReply {
+                    command: command["type"].as_str().unwrap_or_default().to_owned(),
+                    sender,
+                },
+            );
         }
         let pending = PendingRequest {
             pending: &self.pending,
@@ -549,12 +555,17 @@ impl Transport {
         drop(pending);
         result.map(|value| (id, value))
     }
-    pub(super) fn finish_control(&self, mut frame: Value) {
-        if let Some(id) = frame["id"].as_str()
-            && let Some(reply) = self.pending.lock().unwrap().remove(id)
+    pub(super) fn take_reply(&self, frame: &Value) -> Option<oneshot::Sender<Reply>> {
+        let id = frame["id"].as_str()?;
+        let mut pending = self.pending.lock().unwrap();
+        // Some Pi responses omit the command. An explicit mismatch cannot
+        // acknowledge this request, even if the id happens to match.
+        if let Some(command) = frame.get("command")
+            && command.as_str() != Some(pending.get(id)?.command.as_str())
         {
-            let _ = reply.send(Ok(frame["data"].take()));
+            return None;
         }
+        pending.remove(id).map(|reply| reply.sender)
     }
 
     pub async fn stop_work(&self, command: Value) -> Result<Value> {

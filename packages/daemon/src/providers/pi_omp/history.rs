@@ -1993,11 +1993,16 @@ impl TranscriptCollector {
                 if existing.is_some_and(|index| out[index].tool_call == id) {
                     continue;
                 }
-                let status = if terminal && (message["isError"] == true || truthy(&result["error"]))
+                // An interrupted task can report both an abort and an error.
+                // Keep its live cancellation outcome when replaying the file.
+                let status = omp_task_status(result, terminal);
+                let status = if terminal
+                    && status != "canceled"
+                    && (message["isError"] == true || truthy(&result["error"]))
                 {
                     "failed"
                 } else {
-                    omp_task_status(result, terminal)
+                    status
                 };
                 let basename = Path::new(child_id)
                     .file_name()
@@ -3246,6 +3251,11 @@ mod tests {
                 {"id":"done"},{"id":"bad","exitCode":1},{"id":"stopped","aborted":true}],
                 "progress":[{"id":"done","status":"pending"}]}}),
         ];
+        let mut interrupted = messages.clone();
+        interrupted[1]["isError"] = json!(true);
+        interrupted[1]["details"]["results"][2]["error"] = json!("Interrupted by user");
+        let restored = subagent_transcripts(&interrupted, Path::new("/tmp/parent.jsonl"));
+        assert_eq!(restored[2].status, "canceled");
         let children = subagent_transcripts(&messages, Path::new("/tmp/parent.jsonl"));
         assert_eq!(children.len(), 3);
         assert_eq!(children[0].path, Path::new("/tmp/parent/done.jsonl"));

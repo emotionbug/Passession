@@ -22,10 +22,11 @@ const stateFile = "tailscaled.enc"
 var stateAAD = []byte("Passession embedded tailscale state v1")
 
 type encryptedStore struct {
-	mu     sync.Mutex
-	path   string
-	aead   cipher.AEAD
-	values map[ipn.StateKey][]byte
+	mu            sync.Mutex
+	path          string
+	aead          cipher.AEAD
+	values        map[ipn.StateKey][]byte
+	logoutPending bool
 }
 
 func openStore(dir string, key []byte) (*encryptedStore, error) {
@@ -87,13 +88,15 @@ func (s *encryptedStore) WriteState(key ipn.StateKey, value []byte) error {
 	} else {
 		s.values[key] = append([]byte(nil), value...)
 	}
-	if err := s.save(); err != nil {
-		if had {
-			s.values[key] = old
-		} else {
-			delete(s.values, key)
+	if !s.logoutPending {
+		if err := s.save(); err != nil {
+			if had {
+				s.values[key] = old
+			} else {
+				delete(s.values, key)
+			}
+			return err
 		}
-		return err
 	}
 	clear(old)
 	return nil
@@ -113,16 +116,21 @@ func (s *encryptedStore) save() error {
 	return atomicfile.WriteFile(s.path, out, 0600)
 }
 
-func (s *encryptedStore) checkpoint() ([]byte, error) {
+// LocalBackend writes LoggedOut before asking control to expire the key.
+// Stage those writes in memory so a crash or cancelled logout cannot overwrite
+// the encrypted identity. On failure this node drains without resuming writes.
+func (s *encryptedStore) beginLogout() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logoutPending = true
+}
+
+func (s *encryptedStore) commitLogout() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.save(); err != nil {
-		return nil, err
+		return err
 	}
-	return os.ReadFile(s.path)
-}
-
-// Called only after all backend writers have shut down.
-func (s *encryptedStore) restore(checkpoint []byte) error {
-	return atomicfile.WriteFile(s.path, checkpoint, 0600)
+	s.logoutPending = false
+	return nil
 }

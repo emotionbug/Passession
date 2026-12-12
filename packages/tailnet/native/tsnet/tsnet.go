@@ -154,6 +154,8 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/client/local"
 	"tailscale.com/control/controlclient"
+	"tailscale.com/feature"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnauth"
@@ -296,58 +298,55 @@ type Server struct {
 // over the TCP conn.
 type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
 
+var errUnknownPeer = errors.New("hostname is not in the authenticated tailnet DNS map")
+
 // Dial connects to the address on the tailnet.
 // It will start the server if it has not been started yet.
 func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, errors.New("embedded tailnet proxy supports TCP only")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := s.Start(); err != nil {
 		return nil, err
 	}
+	if s.shutdownCtx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	// SOCKS starts each dial with its own background context. Stop pending
+	// connection attempts and backend watches when this node disconnects.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(s.shutdownCtx, cancel)
+	defer stop()
 	if err := s.awaitRunning(ctx); err != nil {
 		return nil, err
 	}
-	host, port, err := net.SplitHostPort(address)
+	dst, viaTailnet, err := s.dialer.UserDialPlan(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := netip.ParseAddr(host); err != nil {
-		// Resolve only names from the authenticated tailnet map, never OS DNS.
-		st, err := s.localClient.Status(ctx)
-		if err != nil {
-			return nil, err
-		}
-		name := strings.TrimSuffix(strings.ToLower(host), ".")
-		found := ""
-		for _, peer := range st.Peer {
-			dns := strings.TrimSuffix(strings.ToLower(peer.DNSName), ".")
-			short, _, _ := strings.Cut(dns, ".")
-			if name == dns || name == short {
-				for _, ip := range peer.TailscaleIPs {
-					if network == "tcp6" && !ip.Is6() || network == "tcp4" && !ip.Is4() {
-						continue
-					}
-					found = ip.String()
-					break
-				}
-			}
-		}
-		if found == "" {
-			return nil, fmt.Errorf("hostname is not in the authenticated tailnet DNS map")
-		}
-		address = net.JoinHostPort(found, port)
+	if !viaTailnet || network == "tcp4" && !dst.Addr().Is4() || network == "tcp6" && !dst.Addr().Is6() {
+		return nil, errors.New("no tailnet route for destination and address family")
 	}
-	dst, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return nil, err
-	}
-	if _, ok := s.lb.PeerForIP(dst.Addr()); !ok {
+	peer, ok := s.lb.PeerForIP(dst.Addr())
+	if !ok || peer.IsSelf {
 		return nil, errors.New("destination is not a tailnet peer or accepted subnet route")
 	}
-	// Never call UserDial here: its DNS and route fallback can reach the OS.
+	// MagicDNS also resolves extra records. Only peer names authorize a
+	// hostname dial, even if an unrelated record points at a real peer.
+	host, _, _ := net.SplitHostPort(address) // already validated by UserDialPlan
+	if _, err := netip.ParseAddr(host); err != nil {
+		name := strings.TrimSuffix(host, ".")
+		dns := strings.TrimSuffix(peer.Node.Name(), ".")
+		short, _, _ := strings.Cut(dns, ".")
+		if name == "" || !strings.EqualFold(name, dns) && !strings.EqualFold(name, short) {
+			return nil, errUnknownPeer
+		}
+	}
+	// Do not use UserDial: a route change could send the connection to the OS.
 	return s.dialer.NetstackDialTCP(ctx, dst)
 }
 
@@ -569,8 +568,10 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 				var srvCfgErr error
 				var svcAdErr error
 				s.resetServeStateOnce.Do(func() {
-					if err := lc.SetServeConfig(ctx, new(ipn.ServeConfig)); err != nil {
-						srvCfgErr = fmt.Errorf("clearing serve config: %w", err)
+					if buildfeatures.HasServe {
+						if err := lc.SetServeConfig(ctx, new(ipn.ServeConfig)); err != nil {
+							srvCfgErr = fmt.Errorf("clearing serve config: %w", err)
+						}
 					}
 					_, err := s.lb.EditPrefs(&ipn.MaskedPrefs{
 						AdvertiseServicesSet: true,
@@ -637,6 +638,9 @@ func (s *Server) close() {
 	if s.shutdownCancel != nil {
 		s.shutdownCancel()
 	}
+	if s.loopbackListener != nil {
+		s.loopbackListener.Close()
+	}
 	if s.netstack != nil {
 		s.netstack.Close()
 	}
@@ -651,9 +655,6 @@ func (s *Server) close() {
 	}
 	if s.localAPIListener != nil {
 		s.localAPIListener.Close()
-	}
-	if s.loopbackListener != nil {
-		s.loopbackListener.Close()
 	}
 
 	wg.Wait()
@@ -793,6 +794,11 @@ func (s *Server) start() (reterr error) {
 
 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
 	s.dialer.SetBus(sys.Bus.Get())
+	// LocalBackend installs the authenticated MagicDNS index. A nil fallback
+	// would let UserDialPlan query the host resolver on a miss.
+	s.dialer.SetUserDialResolver(func(context.Context, string, string, uint16) ([]netip.AddrPort, error) {
+		return nil, errUnknownPeer
+	})
 	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
 		Tun:           s.Tun,
 		EventBus:      sys.Bus.Get(),
@@ -817,6 +823,7 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return fmt.Errorf("netstack.Create: %w", err)
 	}
+	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
 	sys.Tun.Get().Start()
 	sys.Set(ns)
 	if s.Tun == nil {
@@ -1207,10 +1214,7 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
 	}
 }
 
-// getCert is the GetCertificate function used by ListenTLS.
-//
-// It calls GetCertificate on the localClient, passing in the ClientHelloInfo.
-// For testing, if s.getCertForTesting is set, it will call that instead.
+// getCert is the GetCertificate function used by ListenTLS and ListenFunnel.
 func (s *Server) getCert(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	lc, err := s.LocalClient()
 	if err != nil {
@@ -1268,6 +1272,9 @@ func FunnelTLSConfig(conf *tls.Config) FunnelOption {
 //
 // It will start the server if it has not been started yet.
 func (s *Server) ListenFunnel(network, addr string, opts ...FunnelOption) (net.Listener, error) {
+	if !buildfeatures.HasServe {
+		return nil, feature.ErrUnavailable
+	}
 	if network != "tcp" {
 		return nil, fmt.Errorf("ListenFunnel(%q, %q): only tcp is supported", network, addr)
 	}
@@ -1629,6 +1636,9 @@ func (s *Server) decrementServiceAdvertisementLocked(name tailcfg.ServiceName) e
 //
 // This function will start the server if it is not already started.
 func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener, error) {
+	if !buildfeatures.HasServe {
+		return nil, feature.ErrUnavailable
+	}
 	svcName := tailcfg.ServiceName(name)
 	if err := svcName.Validate(); err != nil {
 		return nil, err

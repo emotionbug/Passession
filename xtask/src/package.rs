@@ -457,7 +457,7 @@ pub(crate) fn archive(runtime: &Path, output: &Path, zip: bool) -> Result<()> {
         );
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use walkdir::os::unix::MetadataExt;
             ensure!(
                 !entry.file_type().is_file() || entry.metadata()?.nlink() == 1,
                 "Hardlinked archive member: {}",

@@ -22,6 +22,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tls_config(roots)
+});
+
+fn tls_config(roots: RootCertStore) -> Arc<ClientConfig> {
     Arc::new(
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
@@ -29,7 +33,7 @@ static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
-});
+}
 
 /// Connect a direct WebSocket without relying on rustls to infer a process-wide
 /// provider from Cargo features. The HTTP stack can also enable ring.
@@ -37,9 +41,17 @@ pub async fn connect_websocket(
     request: impl IntoClientRequest,
     config: Option<WebSocketConfig>,
 ) -> tungstenite::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
+    connect_websocket_with_tls(request, config, || TLS_CONFIG.clone()).await
+}
+
+async fn connect_websocket_with_tls(
+    request: impl IntoClientRequest,
+    config: Option<WebSocketConfig>,
+    tls: impl FnOnce() -> Arc<ClientConfig>,
+) -> tungstenite::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
     let request = request.into_client_request()?;
     let connector = if request.uri().scheme_str() == Some("wss") {
-        Connector::Rustls(TLS_CONFIG.clone())
+        Connector::Rustls(tls())
     } else {
         Connector::Plain
     };
@@ -96,15 +108,28 @@ async fn finish(url: &url::Url, tcp: TcpStream) -> Result<Box<dyn Stream>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_rustls::{
-        LazyConfigAcceptor,
-        rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer, server::Acceptor},
+        LazyConfigAcceptor, TlsAcceptor,
+        rustls::{
+            ServerConfig,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+            server::Acceptor,
+        },
+    };
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{
+            Message,
+            handshake::server::{Request, Response as ServerResponse},
+        },
     };
 
-    fn untrusted_server(name: &str) -> ServerConfig {
+    fn tls_server(name: &str) -> (ServerConfig, CertificateDer<'static>) {
         let certified = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
-        ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -112,14 +137,94 @@ mod tests {
                 vec![certified.cert.der().clone()],
                 PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
             )
-            .unwrap()
+            .unwrap();
+        (config, certified.cert.into())
+    }
+
+    #[tokio::test]
+    async fn direct_wss_verifies_hostname_and_preserves_upgrade_and_binary_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let authority = format!("localhost:{}", endpoint.port());
+        let (config, cert) = tls_server("localhost");
+        let server = TlsAcceptor::from(Arc::new(config));
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let tls = tls_config(roots);
+        let path = "/daemon/ws?serverId=a%2Fb&v=2";
+        let peer = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = server.accept(stream).await.unwrap();
+            assert_eq!(stream.get_ref().1.server_name(), Some("localhost"));
+            let upgrade = |request: &Request, mut response: ServerResponse| {
+                assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
+                assert_eq!(request.headers()["host"], authority.as_str());
+                assert_eq!(request.headers()["authorization"], "Bearer local-test");
+                assert_eq!(request.headers()["x-paseo-daemon-id"], "loopback");
+                response
+                    .headers_mut()
+                    .insert("x-paseo-session-protocol", "1".parse().unwrap());
+                Ok(response)
+            };
+            let mut socket = accept_hdr_async(stream, upgrade).await.unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                Message::Binary(vec![0, 255, 1].into())
+            );
+            for payload in [vec![128, 0], vec![128, 0, 1]] {
+                socket.send(Message::Binary(payload.into())).await.unwrap();
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(server.accept(stream).await.is_err());
+        };
+        let client = async {
+            let mut request = format!("wss://{authority}{path}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", "Bearer local-test".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-paseo-daemon-id", "loopback".parse().unwrap());
+            let limits = WebSocketConfig::default().max_message_size(Some(2));
+            let (mut socket, response) =
+                connect_websocket_with_tls(request, Some(limits), || tls.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(response.headers()["x-paseo-session-protocol"], "1");
+            socket
+                .send(Message::Binary(vec![0, 255, 1].into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                Message::Binary(vec![128, 0].into())
+            );
+            assert!(matches!(
+                socket.next().await.unwrap(),
+                Err(tungstenite::Error::Capacity(_))
+            ));
+
+            // Same trusted certificate and listener, but the IP is not in its SAN.
+            let result =
+                connect_websocket_with_tls(format!("wss://{endpoint}{path}"), None, || tls).await;
+            assert!(matches!(
+                result,
+                Err(tungstenite::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+            ));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, client) })
+            .await
+            .expect("loopback TLS WebSocket deadline");
     }
 
     #[tokio::test]
     async fn direct_wss_rejects_untrusted_certificate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let server = tokio_rustls::TlsAcceptor::from(Arc::new(untrusted_server("127.0.0.1")));
+        let (config, _) = tls_server("127.0.0.1");
+        let server = TlsAcceptor::from(Arc::new(config));
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             assert!(server.accept(stream).await.is_err());
@@ -136,7 +241,7 @@ mod tests {
     async fn tailnet_tls_keeps_original_sni_and_rejects_untrusted_certificate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let config = untrusted_server("daemon.example.invalid");
+        let (config, _) = tls_server("daemon.example.invalid");
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let hello = LazyConfigAcceptor::new(Acceptor::default(), stream)

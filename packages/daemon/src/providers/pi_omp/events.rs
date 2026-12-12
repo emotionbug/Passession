@@ -52,8 +52,8 @@ pub(super) fn omp_user_locator(message: &Value) -> Option<String> {
         }
     }
     Some(format!(
-        "{OMP_USER_PREFIX}{timestamp}:{:x}",
-        digest.finalize()
+        "{OMP_USER_PREFIX}{timestamp}:{}",
+        hex::encode(digest.finalize())
     ))
 }
 
@@ -1593,6 +1593,25 @@ mod tests {
             }}));
         }
         assert!(mapper.interrupt_omp_child("worker", "first").is_empty());
+        for stale in [
+            json!({"type":"subagent_lifecycle","payload":{
+                "id":"worker","parentToolCallId":"unrelated","status":"completed"}}),
+            json!({"type":"subagent_lifecycle","payload":{
+                "id":"worker","parentToolCallId":"first","status":"aborted"}}),
+            json!({"type":"subagent_progress","payload":{"progress":{
+                "id":"worker","parentToolCallId":"first","status":"failed"}}}),
+            json!({"type":"tool_execution_end","toolName":"task","toolCallId":"first",
+                "result":{"details":{"progress":[{"id":"worker","status":"pending"}]}}}),
+        ] {
+            assert!(
+                !mapper
+                    .map(&stale)
+                    .iter()
+                    .any(|event| event["type"] == "provider_subagent"),
+                "{stale}"
+            );
+        }
+        assert_eq!(mapper.omp_owner("worker"), Some("second"));
         let delivered = mapper.map(&json!({"type":"message_end","message":{
             "role":"custom","customType":"async-result","display":true,"content":"new answer",
             "details":{"jobs":[{"agentId":"worker","type":"task","status":"completed"}]}

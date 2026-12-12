@@ -41,10 +41,6 @@ features = ["crypto-rust"]
 [features]
 crypto-openssl = ["secret-service/crypto-openssl"]
 crypto-rust = ["secret-service/crypto-rust"]
-rt-async-io-crypto-openssl = ["secret-service/rt-async-io-crypto-openssl"]
-rt-async-io-crypto-rust = ["secret-service/rt-async-io-crypto-rust"]
-rt-tokio-crypto-openssl = ["secret-service/rt-tokio-crypto-openssl"]
-rt-tokio-crypto-rust = ["secret-service/rt-tokio-crypto-rust"]
 
 [lib]
 name = "zbus_secret_service_keyring_store"
@@ -62,10 +58,12 @@ path = "examples/example.rs"
 version = "1"
 
 [dependencies.secret-service]
-version = "5"
+version = "6"
+default-features = false
+features = ["rt-tokio"]
 
 [dependencies.zbus]
-version = "5"
+version = "6"
 default-features = false
 features = ["tokio"]
 
