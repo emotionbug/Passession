@@ -105,7 +105,7 @@ fn decode_svg(bytes: &[u8], scale: impl Fn(f32, f32) -> f32) -> Result<Decoded, 
     );
     let mut rgba = pixmap.take();
     // tiny-skia stores premultiplied alpha; textures take straight alpha.
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let a = pixel[3] as u32;
         if a > 0 && a < 255 {
             for channel in &mut pixel[..3] {

@@ -490,7 +490,7 @@ fn rasterize(tree: &usvg::Tree, width: u32, height: u32) -> Result<Vec<u8>, Fail
     resvg::render(tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
     let mut rgba = pixmap.take();
     // tiny-skia is premultiplied; the GUI image buffer and PNG encoder are not.
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha > 0 && alpha < 255 {
             for channel in &mut pixel[..3] {
@@ -910,7 +910,9 @@ A->>A: Outside";
         assert!(
             rendered
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel != &rendered.rgba[..4])
         );
         let dark = render(SEQUENCE, true).unwrap();

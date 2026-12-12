@@ -2416,11 +2416,10 @@ impl WaModal {
                     // A nested modal owns its own focus, even if its draw list is
                     // linked into this modal's navigation subtree.
                     NavItem::Child(child)
-                        if !stack.entries.iter().any(|entry| entry.draw_list == *child) =>
+                        if !stack.entries.iter().any(|entry| entry.draw_list == *child)
+                            && clear(cx, tree, *child, stack) =>
                     {
-                        if clear(cx, tree, *child, stack) {
-                            return true;
-                        }
+                        return true;
                     }
                     _ => {}
                 }

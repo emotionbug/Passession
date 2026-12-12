@@ -192,7 +192,7 @@ paseo script stop web
 
 > **信任你添加的每一个插件。** 原生插件程序、校验和声明的准备命令以 daemon 用户权限运行，没有沙箱，可以访问文件、进程、网络和凭据。依赖与未来更新也是信任决定的一部分。没有 JavaScript worker 或 Node 回退，原生客户端不执行插件 UI。全局 `--host` 将管理操作发给远程 daemon，目录路径必须在远程存在，不会上传本地文件。`plugin init` 在本地创建项目。
 
-0.13.1 检出提供 Rust 脚手架，不表示 SDK 已发布。使用 Rust 1.93+；所需原生 SDK 修订实际可从远端获取之前使用本地路径：
+0.13.1 检出提供 Rust 脚手架，不表示 SDK 已发布。使用 Rust 1.100+；所需原生 SDK 修订实际可从远端获取之前使用本地路径：
 
 ```sh
 paseo plugin init ./plugin --id my-plugin --sdk-path /absolute/path/to/paseo/packages/plugin

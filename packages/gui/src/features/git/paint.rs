@@ -56,7 +56,7 @@ pub struct DrawSegment {
     pub a: Vec2,
     #[live]
     pub b: Vec2,
-    #[live(1.5)]
+    #[live(1.5_f32)]
     pub width: f32,
 }
 

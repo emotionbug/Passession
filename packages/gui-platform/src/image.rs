@@ -113,16 +113,16 @@ fn bmff_image_mime(bytes: &[u8], len: usize, hint: Option<&str>) -> Option<&'sta
         return None;
     }
     let brands = bytes.get(header..size.min(bytes.len()))?;
-    let major = brands.get(..4)?;
+    let major = brands.first_chunk::<4>()?;
     // Skip the minor version between the major and compatible brands.
-    let compatible = brands.get(8..)?.chunks_exact(4);
-    let specific = |brand: &[u8]| match brand {
+    let (compatible, _) = brands.get(8..)?.as_chunks::<4>();
+    let specific = |brand: &[u8; 4]| match brand {
         b"avif" | b"avis" => Some("image/avif"),
         b"heic" | b"heix" | b"heim" | b"heis" => Some("image/heic"),
         b"hevc" | b"hevx" | b"hevm" | b"hevs" => Some("image/heic-sequence"),
         _ => None,
     };
-    if let Some(mime) = specific(major).or_else(|| compatible.clone().find_map(specific)) {
+    if let Some(mime) = specific(major).or_else(|| compatible.iter().find_map(specific)) {
         return Some(mime);
     }
     let generic = std::iter::once(major)
@@ -206,12 +206,16 @@ pub fn decode_png_rgba(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => buffer,
         png::ColorType::Rgb => buffer
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => buffer
-            .chunks_exact(2)
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[g, a]| [g, g, g, a])
             .collect(),
         png::ColorType::Grayscale => buffer.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => anyhow::bail!("Indexed PNG was not expanded."),

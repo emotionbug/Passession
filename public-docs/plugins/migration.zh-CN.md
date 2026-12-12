@@ -28,7 +28,7 @@ nav: 迁移
 
 ## 2. 构建原生可执行文件 {#2-build-a-native-executable}
 
-以 `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` 为起点，随后移植实际行为。项目包括 `Cargo.toml`、`src/main.rs`、`paseo-plugin.json` 和作者文档。使用 Rust 1.93+、edition 2024 和真实 `paseo-plugin` crate，不要依赖未发布注册表版本。
+以 `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` 为起点，随后移植实际行为。项目包括 `Cargo.toml`、`src/main.rs`、`paseo-plugin.json` 和作者文档。使用 Rust 1.100+、edition 2024 和真实 `paseo-plugin` crate，不要依赖未发布注册表版本。
 
 ```json
 {

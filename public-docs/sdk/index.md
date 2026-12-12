@@ -10,7 +10,7 @@ Paseo's native SDK drives a daemon from your Rust application. It preserves the 
 | `paseo-protocol` | Lossless wire messages, native validation, provider catalogs, routing, timeline helpers and encrypted transport codecs. |
 | `paseo-highlight` | Native syntax parsing, borrowed tokens, themes and incremental delivery of completed-document results. |
 
-Use the checkout path dependencies in [Quickstart](quickstart.md). Rust 1.93 and edition 2024 are the workspace baseline. No registry publication is implied. The external agent CLI and its authentication remain separate prerequisites on the daemon machine.
+Use the checkout path dependencies in [Quickstart](quickstart.md). Rust 1.100 and edition 2024 are the workspace baseline. No registry publication is implied. The external agent CLI and its authentication remain separate prerequisites on the daemon machine.
 
 ## Start a daemon
 

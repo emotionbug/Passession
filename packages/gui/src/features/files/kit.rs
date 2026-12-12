@@ -54,9 +54,9 @@ live_design! {
 pub struct DrawFilesImage {
     #[deref]
     draw_super: DrawQuad,
-    #[live(1.0)]
+    #[live(1.0_f32)]
     pub opacity: f32,
-    #[live(0.0)]
+    #[live(0.0_f32)]
     pub radius: f32,
 }
 

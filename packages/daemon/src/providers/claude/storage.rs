@@ -762,7 +762,7 @@ async fn list_importable_inner(
             denied[0]
         );
     }
-    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     candidates.truncate(scan_limit);
     let count = candidates.len();
     let mut unreadable = Vec::new();

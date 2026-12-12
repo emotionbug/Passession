@@ -640,13 +640,13 @@ impl Session {
         let client = text(&prompt, "clientMessageId")?;
         let mut active = self.prompt.lock().await;
         if let Some(mut previous) = active.take() {
-            if !previous.is_finished() {
-                if let Err(error) = self.interrupt_inner().await {
-                    previous.abort();
-                    let _ = previous.await;
-                    let _ = self.rpc.close().await;
-                    return Err(error);
-                }
+            if !previous.is_finished()
+                && let Err(error) = self.interrupt_inner().await
+            {
+                previous.abort();
+                let _ = previous.await;
+                let _ = self.rpc.close().await;
+                return Err(error);
             }
             if tokio::time::timeout(self.provider.options.cancellation_timeout, &mut previous)
                 .await
@@ -765,23 +765,21 @@ impl Session {
         let result = self.rpc.close().await;
         self.permissions.lock().unwrap().clear();
         self.commands.notify_waiters();
-        if let Some(mut prompt) = self.prompt.lock().await.take() {
-            if tokio::time::timeout(Duration::from_secs(1), &mut prompt)
+        if let Some(mut prompt) = self.prompt.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut prompt)
                 .await
                 .is_err()
-            {
-                prompt.abort();
-                let _ = prompt.await;
-            }
+        {
+            prompt.abort();
+            let _ = prompt.await;
         }
-        if let Some(mut pump) = self.pump.lock().await.take() {
-            if tokio::time::timeout(Duration::from_secs(1), &mut pump)
+        if let Some(mut pump) = self.pump.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut pump)
                 .await
                 .is_err()
-            {
-                pump.abort();
-                let _ = pump.await;
-            }
+        {
+            pump.abort();
+            let _ = pump.await;
         }
         result
     }

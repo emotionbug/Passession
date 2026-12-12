@@ -82,9 +82,9 @@ live_design!{
 #[derive(Live, LiveRegister)]
 #[repr(C)]
 pub struct DrawIcon {
-    #[live(1.0)] pub brightness: f32,
-    #[live(0.6)] pub curve: f32,
-    #[live(0.5)] pub linearize: f32,
+    #[live(1.0_f32)] pub brightness: f32,
+    #[live(0.6_f32)] pub curve: f32,
+    #[live(0.5_f32)] pub linearize: f32,
     
     #[live] pub svg_file: LiveDependency,
     #[live] pub svg_path: ArcStringMut,
@@ -97,8 +97,8 @@ pub struct DrawIcon {
     #[calc] pub rect_pos: Vec2,
     #[calc] pub rect_size: Vec2,
     #[calc] pub draw_clip: Vec4,
-    #[live(1.0)] pub depth_clip: f32,
-    #[live(1.0)] pub draw_depth: f32,
+    #[live(1.0_f32)] pub depth_clip: f32,
+    #[live(1.0_f32)] pub draw_depth: f32,
     
     #[live] pub color: Vec4,
     #[calc] pub icon_t1: Vec2,

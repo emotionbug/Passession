@@ -12,6 +12,12 @@ The root `Cargo.toml` applies it with
 `[patch.crates-io] makepad-platform = { path = "packages/gui-platform/vendor/makepad-platform" }`
 and excludes this directory from the workspace members.
 
+## Rust 1.100 compatibility
+
+On Linux `libc_sys::read` returns the pointer-sized signed `ssize_t`. Audio
+uses primitive limit constants. Browser builds omit native stdin and texture
+upload helpers, and the Wasm message view borrows its source explicitly.
+
 ## macOS native tools
 
 `build.rs` selects the Objective-C compiler and archiver through target-qualified

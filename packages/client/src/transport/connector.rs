@@ -565,9 +565,7 @@ async fn open(
         ))
     } else {
         Ok(Box::new(
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
-                .await?
-                .0,
+            super::connect_websocket(request, Some(config)).await?.0,
         ))
     }
 }

@@ -2,14 +2,14 @@
 
 [English](quickstart.md) · [SDK 概览](index.zh-CN.md)
 
-使用 Rust 1.93 或更新版本。在 Paseo 仓库旁建立应用，使用以下路径依赖；请根据实际位置调整路径。这些说明不假定 crate 或新版本已经发布。
+使用 Rust 1.100 或更新版本。在 Paseo 仓库旁建立应用，使用以下路径依赖；请根据实际位置调整路径。这些说明不假定 crate 或新版本已经发布。
 
 ```toml
 [package]
 name = "paseo-integration"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [dependencies]
 paseo-client = { path = "../paseo/packages/client" }

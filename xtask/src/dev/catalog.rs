@@ -384,7 +384,7 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
     }
     if has("--update") {
         let mut updated = source;
-        replacements.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+        replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
         for (range, text) in replacements {
             updated.replace_range(range, &text);
         }

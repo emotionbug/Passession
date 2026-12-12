@@ -1,9 +1,4 @@
-use {
-    crate::{
-        makepad_derive_live::*,
-        makepad_platform::*,
-    },
-};
+use crate::makepad_platform::*;
 
 live_design!{
     pub GeometryQuad2D = {{GeometryQuad2D}} {
@@ -54,10 +49,10 @@ impl GeometryFields for GeometryQuad2D {
 #[derive(Live, LiveRegister)]
 pub struct GeometryQuad2D {
     #[rust] pub geometry_ref: Option<GeometryRef>,
-    #[live(0.0)] pub x1: f32,
-    #[live(0.0)] pub y1: f32,
-    #[live(1.0)] pub x2: f32,
-    #[live(1.0)] pub y2: f32,
+    #[live(0.0_f32)] pub x1: f32,
+    #[live(0.0_f32)] pub y1: f32,
+    #[live(1.0_f32)] pub x2: f32,
+    #[live(1.0_f32)] pub y2: f32,
 }
 
 impl LiveHook for GeometryCube3D {
@@ -109,9 +104,9 @@ impl GeometryFields for GeometryCube3D {
 #[derive(Live, LiveRegister)]
 pub struct GeometryCube3D {
     #[rust] pub geometry_ref: Option<GeometryRef>,
-    #[live(1.0)] width: f32,
-    #[live(1.0)] height: f32,
-    #[live(1.0)] depth: f32,
+    #[live(1.0_f32)] width: f32,
+    #[live(1.0_f32)] height: f32,
+    #[live(1.0_f32)] depth: f32,
     #[live(1usize)] width_segments: usize,
     #[live(1usize)] height_segments: usize,
     #[live(1usize)] depth_segments: usize

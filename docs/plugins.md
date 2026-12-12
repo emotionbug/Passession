@@ -10,7 +10,7 @@ Paseo's daemon, built-in providers and usage integrations are Rust. Third-party 
 - External Rust client: [packages/client](../packages/client/Cargo.toml); shared protocol: [packages/protocol](../packages/protocol/Cargo.toml).
 - Runnable native example: [workspace-inspector](../plugin-examples/workspace-inspector/src/lib.rs), crate `paseo-workspace-inspector`.
 
-Source builds use Rust 1.93+, edition 2024, and `cargo xtask build-daemon`. There is no Node/npm compiler, worker asset or runtime fallback. External agent CLIs remain separate products with their own dependencies.
+Source builds use Rust 1.100+, edition 2024, and `cargo xtask build-daemon`. There is no Node/npm compiler, worker asset or runtime fallback. External agent CLIs remain separate products with their own dependencies.
 
 ## Native executable contract
 

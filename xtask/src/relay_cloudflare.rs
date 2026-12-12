@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::common::{root, sha256_file};
 
-const BINDGEN_VERSION: &str = "0.2.108";
+const BINDGEN_VERSION: &str = "0.2.130";
 const OUTPUT: &str = "artifacts/relay-cloudflare";
 const MODULES: [(&str, &str); 3] = [
     ("worker.mjs", "application/javascript+module"),
@@ -49,9 +49,11 @@ fn build() -> Result<()> {
     let version = Command::new("wasm-bindgen")
         .arg("--version")
         .output()
-        .context(
-            "install pinned tooling with cargo install wasm-bindgen-cli --version 0.2.108 --locked",
-        )?;
+        .with_context(|| {
+            format!(
+                "install pinned tooling with cargo install wasm-bindgen-cli --version {BINDGEN_VERSION} --locked"
+            )
+        })?;
     ensure!(
         version.status.success()
             && String::from_utf8_lossy(&version.stdout).trim()

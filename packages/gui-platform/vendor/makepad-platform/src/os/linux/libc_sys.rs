@@ -56,7 +56,7 @@ extern "C"{
         errorfds: *mut fd_set,
         timeout: *mut timeval,
     ) -> c_int;
-    pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> c_int;
+    pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> isize;
     pub fn gettid() -> c_int;
 }
 

@@ -32,7 +32,7 @@ pub struct DrawComposerImage {
     pub draw_super: DrawQuad,
     #[live]
     pub radius: f32,
-    #[live(1.0)]
+    #[live(1.0_f32)]
     pub opacity: f32,
     #[live(vec2(1.0, 1.0))]
     pub uv_scale: Vec2,

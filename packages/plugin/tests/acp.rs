@@ -214,12 +214,12 @@ impl AcpTransformer for Alias {
         Ok(catalog)
     }
     async fn configure(&self, change: &ConfigChange, context: AcpContext) -> Result<bool> {
-        if let ConfigChange::Setting { id, value } = change {
-            if id == "alias" {
-                context.config.set("model", value.clone()).await?;
-                assert_eq!(context.config.read().await?["model"], *value);
-                return Ok(true);
-            }
+        if let ConfigChange::Setting { id, value } = change
+            && id == "alias"
+        {
+            context.config.set("model", value.clone()).await?;
+            assert_eq!(context.config.read().await?["model"], *value);
+            return Ok(true);
         }
         Ok(false)
     }

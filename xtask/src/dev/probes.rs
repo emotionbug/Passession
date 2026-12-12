@@ -9,15 +9,13 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 fn options(args: &[String]) -> Result<BTreeMap<String, String>> {
-    ensure!(
-        args.len().is_multiple_of(2),
-        "Probe options require --name value pairs"
-    );
+    let (pairs, remainder) = args.as_chunks::<2>();
+    ensure!(remainder.is_empty(), "Probe options require --name value pairs");
     let mut options = BTreeMap::new();
-    for pair in args.chunks_exact(2) {
+    for [flag, value] in pairs {
         ensure!(
             matches!(
-                pair[0].as_str(),
+                flag.as_str(),
                 "--server-id"
                     | "--daemon-public-key-b64"
                     | "--relay-endpoint"
@@ -27,16 +25,12 @@ fn options(args: &[String]) -> Result<BTreeMap<String, String>> {
                     | "--count"
                     | "--warmup"
             ),
-            "Unknown probe option {}",
-            pair[0]
+            "Unknown probe option {flag}"
         );
-        ensure!(!pair[1].is_empty(), "Empty probe option {}", pair[0]);
+        ensure!(!value.is_empty(), "Empty probe option {flag}");
         ensure!(
-            options
-                .insert(pair[0][2..].to_owned(), pair[1].clone())
-                .is_none(),
-            "Duplicate probe option {}",
-            pair[0]
+            options.insert(flag[2..].to_owned(), value.clone()).is_none(),
+            "Duplicate probe option {flag}"
         );
     }
     Ok(options)
@@ -169,7 +163,7 @@ pub(super) async fn run(
                 url.query_pairs_mut().append_pair("serverId", &format!("latency_probe_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())).append_pair("role", "client").append_pair("clientId", &format!("probe_{index}"));
                 let started = Instant::now();
                 let (mut socket, _) = tokio::select! {
-                    result = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url.as_str())) => result.context("Raw WebSocket connect timed out")??,
+                    result = tokio::time::timeout(timeout, paseo_client::transport::connect_websocket(url.as_str(), None)) => result.context("Raw WebSocket connect timed out")??,
                     _ = cancel.cancelled() => anyhow::bail!("Probe cancelled"),
                 };
                 raw.push(started.elapsed().as_secs_f64() * 1000.0);

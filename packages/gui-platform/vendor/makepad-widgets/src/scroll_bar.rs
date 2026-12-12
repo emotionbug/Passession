@@ -236,7 +236,7 @@ pub struct DrawScrollBar {
     #[live] is_vertical: f32,
     #[live] norm_handle: f32,
     #[live] norm_scroll: f32,
-    #[live(1.0)] opacity: f32,
+    #[live(1.0_f32)] opacity: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

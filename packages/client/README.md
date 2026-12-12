@@ -2,14 +2,14 @@
 
 Native asynchronous Rust SDK for an existing Paseo daemon. It provides direct/local/relay/SSH connections, authentication, correlated JSON RPCs, agent/workspace operations, owned observations, reconnection, pagination, and bounded binary file/terminal transport.
 
-Use Rust 1.93 or newer and edition 2024. In an application beside a checkout:
+Use Rust 1.100 or newer and edition 2024. In an application beside a checkout:
 
 ```toml
 [package]
 name = "paseo-integration"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [dependencies]
 paseo-client = { path = "../paseo/packages/client" }

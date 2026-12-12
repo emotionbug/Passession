@@ -356,19 +356,24 @@ static PARSER_QUEUE: LazyLock<mpsc::SyncSender<ParseRequest>> = LazyLock::new(||
     send
 });
 
+/// Return the request for retry only when the queue is full.
 #[cfg(not(target_arch = "wasm32"))]
-fn submit_parse(request: ParseRequest) -> Result<(), mpsc::TrySendError<ParseRequest>> {
-    PARSER_QUEUE.try_send(request)
+fn submit_parse(request: ParseRequest) -> Option<ParseRequest> {
+    match PARSER_QUEUE.try_send(request) {
+        Ok(()) => None,
+        Err(mpsc::TrySendError::Full(request)) => Some(request),
+        Err(mpsc::TrySendError::Disconnected(_)) => panic!("Markdown parser pool disconnected"),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn submit_parse(request: ParseRequest) -> Result<(), mpsc::TrySendError<ParseRequest>> {
+fn submit_parse(request: ParseRequest) -> Option<ParseRequest> {
     thread_local! {
         static PENDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     let pending = PENDING.get();
     if pending >= PARSER_QUEUE_CAPACITY {
-        return Err(mpsc::TrySendError::Full(request));
+        return Some(request);
     }
     PENDING.set(pending + 1);
     crate::common::background::spawn("markdown-parse", move || {
@@ -376,7 +381,7 @@ fn submit_parse(request: ParseRequest) -> Result<(), mpsc::TrySendError<ParseReq
         parse_request(request);
     })
     .expect("queue Markdown parser");
-    Ok(())
+    None
 }
 
 /// Parsing settings shared by every revision until the worker's epoch changes.
@@ -591,19 +596,15 @@ impl MarkdownWorker {
                     chunks: capture.chunks,
                     bytes: capture.offset,
                 };
-                match submit_parse(request) {
-                    Ok(()) => self.active = Some(capture.demand),
-                    Err(mpsc::TrySendError::Full(request)) => {
-                        self.capture = Some(Capture {
-                            demand: capture.demand,
-                            offset: capture.offset,
-                            revision: request.revision,
-                            chunks: request.chunks,
-                        });
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        panic!("Markdown parser pool disconnected")
-                    }
+                if let Some(request) = submit_parse(request) {
+                    self.capture = Some(Capture {
+                        demand: capture.demand,
+                        offset: capture.offset,
+                        revision: request.revision,
+                        chunks: request.chunks,
+                    });
+                } else {
+                    self.active = Some(capture.demand);
                 }
             }
         }

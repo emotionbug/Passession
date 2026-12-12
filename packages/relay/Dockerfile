@@ -1,5 +1,5 @@
 # Build from repository root: docker build -f packages/relay/Dockerfile .
-FROM rust:1.93-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY packages ./packages

@@ -10,7 +10,7 @@ Paseo 原生 SDK 让 Rust 应用驱动 daemon，保留既有协议与资源 ID�
 | `paseo-protocol` | 无损协议消息、原生验证、Provider 目录、路由、时间线辅助函数和加密传输编解码。 |
 | `paseo-highlight` | 原生语法解析、借用 token、主题，以及完整文档结果的分批交付。 |
 
-按[快速开始](quickstart.zh-CN.md)配置仓库路径依赖。工作区基线为 Rust 1.93、edition 2024；这不表示已发布到 crate 仓库。外部 Agent CLI 及其认证仍需单独在 daemon 主机准备。
+按[快速开始](quickstart.zh-CN.md)配置仓库路径依赖。工作区基线为 Rust 1.100、edition 2024；这不表示已发布到 crate 仓库。外部 Agent CLI 及其认证仍需单独在 daemon 主机准备。
 
 ## 启动 daemon
 

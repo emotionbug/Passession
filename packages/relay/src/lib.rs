@@ -295,21 +295,18 @@ impl Relay {
             return;
         };
         if key.version == 2 && sender.control() {
-            if let Message::Text(text) = message {
-                if serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("type").and_then(|v| v.as_str()).map(|s| s == "ping"))
-                    == Some(true)
-                {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
-                    if let Some(frame) = self.buffer(Message::Text(
-                        json!({"type":"pong", "ts":ts}).to_string().into(),
-                    )) {
-                        sender.send(frame);
-                    }
+            if let Message::Text(text) = message
+                && serde_json::from_str::<serde_json::Value>(&text)
+                    .is_ok_and(|value| value["type"] == "ping")
+            {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                if let Some(frame) = self.buffer(Message::Text(
+                    json!({"type":"pong", "ts":ts}).to_string().into(),
+                )) {
+                    sender.send(frame);
                 }
             }
             return;

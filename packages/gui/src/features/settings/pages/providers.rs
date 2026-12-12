@@ -478,7 +478,7 @@ pub struct ProviderSheet {
     pub deleting: Option<String>,
     pub refreshing: bool,
     pub cache: Option<DiscoveredCache>,
-    pub(super) setup: Option<ProviderSetup>,
+    pub(super) setup: Option<Box<ProviderSetup>>,
 }
 
 pub fn open_provider_sheet(s: &mut Settings, host: &str, provider: &str) {

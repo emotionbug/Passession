@@ -993,7 +993,7 @@ impl Turtle {
     
     pub fn eval_width(&self, width: Size, margin: Margin, flow: Flow) -> f64 {
         return match width {
-            Size::Fit => std::f64::NAN,
+            Size::Fit => f64::NAN,
             Size::Fixed(v) => max_zero_keep_nan(v),
             Size::Fill => {
                 match flow {
@@ -1018,7 +1018,7 @@ impl Turtle {
     
     pub fn eval_height(&self, height: Size, margin: Margin, flow: Flow) -> f64 {
         return match height {
-            Size::Fit => std::f64::NAN,
+            Size::Fit => f64::NAN,
             Size::Fixed(v) => max_zero_keep_nan(v),
             Size::Fill => {
                 match flow {
@@ -1442,7 +1442,7 @@ impl Size {
     pub fn fixed_or_nan(&self) -> f64 {
         match self {
             Self::Fixed(v) => max_zero_keep_nan(*v),
-            _ => std::f64::NAN,
+            _ => f64::NAN,
         }
     }
 

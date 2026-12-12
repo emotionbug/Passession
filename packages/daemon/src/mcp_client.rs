@@ -333,7 +333,7 @@ impl McpConnection {
         let id = self
             .state
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 // JSON-RPC IDs must remain exactly representable to JS servers.
                 (id < 9_007_199_254_740_991).then_some(id + 1)
             })

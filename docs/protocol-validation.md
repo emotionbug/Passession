@@ -32,7 +32,7 @@ Maintained, checked-in schemas are:
 
 ## Example
 
-Use Rust 1.93 or newer and edition 2024. In an application beside the checkout:
+Use Rust 1.100 or newer and edition 2024. In an application beside the checkout:
 
 ```toml
 [dependencies]

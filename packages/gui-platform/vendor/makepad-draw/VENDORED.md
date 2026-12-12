@@ -8,6 +8,11 @@ omits a license file; LICENSE retains Makepad's upstream MIT license, identical
 to the existing makepad-platform vendor license. The manifest declares
 MIT OR Apache-2.0.
 
+## Rust 1.100 compatibility
+
+Geometry and shader Live defaults specify `f32` rather than relying on Rust's
+float fallback. The platform prelude already re-exports Live derives.
+
 ## Line breaking
 
 `src/text/layouter.rs` uses Unicode line-break opportunities (UAX #14) rather

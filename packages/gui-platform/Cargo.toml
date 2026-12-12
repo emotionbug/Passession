@@ -56,7 +56,7 @@ libc = "0.2"
 keyring-core = "1.0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libloading = "0.8"
+libloading = "0.9"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 # DH-encrypted sessions. Blocking calls run on zbus's private Tokio runtime;
 # call them off Tokio worker threads. The patched store disables async-io.
@@ -130,7 +130,7 @@ windows = { version = "0.61", features = [
 
 # Mobile: remote-only clients. No local daemon or updater code is linked.
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-rqrr = "0.10"
+rqrr = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

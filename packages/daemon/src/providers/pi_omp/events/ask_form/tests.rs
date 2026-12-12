@@ -797,7 +797,8 @@ fn record_shows_what_was_asked_with_or_without_an_answer() {
 fn installed_omp_accepts_paseo_answers() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
-    let cases: [(&str, fn(&Value) -> Value, Value); 3] = [
+    type FormCase = (&'static str, fn(&Value) -> Value, Value);
+    let cases: [FormCase; 3] = [
         (CLEANUP, cleanup_selection, json!([
             {"name":"wine","question":"Passession Wine 범위","answer":"빌드 결과 target만"},
             {"name":"items","question":"추가 정리 항목","answer":"최신 롤백 백업"}

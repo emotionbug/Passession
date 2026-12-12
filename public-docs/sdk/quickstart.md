@@ -2,14 +2,14 @@
 
 [中文](quickstart.zh-CN.md) · [SDK overview](index.md)
 
-Use Rust 1.93 or newer. Create an application beside your Paseo checkout and use these path dependencies; adjust paths to your checkout. These instructions do not assume a published crate or release.
+Use Rust 1.100 or newer. Create an application beside your Paseo checkout and use these path dependencies; adjust paths to your checkout. These instructions do not assume a published crate or release.
 
 ```toml
 [package]
 name = "paseo-integration"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [dependencies]
 paseo-client = { path = "../paseo/packages/client" }

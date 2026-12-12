@@ -47,7 +47,7 @@ pub struct DrawLayerScrim {
 pub struct DrawLayerTexture {
     #[deref]
     draw_super: DrawQuad,
-    #[live(1.0)]
+    #[live(1.0_f32)]
     opacity: f32,
 }
 

@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # rust-cache prunes and restores target/; Go's read-only module tree there
       # broke both restores. setup-go caches these paths and xtask builds with them.
       - name: Keep Go caches outside the Cargo target directory

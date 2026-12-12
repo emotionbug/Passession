@@ -9,6 +9,11 @@ to the existing makepad-platform vendor license. The manifest declares
 MIT OR Apache-2.0. Upstream fonts and icons remain unchanged; keep their existing
 packaging notice coverage when staging resources from this path dependency.
 
+## Rust 1.100 compatibility
+
+Scrollbar opacity and toggle-panel sizes use explicit `f32` Live defaults;
+unsuffixed values can otherwise select `f64` during macro expansion.
+
 ## Window input ownership
 
 `src/window.rs` applies the platform's native window-input scope before dispatching

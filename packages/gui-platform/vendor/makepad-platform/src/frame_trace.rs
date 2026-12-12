@@ -128,6 +128,7 @@ impl FrameTrace {
         sample.render_time += elapsed;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn texture_upload(&self, width: usize, height: usize, bytes_per_pixel: usize) {
         let mut sample = self.sample.lock().unwrap();
         sample.texture_uploads += 1;

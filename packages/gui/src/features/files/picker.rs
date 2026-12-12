@@ -1375,11 +1375,9 @@ impl PickerView {
                 *changed = true;
                 return self.handle_key(cx, ke, state);
             }
-            Hit::KeyFocusLost(_) => {
-                if self.field.focused {
-                    self.field.handle_hit(cx, kit, hit);
-                    *changed = true;
-                }
+            Hit::KeyFocusLost(_) if self.field.focused => {
+                self.field.handle_hit(cx, kit, hit);
+                *changed = true;
             }
             _ => {}
         }

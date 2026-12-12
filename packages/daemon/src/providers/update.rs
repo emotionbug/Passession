@@ -522,7 +522,7 @@ fn authorized(context: &RequestContext) -> bool {
 }
 
 fn decode(message: &Value) -> Result<Operation, RpcError> {
-    if !message.as_object().is_some_and(|fields| fields.len() == 4)
+    if message.as_object().is_none_or(|fields| fields.len() != 4)
         || message["type"] != "provider_update_request"
         || !message["requestId"].is_string()
         || !message["provider"].is_string()

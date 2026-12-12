@@ -743,7 +743,7 @@ pub async fn discover(
             ranked.push((file, mtime));
         }
     }
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let limit = options["limit"].as_u64().unwrap_or(20) as usize;
     let scan = options["scanLimit"]
         .as_u64()

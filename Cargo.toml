@@ -23,7 +23,7 @@ resolver = "3"
 [workspace.package]
 version = "0.13.66"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 license = "Apache-2.0"
 
 [profile.release]
@@ -41,6 +41,14 @@ codegen-units = 4
 codegen-units = 4
 
 [profile.dev]
+debug = 1
+
+# Keep line information for workspace code, not the entire dependency graph.
+[profile.dev.package."*"]
+debug = 0
+
+# Ghostty's build script uses Cargo's DEBUG to select Zig's ReleaseSafe.
+[profile.dev.package.libghostty-vt-sys]
 debug = 1
 
 # xtask runs in the dev profile but hashes (SHA-256) and compresses (ZIP,

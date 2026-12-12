@@ -561,12 +561,14 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
                     _=heartbeat.tick()=>{
                         if deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline){force_worker(&mut child,&worker).await?;}
                         if last_refresh.elapsed()>=Duration::from_secs(30){if let Err(error)=lock.refresh(){tracing::error!(%error,"Supervisor PID lock ownership lost");stop.cancel();}last_refresh=tokio::time::Instant::now();}
-                        if !stopping&&control_open{
-                            if !matches!(tokio::time::timeout(Duration::from_secs(1),input.write_all(heartbeat_bytes.as_bytes())).await,Ok(Ok(()))){
-                                tracing::warn!("Worker control channel unavailable");
-                                control_open=false;
-                                deadline.get_or_insert(tokio::time::Instant::now()+Duration::from_secs(10));
-                            }
+                        let send_heartbeat = !stopping && control_open;
+                        if send_heartbeat && !matches!(
+                            tokio::time::timeout(Duration::from_secs(1), input.write_all(heartbeat_bytes.as_bytes())).await,
+                            Ok(Ok(()))
+                        ) {
+                            tracing::warn!("Worker control channel unavailable");
+                            control_open = false;
+                            deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(10));
                         }
                     }
                 }

@@ -13,11 +13,11 @@
   },
   "tailscale": {
     "repository": "https://github.com/tailscale/tailscale",
-    "version": "v1.104.1",
-    "tsnetSourceSha256": "33cbbdde2afc71fd1ae92dcad811604d81d56b2b23906ce8c1dc06f2bc0bbaf7",
+    "version": "v1.104.7",
+    "tsnetSourceSha256": "fab4502ea304712c00fe9055b17bfac17765fe216bff41116569c0152cef6dae",
     "license": "tsnet/LICENSE"
   },
-  "toolchain": "go1.27.4",
+  "toolchain": "go1.27.5",
   "changes": [
     "Portable C bridge replaces Unix-only file-descriptor transport; original upstream sources retained as reference.",
     "Encrypted AES-256-GCM StateStore; per-process native handle registry and cancellable bounded LocalAPI.",

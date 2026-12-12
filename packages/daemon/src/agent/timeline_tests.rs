@@ -989,7 +989,8 @@ fn perf_saved_projection_count() {
 fn saved_after_uses_first_qualifying_range_and_preserves_display_order() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("timeline.sqlite3");
-    let inputs: &[(i64, i64, i64, &[(i64, i64)])] = &[
+    type InputRow = (i64, i64, i64, &'static [(i64, i64)]);
+    let inputs: &[InputRow] = &[
         (12, 4, 12, &[(12, 12), (4, 8)]),
         (11, 9, 11, &[(9, 11)]),
         (8, 7, 8, &[(7, 8)]),

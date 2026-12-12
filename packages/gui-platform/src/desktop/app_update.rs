@@ -343,7 +343,9 @@ fn merge_helper(operation: &mut Value, helper: &Value) -> Result<(), PlatformErr
         || helper["operationId"] != operation["operationId"]
         || helper["restartGroup"] != operation["restartGroup"]
         || helper["expectedComponents"] != operation["targetComponents"]
-        || !operation["targetComponents"].as_object().is_some_and(|set| !set.is_empty())
+        || operation["targetComponents"]
+            .as_object()
+            .is_none_or(|set| set.is_empty())
     {
         return Err(error(
             "Helper journal identity differs from admitted APP operation.",

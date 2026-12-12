@@ -46,12 +46,13 @@ pub fn run(args: &[String]) -> Result<()> {
         "{}",
         usage()
     );
-    ensure!(flags.len().is_multiple_of(2), "{}", usage());
+    let (pairs, remainder) = flags.as_chunks::<2>();
+    ensure!(remainder.is_empty(), "{}", usage());
     let mut options = BTreeMap::new();
-    for pair in flags.chunks_exact(2) {
+    for [flag, value] in pairs {
         ensure!(
-            matches!(pair[0].as_str(), "--root" | "--github-env")
-                && options.insert(pair[0].as_str(), pair[1].as_str()).is_none(),
+            matches!(flag.as_str(), "--root" | "--github-env")
+                && options.insert(flag.as_str(), value.as_str()).is_none(),
             "{}",
             usage()
         );

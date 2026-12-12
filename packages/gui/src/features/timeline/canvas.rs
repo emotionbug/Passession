@@ -89,7 +89,7 @@ pub struct DrawChatSpinner {
     draw_super: DrawQuad,
     #[live]
     pub color: Vec4,
-    #[live(2.0)]
+    #[live(2.0_f32)]
     pub thickness: f32,
     #[live]
     pub phase: f32,

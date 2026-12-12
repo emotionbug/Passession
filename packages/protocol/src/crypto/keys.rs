@@ -1,7 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crypto_secretbox::{AeadInPlace, Kdf, KeyInit, XSalsa20Poly1305};
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use rand::{TryRngCore, rngs::OsRng};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,9 +16,7 @@ pub struct KeyPair {
 impl KeyPair {
     pub fn generate() -> Result<Self, CryptoError> {
         let mut secret = Zeroizing::new([0; 32]);
-        OsRng
-            .try_fill_bytes(secret.as_mut())
-            .map_err(|_| CryptoError::RandomUnavailable)?;
+        getrandom::fill(secret.as_mut()).map_err(|_| CryptoError::RandomUnavailable)?;
         Ok(Self::from_secret_bytes(secret))
     }
 
@@ -169,9 +166,7 @@ impl LegacyCipher {
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut nonce = [0; 24];
-        OsRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| CryptoError::RandomUnavailable)?;
+        getrandom::fill(&mut nonce).map_err(|_| CryptoError::RandomUnavailable)?;
         self.encrypt_with_nonce(plaintext, nonce)
     }
 

@@ -1,10 +1,4 @@
-pub use {
-    crate::{
-        makepad_derive_live::*,
-        makepad_platform::*,
-        //live_traits::*,
-    }
-};
+pub use crate::makepad_platform::*;
 
 live_design!{
     link shaders;

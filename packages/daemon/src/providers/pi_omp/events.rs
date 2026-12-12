@@ -701,7 +701,8 @@ impl Mapper {
                 // before dispatch. Neither case has a subsequent agent_end.
                 let local = frame["agentInvoked"] == false;
                 let status = string(&frame["status"]);
-                if !local && !(self.family == "omp" && matches!(status, "error" | "aborted")) {
+                let ends_turn = local || (self.family == "omp" && matches!(status, "error" | "aborted"));
+                if !ends_turn {
                     return out;
                 }
                 if local && let Some((text, client)) = self.clients.pop_front() {

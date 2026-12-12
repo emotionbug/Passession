@@ -1266,7 +1266,7 @@ mod tests {
 
     #[tokio::test]
     async fn top_matches_equal_full_sort_across_fixture_queries_and_limits() {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
 
         let temp = fixture();
         let mut rng = StdRng::seed_from_u64(1);

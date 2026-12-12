@@ -8,7 +8,13 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
+};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    tungstenite::{
+        self, client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig,
+    },
 };
 
 pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -17,15 +23,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("supported TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("AWS-LC supports the default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 });
+
+/// Connect a direct WebSocket without relying on rustls to infer a process-wide
+/// provider from Cargo features. The HTTP stack can also enable ring.
+pub async fn connect_websocket(
+    request: impl IntoClientRequest,
+    config: Option<WebSocketConfig>,
+) -> tungstenite::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
+    let request = request.into_client_request()?;
+    let connector = if request.uri().scheme_str() == Some("wss") {
+        Connector::Rustls(TLS_CONFIG.clone())
+    } else {
+        Connector::Plain
+    };
+    connect_async_tls_with_config(request, config, false, Some(connector)).await
+}
 
 pub(super) async fn connect(url: &url::Url, proxy: Option<&Proxy>) -> Result<Box<dyn Stream>> {
     let host = url
@@ -83,23 +102,41 @@ mod tests {
         rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer, server::Acceptor},
     };
 
+    fn untrusted_server(name: &str) -> ServerConfig {
+        let certified = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_wss_rejects_untrusted_certificate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = tokio_rustls::TlsAcceptor::from(Arc::new(untrusted_server("127.0.0.1")));
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(server.accept(stream).await.is_err());
+        });
+        let result = connect_websocket(format!("wss://{endpoint}/ws"), None).await;
+        assert!(matches!(
+            result,
+            Err(tungstenite::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        peer.await.unwrap();
+    }
+
     #[tokio::test]
     async fn tailnet_tls_keeps_original_sni_and_rejects_untrusted_certificate() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["daemon.example.invalid".into()]).unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certified.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
+        let config = untrusted_server("daemon.example.invalid");
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let hello = LazyConfigAcceptor::new(Acceptor::default(), stream)

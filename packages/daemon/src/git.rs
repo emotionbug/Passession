@@ -265,7 +265,7 @@ impl GitService {
         if let Some(entry) = self.cached_entry(cwd).await {
             let _ = entry
                 .legacy_shortstat
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         }
     }
 

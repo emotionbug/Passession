@@ -316,7 +316,7 @@ async fn usage_discovery_fetch_and_daemon_handshake_reconnect_cross_real_ipc() {
 async fn retained_settings_handles_do_not_keep_worker_output_alive_after_shutdown() {
     let mut plugin = Plugin::new();
     let settings = plugin
-        .settings(SettingsDefinition::new("retained", 1, |input| Ok(input)))
+        .settings(SettingsDefinition::new("retained", 1, Ok))
         .unwrap();
     let mut host = Host::start(plugin).await;
     assert_eq!(

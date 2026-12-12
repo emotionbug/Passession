@@ -93,11 +93,11 @@ pub struct DrawBox {
     pub color: Vec4,
     #[live]
     pub border_color: Vec4,
-    #[live(0.0)]
+    #[live(0.0_f32)]
     pub border_width: f32,
-    #[live(0.0)]
+    #[live(0.0_f32)]
     pub radius: f32,
-    #[live(1.0)]
+    #[live(1.0_f32)]
     pub opacity: f32,
 }
 
@@ -134,11 +134,11 @@ pub struct DrawRing {
     pub draw_super: DrawQuad,
     #[live]
     pub color: Vec4,
-    #[live(1.5)]
+    #[live(1.5_f32)]
     pub stroke: f32,
-    #[live(1.0)]
+    #[live(1.0_f32)]
     pub progress: f32,
-    #[live(0.0)]
+    #[live(0.0_f32)]
     pub rotation: f32,
 }
 

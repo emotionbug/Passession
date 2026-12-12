@@ -15,7 +15,7 @@ pub mod windows;
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 pub use runtime::{CreateTerminal, Terminal, TerminalEvent};
 use serde_json::{Value, json};
 use std::{

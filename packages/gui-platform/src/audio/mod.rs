@@ -35,8 +35,11 @@ pub fn parse_pcm_sample_rate(mime_type: &str) -> Option<u32> {
 /// little-endian PCM16 between sample rates.
 pub fn resample_pcm16(pcm: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
     let samples: Vec<i16> = pcm
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
     resample_i16(&samples, from_rate, to_rate)
         .into_iter()
@@ -110,8 +113,10 @@ pub(crate) fn decode_source(bytes: &[u8], mime_type: &str) -> anyhow::Result<Dec
     );
     let rate = parse_pcm_sample_rate(&lower).unwrap_or(24_000);
     let mono: Vec<f32> = bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
         .collect();
     anyhow::ensure!(!mono.is_empty(), "The audio source is empty.");
     Ok(DecodedAudio {

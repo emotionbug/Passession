@@ -26,7 +26,6 @@ use bytes::Bytes;
 use context::SourceProvenance;
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::crypto::KeyPair;
-use rand::{RngCore, TryRngCore};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -291,7 +290,7 @@ impl TransportService {
             Some(preserved) => preserved,
             None => {
                 let mut random = [0u8; 32];
-                rand::rngs::OsRng.unwrap_err().fill_bytes(&mut random);
+                getrandom::fill(&mut random).expect("OS randomness unavailable");
                 URL_SAFE_NO_PAD.encode(random)
             }
         };

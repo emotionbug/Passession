@@ -2,7 +2,7 @@
 
 # Every build runs for TARGETPLATFORM (native runner or QEMU); the build and
 # runtime architecture must match. Neither stage needs Node or npm.
-ARG RUST_IMAGE=rust:1.93.1-bookworm
+ARG RUST_IMAGE=rust:1.100.1-bookworm
 FROM ${RUST_IMAGE} AS native-build
 
 RUN set -eux; \

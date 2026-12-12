@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Test native relay
         run: cargo test --locked -p paseo-relay
@@ -63,12 +63,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install pinned native Wasm binding generator
-        run: cargo install wasm-bindgen-cli --version 0.2.108 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - name: Build Rust edge proxy
         run: cargo xtask relay-cloudflare build
       - name: Upload existing Worker without changing routes

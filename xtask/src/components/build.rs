@@ -242,26 +242,23 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut target_name = None;
     let mut step = Stage::Both;
     let mut handoff = None;
-    let mut options = args.chunks_exact(2);
-    for pair in &mut options {
-        match pair[0].as_str() {
-            "--plan" if path.is_none() => path = Some(pair[1].as_str()),
-            "--target" if target_name.is_none() => target_name = Some(pair[1].as_str()),
+    let (pairs, remainder) = args.as_chunks::<2>();
+    for [flag, value] in pairs {
+        match flag.as_str() {
+            "--plan" if path.is_none() => path = Some(value.as_str()),
+            "--target" if target_name.is_none() => target_name = Some(value.as_str()),
             "--stage" if step == Stage::Both => {
-                step = match pair[1].as_str() {
+                step = match value.as_str() {
                     "compile" => Stage::Compile,
                     "finalize" => Stage::Finalize,
                     _ => bail!("Expected --stage compile|finalize"),
                 }
             }
-            "--handoff" if handoff.is_none() => handoff = Some(absolute(&pair[1])?),
-            _ => bail!("Unknown or repeated component build option {}", pair[0]),
+            "--handoff" if handoff.is_none() => handoff = Some(absolute(value)?),
+            _ => bail!("Unknown or repeated component build option {flag}"),
         }
     }
-    ensure!(
-        options.remainder().is_empty(),
-        "Component build options need values"
-    );
+    ensure!(remainder.is_empty(), "Component build options need values");
     let path = path.context("Expected --plan PATH")?;
     let target_name = target_name.context("Expected --target ID")?;
     let build_target = BuildTarget::parse(target_name)?;

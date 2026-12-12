@@ -22,7 +22,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::sync::CancellationToken;
@@ -165,7 +165,7 @@ fn socket_config() -> WebSocketConfig {
 async fn connect(url: &url::Url, deadline: Duration) -> Result<Socket> {
     Ok(tokio::time::timeout(
         deadline,
-        connect_async_with_config(url.as_str(), Some(socket_config()), false),
+        paseo_client::transport::connect_websocket(url.as_str(), Some(socket_config())),
     )
     .await??
     .0)

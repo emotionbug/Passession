@@ -121,7 +121,7 @@ impl Tray for Notifier {
 
 pub(super) async fn run(home: &Path, title: String, cancel: CancellationToken) -> Result<()> {
     let (width, height, mut data) = icon()?;
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1); // StatusNotifierItem uses network-order ARGB32.
     }
     let (actions, mut requests) = mpsc::unbounded_channel();

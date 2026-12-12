@@ -12,7 +12,7 @@ Paseo 插件是在 daemon 主机上运行的**独立原生可执行文件**。Ru
 
 ## 准备 daemon 主机 {#prepare-the-daemon-host}
 
-构建源码插件需要 Rust 1.93 或更新版本（edition 2024）；Git 来源还需要 Git。预编译插件需要匹配操作系统、架构和运行库，仅运行时不需要 Rust 编译器。仓库 daemon 使用 `cargo xtask build-daemon` 构建。请使用隔离的开发 daemon，不要拿现有生产安装做实验。
+构建源码插件需要 Rust 1.100 或更新版本（edition 2024）；Git 来源还需要 Git。预编译插件需要匹配操作系统、架构和运行库，仅运行时不需要 Rust 编译器。仓库 daemon 使用 `cargo xtask build-daemon` 构建。请使用隔离的开发 daemon，不要拿现有生产安装做实验。
 
 插件及其准备命令都是**受信任、无沙箱的代码**，拥有 daemon 用户的文件、进程、网络和凭据权限。校验也会运行可执行文件；安装前应审查源码、依赖、产物和更新。
 

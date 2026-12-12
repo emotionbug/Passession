@@ -23,7 +23,7 @@ use projection::{
     session_id, subagent, timeline,
 };
 pub(super) use prompt::{prompt_parts, prompt_text};
-use rand::RngCore;
+use rand::Rng;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{

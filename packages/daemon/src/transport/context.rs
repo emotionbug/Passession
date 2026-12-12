@@ -482,7 +482,7 @@ impl RequestContext {
         let reserved =
             self.source
                 .queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                     current
                         .checked_add(bytes)
                         .filter(|n| *n <= MAX_BUFFERED_BYTES)

@@ -292,7 +292,7 @@ fn get_setup(s: &mut Settings, sheet: u64, flow: u64) -> Option<&mut ProviderSet
     let Some(SheetKind::Provider(provider)) = s.sheet_mut(sheet) else {
         return None;
     };
-    provider.setup.as_mut().filter(|p| p.flow == flow)
+    provider.setup.as_deref_mut().filter(|p| p.flow == flow)
 }
 
 pub(super) fn start(s: &mut Settings, env: &mut Env, sheet: u64) {
@@ -322,13 +322,13 @@ pub(super) fn start(s: &mut Settings, env: &mut Env, sheet: u64) {
     let Some(SheetKind::Provider(p)) = s.sheet_mut(sheet) else {
         return;
     };
-    p.setup = Some(ProviderSetup {
+    p.setup = Some(Box::new(ProviderSetup {
         flow,
         target: target.clone(),
         setup_id: None,
         phase: Phase::Waiting,
         qr: None,
-    });
+    }));
     reset_step_view(s, env, sheet);
     request(s, env, sheet, flow, target, json!({"operation": "start"}));
 }

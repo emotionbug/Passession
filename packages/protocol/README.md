@@ -1,6 +1,6 @@
 # paseo-protocol
 
-Native Rust wire contracts, JSON validation, provider metadata, routing/timeline helpers, binary codecs and transport crypto shared by Paseo components. Rust 1.93, edition 2024. Use the source checkout; this README does not assert that the crate has been published.
+Native Rust wire contracts, JSON validation, provider metadata, routing/timeline helpers, binary codecs and transport crypto shared by Paseo components. Rust 1.100, edition 2024. Use the source checkout; this README does not assert that the crate has been published.
 
 ```toml
 [dependencies]

@@ -2,7 +2,6 @@ use super::storage;
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use paseo_protocol::crypto::KeyPair;
-use rand::{RngCore, TryRngCore};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -23,7 +22,7 @@ pub(crate) async fn ensure_server_id(home: &Path, override_id: Option<&str>) -> 
         id
     } else {
         let mut bytes = [0u8; 9];
-        rand::rngs::OsRng.unwrap_err().fill_bytes(&mut bytes);
+        getrandom::fill(&mut bytes).expect("OS randomness unavailable");
         let id = format!("srv_{}", URL_SAFE_NO_PAD.encode(bytes));
         storage::write_private(&server_path, format!("{id}\n").as_bytes()).await?;
         id

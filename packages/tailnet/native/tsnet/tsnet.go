@@ -227,6 +227,10 @@ type Server struct {
 	// local integration fixtures may supply their own isolated test auth key.
 	AuthKey string
 
+	// SSHAuthCallback optionally restricts sessions on ListenSSH listeners
+	// beyond the tailnet ACL's TCP rules.
+	SSHAuthCallback ipnlocal.SSHAuthCallback
+
 	// ControlURL optionally specifies the coordination server URL.
 	// If empty, the Tailscale default is used.
 	ControlURL string
@@ -1086,7 +1090,7 @@ func (s *Server) ListenSSH(addr string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	sshLn, err := s.lb.ListenSSH(rawLn, s.logf)
+	sshLn, err := s.lb.ListenSSH(rawLn, s.SSHAuthCallback, s.logf)
 	if err != nil {
 		rawLn.Close()
 		return nil, err

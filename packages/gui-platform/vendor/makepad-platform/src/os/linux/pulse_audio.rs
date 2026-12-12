@@ -74,11 +74,11 @@ impl PulseInputStream {
         pa_stream_set_read_callback(stream, Some(Self::recording_stream_read_callback), input_ptr as *mut _);
         
         let buffer_attr = pa_buffer_attr {
-            maxlength: std::u32::MAX,
+            maxlength: u32::MAX,
             tlength: (8 * pulse.buffer_frames) as u32,
             prebuf: 0,
-            minreq: std::u32::MAX,
-            fragsize: std::u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
         };
         let flags = PA_STREAM_ADJUST_LATENCY;
         
@@ -207,11 +207,11 @@ impl PulseOutputStream {
         pa_stream_set_state_callback(stream, Some(Self::playback_stream_state_callback), output_ptr as *mut _);
         
         let buffer_attr = pa_buffer_attr {
-            maxlength: std::u32::MAX,
+            maxlength: u32::MAX,
             tlength: (8 * pulse.buffer_frames) as u32,
             prebuf: 0,
-            minreq: std::u32::MAX,
-            fragsize: std::u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
         };
         let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED;
         

@@ -430,6 +430,20 @@ async fn resolved_provider_session_directory_participates_in_bootstrap() -> Resu
     Ok(())
 }
 
+/// Hold the scan lock on a blocking thread until the test drops the sender.
+async fn pause_scanner(home: &Path) -> tokio::sync::oneshot::Sender<()> {
+    let home = Home::of(home);
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _scanner = home.index.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = wait.blocking_recv();
+    });
+    paused.await.unwrap();
+    resume
+}
+
 #[tokio::test]
 async fn launches_and_recorded_calls_never_wait_for_a_scan() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -441,9 +455,7 @@ async fn launches_and_recorded_calls_never_wait_for_a_scan() -> Result<()> {
     )?;
     let mut catalog = Catalog::default();
     catalog.insert("unseen", None);
-    // A long scan holds the scanner.
-    let scanning = Home::of(home.path());
-    let scanner = scanning.index.lock().unwrap();
+    let resume = pause_scanner(home.path()).await;
     let launch = tokio::time::timeout(
         Duration::from_secs(5),
         History::load(home.path(), vec![sessions.clone()]),
@@ -454,7 +466,7 @@ async fn launches_and_recorded_calls_never_wait_for_a_scan() -> Result<()> {
     assert!(catalog.essential("unseen", &launch));
     let identity = json!(["native", "called"]).to_string();
     tokio::time::timeout(Duration::from_secs(5), launch.record(&identity)).await??;
-    drop(scanner);
+    drop(resume);
     let settled = History::settled(home.path(), vec![sessions]).await;
     assert!(settled.complete);
     assert!(settled.names.contains("seen"));
@@ -477,8 +489,7 @@ async fn a_restarted_daemon_launches_from_the_stored_history() -> Result<()> {
     before.record(&identity).await?;
     // The next daemon process starts without this one's homes.
     HOMES.lock().unwrap().remove(&before.home.path);
-    let restarted = Home::of(home.path());
-    let scanner = restarted.index.lock().unwrap();
+    let resume = pause_scanner(home.path()).await;
     session(
         &sessions.join("later.jsonl"),
         json!([{ "type":"toolCall","id":"b","name":"later","arguments":{} }]),
@@ -488,7 +499,7 @@ async fn a_restarted_daemon_launches_from_the_stored_history() -> Result<()> {
     assert!(launch.names.contains("seen"));
     assert!(!launch.names.contains("later"));
     assert!(launch.identities.contains(&identity));
-    drop(scanner);
+    drop(resume);
     let settled = History::settled(home.path(), vec![sessions]).await;
     assert!(settled.names.contains("later"));
     Ok(())

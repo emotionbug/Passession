@@ -392,7 +392,7 @@ pub fn search<'a>(
         group
             .models
             .iter()
-            .map(|model| Pick::ready(group.provider, *model))
+            .map(|model| Pick::ready(group.provider, model))
     });
     let candidates = sections
         .favorites

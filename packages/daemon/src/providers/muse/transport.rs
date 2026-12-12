@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::Result;
-use rand::RngCore;
+use rand::Rng;
 use serde::{
     Deserialize, Deserializer,
     ser::{SerializeMap, Serializer},

@@ -11,18 +11,18 @@ this crate and excludes the vendor directory. The archive's Cargo.lock,
 ## Shared nix and winreg
 
 Upstream pins `nix` 0.28 and, on Windows, `winreg` 0.10. The daemon already
-builds `nix` 0.31, and `embed-resource` builds `winreg` 0.56 for the Windows
+builds `nix` 0.32, and `embed-resource` builds `winreg` 0.56 for the Windows
 client resources, so the published crate compiled a second copy of each. The
-normalized `Cargo.toml` now requires `nix` 0.31 (same `term` and `fs` features)
+normalized `Cargo.toml` now requires `nix` 0.32 (same `term` and `fs` features)
 and `winreg` 0.56; `Cargo.toml.orig` keeps the upstream declarations.
 
 No source changes were needed. The crate calls `nix::unistd::access` and
-`nix::sys::termios::tcgetattr`, whose signatures are unchanged in 0.31.
+`nix::sys::termios::tcgetattr`, whose signatures are unchanged in 0.32.
 `winreg` 0.56 keeps `RegKey::predef`, `open_subkey`, `enum_values`, the public
 `RegValue::{bytes, vtype}` fields (`bytes` is now a `Cow<[u8]>` read through
 the same deref) and the `OsString` decoding that trims trailing NULs, so the
 Windows registry environment merge behaves as before. `MasterPty::get_termios`
-returns the `nix` 0.31 `Termios` type.
+returns the `nix` 0.32 `Termios` type.
 
 To update, replace the crate with the newer published archive and drop these
 version edits once upstream requires `nix` and `winreg` versions the workspace

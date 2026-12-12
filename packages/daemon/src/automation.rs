@@ -10,7 +10,7 @@ use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use cron::Cadence;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

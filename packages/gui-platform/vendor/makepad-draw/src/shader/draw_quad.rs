@@ -74,8 +74,8 @@ pub struct DrawQuad {
     #[calc] pub rect_pos: Vec2,
     #[calc] pub rect_size: Vec2,
     #[calc] pub draw_clip: Vec4,
-    #[live(1.0)] pub depth_clip: f32,
-    #[live(1.0)] pub draw_depth: f32,
+    #[live(1.0_f32)] pub depth_clip: f32,
+    #[live(1.0_f32)] pub draw_depth: f32,
 }
 
 impl LiveHook for DrawQuad{

@@ -1052,30 +1052,31 @@ fn render_image(
     image: &Value,
     materialize: &mut dyn FnMut(&str, Option<&str>) -> Option<String>,
 ) -> Option<Value> {
+    fn is_inline_image(source: &str) -> bool {
+        const PREFIX: &[u8] = b"data:image/";
+        source
+            .as_bytes()
+            .get(..PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    }
     let source = nonempty(image, &["path", "url"])
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let data = nonempty(image, &["data"])
-        .or_else(|| source.filter(|s| s.to_ascii_lowercase().starts_with("data:image/")));
     let owned;
-    let source = if let Some(s) =
-        source.filter(|s| !s.to_ascii_lowercase().starts_with("data:image/"))
-    {
-        s
-    } else if let Some(data) = data {
+    let source = if let Some(path) = source.filter(|s| !is_inline_image(s)) {
+        path
+    } else {
+        let data = nonempty(image, &["data"]).or(source)?;
         owned = materialize(data, string(image, &["mimeType"]));
-        if let Some(p) = owned
+        let Some(path) = owned
             .as_deref()
-            .filter(|p| !p.is_empty() && !p.to_ascii_lowercase().starts_with("data:image/"))
-        {
-            p
-        } else {
+            .filter(|p| !p.is_empty() && !is_inline_image(p))
+        else {
             return Some(
                 json!({"type":"assistant_message","text":"Image output was omitted because it was not available as a file path or URL."}),
             );
-        }
-    } else {
-        return None;
+        };
+        path
     };
     let source = if source.starts_with('/')
         || source.starts_with("\\\\")

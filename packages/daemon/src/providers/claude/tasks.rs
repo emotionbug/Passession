@@ -253,7 +253,7 @@ impl TaskControls {
             .iter()
             .filter(|(_, task)| task.token.is_some())
             .collect();
-        tasks.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        tasks.sort_unstable_by_key(|(id, _)| *id);
         tasks
             .into_iter()
             .map(|(_, task)| {

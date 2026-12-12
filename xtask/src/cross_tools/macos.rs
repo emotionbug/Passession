@@ -123,6 +123,7 @@ fn parse_toc(xml: &str) -> Result<(u64, u64)> {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 100_000,
+            entity_resolver: None,
         },
     )
     .context("Malformed XAR TOC XML")?;
@@ -455,7 +456,7 @@ mod unix {
                 "Unsupported cpio format: expected odc"
             );
             // Parse even unused metadata so malformed fields cannot pass silently.
-            for field in header[6..48].chunks_exact(6) {
+            for field in header[6..48].as_chunks::<6>().0 {
                 octal(field)?;
             }
             octal(&header[48..59])?;

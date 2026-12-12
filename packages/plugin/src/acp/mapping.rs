@@ -72,12 +72,11 @@ impl Mapping {
                 let content = self.messages.entry(id.clone()).or_default();
                 content.push_str(chunk);
                 let mut item = json!({"type":item_type,"id":id,"text":content});
-                if let Some(id) =
-                    explicit_id.filter(|id| item_type == "assistant_message" || !id.is_empty())
+                if item_type != "reasoning"
+                    && let Some(id) = explicit_id
+                        .filter(|id| item_type == "assistant_message" || !id.is_empty())
                 {
-                    if item_type != "reasoning" {
-                        item["messageId"] = json!(id);
-                    }
+                    item["messageId"] = json!(id);
                 }
                 event("timeline.item", session_id, "item", item)
             }
@@ -127,10 +126,10 @@ impl Mapping {
                 event("session.commands", session_id, "commands", json!(commands))
             }
             "current_mode_update" => {
-                if let Some(modes) = self.modes.as_object_mut() {
-                    if let Some(mode) = update.get("currentModeId") {
-                        modes.insert("currentModeId".into(), mode.clone());
-                    }
+                if let Some(modes) = self.modes.as_object_mut()
+                    && let Some(mode) = update.get("currentModeId")
+                {
+                    modes.insert("currentModeId".into(), mode.clone());
                 }
                 return Ok(self.config_event(session_id));
             }
@@ -179,13 +178,13 @@ impl Mapping {
                 event("session.config", session_id, "config", config)
             }
             VendorUpdate::Timeline(item) => {
-                if item["type"] == "tool_call" {
-                    if let Some(id) = item["id"].as_str() {
-                        if item["status"] == "running" {
-                            self.vendor_tool_calls.insert(id.to_owned(), item.clone());
-                        } else {
-                            self.vendor_tool_calls.remove(id);
-                        }
+                if item["type"] == "tool_call"
+                    && let Some(id) = item["id"].as_str()
+                {
+                    if item["status"] == "running" {
+                        self.vendor_tool_calls.insert(id.to_owned(), item.clone());
+                    } else {
+                        self.vendor_tool_calls.remove(id);
                     }
                 }
                 event("timeline.item", session_id, "item", item)
@@ -736,8 +735,10 @@ mod tests {
 
     #[test]
     fn config_transactions_stage_vendor_snapshots_without_emitting() {
-        let mut mapping = Mapping::default();
-        mapping.config_transaction = true;
+        let mut mapping = Mapping {
+            config_transaction: true,
+            ..Mapping::default()
+        };
         assert!(mapping.update(&json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"x","type":"boolean","name":"X","currentValue":true}]}), "boundary", &[]).unwrap().is_empty());
         assert_eq!(mapping.values()["x"], true);
         let vendor = json!({"models":[],"modes":[],"settings":[],"thinkingOptions":[]});

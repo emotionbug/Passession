@@ -4,6 +4,8 @@ pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
 mod network;
 #[cfg(not(target_arch = "wasm32"))]
+pub use network::connect_websocket;
+#[cfg(not(target_arch = "wasm32"))]
 mod socks;
 pub mod target;
 use anyhow::{Result, ensure};

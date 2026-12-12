@@ -213,16 +213,18 @@ thread_local! {
 fn store(
     dir: &Path,
     #[cfg(not(target_arch = "wasm32"))] bytes: &[u8],
-    #[cfg(target_arch = "wasm32")] bytes: ImageBytes,
+    #[cfg(target_arch = "wasm32")] retained: ImageBytes,
     mime: &str,
 ) -> Result<Value, String> {
-    let id = format!("{:x}", Sha256::digest(&bytes[..]));
+    #[cfg(target_arch = "wasm32")]
+    let bytes = retained.as_slice();
+    let id = format!("{:x}", Sha256::digest(bytes));
     let image = json!({"blobId": id, "mimeType": mime, "byteSize": bytes.len()});
     #[cfg(target_arch = "wasm32")]
     {
         let _ = dir;
         BLOBS.with_borrow_mut(|blobs| {
-            blobs.entry(id).or_insert(bytes);
+            blobs.entry(id).or_insert(retained);
         });
     }
     #[cfg(not(target_arch = "wasm32"))]

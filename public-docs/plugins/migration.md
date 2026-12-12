@@ -30,7 +30,7 @@ Native Markdown/source views and configuration descriptors are product features/
 
 ## 2. Build a native executable
 
-Use `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` as a starting point, then port the actual behavior. The project contains `Cargo.toml`, `src/main.rs`, `paseo-plugin.json` and author docs. Use Rust 1.93+, edition 2024, and the real `paseo-plugin` crate; do not add a dependency on an unpublished registry version.
+Use `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` as a starting point, then port the actual behavior. The project contains `Cargo.toml`, `src/main.rs`, `paseo-plugin.json` and author docs. Use Rust 1.100+, edition 2024, and the real `paseo-plugin` crate; do not add a dependency on an unpublished registry version.
 
 ```json
 {

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{SecondsFormat, Utc};
-use rand::{RngCore, TryRngCore};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -509,18 +508,16 @@ impl Store {
         }
         .await;
         if let Err(error) = result {
-            match self.read_transaction().await {
-                Ok(None) => {
-                    state.blocked = false;
-                    return Err(error);
-                }
+            let recovered = match self.read_transaction().await {
+                Ok(None) => true,
                 Ok(Some(transaction)) if transaction["phase"] == "prepared" => {
-                    if self.recover(state, &transaction).await.is_ok() {
-                        state.blocked = false;
-                        return Err(error);
-                    }
+                    self.recover(state, &transaction).await.is_ok()
                 }
-                _ => {}
+                _ => false,
+            };
+            if recovered {
+                state.blocked = false;
+                return Err(error);
             }
             return Err(uncertain());
         }
@@ -727,7 +724,7 @@ pub fn generate_workspace_id() -> String {
 }
 fn random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 8];
-    rand::rngs::OsRng.unwrap_err().fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
     format!("{prefix}{}", hex::encode(bytes))
 }
 

@@ -546,18 +546,15 @@ pub fn stage_command(args: &[String]) -> Result<()> {
         "dev-fast"
     };
     let mut kind = "desktop-bundled";
-    let mut chunks = options.chunks_exact(2);
-    for pair in &mut chunks {
-        match pair[0].as_str() {
-            "--profile" => profile = &pair[1],
-            "--kind" => kind = &pair[1],
+    let (pairs, remainder) = options.as_chunks::<2>();
+    for [flag, value] in pairs {
+        match flag.as_str() {
+            "--profile" => profile = value,
+            "--kind" => kind = value,
             other => bail!("Unknown stage-runtime option {other}"),
         }
     }
-    ensure!(
-        chunks.remainder().is_empty(),
-        "stage-runtime option requires a value"
-    );
+    ensure!(remainder.is_empty(), "stage-runtime option requires a value");
     if kind == STANDALONE_LOCAL {
         bundle_raw_runtime(Path::new(destination), profile, kind)?;
     } else {

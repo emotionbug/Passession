@@ -2359,10 +2359,10 @@ pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &
             };
             shell.redraw_hit_owners(cx, &[pressed.as_deref(), hover.as_deref()]);
         }
-        Hit::FingerScroll(e) => {
-            if sidebar_visible && shell.data.chrome.sidebar_rect.contains(e.abs) {
-                sidebar::scroll(shell, cx, e.scroll.y);
-            }
+        Hit::FingerScroll(e)
+            if sidebar_visible && shell.data.chrome.sidebar_rect.contains(e.abs) =>
+        {
+            sidebar::scroll(shell, cx, e.scroll.y);
         }
         _ => {}
     }

@@ -109,7 +109,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             arborium::lang_vue::language().into(),
             &format!(
                 "{}\n{}",
-                &*arborium::lang_vue::HIGHLIGHTS_QUERY,
+                *arborium::lang_vue::HIGHLIGHTS_QUERY,
                 "\"{{\" @paseo.interpolation",
             ),
             arborium::lang_vue::INJECTIONS_QUERY,

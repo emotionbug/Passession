@@ -14,7 +14,7 @@ This guide describes the **0.13.1 source checkout, not a published release**. Th
 
 ## Prepare the daemon host
 
-Use Rust 1.93 or newer (edition 2024) to build source plugins. Git sources also require Git. Prebuilt native plugins need the correct operating system, architecture and runtime libraries, not a Rust compiler merely to execute them. Build the checkout daemon with `cargo xtask build-daemon`; use an isolated development daemon, never an existing production installation for experiments.
+Use Rust 1.100 or newer (edition 2024) to build source plugins. Git sources also require Git. Prebuilt native plugins need the correct operating system, architecture and runtime libraries, not a Rust compiler merely to execute them. Build the checkout daemon with `cargo xtask build-daemon`; use an isolated development daemon, never an existing production installation for experiments.
 
 Plugins and their preparation commands are **trusted, unsandboxed code**, with the daemon user's file, process, network and credential access. Validation itself runs the executable. Review the source, dependencies, artifacts and updates before installing.
 
