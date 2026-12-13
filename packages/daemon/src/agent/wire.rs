@@ -87,7 +87,7 @@ pub(super) async fn handle(
                             input[field] = value.clone();
                         }
                     }
-                    let result = manager.send(context.principal(), &target, input).await;
+                    let result = manager.send(&context.prompt_actor(), &target, input).await;
                     (target, result)
                 }
                 Ok(None) => (

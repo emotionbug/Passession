@@ -564,6 +564,9 @@ impl Controller {
             let mut fields = json!({"draft": true});
             if let Some(prompt) = get(&self.target.data, "reviewedPrompt").as_str() {
                 fields["text"] = json!(prompt);
+                if let Some(id) = self.target.data["handoffFrom"].as_str() {
+                    fields["handoffFrom"] = json!(id);
+                }
             }
             self.update_draft(fields);
         }

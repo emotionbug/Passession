@@ -136,7 +136,8 @@ fn title_slot(entry: &Value) -> bool {
         && entry["title"].is_string()
         && entry["updatedAt"].is_string()
         && entry["pad"].is_string()
-        && (entry.get("source").is_none() || matches!(entry["source"].as_str(), Some("auto" | "user")))
+        && (entry.get("source").is_none()
+            || matches!(entry["source"].as_str(), Some("auto" | "user")))
 }
 
 fn omp_header(mut entry: Value, slot: Option<Value>) -> Option<Value> {
@@ -235,8 +236,9 @@ impl ForkJournal {
             // RPC fork(entryId) points at the private snapshot by path. Keep
             // OMP's title slot, tool batches and transcript bytes intact; only
             // the parent must refer to the durable original.
-            let (mut reader, slot, mut header) =
-                cut.open(self.path.to_str().context("Invalid OMP snapshot path")?).await?;
+            let (mut reader, slot, mut header) = cut
+                .open(self.path.to_str().context("Invalid OMP snapshot path")?)
+                .await?;
             header["parentSession"] = json!(original);
             let path = cut.path.with_extension("publish");
             let mut options = fs::OpenOptions::new();
@@ -535,14 +537,19 @@ pub(crate) fn session_profile_flag(
         let next = components.next()?;
         if next != part
             && !(cfg!(windows)
-                && next.as_os_str().to_str()?.eq_ignore_ascii_case(part.as_os_str().to_str()?))
+                && next
+                    .as_os_str()
+                    .to_str()?
+                    .eq_ignore_ascii_case(part.as_os_str().to_str()?))
         {
             return None;
         }
     }
     let name = components.next()?.as_os_str().to_str()?;
     components.next()?;
-    profile(env, Some(name)).ok()?.map(|name| format!("--profile={name}"))
+    profile(env, Some(name))
+        .ok()?
+        .map(|name| format!("--profile={name}"))
 }
 
 pub(super) fn fork_profile_flag(
@@ -1121,6 +1128,14 @@ impl OmpJournal {
     async fn open(path: &Path, active_entry_id: Option<&str>) -> Result<Self> {
         let file = fs::File::open(path).await?;
         let stat = file.metadata().await?;
+        Self::index(file, stat, active_entry_id).await
+    }
+
+    async fn index(
+        file: fs::File,
+        stat: std::fs::Metadata,
+        active_entry_id: Option<&str>,
+    ) -> Result<Self> {
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         // Match the native loader's snapshot boundary; an appending writer does
         // not move the selected leaf while we index the original journal.
@@ -1232,7 +1247,9 @@ impl OmpJournal {
     async fn entry(&mut self, i: usize) -> Result<Value> {
         let location = &self.locations[self.chain[i]];
         if self.position != location.offset {
-            self.reader.seek(std::io::SeekFrom::Start(location.offset)).await?;
+            self.reader
+                .seek(std::io::SeekFrom::Start(location.offset))
+                .await?;
         }
         self.bytes.resize(location.length, 0);
         self.reader.read_exact(&mut self.bytes).await?;
@@ -1279,6 +1296,97 @@ impl OmpJournal {
     }
 }
 
+/// Numeric usage only. Never treat an arbitrary path supplied by a tool as a
+/// journal: only accept descendants in this native session's worker directory.
+pub(crate) async fn omp_worker_usage(
+    parent: &Path,
+    worker: &Path,
+    remaining: &mut u64,
+) -> Result<Value> {
+    ensure!(
+        parent.is_absolute()
+            && parent.extension().is_some_and(|s| s == "jsonl")
+            && worker.starts_with(parent.with_extension(""))
+            && !worker.components().any(|c| c == Component::ParentDir)
+            && worker.extension().is_some_and(|s| s == "jsonl"),
+        "Missing OMP journal locator"
+    );
+    let root = fs::canonicalize(parent).await?.with_extension("");
+    let path = fs::canonicalize(worker).await?;
+    ensure!(path.starts_with(&root), "Worker outside session");
+    let meta = fs::metadata(&path).await?;
+    ensure!(meta.is_file(), "Not a worker journal");
+    let file = fs::File::open(path).await?;
+    let stat = file.metadata().await?;
+    ensure!(
+        stat.is_file() && stat.len() <= (*remaining).min(4 * 1024 * 1024),
+        "Worker journal too large"
+    );
+    *remaining -= stat.len();
+    let mut journal = OmpJournal::index(file, stat, None).await?;
+    ensure!(
+        journal.complete && journal.chain.len() <= 4096,
+        "Incomplete worker journal"
+    );
+    let header = journal
+        .header
+        .take()
+        .context("Missing worker journal header")?;
+    ensure!(
+        header["parentSession"].is_null(),
+        "Inherited worker history"
+    );
+    let started = date_ms(&header["timestamp"]);
+    let mut ended = None;
+    let mut models = BTreeMap::<String, u64>::new();
+    let mut cost = Some(0.);
+    let mut partial = false;
+    for i in 0..journal.chain.len() {
+        let entry = journal.entry(i).await?;
+        let call = if entry["type"] == "message" && entry["message"]["role"] == "assistant" {
+            ended = date_ms(&entry["timestamp"]);
+            &entry["message"]
+        } else if entry["type"] == "model_usage" {
+            &entry
+        } else {
+            continue;
+        };
+        let Some(tokens) = call["usage"]["totalTokens"]
+            .as_u64()
+            .filter(|_| call["usage"]["tokensMissing"] != true)
+        else {
+            partial = true;
+            continue;
+        };
+        if tokens == 0 {
+            continue;
+        }
+        let Some(model) = model_id(
+            &call["provider"],
+            call.get("upstreamModel")
+                .filter(|s| s.is_string())
+                .unwrap_or(&call["model"]),
+        )
+        .filter(|model| model.len() <= 256) else {
+            partial = true;
+            continue;
+        };
+        cost = cost
+            .zip(call["usage"]["cost"]["total"].as_f64())
+            .filter(|(_, amount)| *amount >= 0.)
+            .map(|(total, amount)| total + amount);
+        let sum = models.entry(model).or_default();
+        *sum = sum.saturating_add(tokens);
+    }
+    let elapsed = started
+        .zip(ended)
+        .and_then(|(a, b)| b.checked_sub(a))
+        .filter(|ms| *ms > 0);
+    Ok(
+        json!({"id":header["id"], "models":models, "durationMs":elapsed, "partial":partial, "usd":cost}),
+    )
+}
+
 /// Resolve a live prompt locator only against the verified active branch. A
 /// prompt on an abandoned branch or a colliding locator cannot be rewound.
 pub(super) async fn omp_rewind_entry(path: &Path, locator: &str) -> Result<String> {
@@ -1319,7 +1427,9 @@ struct BranchMetadata {
 }
 
 fn omp_model_change(entry: &Value) -> Option<String> {
-    nonempty(&entry["model"]).map(str::to_owned).or_else(|| entry_model(entry))
+    nonempty(&entry["model"])
+        .map(str::to_owned)
+        .or_else(|| entry_model(entry))
 }
 
 impl BranchMetadata {
@@ -1424,7 +1534,9 @@ impl OmpReplay {
             // A later result without a valid timestamp does not erase an earlier one.
             self.finished.insert(id, timestamp);
         }
-        if self.append_todo && let Some(phases) = committed_todo_phases(&mut entry) {
+        if self.append_todo
+            && let Some(phases) = committed_todo_phases(&mut entry)
+        {
             self.todo_phases = phases.take();
         }
         events
@@ -1432,17 +1544,23 @@ impl OmpReplay {
 
     fn finish(self, provider: &str) -> impl Iterator<Item = Value> {
         let OmpReplay {
-            children, finished, todo_phases, ..
+            children,
+            finished,
+            todo_phases,
+            ..
         } = self;
-        children.out.into_iter()
+        children
+            .out
+            .into_iter()
             .map(move |transcript| {
                 let timestamp = finished.get(&transcript.tool_call).cloned();
                 let title = subagent_title(&transcript.title, None);
                 transcript.upsert(provider, transcript.status, &title, timestamp)
             })
-            .chain(todo_from_phases(&todo_phases).map(|todo| {
-                json!({"type":"timeline","provider":provider,"item":todo})
-            }))
+            .chain(
+                todo_from_phases(&todo_phases)
+                    .map(|todo| json!({"type":"timeline","provider":provider,"item":todo})),
+            )
     }
 }
 
@@ -1681,7 +1799,10 @@ fn replay_entry<'a>(
         ) {
             item["trigger"] = json!("auto");
         }
-        if marker["tokensBefore"].as_u64().is_some_and(|tokens| tokens > 0) {
+        if marker["tokensBefore"]
+            .as_u64()
+            .is_some_and(|tokens| tokens > 0)
+        {
             item["preTokens"] = marker["tokensBefore"].clone();
         }
         let mut event = json!({"type":"timeline","provider":provider,"item":item});
@@ -1826,13 +1947,17 @@ async fn omp_child_history(
 fn child_model(entry: &Value) -> Option<String> {
     if entry["type"] == "model_change" {
         omp_model_change(entry)
-    } else if entry["type"] == "message" && entry["message"]["role"] == "assistant"
+    } else if entry["type"] == "message"
+        && entry["message"]["role"] == "assistant"
         && entry["message"]["model"] != "<synthetic>"
     {
         let message = &entry["message"];
         model_id(
             &message["provider"],
-            message.get("responseModel").filter(|v| !v.is_null()).unwrap_or(&message["model"]),
+            message
+                .get("responseModel")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&message["model"]),
         )
     } else {
         None
@@ -2187,13 +2312,19 @@ mod tests {
         }});
         let profile = ["omp".to_owned(), "--profile=work".to_owned()];
         let profile_root = home.path().join(".omp/profiles/work/agent/sessions");
-        assert_eq!(sessions_dir("omp", &profile, &BTreeMap::new(), &options).await.unwrap(),
-            profile_root);
+        assert_eq!(
+            sessions_dir("omp", &profile, &BTreeMap::new(), &options)
+                .await
+                .unwrap(),
+            profile_root
+        );
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             let xdg = home.path().join("data/omp/profiles/work");
             fs::create_dir_all(&xdg).await.unwrap();
             assert_eq!(
-                sessions_dir("omp", &profile, &BTreeMap::new(), &options).await.unwrap(),
+                sessions_dir("omp", &profile, &BTreeMap::new(), &options)
+                    .await
+                    .unwrap(),
                 xdg.join("sessions")
             );
         }
@@ -2202,24 +2333,43 @@ mod tests {
             "HOME":home.path(),"USERPROFILE":home.path(),"PI_CODING_AGENT_SESSION_DIR":"env-sessions"
         }});
         let session_file = home.path().join("work sessions/saved.jsonl");
-        fs::create_dir_all(session_file.parent().unwrap()).await.unwrap();
+        fs::create_dir_all(session_file.parent().unwrap())
+            .await
+            .unwrap();
         let fixture = [
             json!({"type":"session","version":3,"id":"01938cfb-6153-7000-a6bd-6f07a3c7bc14","cwd":home.path()}),
             json!({"type":"message","id":"hi","message":{"role":"user","content":"hello"}}),
         ];
-        fs::write(&session_file, fixture.map(|line| line.to_string()).join("\n") + "\n")
-            .await.unwrap();
-        let found = discover("omp", &cli, &BTreeMap::new(), &options).await.unwrap();
+        fs::write(
+            &session_file,
+            fixture.map(|line| line.to_string()).join("\n") + "\n",
+        )
+        .await
+        .unwrap();
+        let found = discover("omp", &cli, &BTreeMap::new(), &options)
+            .await
+            .unwrap();
         assert_eq!(found[0]["providerHandleId"], json!(session_file));
         assert_eq!(
-            resolve_session_file("omp", "01938cfb-6153-7000-a6bd-6f07a3c7bc14",
-                &cli, &BTreeMap::new(), &options).await.unwrap(),
+            resolve_session_file(
+                "omp",
+                "01938cfb-6153-7000-a6bd-6f07a3c7bc14",
+                &cli,
+                &BTreeMap::new(),
+                &options
+            )
+            .await
+            .unwrap(),
             Some(session_file)
         );
         let explicit = json!({"cwd":home.path(),"homeDir":home.path(),
             "providerOptions":{"sessionDir":"import override"}});
-        assert_eq!(sessions_dir("omp", &cli, &BTreeMap::new(), &explicit).await.unwrap(),
-            home.path().join("import override"));
+        assert_eq!(
+            sessions_dir("omp", &cli, &BTreeMap::new(), &explicit)
+                .await
+                .unwrap(),
+            home.path().join("import override")
+        );
     }
 
     fn text(value: &str) -> Value {
@@ -2264,14 +2414,23 @@ mod tests {
     async fn omp_import_restores_the_selector_instead_of_the_last_resolved_effort() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let mut log = format!("{}\n", json!({"type":"session","id":"s","cwd":directory.path()}));
+        let mut log = format!(
+            "{}\n",
+            json!({"type":"session","id":"s","cwd":directory.path()})
+        );
         for (index, (change, selected)) in [
             (json!({"thinkingLevel":"low"}), "low"),
-            (json!({"thinkingLevel":"medium","configured":"auto"}), "auto"),
+            (
+                json!({"thinkingLevel":"medium","configured":"auto"}),
+                "auto",
+            ),
             (json!({"thinkingLevel":"high","configured":"auto"}), "auto"),
             (json!({"thinkingLevel":"high","configured":"high"}), "high"),
             (json!({"thinkingLevel":null,"configured":null}), "off"),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut entry = change;
             entry["type"] = json!("thinking_level_change");
             entry["id"] = json!(index.to_string());
@@ -2315,17 +2474,22 @@ mod tests {
         assert_eq!(descriptor["header"]["titleSource"], "user");
         assert_eq!(descriptor["header"]["parentSession"], "parent");
         assert_eq!(descriptor["activeBranchEntryId"], "a3");
-        assert_eq!(descriptor["importConfig"], json!({"model":"p/chosen","thinkingOptionId":"auto"}));
+        assert_eq!(
+            descriptor["importConfig"],
+            json!({"model":"p/chosen","thinkingOptionId":"auto"})
+        );
         assert_eq!(descriptor["firstUserMessage"], "first");
         assert_eq!(descriptor["lastUserMessage"], "active branch");
         assert_eq!(descriptor["lastActivityAt"], "2026-04-03T00:00:00.000Z");
 
         let reopened = load_with_metadata("omp", "omp", &path, None, &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(reopened.complete);
         assert_eq!(reopened.descriptor, descriptor);
         let selected = load_live("omp", "omp", &path, Some("u3"), &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(selected.descriptor["model"], "p/slow");
         assert_eq!(selected.descriptor["lastUserMessage"], "active branch");
     }
@@ -2334,7 +2498,9 @@ mod tests {
     async fn omp_header_only_fork_keeps_the_new_identity_without_inheriting_selectors() {
         let directory = tempfile::tempdir().unwrap();
         let parent = directory.path().join("parent.jsonl");
-        fs::write(&parent, lines(&branched_session())).await.unwrap();
+        fs::write(&parent, lines(&branched_session()))
+            .await
+            .unwrap();
         let path = directory.path().join("2026-04-01T00-00-00_fork.jsonl");
         fs::write(&path, lines(&[
             json!({"type":"title","v":1,"title":"","updatedAt":"2026-04-02","pad":""}),
@@ -2343,11 +2509,18 @@ mod tests {
         ])).await.unwrap();
 
         let history = load_with_metadata("omp", "omp", &path, None, &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(history.complete);
         assert!(history.events.is_empty());
         assert_eq!(history.descriptor["sessionId"], "fork");
-        for key in ["activeBranchEntryId", "model", "thinkingOptionId", "title", "lastUserMessage"] {
+        for key in [
+            "activeBranchEntryId",
+            "model",
+            "thinkingOptionId",
+            "title",
+            "lastUserMessage",
+        ] {
             assert_eq!(history.descriptor.get(key), Some(&Value::Null), "{key}");
         }
         assert_eq!(history.descriptor["importConfig"], json!({}));
@@ -2358,10 +2531,12 @@ mod tests {
     async fn omp_rewind_locator_matches_only_one_user_entry_on_the_active_branch() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let message = |id: &str, parent: Value, timestamp: i64| json!({
-            "type":"message","id":id,"parentId":parent,
-            "message":{"role":"user","timestamp":timestamp,"content":text("same prompt")}
-        });
+        let message = |id: &str, parent: Value, timestamp: i64| {
+            json!({
+                "type":"message","id":id,"parentId":parent,
+                "message":{"role":"user","timestamp":timestamp,"content":text("same prompt")}
+            })
+        };
         let first = message("first", Value::Null, 1_774_000_000_000);
         let second = message("second", json!("first"), 1_774_000_000_001);
         let side = message("side", json!("first"), 1_774_000_000_002);
@@ -2372,7 +2547,8 @@ mod tests {
             side.clone(),
             usage_entry("late", "side", Some(json!("second"))),
         ];
-        let locate = |entry: &Value| super::super::events::omp_user_locator(&entry["message"]).unwrap();
+        let locate =
+            |entry: &Value| super::super::events::omp_user_locator(&entry["message"]).unwrap();
         fs::write(&path, lines(&entries)).await.unwrap();
         for entry in [&first, &second] {
             assert_eq!(
@@ -2380,18 +2556,40 @@ mod tests {
                 entry["id"].as_str().unwrap()
             );
         }
-        assert!(omp_rewind_entry(&path, &locate(&side)).await.unwrap_err().to_string().contains("not found"));
+        assert!(
+            omp_rewind_entry(&path, &locate(&side))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not found")
+        );
 
-        fs::write(&path, lines(&entries) + "{\"type\":\"message\",\"parentId\":\"second\"")
-            .await.unwrap();
-        assert!(omp_rewind_entry(&path, &locate(&second)).await.unwrap_err().to_string().contains("incomplete"));
+        fs::write(
+            &path,
+            lines(&entries) + "{\"type\":\"message\",\"parentId\":\"second\"",
+        )
+        .await
+        .unwrap();
+        assert!(
+            omp_rewind_entry(&path, &locate(&second))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
 
         let mut duplicate = second.clone();
         duplicate["id"] = json!("duplicate");
         duplicate["parentId"] = json!("second");
         entries.push(duplicate);
         fs::write(&path, lines(&entries)).await.unwrap();
-        assert!(omp_rewind_entry(&path, &locate(&second)).await.unwrap_err().to_string().contains("ambiguous"));
+        assert!(
+            omp_rewind_entry(&path, &locate(&second))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
     }
 
     #[tokio::test]
@@ -2640,9 +2838,15 @@ mod tests {
                 "hash":"digest","mode":"plan","summary":"left behind","serviceTier":null});
             assert!(replay(&mut mapper, entry).is_empty(), "{kind}");
         }
-        let report = replay(&mut mapper, json!({"type":"branch_summary","id":"summary",
-            "parentId":"a","summary":"Work retained before the rewind"}));
-        assert_eq!(report[0]["item"]["detail"]["text"], "Work retained before the rewind");
+        let report = replay(
+            &mut mapper,
+            json!({"type":"branch_summary","id":"summary",
+            "parentId":"a","summary":"Work retained before the rewind"}),
+        );
+        assert_eq!(
+            report[0]["item"]["detail"]["text"],
+            "Work retained before the rewind"
+        );
         let unknown = replay(&mut mapper, json!({"type":"later_record","id":"y"}));
         assert!(
             json!(unknown)
@@ -2755,20 +2959,42 @@ mod tests {
         // Native accepts a complete final JSON object even without its newline.
         fs::write(&path, lines(&entries).trim_end()).await.unwrap();
         let restored = load_with_metadata("omp", "omp", &path, None, &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(restored.complete);
         assert_eq!(restored.descriptor["activeBranchEntryId"], "hidden");
-        assert_eq!(restored.timeline.last().unwrap()["items"][0]["text"], "keep");
-        assert!(restored.timeline.iter().any(|item| item["detail"]["text"] == "Rewind report"));
-        assert!(!restored.timeline.iter().any(|item| item["detail"]["text"] == "Hidden recap"));
+        assert_eq!(
+            restored.timeline.last().unwrap()["items"][0]["text"],
+            "keep"
+        );
+        assert!(
+            restored
+                .timeline
+                .iter()
+                .any(|item| item["detail"]["text"] == "Rewind report")
+        );
+        assert!(
+            !restored
+                .timeline
+                .iter()
+                .any(|item| item["detail"]["text"] == "Hidden recap")
+        );
 
         // An attached runtime supplies the current HUD separately; journal rows are identical.
-        let live = load_live("omp", "omp", &path, None, &Value::Null).await.unwrap();
+        let live = load_live("omp", "omp", &path, None, &Value::Null)
+            .await
+            .unwrap();
         assert_eq!(live.events, restored.events[..restored.events.len() - 1]);
 
-        fs::write(&path, lines(&entries) + "{\"type\":\"message\",\"id\":\"torn\"").await.unwrap();
+        fs::write(
+            &path,
+            lines(&entries) + "{\"type\":\"message\",\"id\":\"torn\"",
+        )
+        .await
+        .unwrap();
         let recovered = load_with_metadata("omp", "omp", &path, None, &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(!recovered.complete);
         assert_eq!(recovered.events, restored.events);
         assert_eq!(recovered.descriptor, restored.descriptor);
@@ -2790,7 +3016,8 @@ mod tests {
         entries.push(json!({"type":"custom","id":"clear","parentId":"hidden","customType":"user_todo_edit","data":{"phases":[]}}));
         fs::write(&path, lines(&entries)).await.unwrap();
         let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null)
-            .await.unwrap();
+            .await
+            .unwrap();
         assert!(!cleared.timeline.iter().any(|item| item["type"] == "todo"));
     }
 
@@ -2994,6 +3221,36 @@ mod tests {
             (HistoryCoverage::Unverified, true),
         );
         assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_usage_excludes_unrelated_files_and_abandoned_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent.jsonl");
+        fs::write(&parent, "").await.unwrap();
+        let root = parent.with_extension("");
+        fs::create_dir(&root).await.unwrap();
+        let worker = root.join("review.jsonl");
+        let mut records = branched_session();
+        for (index, tokens) in [(2, 900), (3, 30)] {
+            records[index]["timestamp"] = json!("2026-01-01T00:00:04.000Z");
+            records[index]["message"] = json!({"role":"assistant","provider":"p","model":"m",
+                "usage":{"totalTokens":tokens}});
+        }
+        fs::write(&worker, lines(&records)).await.unwrap();
+        let mut bytes = 8192;
+        let result = omp_worker_usage(&parent, &worker, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(result["models"]["p/m"], 30);
+        assert_eq!(result["durationMs"], 4000);
+        let outside = dir.path().join("other.jsonl");
+        fs::copy(&worker, &outside).await.unwrap();
+        assert!(
+            omp_worker_usage(&parent, &outside, &mut bytes)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3279,7 +3536,10 @@ mod tests {
     }
 
     fn child_rows(events: &[Value]) -> impl Iterator<Item = &Value> {
-        events.iter().map(|e| &e["event"]).filter(|e| e["type"] == "timeline")
+        events
+            .iter()
+            .map(|e| &e["event"])
+            .filter(|e| e["type"] == "timeline")
     }
 
     fn request(child: &str, parent: &Path, source: Value) -> SubagentHistoryRequest {
@@ -3525,7 +3785,10 @@ mod tests {
         let events = child_history("omp", "omp", &request).await.unwrap();
         let rows: Vec<_> = child_rows(&events).collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], init, "a prompt refresh keeps the original context row");
+        assert_eq!(
+            rows[0], init,
+            "a prompt refresh keeps the original context row"
+        );
         assert_eq!(rows[1]["item"]["text"], "delegate");
 
         entries.push(usage_entry("cleared", "later-missing", Some(Value::Null)));
@@ -3640,12 +3903,21 @@ mod tests {
                 None,
                 "parent",
                 replay.into_iter().map(Ok),
-                SubagentReplay::Child { id: "child-a", authoritative: false },
+                SubagentReplay::Child {
+                    id: "child-a",
+                    authoritative: false,
+                },
             )
             .unwrap();
-        let page = store.fetch_timeline("parent", "child-a", &json!({})).unwrap();
+        let page = store
+            .fetch_timeline("parent", "child-a", &json!({}))
+            .unwrap();
         let rows = page["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 3, "the held live row is reconciled, not duplicated");
+        assert_eq!(
+            rows.len(),
+            3,
+            "the held live row is reconciled, not duplicated"
+        );
         assert_eq!(rows[0]["item"]["detail"]["text"], "shared brief");
         assert_eq!(rows[1]["item"]["text"], "earlier");
         assert_ne!(rows[1]["item"]["messageId"], rows[2]["item"]["messageId"]);

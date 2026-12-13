@@ -6,6 +6,7 @@ pub mod creation_panel;
 pub mod draw;
 pub mod layout;
 pub mod look;
+mod markup;
 pub mod overlays;
 pub mod panel;
 mod quick_prompts;

@@ -2,6 +2,7 @@ mod history;
 
 use super::transport::Transport;
 use crate::{
+    agent::profiles::{Policy, Tools},
     mcp_client::McpConnection,
     providers::api::{LaunchContext, NativeToolExecutor},
 };
@@ -31,7 +32,7 @@ pub struct Router {
     executor: Option<Arc<dyn NativeToolExecutor>>,
     tools: HashMap<String, BridgedTool>,
     catalog: history::Catalog,
-    /// None when nothing was registered: no call can be recorded then.
+    /// Absent when the profile bypasses history or no tools are registered.
     history: Option<history::History>,
     clients: Vec<Arc<McpConnection>>,
     /// One user-facing line per configured MCP server left out of this session.
@@ -49,10 +50,14 @@ impl Router {
         command: &[String],
         session_options: &Value,
     ) -> Result<Arc<Self>> {
+        let policy = Policy::get(context)?;
+        let load = policy.as_ref().map_or(Tools::History, |p| p.profile.tools);
+        let disabled = load == Tools::Disabled || policy.as_ref().is_some_and(Policy::restricted);
         let native = context
             .tool_catalog
             .as_array()
             .or_else(|| context.tool_catalog["tools"].as_array())
+            .filter(|_| !disabled)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         if !native.is_empty() && context.tool_executor.is_none() {
@@ -70,7 +75,17 @@ impl Router {
             definitions.push(definition);
         }
         let cancel = context.cancel.child_token();
-        let servers = crate::mcp::strip_internal_servers(context.mcp_servers.clone());
+        let mut servers = if disabled {
+            json!({})
+        } else {
+            crate::mcp::strip_internal_servers(context.mcp_servers.clone())
+        };
+        if let Some(names) = policy.as_ref().and_then(|p| p.profile.mcp.as_ref()) {
+            servers
+                .as_object_mut()
+                .unwrap()
+                .retain(|server, _| names.contains(server));
+        }
         let mut connections = futures_util::stream::FuturesUnordered::new();
         for (server, config) in servers.as_object().into_iter().flatten() {
             let server = server.clone();
@@ -152,13 +167,21 @@ impl Router {
         // register, the session history is not read at all.
         let history = if definitions.is_empty() {
             None
+        } else if load != Tools::History {
+            if load == Tools::Discoverable {
+                for definition in &mut definitions {
+                    definition["loadMode"] = json!("discoverable");
+                }
+            }
+            None
         } else {
             let mut history_options = session_options.clone();
             history_options["cwd"] = json!(cwd);
             if history_options["homeDir"].is_null() {
                 history_options["homeDir"] = json!(env.get("HOME"));
             }
-            let sessions = super::history::sessions_dir("omp", command, env, &history_options).await?;
+            let sessions =
+                super::history::sessions_dir("omp", command, env, &history_options).await?;
             let roots = history::session_roots(env, cwd, sessions);
             let history = history::History::load(&context.home, roots).await;
             let observed = catalog.observed(&history);
@@ -184,7 +207,7 @@ impl Router {
         });
         let router = Arc::new(Self {
             runtime,
-            executor: context.tool_executor.clone(),
+            executor: context.tool_executor.clone().filter(|_| !native.is_empty()),
             tools,
             catalog,
             history,
@@ -293,7 +316,9 @@ impl Router {
             tool.client
                 .call_tool(&tool.name, args, cancel.clone())
                 .await
-        } else if let Some(executor) = &self.executor {
+        } else if let Some(executor) = &self.executor
+            && self.catalog.identity(&name).is_some()
+        {
             executor
                 .execute_streaming(&name, args, cancel.clone(), Some(updates))
                 .await
@@ -644,7 +669,8 @@ mod tests {
                 cancel: cancel.clone(),
             };
             let options = json!({"homeDir":home.path(),"sessionDir":home.path().join("sessions")});
-            let register = Router::register(runtime.clone(), &context, home.path(), &env, &[], &options);
+            let register =
+                Router::register(runtime.clone(), &context, home.path(), &env, &[], &options);
             let capture = async {
                 // Both connections must initialize concurrently before either
                 // is released. Reverse which server reaches tools/list first.
@@ -751,6 +777,68 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn review_role_does_not_connect_mcp_or_dispatch_even_an_explicit_host_call() -> Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let cancel = CancellationToken::new();
+        let _cleanup = cancel.clone().drop_guard();
+        let (runtime, mut events) = Transport::spawn(
+            paseo_client::process::CommandSpec {
+                program: "cat".into(),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                clear_env: false,
+            },
+            Duration::from_secs(1),
+            cancel.clone(),
+        )
+        .await?;
+        let executor = Arc::new(RecordingExecutor::default());
+        let context = LaunchContext {
+            agent_id: "review".into(),
+            home: home.path().into(),
+            executable: "cat".into(),
+            env: BTreeMap::from([
+                (
+                    crate::agent::teams::PROJECT_CONTEXT.into(),
+                    "project".into(),
+                ),
+                (
+                    crate::agent::profiles::PROFILE_CONTEXT.into(),
+                    json!({"profile":{"name":"Review","role":"review","tools":"essential"}})
+                        .to_string(),
+                ),
+            ]),
+            mcp_servers: json!({"not-loaded":{"type":"http","url":"not-a-url"}}),
+            tool_catalog: json!([{"name":"edit"}]),
+            tool_manifest: Value::Null,
+            tool_executor: Some(executor.clone()),
+            cancel,
+        };
+        let router = Router::register(
+            runtime.clone(),
+            &context,
+            home.path(),
+            &BTreeMap::new(),
+            &[],
+            &json!({}),
+        )
+        .await?;
+        assert!(router.unavailable_servers().is_empty());
+        router.handle(&json!({"type":"host_tool_call","id":"bypass","toolCallId":"call","toolName":"edit","arguments":{}}));
+        let result = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await?
+            .unwrap();
+        assert_eq!(result["isError"], true);
+        assert!(executor.calls.lock().unwrap().is_empty());
+        router.close().await;
+        runtime.close().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
     struct RetainedProgress {
         sender: Mutex<Option<mpsc::Sender<Value>>>,
     }
@@ -796,11 +884,13 @@ mod tests {
         let executor = Arc::new(RetainedProgress {
             sender: Mutex::new(None),
         });
+        let mut catalog = history::Catalog::default();
+        catalog.insert("retained", None);
         let router = Arc::new(Router {
             runtime: runtime.clone(),
             executor: Some(executor.clone()),
             tools: HashMap::new(),
-            catalog: history::Catalog::default(),
+            catalog,
             history: None,
             clients: Vec::new(),
             unavailable: Vec::new(),

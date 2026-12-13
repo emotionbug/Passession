@@ -1,5 +1,5 @@
 //! `CommandCenterPanel` (Flutter `ui/command_center.dart` `_CommandCenter`): the query
-//! input with the Files scope chip, the file search, the action / session / file
+//! input with search filters, directory and provider searches, grouped result
 //! sections, keyboard selection with reveal-once scrolling and row activation. The DSL
 //! lives in `command_center/mod.rs`.
 
@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 use super::matching::highlight_ranges;
+use super::models::{self, Catalog};
 use super::results::{
-    self, Contribution, Icon, Kind, ListRow, Projection, ResultRow, Run, Section,
+    self, Contribution, Filter, Icon, Kind, ListRow, Projection, ResultRow, Run, Section,
 };
 use super::{parse_ms, time_ago};
 use crate::common::paint::{Font, Painter, TextSpec, rect};
@@ -26,22 +27,13 @@ use crate::features::workspace::kit::{
     WaButtonWidgetRefExt, WaIconWidgetRefExt, WaInputWidgetExt, WaInputWidgetRefExt, set_optional,
 };
 use crate::features::workspace::rpc::{Pending, array_of, new_id, object_of, str_of, str_or};
-
-#[derive(Clone, Debug, DefaultNone)]
-pub enum CommandCenterAction {
-    None,
-    /// A shell command (`onCommand: _execute`), handled by the shell after the palette closed.
-    Command {
-        action: String,
-        args: Value,
-    },
-}
+use crate::shell::shortcuts::Router;
 
 /// A directory file row: (path, name, directory).
 type FileEntry = (String, String, String);
 
-/// A debounced file search: (generation, host, cwd, query, workspace).
-type PendingSearch = (u64, String, String, String, String);
+/// A debounced file search: (generation, host, cwd, query).
+type PendingSearch = (u64, String, String, String);
 
 /// The chrome around the list before it was first measured: the 52px query header, its
 /// rule, the 6px list end and the desktop footer.
@@ -59,7 +51,11 @@ pub struct CommandCenterPanel {
     #[rust]
     open: bool,
     #[rust]
-    files_scope: bool,
+    filter: Filter,
+    #[rust]
+    shortcuts: Router,
+    #[rust]
+    models: Catalog,
     #[rust]
     query: String,
     #[rust]
@@ -69,8 +65,6 @@ pub struct CommandCenterPanel {
     file_timer: Timer,
     #[rust]
     file_generation: u64,
-    #[rust]
-    file_source: Option<String>,
     #[rust]
     file_request: Option<String>,
     #[rust]
@@ -87,6 +81,8 @@ pub struct CommandCenterPanel {
     // one user command.
     #[rust]
     active_id: Option<String>,
+    #[rust]
+    moved: bool,
     #[rust]
     reveal_pending: bool,
     /// The rows were replaced (opened, query or scope changed): the list starts at its top.
@@ -113,6 +109,9 @@ pub struct CommandCenterPanel {
     /// Measured height of everything around the list (query header, notices, footer).
     #[rust]
     chrome: Option<f64>,
+    /// Avoid rebuilding every search result on caret blinks and hover redraws.
+    #[rust]
+    presentation_key: Option<(Option<String>, u64)>,
     /// Another layout pass after the chrome changed during drawing.
     #[rust]
     relayout: NextFrame,
@@ -120,9 +119,6 @@ pub struct CommandCenterPanel {
     row_layouts: HashMap<WidgetUid, (f64, f64)>,
     #[rust]
     row_query: String,
-    /// An event already projected this dispatch before invalidating retained rows.
-    #[rust]
-    presentation_prepared: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -219,9 +215,13 @@ impl Widget for WaMatchText {
         } else {
             self.painter.measure(cx, spec, &tail).x
         };
+        let (tail_w, tail) = if tail_w > r.size.x * 0.6 {
+            (0.0, String::new())
+        } else {
+            (tail_w, tail)
+        };
         let limit = r.pos.x + (r.size.x - tail_w).max(0.0);
         let mut x = r.pos.x;
-        let mut clipped = false;
         let spans = std::mem::take(&mut self.spans);
         'spans: for span in &spans {
             let chars: Vec<char> = span.text.chars().collect();
@@ -275,13 +275,11 @@ impl Widget for WaMatchText {
                 );
                 x += shown_w;
                 if width > room + 0.5 {
-                    clipped = true;
                     break 'spans;
                 }
             }
         }
         self.spans = spans;
-        let _ = clipped;
         if !tail.is_empty() {
             self.painter.text_in(
                 cx,
@@ -433,8 +431,9 @@ impl WaShortcutBadgeRef {
 
 /// Listed sessions: not archived and top level.
 fn listed_agent(agent: &Value) -> bool {
-    agent.get("archivedAt").is_none_or(Value::is_null)
-        && agent.get("parentAgentId").is_none_or(Value::is_null)
+    !crate::shell::hosts::is_archived(agent)
+        && agent["internal"] != true
+        && crate::shell::hosts::parent_agent_id(agent).is_empty()
 }
 
 fn same_row(a: &ListRow, b: &ListRow) -> bool {
@@ -502,46 +501,39 @@ impl CommandCenterPanel {
         }
     }
 
-    /// Files are searched in the selected directory when the Files scope is on or anything has
-    /// been typed; the previous entries stay up while the next query loads.
+    /// Never activate a previous query's file while a new search is pending.
     fn sync_file_search(&mut self, cx: &mut Cx, ctx: &UiContext) {
-        let target = Self::target(ctx);
-        let enabled = self.files_scope || !self.query.trim().is_empty();
-        let source = target
-            .as_ref()
-            .filter(|t| !t.server_id.is_empty() && !t.cwd.is_empty())
-            .map(|t| format!("{}\u{0}{}\u{0}{}", t.server_id, t.workspace_id, t.cwd));
-        let request = source
-            .as_ref()
-            .filter(|_| enabled)
-            .map(|s| format!("{s}\u{0}{}", self.query));
+        let target = ctx.layout.selected_target();
+        let enabled = self.filter == Filter::Files
+            || (self.filter == Filter::All && !self.query.trim().is_empty());
+        let request = target
+            .filter(|t| enabled && !t.server_id.is_empty() && !t.cwd.is_empty())
+            .map(|t| {
+                format!(
+                    "{}\u{0}{}\u{0}{}\u{0}{}",
+                    t.server_id, t.workspace_id, t.cwd, self.query
+                )
+            });
         if request == self.file_request {
             return;
         }
         cx.stop_timer(self.file_timer);
         self.file_timer = Timer::default();
         self.file_generation += 1;
-        self.file_request = request.clone();
-        let Some(_) = request else {
-            self.file_source = None;
-            self.file_entries.clear();
-            self.file_loading = false;
-            self.file_error = None;
-            return;
-        };
-        if self.file_source != source {
-            self.file_entries.clear();
-        }
-        self.file_source = source;
-        self.file_loading = true;
+        self.file_request = request;
+        self.file_entries.clear();
         self.file_error = None;
+        self.pending_search = None;
+        self.file_loading = self.file_request.is_some();
+        if !self.file_loading {
+            return;
+        }
         let target = target.expect("source requires a target");
         self.pending_search = Some((
             self.file_generation,
-            target.server_id,
-            target.cwd,
+            target.server_id.clone(),
+            target.cwd.clone(),
             self.query.clone(),
-            target.workspace_id,
         ));
         self.file_timer = cx.start_timeout(if self.query.trim().is_empty() {
             0.0
@@ -551,7 +543,7 @@ impl CommandCenterPanel {
     }
 
     fn run_file_search(&mut self, ctx: &UiContext) {
-        let Some((generation, host_id, cwd, query, _)) = self.pending_search.take() else {
+        let Some((generation, host_id, cwd, query)) = self.pending_search.take() else {
             return;
         };
         if generation != self.file_generation {
@@ -571,7 +563,7 @@ impl CommandCenterPanel {
         for effect in self.pending_effects.drain(..) {
             ctx.effects.push(effect);
         }
-        let mut changed = false;
+        let mut changed = self.open && self.models.handle(ctx);
         for (req, result) in self.pending.take_raw(&ctx.events) {
             let Req::Files { generation } = req;
             if !self.open || generation != self.file_generation {
@@ -618,11 +610,7 @@ impl CommandCenterPanel {
                         | paseo_gui_core::CoreEvent::Disconnected { .. }
                 )
             });
-        if self.open && relevant {
-            self.sync_file_search(cx, ctx);
-            changed = true;
-        }
-        if self.open && changed {
+        if self.open && (changed || relevant) {
             self.present(cx, ctx);
             self.view.widget(id!(list)).redraw(cx);
         }
@@ -810,13 +798,43 @@ impl CommandCenterPanel {
             true,
             "",
         ));
-        if let Some(session) = selected.as_ref().filter(|t| t.kind == "agent") {
+        if selected
+            .as_ref()
+            .is_some_and(|t| !t.server_id.is_empty() && !t.cwd.is_empty())
+        {
+            out.push(root(
+                "search-files",
+                2,
+                t("settings.shortcuts.help.searchFiles"),
+                "search",
+                &["files", "file", "파일"],
+                Run::Filter(Filter::Files),
+                true,
+                "search-files",
+            ));
+        }
+        if selected.as_ref().is_some_and(models::eligible) {
+            out.push(root(
+                "select-model",
+                2,
+                t("modelSelector.selectModel"),
+                "bot",
+                &["models", "switch model", "모델", "전환"],
+                Run::Filter(Filter::Models),
+                false,
+                "",
+            ));
+        }
+        if let Some(session) = selected.as_ref().filter(|target| {
+            target.kind == "agent" && target.id.as_deref().is_some_and(|id| !id.is_empty())
+        }) {
             out.push(root(
                 "session-tools",
                 4,
                 t("work.tools"),
                 "blocks",
                 &[
+                    "tools",
                     "teams",
                     "handoff",
                     "workflows",
@@ -836,6 +854,30 @@ impl CommandCenterPanel {
                 false,
                 "",
             ));
+            if host::host(&ctx.state, &session.server_id).is_some_and(|h| h.supports("agentDesk")) {
+                let tools = t("work.tools");
+                let tab_key = session.key();
+                for (rank, &(area, icon)) in crate::shell::sheets::desk::TOOLS.iter().enumerate() {
+                    out.push(Contribution {
+                        id: format!("desk:{area}"),
+                        group: "tools".into(),
+                        group_rank: 1,
+                        rank: rank as i64,
+                        keywords: vec![area.into(), tools.clone(), "tools".into(), "도구".into()],
+                        query_only: true,
+                        title: t(&format!("desk.{area}")),
+                        section_title: tools.clone(),
+                        icon,
+                        shortcut: String::new(),
+                        run: command(
+                            "session.desk",
+                            json!({
+                                "area": area, "tabKey": tab_key, "cwd": session.cwd,
+                            }),
+                        ),
+                    });
+                }
+            }
         }
         out.push(root(
             "schedules",
@@ -876,7 +918,7 @@ impl CommandCenterPanel {
             false,
             "toggle-settings",
         ));
-        if shortcuts {
+        if !host::is_mobile() {
             out.push(root(
                 "keyboard-shortcuts",
                 7,
@@ -961,7 +1003,9 @@ impl CommandCenterPanel {
                 "",
             ));
         }
-        out.extend(settings_pages(host_id.as_deref()));
+        if matches!(self.filter, Filter::All | Filter::Settings) {
+            out.extend(settings_pages(host_id.as_deref()));
+        }
         out.push(root(
             "toggle-left-sidebar",
             8,
@@ -982,7 +1026,20 @@ impl CommandCenterPanel {
             true,
             "toggle-left-sidebar",
         ));
-        out.extend(self.session_contributions(ctx, &shortcut));
+        if matches!(self.filter, Filter::All | Filter::Commands) {
+            out.extend(self.session_contributions(ctx, &shortcut));
+        }
+        if self.filter != Filter::All {
+            out.retain(|entry| match self.filter {
+                Filter::Commands => matches!(entry.group.as_str(), "actions" | "session"),
+                Filter::Settings => entry.group == "settings",
+                Filter::Tools => entry.group == "tools" || entry.id == "root:session-tools",
+                _ => false,
+            });
+            for entry in &mut out {
+                entry.query_only = false;
+            }
+        }
         out.sort_by(results::compare_contributions);
         out
     }
@@ -1057,6 +1114,57 @@ impl CommandCenterPanel {
         let copied = t("common.states.copied");
         let path = target.cwd.clone();
         let mut out = Vec::new();
+        for (delta, help, icon) in [
+            (-1, "session-prev", "arrow-left"),
+            (1, "session-next", "arrow-right"),
+        ] {
+            out.push(item(
+                help,
+                27 + delta,
+                crate::shell::shortcuts::help_label(help, help),
+                icon,
+                kw(&["session", "switch", "navigate", "세션"]),
+                command("session.navigate.relative", json!({ "delta": delta })),
+                true,
+                help,
+            ));
+        }
+        if target.kind == "agent"
+            && let Some(id) = target.id.as_deref()
+        {
+            // Use the owning conversation's live menu facts and labels. Don't
+            // expose destructive actions as the default result of a text match.
+            let tab_key = target.key();
+            for (action, label) in
+                crate::features::timeline::conversation_actions(&target.server_id, id)
+            {
+                let (icon, words, help) = match action.as_str() {
+                    "find" => ("search", "find search", "find-in-conversation"),
+                    "outline" => ("list-filter", "outline", ""),
+                    "tools" => ("blocks", "expand collapse tool calls", ""),
+                    "sync" => ("refresh-cw", "sync history", ""),
+                    "rename" => ("pencil", "rename title", ""),
+                    "fork" => ("git-branch", "fork branch", ""),
+                    "usage" => ("activity", "usage tokens", ""),
+                    _ => continue,
+                };
+                out.push(item(
+                    &format!("conversation:{action}"),
+                    28,
+                    label,
+                    icon,
+                    kw(&[words, "session", "conversation", "대화", "세션"]),
+                    command(
+                        "command-center.conversation",
+                        json!({
+                            "tabKey": tab_key, "cwd": target.cwd, "action": action,
+                        }),
+                    ),
+                    true,
+                    help,
+                ));
+            }
+        }
         if !target.workspace_id.is_empty() {
             out.push(item(
                 "tab:new-terminal",
@@ -1389,8 +1497,7 @@ impl CommandCenterPanel {
         out
     }
 
-    /// Sessions are listed directly below the action sections.
-    fn built_in_sections(&self, ctx: &UiContext) -> Vec<Section> {
+    fn session_section(&self, ctx: &UiContext) -> Section {
         let hosts = host::hosts(&ctx.state);
         let show_host = hosts.len() > 1;
         let mut agents = Vec::new();
@@ -1405,7 +1512,7 @@ impl CommandCenterPanel {
                 let target =
                     crate::shell::commands::navigation_agent_target(host.id(), agent, None);
                 let mut row = ResultRow::new(
-                    format!("agent:{}:{}", host.id(), str_of(agent, "id")),
+                    target.key(),
                     Kind::Agent,
                     results::agent_label(str_of(agent, "title"))
                         .unwrap_or_else(|| t("workspace.tabs.loading")),
@@ -1418,7 +1525,13 @@ impl CommandCenterPanel {
                     show_host.then_some(label.as_str()),
                     Some(&directory),
                 ]);
-                row.hidden = vec![str_of(agent, "cwd").to_owned()];
+                row.hidden = vec![
+                    str_of(agent, "cwd").to_owned(),
+                    str_of(agent, "id").to_owned(),
+                    str_of(agent, "provider").to_owned(),
+                    str_of(agent, "model").to_owned(),
+                    host.id().to_owned(),
+                ];
                 row.activity_at = parse_ms(
                     agent
                         .get("lastActivityAt")
@@ -1432,28 +1545,38 @@ impl CommandCenterPanel {
                 agents.push(row);
             }
         }
-        vec![Section {
+        let results = results::rank_built_in(agents, &self.query, self.filter == Filter::Sessions);
+        Section {
             id: "sessions".into(),
-            band: 1,
+            band: i64::from(self.query.trim().is_empty()),
             rank: 3,
             title: Some(t("shell.commandCenter.sessions")),
-            results: results::rank_built_in(agents, &self.query),
-            score: None,
-        }]
+            score: results.first().and_then(|row| row.score),
+            results,
+        }
     }
 
-    /// Daemon-matched file rows carry no client score, so they are pinned (rank 4).
+    /// Preserve daemon ordering within the section, even when the daemon matches
+    /// a file the local scorer would omit.
     fn file_section(&self, ctx: &UiContext) -> Section {
         let target = Self::target(ctx);
-        let rows = match &target {
+        let rows: Vec<_> = match &target {
             Some(target) => self
                 .file_entries
                 .iter()
                 .map(|(path, name, directory)| {
-                    let effect = UiEffect::OpenFile {
-                        host_id: target.server_id.clone(),
-                        workspace_id: target.workspace_id.clone(),
-                        path: path.clone(),
+                    // These are literal directory entries, not links. Preserve
+                    // the owner's cwd and filenames containing a "#L" suffix.
+                    let effect = UiEffect::OpenTab {
+                        target: PanelTarget::new(
+                            "file",
+                            &target.server_id,
+                            &target.workspace_id,
+                            &target.cwd,
+                        )
+                        .with_id(path)
+                        .with_data(json!({"path": path})),
+                        placement: TabPlacement::Main,
                     };
                     let mut row = ResultRow::new(
                         format!("file:{path}"),
@@ -1462,43 +1585,62 @@ impl CommandCenterPanel {
                         Run::Effect(effect),
                     );
                     row.subtitle = directory.clone();
+                    row.score = results::score_fields(&self.query, &[name, path], &[]);
                     row.icon = Icon::File(name.clone());
                     row
                 })
                 .collect(),
             None => Vec::new(),
         };
+        let score = rows.first().and_then(|row| row.score);
         Section {
             id: "files".into(),
-            band: 1,
+            band: i64::from(score.is_none()),
             rank: 4,
             title: Some(t("shell.commandCenter.files")),
             results: rows,
-            score: None,
+            score,
         }
+    }
+
+    fn sections(&self, ctx: &UiContext) -> Vec<Section> {
+        match self.filter {
+            Filter::Picker => return vec![filter_picker(ctx.layout.selected_target())],
+            Filter::Files => return vec![self.file_section(ctx)],
+            Filter::Sessions => return vec![self.session_section(ctx)],
+            Filter::Models => return self.models.section(ctx, &self.query).into_iter().collect(),
+            _ => {}
+        }
+        let mut sections = results::contribution_sections(&self.contributions(ctx), &self.query);
+        if self.filter == Filter::All {
+            sections.push(self.session_section(ctx));
+            if !self.query.trim().is_empty() {
+                sections.push(self.file_section(ctx));
+                sections.extend(self.models.section(ctx, &self.query));
+            }
+        }
+        sections
     }
 
     fn rebuild(&mut self, cx: &mut Cx, ctx: &UiContext) {
         let previous_active = self.active_id.clone();
-        let sections = if self.files_scope {
-            vec![self.file_section(ctx)]
-        } else {
-            let mut sections =
-                results::contribution_sections(&self.contributions(ctx), &self.query);
-            sections.push(self.file_section(ctx));
-            sections.extend(self.built_in_sections(ctx));
-            sections
-        };
-        let projection = results::project_rows(sections);
-        if !self.selection_frozen() {
-            let ids: Vec<String> = projection
-                .selectable
-                .iter()
-                .filter_map(|i| row_id(&projection.rows[*i]))
-                .collect();
-            if !self.active_id.as_ref().is_some_and(|id| ids.contains(id)) {
-                self.active_id = ids.first().cloned();
-            }
+        let projection = results::project_rows(self.sections(ctx));
+        // Late file/model results may outrank commands. Follow the best match
+        // until the user has moved the highlight, then preserve their choice.
+        if !self.moved || !projection.rows.iter().any(|row| {
+            matches!(row, ListRow::Result(result) if Some(&result.id) == self.active_id.as_ref())
+        }) {
+            self.active_id = projection.selectable.first()
+                .and_then(|i| row_id(&projection.rows[*i]))
+                .map(str::to_owned);
+            self.moved = false;
+        } else if let Some(old) = &self.projection {
+            // Inserting async sections above a keyboard selection can push it
+            // off screen even when the selected identity itself didn't change.
+            let position = |projection: &Projection| {
+                projection.rows.iter().position(|row| row_id(row) == self.active_id.as_deref())
+            };
+            self.reveal_pending |= position(old) != position(&projection);
         }
         let query_changed = self.row_query != self.query;
         let list = self.view.portal_list(id!(list));
@@ -1510,7 +1652,7 @@ impl CommandCenterPanel {
                 .is_some_and(|old| same_row(old, row));
             let selection_changed = previous_active != self.active_id
                 && row_id(row).is_some_and(|id| {
-                    previous_active.as_ref() == Some(&id) || self.active_id.as_ref() == Some(&id)
+                    previous_active.as_deref() == Some(id) || self.active_id.as_deref() == Some(id)
                 });
             if (!same || query_changed || selection_changed)
                 && let Some((_, item)) = list.get_item(index)
@@ -1524,54 +1666,65 @@ impl CommandCenterPanel {
         self.projection = Some(projection);
     }
 
-    fn selection_frozen(&self) -> bool {
-        self.files_scope && self.file_loading
-    }
-
     fn move_active(&mut self, delta: isize) {
         let Some(projection) = &self.projection else {
             return;
         };
-        if self.selection_frozen() || projection.selectable.is_empty() {
+        let rows = &projection.selectable;
+        if rows.is_empty() {
             return;
         }
-        let ids: Vec<String> = projection
-            .selectable
-            .iter()
-            .filter_map(|i| row_id(&projection.rows[*i]))
-            .collect();
-        let current = self
-            .active_id
-            .as_ref()
-            .and_then(|id| ids.iter().position(|i| i == id));
-        let start = match current {
-            None if delta < 0 => 0,
-            None => ids.len() - 1,
-            Some(position) => position,
-        } as isize;
-        let next = (start + delta).rem_euclid(ids.len() as isize) as usize;
-        self.active_id = Some(ids[next].clone());
+        let current = rows.iter().position(|i| {
+            matches!(&projection.rows[*i], ListRow::Result(result) if Some(&result.id) == self.active_id.as_ref())
+        });
+        let start = current.unwrap_or(if delta < 0 { 0 } else { rows.len() - 1 });
+        let next = (start as isize + delta).rem_euclid(rows.len() as isize) as usize;
+        self.active_id = row_id(&projection.rows[rows[next]]).map(str::to_owned);
+        self.moved = true;
         self.reveal_pending = true;
     }
 
     fn select(&mut self, cx: &mut Cx, scope: &mut Scope, row: ResultRow) {
-        self.close_panel(cx);
-        let uid = self.widget_uid();
-        match row.run {
-            Run::Command(action, args) => cx.widget_action(
-                uid,
-                &scope.path,
-                CommandCenterAction::Command { action, args },
-            ),
-            Run::Effect(effect) => self.pending_effects.push(effect),
-            Run::Error(message) => self.pending_effects.push(UiEffect::Toast {
+        let effect = match row.run {
+            Run::Filter(filter) => {
+                if self.filter != Filter::Picker {
+                    self.query.clear();
+                    self.view.wa_input(id!(query)).set_text(cx, "");
+                }
+                self.set_filter(cx, scope, filter);
+                return;
+            }
+            Run::Command(action, args) => UiEffect::RunCommand { action, args },
+            Run::Effect(effect) => effect,
+            Run::Error(message) => UiEffect::Toast {
                 message,
                 is_error: true,
-            }),
+            },
+        };
+        // Widget actions are broadcast to every window. Deliver the actual
+        // command through this window's context, never another open palette.
+        self.dismiss(cx, scope);
+        if let Some(ctx) = scope.data.get_mut::<UiContext>() {
+            // Settings deliberately survives ordinary background tab changes.
+            // An explicit selection here should instead show its destination.
+            if matches!(&effect, UiEffect::OpenTab { .. })
+                || matches!(&effect, UiEffect::RunCommand { action, .. }
+                    if action == "agent.new" || action.starts_with("workspace.")
+                    || action.starts_with("session.navigate.") || action.starts_with("sidebar."))
+            {
+                ctx.push(UiEffect::Navigate(crate::common::Route::Welcome));
+            }
+            ctx.push(effect);
         }
+    }
+
+    fn dismiss(&mut self, cx: &mut Cx, scope: &mut Scope) {
+        self.close_panel(cx);
         if let Some(ctx) = scope.data.get_mut::<UiContext>() {
             ctx.effects.append(&mut self.pending_effects);
         }
+        // The shell mirrors the modal's open flag on its next action batch.
+        cx.widget_action(self.widget_uid(), &scope.path, ModalAction::Dismissed);
     }
 
     fn close_panel(&mut self, cx: &mut Cx) {
@@ -1579,6 +1732,13 @@ impl CommandCenterPanel {
             self.open = false;
             self.focus_query = false;
             self.pending_search = None;
+            self.file_request = None;
+            self.file_loading = false;
+            self.file_error = None;
+            self.file_entries.clear();
+            self.pending.forget(|_| true);
+            self.models = Catalog::default();
+            self.shortcuts.reset(cx);
             let query = self.view.wa_input(id!(query));
             query.input().release_focus(cx);
             self.pending_effects.push(UiEffect::SetFocusScope {
@@ -1591,13 +1751,23 @@ impl CommandCenterPanel {
         }
     }
 
-    fn set_files_scope(&mut self, cx: &mut Cx, ctx: Option<&UiContext>, files: bool) {
-        self.files_scope = files;
+    fn toggle_picker(&mut self, cx: &mut Cx, scope: &mut Scope) {
+        let filter = if self.filter == Filter::Picker {
+            Filter::All
+        } else {
+            Filter::Picker
+        };
+        self.set_filter(cx, scope, filter);
+    }
+
+    fn set_filter(&mut self, cx: &mut Cx, scope: &mut Scope, filter: Filter) {
+        self.filter = filter;
         self.active_id = None;
+        self.moved = false;
         self.reveal_pending = true;
         self.scroll_reset = true;
-        if let Some(ctx) = ctx {
-            self.sync_file_search(cx, ctx);
+        self.focus_query = true;
+        if let Some(ctx) = scope.data.get_mut::<UiContext>() {
             self.present(cx, ctx);
         }
         self.view.widget(id!(list)).redraw(cx);
@@ -1606,21 +1776,55 @@ impl CommandCenterPanel {
     fn present(&mut self, cx: &mut Cx, ctx: &UiContext) {
         let view = self.root();
         self.compact = ctx.compact;
+        self.presentation_key = Some((ctx.layout.selected.clone(), crate::theme::epoch()));
+        self.shortcuts.update_palette(ctx.preferences());
+        self.sync_file_search(cx, ctx);
+        let search_models = self.filter == Filter::Models
+            || (self.filter == Filter::All && !self.query.trim().is_empty());
+        if search_models {
+            self.models.sync(ctx);
+        }
         self.rebuild(cx, ctx);
-        view.widget(id!(scope_chip))
-            .set_visible(cx, self.files_scope);
-        view.wa_button(id!(scope_chip))
-            .set_text(cx, &t("shell.commandCenter.files"));
-        view.wa_input(id!(query)).set_empty_text(
+        let scoped = !matches!(self.filter, Filter::All | Filter::Picker);
+        view.widget(id!(filters)).set_visible(cx, !scoped);
+        let filters = view.wa_button(id!(filters));
+        let picking = self.filter == Filter::Picker;
+        filters.set_icon(cx, if picking { "x" } else { "list-filter" });
+        filters.set_tooltip(
             cx,
-            t(if self.files_scope {
-                "shell.commandCenter.filePlaceholder"
+            &t(if picking {
+                "palette.all"
             } else {
-                "shell.commandCenter.placeholder"
+                "palette.filter"
             }),
         );
-        view.widget(id!(file_spinner))
-            .set_visible(cx, self.file_loading);
+        view.widget(id!(scope_chip)).set_visible(cx, scoped);
+        let chip = view.wa_button(id!(scope_chip));
+        chip.set_icon(cx, self.filter.icon());
+        // Leave a useful editor even at large system text sizes. The list still
+        // names the active scope in its section header.
+        let icon_only = ctx.compact && crate::theme::current_typography().ui_size(14.0) > 18.0;
+        chip.set_text(
+            cx,
+            &if icon_only {
+                String::new()
+            } else {
+                t(self.filter.label())
+            },
+        );
+        chip.set_tooltip(cx, &t("palette.all"));
+        view.wa_input(id!(query)).set_empty_text(
+            cx,
+            t(match self.filter {
+                Filter::Files => "shell.commandCenter.filePlaceholder",
+                Filter::Models => "modelSelector.searchPlaceholder",
+                Filter::Picker => "palette.filter",
+                Filter::All => "palette.placeholder",
+                _ => "common.placeholders.search",
+            }),
+        );
+        let loading = self.file_loading || (search_models && self.models.loading());
+        view.widget(id!(file_spinner)).set_visible(cx, loading);
         let error = self
             .file_error
             .as_ref()
@@ -1628,15 +1832,19 @@ impl CommandCenterPanel {
             .unwrap_or_default();
         set_optional(cx, &view.widget(id!(file_error)), &error);
         let empty = self.projection.as_ref().is_some_and(|p| p.rows.is_empty())
-            && !self.file_loading
+            && !loading
             && self.file_error.is_none();
         set_optional(
             cx,
             &view.widget(id!(no_matches)),
-            if empty {
-                t("shell.commandCenter.noMatches")
-            } else {
+            if !empty {
                 String::new()
+            } else if self.filter == Filter::Files && self.file_request.is_none() {
+                t("palette.needDirectory")
+            } else if self.filter == Filter::Models && self.models.unavailable() {
+                t("palette.modelUnavailable")
+            } else {
+                t("shell.commandCenter.noMatches")
             }
             .as_str(),
         );
@@ -1644,9 +1852,9 @@ impl CommandCenterPanel {
         let footer = if host::is_mobile() || self.compact {
             String::new()
         } else {
-            let mut text = t("shell.commandCenter.keyHints");
+            let mut text = t("palette.keys");
             let files = Self::shortcut(ctx, "search-files");
-            if !self.files_scope && !files.is_empty() {
+            if self.filter != Filter::Files && !files.is_empty() {
                 text = format!(
                     "{text} · {}",
                     ta("shell.commandCenter.filesHint", &[("shortcut", &files)])
@@ -1654,10 +1862,7 @@ impl CommandCenterPanel {
             }
             text
         };
-        view.widget(id!(footer_rule))
-            .set_visible(cx, !footer.is_empty());
         set_optional(cx, &view.widget(id!(footer)), &footer);
-        self.presentation_prepared = true;
     }
 
     /// Sizes the list to its rows within the room the chrome leaves under the panel's cap,
@@ -1672,8 +1877,17 @@ impl CommandCenterPanel {
             .iter()
             .map(|row| results::row_height(row, compact))
             .collect();
-        let room = self.max_height - self.chrome.unwrap_or(ESTIMATED_CHROME);
-        let height = results::list_height(&heights, room);
+        let room = (self.max_height - self.chrome.unwrap_or(ESTIMATED_CHROME)).max(0.0);
+        let height = if projection
+            .selectable
+            .first()
+            .is_some_and(|first| heights[..=*first].iter().sum::<f64>() > room)
+        {
+            // Never round a short landscape viewport down to just a heading.
+            room
+        } else {
+            results::list_height(&heights, room)
+        };
         if (height - self.list_height).abs() > 0.5 {
             self.list_height = height;
             self.view
@@ -1691,9 +1905,12 @@ impl CommandCenterPanel {
             && let Some(index) = projection
                 .rows
                 .iter()
-                .position(|r| row_id(r).as_deref() == Some(active.as_str()))
+                .position(|r| row_id(r) == Some(active.as_str()))
         {
-            let (top, bottom) = results::reveal_span(&projection.rows, index);
+            let (mut top, bottom) = results::reveal_span(&projection.rows, index);
+            if heights[top..=bottom].iter().sum::<f64>() > height {
+                top = bottom;
+            }
             let current = (list.first_id(), list.scroll_position());
             if let Some((first, scroll)) =
                 results::reveal_anchor(&heights, current, height, top, bottom)
@@ -1702,9 +1919,7 @@ impl CommandCenterPanel {
                 list.redraw(cx);
             }
         }
-        if !self.file_loading {
-            self.reveal_pending = false;
-        }
+        self.reveal_pending = false;
     }
 
     /// Records the drawn chrome around the list; a change lays the list out again next frame
@@ -1714,6 +1929,7 @@ impl CommandCenterPanel {
             + self.view.widget(id!(chrome_bottom)).area().rect(cx).size.y;
         if self.chrome.is_none_or(|old| (old - chrome).abs() > 0.5) {
             self.chrome = Some(chrome);
+            self.reveal_pending = true;
             self.relayout = cx.new_next_frame();
         }
     }
@@ -1741,7 +1957,13 @@ impl CommandCenterPanel {
                     let layout = (height, -1.0);
                     if self.row_layouts.get(&item.widget_uid()) != Some(&layout) {
                         self.row_layouts.insert(item.widget_uid(), layout);
-                        item.apply_over(cx, live! { height: (height), optimize: DrawList });
+                        let label_height = crate::shell::chrome::text_line_height(
+                            results::SECTION_TITLE_HEIGHT,
+                            12.0,
+                        );
+                        item.apply_over(cx, live! {
+                            height: (height), optimize: DrawList, title = { height: (label_height) }
+                        });
                     }
                     item.widget(id!(divider)).set_visible(cx, *divider);
                     set_optional(cx, &item.widget(id!(title)), title.as_deref().unwrap_or(""));
@@ -1772,8 +1994,26 @@ impl CommandCenterPanel {
                             live! { height: (height), padding: { top: (inset), bottom: (inset) }, optimize: DrawList },
                         );
                     }
-                    let query = self.query.as_str();
+                    let query = if self.filter == Filter::Picker {
+                        ""
+                    } else {
+                        &self.query
+                    };
                     let title = item.wa_match_text(id!(title));
+                    let two_lines = result.two_line();
+                    title.set_line_height(
+                        cx,
+                        crate::shell::chrome::text_line_height(
+                            if two_lines { 18.0 } else { 20.0 },
+                            14.0,
+                        ),
+                    );
+                    if two_lines {
+                        item.wa_match_text(id!(subtitle)).set_line_height(
+                            cx,
+                            crate::shell::chrome::text_line_height(16.0, 12.0),
+                        );
+                    }
                     match result.kind {
                         Kind::File => {
                             let mut spans = vec![MatchSpan::new(&result.title, query, false)];
@@ -1787,7 +2027,7 @@ impl CommandCenterPanel {
                             }
                             title.set(cx, spans, None);
                         }
-                        Kind::Agent => {
+                        Kind::Agent | Kind::Action if two_lines => {
                             title.set(cx, vec![MatchSpan::new(&result.title, query, false)], None);
                             // Never match or truncate the relative timestamp.
                             item.wa_match_text(id!(subtitle)).set(
@@ -1796,18 +2036,9 @@ impl CommandCenterPanel {
                                 result.activity_at,
                             );
                         }
-                        Kind::Action => {
-                            // A one-line action keeps the 20px line; with a subtitle 18 + 16.
-                            let single = result.subtitle.is_empty();
-                            title.set_line_height(cx, if single { 20.0 } else { 18.0 });
+                        Kind::Action | Kind::Agent => {
                             title.set(cx, vec![MatchSpan::new(&result.title, query, false)], None);
-                            let subtitle = item.wa_match_text(id!(subtitle));
-                            subtitle.set_visible(cx, !single);
-                            subtitle.set(
-                                cx,
-                                vec![MatchSpan::new(&result.subtitle, query, true)],
-                                None,
-                            );
+                            item.wa_match_text(id!(subtitle)).set_visible(cx, false);
                             let shortcut = item.widget(id!(shortcut));
                             shortcut.set_visible(cx, !result.shortcut.is_empty());
                             shortcut
@@ -1856,9 +2087,47 @@ impl CommandCenterPanel {
     }
 }
 
-fn row_id(row: &ListRow) -> Option<String> {
+fn filter_picker(target: Option<&PanelTarget>) -> Section {
+    let mut results = Vec::new();
+    for filter in [
+        Filter::Sessions,
+        Filter::Models,
+        Filter::Files,
+        Filter::Commands,
+        Filter::Settings,
+        Filter::Tools,
+        Filter::All,
+    ] {
+        let available = match filter {
+            Filter::Models => target.is_some_and(models::eligible),
+            Filter::Files => target.is_some_and(|t| !t.server_id.is_empty() && !t.cwd.is_empty()),
+            Filter::Tools => target.is_some_and(|t| t.kind == "agent" && t.id.is_some()),
+            _ => true,
+        };
+        if available {
+            let mut row = ResultRow::new(
+                format!("filter:{filter:?}"),
+                Kind::Action,
+                t(filter.label()),
+                Run::Filter(filter),
+            );
+            row.icon = Icon::Glyph(filter.icon());
+            results.push(row);
+        }
+    }
+    Section {
+        id: "filters".into(),
+        band: 0,
+        rank: 0,
+        title: Some(t("palette.filter")),
+        results,
+        score: None,
+    }
+}
+
+fn row_id(row: &ListRow) -> Option<&str> {
     match row {
-        ListRow::Result(result) => Some(result.id.clone()),
+        ListRow::Result(result) => Some(result.id.as_str()),
         ListRow::Section { .. } => None,
     }
 }
@@ -1874,11 +2143,7 @@ fn next_attention(ctx: &UiContext, selected: Option<&PanelTarget>) -> Option<UiE
     for h in &hosts {
         for entry in h.agents() {
             let agent = agent_of(entry);
-            if !listed_agent(agent)
-                || !str_of(object_of(agent, "labels"), "paseo.parent-agent-id")
-                    .trim()
-                    .is_empty()
-            {
+            if !listed_agent(agent) {
                 continue;
             }
             if current
@@ -2219,16 +2484,35 @@ impl Widget for CommandCenterPanel {
             }
             return;
         }
-        // Backspace in an empty scoped query drops the Files scope.
+        self.shortcuts.handle_timer(event);
         if let Event::KeyDown(key) = event {
-            let input = self.view.wa_input(id!(query));
-            if key.key_code == KeyCode::Backspace
-                && self.files_scope
-                && self.query.trim().is_empty()
-                && input.key_focus(cx)
+            // Shell shortcuts are suppressed while a modal owns keyboard input.
+            if let Some(dispatch) = self.shortcuts.handle_key(cx, key, "editable", false) {
+                if let Some(dispatch) = dispatch {
+                    match dispatch.action.as_str() {
+                        "command-center.toggle" => self.dismiss(cx, scope),
+                        "command-center.files" => self.set_filter(cx, scope, Filter::Files),
+                        _ => unreachable!(),
+                    }
+                }
+                return;
+            }
+            if key.key_code == KeyCode::Tab
+                && !key.modifiers.control
+                && !key.modifiers.logo
+                && !key.modifiers.alt
             {
-                let ctx = scope.data.get_mut::<UiContext>();
-                self.set_files_scope(cx, ctx.as_deref(), false);
+                if !key.is_repeat {
+                    self.toggle_picker(cx, scope);
+                }
+                return;
+            }
+            if key.key_code == KeyCode::Backspace
+                && self.filter != Filter::All
+                && self.query.is_empty()
+                && self.view.wa_input(id!(query)).key_focus(cx)
+            {
+                self.set_filter(cx, scope, Filter::All);
                 return;
             }
         }
@@ -2238,7 +2522,7 @@ impl Widget for CommandCenterPanel {
         };
         let view = self.root();
         if !view.wa_modal(id!(modal)).is_open() {
-            self.close_panel(cx);
+            self.dismiss(cx, scope);
             return;
         }
         let input = view.wa_input(id!(query));
@@ -2246,11 +2530,14 @@ impl Widget for CommandCenterPanel {
             && text != self.query
         {
             self.query = text;
+            if self.filter == Filter::Picker {
+                self.filter = Filter::All;
+            }
             self.active_id = None;
+            self.moved = false;
             self.reveal_pending = true;
             self.scroll_reset = true;
             if let Some(ctx) = scope.data.get_mut::<UiContext>() {
-                self.sync_file_search(cx, ctx);
                 self.present(cx, ctx);
             }
             self.view.widget(id!(list)).redraw(cx);
@@ -2269,13 +2556,13 @@ impl Widget for CommandCenterPanel {
                 if let Some(projection) = &self.projection {
                     for (index, row) in projection.rows.iter().enumerate() {
                         let Some(id) = row_id(row) else { continue };
-                        if (previous.as_deref() == Some(id.as_str())
-                            || self.active_id.as_deref() == Some(id.as_str()))
+                        if (previous.as_deref() == Some(id)
+                            || self.active_id.as_deref() == Some(id))
                             && let Some((_, item)) = list.get_item(index)
                         {
                             item.as_surface().set_role(
                                 cx,
-                                if self.active_id.as_deref() == Some(id.as_str()) {
+                                if self.active_id.as_deref() == Some(id) {
                                     SurfaceRole::Surface1
                                 } else {
                                     SurfaceRole::Transparent
@@ -2288,12 +2575,16 @@ impl Widget for CommandCenterPanel {
             }
         }
         if input.escaped(actions) {
-            self.close_panel(cx);
+            self.dismiss(cx, scope);
+            return;
+        }
+        if view.wa_button(id!(filters)).clicked(actions) {
+            self.toggle_picker(cx, scope);
             return;
         }
         if view.wa_button(id!(scope_chip)).clicked(actions) {
-            let ctx = scope.data.get_mut::<UiContext>();
-            self.set_files_scope(cx, ctx.as_deref(), false);
+            self.set_filter(cx, scope, Filter::All);
+            return;
         }
         let chosen = if input.returned(actions).is_some() {
             self.active_id.clone()
@@ -2309,6 +2600,7 @@ impl Widget for CommandCenterPanel {
                                 .as_ref()
                                 .and_then(|p| p.rows.get(index))
                                 .and_then(row_id)
+                                .map(str::to_owned)
                         })
                         .flatten()
                 })
@@ -2332,10 +2624,15 @@ impl Widget for CommandCenterPanel {
         }
         let compact = scope.data.get_mut::<UiContext>().map(|ctx| {
             let compact = ctx.compact;
-            let prepared = std::mem::take(&mut self.presentation_prepared);
-            if !prepared || self.compact != compact {
+            if self.compact != compact
+                || self
+                    .presentation_key
+                    .as_ref()
+                    .is_none_or(|(selected, epoch)| {
+                        *selected != ctx.layout.selected || *epoch != crate::theme::epoch()
+                    })
+            {
                 self.present(cx, ctx);
-                self.presentation_prepared = false;
             }
             compact
         });
@@ -2369,6 +2666,7 @@ impl Widget for CommandCenterPanel {
                 )
             };
             self.max_height = height;
+            self.reveal_pending = true;
             self.view
                 .widget(id!(modal))
                 .apply_over(cx, live! { align: { y: (align_y) } });
@@ -2408,10 +2706,11 @@ impl CommandCenterPanelRef {
             return;
         };
         inner.open = true;
-        inner.presentation_prepared = false;
-        inner.files_scope = files;
+        inner.presentation_key = None;
+        inner.filter = if files { Filter::Files } else { Filter::All };
         inner.query.clear();
         inner.active_id = None;
+        inner.moved = false;
         inner.reveal_pending = true;
         inner.scroll_reset = true;
         inner.file_request = None;
@@ -2441,6 +2740,36 @@ impl CommandCenterPanelRef {
 #[cfg(test)]
 mod redraw_tests {
     use super::*;
+
+    #[test]
+    fn session_search_does_not_expose_internal_or_managed_children() {
+        assert!(listed_agent(&json!({"id":"top","parentAgentId":null})));
+        assert!(!listed_agent(&json!({"id":"hidden","internal":true})));
+        assert!(!listed_agent(
+            &json!({"id":"archived","archivedAt":"2026-01-01"})
+        ));
+        assert!(!listed_agent(
+            &json!({"id":"child","labels":{"paseo.parent-agent-id":"parent"}})
+        ));
+    }
+
+    #[test]
+    fn filter_picker_only_offers_actions_with_a_destination() {
+        let has = |target: Option<&PanelTarget>, filter| {
+            filter_picker(target)
+                .results
+                .iter()
+                .any(|row| matches!(row.run, Run::Filter(value) if value == filter))
+        };
+        let draft = PanelTarget::new("draft", "host", "space", "/repo").with_id("draft");
+        let session = PanelTarget::agent("host", "space", "/repo", "agent", "Session");
+        assert!(has(None, Filter::Settings));
+        assert!(!has(None, Filter::Files));
+        assert!(!has(None, Filter::Models));
+        assert!(has(Some(&draft), Filter::Models));
+        assert!(!has(Some(&draft), Filter::Tools));
+        assert!(has(Some(&session), Filter::Tools));
+    }
 
     #[test]
     fn command_center_retains_rows_when_only_activation_changes() {

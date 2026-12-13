@@ -18,6 +18,9 @@ pub const MOBILE_APP_ID: &str = "sh.paseo.sessions";
 pub const MACOS_BUNDLE: &str = "Passession.app";
 const IOS_BUNDLE: &str = "Passession.app";
 const IOS_EXECUTABLE: &str = "paseo-sessions";
+const IOS_SHARE: &str = "PlugIns/PassessionShare.appex";
+const IOS_SHARE_ID: &str = "sh.paseo.sessions.share";
+const IOS_SHARE_GROUP: &str = "group.sh.paseo.sessions";
 const CARGO_BIN: &str = "paseo-sessions";
 /// The browser client's crate and Rust target; the daemon component ships its bundle.
 pub(crate) const WEB_PACKAGE: &str = "paseo-gui-web";
@@ -1261,47 +1264,181 @@ fn build_ios_native(
     let metadata = notices::cargo_metadata(triple)?;
     let packaged = stage_resources(&metadata, "paseo-gui", &app.join("makepad"))?;
     stage_notices(&metadata, &packaged, "ios", &app, &tailnet.notices)?;
+    build_ios_share(&app, identity, simulator, &minimum)?;
     Ok(app)
+}
+
+fn build_ios_share(app: &Path, identity: &Identity, simulator: bool, minimum: &str) -> Result<()> {
+    let source = ios_template()?.join("Share");
+    let bundle = app.join(IOS_SHARE);
+    let plist = bundle.join("Info.plist");
+    text(
+        &plist,
+        substitute(
+            &fs::read_to_string(source.join("Info.plist"))?,
+            &[
+                ("PASEO_VERSION", &identity.version),
+                ("PASEO_BUILD_NUMBER", &identity.build_number.to_string()),
+                ("MINIMUM_OS_VERSION", minimum),
+            ],
+        )?,
+        0o644,
+    )?;
+    ensure!(
+        plist_value(&plist, "CFBundleIdentifier")? == IOS_SHARE_ID,
+        "The Share extension must use {IOS_SHARE_ID}"
+    );
+    for language in ["en.lproj", "ko.lproj"] {
+        copy_tree(&source.join(language), &bundle.join(language))?;
+    }
+    let sdk = if simulator {
+        "iphonesimulator"
+    } else {
+        "iphoneos"
+    };
+    let suffix = if simulator { "-simulator" } else { "" };
+    run(command("xcrun")?
+        .args(["--sdk", sdk, "clang", "-target"])
+        .arg(format!("arm64-apple-ios{minimum}{suffix}"))
+        .args([
+            "-Os",
+            "-fobjc-arc",
+            "-fblocks",
+            "-fapplication-extension",
+            "-Wl,-e,_NSExtensionMain",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "UIKit",
+            "-framework",
+            "ImageIO",
+            "-framework",
+            "UniformTypeIdentifiers",
+        ])
+        .arg(source.join("PassessionShareController.m"))
+        .arg("-o")
+        .arg(bundle.join("PassessionShare")))?;
+    Ok(())
 }
 
 /// Device signing from a provisioning profile; returns `false` when no
 /// profile was configured and the bundle stays unsigned.
 fn sign_ios(app: &Path, simulator: bool) -> Result<bool> {
+    let extension = app.join(IOS_SHARE);
+    let share_entitlements = ios_template()?.join("Share/Share.entitlements");
     if simulator {
-        run(command("codesign")?
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(app))?;
+        for bundle in [extension.as_path(), app] {
+            run(command("codesign")?
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--timestamp=none",
+                    "--entitlements",
+                ])
+                .arg(&share_entitlements)
+                .arg(bundle))?;
+        }
         return Ok(true);
     }
+    let share_profile =
+        env::var_os("PASEO_IOS_SHARE_PROVISIONING_PROFILE").filter(|value| !value.is_empty());
     let Some(profile) = env::var_os("PASEO_IOS_PROVISIONING_PROFILE").filter(|v| !v.is_empty())
     else {
+        ensure!(
+            share_profile.is_none(),
+            "The Share extension requires PASEO_IOS_PROVISIONING_PROFILE"
+        );
         return Ok(false);
     };
     let identity = env::var("PASEO_IOS_SIGNING_IDENTITY")
         .ok()
         .filter(|value| !value.is_empty())
         .context("PASEO_IOS_PROVISIONING_PROFILE requires PASEO_IOS_SIGNING_IDENTITY")?;
-    let profile = absolute(profile)?;
+    let team = if let Some(profile) = share_profile {
+        Some(sign_ios_bundle(
+            &extension,
+            IOS_SHARE_ID,
+            &absolute(profile)?,
+            &share_entitlements,
+            &identity,
+            None,
+        )?)
+    } else {
+        // Existing device profiles without an App Group must still install.
+        eprintln!("No PASEO_IOS_SHARE_PROVISIONING_PROFILE: signing without the Share extension");
+        fs::remove_dir_all(extension)?;
+        plist_set(
+            &app.join("Info.plist"),
+            "PaseoShareEnabled",
+            "bool",
+            "false",
+        )?;
+        None
+    };
+    sign_ios_bundle(
+        app,
+        MOBILE_APP_ID,
+        &absolute(profile)?,
+        &ios_template()?.join("Paseo.entitlements"),
+        &identity,
+        team.as_deref(),
+    )?;
+    run(command("codesign")?
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app))?;
+    Ok(true)
+}
+
+fn sign_ios_bundle(
+    app: &Path,
+    bundle_id: &str,
+    profile: &Path,
+    template: &Path,
+    identity: &str,
+    extension_team: Option<&str>,
+) -> Result<String> {
     let work = tempfile::tempdir()?;
     let decoded = work.path().join("profile.plist");
     text(
         &decoded,
-        capture(command("security")?.args(["cms", "-D", "-i"]).arg(&profile))?,
+        capture(command("security")?.args(["cms", "-D", "-i"]).arg(profile))?,
         0o600,
     )?;
     let team = plist_value(&decoded, "TeamIdentifier:0")?;
     let application = plist_value(&decoded, "Entitlements:application-identifier")?;
     ensure!(
-        application == format!("{team}.{MOBILE_APP_ID}") || application == format!("{team}.*"),
-        "Provisioning profile is for {application}, not {team}.{MOBILE_APP_ID}"
+        application == format!("{team}.{bundle_id}") || application == format!("{team}.*"),
+        "Provisioning profile is for {application}, not {team}.{bundle_id}"
+    );
+    ensure!(
+        extension_team.is_none_or(|expected| expected == team),
+        "The app and Share extension must be signed by the same team"
     );
     let entitlements = work.path().join("entitlements.plist");
-    copy_tree(&ios_template()?.join("Paseo.entitlements"), &entitlements)?;
+    copy_tree(template, &entitlements)?;
+    if bundle_id == IOS_SHARE_ID || extension_team.is_some() {
+        let groups = plist_value(
+            &decoded,
+            "Entitlements:com.apple.security.application-groups",
+        )
+        .with_context(|| format!("{bundle_id} requires the {IOS_SHARE_GROUP} App Group"))?;
+        ensure!(
+            groups.lines().any(|line| line.trim() == IOS_SHARE_GROUP),
+            "Provisioning profile for {bundle_id} lacks {IOS_SHARE_GROUP}"
+        );
+    } else {
+        run(command("/usr/libexec/PlistBuddy")?
+            .args(["-c", "Delete :com.apple.security.application-groups"])
+            .arg(&entitlements))?;
+    }
     plist_set(
         &entitlements,
         "application-identifier",
         "string",
-        &format!("{team}.{MOBILE_APP_ID}"),
+        &format!("{team}.{bundle_id}"),
     )?;
     plist_set(
         &entitlements,
@@ -1321,15 +1458,12 @@ fn sign_ios(app: &Path, simulator: bool) -> Result<bool> {
         )?;
         plist_set(&entitlements, "aps-environment", "string", &environment)?;
     }
-    copy_tree(&profile, &app.join("embedded.mobileprovision"))?;
+    copy_tree(profile, &app.join("embedded.mobileprovision"))?;
     run(command("codesign")?
-        .args(["--force", "--sign", identity.as_str(), "--entitlements"])
+        .args(["--force", "--sign", identity, "--entitlements"])
         .arg(&entitlements)
         .arg(app))?;
-    run(command("codesign")?
-        .args(["--verify", "--deep", "--strict"])
-        .arg(app))?;
-    Ok(true)
+    Ok(team)
 }
 
 fn package_ios(app: &Path, signed: bool) -> Result<PathBuf> {
@@ -1885,18 +2019,23 @@ pub(crate) fn component_package_mobile(
         "ios" => {
             let bundle = work.join(IOS_BUNDLE);
             copy_tree(&app.join(IOS_BUNDLE), &bundle)?;
-            plist_set(
-                &bundle.join("Info.plist"),
-                "CFBundleShortVersionString",
-                "string",
-                &identity.version,
-            )?;
-            plist_set(
-                &bundle.join("Info.plist"),
-                "CFBundleVersion",
-                "string",
-                &identity.build_number.to_string(),
-            )?;
+            for plist in [
+                bundle.join("Info.plist"),
+                bundle.join(IOS_SHARE).join("Info.plist"),
+            ] {
+                plist_set(
+                    &plist,
+                    "CFBundleShortVersionString",
+                    "string",
+                    &identity.version,
+                )?;
+                plist_set(
+                    &plist,
+                    "CFBundleVersion",
+                    "string",
+                    &identity.build_number.to_string(),
+                )?;
+            }
             let signed = sign_ios(&bundle, false)?;
             Ok(vec![package_ios(&bundle, signed)?])
         }

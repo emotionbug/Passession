@@ -25,6 +25,7 @@ pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
         return;
     }
     let mut sheet = Teams::new(target, host.display_label());
+    sheet.supports_policy = host.supports("agentDesk");
     sheet.provider = j::text(agent, "provider").to_owned();
     if let Some(workspace) = host.workspace(&sheet.target.workspace_id) {
         sheet.project_id = j::text(workspace, "projectId").to_owned();
@@ -76,6 +77,7 @@ fn import(text: &str) -> Result<Team, String> {
 
 struct RoleDraft {
     task: Field,
+    files: Field,
     linked: Option<String>,
 }
 
@@ -86,6 +88,7 @@ struct Teams {
     project: String,
     project_id: String,
     native_supported: bool,
+    supports_policy: bool,
     native_enabled: bool,
     native_names: Value,
     reports: Vec<String>,
@@ -116,6 +119,7 @@ impl Teams {
             provider: String::new(),
             project: String::new(),
             native_supported: false,
+            supports_policy: false,
             native_enabled: false,
             native_names: Value::Null,
             draft: Team::default(),
@@ -135,6 +139,7 @@ impl Teams {
     fn assignment(&mut self, role: Role) -> &mut RoleDraft {
         self.assignments[role as usize].get_or_insert_with(|| RoleDraft {
             task: Field::new("", &tr("teams.task")).multiline(),
+            files: Field::new("", &tr("ompProfiles.files")).multiline(),
             linked: None,
         })
     }
@@ -219,6 +224,24 @@ impl Teams {
         )))
     }
 
+    fn confirm_assignment(&self, ops: &SheetOps, role: Role, advisory: &str) -> SheetFlow {
+        let settings = self.draft.role(role);
+        let default_model = tr("teams.defaultModel");
+        let model = if settings.model.is_empty() {
+            &default_model
+        } else {
+            &settings.model
+        };
+        let body = format!(
+            "{} · {model} · {}\n{}\n{advisory}\n{}",
+            role_label(role),
+            effort_label(settings.effort),
+            self.target.cwd,
+            tr("teams.confirmAssignment")
+        );
+        self.confirm(ops, "start", &body)
+    }
+
     fn set_config(&mut self, state: &CoreState, body: &Value) -> Result<(), String> {
         let project = j::text(body, "projectId");
         let provider = j::text(body, "provider");
@@ -256,6 +279,7 @@ impl Teams {
             return;
         }
         assignment.task.set_text(cx, "");
+        assignment.files.set_text(cx, "");
         let unknown = tr("teams.unknown");
         let default = tr("teams.effort.default");
         self.note = Some(tr_args(
@@ -503,6 +527,19 @@ impl Sheet for Teams {
                     .task
                     .draw(cx, scope, rect(x, top, w, 110.0));
                 top += 116.0;
+                if self.supports_policy && self.native_supported && role == Role::Implement {
+                    info!(&tr("ompProfiles.workerFiles"));
+                    self.assignment(role)
+                        .files
+                        .draw(cx, scope, rect(x, top, w, 88.0));
+                    top += 94.0;
+                } else if matches!(role, Role::Review | Role::Explore) {
+                    info!(&tr(if self.supports_policy && self.native_supported {
+                        "ompProfiles.reader"
+                    } else {
+                        "ompProfiles.advisory"
+                    }));
+                }
                 action!("start", &tr("teams.start"), "play");
             }
         }
@@ -605,22 +642,18 @@ impl Sheet for Teams {
                 let task = self.assignment(role).task.text();
                 if task.trim().is_empty() || task.len() > 16 * 1024 {
                     self.error = Some(tr("teams.taskError"));
-                } else {
-                    let settings = self.draft.role(role);
-                    let default_model = tr("teams.defaultModel");
-                    let model = if settings.model.is_empty() {
-                        &default_model
-                    } else {
-                        &settings.model
-                    };
-                    let body = format!(
-                        "{} · {model} · {}\n{}\n{}",
-                        role_label(role),
-                        effort_label(settings.effort),
-                        self.target.cwd,
-                        tr("teams.confirmAssignment")
+                } else if session_owner(&ops.state, &self.target)
+                    .is_some_and(|(host, _)| host.supports("agentDesk"))
+                {
+                    self.busy = super::desk::request(
+                        ops,
+                        &self.target,
+                        "routing",
+                        json!({"action":"load"}),
+                        "routing",
                     );
-                    return self.confirm(ops, "start", &body);
+                } else {
+                    return self.confirm_assignment(ops, role, "");
                 }
             }
             Page::Assign(role) if id == "open" => {
@@ -674,6 +707,9 @@ impl Sheet for Teams {
             }
             Page::Assign(role) => {
                 self.assignment(role).task.handle_event(cx, event, scope);
+                if self.supports_policy && self.native_supported && role == Role::Implement {
+                    self.assignment(role).files.handle_event(cx, event, scope);
+                }
             }
             _ => {}
         }
@@ -697,12 +733,34 @@ impl Sheet for Teams {
                 let assignment = self.assignment(role);
                 assignment.linked = None;
                 let task = assignment.task.text();
-                ops.request(&self.target.server_id, json!({
+                let files = assignment.files.text();
+                let files: Vec<_> = files
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut request = json!({
                     "type":"agent.team.assign_role.request", "agentId":self.target.id, "revision":self.revision,
                     "role": role, "title": role_label(role), "task": task,
                     "projectId": self.project_id, "provider": self.provider, "cwd": self.target.cwd,
                     "assignmentId": uuid::Uuid::new_v4().to_string(),
-                }), "agent.team.assign_role.response", "assign");
+                });
+                if !files.is_empty() {
+                    if !session_owner(&ops.state, &self.target)
+                        .is_some_and(|(host, _)| host.supports("agentDesk"))
+                    {
+                        self.busy = false;
+                        self.error = Some(tr("desk.update"));
+                        return SheetFlow::Stay;
+                    }
+                    request["files"] = json!(files);
+                }
+                ops.request(
+                    &self.target.server_id,
+                    request,
+                    "agent.team.assign_role.response",
+                    "assign",
+                );
             }
             _ => {}
         }
@@ -716,6 +774,29 @@ impl Sheet for Teams {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) -> SheetFlow {
+        if tag == "routing" {
+            self.busy = false;
+            if let Page::Assign(role) = self.page
+                && self.clean()
+                && self.can_apply(&ops.state)
+            {
+                let advisory = match super::desk::result(ops, &self.target, result) {
+                    Ok(data)
+                        if data["projectId"] == self.project_id
+                            && data["provider"] == self.provider =>
+                    {
+                        super::routing::advisory(data, role, &self.draft.role(role).model)
+                    }
+                    Ok(_) => {
+                        self.error = Some(tr("work.unavailable"));
+                        return SheetFlow::Stay;
+                    }
+                    Err(_) => tr("routing.noCheck"),
+                };
+                return self.confirm_assignment(ops, role, &advisory);
+            }
+            return SheetFlow::Stay;
+        }
         if tag == "reports" {
             self.reports_pending = false;
             self.reports_error = response_message(result).or_else(|| {

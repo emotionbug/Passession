@@ -1399,7 +1399,16 @@ pub fn run_command(
     // conversation must not defer them until the Settings page is dismissed.
     if matches!(
         action,
-        "activity.inbox" | "notifications.history" | "session.tools" | "session.handoff_at_cursor"
+        "activity.inbox"
+            | "notifications.history"
+            | "session.tools"
+            | "session.handoff_at_cursor"
+            | "session.attribution"
+            | "session.desk"
+            | "command-center.toggle"
+            | "command-center.files"
+            | "command-center.model"
+            | "command-center.conversation"
     ) {
         execute(shell, cx, ui, action, args);
         return;
@@ -1413,6 +1422,10 @@ pub fn run_command(
         return;
     }
     execute(shell, cx, ui, action, args);
+}
+
+fn palette_owner(target: &PanelTarget, args: &Value) -> bool {
+    target.cwd == j::text(args, "cwd") && target.key() == j::text(args, "tabKey")
 }
 
 fn direction(action: &str) -> Direction {
@@ -1579,6 +1592,37 @@ pub fn execute(
         "settings.toggle" => open_settings(shell, cx, None, ""),
         "command-center.toggle" => open_command_center(shell, cx, false),
         "command-center.files" => open_command_center(shell, cx, true),
+        "command-center.model" | "command-center.conversation" => {
+            let key = j::text(args, "tabKey");
+            let model = action == "command-center.model";
+            if target.as_ref().is_some_and(|owner| {
+                (owner.kind == "agent" || model && owner.kind == "draft")
+                    && palette_owner(owner, args)
+            }) && shell.data.panels.contains_key(key)
+            {
+                // The sidebar or Settings may cover the conversation. Reveal the
+                // captured tab before delivering its command.
+                if shell.data.page.is_some() {
+                    close_page(shell, cx);
+                }
+                if compact {
+                    shell.data.layout.select_tab(key);
+                }
+                if model {
+                    shell.queue_command(
+                        key.to_owned(),
+                        "message-input.select-model".into(),
+                        args.clone(),
+                    );
+                } else {
+                    let action = format!("conversation.{}", j::text(args, "action"));
+                    shell.queue_command(key.to_owned(), action, Value::Null);
+                }
+            } else {
+                toast(shell, cx, tr("palette.changed"), true);
+            }
+        }
+        "message-input.select-model" => toast(shell, cx, tr("palette.changed"), true),
         "shortcuts.dialog.toggle" => {
             shell
                 .data
@@ -1623,6 +1667,19 @@ pub fn execute(
         }
         "activity.inbox" => sheets::inbox::open(shell, cx),
         "notifications.history" => sheets::alerts::open(shell, cx, ui),
+        "session.attribution" => sheets::attribution::open_git(shell, cx, ui, args),
+        "session.desk" => {
+            if let Some(owner) =
+                target.filter(|owner| owner.kind == "agent" && palette_owner(owner, args))
+                && let Some(&(area, _)) = sheets::desk::TOOLS
+                    .iter()
+                    .find(|(area, _)| *area == j::text(args, "area"))
+            {
+                sheets::desk::open(shell, cx, ui, owner, area);
+            } else {
+                toast(shell, cx, tr("palette.changed"), true);
+            }
+        }
         "session.tools" => sheets::inbox::tools(
             shell,
             cx,
@@ -1781,7 +1838,7 @@ pub fn handle_shortcut(
     }
     let focus = shell.data.focus_scope.name();
     // A focused terminal tab owns the keyboard unless a field claimed another scope: its shell
-    // keys (Ctrl+W, Ctrl+L, Ctrl+K, ...) must not become app shortcuts (`terminal: false`).
+    // keys (Ctrl+W, Ctrl+L, ...) stay local except for explicitly global bindings.
     let terminal = focus == "workspace"
         && shell.data.page.is_none()
         && chrome::focused_target(shell).is_some_and(|t| t.kind == "terminal");
@@ -4725,11 +4782,6 @@ pub fn handle_platform_actions(
             }
         }
     }
-    for (action, args) in panels::command_center_commands(actions) {
-        if shell.data.command_center_open {
-            run_command(shell, cx, ui, &action, &args);
-        }
-    }
     if let Some(widget) = shell.data.command_center.clone() {
         let open = panels::command_center_open(&widget);
         if open != shell.data.command_center_open {
@@ -4996,6 +5048,26 @@ pub fn overlay_press(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, pr
     match press {
         Press::Click(id, modifiers) => click(shell, cx, ui, &id, modifiers),
         Press::Secondary(id, abs) => secondary(shell, cx, ui, &id, abs),
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn palette_actions_follow_the_exact_session_not_a_matching_path_or_id() {
+        let selected = PanelTarget::agent("one", "workspace", "/repo", "same", "Agent");
+        let args = json!({"tabKey": selected.key(), "cwd": selected.cwd});
+        assert!(palette_owner(&selected, &args));
+        for changed in [
+            selected.copy_with_server("two"),
+            PanelTarget::agent("one", "other", "/repo", "same", "Agent"),
+            PanelTarget::agent("one", "workspace", "/moved", "same", "Agent"),
+            PanelTarget::agent("one", "workspace", "/repo", "other", "Agent"),
+        ] {
+            assert!(!palette_owner(&changed, &args));
+        }
     }
 }
 

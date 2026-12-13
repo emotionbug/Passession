@@ -726,13 +726,16 @@ impl Sheet for HandoffSheet {
             "preview" => self.show_preview(cx),
             "open" if self.page == Page::Preview => {
                 if let Some(choice) = self.picker.current() {
-                    let draft = reviewed_draft(
+                    let mut draft = reviewed_draft(
                         &self.source,
                         tr("handoff.draftTitle"),
                         std::mem::take(&mut self.prompt),
                         &choice.provider,
                         Some(&choice.model),
                     );
+                    if let UiEffect::OpenDraft { data, .. } = &mut draft {
+                        data["handoffFrom"] = json!(self.source.id);
+                    }
                     open_destination(ops, draft);
                     return SheetFlow::Close;
                 }

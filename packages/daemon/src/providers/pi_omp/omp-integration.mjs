@@ -1,7 +1,47 @@
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
+
+// Installed only on restricted launches. Role gates narrow calls, not OS access.
+// Check every component on each call; an external rename can still race execution.
+const policy = /*__PASEO_POLICY__*/ null;
+
+async function ownsFile(cwd, path) {
+  if (!policy.writer || !policy.files.includes(path)) return false;
+  let current = cwd;
+  const parts = path.split("/");
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    try {
+      const stat = await lstat(current);
+      if (stat.isSymbolicLink()) return false;
+      if (index === parts.length - 1) return stat.isFile() && stat.nlink === 1;
+      if (!stat.isDirectory()) return false;
+    } catch (error) {
+      return error.code === "ENOENT";
+    }
+  }
+  return false;
+}
+
+async function guard({ toolName, input }, ctx) {
+  if (["read", "grep", "glob"].includes(toolName)) return;
+  if (toolName === "write" && await ownsFile(ctx.cwd, input?.path)) return;
+  if (policy.workers.length) {
+    if (toolName === "wait") return;
+    if (toolName === "task") {
+      const items = Array.isArray(input?.tasks) ? input.tasks : [input];
+      if (items.length && items.every(item => policy.workers.includes(item?.agent)
+          && !item.model && !item.effort)) return;
+    }
+  }
+  return { block: true, reason: "This call is outside the assigned Passession role or file scope." };
+}
+
 // The RPC state exposes neither the running jobs nor explicit OAuth affinity.
 const command = "__PASEO_ACCOUNT_COMMAND__";
 
 export default function paseoOmp(pi) {
+  if (policy) pi.on("tool_call", guard);
   // Keep native ids in this process. A recycled id must not inherit a Stop
   // action from an old run, even if the client missed the intervening removal.
   const jobs = new Map();

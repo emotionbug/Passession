@@ -247,6 +247,18 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Git tabs belong to a directory, not necessarily the focused conversation.
+/// Capture the precise host and directory with the selected patch.
+pub(super) fn attribution(ui: &mut UiContext, target: &PanelTarget, patch: Value) {
+    ui.push(UiEffect::RunCommand {
+        action: "session.attribution".into(),
+        args: json!({
+            "serverId":target.server_id, "workspaceId":target.workspace_id,
+            "cwd":target.cwd, "patch":patch,
+        }),
+    });
+}
+
 impl ChangesView {
     fn all_files_collapsed(&self) -> bool {
         !self.controller.files.is_empty()
@@ -315,6 +327,9 @@ impl ChangesView {
             entries.push(MenuEntry::Separator);
         }
         entries.push(MenuEntry::Item(
+            MenuItem::new("attribution", t("desk.attribution")).icon("users"),
+        ));
+        entries.push(MenuEntry::Item(
             MenuItem::new("copy", t("workspace.fileActions.copyPath")).icon("copy"),
         ));
         entries.push(MenuEntry::Item(
@@ -340,6 +355,7 @@ impl ChangesView {
     fn line_menu(&mut self, target: LineTarget, anchor: Rect) {
         let line = &target.line;
         let entries = vec![
+            MenuEntry::Item(MenuItem::new("attribution", t("desk.attribution")).icon("users")),
             MenuEntry::Item(MenuItem::new("copy", t("common.actions.copyLine")).icon("copy")),
             MenuEntry::Item(
                 MenuItem::new("open", t("workspace.git.diff.openFileAtLine")).icon("file-text"),
@@ -490,12 +506,24 @@ impl ChangesView {
         let cwd = self.cwd().to_owned();
         match result {
             OverlayResult::Chose(Purpose::FileMenu(path), action) => match action.as_str() {
+                "attribution" => attribution(
+                    ui,
+                    &self.target,
+                    json!({"sha":self.controller.sha, "path":path}),
+                ),
                 "open" => self.open_file(ui, &path, None),
                 "copy" => Self::copy(ui, absolute_path(&cwd, &path)),
                 "copy-relative" => Self::copy(ui, path),
                 _ => {}
             },
             OverlayResult::Chose(Purpose::LineMenu(target), action) => match action.as_str() {
+                "attribution" => attribution(
+                    ui,
+                    &self.target,
+                    json!({"sha":self.controller.sha, "path":target.path,
+                        "added":target.line.new_number.is_some(),
+                        "line":target.line.new_number.or(target.line.old_number)}),
+                ),
                 "copy" => Self::copy(ui, target.line.content.clone()),
                 "open" => self.open_file(
                     ui,

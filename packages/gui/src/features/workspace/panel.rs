@@ -155,9 +155,9 @@ impl Widget for WorkspacePanel {
 }
 
 impl WorkspacePanelRef {
-    /// A share-created tab receives its draft images before the first draw.
+    /// A share-created tab receives its attachments before the first draw.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn add_shared_images(&self, images: Vec<Value>) -> bool {
+    pub(crate) fn add_shared_files(&self, images: Vec<Value>, attachments: Vec<Value>) -> bool {
         let Some(inner) = self.borrow() else {
             return false;
         };
@@ -168,7 +168,7 @@ impl WorkspacePanelRef {
         let Some(mut composer) = composer.borrow_mut() else {
             return false;
         };
-        composer.add_shared_images(images);
+        composer.add_shared_files(images, attachments);
         true
     }
 

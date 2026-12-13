@@ -132,6 +132,7 @@ pub(crate) fn capabilities() -> Capabilities {
 static OBSERVERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(crate) fn start_services(_cx: &mut Cx, shared: &Arc<Shared>, _state: &mut PlatformState) {
+    super::sharing::start(shared);
     unsafe {
         let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
         let queue: Id = msg_send![class!(NSOperationQueue), mainQueue];
@@ -895,11 +896,14 @@ pub(crate) fn save_image(
             };
             // PHAuthorizationStatusAuthorized or Limited.
             if !matches!(status, 3 | 4) {
-                done.fail(PlatformError::native("Photos did not allow adding the image."));
+                done.fail(PlatformError::native(
+                    "Photos did not allow adding the image.",
+                ));
                 return;
             }
             let changes = RcBlock::new(move || {
-                let request: Id = msg_send![class!(PHAssetCreationRequest), creationRequestForAsset];
+                let request: Id =
+                    msg_send![class!(PHAssetCreationRequest), creationRequestForAsset];
                 let options: Id = msg_send![class!(PHAssetResourceCreationOptions), new];
                 let _: () = msg_send![options, setOriginalFilename: ns_string(&name)];
                 // PHAssetResourceTypePhoto: import the file, not a decoded UIImage.
@@ -908,7 +912,9 @@ pub(crate) fn save_image(
             });
             let done = Mutex::new(Some(done));
             let completed = RcBlock::new(move |success: Bool, error: Id| {
-                let Some(done) = done.lock().unwrap().take() else { return };
+                let Some(done) = done.lock().unwrap().take() else {
+                    return;
+                };
                 if success.as_bool() {
                     done.ok(PlatformValue::PhotoLibrarySaved);
                 } else {
@@ -921,7 +927,8 @@ pub(crate) fn save_image(
                 }
             });
             let library: Id = msg_send![class!(PHPhotoLibrary), sharedPhotoLibrary];
-            let _: () = msg_send![library, performChanges: &*changes, completionHandler: &*completed];
+            let _: () =
+                msg_send![library, performChanges: &*changes, completionHandler: &*completed];
         });
         // PHAccessLevelAddOnly: never ask for access to existing photos.
         let _: () = msg_send![class!(PHPhotoLibrary), requestAuthorizationForAccessLevel: 1isize, handler: &*authorized];

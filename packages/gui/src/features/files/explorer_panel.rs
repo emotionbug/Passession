@@ -20,7 +20,7 @@ use super::i18n::{l, lf, t, ta};
 use super::kit::{self, Kit, rect};
 use super::path::{parent_explorer_path, remote_absolute, remote_relative};
 use super::store::{self, EntryAction};
-use super::transfer::TransferMode;
+use super::transfer::{TransferMode, TransferSource};
 
 #[derive(Clone, Debug)]
 enum Pending {
@@ -603,7 +603,7 @@ impl ExplorerPanel {
                         &path,
                         mode,
                         None,
-                        None,
+                        TransferSource::Remote,
                     )
                 });
             }

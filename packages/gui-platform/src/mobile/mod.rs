@@ -36,9 +36,10 @@ pub(crate) enum MobileSignal {
     Link(String),
     /// A notification tap: (delivery identity, application data).
     NotificationTap(String, Map<String, Value>),
-    /// The Android Sharesheet handed us private copies, not provider URI grants.
-    #[cfg(target_os = "android")]
+    /// Native sharing handed us private copies, not provider URI grants.
     SharedImages(Result<Arc<crate::SharedImages>, crate::ImageShareError>),
+    #[cfg(target_os = "ios")]
+    ShareAvailable,
     /// The app returned to the foreground.
     Resumed,
     Insets(SafeInsets),
@@ -192,7 +193,10 @@ pub(crate) fn shutdown(shared: &Shared) {
         task.abort();
     }
     #[cfg(target_os = "ios")]
-    network_ios::stop();
+    {
+        network_ios::stop();
+        crate::ios::stop_share_observer();
+    }
 }
 
 pub(crate) fn finish_event(shared: &Shared, event: &Event) {
@@ -222,11 +226,14 @@ pub(crate) fn handle_event(
         match signal {
             MobileSignal::Link(url) => shared.mobile.route(PlatformEvent::ConnectionLink { url }),
             MobileSignal::NotificationTap(id, data) => receive_tap(shared, id, data),
-            #[cfg(target_os = "android")]
             MobileSignal::SharedImages(share) => {
                 shared.mobile.route(PlatformEvent::SharedImages(share));
             }
+            #[cfg(target_os = "ios")]
+            MobileSignal::ShareAvailable => crate::ios::receive_share(shared),
             MobileSignal::Resumed => {
+                #[cfg(target_os = "ios")]
+                crate::ios::receive_share(shared);
                 // Original didChangeAppLifecycleState(resumed). The badge is not reset here:
                 // the shell re-sends the count of sessions still waiting once it is visible.
                 request_notifications(shared, false, None);

@@ -33,6 +33,8 @@
 			<string>AppIcon</string>
 		</dict>
 	</dict>
+	<key>PaseoShareEnabled</key>
+	<true/>
 	<key>MinimumOSVersion</key>
 	<string>15.0</string>
 	<key>LSRequiresIPhoneOS</key>

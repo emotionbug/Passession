@@ -35,7 +35,7 @@ use super::service;
 use super::session::{AutosaveRequest, FileSession};
 #[cfg(not(target_arch = "wasm32"))]
 use super::transfer::{self, TransferStage};
-use super::transfer::{Progress, Transfer, TransferMode};
+use super::transfer::{Progress, Transfer, TransferMode, TransferSource};
 use crate::common::{UiContext, UiEffect};
 
 thread_local! { static STORE: RefCell<Store> = RefCell::new(Store::default()); }
@@ -887,19 +887,10 @@ impl Store {
         path: &str,
         mode: TransferMode,
         mime: Option<String>,
-        current_bytes: Option<Arc<Vec<u8>>>,
+        source: TransferSource,
     ) {
         self.next += 1;
-        let mut transfer = Transfer::new(
-            self.next,
-            owner,
-            host_id,
-            cwd,
-            path,
-            mode,
-            mime,
-            current_bytes,
-        );
+        let mut transfer = Transfer::new(self.next, owner, host_id, cwd, path, mode, mime, source);
         let Some(_platform) = host::platform() else {
             host::toast(ui, l("Platform services are not available"), true);
             return;
@@ -977,7 +968,8 @@ impl Store {
             } else {
                 platform.save_file(&path, mime, &transfer.name)
             };
-            self.platform_pending.insert(request, PlatformPending::SaveCopy(path));
+            self.platform_pending
+                .insert(request, PlatformPending::SaveCopy(path));
             return;
         }
         // An external reader can keep using the staged copy after the chooser closes.
@@ -986,7 +978,8 @@ impl Store {
         } else {
             platform.share_file(&path, mime, &transfer.name)
         };
-        self.platform_pending.insert(request, PlatformPending::TransferFinish);
+        self.platform_pending
+            .insert(request, PlatformPending::TransferFinish);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1126,7 +1119,9 @@ impl Store {
             PlatformPending::SaveCopy(path) => {
                 transfer::remove_staging_later(path);
                 match result {
-                    Ok(PlatformValue::PhotoLibrarySaved) => host::toast(ui, l("Saved to Photos"), false),
+                    Ok(PlatformValue::PhotoLibrarySaved) => {
+                        host::toast(ui, l("Saved to Photos"), false)
+                    }
                     Ok(PlatformValue::Bool(true)) => host::toast(ui, l("File saved"), false),
                     Err(error) if error.code != "cancelled" => host::toast(ui, error.message, true),
                     _ => {}

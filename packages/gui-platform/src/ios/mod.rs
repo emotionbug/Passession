@@ -5,6 +5,8 @@
 //! queue, which is Makepad's GUI thread.
 
 pub(crate) mod native;
+mod sharing;
+pub(crate) use sharing::{receive_share, stop_share_observer};
 
 use crate::{
     action::PlatformError,

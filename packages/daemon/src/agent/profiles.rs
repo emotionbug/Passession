@@ -1,0 +1,522 @@
+//! Project-owned execution policy. Only names, never MCP configuration or credentials,
+//! are portable. Each new OMP runtime takes one snapshot for both argv and host tools.
+use super::{AgentManager, required, storage, teams};
+use crate::{providers::api::LaunchContext, transport::RequestContext};
+use anyhow::{Context, Result, bail, ensure};
+use paseo_protocol::agent_team::Role;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
+
+pub(crate) const PROFILE_CONTEXT: &str = "PASEO_INTERNAL_OMP_POLICY";
+const MAX_BYTES: usize = 256 * 1024;
+const MAX_PROFILES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    Minimal,
+    Development,
+    Research,
+    Orchestrator,
+    Review,
+    Autonomous,
+    #[default]
+    Custom,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Tools {
+    #[default]
+    History,
+    Essential,
+    Discoverable,
+    Disabled,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Profile {
+    name: String,
+    pub role: Mode,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Vec<String>>,
+    #[serde(default)]
+    pub tools: Tools,
+    #[serde(default = "enabled")]
+    pub skills: bool,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+    #[serde(default)]
+    pub context: u32,
+    #[serde(default)]
+    pub budget: u32,
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub concurrency: u8,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name == name.trim()
+        && !name.chars().any(char::is_control)
+}
+
+fn named_list(names: &[String]) -> bool {
+    names.len() <= 32
+        && names.iter().enumerate().all(|(i, name)| {
+            !name.is_empty()
+                && name.len() <= 128
+                && !name.starts_with('-')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_-./@".contains(c))
+                && !names[..i].contains(name)
+        })
+}
+
+fn validate_files(files: &[String]) -> Result<()> {
+    ensure!(files.len() <= 32, "Select at most 32 files");
+    for (i, file) in files.iter().enumerate() {
+        // No URLs, archive/row/range selectors, Windows aliases, shell expansions or globs.
+        ensure!(
+            file.len() <= 256
+                && file.split('/').all(|part| {
+                    !part.is_empty()
+                        && !part.ends_with('.')
+                        && part == part.trim()
+                        && !part.eq_ignore_ascii_case(".git")
+                        && part
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "_-. +()".contains(c))
+                        && !reserved_device(part)
+                })
+                && !files[..i].iter().any(|s| s.eq_ignore_ascii_case(file)),
+            "Use unique workspace-relative file names without selectors, glob or parent components"
+        );
+    }
+    Ok(())
+}
+
+fn reserved_device(part: &str) -> bool {
+    let name = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(name.trim_end(), "AUX" | "NUL" | "CON" | "PRN")
+        || matches!(
+            name.trim_end().as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        )
+}
+
+impl Profile {
+    fn validate(&self) -> Result<()> {
+        ensure!(valid_name(&self.name), "Profile name must be 1–64 bytes");
+        let model = &self.model;
+        ensure!(
+            model.is_empty()
+                || (model.len() <= 256
+                    && !model.starts_with('-')
+                    && model
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "_-.+/@:".contains(c))
+                    && (model.strip_prefix('@').is_some_and(|id| !id.is_empty())
+                        || model
+                            .split_once('/')
+                            .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty()))),
+            "Use provider/model or @role for the OMP model"
+        );
+        ensure!(
+            matches!(
+                self.effort.as_str(),
+                "" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
+            ),
+            "Unknown OMP effort"
+        );
+        ensure!(
+            self.instructions.len() <= 4096 && !self.instructions.contains('\0'),
+            "Instructions exceed 4096 bytes or contain NUL"
+        );
+        ensure!(
+            self.mcp.as_deref().is_none_or(named_list) && named_list(&self.skill_names),
+            "Use at most 32 distinct MCP or skill names, each up to 128 bytes"
+        );
+        ensure!(
+            self.context == 0 || (4096..=2_000_000).contains(&self.context),
+            "Context threshold must be 4096–2000000 tokens or zero"
+        );
+        ensure!(
+            self.budget <= 10_000 && self.requests <= 10_000 && self.concurrency <= 32,
+            "Maximums: $10000, 10000 worker requests and 32 concurrent workers"
+        );
+        validate_files(&self.files)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    revision: String,
+    active: Option<String>,
+    profiles: Vec<Profile>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        let profiles = [
+            ("Minimal", Mode::Minimal, Tools::Disabled, 1),
+            ("Development", Mode::Development, Tools::History, 0),
+            ("Research", Mode::Research, Tools::Discoverable, 2),
+            ("Orchestrator", Mode::Orchestrator, Tools::Disabled, 4),
+            ("Review", Mode::Review, Tools::Disabled, 1),
+            ("Autonomous", Mode::Autonomous, Tools::History, 2),
+        ]
+        .into_iter()
+        .map(|(name, role, tools, concurrency)| Profile {
+            name: name.to_owned(),
+            role,
+            tools,
+            concurrency,
+            model: String::new(),
+            effort: String::new(),
+            instructions: String::new(),
+            skills: role != Mode::Minimal,
+            skill_names: Vec::new(),
+            mcp: (tools == Tools::Disabled).then(Vec::new),
+            files: Vec::new(),
+            context: 0,
+            budget: 0,
+            requests: if role == Mode::Autonomous { 100 } else { 0 },
+        })
+        .collect();
+        Self {
+            profiles,
+            active: None,
+            revision: String::new(),
+        }
+    }
+}
+
+fn directory(home: &Path, project: &str) -> PathBuf {
+    home.join("agent-profiles")
+        .join(teams::project_key(project))
+}
+
+async fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(bytes.len() <= MAX_BYTES, "OMP policy exceeds 256 KiB");
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .context("Saved OMP policy is unreadable")
+}
+
+impl Saved {
+    async fn load(path: &Path) -> Result<Option<Self>> {
+        let Some(saved) = read::<Self>(path).await? else {
+            return Ok(None);
+        };
+        ensure!(saved.profiles.len() <= MAX_PROFILES, "Too many profiles");
+        for (i, profile) in saved.profiles.iter().enumerate() {
+            profile.validate()?;
+            ensure!(
+                !saved.profiles[..i].iter().any(|p| p.name == profile.name),
+                "Duplicate profile name"
+            );
+        }
+        ensure!(
+            saved
+                .active
+                .as_ref()
+                .is_none_or(|name| saved.profiles.iter().any(|p| p.name == *name)),
+            "Active OMP profile is missing"
+        );
+        Ok(Some(saved))
+    }
+
+    fn change(&mut self, input: &Value) -> Result<()> {
+        ensure!(
+            required(input, "revision")? == self.revision,
+            "Profiles changed on the host. Reload before saving."
+        );
+        match required(input, "action")? {
+            "save" => {
+                let profile = parse(input)?;
+                if let Some(target) = self.profiles.iter_mut().find(|p| p.name == profile.name) {
+                    ensure!(
+                        input["createOnly"] == false,
+                        "Profile name already exists. Choose another name."
+                    );
+                    ensure!(
+                        self.active.as_ref() != Some(&profile.name)
+                            || input["replaceActive"] == true,
+                        "Confirm the change to the active profile first"
+                    );
+                    *target = profile;
+                } else {
+                    ensure!(
+                        self.profiles.len() < MAX_PROFILES,
+                        "Save at most 32 profiles per project"
+                    );
+                    self.profiles.push(profile);
+                }
+            }
+            "activate" | "delete" => {
+                let name = required(input, "name")?;
+                let index = self
+                    .profiles
+                    .iter()
+                    .position(|p| p.name == name)
+                    .context("Unknown profile")?;
+                if input["action"] == "activate" {
+                    self.active = Some(name.to_owned());
+                } else {
+                    ensure!(
+                        self.active.as_deref() != Some(name),
+                        "Disable this profile before deleting it"
+                    );
+                    self.profiles.remove(index);
+                }
+            }
+            "disable" => self.active = None,
+            _ => bail!("Unknown profile action"),
+        }
+        self.revision = uuid::Uuid::new_v4().to_string();
+        Ok(())
+    }
+}
+
+fn parse(input: &Value) -> Result<Profile> {
+    let profile: Profile = serde_json::from_value(input["profile"].clone())
+        .context("Invalid OMP profile. Only profile fields and names, not settings or credentials, are accepted.")?;
+    profile.validate()?;
+    Ok(profile)
+}
+
+pub(super) async fn execute(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    workspace: &Value,
+    input: &Value,
+) -> Result<Value> {
+    let action = required(input, "action")?;
+    if action == "preview" {
+        return Ok(json!({"profile":parse(input)?}));
+    }
+    let project = required(workspace, "projectId")?;
+    let app = manager.app()?;
+    let supported =
+        teams::native_supported(&app.providers.entry(required(agent, "provider")?)?.spec);
+    ensure!(
+        input.get("projectId").is_none_or(|id| id == project),
+        "Session project changed. Reopen the profile editor."
+    );
+    let path = directory(&app.home, project).join("profiles.json");
+    let _gate = if action == "list" {
+        None
+    } else {
+        ensure!(
+            context.allows("workspace.write"),
+            "Profile changes are not permitted"
+        );
+        Some(manager.team_locks.lock(project).await)
+    };
+    let mut saved = Saved::load(&path).await?.unwrap_or_default();
+    if action != "list" {
+        if action == "activate" || input["replaceActive"] == true {
+            ensure!(
+                supported,
+                "Activate or replace an active profile from an OMP session with extension support"
+            );
+            app.projects
+                .assert_automation_allowed(required(agent, "workspaceId")?)
+                .await?;
+        }
+        saved.change(input)?;
+        let bytes = serde_json::to_vec(&saved)?;
+        ensure!(bytes.len() <= MAX_BYTES, "Project profiles exceed 256 KiB");
+        storage::atomic_bytes(&path, &bytes).await?;
+    }
+    let mut data = serde_json::to_value(saved)?;
+    data["projectId"] = json!(project);
+    data["provider"] = agent["provider"].clone();
+    data["supported"] = json!(supported);
+    Ok(data)
+}
+
+// Managed assignments are immutable launch facts, not user-editable labels. Never accept a
+// role from a session's env or config as authority to lift the orchestrator's restrictions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Worker {
+    pub role: Role,
+    pub files: Vec<String>,
+}
+
+impl Worker {
+    fn path(home: &Path, project: &str, id: &str) -> PathBuf {
+        directory(home, project)
+            .join("workers")
+            .join(format!("{}.json", teams::project_key(id)))
+    }
+
+    pub(super) async fn load(home: &Path, project: &str, id: &str) -> Result<Option<Self>> {
+        let worker = read::<Self>(&Self::path(home, project, id)).await?;
+        if let Some(worker) = &worker {
+            validate_files(&worker.files)?;
+        }
+        Ok(worker)
+    }
+
+    pub(super) async fn save(&self, home: &Path, project: &str, id: &str) -> Result<()> {
+        validate_files(&self.files)?;
+        storage::atomic_json(&Self::path(home, project, id), &serde_json::to_value(self)?).await
+    }
+}
+
+pub(super) async fn active(home: &Path, project: &str) -> Result<Option<Profile>> {
+    let Some(saved) = Saved::load(&directory(home, project).join("profiles.json")).await? else {
+        return Ok(None);
+    };
+    Ok(saved
+        .active
+        .and_then(|name| saved.profiles.into_iter().find(|p| p.name == name)))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Policy {
+    pub profile: Profile,
+    pub worker: Option<Role>,
+}
+
+impl Policy {
+    pub(crate) fn get(context: &LaunchContext) -> Result<Option<Self>> {
+        if !context.env.contains_key(teams::PROJECT_CONTEXT) {
+            return Ok(None);
+        }
+        context
+            .env
+            .get(PROFILE_CONTEXT)
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .context("Invalid bound OMP policy")
+    }
+
+    pub(crate) fn orchestrator(&self) -> bool {
+        self.profile.role == Mode::Orchestrator && matches!(self.worker, None | Some(Role::Lead))
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.profile.role == Mode::Review
+            || matches!(self.worker, Some(Role::Explore | Role::Review))
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        self.read_only() || self.orchestrator() || !self.profile.files.is_empty()
+    }
+}
+
+pub(super) async fn bind(context: &mut LaunchContext, project: &str) -> Result<()> {
+    context.env.remove(PROFILE_CONTEXT);
+    let (profile, worker) = tokio::try_join!(
+        active(&context.home, project),
+        Worker::load(&context.home, project, &context.agent_id)
+    )?;
+    if profile.is_none() && worker.is_none() {
+        return Ok(());
+    }
+    let mut profile = match profile {
+        Some(profile) => profile,
+        None => serde_json::from_value(json!({"name":"Team", "role":"custom"}))?,
+    };
+    let role = if let Some(worker) = worker {
+        if !worker.files.is_empty() {
+            ensure!(
+                profile.files.is_empty()
+                    || worker.files.iter().all(|file| profile.files.contains(file)),
+                "Worker files fall outside the active profile. Review the file assignments."
+            );
+            profile.files = worker.files;
+        }
+        Some(worker.role)
+    } else {
+        None
+    };
+    let policy = Policy {
+        profile,
+        worker: role,
+    };
+    context
+        .env
+        .insert(PROFILE_CONTEXT.into(), serde_json::to_string(&policy)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_cannot_overwrite_active_policy_or_supply_mcp_commands() {
+        let mut saved = Saved::default();
+        saved
+            .change(&json!({"action":"activate","name":"Review","revision":""}))
+            .unwrap();
+        let mut input = json!({"action":"save","revision":saved.revision,"createOnly":true,"profile":{"name":"Review","role":"development"}});
+        assert!(saved.change(&input).is_err());
+        input["createOnly"] = json!(false);
+        assert!(saved.change(&input).is_err());
+        input["profile"]["name"] = json!("Extra");
+        input["profile"]["mcp"] = json!([{"command":"example"}]);
+        assert!(saved.change(&input).is_err());
+        input["profile"]["mcp"] = json!(["docs"]);
+        saved.change(&input).unwrap();
+        assert_eq!(saved.active.as_deref(), Some("Review"));
+        assert!(saved.change(&input).is_err());
+    }
+
+    #[test]
+    fn worker_scope_forbids_aliases_and_traversal() {
+        for invalid in [
+            "../secret",
+            "dir/./file",
+            "~/id",
+            "a\\b",
+            "agent://Main",
+            "/root",
+            "a:1",
+            "a/*.rs",
+            ".git/config",
+            "aux.txt",
+        ] {
+            assert!(validate_files(&[invalid.into()]).is_err(), "{invalid}");
+        }
+        validate_files(&["src/이름.rs".into(), "foo bar.txt".into()]).unwrap();
+    }
+}

@@ -746,8 +746,9 @@ impl WaNewTabView {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn add_shared_images(&mut self, images: Vec<Value>) {
+    pub(super) fn add_shared_files(&mut self, images: Vec<Value>, attachments: Vec<Value>) {
         self.images.extend(images);
+        self.attachments.extend(attachments);
         self.presentation_dirty = true;
     }
 
@@ -1868,7 +1869,8 @@ impl WaNewTabView {
             }
             Req::Images => match result.map(|v| ops::open_envelope(&v)) {
                 Ok(Ok(body)) => {
-                    self.images.extend(array_of(&body, "images").iter().cloned());
+                    self.images
+                        .extend(array_of(&body, "images").iter().cloned());
                     self.report_attachment_errors(ctx, &body);
                 }
                 Ok(Err(error)) => self.toast_upload_error(ctx, str_of(&error, "message")),
@@ -4125,7 +4127,8 @@ mod completion_tests {
     #[test]
     fn new_session_upload_keeps_successes_when_other_files_fail() {
         let mut h = Harness::new(false, false);
-        let attachment = json!({"id": "good", "fileName": "valid.txt", "path": "/uploads/valid.txt"});
+        let attachment =
+            json!({"id": "good", "fileName": "valid.txt", "path": "/uploads/valid.txt"});
         h.view.upload_name = Some("valid.txt".into());
         h.deliver_operation(
             Req::Upload,
@@ -4146,14 +4149,20 @@ mod completion_tests {
     fn new_session_upload_starts_for_small_file_even_if_an_oversized_file_was_selected() {
         let mut h = Harness::new(false, false);
         h.view.connected = true;
-        let files = [("large.txt", attachments::FILE_UPLOAD_MAX_BYTES + 1), ("small.txt", 5)]
-            .into_iter()
-            .map(|(name, size)| {
-                ops::UploadFile::from_path(
-                    h.dir.join(name), name.to_owned(), "text/plain".to_owned(), size,
-                )
-            })
-            .collect();
+        let files = [
+            ("large.txt", attachments::FILE_UPLOAD_MAX_BYTES + 1),
+            ("small.txt", 5),
+        ]
+        .into_iter()
+        .map(|(name, size)| {
+            ops::UploadFile::from_path(
+                h.dir.join(name),
+                name.to_owned(),
+                "text/plain".to_owned(),
+                size,
+            )
+        })
+        .collect();
         h.view.upload_files(&mut h.ctx, files);
         assert_eq!(h.view.upload_name.as_deref(), Some("small.txt"));
         assert!(h.ctx.effects.iter().any(|effect| matches!(
@@ -4226,7 +4235,10 @@ mod completion_tests {
             },
         ];
         h.view.paste_images(&mut h.ctx, &images);
-        assert_eq!(h.view.images, vec![encode_image(&images[1].bytes, "image/png")]);
+        assert_eq!(
+            h.view.images,
+            vec![encode_image(&images[1].bytes, "image/png")]
+        );
         assert!(h.ctx.effects.iter().any(|effect| matches!(
             effect, UiEffect::Toast { message, is_error: true }
                 if message == &t("composer.errors.pasteImageFailed")

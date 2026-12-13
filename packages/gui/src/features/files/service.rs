@@ -176,10 +176,12 @@ pub async fn download_into(
     cwd: &str,
     path: &str,
     destination: &std::path::Path,
+    expected_revision: Option<&str>,
     progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<Value> {
     let mut file = std::fs::File::create(destination)?;
-    let outcome = match download_to(client, cwd, path, &mut file, progress).await {
+    let outcome = match download_to(client, cwd, path, &mut file, expected_revision, progress).await
+    {
         Ok(metadata) => file.sync_all().map(|()| metadata).map_err(Into::into),
         Err(error) => Err(error),
     };
@@ -190,12 +192,32 @@ pub async fn download_into(
     outcome
 }
 
+// A native save dialog can stay open while a host path is replaced. Match the
+// opened file before writing any payload, including on the in-memory web path.
+fn check_revision(expected: Option<&str>, actual: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected.is_none() || expected == actual,
+        "{}",
+        crate::common::tr("artifactShelf.changed")
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewed_download_rejects_missing_or_replaced_host_file() {
+    assert!(check_revision(Some("before"), None).is_err());
+    assert!(check_revision(Some("before"), Some("after")).is_err());
+    assert!(check_revision(Some("before"), Some("before")).is_ok());
+    assert!(check_revision(None, None).is_ok());
+}
+
 /// Streams file bytes and metadata into a filesystem or memory writer.
 pub(super) async fn download_to(
     client: &paseo_client::DaemonClient,
     cwd: &str,
     path: &str,
     writer: &mut (impl Write + Send),
+    expected_revision: Option<&str>,
     mut progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<Value> {
     use paseo_protocol::binary_frames::{FileTransferFrame, decode_file_transfer_frame};
@@ -225,6 +247,7 @@ pub(super) async fn download_to(
                 // A legacy host answers with the whole file in JSON.
                 let payload = result?;
                 let entry = &payload["file"];
+                check_revision(expected_revision, entry["revision"].as_str())?;
                 let content = entry.get("content").and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("Host did not return file bytes"))?;
                 let size = if entry.get("encoding").and_then(Value::as_str) == Some("base64") {
@@ -250,6 +273,7 @@ pub(super) async fn download_to(
                 match decode_file_transfer_frame(&frame)? {
                     FileTransferFrame::Begin { request_id, metadata: begin } if request_id == id => {
                         anyhow::ensure!(metadata.is_none(), "Duplicate file transfer header");
+                        check_revision(expected_revision, begin.revision.as_deref())?;
                         total = begin.size;
                         metadata = Some(json!({
                             "mime": begin.mime,

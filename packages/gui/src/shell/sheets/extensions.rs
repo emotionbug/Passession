@@ -458,7 +458,7 @@ impl Sheet for Extensions {
             }
             Approval::Draft(text) => {
                 if draft_target(&self.target, &ops.state)
-                    && composer::append_extension_draft(cx, &self.target, &text)
+                    && composer::append_shared_content(cx, &self.target, &text, vec![], vec![])
                 {
                     ops.effect(UiEffect::OpenSession {
                         host_id: self.target.server_id.clone(),

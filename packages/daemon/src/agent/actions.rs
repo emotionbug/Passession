@@ -259,6 +259,7 @@ impl AgentManager {
         let (prompt, client_id) =
             notifications::prepare_agent_message(prompt, source.as_ref(), message_id.as_deref())?;
         run_input["prompt"] = prompt;
+        run_input["directMemoryOwner"] = Value::Bool(actor["directMemoryOwner"] == true);
         if let Some(client_id) = client_id {
             run_input["clientMessageId"] = json!(client_id);
         }
@@ -453,6 +454,13 @@ impl AgentManager {
         if input["requireIdle"] == true && is_busy(&before) {
             bail!("Agent {id} already has an active run");
         }
+        let direct_input =
+            operator && input["toolMessage"] != true && input.get("expectedPersistence").is_none();
+        let memory = if direct_input && input["directMemoryOwner"] == true {
+            memory::prompt::for_turn(self, &before, prompt).await
+        } else {
+            None
+        };
         // The durable boundary follows the per-agent mutation lock, so waiting
         // behind other work stays dismissible without any provider effect.
         if let Some(gate) = gate {
@@ -504,8 +512,6 @@ impl AgentManager {
             }
             return Ok(json!({"disposition":"out_of_band"}));
         }
-        let direct_input =
-            operator && input["toolMessage"] != true && input.get("expectedPersistence").is_none();
         let interjection =
             direct_input && (is_busy(&before) || input["activeTurnBehavior"] == "interrupt");
         // Identify old work before the provider sees the new instructions,
@@ -538,7 +544,7 @@ impl AgentManager {
                 biased;
                 _ = cell.cancel.cancelled() => Err(anyhow!("Agent event consumer closed")),
                 _ = cell.owner_ended.cancelled() => Err(anyhow!("Agent session owner ended")),
-                result = session.steer_active_turn(prompt.clone(), steer_options) => result,
+                result = session.steer_active_turn(memory::prompt::attach(prompt, memory.as_deref()), steer_options) => result,
             };
             if let Err(error) = steered {
                 self.release_event_stage(cell).await?;
@@ -671,7 +677,7 @@ impl AgentManager {
             biased;
             _ = cell.cancel.cancelled() => Err(anyhow!("Agent event consumer closed")),
             _ = cell.owner_ended.cancelled() => Err(anyhow!("Agent session owner ended")),
-            result = session.start_turn(prompt.clone(), options) => result,
+            result = session.start_turn(memory::prompt::attach(prompt, memory.as_deref()), options) => result,
         };
         if let (Some(gate), Ok(accepted)) = (gate, &accepted)
             && let Some(turn_id) = accepted["turnId"].as_str()

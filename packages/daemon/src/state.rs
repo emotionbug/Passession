@@ -201,7 +201,7 @@ impl AppState {
         )
     }
 
-    async fn usage_context(&self) -> Result<UsageContext> {
+    pub(crate) async fn usage_context(&self) -> Result<UsageContext> {
         let sessions = self.agents.usage_session_snapshots().await?;
         let providers = self.providers.entries();
         Ok(UsageContext {
@@ -277,7 +277,9 @@ impl AppState {
         if let Some(measured) = measured_usage {
             payload["measuredUsage"] = measured;
         }
-        context.send(json!({"type":"usage.list_reports.response","payload":payload})).await?;
+        context
+            .send(json!({"type":"usage.list_reports.response","payload":payload}))
+            .await?;
         Ok(true)
     }
 
@@ -359,6 +361,8 @@ pub async fn run_daemon(home: PathBuf, options: Value) -> Result<i32> {
             .as_str()
             .context("Daemon identity is missing")?;
         crate::daemon_control::publish_worker_ready(&listen, server_id)?;
+        agent::missions::start(&app);
+        agent::signals::start(&app);
         match tokio::fs::remove_file(app.home.join(crate::transport::MIGRATION_CREDENTIAL)).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

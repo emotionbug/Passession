@@ -37,6 +37,23 @@ pub enum TransferStage {
     Running,
 }
 
+#[derive(Default)]
+pub enum TransferSource {
+    #[default]
+    Remote,
+    Reviewed(String),
+    Editor(Arc<Vec<u8>>),
+}
+
+impl TransferSource {
+    fn expected_revision(&self) -> Option<&str> {
+        match self {
+            Self::Reviewed(revision) => Some(revision),
+            _ => None,
+        }
+    }
+}
+
 /// One transfer, owned by the panel that started it (its progress card).
 pub struct Transfer {
     pub id: u64,
@@ -48,7 +65,7 @@ pub struct Transfer {
     #[cfg(not(target_arch = "wasm32"))]
     pub mode: TransferMode,
     pub mime: Option<String>,
-    pub current_bytes: Option<Arc<Vec<u8>>>,
+    source: TransferSource,
     #[cfg(not(target_arch = "wasm32"))]
     pub destination: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +101,7 @@ impl Transfer {
         #[cfg(not(target_arch = "wasm32"))] mode: TransferMode,
         #[cfg(target_arch = "wasm32")] _mode: TransferMode,
         mime: Option<String>,
-        current_bytes: Option<Arc<Vec<u8>>>,
+        source: TransferSource,
     ) -> Transfer {
         let name = remote_basename(path, Some(cwd));
         #[cfg(not(target_arch = "wasm32"))]
@@ -99,7 +116,7 @@ impl Transfer {
             #[cfg(not(target_arch = "wasm32"))]
             mode,
             mime,
-            current_bytes,
+            source,
             #[cfg(not(target_arch = "wasm32"))]
             destination: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -127,14 +144,14 @@ impl Transfer {
         let (cwd, path) = (self.cwd.clone(), self.path.clone());
         let staging = self.staging.clone();
         let destination = self.destination.clone();
-        let current = self.current_bytes.clone();
+        let source = std::mem::take(&mut self.source);
         let mime = self.mime.clone();
         self.request = Some(core.operation(&self.host_id, move |client| async move {
             if let Some(parent) = staging.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let metadata = match current {
-                Some(bytes) => {
+            let metadata = match source {
+                TransferSource::Editor(bytes) => {
                     std::fs::write(&staging, bytes.as_slice())?;
                     let size = bytes.len() as u64;
                     let _ = progress.send(Progress {
@@ -144,13 +161,14 @@ impl Transfer {
                     });
                     json!({})
                 }
-                None => {
+                remote => {
                     let sender = progress.clone();
                     super::service::download_into(
                         &client,
                         &cwd,
                         &path,
                         &staging,
+                        remote.expected_revision(),
                         move |received, total| {
                             let _ = sender.send(Progress {
                                 id,
@@ -186,7 +204,7 @@ impl Transfer {
     pub fn run(&mut self, core: &CoreHandle, progress: ToUISender<Progress>) {
         let id = self.id;
         let (cwd, path) = (self.cwd.clone(), self.path.clone());
-        let current = self.current_bytes.take();
+        let source = std::mem::take(&mut self.source);
         let mime = self.mime.clone();
         let (send, recv) = std::sync::mpsc::channel();
         self.download = Some(recv);
@@ -198,17 +216,23 @@ impl Transfer {
                     total,
                 });
             };
-            let (bytes, mime) = match current {
-                Some(bytes) => {
+            let (bytes, mime) = match source {
+                TransferSource::Editor(bytes) => {
                     let size = bytes.len() as u64;
                     report(size, size);
                     (bytes, mime)
                 }
-                None => {
+                remote => {
                     let mut bytes = Vec::new();
-                    let metadata =
-                        super::service::download_to(&client, &cwd, &path, &mut bytes, report)
-                            .await?;
+                    let metadata = super::service::download_to(
+                        &client,
+                        &cwd,
+                        &path,
+                        &mut bytes,
+                        remote.expected_revision(),
+                        report,
+                    )
+                    .await?;
                     let mime = mime.or_else(|| metadata["mime"].as_str().map(str::to_owned));
                     (Arc::new(bytes), mime)
                 }

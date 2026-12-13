@@ -167,6 +167,18 @@ impl Router {
         self.reset_state();
     }
 
+    /// The open palette owns keys above the shell. Mirror only its own bindings
+    /// here, including user chords, without letting e.g. Close Tab through.
+    pub(crate) fn update_palette(&mut self, preferences: &Value) {
+        self.update(preferences);
+        self.bindings.retain(|binding| {
+            matches!(
+                binding.action(),
+                "command-center.toggle" | "command-center.files"
+            )
+        });
+    }
+
     fn reset_state(&mut self) {
         self.step = 0;
         self.candidates.clear();
@@ -675,6 +687,40 @@ mod tests {
             },
             time: 0.0,
         }
+    }
+
+    #[test]
+    fn palette_is_global_and_honors_remaps_inside_the_dialog() {
+        let mut router = Router::default();
+        router.update(&Value::Null);
+        let binding = router
+            .bindings
+            .iter()
+            .find(|b| b.action() == "command-center.toggle")
+            .unwrap();
+        let mut toggle = key(KeyCode::KeyK, !IS_MAC, false);
+        toggle.modifiers.logo = IS_MAC;
+        assert!(step_matches(&binding.chord[0], &toggle));
+        assert!(Router::enabled(binding, "terminal", false));
+        assert!(Router::enabled(binding, "message-input", false));
+        let id = binding.id().to_owned();
+        router.update_palette(&json!({"keyboardShortcuts":{(id):"Ctrl+Shift+L"}}));
+        let binding = router
+            .bindings
+            .iter()
+            .find(|b| b.action() == "command-center.toggle")
+            .unwrap();
+        assert!(!step_matches(&binding.chord[0], &toggle));
+        assert!(step_matches(
+            &binding.chord[0],
+            &key(KeyCode::KeyL, true, true)
+        ));
+        assert!(
+            !router
+                .bindings
+                .iter()
+                .any(|b| b.action() == "workspace.tab.close.current")
+        );
     }
 
     #[test]

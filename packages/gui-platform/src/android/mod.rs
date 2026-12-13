@@ -8,8 +8,8 @@ pub(crate) mod native;
 
 use crate::{
     action::{
-        ImageShareError, PickedFile, PlatformError, PlatformEvent, PlatformRequestId,
-        PlatformValue, SharedImages, TailnetControl, post_event, post_result,
+        ImageShareError, PlatformError, PlatformEvent, PlatformRequestId, PlatformValue,
+        SharedImages, TailnetControl, post_event, post_result,
     },
     mobile::{MobileSignal, deliver},
     platform::Completion,
@@ -244,25 +244,7 @@ fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> 
     {
         return Err(Invalid);
     }
-    let mut share = SharedImages {
-        directory,
-        files: Vec::new(),
-    };
-    let files = payload["files"].as_array().ok_or(Invalid)?;
-    if files.is_empty() {
-        return Err(Invalid);
-    }
-    share.files.reserve(files.len());
-    for (index, file) in files.iter().enumerate() {
-        share.files.push(PickedFile {
-            path: share.directory.join(format!("image-{}", index + 1)),
-            name: file["name"].as_str().ok_or(Invalid)?.to_owned(),
-            mime_type: Some(file["mimeType"].as_str().ok_or(Invalid)?.to_owned()),
-            size: file["size"].as_u64().ok_or(Invalid)?,
-            temporary: true,
-        });
-    }
-    Ok(Arc::new(share))
+    crate::share::parse(directory, payload)
 }
 
 #[unsafe(no_mangle)]

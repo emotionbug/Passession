@@ -383,6 +383,9 @@ impl Activity {
         }
         if self.visible != visible {
             self.visibility_changed = SystemTime::now();
+            if !visible && self.foreground {
+                super::sheets::inbox::checkpoint_on_leave(ui);
+            }
             // Platforms reset or replace the app badge while the app was away; resend it.
             self.badge = None;
         }
@@ -482,6 +485,9 @@ impl Activity {
                 Event::Background | Event::Pause => false,
                 _ => self.foreground,
             };
+            if !foreground && self.foreground && self.visible {
+                super::sheets::inbox::checkpoint_on_leave(ui);
+            }
             if foreground != self.foreground {
                 self.foreground = foreground;
                 self.visibility_changed = SystemTime::now();

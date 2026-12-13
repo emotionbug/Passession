@@ -52905,6 +52905,26 @@
             {
               "type": "object",
               "properties": {
+                "type": {"const": "agent.desk.execute.response", "type": "string"},
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": {"type": "string"},
+                    "agentId": {"type": "string"},
+                    "workspaceId": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "success": {"type": "boolean"},
+                    "error": {"type": ["string", "null"]},
+                    "data": {}
+                  },
+                  "required": ["requestId", "agentId", "workspaceId", "cwd", "success", "error", "data"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {"const": "agent.team.get_config.response", "type": "string"},
                 "payload": {
                   "type": "object",

@@ -1,5 +1,5 @@
 mod fs;
-pub(crate) use fs::filesystem_space;
+pub(crate) use fs::{filesystem_space, open_no_follow, revision};
 mod icons;
 pub use icons::{extract_ico_png_frame, image_dimensions, project_icon};
 pub(crate) mod observer;

@@ -16,6 +16,10 @@ use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, t
 use crate::features::timeline::{permission, store};
 use crate::shell::{PaseoShell, ShellRegion, commands, hosts, overlays, sidebar, ui::Ui};
 
+pub(super) mod briefing;
+pub(super) mod overview;
+pub(crate) use briefing::checkpoint_on_leave;
+
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx) {
     shell.data.overlays.open_sheet(Box::new(Inbox::default()));
     shell.invalidate_region(cx, ShellRegion::Overlays);
@@ -210,6 +214,16 @@ impl Sheet for Inbox {
     ) -> f64 {
         let mut top = y;
         let p = ui.p;
+        top += action(
+            ui,
+            cx,
+            x,
+            top,
+            w,
+            "briefing",
+            "history",
+            &tr("desk.briefing"),
+        );
         top += action(ui, cx, x, top, w, "alerts", "bell", &tr("work.alerts"));
         let spec = ui.spec(Font::Medium, 12.0, p.foreground);
         let height =
@@ -346,6 +360,8 @@ impl Sheet for Inbox {
     fn click(&mut self, _: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
         if id == "alerts" {
             ops.run(super::alerts::open);
+        } else if id == "briefing" {
+            ops.run(briefing::all_hosts);
         } else if id == "more" {
             self.extra += PAGE;
         } else if let Some(filter) = id
@@ -498,6 +514,8 @@ pub(crate) fn tools(
         children_error: None,
         context: None,
         background: false,
+        group: None,
+        has_desk: false,
     };
     if tail(&mut ops, &sheet.target, 16, "preview") {
         sheet.preview = Some(tr("work.loading"));
@@ -521,7 +539,15 @@ struct SessionTools {
     preview: Option<String>,
     children: Vec<PanelTarget>,
     children_error: Option<String>,
+    group: Option<usize>,
+    has_desk: bool,
 }
+
+const GROUPS: [(&str, &str, std::ops::Range<usize>); 3] = [
+    ("desk.environment", "settings-2", 3..8),
+    ("desk.execution", "workflow", 8..12),
+    ("desk.delivery", "package", 12..15),
+];
 
 fn preview(payload: &Value) -> Option<String> {
     let items = j::array(payload, "entries");
@@ -563,6 +589,7 @@ impl Sheet for SessionTools {
         }
         self.context = Some(context);
         self.background = jobs.is_some();
+        self.has_desk = host.supports("agentDesk");
     }
     fn draw(
         &mut self,
@@ -599,6 +626,40 @@ impl Sheet for SessionTools {
                 "terminal",
                 &tr("work.background"),
             );
+        }
+        top += separator(ui, cx, x, top, w);
+        for &(id, icon) in &super::desk::TOOLS[..3] {
+            top += action(ui, cx, x, top, w, id, icon, &tr(&format!("desk.{id}")));
+        }
+        if self.has_desk {
+            top += separator(ui, cx, x, top, w);
+            for (i, (label, icon, range)) in GROUPS.into_iter().enumerate() {
+                let expanded = self.group == Some(i);
+                top += action(
+                    ui,
+                    cx,
+                    x,
+                    top,
+                    w,
+                    &format!("group:{i}"),
+                    if expanded { "chevron-down" } else { icon },
+                    &tr(label),
+                );
+                if expanded {
+                    for &(id, icon) in &super::desk::TOOLS[range] {
+                        top += action(
+                            ui,
+                            cx,
+                            x + 16.0,
+                            top,
+                            w - 16.0,
+                            id,
+                            icon,
+                            &tr(&format!("desk.{id}")),
+                        );
+                    }
+                }
+            }
         }
         top += separator(ui, cx, x, top, w);
         for (id, icon, key) in [
@@ -654,6 +715,14 @@ impl Sheet for SessionTools {
             }
             return SheetFlow::Stay;
         }
+        if let Some(i) = id.strip_prefix("group:").and_then(|i| i.parse().ok()) {
+            self.group = (self.group != Some(i)).then_some(i);
+            return SheetFlow::Stay;
+        }
+        if let Some(&(area, _)) = super::desk::TOOLS.iter().find(|(area, _)| *area == id) {
+            super::desk::launch(ops, self.target.clone(), area);
+            return SheetFlow::Stay;
+        }
         let target = commands::navigation_agent_target(&self.target.server_id, agent, None);
         let open = match id {
             "open" | "jobs" => {
@@ -698,41 +767,42 @@ impl Sheet for SessionTools {
             if let Ok(payload) = result
                 && self.children_error.is_none()
             {
-                store::with_store(|store| {
-                    let t = &self.target;
-                    for child in j::array(payload, "subagents") {
-                        let id = j::text(child, "id");
-                        if id.is_empty()
-                            || store.subagent_hidden(
-                                &t.server_id,
-                                t.id.as_deref().unwrap_or(""),
-                                id,
-                            )
-                        {
-                            continue;
-                        }
-                        let label = ["description", "title"]
-                            .iter()
-                            .map(|key| j::text(child, key).trim())
-                            .find(|s| !s.is_empty())
-                            .unwrap_or(id);
-                        self.children.push(
-                            PanelTarget::new(
-                                "provider_subagent",
-                                &t.server_id,
-                                &t.workspace_id,
-                                j::text_or(child, "cwd", &t.cwd),
-                            )
-                            .with_id(id)
-                            .with_title(label)
-                            .with_data(json!({"parentAgentId":t.id})),
-                        );
-                    }
-                });
+                self.children = provider_children(&self.target, payload);
             }
         }
         SheetFlow::Stay
     }
+}
+
+fn provider_children(t: &PanelTarget, payload: &Value) -> Vec<PanelTarget> {
+    let mut children = Vec::new();
+    store::with_store(|store| {
+        for child in j::array(payload, "subagents") {
+            let id = j::text(child, "id");
+            if id.is_empty()
+                || store.subagent_hidden(&t.server_id, t.id.as_deref().unwrap_or(""), id)
+            {
+                continue;
+            }
+            let label = ["description", "title"]
+                .iter()
+                .map(|key| j::text(child, key).trim())
+                .find(|s| !s.is_empty())
+                .unwrap_or(id);
+            children.push(
+                PanelTarget::new(
+                    "provider_subagent",
+                    &t.server_id,
+                    &t.workspace_id,
+                    j::text_or(child, "cwd", &t.cwd),
+                )
+                .with_id(id)
+                .with_title(label)
+                .with_data(json!({"parentAgentId":t.id})),
+            );
+        }
+    });
+    children
 }
 
 #[cfg(test)]

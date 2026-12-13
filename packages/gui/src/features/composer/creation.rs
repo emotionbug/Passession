@@ -192,7 +192,7 @@ impl ComposerService {
         } else {
             let key = self.drafts.field(draft_key, "creationKey");
             let message = &creation.message;
-            json!({
+            let mut fields = json!({
                 "idempotencyKey": key,
                 "workspaceId": creation.workspace_id,
                 "config": creation.config,
@@ -201,7 +201,11 @@ impl ComposerService {
                 "images": list(get(message, "images")),
                 "attachments": maps(get(message, "attachments")).iter().map(wire_attachment).collect::<Vec<_>>(),
                 "subscribe": false,
-            })
+            });
+            if let Some(source) = self.drafts.field(draft_key, "handoffFrom").as_str() {
+                fields["labels"] = json!({"passession.handoff-from":source});
+            }
+            fields
         };
         creation.stage = Stage::FlushRequest;
         self.drafts

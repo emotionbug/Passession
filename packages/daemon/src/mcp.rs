@@ -78,7 +78,7 @@ impl McpService {
     ) -> Result<LaunchContext> {
         let app = self.app()?;
         let daemon = app.config.snapshot();
-        let tools_enabled = daemon["mcpEnabled"] != false && daemon["mcpInjectIntoAgents"] != false;
+        let tools_enabled = injection_enabled(&daemon);
         let policy = if tools_enabled {
             provider_tool_policy(&daemon, config)
         } else {
@@ -131,13 +131,7 @@ impl McpService {
                 });
                 grants.insert(token.clone(), grant);
             }
-            catalog = Value::Array(
-                self.definitions(Some(agent_id), policy.as_ref(), false)
-                    .await?
-                    .into_iter()
-                    .map(public_schema)
-                    .collect(),
-            );
+            catalog = self.agent_catalog(agent_id, policy.as_ref()).await?;
             if !servers.as_object().is_some_and(|s| s.contains_key("paseo")) {
                 if let Some(endpoint) = app.transport.local_http_endpoint() {
                     let mut url =
@@ -171,6 +165,30 @@ impl McpService {
             cancel,
         })
     }
+    /// Preview the configured catalog without issuing or replacing the live agent's grant.
+    pub(crate) async fn inspector_catalog(
+        &self,
+        id: &str,
+        daemon: &Value,
+        config: &Value,
+    ) -> Result<Value> {
+        let policy = provider_tool_policy(daemon, config);
+        if !injection_enabled(daemon) || !policy_enabled(policy.as_ref()) {
+            return Ok(json!([]));
+        }
+        self.agent_catalog(id, policy.as_ref()).await
+    }
+
+    async fn agent_catalog(&self, id: &str, policy: Option<&Value>) -> Result<Value> {
+        Ok(Value::Array(
+            self.definitions(Some(id), policy, false)
+                .await?
+                .into_iter()
+                .map(public_schema)
+                .collect(),
+        ))
+    }
+
     async fn definitions(
         &self,
         caller: Option<&str>,
@@ -280,8 +298,14 @@ impl McpService {
             .into_iter()
             .find(|d| d["name"] == name)
             .ok_or_else(|| input_error(format!("Paseo tool not found: {name}")))?;
-        if input.get("serverId").is_some() && definition["inputSchema"]["properties"].get("serverId").is_none() {
-            return Err(input_error(format!("{name} does not accept serverId; it cannot target another daemon")));
+        if input.get("serverId").is_some()
+            && definition["inputSchema"]["properties"]
+                .get("serverId")
+                .is_none()
+        {
+            return Err(input_error(format!(
+                "{name} does not accept serverId; it cannot target another daemon"
+            )));
         }
         validate_input(&definition["inputSchema"], &mut input)?;
         if cancel.is_cancelled() {
@@ -370,6 +394,9 @@ pub(crate) fn input_error(message: impl Into<String>) -> anyhow::Error {
         message: message.into(),
     }
     .into()
+}
+fn injection_enabled(daemon: &Value) -> bool {
+    daemon["mcpEnabled"] != false && daemon["mcpInjectIntoAgents"] != false
 }
 /// `providers[provider].paseoTools`, the source `resolvePaseoToolPolicy` lookup.
 fn provider_tool_policy(daemon: &Value, config: &Value) -> Option<Value> {
@@ -539,7 +566,11 @@ mod tests {
     async fn unix_listener_preserves_native_tools_and_custom_mcp_servers() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("daemon.sock");
-        let app = AppState::new(root.path().join("home"), root.path().into(), root.path().join("paseo"));
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            root.path().join("paseo"),
+        );
         app.config
             .initialize_with_overrides(&json!({
                 "listen":socket, "relayEnabled":false,
@@ -563,10 +594,17 @@ mod tests {
         assert!(launch.mcp_servers.get("paseo").is_none());
         let tools = launch.tool_executor.unwrap();
         let directory = tools
-            .execute("list_connected_daemons", json!({}), CancellationToken::new())
+            .execute(
+                "list_connected_daemons",
+                json!({}),
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
-        assert_eq!(directory["structuredContent"]["self"]["os"], std::env::consts::OS);
+        assert_eq!(
+            directory["structuredContent"]["self"]["os"],
+            std::env::consts::OS
+        );
         app.transport.shutdown().await.unwrap();
     }
 
@@ -614,7 +652,9 @@ mod tests {
             let name = tool["name"].as_str().unwrap();
             assert_eq!(
                 tool["inputSchema"]["properties"].get("serverId").is_some(),
-                HOST_TOOLS.iter().any(|&(owner, _)| owner == name) || workspace_tools::is_terminal(name) || name == "run_remote_command",
+                HOST_TOOLS.iter().any(|&(owner, _)| owner == name)
+                    || workspace_tools::is_terminal(name)
+                    || name == "run_remote_command",
                 "{name}"
             );
         }

@@ -374,18 +374,55 @@ impl DraftStore {
         self.save(Some(key), delivery);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn append_images(&mut self, key: &str, images: Vec<Value>) {
-        if images.is_empty() {
-            return;
-        }
-        let mut current = match self.draft_mut(key)["images"].take() {
-            Value::Array(current) => current,
-            _ => Vec::new(),
+    /// A completed edit can replace only its own slot. Keep concurrent text and imports.
+    pub(super) fn replace_preview_image(
+        &mut self,
+        key: &str,
+        index: usize,
+        expected: &Value,
+        replacement: Value,
+    ) -> bool {
+        let Some(images) = self.peek(key).and_then(|d| d["images"].as_array()) else {
+            return false;
         };
-        current.extend(images);
+        if images.get(index) != Some(expected) {
+            return false;
+        }
+        let mut updated = Vec::with_capacity(images.len());
+        updated.extend_from_slice(&images[..index]);
+        updated.push(replacement);
+        updated.extend_from_slice(&images[index + 1..]);
         let mut fields = Map::new();
-        fields.insert("images".into(), Value::Array(current));
+        fields.insert("images".into(), Value::Array(updated));
+        self.update(key, Value::Object(fields));
+        true
+    }
+
+    /// A mixed share is one editor change, never a queue mutation.
+    pub(super) fn append_shared(
+        &mut self,
+        key: &str,
+        text: &str,
+        images: Vec<Value>,
+        attachments: Vec<Value>,
+    ) {
+        let draft = self.draft_mut(key);
+        let mut fields = Map::new();
+        if !text.is_empty() {
+            let combined = super::extension_draft_text(s(&draft["text"]), text);
+            fields.insert("text".into(), Value::String(combined));
+        }
+        for (field, items) in [("images", images), ("attachments", attachments)] {
+            if items.is_empty() {
+                continue;
+            }
+            let mut current = match draft[field].take() {
+                Value::Array(current) => current,
+                _ => Vec::new(),
+            };
+            current.extend(items);
+            fields.insert(field.into(), Value::Array(current));
+        }
         self.update(key, Value::Object(fields));
     }
 
@@ -741,8 +778,10 @@ impl DraftStore {
         let mut out = HashSet::new();
         let mut collect = |images: &Value| {
             for image in list_ref(images) {
-                if let Some(id) = image.get("blobId").and_then(Value::as_str) {
-                    out.insert(id.to_owned());
+                for source in [image, get(image, "markupOriginal")] {
+                    if let Some(id) = source.get("blobId").and_then(Value::as_str) {
+                        out.insert(id.to_owned());
+                    }
                 }
             }
         };
@@ -781,7 +820,7 @@ mod image_tests {
             }),
         );
 
-        store.append_images(&chosen, vec![incoming.clone()]);
+        store.append_shared(&chosen, "", vec![incoming.clone()], Vec::new());
 
         let draft = store.draft(&chosen);
         assert_eq!(draft["text"], "unsent draft");
@@ -790,6 +829,57 @@ mod image_tests {
         assert_eq!(draft["queue"], json!([{"messageId": "existing"}]));
         assert!(draft.get("pending").is_none());
         assert_eq!(store.draft(&other)["images"], json!([]));
+    }
+
+    #[test]
+    fn markup_never_replaces_a_changed_slot_or_tramples_another_import() {
+        let mut store = DraftStore::default();
+        let original = json!({"blobId": "original"});
+        let edited = json!({"blobId": "edited", "markupOriginal": original});
+        let other = json!({"blobId": "other"});
+        store.load(&json!({"drafts":{"key":{"images":[original]}}}));
+        store.update("key", json!({"text":"typing", "images":[original, other]}));
+        assert!(store.replace_preview_image("key", 0, &original, edited.clone()));
+        assert!(!store.replace_preview_image("key", 0, &original, other.clone()));
+        assert!(!store.replace_preview_image("key", 2, &original, other.clone()));
+        assert_eq!(store.draft("key")["text"], "typing");
+        assert_eq!(store.draft("key")["images"], json!([edited, other]));
+        assert!(store.referenced_blobs().contains("original"));
+        assert!(store.replace_preview_image("key", 0, &edited, original.clone()));
+        assert_eq!(store.draft("key")["images"], json!([original, other]));
+        assert!(!store.referenced_blobs().contains("edited"));
+    }
+
+    #[test]
+    fn inbound_share_stays_unsent_and_survives_an_older_send_acknowledgement() {
+        let mut store = DraftStore::default();
+        let key = draft_key("host", "directory", "session");
+        store.load(&json!({}));
+        store.update(
+            &key,
+            json!({"text":"existing", "attachments":[{"id":"old"}]}),
+        );
+        let submitted = json!({
+            "messageId":"before-share", "editorGeneration":store.draft(&key)["editorGeneration"]
+        });
+        store.update(&key, json!({"pending":submitted}));
+        store.append_shared(
+            &key,
+            "https://example.org",
+            vec![json!({"blobId":"image"})],
+            vec![json!({"id":"document"})],
+        );
+        assert_eq!(store.draft(&key)["pending"], submitted);
+        store.acknowledge(&key, &submitted);
+        let draft = store.draft(&key);
+        assert_eq!(draft["text"], "existing\n\nhttps://example.org");
+        assert_eq!(draft["images"][0]["blobId"], "image");
+        assert_eq!(
+            draft["attachments"],
+            json!([{"id":"old"}, {"id":"document"}])
+        );
+        assert_eq!(draft["queue"], json!([]));
+        assert!(draft.get("pending").is_none());
     }
 
     #[test]

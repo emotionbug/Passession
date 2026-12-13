@@ -36,7 +36,7 @@ use super::resolve::{
 };
 use super::session::TextView;
 use super::store::{self, Asset, OwnerEvent};
-use super::transfer::TransferMode;
+use super::transfer::{TransferMode, TransferSource};
 use super::ui::{self, ButtonSize, ButtonVariant, Interaction, TOOLBAR_HEIGHT};
 
 fn supports_text_preview(panel: Option<FilePanelCandidate>) -> bool {
@@ -875,7 +875,7 @@ impl FileView {
                 &target.path,
                 mode,
                 mime,
-                current,
+                current.map_or(TransferSource::Remote, TransferSource::Editor),
             )
         });
     }

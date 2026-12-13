@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Session tools** now includes a project dashboard, session tree, context and timing breakdowns, OMP execution profiles, scoped team roles, quota-aware model recommendations, project memory and skill management.
+- **Mission board** schedules dependent tasks and independent work in parallel. Compare models, request a separate review, run a goal with limits, or share a reusable template.
+- **Work inbox** shows changes since you left or last acknowledged them. Configure event rules and optional external alerts, inspect recorded changes by agent, and browse downloadable artifacts.
+- **GitHub Actions and releases** shows runs, diagnostics and version differences. Committing, pushing and publishing have separate confirmations.
+- Search sessions, files, settings, commands and models with **Ctrl+K** or **Cmd+K**. Annotate screenshots and share content from another mobile app into an unsent draft.
+
 ## 0.13.67 - 2026-12-12
 
 ### Fixed

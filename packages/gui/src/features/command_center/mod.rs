@@ -1,9 +1,10 @@
 //! The Command Center (Flutter `ui/command_center.dart`, original
 //! `command-center/command-center.tsx`): a top-anchored palette up to 640×560 that fits its
-//! rows (bottom sheet on phones) over actions, sessions and directory files. Root
+//! rows (bottom sheet on phones) over actions, sessions, models, files, settings and tools. Root
 //! `CommandCenterPanel`.
 
 pub mod matching;
+mod models;
 pub mod panel;
 pub mod results;
 
@@ -16,7 +17,7 @@ use serde_json::Value;
 use crate::features::workspace::i18n::{l, lf};
 
 pub use panel::{
-    CommandCenterAction, CommandCenterPanel, CommandCenterPanelRef, CommandCenterPanelWidgetExt,
+    CommandCenterPanel, CommandCenterPanelRef, CommandCenterPanelWidgetExt,
     CommandCenterPanelWidgetRefExt,
 };
 
@@ -99,7 +100,7 @@ live_design! {
         width: Fit, height: Fit
         painter: <PaseoPainter> {}
     }
-    WaScopeChip = <WaButtonBase> { kind: Chip, icon: "folder", trailing: "x", margin: { right: 4. } }
+    WaScopeChip = <WaButtonBase> { kind: Chip, trailing: "x", height: 40. }
     WaMatchTextBase = {{WaMatchText}} {
         width: Fill, height: Fit
         painter: <PaseoPainter> {}
@@ -190,8 +191,8 @@ live_design! {
                                 width: Fill, height: Fit, flow: Down
                                 header = <View> {
                                     width: Fill, height: Fit, flow: Right, spacing: 8., align: { y: 0.5 }
-                                    padding: { left: 16., right: 16., top: 12., bottom: 12. }
-                                    // The Files scope chip: 28px, borderAccent, surface2, 6px radius.
+                                    padding: { left: 12., right: 12., top: 5., bottom: 5. }
+                                    filters = <WaIconButton> { icon: "list-filter", width: 44., height: 44. }
                                     scope_chip = <WaScopeChip> { visible: false }
                                     query = <WaBareInput> { input = { padding: { top: 4., bottom: 4., left: 0., right: 0. } } }
                                     file_spinner = <View> { width: 14., height: 14., visible: false, <WaSpinner> { width: 14., height: 14. } }
@@ -200,13 +201,12 @@ live_design! {
                                 file_error = <View> {
                                     width: Fill, height: Fit, visible: false, flow: Down
                                     padding: { left: 16., right: 16., top: 12., bottom: 12. }
-                                    text = <WaText> {}
+                                    text = <WaSmallLine> {}
                                 }
-                                file_error_rule = <WaRule> { visible: false }
                                 no_matches = <View> {
                                     width: Fill, height: Fit, visible: false, align: { x: 0.5 }
                                     padding: { left: 16., right: 16., top: 24., bottom: 24. }
-                                    text = <WaMuted> { width: Fit }
+                                    text = <WaMuted> {}
                                 }
                             }
                             list = <PortalList> {
@@ -221,11 +221,14 @@ live_design! {
                                 // Keeps the last row off the rule or the rounded edge.
                                 <View> { width: Fill, height: 6. }
                                 // Desktop key hints (hidden on phones and compact layouts).
-                                footer_rule = <WaRule> { visible: false }
                                 footer = <View> {
-                                    width: Fill, height: Fit, visible: false
-                                    padding: { left: 16., right: 16., top: 8., bottom: 8. }
-                                    text = <WaSmallLine> {}
+                                    width: Fill, height: Fit, flow: Down, visible: false
+                                    <WaRule> {}
+                                    <View> {
+                                        width: Fill, height: Fit
+                                        padding: { left: 16., right: 16., top: 8., bottom: 8. }
+                                        text = <WaSmallLine> {}
+                                    }
                                 }
                             }
                         }

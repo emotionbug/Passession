@@ -6,6 +6,8 @@ The mobile client is the native Rust client (Makepad) on Android and iOS. It con
 
 Use `cargo xtask dev app android --device <adb-serial>` or, on macOS/Xcode, `cargo xtask dev app ios --device <device-id-or-simulator-udid>`. Android installs a debug build of the device's own ABI with `adb install -r`, starts the launcher activity and follows its `logcat`. iOS runs a booted simulator with an ad-hoc signed build (`simctl`); a physical device needs `PASEO_IOS_PROVISIONING_PROFILE` and `PASEO_IOS_SIGNING_IDENTITY` (`devicectl`). With exactly one attached candidate `--device` may be omitted. Artifact builds use `cargo xtask build-gui android`, `cargo xtask build-gui android --arch arm64`, or `cargo xtask build-gui ios`; signing limitations are documented in [Android](android.md) and [release](release.md).
 
+For sharing tests on a physical iPhone or iPad, include the [Share extension profile](release.md). Use the system Share sheet from a browser, Photos and Files, both with Passession closed and with a draft already open. On iOS choose **Save for review**, then open Passession. Check a link, a caption with images and multiple documents. Verify that switching hosts or canceling never changes another session’s text, that documents require confirmation naming the destination before upload, and that drafts remain unsent. Background and reopen the app after canceling or importing; the selection must not reappear.
+
 Start a disposable Rust daemon with `cargo xtask dev daemon` or an explicitly isolated home/listen address. A standard Android AVD reaches the host through `10.0.2.2`, not its own loopback. Physical devices require reachable LAN/VPN/relay addresses and matching credentials. Do not expose a passwordless daemon for convenience.
 
 ## Behavioral matrix

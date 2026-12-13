@@ -10,23 +10,23 @@
 
 use super::draw::DrawComposerImage;
 use super::look::Look;
+use super::markup::{MarkupAction, Preview};
 use super::quick_prompts::PendingQuickPrompt;
 use super::sheet::SheetState;
 use crate::common::overlay::{self, MenuEntry, MenuItem};
 use crate::common::paint::{HitMap, Painter};
 use crate::common::{UiCommand, UiContext, UiEffect, accessibility};
-use crate::features::composer::blobs::ImageIdentity;
 use crate::features::composer::controller::*;
 use crate::features::composer::i18n::t;
 use crate::features::composer::json::*;
 use crate::features::composer::service;
 use crate::features::composer::suggestions::Reply;
+use crate::features::git::paint::DrawSegment;
 use crate::features::settings::SettingsPanelWidgetRefExt;
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::*;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 live_design! {
     use link::theme::*;
@@ -35,6 +35,7 @@ live_design! {
     use crate::theme::*;
     use crate::common::paint::PaseoPainter;
     use crate::features::composer::ui::draw::DrawComposerImage;
+    use crate::features::git::paint::DrawSegment;
     use crate::features::settings::panel::SettingsSheetHost;
 
     pub ComposerInput = <TextInput> {
@@ -67,6 +68,7 @@ live_design! {
             fn get_color(self) -> vec4 { return self.color; }
         }
         draw_image: <DrawComposerImage> {}
+        draw_mark: <DrawSegment> {}
         input: <ComposerInput> { is_multiline: true }
         profile_editor: <SettingsSheetHost> {}
         search: <ComposerInput> { draw_text: { text_style: { line_spacing: 1.2 } } }
@@ -118,6 +120,7 @@ pub enum OItem {
     Forge(usize),
     FullscreenSend,
     FullscreenStop,
+    Markup(MarkupAction),
     UsageRefresh(usize),
     UsageAccount(String),
     /// The whole search row of a sheet or the forge picker: focuses the search editor.
@@ -130,11 +133,7 @@ pub enum Overlay {
     /// Boxed: the sheet's rows dwarf every other overlay state.
     Sheet(Box<SheetState>),
     Forge,
-    Preview {
-        draft: Rc<Value>,
-        image_index: usize,
-        identity: Option<Rc<ImageIdentity>>,
-    },
+    Preview(Box<Preview>),
     Fullscreen,
     /// Compact context window details sheet.
     Context,
@@ -272,6 +271,9 @@ impl PanelState {
         self.touch_scroll.reset();
         self.tap.cancel();
         self.overlay_tap.cancel();
+        if let Some(Overlay::Preview(preview)) = self.overlay.as_mut() {
+            preview.cancel_drag();
+        }
     }
 }
 
@@ -292,6 +294,8 @@ pub struct ComposerPanel {
     pub draw_icon: DrawIcon,
     #[live]
     pub draw_image: DrawComposerImage,
+    #[live]
+    pub draw_mark: DrawSegment,
     #[live]
     pub input: TextInput,
     #[live]
@@ -405,6 +409,9 @@ impl Widget for ComposerPanel {
             }
         }
         self.commands(cx, ui, &path, uid);
+        if matches!(event, Event::Signal) {
+            self.poll_markup(cx, ui);
+        }
 
         // Timers and animation.
         if self.st.file_timer.is_event(event).is_some() {
@@ -677,6 +684,10 @@ impl ComposerPanel {
         let path = HeapLiveIdPath::default();
         if let Some(target) = self.st.pending_target.take() {
             if self.ctl_ref().key != target.draft_key() {
+                if matches!(self.st.overlay(), Overlay::Preview(_)) {
+                    self.st.restore_input_focus = false;
+                    self.close_overlay(cx, ui);
+                }
                 self.ctl().agent.reply_activity = None;
                 self.st.last_usage_reset = 0;
                 self.st.usage_reset = None;
@@ -1026,7 +1037,10 @@ impl ComposerPanel {
             }
             let ours = matches!(
                 command.action.as_str(),
-                "message-input.focus" | "message-input.send" | "message-input.mode-cycle"
+                "message-input.focus"
+                    | "message-input.send"
+                    | "message-input.mode-cycle"
+                    | "message-input.select-model"
             ) || (command.action == "agent.interrupt" && !self.ctl_ref().is_draft());
             if ours {
                 command.handled = true;
@@ -1039,6 +1053,10 @@ impl ComposerPanel {
                 self.overlay_answer(cx, ui, path, uid, id, &args);
                 continue;
             }
+            if command.action == "message-input.select-model" {
+                self.palette_model(cx, ui, path, uid, &command.args);
+                continue;
+            }
             let command = match command.action.as_str() {
                 "message-input.focus" => ComposerCommand::Focus,
                 "message-input.send" => ComposerCommand::Send,
@@ -1047,6 +1065,47 @@ impl ComposerPanel {
             };
             self.run_command(cx, ui, path, uid, command);
         }
+    }
+
+    fn palette_model(
+        &mut self,
+        cx: &mut Cx,
+        ui: &mut UiContext,
+        path: &HeapLiveIdPath,
+        uid: WidgetUid,
+        args: &Value,
+    ) {
+        use crate::features::composer::controls_model::{ControlsModel, models_of};
+        use crate::features::composer::model_picks::ModelRef;
+
+        // The provider may have disappeared or the tab may have moved since the
+        // search. Apply through the same command boundary as the model picker.
+        let ctl = self.ctl_ref();
+        let provider = s(&args["provider"]);
+        let id = s(&args["model"]);
+        let config = ctl.config();
+        if ctl.target.cwd != s(&args["cwd"])
+            || !ctl.connected()
+            || (self.controls_disabled() && !self.model_recovery())
+            || (!ctl.is_draft() && s(&config["provider"]) != provider)
+            || !ctl.providers.iter().any(|entry| {
+                entry["provider"] == provider
+                    && entry["enabled"] != false
+                    && models_of(entry).iter().any(|model| model["id"] == id)
+            })
+        {
+            ui.toast(t("palette.changed"), true);
+            return;
+        }
+        let providers = ctl.providers.clone();
+        let controls = ControlsModel {
+            providers: &providers,
+            config: &config,
+            modes: &[],
+            features: &[],
+        };
+        let out = self.choose_model(ui, &controls, ModelRef::new(provider, id));
+        self.apply(cx, ui, path, uid, out);
     }
 
     pub(super) fn run_command(
@@ -1512,11 +1571,19 @@ impl ComposerPanel {
                         let identity = service::with(|svc| {
                             svc.drafts.image_identity(&ctl.key, index).cloned()
                         });
-                        self.st.overlay = Some(Overlay::Preview {
+                        self.st.cancel_gestures();
+                        self.st.restore_input_focus = self.st.input_focused;
+                        self.input.release_focus(cx);
+                        self.st.input_focused = false;
+                        ui.push(UiEffect::SetFocusScope {
+                            owner: self.input.widget_uid(),
+                            scope: None,
+                        });
+                        self.st.overlay = Some(Overlay::Preview(Box::new(Preview::new(
                             draft,
                             image_index,
                             identity,
-                        });
+                        ))));
                     }
                 }
                 Outputs {

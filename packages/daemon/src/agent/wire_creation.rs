@@ -91,7 +91,8 @@ pub(super) async fn handle(
                 .get("idempotencyKey")
                 .unwrap_or(&message["requestId"])
                 .clone();
-            let creation = manager.create_with_receipt(context.principal(), message.clone());
+            let actor = context.prompt_actor();
+            let creation = manager.create_with_receipt(&actor, message.clone());
             tokio::pin!(creation);
             let result = loop {
                 tokio::select! {
@@ -157,7 +158,9 @@ pub(super) async fn handle(
                         .await?
                         .ok_or_else(|| anyhow!("Previously created agent no longer exists"));
                 }
-                let result = manager.create(context.principal(), message.clone()).await?;
+                let result = manager
+                    .create(&context.prompt_actor(), message.clone())
+                    .await?;
                 Ok(result["liveSnapshot"].clone())
             }
             .await;

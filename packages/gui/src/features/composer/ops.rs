@@ -315,3 +315,32 @@ pub fn open_envelope(value: &Value) -> Result<Value, Value> {
             .unwrap_or_else(|| json!({"message": "Operation failed"})))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn markup_sends_only_the_edited_pixels_not_the_local_original() {
+        let dir = std::env::temp_dir().join(format!("paseo-markup-wire-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let bytes = paseo_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let id = "1".repeat(64);
+        std::fs::write(dir.join(&id), &bytes).unwrap();
+        let image = json!({
+            "blobId": id,
+            "mimeType": "image/png",
+            "fileName": "screen-annotated.png",
+            "markupOriginal": {"blobId": "2".repeat(64), "fileName": "private.jpg"}
+        });
+        let wire = wire_images(vec![image], dir.clone()).await.unwrap();
+        assert_eq!(
+            wire,
+            vec![json!({
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": "image/png"
+            })]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

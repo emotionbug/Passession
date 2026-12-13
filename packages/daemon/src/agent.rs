@@ -18,17 +18,29 @@ use tokio_util::sync::CancellationToken;
 
 mod actions;
 pub(crate) mod admission;
+pub(crate) mod artifacts;
+mod attribution;
 pub(crate) mod creation;
 mod date_parse;
+mod decisions;
+mod desk;
 pub(crate) mod event_stage;
 mod generation;
 mod history_read;
 mod idle_unload;
+mod inspector;
 mod job_history;
+mod library;
 mod listing;
+pub(crate) mod memory;
+pub(crate) mod missions;
 pub mod notifications;
+pub(crate) mod profiles;
 pub mod receipts;
+mod releases;
+mod routing;
 mod runtime;
+pub(crate) mod signals;
 mod state_publications;
 pub mod storage;
 pub(crate) mod teams;
@@ -265,6 +277,8 @@ pub struct AgentManager {
     /// Per-parent gates: child reads shared, parent start/replay exclusive.
     child_read_gates: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     team_locks: storage::KeyLocks,
+    decisions: decisions::Service,
+    releases: releases::Service,
     /// Direct prompts and operator Stop share a FIFO even across loads and replacements.
     prompt_order: storage::KeyLocks,
     events: broadcast::Sender<Arc<Value>>,
@@ -294,6 +308,8 @@ impl AgentManager {
             child_replays: history_read::ReplayWaiters::default(),
             child_read_gates: Mutex::new(HashMap::new()),
             team_locks: storage::KeyLocks::default(),
+            decisions: decisions::Service::default(),
+            releases: releases::Service::default(),
             prompt_order: storage::KeyLocks::default(),
             events,
             publications: state_publications::StatePublications::default(),
@@ -390,6 +406,7 @@ impl AgentManager {
     ) -> Result<bool> {
         if self.notifications.handle(context, message).await?
             || teams::handle(self, context, message).await?
+            || desk::handle(self, context, message).await?
         {
             return Ok(true);
         }

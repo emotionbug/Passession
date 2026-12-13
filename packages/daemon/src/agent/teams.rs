@@ -1,5 +1,5 @@
 //! Host-owned project team configuration and explicit managed assignments.
-use super::{AgentManager, is_busy, required, storage, text};
+use super::{AgentManager, is_busy, profiles, required, storage, text};
 use crate::{providers::api::ProviderSpec, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
 use paseo_protocol::agent_team::{MAX_DOCUMENT_BYTES, Role, Team};
@@ -28,7 +28,7 @@ struct Saved {
     revision: String,
 }
 
-fn project_key(project: &str) -> String {
+pub(super) fn project_key(project: &str) -> String {
     hex::encode(Sha256::digest(project.as_bytes()))
 }
 
@@ -53,7 +53,7 @@ fn read(home: &Path, project: &str) -> Result<Saved> {
     Ok(saved)
 }
 
-fn native_supported(spec: &ProviderSpec) -> bool {
+pub(super) fn native_supported(spec: &ProviderSpec) -> bool {
     spec.family == "omp"
         && !spec.command.iter().skip(1).any(|arg| {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
@@ -64,7 +64,7 @@ fn native_supported(spec: &ProviderSpec) -> bool {
         })
 }
 
-fn role_name(project: &str, role: Role) -> String {
+pub(crate) fn role_name(project: &str, role: Role) -> String {
     format!("passession-{}-{}", &project_key(project)[..12], role.id())
 }
 
@@ -266,18 +266,64 @@ async fn operate(
         model,
         assignment.effort.selection(),
     )?;
-    let active = manager
-        .list_snapshots()
-        .await?
-        .into_iter()
-        .filter(|a| {
-            a["labels"][PROJECT_LABEL] == project_id && a["archivedAt"].is_null() && is_busy(a)
-        })
-        .count();
+    let mut files: Vec<String> = message
+        .get("files")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     ensure!(
-        active < usize::from(saved.team.max_concurrent),
-        "The project's managed team is at its concurrency limit"
+        files.is_empty() || (native_supported && role == Role::Implement),
+        "File assignments require an OMP implementation worker with extension support"
     );
+    let mut limit = saved.team.max_concurrent;
+    if native_supported && let Some(profile) = profiles::active(&app.home, project_id).await? {
+        if profile.concurrency != 0 {
+            limit = limit.min(profile.concurrency);
+        }
+        if role == Role::Implement {
+            ensure!(
+                profile.role != profiles::Mode::Review,
+                "Disable Review before assigning implementation work"
+            );
+            if files.is_empty() {
+                files = profile.files;
+            } else {
+                ensure!(
+                    profile.files.is_empty()
+                        || files.iter().all(|file| profile.files.contains(file)),
+                    "Choose files within the active OMP profile"
+                );
+            }
+        }
+    }
+    let mut active = 0;
+    for other in manager.list_snapshots().await? {
+        if other["labels"][PROJECT_LABEL] != project_id
+            || !other["archivedAt"].is_null()
+            || !is_busy(&other)
+        {
+            continue;
+        }
+        active += 1;
+        ensure!(
+            active < usize::from(limit),
+            "The project's managed team is at its concurrency limit"
+        );
+        if !files.is_empty()
+            && other["workspaceId"] == workspace_id
+            && let Some(owner) =
+                profiles::Worker::load(&app.home, project_id, required(&other, "id")?).await?
+        {
+            ensure!(
+                !owner
+                    .files
+                    .iter()
+                    .any(|held| files.iter().any(|f| f.eq_ignore_ascii_case(held))),
+                "A busy worker already owns one of these files"
+            );
+        }
+    }
     let agent_id = required(message, "assignmentId")?
         .parse::<uuid::Uuid>()?
         .to_string();
@@ -285,6 +331,11 @@ async fn operate(
         manager.agent_snapshot(&agent_id).await?.is_none(),
         "Assignment already has a linked session"
     );
+    if native_supported {
+        profiles::Worker { role, files }
+            .save(&app.home, project_id, &agent_id)
+            .await?;
+    }
     let result = manager.create(actor, json!({
         "type": "agent.create.request", "agentId": agent_id,
         "workspaceId": workspace_id, "config": config,
@@ -331,6 +382,7 @@ pub(crate) fn prepare_omp(
     project: &str,
     assets: &Path,
     argv: &mut Vec<String>,
+    concurrency: u8,
 ) -> Result<Option<String>> {
     if !native_supported(spec) {
         return Ok(None);
@@ -344,10 +396,12 @@ pub(crate) fn prepare_omp(
     let agents = package.join("agents");
     fs::create_dir_all(&agents)?;
     let overlay = package.join("team.yml");
-    fs::write(
-        &overlay,
-        format!("task:\n  maxConcurrency: {}\n", saved.team.max_concurrent),
-    )?;
+    let limit = if concurrency == 0 {
+        saved.team.max_concurrent
+    } else {
+        saved.team.max_concurrent.min(concurrency)
+    };
+    fs::write(&overlay, format!("task:\n  maxConcurrency: {limit}\n"))?;
     let mut prompt = String::from(
         "This project has a user-configured Passession team. When delegating to this team, call the native task tool using the listed `agent` names. Do not override their model or effort. Never claim the worker ran on a selected target without the runtime result.\n",
     );
@@ -384,6 +438,9 @@ fn role_markdown(
 ) -> Result<String> {
     let description = serde_json::to_string(role.brief())?;
     let mut body = format!("---\nname: {name}\ndescription: {description}\n");
+    if matches!(role, Role::Review | Role::Explore) {
+        body.push_str("tools: [read, grep, glob]\nmcp: []\n");
+    }
     if !assignment.model.is_empty() {
         writeln!(
             &mut body,
@@ -436,7 +493,7 @@ mod tests {
         .await?;
         let mut argv = vec!["--config".into(), "original.yml".into()];
         let prepare = |spec: &ProviderSpec, project: &str, args: &mut Vec<String>| {
-            prepare_omp(spec, temp.path(), project, temp.path(), args)
+            prepare_omp(spec, temp.path(), project, temp.path(), args, 0)
         };
         assert_eq!(prepare(&spec, "other", &mut argv)?, None);
         spec.command.push("--trusted-extension".into());
@@ -471,7 +528,8 @@ mod tests {
             .split_once("\n---\n")
             .unwrap();
         assert!(header.contains("model: \"openrouter/qwen:8b@route\""));
-        assert!(!header.contains("tools:"));
+        assert!(header.contains("tools: [read, grep, glob]\nmcp: []"));
+        assert!(!header.contains("bash"));
         assert!(body.contains(&assignment.instructions));
         assert_ne!(
             role_name("project-1", Role::Review),

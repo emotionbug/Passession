@@ -5,7 +5,7 @@ mod events;
 pub(crate) use events::Mapper;
 pub(crate) mod extension_ui;
 mod history;
-pub(crate) use history::{config_root, lexical_path, session_profile_flag};
+pub(crate) use history::{config_root, lexical_path, omp_worker_usage, session_profile_flag};
 mod host_tools;
 mod launch;
 mod prompt;

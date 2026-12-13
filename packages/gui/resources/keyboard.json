@@ -538,6 +538,7 @@
     "action": "command-center.toggle",
     "combo": "Cmd+K",
     "when": { "mac": true },
+    "repeat": false,
     "help": {
       "id": "toggle-command-center",
       "section": "general",
@@ -549,7 +550,8 @@
     "id": "command-center-toggle-ctrl-k-non-mac",
     "action": "command-center.toggle",
     "combo": "Ctrl+K",
-    "when": { "mac": false, "terminal": false },
+    "when": { "mac": false },
+    "repeat": false,
     "help": {
       "id": "toggle-command-center",
       "section": "general",

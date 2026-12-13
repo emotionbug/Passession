@@ -315,9 +315,8 @@ impl ProjectService {
             .or_else(|| m["requestId"].as_str())
             .unwrap_or("")
             .to_owned();
-        let future = app
-            .agents
-            .create_workspace_with_receipt(ctx.principal(), m.clone());
+        let actor = ctx.prompt_actor();
+        let future = app.agents.create_workspace_with_receipt(&actor, m.clone());
         tokio::pin!(future);
         let mut progress_open = operation.is_some();
         let result = loop {

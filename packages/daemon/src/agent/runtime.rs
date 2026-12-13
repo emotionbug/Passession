@@ -75,6 +75,7 @@ impl AgentManager {
             context
                 .env
                 .insert(super::teams::PROJECT_CONTEXT.into(), project_id.into());
+            super::profiles::bind(&mut context, project_id).await?;
         }
         Ok(context)
     }
@@ -869,6 +870,7 @@ impl AgentManager {
             {
                 event["turnId"] = json!(turn);
             }
+            super::inspector::record(&mut snapshot, event);
         }
         let entries = events
             .iter_mut()
@@ -1043,11 +1045,14 @@ impl AgentManager {
         };
         let sink = cell.sink.clone();
         let source = id.to_owned();
+        let mut labels = snapshot["labels"].as_object().cloned().unwrap_or_default();
+        labels.insert("passession.fork-of".into(), json!(id));
+        labels.remove("passession.handoff-from");
         let input = json!({
             "provider": snapshot["provider"],
             "cwd": snapshot["cwd"],
             "workspaceId": snapshot["workspaceId"],
-            "labels": if snapshot["labels"].is_object() { snapshot["labels"].clone() } else { json!({}) },
+            "labels": labels,
             "providerHandleId": file,
         });
         let manager = app.agents.clone();
@@ -1635,6 +1640,7 @@ impl AgentManager {
         };
         if !from_history {
             snapshot["updatedAt"] = json!(now());
+            super::inspector::record(&mut snapshot, &event);
         }
         snapshot["status"] = snapshot["lifecycle"].clone();
         if ready {
@@ -2716,6 +2722,7 @@ pub(super) mod tests {
             .into_iter()
             .find(|snapshot| snapshot["persistence"]["sessionId"] == "imported-fork")
             .context("fork was not imported as a managed agent")?;
+        assert_eq!(child["labels"]["passession.fork-of"], id);
         assert_eq!(child["currentModeId"], "ask");
         assert_eq!(child["runtimeInfo"]["model"], "kiro/one");
         assert_eq!(child["runtimeInfo"]["thinkingOptionId"], "low");

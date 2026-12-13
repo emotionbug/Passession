@@ -14,6 +14,12 @@ mod platform;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) mod prefs;
 pub mod qr;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, not(target_arch = "wasm32"))
+))]
+mod share;
 #[cfg(not(target_arch = "wasm32"))]
 mod tailnet_keys;
 #[cfg(target_arch = "wasm32")]

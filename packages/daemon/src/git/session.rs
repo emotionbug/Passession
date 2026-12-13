@@ -220,7 +220,7 @@ impl GitService {
             .await?;
         Ok(true)
     }
-    async fn operation(
+    pub(crate) async fn operation(
         &self,
         kind: &str,
         message: &Value,

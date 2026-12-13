@@ -16,7 +16,7 @@ use crate::features::logs::ExecutionLogPanelWidgetRefExt;
 use crate::features::terminal::TerminalPanelWidgetRefExt;
 use crate::features::timeline::ChatPanelWidgetRefExt;
 use crate::features::workspace::WorkspacePanelWidgetRefExt;
-use crate::features::{command_center, composer, files, logs, terminal, timeline, workspace};
+use crate::features::{composer, files, logs, terminal, timeline, workspace};
 
 live_design! {
     use link::theme::*;
@@ -436,20 +436,4 @@ pub fn close_command_center(cx: &mut Cx, widget: &WidgetRef) {
 
 pub fn command_center_open(widget: &WidgetRef) -> bool {
     widget.as_command_center_panel().is_open()
-}
-
-/// Shell commands raised by the command center (`onCommand: _execute`).
-pub fn command_center_commands(actions: &Actions) -> Vec<(String, serde_json::Value)> {
-    actions
-        .iter()
-        .filter_map(|action| action.as_widget_action())
-        .filter_map(
-            |action| match action.cast_ref::<command_center::CommandCenterAction>() {
-                command_center::CommandCenterAction::Command { action, args } => {
-                    Some((action.clone(), args.clone()))
-                }
-                _ => None,
-            },
-        )
-        .collect()
 }

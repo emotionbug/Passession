@@ -124,18 +124,37 @@ pub struct PickedFileBytes {
     pub bytes: Arc<Vec<u8>>,
 }
 
-/// A private, process-local copy of an Android Sharesheet selection. Keep the
-/// lease alive through the local import; dropping it removes the staging batch.
-#[derive(Debug)]
+/// A leased mobile share batch. The image worker receives only the image
+/// subset; documents require separate, explicit permission to upload.
 pub struct SharedImages {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) directory: PathBuf,
     pub(crate) files: Vec<PickedFile>,
+    pub(crate) documents: Vec<PickedFile>,
+    pub(crate) text: String,
+}
+
+impl std::fmt::Debug for SharedImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedImages")
+            .field("images", &self.files.len())
+            .field("documents", &self.documents.len())
+            .field("text_bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SharedImages {
     pub fn files(&self) -> &[PickedFile] {
         &self.files
+    }
+
+    pub fn documents(&self) -> &[PickedFile] {
+        &self.documents
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 }
 
@@ -157,6 +176,8 @@ fn inbound_share_copies_exist_only_while_a_lease_is_held() {
     let chooser = Arc::new(SharedImages {
         directory: directory.clone(),
         files: Vec::new(),
+        documents: Vec::new(),
+        text: String::new(),
     });
     let worker = chooser.clone();
     drop(chooser);

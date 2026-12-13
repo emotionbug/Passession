@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>com.apple.security.application-groups</key>
+	<array><string>group.sh.paseo.sessions</string></array>
 	<!-- Overridden from the provisioning profile when xtask signs the app. -->
 	<key>aps-environment</key>
 	<string>development</string>

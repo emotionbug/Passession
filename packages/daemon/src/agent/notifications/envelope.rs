@@ -1,3 +1,4 @@
+use crate::agent::memory::prompt as memory;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -190,7 +191,8 @@ pub fn prepare_agent_message(
                 .trim()
                 .to_owned()
         };
-        if parse_many(&submitted).is_none() && !legacy(&submitted) {
+        if parse_many(&submitted).is_none() && !legacy(&submitted) && !memory::reserved(&submitted)
+        {
             return Ok((prompt, id.map(str::to_owned)));
         }
     }
@@ -231,13 +233,18 @@ pub fn project_agent_messages(item: &Value) -> Vec<Value> {
     if item["type"] != "user_message" {
         return vec![item.clone()];
     }
-    let text = item["text"].as_str().unwrap_or_default();
+    let raw = item["text"].as_str().unwrap_or_default();
+    let projected = memory::projected(raw);
+    let text = projected.as_deref().unwrap_or(raw);
     let Some(messages) = parse_many(text) else {
-        return if legacy(text) {
-            Vec::new()
-        } else {
-            vec![item.clone()]
-        };
+        if legacy(text) {
+            return Vec::new();
+        }
+        let mut item = item.clone();
+        if let Some(projected) = projected {
+            item["text"] = Value::String(projected);
+        }
+        return vec![item];
     };
     messages.into_iter().map(|message| match message.source {
         None => { let mut item = item.clone(); item["text"] = json!(message.text); item["clientMessageId"] = json!(message.id); item }

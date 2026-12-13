@@ -1,4 +1,7 @@
+mod profile;
+
 use super::transport::Transport;
+use crate::agent::profiles::{PROFILE_CONTEXT, Policy};
 use crate::providers::{
     api::{LaunchContext, ProviderSpec},
     registry::catalog::memo::{self, Loaded, Memo},
@@ -46,6 +49,7 @@ fn provider_env(
         "ESBUILD_BINARY_PATH",
         CATALOG_COMMAND_ENV,
         crate::agent::teams::PROJECT_CONTEXT,
+        PROFILE_CONTEXT,
     ] {
         env.remove(key);
     }
@@ -68,7 +72,10 @@ fn default_program<'a>(spec: &'a ProviderSpec, env: &'a BTreeMap<String, String>
 
 pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSpec {
     let env = provider_env(spec, None);
-    let program = spec.command.first().map(String::as_str)
+    let program = spec
+        .command
+        .first()
+        .map(String::as_str)
         .unwrap_or_else(|| default_program(spec, &env));
     CommandSpec {
         program: program.to_owned(),
@@ -132,6 +139,14 @@ pub(super) fn command(
     )?;
     let env = external_env(spec, context);
     let omp = spec.family == "omp";
+    let policy = if omp && !matches!(session, Some(Source::Fork(..))) {
+        Policy::get(context)?
+    } else {
+        None
+    };
+    let selection = policy
+        .as_ref()
+        .filter(|p| session.is_none() && p.worker.is_none());
     let mut argv = command_prefix(spec, &env);
     let program = argv.remove(0);
     if omp && (session.is_some() || config["internal"] == true || config["persistSession"] == false)
@@ -179,13 +194,18 @@ pub(super) fn command(
     let model = match session {
         Some(Source::Resume(_, model)) => model,
         Some(Source::Fork(..)) => None,
-        None => config["model"].as_str().filter(|model| !model.is_empty()),
+        None => selection
+            .map(|p| p.profile.model.as_str())
+            .filter(|model| !model.is_empty())
+            .or_else(|| config["model"].as_str().filter(|model| !model.is_empty())),
     };
     if let Some(model) = model {
         argv.extend(["--model".into(), model.into()]);
     }
-    if let Some(level) = config["thinkingOptionId"]
-        .as_str()
+    if let Some(level) = selection
+        .map(|p| p.profile.effort.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| config["thinkingOptionId"].as_str())
         .filter(|s| valid_thinking(s, omp))
     {
         argv.extend(["--thinking".into(), level.into()]);
@@ -196,31 +216,64 @@ pub(super) fn command(
         match source {
             Source::Resume(path, _) => argv.extend(["--session".into(), path.into()]),
             Source::Fork(path, directory) => {
-                let cwd = config["cwd"].as_str().context("Provider session requires cwd")?;
+                let cwd = config["cwd"]
+                    .as_str()
+                    .context("Provider session requires cwd")?;
                 argv.extend(super::history::fork_profile_flag(
-                    &spec.command, path, &env, Path::new(cwd), &context.home,
+                    &spec.command,
+                    path,
+                    &env,
+                    Path::new(cwd),
+                    &context.home,
                 ));
                 argv.extend([
                     "--fork".into(),
                     path.into(),
                     "--session-dir".into(),
-                    directory.to_str().context("Invalid OMP fork directory")?.into(),
+                    directory
+                        .to_str()
+                        .context("Invalid OMP fork directory")?
+                        .into(),
                 ]);
             }
         }
     }
+    let mut guard = None;
+    let mut extension_flag = "--extension";
     if omp {
         let mut prompt = system_prompt(config);
+        if let Some(policy) = &policy {
+            let assets = assets.context("This OMP command disables Passession extensions. Disable the project profile or change the provider command.")?;
+            policy.settings(assets, &mut argv, &mut prompt)?;
+            if policy.exclusive_extension() {
+                extension_flag = "--trusted-extension";
+            }
+        }
         if let (Some(project), Some(assets)) = (
             context.env.get(crate::agent::teams::PROJECT_CONTEXT),
             assets,
-        ) && let Some(instructions) = crate::agent::teams::prepare_omp(
-            spec, &context.home, project, assets.directory.path(), &mut argv,
-        )? {
-            if !prompt.is_empty() {
-                prompt.push_str("\n\n");
+        ) {
+            let team = if extension_flag == "--extension" {
+                crate::agent::teams::prepare_omp(
+                    spec,
+                    &context.home,
+                    project,
+                    assets.directory.path(),
+                    &mut argv,
+                    policy.as_ref().map_or(0, |p| p.profile.concurrency),
+                )?
+            } else {
+                None
+            };
+            if let Some(policy) = policy.as_ref().filter(|p| p.restricted()) {
+                guard = Some(policy.extension(assets, project, team.is_some())?);
             }
-            prompt.push_str(&instructions);
+            if let Some(instructions) = team {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&instructions);
+            }
         }
         if !prompt.is_empty() {
             argv.extend(["--append-system-prompt".into(), prompt]);
@@ -231,14 +284,11 @@ pub(super) fn command(
         if mcp.exists() {
             argv.extend(["--mcp-config".into(), mcp.to_string_lossy().into_owned()]);
         }
+        let extension =
+            guard.unwrap_or_else(|| assets.directory.path().join("paseo-integration.mjs"));
         argv.extend([
-            "--extension".into(),
-            assets
-                .directory
-                .path()
-                .join("paseo-integration.mjs")
-                .to_string_lossy()
-                .into_owned(),
+            extension_flag.into(),
+            extension.to_string_lossy().into_owned(),
         ]);
     }
     Ok(CommandSpec {
@@ -388,7 +438,11 @@ pub(super) async fn refresh_catalog(
     config: &Value,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<bool> {
-    let cwd = Path::new(config["cwd"].as_str().context("Catalog refresh requires cwd")?);
+    let cwd = Path::new(
+        config["cwd"]
+            .as_str()
+            .context("Catalog refresh requires cwd")?,
+    );
     let Some(command) = omp_helper_command(spec, cwd, "catalogRefreshCommand")? else {
         return Ok(true);
     };
@@ -398,7 +452,10 @@ pub(super) async fn refresh_catalog(
     // stdout and stderr may contain credentials. Publish neither, and take
     // model identities only from OMP's own registry.
     if output.status != 0 {
-        bail!("OMP catalog refresh command exited with status {}", output.status);
+        bail!(
+            "OMP catalog refresh command exited with status {}",
+            output.status
+        );
     }
     let rows: Vec<serde::de::IgnoredAny> = serde_json::from_slice(&output.stdout)
         .map_err(|_| anyhow!("OMP catalog refresh command must return a JSON array"))?;
@@ -692,9 +749,7 @@ mod tests {
         assert!(validate_options("pi", &settings).is_err());
         assert!(validate_options("omp", &json!({"catalogDiscovery":"auto"})).is_ok());
         assert!(validate_options("omp", &json!({"catalogDiscovery":"network"})).is_err());
-        assert!(
-            validate_options("omp", &json!({"catalogRefreshCommand":[exe,"models"]})).is_err()
-        );
+        assert!(validate_options("omp", &json!({"catalogRefreshCommand":[exe,"models"]})).is_err());
         for key in ["catalogRefreshCommand", "setupCommand"] {
             for value in [
                 json!("not argv"),
@@ -707,6 +762,79 @@ mod tests {
                 assert!(validate_options("omp", &options).is_err());
             }
         }
+    }
+
+    #[test]
+    fn project_policy_sets_fresh_defaults_without_overriding_resume_or_leaking_to_child_env()
+    -> anyhow::Result<()> {
+        let spec = ProviderSpec {
+            id: "custom".into(),
+            family: "omp".into(),
+            command: vec!["omp".into()],
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: vec![],
+        };
+        let mut context =
+            super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        let home = tempfile::tempdir()?;
+        context.home = home.path().into();
+        context.env.insert(
+            crate::agent::teams::PROJECT_CONTEXT.into(),
+            "project".into(),
+        );
+        context.env.insert(
+            super::PROFILE_CONTEXT.into(),
+            json!({"profile":{
+                "name":"Dev","role":"development","model":"provider/new","effort":"high",
+                "skills":true,"skillNames":["docs"],"mcp":["reference","search"],
+                "context":50000,"requests":18,"concurrency":3
+            }})
+            .to_string(),
+        );
+        let assets = super::omp_assets()?;
+        let config =
+            json!({"cwd":home.path(),"model":"provider/original","thinkingOptionId":"low"});
+        let launch = command(&spec, &config, &context, None, Some(&assets))?;
+        let value =
+            |flag: &str| &launch.args[launch.args.iter().position(|arg| arg == flag).unwrap() + 1];
+        assert_eq!(value("--model"), "provider/new");
+        assert_eq!(value("--thinking"), "high");
+        assert_eq!(value("--skills"), "docs");
+        assert_eq!(value("--only-mcp"), "reference,search");
+        assert!(!launch.env.contains_key(super::PROFILE_CONTEXT));
+        let overlay: Value = serde_json::from_slice(&std::fs::read(value("--config"))?)?;
+        assert_eq!(overlay["task"]["softRequestBudget"], 18);
+        assert_eq!(overlay["task"]["maxConcurrency"], 3);
+        assert_eq!(overlay["compaction"]["thresholdTokens"], 50000);
+        let resume = command(
+            &spec,
+            &config,
+            &context,
+            Some(Source::Resume("existing.jsonl", None)),
+            Some(&assets),
+        )?;
+        assert!(!resume.args.iter().any(|arg| arg == "--model"));
+        assert!(
+            resume
+                .args
+                .windows(2)
+                .any(|args| args == ["--thinking", "low"])
+        );
+        context.env.insert(
+            super::PROFILE_CONTEXT.into(),
+            json!({"profile":{"name":"Lead","role":"orchestrator"}}).to_string(),
+        );
+        assert!(command(&spec, &config, &context, None, None).is_err());
+        let lead = command(&spec, &config, &context, None, Some(&assets))?;
+        assert!(
+            lead.args
+                .windows(2)
+                .any(|args| args == ["--tools", "read,grep,glob,task,wait"])
+        );
+        Ok(())
     }
 
     #[test]
@@ -757,12 +885,19 @@ mod tests {
             if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
             home.to_str().unwrap().into(),
         );
-        fork_context.env.insert("PI_CONFIG_DIR".into(), ".omp".into());
+        fork_context
+            .env
+            .insert("PI_CONFIG_DIR".into(), ".omp".into());
         let original = home.join(".omp/profiles/team/agent/sessions/source.jsonl");
         let fork = Some(Source::Fork(original.to_str().unwrap(), &home));
         let worker = command(&spec, &config, &fork_context, fork, None).unwrap();
         assert!(worker.args.iter().any(|s| s == "--profile=team"));
-        assert!(!worker.args.iter().any(|s| s == "--session" || s == "--model"));
+        assert!(
+            !worker
+                .args
+                .iter()
+                .any(|s| s == "--session" || s == "--model")
+        );
         spec.command.push("--profile=explicit".into());
         let worker = command(&spec, &config, &fork_context, fork, None).unwrap();
         assert!(!worker.args.iter().any(|s| s == "--profile=team"));
@@ -803,8 +938,14 @@ mod tests {
             let fresh = command(&spec, &config, &context, None, None).unwrap();
             assert_eq!(&fresh.args[3..3 + selector.len()], selector.as_slice());
 
-            let resumed = command(&spec, &config, &context, Some(Source::Resume(path, None)), None)
-                .unwrap();
+            let resumed = command(
+                &spec,
+                &config,
+                &context,
+                Some(Source::Resume(path, None)),
+                None,
+            )
+            .unwrap();
             assert_eq!(resumed.program, "omp");
             assert_eq!(
                 resumed.args,

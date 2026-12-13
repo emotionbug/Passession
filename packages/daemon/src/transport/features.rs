@@ -103,6 +103,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "checkoutDiffAll",
         "agentProfiles",
         "agentTeams",
+        "agentDesk",
         "agentConfigApply",
         "workspaceLabels",
         "daemonStatusRpc",

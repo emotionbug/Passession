@@ -3,17 +3,31 @@
 //! sessions; plus the welcome screen and the sessions page drawn in the content area.
 
 pub(crate) mod alerts;
+mod artifacts;
+pub(crate) mod attribution;
+mod decisions;
+pub(crate) mod desk;
 pub(crate) mod extensions;
 pub(crate) mod handoff;
 pub mod history;
 pub mod host_connections;
 pub mod host_dialog;
 pub(crate) mod inbox;
+mod inspector;
 pub mod labels;
+mod library;
+mod memory;
+mod missions;
+use inbox::overview;
+mod profiles;
 pub mod qr_code;
+mod releases;
 pub(crate) mod review_center;
+mod routing;
 pub mod shortcut_help;
+mod signals;
 pub(crate) mod teams;
+mod templates;
 pub mod welcome;
 pub(crate) mod workflows;
 

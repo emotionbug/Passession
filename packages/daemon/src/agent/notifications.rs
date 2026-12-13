@@ -116,6 +116,7 @@ struct Inner {
 pub struct FinishSubscriptions {
     inner: Arc<Inner>,
     push: push::PushNotifications,
+    pub(super) signals: Arc<super::signals::Runtime>,
 }
 #[derive(Clone)]
 pub struct FinishRegistration {
@@ -127,6 +128,7 @@ impl FinishSubscriptions {
     pub fn new(app: Weak<AppState>) -> Self {
         Self {
             push: push::PushNotifications::new(app.clone()),
+            signals: Arc::default(),
             inner: Arc::new(Inner {
                 app,
                 state: Mutex::new(State::default()),

@@ -22,7 +22,7 @@ pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
     apply_ops(shell, cx, ui, ops, Some(id));
 }
 
-struct Observation(CoreHandle, String);
+pub(super) struct Observation(pub(super) CoreHandle, pub(super) String);
 impl Drop for Observation {
     fn drop(&mut self) {
         self.0.cancel_request(&self.1);
@@ -30,9 +30,9 @@ impl Drop for Observation {
 }
 
 #[derive(Default)]
-struct Evidence {
-    summary: String,
-    problems: bool,
+pub(super) struct Evidence {
+    pub(super) summary: String,
+    pub(super) problems: bool,
 }
 
 impl Evidence {
@@ -75,7 +75,7 @@ fn quoted_path(path: &str) -> String {
     quoted
 }
 
-fn diff_evidence(payload: &Value) -> Evidence {
+pub(super) fn diff_evidence(payload: &Value) -> Evidence {
     if payload["diffTooLarge"] == true {
         return Evidence::failed(tr("reviewCenter.large"));
     }
@@ -104,7 +104,7 @@ fn diff_evidence(payload: &Value) -> Evidence {
     Evidence::info(lines)
 }
 
-fn ci_evidence(status: &Value) -> Evidence {
+pub(super) fn ci_evidence(status: &Value) -> Evidence {
     let checks = pr::pull_request_checks(status);
     if checks.is_empty() {
         return Evidence::info(tr("reviewCenter.noChecks"));

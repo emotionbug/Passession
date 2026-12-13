@@ -15,6 +15,7 @@ pub mod drafts;
 pub mod forge;
 pub mod i18n;
 pub mod json;
+mod markup;
 pub mod model_picks;
 pub mod ops;
 pub mod service;
@@ -69,26 +70,6 @@ pub fn texture_misses() -> u64 {
 /// upload in flight, or a persistence failure, that must keep the window open.
 pub fn flush_drafts(ui: &UiContext) -> Result<(), String> {
     service::with(|svc| svc.flush_for_quit(ui))
-}
-
-/// Append local images to this exact conversation, independently of any mounted
-/// composer. This edits the draft only; it never enters the delivery queue.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn append_shared_images(
-    host_id: &str,
-    workspace_id: &str,
-    agent_id: &str,
-    images: Vec<Value>,
-) -> bool {
-    service::with(|svc| {
-        if !svc.drafts.is_loaded() {
-            return false;
-        }
-        let key = drafts::draft_key(host_id, workspace_id, agent_id);
-        svc.drafts.append_images(&key, images);
-        svc.after_mutation();
-        true
-    })
 }
 
 pub(crate) fn request_stop(ui: &UiContext, host: &str, agent_id: &str, agent: &Value) {
@@ -186,24 +167,30 @@ pub fn restore_text_if_empty(
     }
 }
 
-/// Insert extension text into the exact session's existing draft, preserving
-/// the user's text and attachments. This does not enter the send pipeline.
-pub(crate) fn append_extension_draft(
+/// Insert reviewed content into this exact session without touching its delivery queue.
+pub(crate) fn append_shared_content(
     cx: &mut Cx,
     target: &crate::common::PanelTarget,
     text: &str,
+    images: Vec<Value>,
+    attachments: Vec<Value>,
 ) -> bool {
-    let Some(agent) = target.id.as_deref().filter(|_| target.kind == "agent") else {
+    let Some(agent) = target
+        .id
+        .as_deref()
+        .filter(|id| target.kind == "agent" && !id.is_empty())
+    else {
         return false;
     };
+    if text.is_empty() && images.is_empty() && attachments.is_empty() {
+        return false;
+    }
     let key = drafts::draft_key(&target.server_id, &target.workspace_id, agent);
     let inserted = service::with(|svc| {
         if !svc.drafts.is_loaded() {
             return false;
         }
-        let current = svc.drafts.field(&key, "text");
-        let draft = extension_draft_text(s(&current), text);
-        svc.drafts.update(&key, json!({"text": draft}));
+        svc.drafts.append_shared(&key, text, images, attachments);
         svc.after_mutation();
         true
     });

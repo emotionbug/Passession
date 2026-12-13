@@ -1,5 +1,5 @@
 //! Command Center results: contribution sections ordered by match quality,
-//! with pinned file/session sections and recency tie-breaks.
+//! with recency tie-breaks and keyboard reveal geometry.
 
 use std::cmp::Ordering;
 
@@ -15,9 +15,51 @@ pub enum Kind {
     Action,
 }
 
-/// What a chosen row does once the palette has closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Picker,
+    Sessions,
+    Models,
+    Files,
+    Commands,
+    Settings,
+    Tools,
+}
+
+impl Filter {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "palette.all",
+            Self::Picker => "palette.filter",
+            Self::Sessions => "shell.commandCenter.sessions",
+            Self::Models => "palette.models",
+            Self::Files => "shell.commandCenter.files",
+            Self::Commands => "palette.commands",
+            Self::Settings => "sidebar.actions.settings",
+            Self::Tools => "palette.tools",
+        }
+    }
+
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::All => "search",
+            Self::Picker => "list-filter",
+            Self::Sessions => "message-square",
+            Self::Models => "bot",
+            Self::Files => "files",
+            Self::Commands => "square-terminal",
+            Self::Settings => "settings",
+            Self::Tools => "blocks",
+        }
+    }
+}
+
+/// What a chosen row does. Filters stay inside the palette.
 #[derive(Clone, Debug)]
 pub enum Run {
+    Filter(Filter),
     /// A shell command (`onCommand: _execute`).
     Command(String, Value),
     Effect(UiEffect),
@@ -98,17 +140,10 @@ pub fn score_fields(query: &str, visible: &[&str], hidden: &[String]) -> Option<
     })
 }
 
-fn compare(a: &Score, b: &Score) -> Ordering {
+pub(super) fn compare(a: &Score, b: &Score) -> Ordering {
     a.field_rank
         .cmp(&b.field_rank)
         .then_with(|| compare_scores(&a.matched, &b.matched))
-}
-
-/// Built-in rows rank by which fields matched and the tier only; recency breaks ties.
-fn compare_built_in(a: &Score, b: &Score) -> Ordering {
-    a.field_rank
-        .cmp(&b.field_rank)
-        .then(a.matched.tier.cmp(&b.matched.tier))
 }
 
 /// Most recent first; rows without a time sort after every row with one.
@@ -116,26 +151,24 @@ fn by_recency(a: &ResultRow, b: &ResultRow) -> Ordering {
     b.activity_at.unwrap_or(0).cmp(&a.activity_at.unwrap_or(0))
 }
 
-/// `filterAndRankBuiltInResults`: the five most recent rows with no query, else every match
-/// by score then recency; ties keep input order.
-pub fn rank_built_in(rows: Vec<ResultRow>, query: &str) -> Vec<ResultRow> {
-    let mut indexed: Vec<(usize, ResultRow)> = rows.into_iter().enumerate().collect();
+/// With a query, compete with commands on match quality. Otherwise show
+/// recent sessions in All and the whole directory in the Sessions filter.
+pub fn rank_built_in(mut rows: Vec<ResultRow>, query: &str, show_all: bool) -> Vec<ResultRow> {
     if query.trim().is_empty() {
-        indexed.sort_by(|a, b| by_recency(&a.1, &b.1).then(a.0.cmp(&b.0)));
-        return indexed.into_iter().take(5).map(|(_, r)| r).collect();
+        rows.sort_by(by_recency);
+        if !show_all {
+            rows.truncate(5);
+        }
+    } else {
+        rows.retain_mut(|row| {
+            row.score = score_fields(query, &[&row.title, &row.subtitle], &row.hidden);
+            row.score.is_some()
+        });
+        rows.sort_by(|a, b| {
+            compare(&a.score.unwrap(), &b.score.unwrap()).then_with(|| by_recency(a, b))
+        });
     }
-    let mut scored: Vec<(usize, ResultRow, Score)> = indexed
-        .into_iter()
-        .filter_map(|(i, row)| {
-            score_fields(query, &[&row.title, &row.subtitle], &row.hidden).map(|s| (i, row, s))
-        })
-        .collect();
-    scored.sort_by(|a, b| {
-        compare_built_in(&a.2, &b.2)
-            .then_with(|| by_recency(&a.1, &b.1))
-            .then(a.0.cmp(&b.0))
-    });
-    scored.into_iter().map(|(_, r, _)| r).collect()
+    rows
 }
 
 /// A registered action (presentation kind "action").
@@ -191,8 +224,7 @@ fn compare_sections(a: &Section, b: &Section) -> Ordering {
 pub fn contribution_sections(contributions: &[Contribution], query: &str) -> Vec<Section> {
     let has_query = !query.trim().is_empty();
     let mut sections: Vec<Section> = Vec::new();
-    let mut registry: Vec<(String, usize)> = Vec::new();
-    for (index, contribution) in contributions.iter().enumerate() {
+    for contribution in contributions {
         if contribution.query_only && !has_query {
             continue;
         }
@@ -218,7 +250,6 @@ pub fn contribution_sections(contributions: &[Contribution], query: &str) -> Vec
                 sections.len() - 1
             }
         };
-        registry.push((contribution.id.clone(), index));
         let section = &mut sections[position];
         let mut row = ResultRow::new(
             contribution.id.clone(),
@@ -239,21 +270,11 @@ pub fn contribution_sections(contributions: &[Contribution], query: &str) -> Vec
     if !has_query {
         return sections;
     }
-    let index_of = |id: &str| {
-        registry
-            .iter()
-            .find(|(r, _)| r == id)
-            .map(|(_, i)| *i)
-            .unwrap_or(0)
-    };
+    // Stable sort preserves registry order on ties.
     for section in &mut sections {
-        section.results.sort_by(|a, b| {
-            let delta = match (&a.score, &b.score) {
-                (Some(x), Some(y)) => compare(x, y),
-                _ => Ordering::Equal,
-            };
-            delta.then_with(|| index_of(&a.id).cmp(&index_of(&b.id)))
-        });
+        section
+            .results
+            .sort_by(|a, b| compare(&a.score.unwrap(), &b.score.unwrap()));
     }
     sections.sort_by(compare_sections);
     sections
@@ -317,7 +338,7 @@ pub fn row_height(row: &ListRow, compact: bool) -> f64 {
                 0.0
             };
             let label = if title.as_deref().is_some_and(|t| !t.is_empty()) {
-                SECTION_TITLE_HEIGHT
+                crate::shell::chrome::text_line_height(SECTION_TITLE_HEIGHT, 12.0)
             } else {
                 0.0
             };
@@ -325,7 +346,12 @@ pub fn row_height(row: &ListRow, compact: bool) -> f64 {
         }
         // One 20px line, or an 18px title over a 16px subtitle.
         ListRow::Result(result) => {
-            let lines = if result.two_line() { 34.0 } else { 20.0 };
+            let lines = if result.two_line() {
+                crate::shell::chrome::text_line_height(18.0, 14.0)
+                    + crate::shell::chrome::text_line_height(16.0, 12.0)
+            } else {
+                crate::shell::chrome::text_line_height(20.0, 14.0)
+            };
             lines + 2.0 * row_inset(compact)
         }
     }
@@ -468,11 +494,23 @@ mod tests {
     #[test]
     fn built_in_rows_take_five_most_recent_without_query() {
         let rows = (0..7).map(|i| row(&i.to_string(), "x", i)).collect();
-        let ranked = rank_built_in(rows, "");
+        let ranked = rank_built_in(rows, "", false);
         assert_eq!(
             ranked.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["6", "5", "4", "3", "2"]
         );
+    }
+
+    #[test]
+    fn scoped_sessions_keep_older_matches_and_exact_titles_beat_recent_substrings() {
+        let rows = (0..7)
+            .map(|i| row(&i.to_string(), if i == 0 { "build" } else { "rebuild" }, i))
+            .collect();
+        let ranked = rank_built_in(rows, "", true);
+        assert_eq!(ranked.last().unwrap().id, "0");
+        let ranked = rank_built_in(ranked, "build", false);
+        assert_eq!(ranked[0].id, "0");
+        assert_eq!(ranked[1].id, "6");
     }
 
     #[test]

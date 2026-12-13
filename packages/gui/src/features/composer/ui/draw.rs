@@ -51,7 +51,7 @@ impl DrawComposerImage {
         size: (usize, usize),
         radius: f64,
         contain: bool,
-    ) {
+    ) -> Rect {
         self.draw_vars.set_texture(0, texture);
         let image_aspect = size.0.max(1) as f64 / size.1.max(1) as f64;
         let rect_aspect = rect.size.x.max(1.0) / rect.size.y.max(1.0);
@@ -69,7 +69,7 @@ impl DrawComposerImage {
             self.uv_scale = vec2(1.0, 1.0);
             self.uv_offset = vec2(0.0, 0.0);
             self.draw_abs(cx, target);
-            return;
+            return target;
         }
         if image_aspect > rect_aspect {
             let scale = (rect_aspect / image_aspect) as f32;
@@ -81,5 +81,6 @@ impl DrawComposerImage {
             self.uv_offset = vec2(0.0, (1.0 - scale) * 0.5);
         }
         self.draw_abs(cx, rect);
+        rect
     }
 }

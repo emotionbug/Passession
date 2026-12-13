@@ -440,6 +440,7 @@ enum Action {
     Row(NodeId),
     Check(NodeId),
     Refresh,
+    Attribution,
     ExpandAll,
     CollapseAll,
     GroupByDirectory,
@@ -1035,7 +1036,7 @@ impl CommitView {
         self.feedback = None;
     }
 
-    fn activate(&mut self, ui: &UiContext, action: Action) {
+    fn activate(&mut self, ui: &mut UiContext, action: Action) {
         if self.commit.is_some() {
             return;
         }
@@ -1100,6 +1101,7 @@ impl CommitView {
                 self.rows.retain(|id, _| ids.contains(id));
                 self.reveal_focus = true;
             }
+            Action::Attribution => super::changes::attribution(ui, &self.target, Value::Null),
             Action::Refresh => {
                 self.uncertain = false;
                 self.reload_status = true;
@@ -1220,6 +1222,7 @@ impl CommitView {
     fn tooltip(&self, action: &Action) -> Option<String> {
         match action {
             Action::Refresh => Some(t("workspace.git.commit.refresh")),
+            Action::Attribution => Some(t("desk.attribution")),
             Action::ExpandAll => Some(t("workspace.git.commit.expandAll")),
             Action::CollapseAll => Some(t("workspace.git.commit.collapseAll")),
             Action::GroupByDirectory => Some(t("workspace.git.commit.groupByDirectory")),
@@ -1251,7 +1254,7 @@ impl CommitView {
         cx: &mut Cx,
         event: &Event,
         area: Area,
-        ui: &UiContext,
+        ui: &mut UiContext,
     ) -> bool {
         let hit = event.hits(cx, area);
         if let Some((origin, start)) = self.drag {
@@ -1711,6 +1714,7 @@ impl CommitView {
         let enabled = self.commit.is_none() && self.available(ui);
         let actions = [
             (Action::Refresh, "refresh-cw", false),
+            (Action::Attribution, "users", false),
             (Action::CollapseAll, "chevrons-down-up", false),
             (Action::ExpandAll, "chevrons-up-down", false),
             (Action::GroupByDirectory, "folder-tree", self.group_by_dir),
@@ -1721,7 +1725,7 @@ impl CommitView {
         for (action, icon, selected) in
             actions
                 .into_iter()
-                .take(if self.form_visible { 4 } else { 1 })
+                .take(if self.form_visible { 5 } else { 1 })
         {
             let spinner = action == Action::Refresh && self.reloading();
             let center_x = right - pitch / 2.0;

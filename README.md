@@ -14,6 +14,17 @@ Search matches hosts, directory names and paths, session titles, and providers. 
 
 Sessions run in existing local directories on the selected host. There is no separate Workspace product surface or managed Git worktree lifecycle. Existing external worktrees remain usable as directories; Paseo does not delete or migrate them. Session IDs, history, files, configuration, and internal ownership records remain in place. Closing a chat tab does not archive the session.
 
+## Session tools
+
+Open **Work inbox** to see requests, errors, and recent updates across hosts. **While you were away** uses saved events, not a model. Mark only the displayed updates as seen, or open a project briefing to prepare an editable AI summary request. Use **Ctrl+K** (**Cmd+K** on macOS) to search for sessions, models, files, commands, and settings.
+
+Open **Session tools** for a project session on an updated host:
+
+- **Project dashboard** shows the selected checkout, CI, work needing attention, and reported usage. **Session tree** links forks, handoffs, and workers. **Context and time breakdown** distinguishes measured usage from estimates.
+- **Models, tools and memory** includes OMP execution profiles, skills, team routing, and approved notes. OMP 19.5 or newer is recommended. Tool restrictions are not an OS sandbox; use a separate environment for untrusted code.
+- **Tasks and automation** includes dependency boards, comparisons, independent reviews, bounded goals, and templates. GitHub events can create tasks to review. External alerts are opt-in and require host-side destination configuration.
+- **Results, changes and releases** provides file previews and downloads, change attribution, and GitHub Actions. Attribution only covers retained evidence, not every external edit. GitHub operations require an authenticated `gh` on the host. Review the exact commit, push, or publication operation before confirming.
+
 ## Native application scope
 
 - Agent chat, permissions, provider/model selection, profiles, session import, and history.

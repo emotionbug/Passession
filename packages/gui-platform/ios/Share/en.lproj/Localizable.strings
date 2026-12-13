@@ -1,0 +1,7 @@
+"offer" = "Save this share on this device, then open Passession to choose a draft. No message will be sent.";
+"save" = "Save for review";
+"cancel" = "Cancel";
+"saving" = "Preparing your share…";
+"busy" = "Open Passession to finish or cancel your previous share first.";
+"unreadable" = "Could not read this share. Try sharing it again from the original app.";
+"limits" = "Share up to 8 items, 12 MiB each and 24 MiB total, plus up to 64 KiB of text. Images must be at most 8,192 pixels per side and 32 megapixels.";

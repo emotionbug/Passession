@@ -10,13 +10,11 @@ use crate::common::overlay::{dropdown_frame, fit_in_viewport, take_dismissal};
 use crate::common::paint::{Font, TextSpec, inset, rect};
 use crate::common::{Route, UiContext, UiEffect};
 use crate::features::composer::autocomplete::clean_label;
-use crate::features::composer::blobs::ImageIdentity;
 use crate::features::composer::controller::Outputs;
 use crate::features::composer::controls_model::ControlsModel;
 use crate::features::composer::i18n::{t, t_args};
 use crate::features::composer::json::*;
 use crate::features::composer::model_picks::ModelRef;
-use crate::features::composer::service;
 use crate::features::settings::SettingsPanelWidgetRefExt;
 use crate::features::settings::usage_model;
 use crate::theme::fade;
@@ -143,22 +141,7 @@ impl ComposerPanel {
                 self.draw_sheet(cx, ui, look, model_anchor)
             }
             Overlay::Forge => self.draw_forge(cx, look, size),
-            Overlay::Preview {
-                draft,
-                image_index,
-                identity,
-            } => {
-                let draft = draft.clone();
-                let identity = identity.clone();
-                let image_index = *image_index;
-                self.draw_preview(
-                    cx,
-                    look,
-                    size,
-                    &draft["images"][image_index],
-                    identity.as_deref(),
-                );
-            }
+            Overlay::Preview(_) => self.draw_preview(cx, look, overlay_viewport(look.window)),
             Overlay::Fullscreen => self.draw_fullscreen(cx, ui, look, size),
             Overlay::Context => self.draw_context_sheet(cx, look, size),
         }
@@ -1604,49 +1587,6 @@ impl ComposerPanel {
         self.st.ohits.push(full, OItem::Scrim);
     }
 
-    fn draw_preview(
-        &mut self,
-        cx: &mut Cx2d,
-        look: &Look,
-        size: DVec2,
-        image: &Value,
-        identity: Option<&ImageIdentity>,
-    ) {
-        let p = look.p;
-        let full = rect(0.0, 0.0, size.x, size.y);
-        self.painter.fill(cx, full, p.background, 0.0);
-        self.overlay_bg.draw_abs(cx, full);
-        self.st.ohits.push(full, OItem::Panel);
-        match service::with(|svc| svc.blobs.texture(image, identity, false)) {
-            Ok(Some((texture, px))) => self.draw_image.paint(
-                cx,
-                rect(16.0, 16.0, size.x - 32.0, size.y - 32.0),
-                &texture,
-                px,
-                0.0,
-                true,
-            ),
-            Ok(None) => self.spinner(
-                cx,
-                rect(size.x * 0.5 - 12.0, size.y * 0.5 - 12.0, 24.0, 24.0),
-                p.muted,
-            ),
-            Err(error) => {
-                self.painter.text_in(
-                    cx,
-                    rect(24.0, size.y * 0.5 - 12.0, size.x - 48.0, 24.0),
-                    TextSpec::new(Font::Regular, look.body(), p.muted),
-                    &error,
-                    0.5,
-                );
-            }
-        }
-        let close = rect(size.x - 12.0 - 40.0, 12.0, 40.0, 40.0);
-        self.painter.fill(cx, close, fade(p.surface1, 0.85), 20.0);
-        self.painter.icon(cx, close, "x", 18.0, p.foreground);
-        self.st.ohits.push(close, OItem::Close);
-    }
-
     /// input/presentation.tsx fullscreen editor: surface1, 16px insets, 12px gaps.
     fn draw_fullscreen(&mut self, cx: &mut Cx2d, ui: &UiContext, look: &Look, size: DVec2) {
         let p = look.p;
@@ -1845,6 +1785,11 @@ impl ComposerPanel {
         }
         // Fullscreen editor and sheet search inputs take their own pointer hits first.
         let hit = event.hits_with_capture_overload(cx, self.overlay_bg.area(), true);
+        if matches!(self.st.overlay(), Overlay::Preview(_))
+            && self.preview_event(cx, event, ui, &hit)
+        {
+            return;
+        }
         if let Some(dy) = self.st.touch_scroll.handle_event(cx, event, &hit) {
             self.st.overlay_tap.cancel();
             let origin = self.st.touch_scroll.origin();
@@ -1909,6 +1854,7 @@ impl ComposerPanel {
         self.st.cancel_gestures();
         match item {
             OItem::Scrim | OItem::Close => self.close_overlay(cx, ui),
+            OItem::Markup(action) => self.markup_action(cx, ui, action),
             OItem::Panel => {}
             OItem::Search => {
                 if !self.st.hidden {
@@ -2068,21 +2014,8 @@ impl ComposerPanel {
                 provider,
                 model: model_id,
             } => {
-                let next = model.with_model(&provider, &model_id);
                 let recovery = self.ctl_ref().model_recovery();
-                let previous = if recovery {
-                    None
-                } else {
-                    model.selected_model().map(|m| {
-                        ModelRef::new(owned(get(&config, "provider")), owned(get(m, "id")))
-                    })
-                };
-                self.ctl_ref().record_recent_model(
-                    ui,
-                    previous.as_ref(),
-                    &ModelRef::new(provider, model_id),
-                );
-                out = self.sheet_apply(ui, next);
+                out = self.choose_model(ui, &model, ModelRef::new(provider, model_id));
                 if compact && !recovery {
                     if let Some(Overlay::Sheet(state)) = self.st.overlay.as_mut() {
                         state.pages = vec![Page::Root];
@@ -2144,6 +2077,24 @@ impl ComposerPanel {
             }
         }
         self.apply(cx, ui, path, uid, out);
+    }
+
+    pub(super) fn choose_model(
+        &mut self,
+        ui: &mut UiContext,
+        controls: &ControlsModel<'_>,
+        choice: ModelRef,
+    ) -> Outputs {
+        let previous = if self.ctl_ref().model_recovery() {
+            None
+        } else {
+            controls
+                .selected_model()
+                .map(|model| ModelRef::new(s(&controls.config["provider"]), s(&model["id"])))
+        };
+        self.ctl_ref()
+            .record_recent_model(ui, previous.as_ref(), &choice);
+        self.sheet_apply(ui, controls.with_model(&choice.provider, &choice.model))
     }
 
     /// `_apply`: show the selection at once and persist/apply it.

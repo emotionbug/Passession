@@ -31,8 +31,8 @@ pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
     super::apply_ops(shell, cx, ui, ops, Some(id));
 }
 
-struct Editor {
-    id: String,
+pub(super) struct Editor {
+    pub(super) id: String,
     revision: u64,
     name: Field,
     steps: Vec<WorkflowStep>,
@@ -64,6 +64,17 @@ impl Editor {
                 ],
             )
         };
+        Self::from_definition(record, WorkflowDefinition { name, steps })
+    }
+
+    pub(super) fn new_copy(definition: WorkflowDefinition) -> Self {
+        Self::from_definition(None, definition)
+    }
+
+    fn from_definition(
+        record: Option<&Workflow>,
+        WorkflowDefinition { name, steps }: WorkflowDefinition,
+    ) -> Self {
         Self {
             id: record.map_or_else(|| Uuid::new_v4().to_string(), |record| record.id.clone()),
             revision: record.map_or(0, |record| record.revision),
@@ -96,27 +107,38 @@ impl Editor {
         self.prompt.set_text(cx, &step.prompt);
     }
 
-    fn definition(&mut self) -> Result<WorkflowDefinition, String> {
+    pub(super) fn definition(&mut self) -> Result<WorkflowDefinition, String> {
         self.capture();
         let name = self.name.text().trim().to_owned();
-        if name.is_empty() || name.len() > MAX_NAME_BYTES {
-            return Err(tr("workflows.invalidName"));
-        }
-        for (i, step) in self.steps.iter().enumerate() {
-            if !valid_step(step) {
-                return Err(tr_args(
-                    "workflows.invalidStep",
-                    &[("step", &(i + 1).to_string())],
-                ));
-            }
-        }
+        validate_definition(&name, &self.steps)?;
         Ok(WorkflowDefinition {
             name,
             steps: self.steps.clone(),
         })
     }
 
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+    pub(super) fn automatic_steps(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| !step.require_approval)
+            .count()
+    }
+
+    pub(super) fn save(&mut self, ops: &mut SheetOps, target: &PanelTarget) -> Result<(), String> {
+        let definition = self.definition()?;
+        ops.request(
+            &target.server_id,
+            json!({
+                "type":"automation.workflow.save.request", "workspaceId":target.workspace_id,
+                "workflowId":self.id, "revision":self.revision, "definition":definition,
+            }),
+            "automation.workflow.save.response",
+            "workflow.save",
+        );
+        Ok(())
+    }
+
+    pub(super) fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.name.handle_event(cx, event, scope);
         if let Some(FieldEvent::Changed(provider)) = self.provider.handle_event(cx, event, scope)
             && self.steps[self.index].provider != provider
@@ -128,7 +150,7 @@ impl Editor {
         self.prompt.handle_event(cx, event, scope);
     }
 
-    fn change(&mut self, cx: &mut Cx, id: &str) {
+    pub(super) fn change(&mut self, cx: &mut Cx, id: &str) {
         self.capture();
         let index = self.index;
         let next = match id {
@@ -160,6 +182,21 @@ impl Editor {
     }
 }
 
+pub(super) fn validate_definition(name: &str, steps: &[WorkflowStep]) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > MAX_NAME_BYTES {
+        return Err(tr("workflows.invalidName"));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        if !valid_step(step) {
+            return Err(tr_args(
+                "workflows.invalidStep",
+                &[("step", &(i + 1).to_string())],
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn valid_step(step: &WorkflowStep) -> bool {
     !step.provider.is_empty()
         && step.provider.len() <= MAX_PROVIDER_BYTES
@@ -171,7 +208,7 @@ fn valid_step(step: &WorkflowStep) -> bool {
         && step.model.as_deref().is_none_or(|model| {
             model.len() <= MAX_MODEL_BYTES && !model.chars().any(char::is_control)
         })
-        && !step.prompt.is_empty()
+        && !step.prompt.trim().is_empty()
         && step.prompt.len() <= MAX_PROMPT_BYTES
         && !step.prompt.contains('\0')
 }
@@ -376,25 +413,25 @@ impl WorkflowsSheet {
     }
 }
 
-struct Body<'a, 'b, 'c, 'd> {
-    ui: &'a mut Ui<'b>,
-    cx: &'a mut Cx2d<'c, 'd>,
-    x: f64,
-    y: f64,
-    w: f64,
-    interactive: bool,
+pub(super) struct Body<'a, 'b, 'c, 'd> {
+    pub(super) ui: &'a mut Ui<'b>,
+    pub(super) cx: &'a mut Cx2d<'c, 'd>,
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) w: f64,
+    pub(super) interactive: bool,
 }
 
 impl Body<'_, '_, '_, '_> {
-    fn note(&mut self, text: &str, error: bool) {
+    pub(super) fn note(&mut self, text: &str, error: bool) {
         self.y += hint(self.ui, self.cx, self.x, self.y, self.w, text, error);
     }
 
-    fn divider(&mut self) {
+    pub(super) fn divider(&mut self) {
         self.y += separator(self.ui, self.cx, self.x, self.y, self.w);
     }
 
-    fn action(&mut self, id: &str, icon: &str, text: &str) {
+    pub(super) fn action(&mut self, id: &str, icon: &str, text: &str) {
         let color = if matches!(id, "delete" | "remove" | "stop") {
             self.ui.p.danger
         } else {
@@ -414,7 +451,13 @@ impl Body<'_, '_, '_, '_> {
         .y;
     }
 
-    fn field(&mut self, scope: &mut Scope, field: &mut Field, label: &str, prompt: bool) {
+    pub(super) fn field(
+        &mut self,
+        scope: &mut Scope,
+        field: &mut Field,
+        label: &str,
+        prompt: bool,
+    ) {
         self.note(label, false);
         let height = if prompt {
             112.0
@@ -432,7 +475,7 @@ impl Body<'_, '_, '_, '_> {
         self.y += height + 4.0;
     }
 
-    fn editor(&mut self, scope: &mut Scope, editor: &mut Editor) {
+    pub(super) fn editor(&mut self, scope: &mut Scope, editor: &mut Editor) {
         self.field(scope, &mut editor.name, &tr("workflows.name"), false);
         self.divider();
         let index = editor.index;
@@ -698,14 +741,8 @@ impl Sheet for WorkflowsSheet {
                     return SheetFlow::Stay;
                 }
                 if let Some(editor) = &mut self.draft {
-                    match editor.definition() {
-                        Ok(definition) => {
-                            ops.request(&self.target.server_id, json!({
-                                "type":"automation.workflow.save.request", "workspaceId":self.target.workspace_id,
-                                "workflowId":editor.id, "revision":editor.revision, "definition":definition,
-                            }), "automation.workflow.save.response", "workflow.save");
-                            self.pending = true;
-                        }
+                    match editor.save(ops, &self.target) {
+                        Ok(()) => self.pending = true,
                         Err(error) => self.error = Some(error),
                     }
                 }

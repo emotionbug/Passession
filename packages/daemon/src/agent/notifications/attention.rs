@@ -79,6 +79,7 @@ impl FinishSubscriptions {
         let id = snapshot["id"]
             .as_str()
             .context("Attention snapshot has no agent id")?;
+        self.signals.attention(id, workspace, reason, timestamp);
         let (transport, manager) = {
             let app = self
                 .inner
@@ -389,16 +390,31 @@ mod tests {
         let desktop = state(now - 100, false, "b");
         assert_eq!(
             plan(&[mobile.clone()], "focusedAgentId", "a", true, now),
-            Plan { recipient: None, push: true },
+            Plan {
+                recipient: None,
+                push: true
+            },
         );
         assert_eq!(
-            plan(&[desktop.clone(), mobile.clone()], "focusedAgentId", "a", true, now),
-            Plan { recipient: Some(0), push: false },
+            plan(
+                &[desktop.clone(), mobile.clone()],
+                "focusedAgentId",
+                "a",
+                true,
+                now
+            ),
+            Plan {
+                recipient: Some(0),
+                push: false
+            },
         );
         mobile["appVisible"] = true.into();
         assert_eq!(
             plan(&[desktop, mobile], "focusedAgentId", "a", true, now),
-            Plan { recipient: None, push: false },
+            Plan {
+                recipient: None,
+                push: false
+            },
         );
     }
 

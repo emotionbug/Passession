@@ -1,5 +1,6 @@
 //! Retained composer images are immutable and content-addressed. Drafts retain
-//! only `{blobId, mimeType, byteSize}` and an optional original filename. The
+//! `{blobId, mimeType, byteSize}`, an optional filename, and for annotated
+//! copies, a local-only `markupOriginal` reference for reverting. The
 //! desktop keeps blobs in files; the browser retains them for the page session.
 //! Decoded pixels arrive through a `ToUIReceiver` and become cached textures
 //! on the GUI thread.
@@ -22,7 +23,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Sender, channel};
@@ -36,10 +36,7 @@ const PREVIEW_CACHE: usize = 4;
 
 pub enum BlobJob {
     /// Store raw image bytes (clipboard).
-    StoreBytes {
-        token: u64,
-        image: ClipboardImage,
-    },
+    StoreBytes { token: u64, image: ClipboardImage },
     /// Validate and retain images from the platform picker (or desktop drop).
     ImportImages {
         token: u64,
@@ -52,6 +49,12 @@ pub enum BlobJob {
         share: Arc<paseo_gui_platform::SharedImages>,
         inline: bool,
         reply: ToUISender<Vec<Result<Value, ImageImportError>>>,
+    },
+    /// The preview owns the reply: cancelling or switching targets drops it.
+    Markup {
+        image: Value,
+        marks: Arc<Vec<super::markup::Mark>>,
+        reply: ToUISender<Result<Value, &'static str>>,
     },
     /// Inspect dropped paths before routing them to the image tray or file upload.
     #[cfg(not(target_arch = "wasm32"))]
@@ -177,7 +180,10 @@ impl StatFile {
         let metadata = std::fs::metadata(&path).map_err(error)?;
         let size = metadata.len();
         let mut is_image = raster_image_mime_type(&name).is_some();
-        if !is_image && metadata.is_file() && let Ok(len) = usize::try_from(size) {
+        if !is_image
+            && metadata.is_file()
+            && let Ok(len) = usize::try_from(size)
+        {
             let mut header = [0; 512];
             let count = header.len().min(len);
             std::fs::File::open(&path)
@@ -353,6 +359,53 @@ fn import_shared_images(
         .collect()
 }
 
+fn annotate(
+    dir: &Path,
+    mut image: Value,
+    marks: &[super::markup::Mark],
+) -> Result<Value, &'static str> {
+    let failed = "imageMarkup.failed";
+    let bytes = match ImageContent::from_value(&image).ok_or(failed)? {
+        ImageContent::Blob(id) => read_blob(dir, id).map_err(|_| failed)?,
+        ImageContent::Inline(data) => ImageBytes::from(decode_inline(data).map_err(|_| failed)?),
+    };
+    let png = super::markup::render(&bytes, marks)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let png = png.as_slice();
+    #[cfg(target_arch = "wasm32")]
+    let png = Arc::new(png);
+    let mut edited = store(dir, png, "image/png").map_err(|_| failed)?;
+    let name = image.get("fileName").and_then(Value::as_str).unwrap_or("");
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let stem = stem.strip_suffix("-annotated").unwrap_or(stem);
+    set_image_file_name(&mut edited, &format!("{stem}-annotated.png"));
+
+    // Repeated edits keep one source, not a linked list of every previous PNG.
+    let original = if let Some(original) = image.get_mut("markupOriginal") {
+        original.take()
+    } else if image.get("blobId").is_some() {
+        image
+    } else {
+        // Retain legacy inline content once, rather than copying base64 into every snapshot.
+        let mime = image
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .ok_or(failed)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = bytes.as_slice();
+        let mut original = store(dir, bytes, mime).map_err(|_| failed)?;
+        if let Some(name) = image.get("fileName").and_then(Value::as_str) {
+            set_image_file_name(&mut original, name);
+        }
+        original
+    };
+    edited["markupOriginal"] = original;
+    Ok(edited)
+}
+
 fn run_job(dir: &Path, job: BlobJob) -> Option<BlobResult> {
     let result = match job {
         BlobJob::StoreBytes { token, image } => BlobResult::Stored {
@@ -384,6 +437,14 @@ fn run_job(dir: &Path, job: BlobJob) -> Option<BlobResult> {
         BlobJob::Stat { token, paths } => {
             let files = paths.into_iter().map(StatFile::inspect).collect();
             BlobResult::Stat { token, files }
+        }
+        BlobJob::Markup {
+            image,
+            marks,
+            reply,
+        } => {
+            let _ = reply.send(annotate(dir, image, &marks));
+            return None;
         }
         BlobJob::Decode { key, source, max } => BlobResult::Decoded {
             key,
@@ -485,7 +546,9 @@ impl BlobStore {
             }
             self.jobs = Some(sender);
         }
-        self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -598,6 +661,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn markup_saves_a_separate_png_and_keeps_one_recoverable_original() {
+        let dir = std::env::temp_dir().join(format!("paseo-markup-{}", uuid::Uuid::new_v4()));
+        let bytes = paseo_gui_platform::image::encode_rgba_png(10, 10, &[255; 400]).unwrap();
+        let mut source = encode_image(&bytes, "image/png");
+        source["fileName"] = json!("screen.png");
+        let dot = |x| super::super::markup::Mark::Stroke(vec![dvec2(x, 0.5)]);
+        let first = annotate(&dir, source, &[dot(0.25)]).unwrap();
+        let second = annotate(&dir, first.clone(), &[dot(0.75)]).unwrap();
+        assert_eq!(second["fileName"], "screen-annotated.png");
+        assert_ne!(first["blobId"], second["blobId"]);
+        assert_eq!(first["markupOriginal"], second["markupOriginal"]);
+        let original = &second["markupOriginal"];
+        assert_eq!(original["fileName"], "screen.png");
+        assert_eq!(
+            read_blob(&dir, original["blobId"].as_str().unwrap()).unwrap(),
+            bytes
+        );
+        let edited = read_blob(&dir, second["blobId"].as_str().unwrap()).unwrap();
+        let pixels = ::image::load_from_memory(&edited).unwrap().into_rgba8();
+        assert!(pixels[(2, 5)][1] < 255 && pixels[(7, 5)][1] < 255);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retained_image_import_preserves_picker_mime_and_original_bytes() {
         let dir = std::env::temp_dir().join(format!("paseo-image-import-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -644,7 +731,9 @@ mod tests {
             panic!("expected image import results");
         };
         assert_eq!(images[0].as_ref().unwrap()["fileName"], "first.png");
-        assert!(matches!(&images[1], Err(ImageImportError::InvalidFile(name)) if name == "broken.png"));
+        assert!(
+            matches!(&images[1], Err(ImageImportError::InvalidFile(name)) if name == "broken.png")
+        );
         assert_eq!(images[2].as_ref().unwrap()["fileName"], "last.png");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -665,7 +754,9 @@ mod tests {
         std::fs::remove_file(&files[0].path).unwrap();
         for inline in [false, true] {
             let results = import_shared_images(&dir.join("blobs"), &files, inline);
-            assert!(matches!(&results[0], Err(ImageImportError::Io(message)) if message.starts_with("expired:")));
+            assert!(
+                matches!(&results[0], Err(ImageImportError::Io(message)) if message.starts_with("expired:"))
+            );
             let image = results[1].as_ref().unwrap();
             assert_eq!(image["fileName"], "opaque-image");
             assert_eq!(image["mimeType"], "image/png");
