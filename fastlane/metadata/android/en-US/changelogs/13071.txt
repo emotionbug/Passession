@@ -1,0 +1,5 @@
+Fixed
+- On Linux, press Enter once to send or Shift+Enter once to start a new line, even while finishing a Hangul syllable. This works on both Wayland and X11.
+- Linux desktop updates launched from the system tray can now finish after the app closes. Both the Debian package and AppImage use the system Wayland libraries to avoid conflicts with graphics drivers.
+
+Full notes: https://github.com/emotionbug/Passession/releases

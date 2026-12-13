@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.71 - 2026-12-14
+
+### Fixed
+
+- On Linux, press **Enter** once to send or **Shift+Enter** once to start a new line, even while finishing a Hangul syllable. This works on both Wayland and X11.
+- Linux desktop updates launched from the system tray can now finish after the app closes. Both the Debian package and AppImage use the system Wayland libraries to avoid conflicts with graphics drivers.
+
+### Upgrading
+
+- If the Linux updater closes without finishing, quit Passession and install the new `.deb` or replace the AppImage manually.
+
 ## 0.13.70 - 2026-12-14
 
 ### Changed
