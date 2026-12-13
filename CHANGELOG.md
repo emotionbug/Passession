@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.70 - 2026-12-14
+
+### Changed
+
+- Usage shows the provider first, for example `openai-codex (Oh My Pi)`, with the account listed separately.
+- Remote file uploads now support up to 1 GiB per file. Update the receiving host too. Desktop uploads stream from disk instead of loading the entire file into memory.
+- In a local desktop session, selecting or dropping files inserts their absolute paths into the prompt without making copies. Use **Add image** for inline images.
+
+### Fixed
+
+- Linux now prefers native Wayland windows and can fall back to X11. With a compatible input method, Hangul appears in the text field as you compose each syllable.
+- Windows updates accept nested ZIP folders and can retry after a failed download or validation that never started the update helper.
+
+### Upgrading
+
+- If an older Windows updater reports `Unsafe component archive path` or cannot retry a failed download, quit Passession and run the full Windows installer from this release in the existing installation folder.
+- Still using a Paseo profile? Follow the [v0.13.68 upgrade steps](https://github.com/emotionbug/Passession/releases/tag/v0.13.68) first to keep your data. Newer versions do not import it.
+
 ## 0.13.69 - 2026-12-13
 
 ### Before upgrading

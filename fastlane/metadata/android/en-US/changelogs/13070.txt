@@ -1,0 +1,5 @@
+Changed
+- Usage shows the provider first, for example openai-codex (Oh My Pi), with the account listed separately.
+- Remote file uploads now support up to 1 GiB per file. Update the receiving host too. Desktop uploads stream from disk instead of loading the entire file into memory.
+
+Full notes: https://github.com/emotionbug/Passession/releases
