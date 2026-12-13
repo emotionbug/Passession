@@ -28,6 +28,19 @@ Open a project session on an updated host. Use the session menu to jump directly
 
 On mobile, use **Share** from another app, choose Passession, then select a destination. Review the unsent draft and any attachments before sending. See [OMP session recovery](docs/custom-providers.md) if a host cannot reopen a saved conversation.
 
+### From a conversation to verified changes
+
+Use a direct owner connection to an updated host. The tools below are hidden on older hosts. OMP 19.5+ is the primary provider. Model availability and reported usage depend on the selected account.
+
+1. In **OMP settings and project rules**, preview edits to the host’s `config.yml`, keep a backup, and set the project’s instructions, concurrency, final commands and repair limit. Repeated instructions are suggestions until you save them. **Model usage and fallback** compares observed outcomes, time, retries and reported costs. Confirm any proposed switch.
+2. In **Mission board**, turn a conversation into a draft. Check the model, exact files and dependencies for every card before adding it. Edit pending work without replacing a running worker. Pause new starts or stop a particular attempt. **Live workers, context and side questions** links parent sessions, workers and background jobs. Ask a separate read-only question without steering the current turn, or review context use before compacting or handing off.
+3. Use **Impact, review and diagnostics** to inspect references and related tests, or turn a selected error into a task draft. **Test explorer** discovers supported test runners, keeps results and can rerun failed tests. **Worker changes and partial commits** replays retained evidence and compares captured files. Review a proposed patch before applying it, restore selected blocks, or commit selected changes separately. Capture requires a supported Git checkout; overlapping or stale edits need manual review.
+4. In **Final checks across hosts**, review the actual shell commands. Plan notes are never executed. Checks wait for queued work, active turns and background jobs; resolve unfinished cards first. Automatic repair is off until you choose a limit and exact files. A failed check can send a log excerpt to the selected OMP model and rerun the approved commands after each repair. Review the commands and checkout as trusted code: they run with the host account’s permissions. For distributed runs, select one project directory on each connected host. Each host checks the same clean commit before and after its commands. Sync the code yourself; distributed checks do not repair files. A lost connection is not a cancellation or proof of success.
+
+**Semantic search and knowledge graph** links local conversation evidence, approved notes and code. Use **Scheduled maintenance** for opt-in checks and editable repair drafts, or choose a two-model debate to compare proposals, objections and a synthesis. These do not publish changes.
+
+On mobile, open a session notification or **Mobile command center and device handoff** to review work and act on it. Share a draft and code position with another device connected to the same host; transfers expire after 15 minutes. Open a healthy registered HTTPS service in the external browser. **Physical device QA** uses the host’s Android tools or Xcode on macOS to inspect builds, confirm actions and record results and screenshots.
+
 ## Native application scope
 
 - Agent chat, permissions, provider/model selection, profiles, session import, and history.

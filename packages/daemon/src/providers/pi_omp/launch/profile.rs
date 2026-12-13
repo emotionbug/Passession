@@ -231,6 +231,14 @@ impl Policy {
                     .as_deref()
                     .context("OMP extension missing")?,
             )
+            .replace(
+                "/*__PASEO_PROJECT__*/ false",
+                if self.project_approvals() {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
             .replace("/*__PASEO_POLICY__*/ null", &serde_json::to_string(&gate)?);
         private_write(&path, code.as_bytes())?;
         Ok(path)

@@ -384,6 +384,11 @@ impl Widget for FilesPanel {
 }
 
 impl FilesPanelRef {
+    /// One-based source coordinates, never the editor's buffer or selection text.
+    pub(crate) fn cursor(&self) -> Option<(usize, usize)> {
+        self.borrow()?.file.as_ref()?.cursor()
+    }
+
     pub(crate) fn has_visibility_wake(&self, event: &Event) -> bool {
         self.borrow()
             .is_some_and(|panel| panel.next_frame.is_event(event).is_some())

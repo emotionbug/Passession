@@ -19,7 +19,10 @@ use uuid::Uuid;
 use super::{AgentManager, required, storage, text};
 use crate::{state::AppState, transport::RequestContext};
 
+mod debate;
 mod evidence;
+
+pub(super) use evidence::excerpt;
 
 const MAX_RUNS: usize = 4;
 const MAX_SLOT_ATTEMPTS: usize = 2;
@@ -35,6 +38,7 @@ pub(super) struct Service {
 #[serde(rename_all = "camelCase")]
 enum Mode {
     Compare,
+    Debate,
     Build,
     Review,
     Goal,
@@ -78,9 +82,14 @@ fn policy(family: &str) -> Option<&'static str> {
 }
 
 impl Model {
-    async fn policy(&self, app: &AppState, cwd: &str) -> Result<&'static str> {
+    async fn policy(&self, app: &AppState, cwd: &str, mode: Mode) -> Result<&'static str> {
         let provider = app.providers.entry(&self.provider)?;
-        let mode = policy(&provider.spec.family).context("Select an OMP, Codex or Claude model")?;
+        let mode = if mode == Mode::Debate {
+            debate::mode(&provider.spec)
+                .context("Selected model is unavailable; refresh the catalog")?
+        } else {
+            policy(&provider.spec.family).context("Select an OMP, Codex or Claude model")?
+        };
         let catalog = app
             .providers
             .catalog(&self.provider, Some(Path::new(cwd)), true)
@@ -140,12 +149,27 @@ impl Plan {
                 "Enter a USD limit between 0.01 and 1,000,000 with up to two decimal places"
             );
         }
-        let pair = matches!(self.mode, Mode::Compare | Mode::Build);
+        if self.mode == Mode::Debate {
+            ensure!(
+                evidence::safe_debate_text(&self.prompt),
+                "Remove sensitive or hidden text from the debate question"
+            );
+        }
+        let pair = matches!(self.mode, Mode::Compare | Mode::Build | Mode::Debate);
         ensure!(
             self.models.len() == if pair { 2 } else { 1 },
             "Invalid number of models"
         );
         for m in &self.models {
+            if self.mode == Mode::Debate {
+                ensure!(
+                    !m.provider.contains('/')
+                        && !m.provider.chars().any(char::is_whitespace)
+                        && evidence::safe_debate_text(&m.provider)
+                        && evidence::safe_debate_text(&m.model),
+                    "Invalid debate participant"
+                );
+            }
             ensure!(
                 !m.provider.is_empty()
                     && m.provider.len() <= 128
@@ -196,6 +220,8 @@ struct Attempt {
     slot: usize,
     outcome: Option<evidence::Outcome>,
     failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rejected: bool,
     cost_usd: Option<f64>,
 }
 
@@ -206,6 +232,7 @@ impl Attempt {
             slot,
             outcome: None,
             failed: false,
+            rejected: false,
             // A crash after this checkpoint may have left a paid turn in flight.
             cost_usd: None,
         }
@@ -257,7 +284,8 @@ impl Run {
             return self.attempts.len() < self.plan.limit
                 && !last.is_some_and(|o| o.checks.iter().all(|passed| *passed));
         }
-        self.completed(slot).is_none()
+        (self.plan.mode != Mode::Debate || self.next_debate_slot() == Some(slot))
+            && self.completed(slot).is_none()
             && self.attempts.iter().filter(|a| a.slot == slot).count() < MAX_SLOT_ATTEMPTS
     }
 
@@ -278,6 +306,11 @@ impl Run {
         if self.plan.mode == Mode::Goal {
             return self.can_attempt(0);
         }
+        if self.plan.mode == Mode::Debate {
+            return self
+                .next_debate_slot()
+                .is_some_and(|slot| self.can_attempt(slot));
+        }
         (0..self.plan.models.len())
             .find(|&slot| self.completed(slot).is_none())
             .is_some_and(|slot| self.can_attempt(slot))
@@ -286,7 +319,10 @@ impl Run {
     fn next(&mut self, action: &str) -> Result<()> {
         ensure!(
             match action {
-                "continue" => self.phase == Phase::Paused && self.can_attempt(0),
+                "continue" =>
+                    self.plan.mode == Mode::Goal
+                        && self.phase == Phase::Paused
+                        && self.can_attempt(0),
                 "retry" => self.can_retry(),
                 _ => false,
             },
@@ -301,12 +337,16 @@ impl Run {
     }
 
     fn view(&self) -> Value {
-        json!({"id":self.id, "phase":self.phase, "mode":self.plan.mode,
-            "models":self.plan.models, "prompt":evidence::excerpt(&self.plan.prompt),
+        let mut view = json!({"id":self.id, "phase":self.phase, "mode":self.plan.mode,
+            "models":self.plan.models, "prompt":excerpt(&self.plan.prompt),
             "criteria":self.plan.criteria, "limit":self.plan.limit, "automatic":self.plan.automatic,
             "costLimitUsd":self.plan.cost_limit_usd, "estimatedCostUsd":self.estimated_cost(),
             "budgetBlocked":self.budget_blocked(),
-            "attempts":self.attempts, "review":self.review, "canRetry":self.can_retry()})
+            "attempts":self.attempts, "review":self.review, "canRetry":self.can_retry()});
+        if self.plan.mode == Mode::Debate {
+            view["debate"] = self.debate_view();
+        }
+        view
     }
 }
 
@@ -316,6 +356,7 @@ struct Job {
     key: String,
     parent: String,
     workspace: String,
+    project: String,
     cwd: String,
     stop: CancellationToken,
 }
@@ -358,6 +399,7 @@ pub(super) async fn execute(
         actor: actor.clone(),
         parent: required(agent, "id")?.to_owned(),
         workspace: required(agent, "workspaceId")?.to_owned(),
+        project: required(workspace, "projectId")?.to_owned(),
         cwd: required(agent, "cwd")?.to_owned(),
         stop: app.cancel.child_token(),
         app,
@@ -372,15 +414,24 @@ pub(super) async fn execute(
         run.phase = Phase::Interrupted;
     }
     let reply = |run: Option<&Run>, stopping: bool| {
-        let providers: Vec<_> = job
-            .app
-            .providers
-            .entries()
-            .into_iter()
+        let entries = job.app.providers.entries();
+        let providers: Vec<_> = entries
+            .iter()
             .filter(|p| p.enabled && policy(&p.spec.family).is_some())
-            .map(|p| p.spec.id.clone())
+            .map(|p| &p.spec.id)
             .collect();
+        let mut debate_providers: Vec<_> = entries
+            .iter()
+            .filter(|p| p.enabled && debate::mode(&p.spec).is_some())
+            .collect();
+        debate_providers.sort_by_key(|p| match p.spec.family.as_str() {
+            "omp" => 0,
+            "codex" => 1,
+            _ => 2,
+        });
+        let debate_providers: Vec<_> = debate_providers.iter().map(|p| &p.spec.id).collect();
         json!({"run":run.map(Run::view), "stopping":stopping, "providers":providers,
+            "debateProviders":debate_providers,
             "supportsCostLimit":true,
             "sourceTurn":source_turn(agent), "sourceModel":reported(agent)})
     };
@@ -426,8 +477,14 @@ pub(super) async fn execute(
     run.plan.validate(&job.check_source().await?)?;
     let mut policies = Vec::with_capacity(run.plan.models.len());
     for model in &run.plan.models {
-        policies.push(model.policy(&job.app, &job.cwd).await?);
+        policies.push(model.policy(&job.app, &job.cwd, run.plan.mode).await?);
     }
+    ensure!(
+        context.is_live()
+            && context.allows("workspace.write")
+            && context.allows("automation.manage"),
+        "Session tool not permitted"
+    );
     // Checkpoint and spawn are owned by the daemon, not the request's lifetime.
     let result = reply(Some(&run), false);
     tokio::spawn(async move {
@@ -519,6 +576,12 @@ impl Job {
         ensure!(
             agent["archivedAt"].is_null()
                 && workspace["archivedAt"].is_null()
+                && self
+                    .app
+                    .projects
+                    .project(&self.project)
+                    .await?
+                    .is_some_and(|p| p["archivedAt"].is_null())
                 && super::desk::in_directory(&workspace, &self.cwd).await
                 && scope(&self.actor, &agent, &workspace)? == self.key,
             "Session or directory changed"
@@ -528,6 +591,7 @@ impl Job {
 
     async fn work(&self, run: &mut Run, policies: &[&str]) -> Result<Phase> {
         match run.plan.mode {
+            Mode::Debate => return self.debate(run, policies).await,
             Mode::Compare => {
                 let prompt = format!(
                     "Answer independently. Do not modify files or run commands. Never include credentials.\n\n{}",
@@ -655,21 +719,33 @@ impl Job {
         policy: &str,
         prompt: &str,
     ) -> Result<()> {
-        let model = &plan.models[attempt.slot];
+        let debate = plan.mode == Mode::Debate;
+        let model = &plan.models[if debate {
+            debate::participant(attempt.slot)
+        } else {
+            attempt.slot
+        }];
         // A preparation failure is known not to have sent a prompt.
         attempt.cost_usd = Some(0.0);
         let id = &attempt.agent_id;
         let result: Result<evidence::Outcome> = async {
+            let manager = &self.app.agents;
+            let team = if debate && policy == "ask" {
+                Some(manager.team_locks.lock(&self.project).await)
+            } else { None };
             let parent = self.check_source().await?;
             plan.validate(&parent)?;
-            let manager = &self.app.agents;
             ensure!(!self.stop.is_cancelled(), "Run canceled");
-            let created = manager.create(&self.actor, json!({
+            let created = if debate {
+                self.create_debater(model, policy, id, attempt.slot).await?
+            } else {
+                manager.create(&self.actor, json!({
                 "type":"agent.create.request", "workspaceId":self.workspace, "agentId":id,
                 "labels":{"paseo.parent-agent-id":self.parent, "passession.decision":plan.mode},
                 "config":{"cwd":self.cwd, "provider":model.provider, "model":model.model,
                     "modeId":policy, "title":format!("{} · {}", model.provider, model.model.chars().take(72).collect::<String>())}
-            })).await?;
+                })).await?
+            };
             let child = &created["liveSnapshot"];
             ensure!(child["id"] == id.as_str() && child["cwd"] == self.cwd && child["currentModeId"] == policy,
                 "Child identity or permission mode changed");
@@ -677,16 +753,31 @@ impl Job {
                 "Provider did not select the requested model");
             plan.validate(&self.check_source().await?)?;
             ensure!(!self.stop.is_cancelled(), "Run canceled");
+            let mut send = json!({"prompt":prompt, "unarchive":false, "requireIdle":true,
+                "clientMessageId":Uuid::new_v4().to_string()});
+            if debate {
+                send["expectedPersistence"] = json!({"provider":child["provider"],
+                    "sessionId":child["persistence"]["sessionId"], "nativeHandle":child["persistence"]["nativeHandle"]});
+            }
             attempt.cost_usd = None;
-            let receipt = manager.send_immediate(&self.actor, id, json!({"prompt":prompt,
-                "unarchive":false, "requireIdle":true, "clientMessageId":Uuid::new_v4().to_string()})).await?;
+            let receipt = manager.send_immediate(&self.actor, id, send).await?;
+            drop(team);
             let turn = required(&receipt, "turnId")?;
             let (agent, cost) = self.wait_owned(id, turn, model).await?;
             attempt.cost_usd = cost;
             ensure!(agent["lastTurnOutcome"] == "turn_completed", "Turn was interrupted");
             let actual = reported(&agent).context("Model unknown")?;
             ensure!(model_name(actual).eq_ignore_ascii_case(model_name(&model.model)), "Model changed during execution");
-            evidence::outcome(manager, id, turn, actual, &self.cwd, &plan.criteria).await
+            if debate {
+                ensure!(agent["currentModeId"] == policy && agent["provider"] == model.provider
+                    && actual.len() <= 512 && evidence::safe_debate_text(actual), "Debate identity changed");
+            }
+            let outcome = evidence::outcome(manager, id, turn, actual, &self.cwd, &plan.criteria).await?;
+            if debate && !debate::valid_answer(attempt.slot, &outcome.answer) {
+                attempt.rejected = true;
+                bail!("Unsafe or incomplete debate answer");
+            }
+            Ok(outcome)
         }.await;
         attempt.failed = result.is_err();
         attempt.outcome = Some(result?);

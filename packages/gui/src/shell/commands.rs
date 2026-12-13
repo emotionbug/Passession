@@ -1671,9 +1671,8 @@ pub fn execute(
         "session.desk" => {
             if let Some(owner) =
                 target.filter(|owner| owner.kind == "agent" && palette_owner(owner, args))
-                && let Some(&(area, _)) = sheets::desk::TOOLS
-                    .iter()
-                    .find(|(area, _)| *area == j::text(args, "area"))
+                && let Some((area, _)) =
+                    sheets::desk::catalog().find(|(area, _)| *area == j::text(args, "area"))
             {
                 sheets::desk::open(shell, cx, ui, owner, area);
             } else {
@@ -1900,6 +1899,13 @@ pub fn apply_effect(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, eff
         UiEffect::OpenTerminalMenu { tab_key, anchor } => {
             if let Some(target) = shell.data.layout.target(&tab_key).cloned() {
                 terminal_menu(shell, cx, target, anchor);
+            }
+        }
+        UiEffect::OpenTerminalDiagnosis { tab_key, excerpt } => {
+            if let Some(target) = shell.data.layout.target(&tab_key).cloned() {
+                sheets::impact::open_terminal(shell, cx, ui, target, excerpt);
+            } else {
+                toast(shell, cx, tr("work.unavailable"), true);
             }
         }
         UiEffect::Toast { message, is_error } => toast(shell, cx, message, is_error),
@@ -3296,7 +3302,9 @@ fn header_menu(
             entries.push(MenuEntry::Label(session_title.clone().unwrap_or_default()));
         }
         for (area, icon) in sheets::desk::tools(state, agent) {
-            if matches!(area, "overview" | "missions") {
+            if matches!(area, "overview" | "missions" | "constellation")
+                || (area == "field" && shell.data.compact)
+            {
                 entries.push(item(area, sheets::desk::label(area), icon));
             }
         }
@@ -3393,7 +3401,7 @@ fn header_menu_result(
         return;
     }
     match value {
-        "overview" | "missions" => {
+        "overview" | "missions" | "constellation" | "field" => {
             if let Some(target) = target {
                 sheets::desk::open(shell, cx, ui, target, value);
             }
@@ -4843,6 +4851,18 @@ fn process_routes(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
         let Some(route) = ROUTES.with(|routes| routes.borrow_mut().pop_front()) else {
             break;
         };
+        if cfg!(any(target_os = "android", target_os = "ios"))
+            && let PlatformRoute::Agent {
+                server_id,
+                agent_id,
+            } = &route
+            && let Some(handled) = sheets::field::notification(shell, cx, ui, server_id, agent_id)
+        {
+            if !handled {
+                queue_route(shell, route);
+            }
+            continue;
+        }
         if !open_route(shell, cx, ui, &route) {
             queue_route(shell, route);
         }

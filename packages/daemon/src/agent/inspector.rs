@@ -126,6 +126,29 @@ fn tool_call(item: &Value) -> bool {
 pub(super) fn record(snapshot: &mut Value, event: &Value) {
     let kind = event["type"].as_str().unwrap_or_default();
     if kind == "timeline" && !tool_call(&event["item"]) {
+        if event["item"]["type"] == "compaction" && event["item"]["status"] == "completed" {
+            // Preserve readings for the inspector's before/after comparison, but
+            // never project a pre-compaction growth rate into the new window.
+            snapshot[KEY]["resetMs"] = json!(chrono::Utc::now().timestamp_millis());
+            return;
+        }
+        // Retry notices are evidence, not tool starts. Record them once without
+        // adding a new timing interval to an existing turn.
+        if event["item"]["metadata"]["synthetic"] == true
+            && matches!(
+                event["item"]["metadata"]["source"].as_str(),
+                Some("omp_auto_retry_start" | "omp_retry_fallback_applied")
+            )
+            && let Some(id) = event["turnId"]
+                .as_str()
+                .or_else(|| snapshot["activeTurnId"].as_str())
+            && let Some(index) = array(&snapshot[KEY]["turns"])
+                .iter()
+                .rposition(|t| t["id"] == id)
+        {
+            super::models::capture(&mut snapshot[KEY]["turns"][index], event);
+            return;
+        }
         // Most calls are streaming text. An accepted foreground start may
         // precede the first provider lifecycle event.
         if !snapshot["activeTurnId"].is_string()
@@ -161,7 +184,10 @@ fn record_at(snapshot: &mut Value, event: &Value, now: i64) {
         .as_ref()
         .and_then(|u| u["contextWindowUsedTokens"].as_u64())
     {
-        push_bounded(&mut snapshot[KEY]["windows"], json!([now, used]));
+        let limit = usage
+            .as_ref()
+            .and_then(|u| u["contextWindowMaxTokens"].as_u64());
+        push_bounded(&mut snapshot[KEY]["windows"], json!([now, used, limit]));
     }
     let Some(id) = event["turnId"]
         .as_str()
@@ -192,6 +218,7 @@ fn record_at(snapshot: &mut Value, event: &Value, now: i64) {
     };
     let waiting = !array(&snapshot["pendingPermissions"]).is_empty();
     let turn = &mut snapshot[KEY]["turns"][index];
+    super::models::capture(turn, event);
     if let Some(usage) = usage {
         turn["usage"] = usage;
     }
@@ -261,6 +288,29 @@ fn record_at(snapshot: &mut Value, event: &Value, now: i64) {
     } else {
         turn["waiting"] = json!(waiting);
     }
+}
+
+pub(super) fn context_readings(snapshot: &Value) -> (Value, &[Value], &[Value], i64) {
+    let journal = &snapshot[KEY];
+    (
+        counters(&snapshot["lastUsage"]),
+        samples(&journal["windows"]),
+        samples(&journal["turns"]),
+        journal["resetMs"].as_i64().unwrap_or(i64::MIN),
+    )
+}
+
+pub(super) fn active_tool(snapshot: &Value) -> Option<&'static str> {
+    let turn = samples(&snapshot[KEY]["turns"]).last()?;
+    if turn["id"] != snapshot["activeTurnId"] {
+        return None;
+    }
+    let calls = turn["open"].as_object().filter(|calls| !calls.is_empty())?;
+    Some(if calls.values().any(|build| build == true) {
+        "build"
+    } else {
+        "tool"
+    })
 }
 
 // UTF-8 byte estimates intentionally avoid tokenizing or retaining the text.

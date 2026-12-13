@@ -54,7 +54,7 @@ fn model_name(reference: &str) -> &str {
     reference.rsplit('/').next().unwrap_or(reference).trim()
 }
 
-fn independent(choices: &[Destination], source: &str) -> Option<usize> {
+pub(super) fn independent(choices: &[Destination], source: &str) -> Option<usize> {
     if model_name(source).is_empty() {
         return None;
     }
@@ -246,6 +246,7 @@ fn checks_in_session(payload: &Value) -> Evidence {
 
 struct Review {
     target: PanelTarget,
+    studio: bool,
     source_model: String,
     observation: Option<Observation>,
     branch: Option<Evidence>,
@@ -265,6 +266,7 @@ impl Review {
     fn new(target: PanelTarget) -> Self {
         Self {
             target,
+            studio: false,
             source_model: String::new(),
             observation: None,
             branch: None,
@@ -428,6 +430,10 @@ impl Review {
 }
 
 impl Sheet for Review {
+    fn sync(&mut self, _: &PaseoShell, state: &paseo_gui_core::CoreState) {
+        self.studio = super::impact::available(state, &self.target);
+    }
+
     fn title(&self) -> String {
         tr(if self.choosing {
             "reviewCenter.reviewer"
@@ -488,6 +494,9 @@ impl Sheet for Review {
         }
         let path = format!("{} · {}", self.target.server_id, self.target.cwd);
         top += hint(ui, cx, x, top, w, &path, false);
+        if self.studio {
+            top += action(ui, cx, x, top, w, "impact", "search", &tr("desk.impact"));
+        }
         let source = if self.source_model.is_empty() {
             tr("reviewCenter.unknown")
         } else {
@@ -577,6 +586,7 @@ impl Sheet for Review {
     }
     fn click(&mut self, cx: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
         match id {
+            "impact" if self.studio => super::desk::launch(ops, self.target.clone(), "impact"),
             "choose" => {
                 self.choosing = true;
                 self.search.focus(cx);

@@ -176,7 +176,7 @@ pub(super) fn command(
     let env = external_env(spec, context);
     let omp = spec.family == "omp";
     let policy = if omp && !matches!(session, Some(Source::Fork(..))) {
-        Policy::get(context)?
+        Policy::for_launch(context, spec, session.is_none())?
     } else {
         None
     };
@@ -364,12 +364,21 @@ pub(super) fn command(
         let extension = if let Some(guard) = guard {
             guard
         } else {
-            let path = assets.directory.path().join("paseo-integration.mjs");
+            let approvals = policy.as_ref().is_some_and(Policy::project_approvals);
+            let path = assets.directory.path().join(if approvals {
+                "paseo-project.mjs"
+            } else {
+                "paseo-integration.mjs"
+            });
             if let Some(command) = &assets.account_command
                 && !path.try_exists()?
             {
                 let code = include_str!("omp-integration.mjs")
-                    .replace("__PASEO_ACCOUNT_COMMAND__", command);
+                    .replace("__PASEO_ACCOUNT_COMMAND__", command)
+                    .replace(
+                        "/*__PASEO_PROJECT__*/ false",
+                        if approvals { "true" } else { "false" },
+                    );
                 private_write(&path, code.as_bytes())?;
             }
             path
@@ -848,6 +857,69 @@ mod tests {
                 assert!(validate_options("omp", &options).is_err());
             }
         }
+    }
+
+    #[test]
+    fn project_rules_narrow_but_do_not_replace_role_and_provider_selectors() -> anyhow::Result<()> {
+        let spec = ProviderSpec {
+            id: "custom".into(),
+            family: "omp".into(),
+            command: vec!["omp".into(), "--model=provider/from-command".into()],
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: vec![],
+        };
+        let mut context =
+            super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        let home = tempfile::tempdir()?;
+        context.home = home.path().into();
+        context.env.insert(
+            crate::agent::teams::PROJECT_CONTEXT.into(),
+            "project".into(),
+        );
+        context.env.insert(super::PROFILE_CONTEXT.into(),json!({
+            "profile":{"name":"Reviewer","role":"review","concurrency":1,"instructions":"Role brief"},
+            "project":{"enabled":true,"instructions":"Use Korean","model":"provider/project","effort":"high",
+            "maxParallel":4,"maxRepairs":1,"finalChecks":["cargo test"]}
+        }).to_string());
+        let assets = super::omp_assets()?;
+        let config = json!({"cwd":home.path(),"thinkingOptionId":"low"});
+        let launch = command(&spec, &config, &context, None, Some(&assets))?;
+        assert!(!launch.args.iter().any(|arg| arg == "provider/project"));
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--thinking", "low"])
+        );
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--tools", "read,grep,glob"])
+        );
+        assert!(launch.args.iter().any(|arg| arg.contains("Role brief")
+            && arg.contains("Use Korean")
+            && !arg.contains("cargo test")));
+        let overlay = launch.args.windows(2).find(|p| p[0] == "--config").unwrap();
+        let overlay: Value = serde_json::from_slice(&std::fs::read(&overlay[1])?)?;
+        assert_eq!(overlay["task"]["maxConcurrency"], 1);
+        let resumed = command(
+            &spec,
+            &config,
+            &context,
+            Some(Source::Resume("session.jsonl", None)),
+            Some(&assets),
+        )?;
+        assert!(
+            resumed
+                .args
+                .iter()
+                .any(|arg| arg.contains("Role brief") && !arg.contains("Use Korean"))
+        );
+        Ok(())
     }
 
     #[test]

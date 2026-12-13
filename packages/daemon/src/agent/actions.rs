@@ -450,6 +450,9 @@ impl AgentManager {
         self.drain_events(cell).await?;
         let before = cell.data.lock().await.snapshot.clone();
         validate_send_identity(&before, input)?;
+        // Never queue a manual prompt behind a final check. Invalidate that
+        // result instead; only the run's exact repair admission is exempt.
+        self.verification.prompt(&before, id, client_id.as_deref());
         if let Some(owner) = text(input, "delegatingAgentId") {
             let local = self.app()?.transport.identity();
             if interruption::parent(&before, text(&local, "serverId")) != Some(owner)
@@ -959,7 +962,7 @@ impl AgentManager {
             .await?;
         Ok((snapshot, notice))
     }
-    async fn change_model(
+    pub(super) async fn change_model(
         &self,
         cell: &Arc<AgentCell>,
         session: &dyn AgentSession,
@@ -1060,7 +1063,7 @@ impl AgentManager {
         .await?
     }
 
-    async fn interrupt_cell(&self, id: &str, cell: &Arc<AgentCell>) -> Result<Value> {
+    pub(super) async fn interrupt_cell(&self, id: &str, cell: &Arc<AgentCell>) -> Result<Value> {
         self.interrupt_work(id, cell, false).await
     }
 

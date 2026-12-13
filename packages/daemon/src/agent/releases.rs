@@ -633,55 +633,6 @@ impl Checkout {
     }
 }
 
-// A GitHub preflight can take several round trips. Recheck the live desk owner
-// and target after those reads, immediately before mutation admission.
-async fn reauthorize(
-    manager: &AgentManager,
-    context: &RequestContext,
-    agent: &Value,
-    workspace: &Value,
-) -> Result<()> {
-    let id = required(agent, "id")?;
-    manager.authorize(context.principal(), id).await?;
-    let current = manager
-        .agent_snapshot(id)
-        .await?
-        .context("Session no longer exists")?;
-    let app = manager.app()?;
-    let directory = app
-        .projects
-        .workspace(required(agent, "workspaceId")?)
-        .await?
-        .context("Session directory no longer exists")?;
-    ensure!(
-        current["archivedAt"].is_null()
-            && current["internal"] != true
-            && current["workspaceId"] == agent["workspaceId"]
-            && current["cwd"] == agent["cwd"]
-            && directory["archivedAt"].is_null()
-            && directory["cwd"] == workspace["cwd"]
-            && directory["projectId"] == workspace["projectId"]
-            && super::desk::in_directory(&directory, required(agent, "cwd")?).await
-            && app
-                .projects
-                .project(required(workspace, "projectId")?)
-                .await?
-                .is_some_and(|p| p["archivedAt"].is_null()),
-        "Session changed; reopen release tools"
-    );
-    ensure!(
-        context.is_live()
-            && !context.is_host_channel()
-            && !context.is_routed()
-            && context.principal()["kind"] == "owner"
-            && context.allows("workspace.read")
-            && context.allows("workspace.write")
-            && context.allows("daemon.manage"),
-        "Release operation no longer permitted"
-    );
-    Ok(())
-}
-
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -726,7 +677,7 @@ pub(super) async fn execute(
                             .all(|&key| { input.get(key).is_none_or(|value| value == &plan[key]) }),
                     "Release inputs changed. Refresh and review again."
                 );
-                reauthorize(manager, context, agent, workspace).await?;
+                super::desk::reauthorize(manager, context, agent, workspace).await?;
                 let _admission = service.admit(token, &plan)?;
                 return checkout.apply(manager, &plan).await;
             }

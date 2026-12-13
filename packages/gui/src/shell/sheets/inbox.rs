@@ -534,6 +534,7 @@ pub(crate) fn tools(
         background: false,
         group: None,
         has_desk: false,
+        has_studio: false,
         linked: false,
     };
     if tail(&mut ops, &sheet.target, 16, "preview") {
@@ -561,14 +562,9 @@ struct SessionTools {
     children_error: Option<String>,
     group: Option<usize>,
     has_desk: bool,
+    has_studio: bool,
     linked: bool,
 }
-
-const GROUPS: [(&str, &str, std::ops::Range<usize>); 3] = [
-    ("desk.environment", "settings-2", 3..8),
-    ("desk.execution", "workflow", 9..12),
-    ("desk.delivery", "package", 12..15),
-];
 
 fn preview(payload: &Value) -> Option<String> {
     let items = j::array(payload, "entries");
@@ -624,6 +620,7 @@ impl Sheet for SessionTools {
         self.context = Some(context);
         self.background = jobs.is_some();
         self.linked = desk::project(host, &self.target).is_some();
+        self.has_studio = self.linked && host.supports("agentStudio");
     }
     fn draw(
         &mut self,
@@ -709,7 +706,16 @@ impl Sheet for SessionTools {
         );
         if self.has_desk {
             top += separator(ui, cx, x, top, w);
-            for (i, (label, icon, range)) in GROUPS.into_iter().enumerate() {
+            for (i, group) in desk::GROUPS.iter().enumerate() {
+                let mut entries = group
+                    .entries
+                    .iter()
+                    .copied()
+                    .filter(|(area, _)| self.has_studio || !desk::needs_studio(area))
+                    .peekable();
+                if entries.peek().is_none() {
+                    continue;
+                }
                 let expanded = self.group == Some(i);
                 top += action(
                     ui,
@@ -718,11 +724,11 @@ impl Sheet for SessionTools {
                     top,
                     w,
                     &format!("group:{i}"),
-                    if expanded { "chevron-down" } else { icon },
-                    &tr(label),
+                    if expanded { "chevron-down" } else { group.icon },
+                    &tr(group.title),
                 );
                 if expanded {
-                    for &(id, icon) in &desk::TOOLS[range] {
+                    for (id, icon) in entries {
                         top += action(
                             ui,
                             cx,
@@ -796,7 +802,7 @@ impl Sheet for SessionTools {
         let target = commands::navigation_agent_target(&self.target.server_id, agent, None);
         if matches!(id, "open" | "jobs") {
             navigate(ops, target, id == "jobs");
-        } else if let Some(&(area, _)) = desk::TOOLS.iter().find(|(area, _)| *area == id) {
+        } else if let Some((area, _)) = desk::catalog().find(|(area, _)| *area == id) {
             ops.run(move |shell, cx, ui| {
                 desk::open_from(shell, cx, ui, target, area, desk::Origin::Tools);
             });
@@ -963,6 +969,10 @@ mod tests {
         assert!(has(&state, "old", "overview"));
         assert!(!has(&state, "old", "missions"));
         assert!(has(&state, "new", "missions"));
+        assert!(!has(&state, "new", "verification"));
+        state.value_mut()["hosts"][1]["serverInfo"]["features"]["agentStudio"] = json!(true);
+        assert!(has(&state, "new", "verification"));
+        assert!(has(&state, "new", "rules"));
         state.value_mut()["hosts"][1]["status"] = json!("disconnected");
         assert!(!has(&state, "new", "missions"));
         assert!(!has(&state, "new", "overview"));

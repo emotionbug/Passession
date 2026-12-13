@@ -4,6 +4,17 @@ import { join } from "node:path";
 // Installed only on restricted launches. Role gates narrow calls, not OS access.
 // Check every component on each call; an external rename can still race execution.
 const policy = /*__PASEO_POLICY__*/ null;
+const projectApprovals = /*__PASEO_PROJECT__*/ false;
+
+// Route direct publishing calls to Passession's one-shot review. This is a
+// tool-call guard, not a sandbox for arbitrary programs or shell aliases.
+function requireProjectReview({ toolName, input }) {
+  const direct = /(?:^|[._/-])(?:commit|push|publish|create_release|publish_release)(?:$|[._/-])/i;
+  const publish = /\b(?:git(?:\.exe)?\b[^\r\n;&|]*\s(?:commit|push)|(?:gh|glab)\s+release\s+(?:create|upload|edit)|(?:npm|pnpm|yarn|cargo|bun)\s+publish)\b/i;
+  if (direct.test(toolName) || (typeof input?.command === "string" && publish.test(input.command))) {
+    return { block: true, reason: "Project rules require separate approval. Ask the user to review this action in Passession release tools." };
+  }
+}
 
 async function ownsFile(cwd, path) {
   if (!policy.files.includes(path)) return false;
@@ -71,6 +82,7 @@ async function guard({ toolName, input }, ctx) {
 const command = "__PASEO_ACCOUNT_COMMAND__";
 
 export default function paseoOmp(pi) {
+  if (projectApprovals) pi.on("tool_call", requireProjectReview);
   if (policy) {
     // --tools alone does not exclude OMP's auto-activated tools. Narrow the
     // existing set, never activate a tool disabled by the provider or user.

@@ -19,7 +19,7 @@ pub(super) struct Outcome {
     pub(super) turn: String,
     pub(super) model: String,
     pub(super) checks: Vec<bool>,
-    answer: String,
+    pub(super) answer: String,
 }
 
 // Keep raw logs, tool arguments and provider errors out of both the checkpoint
@@ -33,10 +33,21 @@ fn sensitive(s: &str) -> bool {
     CREDENTIAL.is_match(s)
 }
 
-pub(super) fn excerpt(s: &str) -> String {
+pub(super) fn safe_debate_text(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() != "[redacted]"
+        && !sensitive(s)
+        && !s.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+pub(in crate::agent) fn excerpt(s: &str) -> String {
     const BYTES: usize = 4096;
     let end = s.floor_char_boundary(BYTES.min(s.len()));
-    if sensitive(&s[..end]) {
+    // A credential prefix may start just before the clipping boundary.
+    if sensitive(&s[..s.floor_char_boundary((BYTES + 512).min(s.len()))]) {
         return "[redacted]".into();
     }
     if s.len() > end {

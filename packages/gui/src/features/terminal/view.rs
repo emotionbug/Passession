@@ -289,6 +289,32 @@ impl WaTerminalView {
         selected_text(&lines, start, end)
     }
 
+    /// An error draft must never fall back to the entire scrollback like toolbar copy.
+    pub(super) fn selected_excerpt(&mut self) -> Option<String> {
+        let (mut start, end) = self.selection.ordered()?;
+        if start == end {
+            return None;
+        }
+        let clipped = end.row - start.row >= 96;
+        if clipped {
+            start.row = end.row - 95;
+            start.col = 0;
+        }
+        let lines = self
+            .session
+            .as_mut()?
+            .read(start.row, end.row - start.row + 1);
+        let mut text = selected_text(&lines, start, end);
+        if text.trim().is_empty() {
+            return None;
+        }
+        if clipped || text.len() > 4096 {
+            let from = text.ceil_char_boundary(text.len().saturating_sub(4096));
+            text.replace_range(..from, "…\n");
+        }
+        Some(text)
+    }
+
     /// The selection, or every output row without one (toolbar copy).
     pub fn copy_text(&mut self) -> String {
         if self.selection.has_text() {

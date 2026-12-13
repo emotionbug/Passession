@@ -104,6 +104,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "agentProfiles",
         "agentTeams",
         "agentDesk",
+        "agentStudio",
         "agentConfigApply",
         "workspaceLabels",
         "daemonStatusRpc",

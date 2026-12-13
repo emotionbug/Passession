@@ -16,6 +16,8 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+mod planning;
+
 const MAX_TASKS: usize = 64;
 const MAX_PARALLEL: usize = 6;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -70,6 +72,11 @@ struct Attempt {
     cost: Option<f64>,
     #[serde(skip_deserializing)]
     approvals: usize,
+    // Recovery enumerates boards by digest and cannot derive the project ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_project: Option<String>,
+    #[serde(default)]
+    capture_unavailable: bool,
 }
 
 impl Attempt {
@@ -88,6 +95,8 @@ impl Attempt {
             output_tokens: None,
             cost: None,
             approvals: 0,
+            capture_project: None,
+            capture_unavailable: false,
         }
     }
 
@@ -200,45 +209,10 @@ impl Spec {
     // Board storage also supports advisory directory scopes for other providers.
     // Check the stricter OMP contract at edit and admission, not when reading old boards.
     async fn check_omp_files(&self, cwd: &str) -> Result<()> {
-        profiles::validate_files(&self.scopes).with_context(|| {
-            format!(
-                "{}: OMP requires unique, exact relative file names, not . or folders. Leave blank for read-only.",
-                self.title
-            )
-        })?;
-        for (i, file) in self.scopes.iter().enumerate() {
-            ensure!(
-                !self.scopes[..i]
-                    .iter()
-                    .any(|other| overlap(("", file), ("", other))),
-                "OMP cannot assign both a file and a path inside it: {file}"
-            );
-            let mut path = PathBuf::from(cwd);
-            let mut parts = file.split('/').peekable();
-            while let Some(part) = parts.next() {
-                path.push(part);
-                let metadata = match tokio::fs::symlink_metadata(&path).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(error.into()),
-                };
-                let valid = if parts.peek().is_some() {
-                    metadata.is_dir()
-                } else {
-                    metadata.is_file()
-                };
-                #[cfg(unix)]
-                if metadata.is_file() {
-                    use std::os::unix::fs::MetadataExt;
-                    ensure!(metadata.nlink() == 1, "OMP cannot edit hard links: {file}");
-                }
-                ensure!(
-                    valid,
-                    "OMP requires exact file names without symlinks. Replace the folder or link in {file}."
-                );
-            }
-        }
-        Ok(())
+        check_files(cwd, &self.scopes).await.with_context(||format!(
+            "{}: OMP requires unique, exact relative file names, not . or folders. Leave blank for read-only.",
+            self.title
+        ))
     }
 
     fn worker(&self) -> profiles::Worker {
@@ -253,6 +227,53 @@ impl Spec {
     }
 }
 
+pub(super) async fn check_omp_scope(
+    home: &Path,
+    project: &str,
+    cwd: &str,
+    files: &[String],
+) -> Result<()> {
+    check_files(cwd, files).await?;
+    check_profile(files, profiles::active(home, project).await?.as_ref())
+}
+
+async fn check_files(cwd: &str, files: &[String]) -> Result<()> {
+    profiles::validate_files(files)?;
+    for (i, file) in files.iter().enumerate() {
+        ensure!(
+            !files[..i]
+                .iter()
+                .any(|other| overlap(("", file), ("", other))),
+            "OMP cannot assign both a file and a path inside it: {file}"
+        );
+        let mut path = PathBuf::from(cwd);
+        let mut parts = file.split('/').peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            let metadata = match tokio::fs::symlink_metadata(&path).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            };
+            let valid = if parts.peek().is_some() {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            };
+            #[cfg(unix)]
+            if metadata.is_file() {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(metadata.nlink() == 1, "OMP cannot edit hard links: {file}");
+            }
+            ensure!(
+                valid,
+                "OMP requires exact file names without symlinks. Replace the folder or link in {file}."
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Task {
@@ -264,6 +285,10 @@ struct Task {
     wave: Option<String>,
     tries: u32,
     attempts: Vec<Attempt>,
+    #[serde(default)]
+    held: bool,
+    #[serde(default)]
+    paused: bool,
 }
 
 impl Task {
@@ -331,9 +356,25 @@ impl Task {
         Ok(attempt.observe(&snapshot))
     }
 
+    fn dequeue(&mut self) {
+        self.wave = None;
+        self.paused = false;
+    }
+
+    async fn finish_capture(&mut self, app: &AppState) {
+        if self.lane != Lane::Running
+            && let Some(attempt) = self.attempts.last_mut()
+            && let Some(project) = attempt.capture_project.take()
+            && let Err(error) = super::changes::finish(&app.home, &project, &attempt.agent_id).await
+        {
+            attempt.capture_unavailable = true;
+            tracing::warn!(%error, card = self.id, "Could not finalize mission changes");
+        }
+    }
+
     async fn cancel(&mut self, manager: &AgentManager, actor: &Value, input: &Value) -> Result<()> {
         if self.lane == Lane::Backlog && self.wave.is_some() {
-            self.wave = None;
+            self.dequeue();
             return Ok(());
         }
         let attempt = self.attempts.last().context("No worker for this card")?;
@@ -437,6 +478,8 @@ struct Board {
     limit: usize,
     next_id: u32,
     tasks: Vec<Task>,
+    #[serde(default)]
+    final_checks: Vec<String>,
 }
 
 impl Default for Board {
@@ -447,11 +490,105 @@ impl Default for Board {
             limit: 2,
             next_id: 1,
             tasks: Vec::new(),
+            final_checks: Vec::new(),
         }
     }
 }
 
 impl Board {
+    fn append(&mut self, workspace: &str, cwd: &str, spec: Spec) -> Result<u32> {
+        ensure!(
+            self.tasks.len() < MAX_TASKS,
+            "Remove a card before adding more"
+        );
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).context("Mission ID exhausted")?;
+        self.tasks.push(Task {
+            id,
+            workspace_id: workspace.to_owned(),
+            cwd: cwd.to_owned(),
+            spec,
+            lane: Lane::Backlog,
+            wave: None,
+            tries: 0,
+            attempts: Vec::new(),
+            held: false,
+            paused: false,
+        });
+        Ok(id)
+    }
+
+    fn edit(&mut self, index: usize, spec: Spec) -> Result<()> {
+        let task = &mut self.tasks[index];
+        ensure!(
+            matches!(task.lane, Lane::Backlog | Lane::Blocked),
+            "Move this card to backlog before editing"
+        );
+        // The old wave owns only the original spec. Never reuse its prepared policy.
+        task.dequeue();
+        task.spec = spec;
+        Ok(())
+    }
+
+    fn reorder(&mut self, index: usize, earlier: bool) -> Result<()> {
+        let task = &self.tasks[index];
+        ensure!(task.lane == Lane::Backlog, "Reorder pending cards only");
+        let local = |other: &Task| {
+            other.lane == Lane::Backlog && other.belongs(&task.workspace_id, &task.cwd)
+        };
+        let other = if earlier {
+            self.tasks[..index].iter().rposition(local)
+        } else {
+            self.tasks[index + 1..]
+                .iter()
+                .position(local)
+                .map(|i| i + index + 1)
+        }
+        .context("No adjacent pending card")?;
+        self.tasks.swap(index, other);
+        Ok(())
+    }
+
+    fn targets(
+        &self,
+        workspace: &str,
+        cwd: &str,
+        action: &str,
+        input: &Value,
+    ) -> Result<Vec<usize>> {
+        let rows = input["targets"]
+            .as_array()
+            .context("Confirm the current workers first")?;
+        let indices: Vec<_> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| {
+                task.belongs(workspace, cwd)
+                    && task.locked()
+                    && (action == "cancelAll"
+                        || (task.lane == Lane::Backlog && task.paused == (action == "resume")))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        ensure!(
+            !indices.is_empty() && indices.len() == rows.len(),
+            "Mission queue changed"
+        );
+        for (&i, row) in indices.iter().zip(rows) {
+            let task = &self.tasks[i];
+            let active = task.attempts.last().filter(|_| task.lane == Lane::Running);
+            ensure!(
+                row["id"] == task.id
+                    && row.get("wave") == Some(&json!(task.wave))
+                    && row.get("workerId") == Some(&json!(active.map(|a| &a.agent_id)))
+                    && row.get("expectedTurnId")
+                        == Some(&json!(active.and_then(|a| a.turn_id.as_ref()))),
+                "Worker changed; refresh and check the current turn"
+            );
+        }
+        Ok(indices)
+    }
     fn index(&self, id: u32) -> Result<usize> {
         self.tasks
             .iter()
@@ -476,6 +613,10 @@ impl Board {
             self.goal.is_empty() || valid_name(&self.goal, 256),
             "Goal must be a single line up to 256 bytes"
         );
+        ensure!(
+            self.final_checks.len() <= 16 && self.final_checks.iter().all(|c| valid_name(c, 512)),
+            "Enter up to 16 final checks of 512 bytes each"
+        );
         let mut ids = HashSet::new();
         for task in &self.tasks {
             ensure!(
@@ -483,6 +624,11 @@ impl Board {
                 "Invalid mission card ID"
             );
             task.spec.validate()?;
+            ensure!(
+                (!task.paused || (task.wave.is_some() && task.lane == Lane::Backlog))
+                    && (!task.held || (task.wave.is_none() && task.lane == Lane::Backlog)),
+                "Invalid pending card state"
+            );
             ensure!(
                 task.lane != Lane::Running || !task.attempts.is_empty(),
                 "Missing worker record"
@@ -525,6 +671,7 @@ impl Board {
             },
             "Invalid mission move; start a worker or review the task first"
         );
+        ensure!(!task.held, "Release this card first");
         let previous = std::mem::replace(&mut task.lane, lane);
         if let Err(error) = self.validate() {
             self.tasks[index].lane = previous;
@@ -546,6 +693,7 @@ impl Board {
             };
             if candidate
                 && task.belongs(&wave.workspace, &wave.cwd)
+                && !task.held
                 && !task.locked()
                 && self.ready(i)
             {
@@ -576,6 +724,7 @@ impl Board {
             let task = &self.tasks[i];
             if task.wave.as_ref() != Some(&wave.id)
                 || task.lane != Lane::Backlog
+                || task.paused
                 || !self.ready(i)
                 || self
                     .tasks
@@ -585,7 +734,14 @@ impl Board {
                 continue;
             }
             let task = &mut self.tasks[i];
-            let attempt = Attempt::new(&task.spec);
+            let mut attempt = Attempt::new(&task.spec);
+            if wave
+                .workers
+                .get(&task.id)
+                .is_some_and(|w| !w.files.is_empty())
+            {
+                attempt.capture_project = Some(wave.project.clone());
+            }
             let scope = if task.spec.scopes.is_empty() {
                 "Read only. Do not edit files.".to_owned()
             } else if wave.workers.contains_key(&task.id) {
@@ -642,7 +798,8 @@ impl Board {
                 .wave
                 .as_ref()
                 .is_some_and(|id| LIVE.lock().unwrap().contains(id));
-            if !live && task.wave.take().is_some() {
+            if !live && task.wave.is_some() {
+                task.dequeue();
                 changed = true;
             }
             if task.lane != Lane::Running {
@@ -658,8 +815,19 @@ impl Board {
             changed |=
                 outcome != previous || (unbound && task.attempts.last().unwrap().turn_id.is_some());
             task.record(outcome);
+            if task.lane != Lane::Running {
+                task.finish_capture(manager.app()?.as_ref()).await;
+            }
         }
         Ok(changed)
+    }
+
+    fn session_view(&self, app: &AppState, agent: &Value) -> Result<Value> {
+        let mut data = self.view(app)?;
+        data["sessionProvider"] = agent["provider"].clone();
+        data["sessionModel"] =
+            json!(text(&agent["runtimeInfo"], "model").or_else(|| text(&agent["config"], "model")));
+        Ok(data)
     }
 
     fn view(&self, app: &AppState) -> Result<Value> {
@@ -677,9 +845,17 @@ impl Board {
             );
         }
         data["providers"] = json!(providers);
+        data["planners"] = json!(
+            entries
+                .iter()
+                .filter(|entry| entry.enabled
+                    && entry.spec.family == "omp"
+                    && teams::native_supported(&entry.spec))
+                .map(|entry| &entry.spec.id)
+                .collect::<Vec<_>>()
+        );
         for (i, task) in self.tasks.iter().enumerate() {
             let row = &mut data["tasks"][i];
-            row.as_object_mut().unwrap().remove("wave");
             row["queued"] = json!(task.wave.is_some() && task.lane == Lane::Backlog);
             row["ready"] = json!(self.ready(i));
             let conflicts: Vec<_> = self
@@ -803,6 +979,13 @@ impl Drop for Wave {
 }
 
 impl Wave {
+    async fn rule_limit(&self, app: &AppState) -> Result<u8> {
+        let max = super::rules::load(&app.home, &self.project)
+            .await?
+            .max_parallel;
+        Ok(if max == 0 { u8::MAX } else { max })
+    }
+
     async fn prepare(&mut self, app: &AppState, board: &Board) -> Result<()> {
         for task in board
             .tasks
@@ -845,6 +1028,7 @@ impl Wave {
         launch: &Launch,
     ) -> Result<(Outcome, Option<String>)> {
         let provider = required(&launch.config, "provider")?;
+        super::verification::ensure_launch_allowed(&app.agents, &self.project)?;
         let catalog = models(app, provider, &self.cwd).await?;
         if !catalog.iter().any(|m| launch.config["model"] == *m) {
             return Ok((Outcome::Unavailable, None));
@@ -857,7 +1041,8 @@ impl Wave {
         };
         let entry = app.providers.entry(provider)?;
         ensure!(
-            (entry.spec.family == "omp") == worker.is_some()
+            entry.enabled
+                && (entry.spec.family == "omp") == worker.is_some()
                 && (worker.is_none() || teams::native_supported(&entry.spec)),
             "Mission provider changed"
         );
@@ -914,7 +1099,9 @@ impl Wave {
                 &self.workspace,
                 worker.role,
                 &worker.files,
-                if limit == 0 { u8::MAX } else { limit },
+                self.rule_limit(app)
+                    .await?
+                    .min(if limit == 0 { u8::MAX } else { limit }),
             )
             .await?;
             ensure!(
@@ -948,6 +1135,33 @@ impl Wave {
                 && snapshot["provider"] == provider,
             "Mission worker identity changed"
         );
+        {
+            // Serialize the capture boundary against cancellation/reconciliation. After
+            // this point the send receipt fences cancellation even during provider I/O.
+            let _gate = lock(path).await;
+            let mut board = load(path).await?;
+            let Some(index) = board.reservation(self, launch) else {
+                return Ok((Outcome::Canceled, None));
+            };
+            super::verification::ensure_launch_allowed(&app.agents, &self.project)?;
+            if let Some(worker) = worker.filter(|w| !w.files.is_empty()) {
+                check_omp_scope(&app.home, &self.project, &self.cwd, &worker.files).await?;
+                // Unsupported Git captures are not permission failures. The exact
+                // file policy still applies, and the attempt must not promise undo.
+                if let Err(error) =
+                    super::changes::begin(&app.home, &self.project, &self.cwd, id, &worker.files)
+                        .await
+                {
+                    tracing::warn!(%error, card=launch.id, "Mission change tracking unavailable");
+                    board.tasks[index]
+                        .attempts
+                        .last_mut()
+                        .unwrap()
+                        .capture_unavailable = true;
+                    save(path, &mut board).await?;
+                }
+            }
+        }
         ensure!(!app.cancel.is_cancelled(), "Daemon shutting down");
         let sent = app
             .agents
@@ -990,16 +1204,30 @@ impl Wave {
         };
         let outcome = task.observe(&app.agents, missing).await?;
         task.record(outcome);
+        task.finish_capture(app).await;
         save(path, &mut board).await
     }
 
-    async fn drive(self, app: Arc<AppState>, path: PathBuf) -> Result<()> {
+    async fn drive(mut self, app: Arc<AppState>, path: PathBuf) -> Result<()> {
+        let profile_limit = self.limit;
         while !app.cancel.is_cancelled() {
             let launches = {
                 let _gate = lock(&path).await;
                 let mut board = load(&path).await?;
                 let changed = board.reconcile(&app.agents).await?;
-                let launches = board.reserve(&self);
+                let launches =
+                    if board.tasks.iter().any(|task| {
+                        task.wave.as_ref() == Some(&self.id)
+                            && task.lane == Lane::Backlog
+                            && !task.paused
+                    }) && super::verification::ensure_launch_allowed(&app.agents, &self.project)
+                        .is_ok()
+                    {
+                        self.limit = profile_limit.min(usize::from(self.rule_limit(&app).await?));
+                        board.reserve(&self)
+                    } else {
+                        Vec::new()
+                    };
                 if changed || !launches.is_empty() {
                     save(&path, &mut board).await?;
                 }
@@ -1096,6 +1324,64 @@ fn task_id(value: &Value) -> Result<u32> {
     Ok(u32::try_from(value.as_u64().context("Missing card ID")?)?)
 }
 
+async fn reconciled(manager: &AgentManager, path: &Path) -> Result<Board> {
+    let mut board = load(path).await?;
+    if board.reconcile(manager).await? {
+        save(path, &mut board).await?;
+    }
+    Ok(board)
+}
+
+pub(super) async fn current(manager: &AgentManager, project: &str) -> Result<Value> {
+    let app = manager.app()?;
+    let path = file(&app.home, project);
+    let _gate = lock(&path).await;
+    reconciled(manager, &path).await?.view(&app)
+}
+
+pub(super) async fn add_draft(
+    manager: &AgentManager,
+    agent: &Value,
+    workspace: &Value,
+    title: &str,
+    brief: &str,
+    provider: &str,
+    model: &str,
+) -> Result<u32> {
+    let app = manager.app()?;
+    let project = required(workspace, "projectId")?;
+    let cwd = required(agent, "cwd")?;
+    let workspace_id = required(agent, "workspaceId")?;
+    let spec = Spec {
+        title: title.trim().to_owned(),
+        brief: brief.trim().to_owned(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        scopes: Vec::new(),
+        depends: Vec::new(),
+    };
+    spec.validate()?;
+    ensure!(
+        models(&app, provider, cwd)
+            .await?
+            .iter()
+            .any(|m| m == model),
+        "Choose an available worker model"
+    );
+    let entry = app.providers.entry(provider)?;
+    ensure!(
+        entry.spec.family != "omp" || teams::native_supported(&entry.spec),
+        "OMP workers require extension support"
+    );
+    planning::check_source(&app, agent, project).await?;
+    let path = file(&app.home, project);
+    let _gate = lock(&path).await;
+    let mut board = reconciled(manager, &path).await?;
+    let id = board.append(workspace_id, cwd, spec)?;
+    save(&path, &mut board).await?;
+    Ok(id)
+}
+
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -1111,12 +1397,24 @@ pub(super) async fn execute(
     if action == "models" {
         return Ok(json!({"models":models(&app, required(input,"provider")?, cwd).await?}));
     }
+    if action == "plan" || action == "stopPlan" {
+        return planning::execute(app, context, agent, project, input).await;
+    }
+    // Model catalogs can involve provider I/O. Keep this outside the queue lock.
+    let draft = if action == "appendPlan" {
+        Some(planning::Draft::parse(&app, agent, project, input).await?)
+    } else {
+        None
+    };
     let path = file(&app.home, project);
     let _gate = lock(&path).await;
-    let mut board = load(&path).await?;
-    if board.reconcile(manager).await? {
-        save(&path, &mut board).await?;
-    }
+    let mut board = reconciled(manager, &path).await?;
+    ensure!(
+        context.is_live()
+            && context.allows("workspace.write")
+            && context.allows("automation.manage"),
+        "Mission operation canceled"
+    );
     if action == "get" {
         if input["revision"] == board.revision {
             let running: Vec<_> = board
@@ -1127,7 +1425,7 @@ pub(super) async fn execute(
                 .collect();
             return Ok(json!({"unchanged":true,"now":timestamp(),"running":running}));
         }
-        return board.view(&app);
+        return board.session_view(&app, agent);
     }
     ensure!(
         input["revision"] == board.revision,
@@ -1146,6 +1444,52 @@ pub(super) async fn execute(
     let index = || selected.context("Select a mission card");
     let mut wave = None;
     match action {
+        "appendPlan" => {
+            draft
+                .context("Missing plan")?
+                .append(&mut board, workspace_id, cwd)?;
+        }
+        "hold" | "release" => {
+            let task = &mut board.tasks[index()?];
+            ensure!(
+                task.lane == Lane::Backlog && task.held == (action == "release"),
+                "Select a pending card"
+            );
+            task.dequeue();
+            task.held = action == "hold";
+        }
+        "earlier" | "later" => board.reorder(index()?, action == "earlier")?,
+        "pause" | "resume" | "cancelAll" => {
+            let targets = board.targets(workspace_id, cwd, action, input)?;
+            if action == "resume" {
+                app.projects.assert_automation_allowed(workspace_id).await?;
+                super::verification::ensure_launch_allowed(manager, project)?;
+            }
+            let mut failed = false;
+            for (&i, row) in targets.iter().zip(input["targets"].as_array().unwrap()) {
+                let task = &mut board.tasks[i];
+                if action == "cancelAll" {
+                    if let Err(error) = task.cancel(manager, context.principal(), row).await {
+                        tracing::warn!(%error, card = task.id, "Mission stop not confirmed");
+                        failed = true;
+                    }
+                } else {
+                    task.paused = action == "pause";
+                }
+            }
+            if action == "cancelAll" {
+                // Stop every confirmed turn before spending time on Git snapshots.
+                for i in targets {
+                    board.tasks[i].finish_capture(&app).await;
+                }
+            }
+            if failed {
+                save(&path, &mut board).await?;
+                bail!(
+                    "Some worker stops could not be confirmed. Refresh and inspect active workers."
+                );
+            }
+        }
         "settings" => {
             let goal = required(input, "goal")?.trim();
             ensure!(
@@ -1153,6 +1497,9 @@ pub(super) async fn execute(
                 "Wait for active workers before changing the goal"
             );
             board.goal = goal.to_owned();
+            if let Some(checks) = input.get("finalChecks") {
+                board.final_checks = serde_json::from_value(checks.clone())?;
+            }
             board.limit = usize::try_from(input["limit"].as_u64().context("Invalid concurrency")?)?;
             ensure!(
                 board.limit
@@ -1171,31 +1518,9 @@ pub(super) async fn execute(
                 spec.check_omp_files(cwd).await?;
             }
             if let Some(index) = selected {
-                let task = &mut board.tasks[index];
-                ensure!(
-                    !task.locked() && matches!(task.lane, Lane::Backlog | Lane::Blocked),
-                    "Move this card to backlog before editing"
-                );
-                task.spec = spec;
+                board.edit(index, spec)?;
             } else {
-                ensure!(
-                    board.tasks.len() < MAX_TASKS,
-                    "Remove a card before adding more"
-                );
-                board.tasks.push(Task {
-                    id: board.next_id,
-                    workspace_id: workspace_id.to_owned(),
-                    cwd: cwd.to_owned(),
-                    spec,
-                    lane: Lane::Backlog,
-                    wave: None,
-                    tries: 0,
-                    attempts: Vec::new(),
-                });
-                board.next_id = board
-                    .next_id
-                    .checked_add(1)
-                    .context("Mission ID exhausted")?;
+                board.append(workspace_id, cwd, spec)?;
             }
         }
         "move" => board.move_to(index()?, serde_json::from_value(input["lane"].clone())?)?,
@@ -1206,6 +1531,14 @@ pub(super) async fn execute(
         }
         "start" | "startAll" | "approveNext" => {
             app.projects.assert_automation_allowed(workspace_id).await?;
+            super::verification::ensure_launch_allowed(manager, project)?;
+            ensure!(
+                !board
+                    .tasks
+                    .iter()
+                    .any(|t| t.belongs(workspace_id, cwd) && t.paused),
+                "Resume the paused queue first"
+            );
             let mut batch = Wave {
                 id: Uuid::new_v4().to_string(),
                 parent: required(agent, "id")?.to_owned(),
@@ -1236,6 +1569,7 @@ pub(super) async fn execute(
             board.tasks[index()?]
                 .cancel(manager, context.principal(), input)
                 .await?;
+            board.tasks[index()?].finish_capture(&app).await;
         }
         "files" => {
             let task = &board.tasks[index()?];
@@ -1266,7 +1600,7 @@ pub(super) async fn execute(
             }
         });
     }
-    board.view(&app)
+    board.session_view(&app, agent)
 }
 
 #[cfg(test)]
@@ -1290,6 +1624,8 @@ mod tests {
             wave: None,
             tries: 0,
             attempts: vec![],
+            held: false,
+            paused: false,
         }
     }
 
@@ -1304,6 +1640,58 @@ mod tests {
             workers: HashMap::new(),
             limit: MAX_PARALLEL,
         }
+    }
+
+    #[test]
+    fn paused_and_edited_queue_preserves_live_attempt_and_drops_stale_policy() -> Result<()> {
+        let mut board = Board {
+            tasks: vec![card(1, "a", &[]), card(2, "b", &[]), card(3, "c", &[])],
+            next_id: 4,
+            limit: 1,
+            ..Board::default()
+        };
+        let batch = wave();
+        board.enqueue(&batch, None, None)?;
+        let launched = board.reserve(&batch);
+        board.tasks[1].paused = true;
+        board.tasks[2].paused = true;
+        assert!(board.edit(0, card(9, "other", &[]).spec).is_err());
+        board.reorder(2, true)?;
+        assert!(board.reservation(&batch, &launched[0]).is_some());
+        board.edit(2, card(2, "new", &[1]).spec)?;
+        assert!(!board.tasks[2].locked());
+        board.tasks[0].record(Outcome::Completed);
+        assert!(board.reserve(&batch).is_empty());
+        board.tasks[1].paused = false;
+        assert_eq!(board.reserve(&batch)[0].id, 3);
+        assert!(!board.ready(2));
+        board.validate()
+    }
+
+    #[test]
+    fn batch_stop_fences_wave_turn_and_directory_before_any_cancellation() -> Result<()> {
+        let mut board = Board {
+            tasks: vec![card(1, "a", &[]), card(2, "b", &[]), card(3, "c", &[])],
+            next_id: 4,
+            limit: 1,
+            ..Board::default()
+        };
+        board.tasks[2].cwd = "/other".into();
+        let batch = wave();
+        board.enqueue(&batch, None, None)?;
+        let launches = board.reserve(&batch);
+        let mut input = json!({"targets":[
+            {"id":1, "workerId": launches[0].agent_id, "expectedTurnId":null,"wave":batch.id},
+            {"id":2, "workerId":null,"expectedTurnId":null,"wave":batch.id}
+        ]});
+        let targets = |input: &Value| board.targets("workspace", "/work", "cancelAll", input);
+        assert_eq!(targets(&input)?, vec![0, 1]);
+        input["targets"][1]["wave"] = json!("other");
+        assert!(targets(&input).is_err());
+        input["targets"][1]["wave"] = json!(batch.id);
+        input["targets"][0]["expectedTurnId"] = json!("replaced");
+        assert!(targets(&input).is_err());
+        Ok(())
     }
 
     #[test]

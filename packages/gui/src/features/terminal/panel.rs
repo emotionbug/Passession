@@ -64,6 +64,7 @@ live_design! {
                     width: Fit, height: Fit, flow: Right, spacing: 1., align: { y: 0.5 }
                     toggle_find = <WaToolButton> { icon: "search" }
                     copy = <WaToolButton> { icon: "copy" }
+                    diagnose = <WaToolButton> { icon: "file-text", visible: false }
                     terminal_menu = <WaToolButton> { icon: "ellipsis" }
                 }
             }
@@ -169,6 +170,8 @@ pub struct TerminalPanel {
     #[rust]
     connected: bool,
     #[rust]
+    studio: bool,
+    #[rust]
     compact: bool,
     /// The key bar's pending clipboard read.
     #[rust]
@@ -263,8 +266,14 @@ impl TerminalPanel {
         if !self.session_opened {
             self.open_session(cx, ctx);
         }
-        self.connected = host::host(&ctx.state, &target.host_id).is_some_and(|h| h.connected());
-        self.new_terminal_cwd = host::host(&ctx.state, &target.host_id)
+        let owner = host::host(&ctx.state, &target.host_id);
+        self.connected = owner.as_ref().is_some_and(|h| h.connected());
+        let studio = self.connected
+            && !target.workspace_id.is_empty()
+            && owner.as_ref().is_some_and(|h| h.supports("agentStudio"));
+        presentation_changed |= studio != self.studio;
+        self.studio = studio;
+        self.new_terminal_cwd = owner
             .filter(|h| h.connected())
             .and_then(|h| h.workspace(&target.workspace_id))
             .map(|w| str_of(w, "workspaceDirectory").trim().to_owned())
@@ -557,6 +566,23 @@ impl TerminalPanel {
                 anchor: menu.area().rect(cx),
             });
         }
+        if self.studio
+            && self.view.wa_button(id!(diagnose)).clicked(actions)
+            && let Some(target) = &self.target
+        {
+            // Read before the sheet takes focus: blurring the terminal clears its selection.
+            if let Some(excerpt) = output
+                .borrow_mut()
+                .and_then(|mut view| view.selected_excerpt())
+            {
+                ctx.push(UiEffect::OpenTerminalDiagnosis {
+                    tab_key: target.tab_key.clone(),
+                    excerpt,
+                });
+            } else {
+                ctx.toast(crate::common::tr("impact.noSelection"), true);
+            }
+        }
         if self.view.wa_button(id!(copy)).clicked(actions)
             && let Some(text) = output.borrow_mut().map(|mut view| view.copy_text())
             && !text.is_empty()
@@ -722,6 +748,10 @@ impl TerminalPanel {
         let copy = self.view.wa_button(id!(copy));
         copy.set_enabled(cx, facts.has_session);
         copy.set_tooltip(cx, &t("workspace.terminal.copy"));
+        let diagnose = self.view.wa_button(id!(diagnose));
+        diagnose.set_visible(cx, self.studio);
+        diagnose.set_enabled(cx, self.studio && facts.has_session);
+        diagnose.set_tooltip(cx, &crate::common::tr("impact.terminal"));
         let find = self.view.wa_button(id!(toggle_find));
         find.set_enabled(cx, facts.has_session);
         find.set_selected(cx, self.find.open);

@@ -78,7 +78,7 @@ impl McpService {
     ) -> Result<LaunchContext> {
         let app = self.app()?;
         let daemon = app.config.snapshot();
-        let tools_enabled = injection_enabled(&daemon);
+        let tools_enabled = injection_enabled(&daemon, config);
         let policy = if tools_enabled {
             provider_tool_policy(&daemon, config)
         } else {
@@ -88,15 +88,19 @@ impl McpService {
         // native catalog entirely, as the source passes no MCP base URL.
         let enabled = tools_enabled && policy_enabled(policy.as_ref());
         let cancel = app.cancel.child_token();
-        let mut servers = strip_internal_servers(
-            config
-                .get("mcpServers")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        );
+        let mut servers = if config["readOnlyDebate"] == true {
+            json!({})
+        } else {
+            strip_internal_servers(
+                config
+                    .get("mcpServers")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            )
+        };
         let mut executor = None;
         let mut catalog = json!([]);
-        // The provider-runtime manifest follows only the daemon switches; a
+        // The provider-runtime manifest follows the launch and daemon switches; a
         // per-provider policy withholds the bound catalog, not the manifest.
         let manifest = if tools_enabled {
             Value::Array(
@@ -173,7 +177,7 @@ impl McpService {
         config: &Value,
     ) -> Result<Value> {
         let policy = provider_tool_policy(daemon, config);
-        if !injection_enabled(daemon) || !policy_enabled(policy.as_ref()) {
+        if !injection_enabled(daemon, config) || !policy_enabled(policy.as_ref()) {
             return Ok(json!([]));
         }
         self.agent_catalog(id, policy.as_ref()).await
@@ -395,8 +399,11 @@ pub(crate) fn input_error(message: impl Into<String>) -> anyhow::Error {
     }
     .into()
 }
-fn injection_enabled(daemon: &Value) -> bool {
-    daemon["mcpEnabled"] != false && daemon["mcpInjectIntoAgents"] != false
+fn injection_enabled(daemon: &Value, config: &Value) -> bool {
+    // Provider filesystem restrictions do not cover host-side MCP actions.
+    config["readOnlyDebate"] != true
+        && daemon["mcpEnabled"] != false
+        && daemon["mcpInjectIntoAgents"] != false
 }
 /// `providers[provider].paseoTools`, the source `resolvePaseoToolPolicy` lookup.
 fn provider_tool_policy(daemon: &Value, config: &Value) -> Option<Value> {

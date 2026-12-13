@@ -437,6 +437,9 @@ impl Body<'_, '_, '_, '_> {
                 if lines.is_empty() {
                     self.note(&tr("releaseDesk.noLogs"), true);
                 } else {
+                    if desk.studio {
+                        self.action("diagnose", "file-text", &tr("impact.newCard"));
+                    }
                     self.drafts();
                     self.divider();
                     for line in lines.iter().filter_map(Value::as_str) {

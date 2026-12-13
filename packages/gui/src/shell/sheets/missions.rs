@@ -9,6 +9,9 @@ use makepad_widgets::*;
 use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
 
+mod planning;
+use planning::{Plan, check_lines, control_target, drop_card, scope_text};
+
 const LANES: [&str; 5] = ["backlog", "running", "review", "done", "blocked"];
 const MODEL_PAGE: usize = 20;
 
@@ -31,6 +34,9 @@ pub(super) fn open(
         origin,
         resume_poll: false,
         host: host.display_label(),
+        studio: host.supports("agentStudio"),
+        plan: Plan::new(),
+        checks: Field::new("", &tr("missions.finalChecks")).multiline(),
         board: Value::Null,
         page: Page::Board,
         selected: None,
@@ -64,6 +70,8 @@ enum Page {
     Providers,
     Models,
     Settings,
+    Planning,
+    Preview,
 }
 
 struct Draft {
@@ -108,6 +116,9 @@ struct Missions {
     origin: desk::Origin,
     resume_poll: bool,
     host: String,
+    studio: bool,
+    plan: Plan,
+    checks: Field,
     board: Value,
     page: Page,
     selected: Option<u64>,
@@ -152,6 +163,12 @@ fn lane_name(lane: &str) -> String {
 }
 
 fn status(task: &Value) -> String {
+    if task["held"] == true {
+        return tr("missions.held");
+    }
+    if task["paused"] == true {
+        return tr("missions.paused");
+    }
     if task["queued"] == true {
         return tr("missions.queued");
     }
@@ -217,7 +234,7 @@ fn attempt_summary(attempt: &Value, now: i64) -> String {
 }
 
 fn eligible(tasks: &[Value], task: &Value, after: Option<u64>) -> bool {
-    if task["lane"] != "backlog" || task["queued"] == true {
+    if task["lane"] != "backlog" || task["queued"] == true || task["held"] == true {
         return false;
     }
     let Some(accepted) = after else {
@@ -245,6 +262,33 @@ impl Missions {
 
     fn local(&self, task: &Value) -> bool {
         task["workspaceId"] == self.target.workspace_id && task["cwd"] == self.target.cwd
+    }
+
+    fn targets(&self, action: &str) -> impl Iterator<Item = &Value> {
+        let all = action == "cancelAll";
+        let resume = action == "resume";
+        self.tasks().iter().filter(move |task| {
+            self.local(task)
+                && ((task["queued"] == true && (all || (task["paused"] == true) == resume))
+                    || (all && task["lane"] == "running"))
+        })
+    }
+
+    fn batch(&mut self, ops: &mut SheetOps, action: &str) {
+        let targets: Vec<_> = self.targets(action).map(control_target).collect();
+        self.fetch(ops, json!({"action":action,"targets":targets}), action);
+    }
+
+    fn stop_plan(&mut self, ops: &mut SheetOps) {
+        if let Some(id) = self.plan.request.take() {
+            desk::request(
+                ops,
+                &self.target,
+                "missions",
+                json!({"action":"stopPlan","planId":id}),
+                "stopPlan",
+            );
+        }
     }
 
     fn ready(&self, after: Option<u64>) -> impl Iterator<Item = &Value> {
@@ -308,8 +352,43 @@ impl Missions {
     fn confirm(&self, ops: &SheetOps, command: &str) -> SheetFlow {
         let label = tr(&format!("missions.{command}"));
         let mut message = format!("{}\n{}\n", self.host, self.target.cwd);
-        let destructive = matches!(command, "cancel" | "remove");
-        if destructive {
+        let destructive = matches!(command, "cancel" | "remove" | "cancelAll");
+        if command == "plan" {
+            message.push_str(&format!(
+                "{} · {}\n{}",
+                self.plan.provider,
+                self.plan.model,
+                tr("missions.planHint")
+            ));
+        } else if command == "appendPlan" {
+            message.push_str(&tr("missions.appendHint"));
+            for task in j::array(&self.plan.data, "cards") {
+                message.push_str(&format!(
+                    "\n{}\n{} · {}\n{}",
+                    name(task),
+                    j::text(&task["spec"], "provider"),
+                    j::text(&task["spec"], "model"),
+                    scope_text(&task["spec"])
+                ));
+            }
+        } else if matches!(command, "resume" | "cancelAll") {
+            message.push_str(&tr(if destructive {
+                "missions.cancelAllHint"
+            } else {
+                "missions.resumeHint"
+            }));
+            for task in self.targets(command) {
+                message.push_str(&format!(
+                    "\n{} · {} · {}",
+                    name(task),
+                    status(task),
+                    j::text(&task["spec"], "model")
+                ));
+                if !destructive {
+                    message.push_str(&format!("\n{}", scope_text(&task["spec"])));
+                }
+            }
+        } else if destructive {
             if let Some(task) = self.card() {
                 message.push_str(&name(task));
             }
@@ -319,10 +398,11 @@ impl Missions {
             let mut add = |task: &Value| {
                 let spec = &task["spec"];
                 message.push_str(&format!(
-                    "\n\n{}\n{} · {}",
+                    "\n\n{}\n{} · {}\n{}",
                     name(task),
                     j::text(spec, "provider"),
-                    j::text(spec, "model")
+                    j::text(spec, "model"),
+                    scope_text(spec)
                 ));
             };
             if matches!(command, "start" | "retry") {
@@ -411,6 +491,8 @@ impl Sheet for Missions {
             Page::Providers => "missions.provider",
             Page::Models => "missions.model",
             Page::Settings => "missions.settings",
+            Page::Planning => "missions.fromChat",
+            Page::Preview => "missions.preview",
         })
     }
 
@@ -471,6 +553,9 @@ impl Sheet for Missions {
         }
         if self.pending {
             info!(&tr("missions.pending"));
+            if self.plan.request.is_some() {
+                action!("stopPlan", &tr("missions.stopPlan"), "x");
+            }
             return top - y;
         }
         if let Some(error) = &self.error {
@@ -531,14 +616,108 @@ impl Sheet for Missions {
                         ("settings", "sliders-horizontal", &tr("missions.settings")),
                     ],
                 );
+                if self.studio {
+                    top += desk::pair(
+                        ui,
+                        cx,
+                        rect(x, top, w, 0.0),
+                        interactive,
+                        [
+                            ("fromChat", "workflow", &tr("missions.fromChat")),
+                            ("verification", "circle-check", &desk::label("verification")),
+                        ],
+                    );
+                    top += desk::pair(
+                        ui,
+                        cx,
+                        rect(x, top, w, 0.0),
+                        interactive,
+                        [
+                            ("changes", "git-pull-request", &desk::label("changes")),
+                            ("models", "activity", &desk::label("models")),
+                        ],
+                    );
+                    if self.targets("cancelAll").next().is_some() {
+                        if self.targets("resume").next().is_some() {
+                            info!(&tr("missions.pauseHint"));
+                            action!("resume", &tr("missions.resume"), "play");
+                        } else if self.targets("pause").next().is_some() {
+                            action!("pause", &tr("missions.pause"), "pause");
+                        }
+                        action!("cancelAll", &tr("missions.cancelAll"), "x");
+                    }
+                }
                 if self.tasks().is_empty() {
                     info!(&tr("missions.empty"));
                 } else {
-                    if self.ready(None).next().is_some() {
+                    if self.targets("resume").next().is_none() && self.ready(None).next().is_some()
+                    {
                         action!("startAll", &tr("missions.startAll"), "play");
                     }
                     top += self.draw_lanes(ui, cx, rect(x, top, w, 0.0), interactive);
                 }
+            }
+            Page::Planning => {
+                info!(&tr("missions.planHint"));
+                if j::array(&self.board, "planners").is_empty() {
+                    info!(&tr("missions.noPlanner"));
+                    return top - y;
+                }
+                info!(&tr("missions.focus"));
+                field!(self.plan.focus, 108.0);
+                let label = if self.plan.model.is_empty() {
+                    tr("missions.planner")
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        tr("missions.planner"),
+                        self.plan.provider,
+                        self.plan.model
+                    )
+                };
+                action!("planner", &label, "chevron-right");
+                if !self.plan.model.is_empty() {
+                    action!("plan", &tr("missions.plan"), "workflow");
+                }
+            }
+            Page::Preview => {
+                info!(&tr("missions.appendHint"));
+                if self.tasks().is_empty() && j::text(&self.board, "goal").is_empty() {
+                    info!(&tr("missions.goal"));
+                    field!(self.goal, 52.0);
+                } else {
+                    info!(&format!(
+                        "{} · {}",
+                        tr("missions.suggestedGoal"),
+                        j::text(&self.plan.data, "goal")
+                    ));
+                }
+                info!(&tr("missions.finalChecks"));
+                field!(self.checks, 108.0);
+                let cards = j::array(&self.plan.data, "cards");
+                for (i, task) in cards.iter().enumerate() {
+                    top += separator(ui, cx, x, top, w);
+                    let spec = &task["spec"];
+                    info!(&format!(
+                        "{}\n{} · {}\n{}\n{} · {}\n{}",
+                        name(task),
+                        j::text(spec, "provider"),
+                        j::text(spec, "model"),
+                        scope_text(spec),
+                        tr("missions.prerequisites"),
+                        numbers(spec, "depends"),
+                        j::text(spec, "brief")
+                    ));
+                    action!(
+                        &format!("editPlan:{i}"),
+                        &tr("missions.edit"),
+                        "chevron-right"
+                    );
+                    if cards.len() > 1 {
+                        action!(&format!("dropPlan:{i}"), &tr("missions.omitStep"), "minus");
+                    }
+                }
+                action!("appendPlan", &tr("missions.appendPlan"), "check");
             }
             Page::Settings => {
                 info!(&tr("missions.goal"));
@@ -554,9 +733,16 @@ impl Sheet for Missions {
                     action!("more", &tr("missions.more"), "plus");
                 }
                 info!(&tr("missions.parallelHint"));
+                if self.studio {
+                    info!(&tr("missions.finalChecks"));
+                    field!(self.checks, 108.0);
+                }
                 action!("saveSettings", &tr("missions.save"), "check");
             }
             Page::Edit => {
+                if self.studio && self.card().is_some_and(|task| task["queued"] == true) {
+                    info!(&tr("missions.queueEditHint"));
+                }
                 info!(&tr("missions.title"));
                 field!(self.draft.title, 52.0);
                 info!(&tr("missions.brief"));
@@ -588,13 +774,21 @@ impl Sheet for Missions {
             Page::Prerequisites => {
                 info!(&tr("missions.depHint"));
                 action!("editBack", &tr("missions.backEdit"), "check");
-                for task in self.tasks() {
+                for task in self
+                    .tasks()
+                    .iter()
+                    .chain(j::array(&self.plan.data, "cards"))
+                {
                     let Some(id) = task["id"].as_u64() else {
                         continue;
                     };
                     if Some(id) != self.selected {
                         let checked = self.draft.depends.contains(&id);
-                        let label = format!("{} · {}", name(task), status(task));
+                        let label = if task["lane"].is_null() {
+                            name(task)
+                        } else {
+                            format!("{} · {}", name(task), status(task))
+                        };
                         action!(
                             &format!("dep:{id}"),
                             &label,
@@ -607,7 +801,12 @@ impl Sheet for Missions {
                 if j::array(&self.board, "providers").is_empty() {
                     info!(&tr("missions.noProvider"));
                 }
-                for (i, provider) in j::array(&self.board, "providers").iter().enumerate() {
+                let providers = if self.plan.selecting {
+                    "planners"
+                } else {
+                    "providers"
+                };
+                for (i, provider) in j::array(&self.board, providers).iter().enumerate() {
                     if let Some(provider) = provider.as_str() {
                         action!(&format!("provider:{i}"), provider, "chevron-right");
                     }
@@ -624,8 +823,11 @@ impl Sheet for Missions {
                 }
                 for index in self.matched.iter().skip(self.offset).take(MODEL_PAGE) {
                     let model = &self.models[*index];
-                    let selected =
-                        self.provider == self.draft.provider && model == &self.draft.model;
+                    let selected = if self.plan.selecting {
+                        self.provider == self.plan.provider && model == &self.plan.model
+                    } else {
+                        self.provider == self.draft.provider && model == &self.draft.model
+                    };
                     action!(
                         &format!("model:{index}"),
                         model,
@@ -685,19 +887,53 @@ impl Sheet for Missions {
                         action!("openLatest", &tr("missions.openApproval"), "chevron-right");
                     }
                 }
+                let paused = self.targets("resume").next().is_some();
+                if self.studio && lane == "backlog" {
+                    if task["held"] == true {
+                        action!("release", &tr("missions.release"), "check");
+                    } else {
+                        action!("hold", &tr("missions.hold"), "pause");
+                    }
+                    let mut found = false;
+                    let mut earlier = false;
+                    let mut later = false;
+                    for row in self
+                        .tasks()
+                        .iter()
+                        .filter(|t| t["lane"] == "backlog" && self.local(t))
+                    {
+                        if row["id"] == task["id"] {
+                            found = true;
+                        } else if found {
+                            later = true;
+                            break;
+                        } else {
+                            earlier = true;
+                        }
+                    }
+                    if earlier {
+                        action!("earlier", &tr("missions.earlier"), "chevron-left");
+                    }
+                    if later {
+                        action!("later", &tr("missions.later"), "chevron-right");
+                    }
+                    if queued {
+                        action!("edit", &tr("missions.edit"), "chevron-right");
+                    }
+                }
                 if queued || lane == "running" {
                     if queued || attempts.last().is_some_and(cancellable) {
                         action!("cancel", &tr("missions.cancel"), "x");
                     }
                 } else {
                     if lane == "review" {
-                        if self.ready(self.selected).next().is_some() {
+                        if !paused && self.ready(self.selected).next().is_some() {
                             action!("approveNext", &tr("missions.approveNext"), "play");
                         }
                         action!("move:done", &tr("missions.approve"), "check");
                     }
                     if matches!(lane, "backlog" | "blocked") {
-                        if task["ready"] == true {
+                        if !paused && task["held"] != true && task["ready"] == true {
                             if attempts.is_empty() {
                                 action!("start", &tr("missions.start"), "play");
                             } else {
@@ -709,10 +945,13 @@ impl Sheet for Missions {
                     if lane != "backlog" {
                         action!("move:backlog", &tr("missions.toBacklog"), "chevron-right");
                     }
-                    if matches!(lane, "backlog" | "done") && task["ready"] == true {
+                    if task["held"] != true
+                        && matches!(lane, "backlog" | "done")
+                        && task["ready"] == true
+                    {
                         action!("move:review", &tr("missions.toReview"), "chevron-right");
                     }
-                    if lane != "blocked" {
+                    if task["held"] != true && lane != "blocked" {
                         action!("move:blocked", &tr("missions.toBlocked"), "chevron-right");
                     }
                     action!("remove", &tr("missions.remove"), "x");
@@ -724,6 +963,10 @@ impl Sheet for Missions {
                         &[("n", &task["tries"].to_string())]
                     ));
                     for (i, attempt) in attempts.iter().enumerate().rev() {
+                        if self.studio && attempt["captureUnavailable"] == true {
+                            top +=
+                                hint(ui, cx, x, top, w, &tr("missions.captureUnavailable"), true);
+                        }
                         info!(&attempt_summary(
                             attempt,
                             self.board["now"].as_i64().unwrap_or_default()
@@ -753,6 +996,9 @@ impl Sheet for Missions {
 
     fn click(&mut self, cx: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
         if self.pending {
+            if id == "stopPlan" {
+                self.stop_plan(ops);
+            }
             return SheetFlow::Stay;
         }
         self.cancel_poll(cx);
@@ -770,6 +1016,18 @@ impl Sheet for Missions {
             }
             "sheet:back" => match self.page {
                 Page::Models => self.page = Page::Providers,
+                Page::Providers if self.plan.selecting => {
+                    self.plan.selecting = false;
+                    self.page = Page::Planning;
+                }
+                Page::Edit if self.plan.editing.take().is_some() => {
+                    self.selected = None;
+                    self.page = Page::Preview;
+                }
+                Page::Preview => {
+                    self.plan.data = Value::Null;
+                    self.page = Page::Planning;
+                }
                 Page::Prerequisites | Page::Providers => self.page = Page::Edit,
                 Page::Edit if self.selected.is_some() => self.page = Page::Detail,
                 _ => {
@@ -778,8 +1036,52 @@ impl Sheet for Missions {
                 }
             },
             "refresh" => self.fetch(ops, json!({"action":"get"}), "get"),
+            "changes" | "verification" | "models" if self.studio && self.same_project(ops) => {
+                let area = match id {
+                    "changes" => "changes",
+                    "verification" => "verification",
+                    _ => "models",
+                };
+                desk::launch(ops, self.target.clone(), area);
+                return SheetFlow::Stay;
+            }
+            "fromChat" if self.studio => {
+                self.plan = Plan::new();
+                if j::array(&self.board, "planners").contains(&self.board["sessionProvider"]) {
+                    self.plan.provider = j::text(&self.board, "sessionProvider").to_owned();
+                    self.plan.model = j::text(&self.board, "sessionModel").to_owned();
+                }
+                self.page = Page::Planning;
+            }
+            "planner" => {
+                self.plan.selecting = true;
+                self.page = Page::Providers;
+            }
+            "pause" => self.batch(ops, id),
+            "hold" | "release" | "earlier" | "later" => {
+                self.fetch(ops, json!({"action":id,"id":self.selected}), id)
+            }
+            "resume" | "cancelAll" | "plan" | "appendPlan" => return self.confirm(ops, id),
+            _ if id.starts_with("editPlan:") => {
+                if let Some(i) = index()
+                    && let Some(task) = j::array(&self.plan.data, "cards").get(i)
+                {
+                    self.plan.editing = Some(i);
+                    self.selected = task["id"].as_u64();
+                    self.draft = Draft::new(&task["spec"]);
+                    self.page = Page::Edit;
+                }
+            }
+            _ if id.starts_with("dropPlan:") => {
+                if let Some(i) = index()
+                    && !drop_card(&mut self.plan.data, i)
+                {
+                    self.error = Some(tr("missions.requiredStep"));
+                }
+            }
             "settings" => {
                 self.goal.set_text(cx, j::text(&self.board, "goal"));
+                self.checks.set_text(cx, &lines(&self.board, "finalChecks"));
                 self.limit = self.board["limit"].as_u64().unwrap_or(1);
                 self.page = Page::Settings;
             }
@@ -787,11 +1089,14 @@ impl Sheet for Missions {
             "more" if self.limit < self.board["maxParallel"].as_u64().unwrap_or(1) => {
                 self.limit += 1
             }
-            "saveSettings" => self.fetch(
-                ops,
-                json!({"action":"settings", "goal":self.goal.text(), "limit":self.limit}),
-                "settings",
-            ),
+            "saveSettings" => {
+                let mut input =
+                    json!({"action":"settings","goal":self.goal.text(),"limit":self.limit});
+                if self.studio {
+                    input["finalChecks"] = check_lines(&self.checks.text());
+                }
+                self.fetch(ops, input, "settings");
+            }
             "add" | "edit" => {
                 if id == "add" {
                     self.selected = None;
@@ -807,6 +1112,10 @@ impl Sheet for Missions {
                 let spec = self.draft.value();
                 if j::text(&spec, "title").is_empty() || self.draft.model.is_empty() {
                     self.error = Some(tr("missions.invalid"));
+                } else if let Some(i) = self.plan.editing.take() {
+                    self.plan.data["cards"][i]["spec"] = spec;
+                    self.selected = None;
+                    self.page = Page::Preview;
                 } else {
                     self.fetch(
                         ops,
@@ -835,7 +1144,12 @@ impl Sheet for Missions {
                 "move",
             ),
             _ if id.starts_with("provider:") => {
-                if let Some(provider) = index().and_then(|i| self.board["providers"][i].as_str()) {
+                let providers = if self.plan.selecting {
+                    "planners"
+                } else {
+                    "providers"
+                };
+                if let Some(provider) = index().and_then(|i| self.board[providers][i].as_str()) {
                     self.provider = provider.to_owned();
                     self.fetch(
                         ops,
@@ -846,9 +1160,16 @@ impl Sheet for Missions {
             }
             _ if id.starts_with("model:") => {
                 if let Some(model) = index().and_then(|i| self.models.get(i)) {
-                    self.draft.model.clone_from(model);
-                    self.draft.provider.clone_from(&self.provider);
-                    self.page = Page::Edit;
+                    if self.plan.selecting {
+                        self.plan.model.clone_from(model);
+                        self.plan.provider.clone_from(&self.provider);
+                        self.plan.selecting = false;
+                        self.page = Page::Planning;
+                    } else {
+                        self.draft.model.clone_from(model);
+                        self.draft.provider.clone_from(&self.provider);
+                        self.page = Page::Edit;
+                    }
                 }
             }
             _ if id.starts_with("dep:") => {
@@ -900,6 +1221,31 @@ impl Sheet for Missions {
     ) -> SheetFlow {
         if !self.pending && value == true {
             let action = match tag {
+                "plan" => {
+                    let request = uuid::Uuid::new_v4().to_string();
+                    self.fetch(
+                        ops,
+                        json!({"action":tag,"planId":request,"provider":self.plan.provider,
+                        "model":self.plan.model,"focus":self.plan.focus.text()}),
+                        tag,
+                    );
+                    if self.pending {
+                        self.plan.request = Some(request);
+                    }
+                    return SheetFlow::Stay;
+                }
+                "appendPlan" => {
+                    if self.tasks().is_empty() && j::text(&self.board, "goal").is_empty() {
+                        self.plan.data["goal"] = json!(self.goal.text().trim());
+                    }
+                    self.plan.data["finalChecks"] = check_lines(&self.checks.text());
+                    self.fetch(ops, json!({"action":tag,"plan":self.plan.data}), tag);
+                    return SheetFlow::Stay;
+                }
+                "resume" | "cancelAll" => {
+                    self.batch(ops, tag);
+                    return SheetFlow::Stay;
+                }
                 "start" | "retry" => "start",
                 "startAll" | "approveNext" | "cancel" | "remove" => tag,
                 _ => return SheetFlow::Stay,
@@ -942,8 +1288,18 @@ impl Sheet for Missions {
                 self.draft.brief.handle_event(cx, event, scope);
                 self.draft.scopes.handle_event(cx, event, scope);
             }
-            Page::Settings => {
-                self.goal.handle_event(cx, event, scope);
+            Page::Planning => {
+                self.plan.focus.handle_event(cx, event, scope);
+            }
+            Page::Settings | Page::Preview => {
+                if self.page == Page::Settings
+                    || (self.tasks().is_empty() && j::text(&self.board, "goal").is_empty())
+                {
+                    self.goal.handle_event(cx, event, scope);
+                }
+                if self.studio {
+                    self.checks.handle_event(cx, event, scope);
+                }
             }
             Page::Models => {
                 if let Some(FieldEvent::Changed(query) | FieldEvent::Returned(query)) =
@@ -982,6 +1338,13 @@ impl Sheet for Missions {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) -> SheetFlow {
+        if tag == "stopPlan" {
+            return SheetFlow::Stay;
+        }
+        if tag == "plan" && self.plan.request.take().is_none() {
+            self.pending = false;
+            return SheetFlow::Stay;
+        }
         let poll = tag.strip_prefix("poll:");
         if let Some(generation) = poll {
             if generation.parse::<u64>().ok() != Some(self.generation) {
@@ -996,6 +1359,12 @@ impl Sheet for Missions {
         }
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
+            Ok(data) if tag == "plan" => {
+                self.goal.set_text(cx, j::text(data, "goal"));
+                self.checks.set_text(cx, &lines(data, "finalChecks"));
+                self.plan.data = data.clone();
+                self.page = Page::Preview;
+            }
             Ok(data) if tag == "models" => {
                 self.models = j::array(data, "models")
                     .iter()
@@ -1025,7 +1394,10 @@ impl Sheet for Missions {
                 self.board = data.clone();
                 if tag != "get" && poll.is_none() {
                     self.files = Value::Null;
-                    if matches!(tag, "save" | "settings" | "remove") {
+                    if tag == "appendPlan" {
+                        self.plan = Plan::new();
+                    }
+                    if matches!(tag, "save" | "settings" | "remove" | "appendPlan") {
                         self.page = Page::Board;
                         self.selected = None;
                     }
@@ -1037,7 +1409,8 @@ impl Sheet for Missions {
         SheetFlow::Stay
     }
 
-    fn closed(&mut self, cx: &mut Cx, _ops: &mut SheetOps) {
+    fn closed(&mut self, cx: &mut Cx, ops: &mut SheetOps) {
+        self.stop_plan(ops);
         self.cancel_poll(cx);
     }
 }

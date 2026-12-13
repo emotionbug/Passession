@@ -87,6 +87,7 @@ impl Input {
 
 struct Releases {
     location: String,
+    studio: bool,
     target: PanelTarget,
     screen: Screen,
     checkout: Value,
@@ -187,6 +188,7 @@ impl Releases {
         Self {
             location,
             target,
+            studio: false,
             screen: Screen::Home,
             checkout: Value::Null,
             runs: Value::Null,
@@ -390,6 +392,10 @@ impl Releases {
 }
 
 impl Sheet for Releases {
+    fn sync(&mut self, _: &PaseoShell, state: &paseo_gui_core::CoreState) {
+        self.studio = super::impact::available(state, &self.target);
+    }
+
     fn title(&self) -> String {
         tr(match self.screen {
             Screen::Home | Screen::Recovery => "desk.releases",
@@ -471,6 +477,15 @@ impl Sheet for Releases {
             "current" => {
                 self.version.set_text(cx, j::text(&self.checkout, "version"));
                 self.generated = Value::Null;
+            }
+            "diagnose" if self.studio && self.screen == Screen::Logs => {
+                let target = self.target.clone();
+                let run = &self.detail["run"];
+                let lines = j::array(&self.logs, "diagnostics").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+                let excerpt = format!("{} · #{} · {} · {}\n{} · #{}\n{}",
+                    j::text(&self.checkout,"repo"), run["id"], run["attempt"], j::text(run,"sha"),
+                    j::text(&self.logs,"name"), self.logs["job"], lines);
+                ops.run(move |shell, cx, ui| super::impact::open_error(shell, cx, ui, target, excerpt));
             }
             "omp" | "codex" | "claude" => return self.draft(ops, id),
             _ => self.select_row(cx, ops, id),

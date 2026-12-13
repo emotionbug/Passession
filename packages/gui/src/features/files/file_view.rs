@@ -265,6 +265,13 @@ impl FileView {
         }
     }
 
+    pub(super) fn cursor(&self) -> Option<(usize, usize)> {
+        if self.session_id.is_none() || self.editor_session != self.session_id {
+            return None;
+        }
+        self.editor.as_ref().map(SourceEditor::location)
+    }
+
     /// A new target: another file resets everything file-specific (the store releases the
     /// previous identity on mount); another location only re-applies it.
     pub fn set_target(&mut self, cx: &mut Cx, target: FileTarget) {
@@ -492,7 +499,11 @@ impl FileView {
                     }
                 });
                 if let Some(editor) = self.editor.as_mut() {
-                    editor.go_to(location.line, 1, location.line_end);
+                    editor.go_to(
+                        location.line,
+                        location.column.unwrap_or(1),
+                        location.line_end,
+                    );
                 }
             }
         }

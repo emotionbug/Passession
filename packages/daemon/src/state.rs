@@ -363,6 +363,7 @@ pub async fn run_daemon(home: PathBuf, options: Value) -> Result<i32> {
         crate::daemon_control::publish_worker_ready(&listen, server_id)?;
         agent::missions::start(&app);
         agent::signals::start(&app);
+        agent::upkeep::start(&app);
         match tokio::fs::remove_file(app.home.join(crate::transport::MIGRATION_CREDENTIAL)).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

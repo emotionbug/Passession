@@ -9,6 +9,11 @@
 - **Work inbox** shows changes since you left or last acknowledged them. Configure event rules and optional external alerts, inspect recorded changes by agent, and browse downloadable artifacts.
 - **GitHub Actions and releases** shows runs, diagnostics and version differences. Committing, pushing and publishing have separate confirmations.
 - Search sessions, files, settings, commands and models with **Ctrl+K** or **Cmd+K**. Annotate screenshots and share content from another mobile app into an unsent draft.
+- Preview and back up OMP settings, apply project rules, compare model costs and review fallback suggestions.
+- Turn conversations into editable mission plans. Pause pending work, ask a separate question, inspect workers and context, or run a two-model debate.
+- Review impact and proposed patches, replay captured changes, restore or commit selected blocks and prepare tasks from errors.
+- Explore tests, rerun failures and schedule final checks after edits. Opt in to bounded OMP repairs locally or compare clean, same-commit results across hosts.
+- Search related sessions, notes and code, schedule maintenance reviews, and use mobile controls, device handoff, remote previews and physical-device QA.
 
 ### Changed
 

@@ -12,28 +12,104 @@ use paseo_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub(crate) const TOOLS: &[(&str, &str)] = &[
+type Tool = (&'static str, &'static str);
+
+pub(super) struct Group {
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub entries: &'static [Tool],
+}
+
+pub(super) const GROUPS: &[Group] = &[
+    Group {
+        title: "desk.environment",
+        icon: "settings-2",
+        entries: &[
+            ("rules", "settings-2"),
+            ("profiles", "settings-2"),
+            ("routing", "waypoints"),
+            ("models", "activity"),
+            ("memory", "brain"),
+            ("library", "book-open"),
+        ],
+    },
+    Group {
+        title: "desk.execution",
+        icon: "workflow",
+        entries: &[
+            ("constellation", "git-branch"),
+            ("decisions", "bot"),
+            ("templates", "layers"),
+            ("signals", "bell"),
+            ("upkeep", "calendar-clock"),
+        ],
+    },
+    Group {
+        title: "desk.verificationGroup",
+        icon: "circle-check",
+        entries: &[
+            ("impact", "search"),
+            ("checks", "list-checks"),
+            ("verification", "circle-check"),
+        ],
+    },
+    Group {
+        title: "desk.delivery",
+        icon: "package",
+        entries: &[
+            ("changes", "git-pull-request"),
+            ("attribution", "git-branch"),
+            ("artifacts", "folder-open"),
+            ("releases", "rocket"),
+        ],
+    },
+    Group {
+        title: "desk.sessionGroup",
+        icon: "activity",
+        entries: &[
+            ("knowledge", "book-open"),
+            ("inspector", "activity"),
+            ("field", "layout-dashboard"),
+            ("devices", "settings-2"),
+        ],
+    },
+];
+
+const SHORTCUTS: &[Tool] = &[
     ("overview", "layout-dashboard"),
+    ("missions", "columns-3"),
     ("briefing", "history"),
     ("lineage", "git-branch"),
-    ("inspector", "activity"),
-    ("profiles", "settings-2"),
-    ("routing", "waypoints"),
-    ("memory", "brain"),
-    ("library", "book-open"),
-    ("missions", "columns-3"),
-    ("decisions", "bot"),
-    ("templates", "layers"),
-    ("signals", "bell"),
-    ("artifacts", "folder-open"),
-    ("attribution", "git-pull-request"),
-    ("releases", "rocket"),
     ("review", "circle-check"),
     ("handoff", "arrow-right"),
     ("teams", "users"),
     ("workflows", "calendar-clock"),
     ("extensions", "blocks"),
 ];
+
+pub(super) fn needs_studio(area: &str) -> bool {
+    matches!(
+        area,
+        "rules"
+            | "models"
+            | "constellation"
+            | "knowledge"
+            | "upkeep"
+            | "checks"
+            | "verification"
+            | "impact"
+            | "changes"
+            | "field"
+            | "devices"
+    )
+}
+
+pub(crate) fn catalog() -> impl Iterator<Item = Tool> {
+    SHORTCUTS
+        .iter()
+        .chain(GROUPS.iter().flat_map(|g| g.entries))
+        .copied()
+}
 
 pub(crate) fn label(area: &str) -> String {
     match area {
@@ -63,11 +139,12 @@ pub(crate) fn tools<'a>(
     let desk = host.is_some_and(|h| h.supports("agentDesk"))
         && !target.cwd.is_empty()
         && !target.workspace_id.is_empty();
-    TOOLS.iter().copied().filter(move |&(area, _)| {
+    catalog().filter(move |&(area, _)| {
         let Some(host) = host else { return false };
         match area {
             "overview" | "briefing" | "lineage" => linked,
             "missions" => linked && desk,
+            area if needs_studio(area) => linked && desk && host.supports("agentStudio"),
             "review" => !target.cwd.is_empty(),
             "teams" => host.supports("agentTeams"),
             "handoff" => host.supports("agentStructuredHandoff"),
@@ -235,6 +312,8 @@ pub(super) fn open_from(
         "lineage" => super::overview::lineage,
         "briefing" => inbox::briefing::open,
         _ if !host.supports("agentDesk")
+            || (needs_studio(area)
+                && (!host.supports("agentStudio") || project(host, &target).is_none()))
             || target.workspace_id.is_empty()
             || target.cwd.is_empty() =>
         {
@@ -242,6 +321,17 @@ pub(super) fn open_from(
             return;
         }
         "inspector" => super::inspector::open,
+        "rules" => super::rules::open,
+        "models" => super::models::open,
+        "constellation" => super::constellation::open,
+        "knowledge" => super::knowledge::open,
+        "upkeep" => super::upkeep::open,
+        "checks" => super::checks::open,
+        "verification" => super::verification::open,
+        "impact" => super::impact::open,
+        "changes" => super::changes::open,
+        "field" => super::field::open,
+        "devices" => super::devices::open,
         "profiles" => super::profiles::open,
         "routing" => super::routing::open,
         "library" => super::library::open,
@@ -270,7 +360,11 @@ pub(super) fn request(
         ops.toast(tr("work.unavailable"), true);
         return false;
     };
-    if !host.supports("agentDesk") || target.workspace_id.is_empty() || target.cwd.is_empty() {
+    if !host.supports("agentDesk")
+        || (needs_studio(area) && !host.supports("agentStudio"))
+        || target.workspace_id.is_empty()
+        || target.cwd.is_empty()
+    {
         ops.toast(tr("desk.update"), true);
         return false;
     }
@@ -279,7 +373,12 @@ pub(super) fn request(
         "workspaceId":target.workspace_id, "cwd":target.cwd, "area":area
     });
     message["input"] = input;
-    let timeout = if area == "releases" { 300 } else { 60 };
+    let timeout = match (area, message["input"]["action"].as_str()) {
+        ("releases" | "changes", _)
+        | ("knowledge", Some("search"))
+        | ("missions", Some("plan")) => 300,
+        _ => 60,
+    };
     let id = ops.core.request_with_timeout(
         &target.server_id,
         message,
@@ -298,11 +397,9 @@ pub(super) fn tool_error(response: &Result<Value, CoreError>) -> Option<String> 
     };
     let key = match payload["error"].as_str() {
         Some("Session tools require a direct owner connection") => "desk.errors.owner",
-        Some(
-            "Session tool not permitted"
-            | "Release operation no longer permitted"
-            | "Routing requires access to usage reports",
-        ) => "desk.errors.permission",
+        Some("Session tool not permitted" | "Routing requires access to usage reports") => {
+            "desk.errors.permission"
+        }
         Some("Unknown session tool") => "desk.update",
         Some(
             "Session moved or was archived; reopen session tools"
@@ -312,7 +409,6 @@ pub(super) fn tool_error(response: &Result<Value, CoreError>) -> Option<String> 
             | "Session is outside the selected project directory"
             | "Session location changed"
             | "Session or directory changed"
-            | "Session changed; reopen release tools"
             | "Session project or provider changed. Reopen the profile editor."
             | "Project changed; reopen memory",
         ) => "desk.errors.reopen",
@@ -350,6 +446,9 @@ pub(super) fn tool_error(response: &Result<Value, CoreError>) -> Option<String> 
             | "Checkout changed; refresh release information"
             | "The failed attempt changed; refresh the run before retrying",
         ) => "desk.errors.preview",
+        Some("Final verification is running; stop it before starting another task") => {
+            "verification.sealed"
+        }
         Some("Already submitted recently. Check GitHub before trying again in three minutes.") => {
             "desk.errors.submitted"
         }

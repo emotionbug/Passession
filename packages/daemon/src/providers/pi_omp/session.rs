@@ -2411,7 +2411,7 @@ impl Session {
             false
         };
         if omp && persistence.is_none() && config["model"].as_str().is_none() {
-            let policy = crate::agent::profiles::Policy::get(&context)?;
+            let policy = crate::agent::profiles::Policy::for_launch(&context, &spec, true)?;
             if let Some(model) = launch::fresh_model(&config, policy.as_ref()) {
                 config["model"] = json!(model);
             }

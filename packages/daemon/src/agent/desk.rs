@@ -63,6 +63,36 @@ pub(super) async fn in_directory(workspace: &Value, cwd: &str) -> bool {
     path.starts_with(root)
 }
 
+// Host and device preflight can take several round trips. Revalidate the
+// original destination and owner immediately before committing side effects.
+pub(super) async fn reauthorize(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    workspace: &Value,
+) -> Result<()> {
+    let target =
+        json!({"agentId":agent["id"], "workspaceId":agent["workspaceId"], "cwd":agent["cwd"]});
+    let (_, current) = resolve(manager, context, &target).await?;
+    ensure!(
+        current["cwd"] == workspace["cwd"] && current["projectId"] == workspace["projectId"],
+        "Session or directory changed"
+    );
+    ensure!(
+        owner(context) && context.allows("workspace.write") && context.allows("daemon.manage"),
+        "Session tool not permitted"
+    );
+    Ok(())
+}
+
+fn owner(context: &RequestContext) -> bool {
+    context.is_live()
+        && !context.is_host_channel()
+        && !context.is_routed()
+        && context.principal()["kind"] == "owner"
+        && context.allows("workspace.read")
+}
+
 async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -73,25 +103,66 @@ async fn execute(
     // Read access at the transport only admits this envelope. Do not expose
     // project configuration or automation to a routed peer or a scoped grant.
     ensure!(
-        context.is_live()
-            && !context.is_host_channel()
-            && !context.is_routed()
-            && context.principal()["kind"] == "owner"
-            && context.allows("workspace.read"),
+        owner(context),
         "Session tools require a direct owner connection"
     );
     let extra: &[&str] = match area {
-        "inspector" | "attribution" | "routing" | "library" => &[],
-        "artifacts" => &["workspace.write"],
+        "inspector" | "attribution" | "routing" | "library" | "impact" => &[],
+        "constellation" if input["action"] == "get" => &[],
+        "artifacts" | "field" | "constellation" | "changes" => &["workspace.write"],
         "signals" => &["automation.manage"],
-        "missions" | "decisions" => &["workspace.write", "automation.manage"],
-        "memory" | "profiles" | "releases" => &["workspace.write", "daemon.manage"],
+        "missions" | "decisions" | "upkeep" => &["workspace.write", "automation.manage"],
+        "verification" => &["workspace.write", "automation.manage", "daemon.manage"],
+        "checks" => &["workspace.write", "daemon.manage"],
+        "models" => &["daemon.read", "workspace.write", "automation.manage"],
+        "memory" | "profiles" | "releases" | "devices" | "knowledge" | "rules" => {
+            &["workspace.write", "daemon.manage"]
+        }
         _ => bail!("Unknown session tool"),
     };
     ensure!(
         extra.iter().all(|p| context.allows(p)),
         "Session tool not permitted"
     );
+    let (agent, workspace) = resolve(manager, context, request).await?;
+    match area {
+        "inspector" => super::inspector::execute(manager, context, &agent, &workspace, input).await,
+        "profiles" => super::profiles::execute(manager, context, &agent, &workspace, input).await,
+        "missions" => super::missions::execute(manager, context, &agent, &workspace, input).await,
+        "memory" => super::memory::execute(manager, context, &agent, &workspace, input).await,
+        "routing" => super::routing::execute(manager, context, &agent, &workspace, input).await,
+        "releases" => super::releases::execute(manager, context, &agent, &workspace, input).await,
+        "attribution" => {
+            super::attribution::execute(manager, context, &agent, &workspace, input).await
+        }
+        "artifacts" => super::artifacts::execute(manager, context, &agent, &workspace, input).await,
+        "decisions" => super::decisions::execute(manager, context, &agent, &workspace, input).await,
+        "signals" => super::signals::execute(manager, context, &agent, &workspace, input).await,
+        "library" => super::library::execute(manager, context, &agent, &workspace, input).await,
+        "rules" => super::rules::execute(manager, context, &agent, &workspace, input).await,
+        "models" => super::models::execute(manager, context, &agent, &workspace, input).await,
+        "constellation" => {
+            super::constellation::execute(manager, context, &agent, &workspace, input).await
+        }
+        "knowledge" => super::knowledge::execute(manager, context, &agent, &workspace, input).await,
+        "upkeep" => super::upkeep::execute(manager, context, &agent, &workspace, input).await,
+        "checks" => super::checks::execute(manager, context, &agent, &workspace, input).await,
+        "verification" => {
+            super::verification::execute(manager, context, &agent, &workspace, input).await
+        }
+        "impact" => super::impact::execute(manager, context, &agent, &workspace, input).await,
+        "changes" => super::changes::execute(manager, context, &agent, &workspace, input).await,
+        "field" => super::field::execute(manager, context, &agent, &workspace, input).await,
+        "devices" => super::devices::execute(manager, context, &agent, &workspace, input).await,
+        _ => unreachable!(),
+    }
+}
+
+pub(super) async fn resolve(
+    manager: &AgentManager,
+    context: &RequestContext,
+    request: &Value,
+) -> Result<(Value, Value)> {
     let id = required(request, "agentId")?;
     manager.authorize(context.principal(), id).await?;
     let agent = manager
@@ -118,22 +189,7 @@ async fn execute(
             .is_some_and(|p| p["archivedAt"].is_null()),
         "Session project no longer exists"
     );
-    match area {
-        "inspector" => super::inspector::execute(manager, context, &agent, &workspace, input).await,
-        "profiles" => super::profiles::execute(manager, context, &agent, &workspace, input).await,
-        "missions" => super::missions::execute(manager, context, &agent, &workspace, input).await,
-        "memory" => super::memory::execute(manager, context, &agent, &workspace, input).await,
-        "routing" => super::routing::execute(manager, context, &agent, &workspace, input).await,
-        "releases" => super::releases::execute(manager, context, &agent, &workspace, input).await,
-        "attribution" => {
-            super::attribution::execute(manager, context, &agent, &workspace, input).await
-        }
-        "artifacts" => super::artifacts::execute(manager, context, &agent, &workspace, input).await,
-        "decisions" => super::decisions::execute(manager, context, &agent, &workspace, input).await,
-        "signals" => super::signals::execute(manager, context, &agent, &workspace, input).await,
-        "library" => super::library::execute(manager, context, &agent, &workspace, input).await,
-        _ => unreachable!(),
-    }
+    Ok((agent, workspace))
 }
 
 #[cfg(test)]

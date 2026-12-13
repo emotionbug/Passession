@@ -20,31 +20,42 @@ mod actions;
 pub(crate) mod admission;
 pub(crate) mod artifacts;
 mod attribution;
+mod changes;
+mod checks;
+mod constellation;
 pub(crate) mod creation;
 mod date_parse;
 mod decisions;
 mod desk;
+mod devices;
 pub(crate) mod event_stage;
+mod field;
 mod generation;
 mod history_read;
 mod idle_unload;
+mod impact;
 mod inspector;
 mod job_history;
+mod knowledge;
 mod library;
 mod listing;
 pub(crate) mod memory;
 pub(crate) mod missions;
+mod models;
 pub mod notifications;
 pub(crate) mod profiles;
 pub mod receipts;
 mod releases;
 mod routing;
+mod rules;
 mod runtime;
 pub(crate) mod signals;
 mod state_publications;
 pub mod storage;
 pub(crate) mod teams;
 pub mod timeline;
+pub(crate) mod upkeep;
+mod verification;
 mod wire;
 use event_stage::EventStage;
 pub use generation::{
@@ -278,6 +289,9 @@ pub struct AgentManager {
     child_read_gates: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     team_locks: storage::KeyLocks,
     decisions: decisions::Service,
+    field: field::Transfers,
+    constellation: constellation::Service,
+    verification: verification::Service,
     releases: releases::Service,
     /// Direct prompts and operator Stop share a FIFO even across loads and replacements.
     prompt_order: storage::KeyLocks,
@@ -309,6 +323,9 @@ impl AgentManager {
             child_read_gates: Mutex::new(HashMap::new()),
             team_locks: storage::KeyLocks::default(),
             decisions: decisions::Service::default(),
+            field: field::Transfers::default(),
+            constellation: constellation::Service::default(),
+            verification: verification::Service::default(),
             releases: releases::Service::default(),
             prompt_order: storage::KeyLocks::default(),
             events,

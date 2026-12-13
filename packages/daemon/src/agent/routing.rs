@@ -44,9 +44,9 @@ enum Goal {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
-    candidates: Vec<String>,
-    reserve: u8,
+pub(super) struct Policy {
+    pub(super) candidates: Vec<String>,
+    pub(super) reserve: u8,
     goal: Goal,
     roles: BTreeMap<String, Rule>,
 }
@@ -533,7 +533,11 @@ fn available(entry: &Value, family: &str, native: &str) -> bool {
                         .is_some_and(|rows| !rows.is_empty()))))
 }
 
-fn active_account<'a>(entries: &'a [Value], family: &str, native: &str) -> Option<&'a Value> {
+pub(super) fn active_account<'a>(
+    entries: &'a [Value],
+    family: &str,
+    native: &str,
+) -> Option<&'a Value> {
     let mut applicable = entries.iter().filter(|entry| {
         entry["sourceId"] == family
             && (family != "omp"
@@ -563,7 +567,7 @@ fn applies(family: &str, window: &str, metadata: &Value, model: &str) -> bool {
 
 // Use only the selected account's tightest applicable window. A different
 // account's free capacity is not evidence that a model can use that capacity.
-fn quota<'a>(entry: &'a Value, model: Option<&str>) -> Option<(u8, Option<&'a str>)> {
+pub(super) fn quota<'a>(entry: &'a Value, model: Option<&str>) -> Option<(u8, Option<&'a str>)> {
     if entry["report"]["status"] != "available" {
         return None;
     }
@@ -641,15 +645,29 @@ impl Candidate<'_> {
             .unwrap_or_default()
     }
     fn score(&self, role: Role, policy: &Policy) -> Option<f64> {
-        let (tokens, ms) = self.estimate(role);
-        if self.left.is_some_and(|n| n <= policy.reserve)
-            || policy.roles[role.id()]
+        policy.score(role, self.left, self.estimate(role))
+    }
+}
+
+impl Policy {
+    pub(super) fn pin(&self, role: Role) -> Option<&str> {
+        self.roles[role.id()].pin.as_deref()
+    }
+
+    pub(super) fn score(
+        &self,
+        role: Role,
+        left: Option<u8>,
+        (tokens, ms): (Option<u64>, Option<u64>),
+    ) -> Option<f64> {
+        if left.is_some_and(|n| n <= self.reserve)
+            || self.roles[role.id()]
                 .budget
                 .is_some_and(|limit| tokens.is_none_or(|n| n > limit))
         {
             return None;
         }
-        let speed = match policy.goal {
+        let speed = match self.goal {
             Goal::Speed => 0.85,
             Goal::Economy => 0.15,
             Goal::Balanced => match role {
@@ -661,7 +679,7 @@ impl Candidate<'_> {
         // Log scales compare ratios rather than unlike units. Unmeasured work
         // ranks after observed candidates, never as free or instantaneous.
         let weight = |n: Option<u64>| n.map_or(30., |n| (n as f64).ln_1p());
-        let pressure = self.left.map_or(2., |pct| (100. / f64::from(pct)).ln());
+        let pressure = left.map_or(2., |pct| (100. / f64::from(pct)).ln());
         Some(speed * weight(ms) + (1. - speed) * weight(tokens) + pressure)
     }
 }
@@ -735,6 +753,23 @@ fn proposal(
     Ok(hex::encode(hash.finalize()))
 }
 
+fn scope(project: &str, provider: &str, native: &str) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        project, provider, native,
+    ))?)))
+}
+
+pub(super) async fn fallback_policy(
+    home: &Path,
+    project: &str,
+    provider: &str,
+    native: &str,
+) -> Result<(String, Policy)> {
+    let key = scope(project, provider, native)?;
+    let saved = read(&home.join("agent-routing").join(format!("{key}.json"))).await?;
+    Ok((saved.revision, saved.policy))
+}
+
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -776,9 +811,7 @@ pub(super) async fn execute(
     } else {
         family
     };
-    let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
-        project, provider, native,
-    ))?));
+    let key = scope(project, provider, native)?;
     let path = app.home.join("agent-routing").join(format!("{key}.json"));
     let request = json!({"agentId":id,"analytics":true});
     let (catalog, reports, stats) = tokio::join!(

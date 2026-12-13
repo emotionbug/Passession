@@ -216,16 +216,21 @@ impl Owner {
         Ok(entries)
     }
 
-    fn visible(&self) -> Result<Vec<Entry>> {
+    fn read_scopes(&self, scopes: &[Scope]) -> Result<Vec<Entry>> {
         match fs::symlink_metadata(&self.root) {
             Ok(meta) => ensure!(meta.is_dir(), "Invalid memory directory"),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         }
-        let mut entries = self.read(Scope::Session)?;
-        entries.extend(self.read(Scope::Project)?);
-        entries.extend(self.read(Scope::Host)?);
+        let mut entries = Vec::new();
+        for scope in scopes {
+            entries.extend(self.read(*scope)?);
+        }
         Ok(entries)
+    }
+
+    fn visible(&self) -> Result<Vec<Entry>> {
+        self.read_scopes(&[Scope::Session, Scope::Project, Scope::Host])
     }
 
     async fn apply(self, request: Request) -> Result<Value> {
@@ -266,6 +271,32 @@ impl Owner {
         entries.sort_unstable_by(|a, b| b.updated.cmp(&a.updated));
         Ok(json!({"project":owner.project,"entries":entries}))
     }
+}
+
+// Knowledge never reads host-wide notes or suggestions. Its caller verifies the
+// session belongs to the selected project before requesting its private notes.
+pub(super) async fn knowledge(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    workspace: &Value,
+    project: bool,
+) -> Result<Vec<Value>> {
+    ensure!(direct_owner(context), "Only the host owner can use memory");
+    let owner = Owner::new(&manager.app()?.home, agent, workspace)?;
+    let scope = if project {
+        Scope::Project
+    } else {
+        Scope::Session
+    };
+    tokio::task::spawn_blocking(move || {
+        Ok(owner
+            .read_scopes(&[scope])?
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?)
+    })
+    .await?
 }
 
 fn change(entries: &mut Vec<Entry>, session: &str, request: Request) -> Result<()> {

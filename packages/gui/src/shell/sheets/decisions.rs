@@ -1,4 +1,4 @@
-//! Session-scoped comparisons, independent review and supervised Goal Mode.
+//! Session-scoped comparisons, read-only debates, independent review and Goal Mode.
 
 use makepad_widgets::*;
 use paseo_gui_core::CoreError;
@@ -10,7 +10,7 @@ use super::{ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_o
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::shell::{PaseoShell, response_message, ui::Ui};
 
-const MODES: [&str; 4] = ["compare", "build", "review", "goal"];
+const MODES: [&str; 5] = ["compare", "debate", "build", "review", "goal"];
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut ops = SheetOps::new(ui);
@@ -25,6 +25,8 @@ struct Decisions {
     target: PanelTarget,
     data: Value,
     mode: Option<&'static str>,
+    studio: bool,
+    expanded: Option<usize>,
     prompt: Field,
     criteria: Field,
     cost_limit: Field,
@@ -46,6 +48,53 @@ struct Decisions {
 
 fn label(key: &str) -> String {
     tr(&format!("decisions.{key}"))
+}
+
+fn stage_label(step: &Value) -> String {
+    label(match j::text(step, "code") {
+        "A1" => "debateA1",
+        "B1" => "debateB1",
+        "A2" => "debateA2",
+        "B2" => "debateB2",
+        _ => "debateS",
+    })
+}
+
+fn debate_preview(settings: &Value, retry: bool) -> String {
+    let mut message = label(if retry {
+        "debateRetry"
+    } else {
+        "debateConfirm"
+    });
+    for (index, model) in j::array(settings, "models").iter().enumerate() {
+        message.push_str(&format!(
+            "\n{} · {} · {}",
+            label(if index == 0 { "debateA" } else { "debateB" }),
+            j::text(model, "provider"),
+            j::text(model, "model")
+        ));
+    }
+    if retry {
+        let debate = &settings["debate"];
+        let next = debate["completed"].as_u64().unwrap_or_default() as usize;
+        if let Some(step) = j::array(debate, "steps").get(next) {
+            message.push_str(&format!(
+                "\n{}",
+                tr_args("decisions.debateResume", &[("stage", &stage_label(step))])
+            ));
+        }
+        if let Some(usd) = settings["estimatedCostUsd"].as_f64() {
+            message.push_str(&format!(
+                "\n{}",
+                tr_args("decisions.costEstimate", &[("usd", &format!("{usd:.6}"))])
+            ));
+        }
+    }
+    message.push_str("\n\n");
+    message.push_str(&limit_label(&settings["costLimitUsd"]));
+    message.push('\n');
+    message.push_str(&label("costInfo"));
+    message
 }
 
 fn model_label(choice: &Destination) -> String {
@@ -97,6 +146,8 @@ impl Decisions {
             target,
             data: Value::Null,
             mode: None,
+            studio: false,
+            expanded: None,
             prompt: Field::new("", "").multiline(),
             criteria: Field::new("", &label("example")).multiline(),
             cost_limit: Field::new("", ""),
@@ -117,8 +168,16 @@ impl Decisions {
         }
     }
 
+    fn mode_available(&self, mode: &str) -> bool {
+        match mode {
+            "review" => self.data["sourceTurn"].is_string(),
+            "debate" => self.studio && self.data["debateProviders"].is_array(),
+            _ => true,
+        }
+    }
+
     fn count(&self) -> usize {
-        if matches!(self.mode, Some("compare" | "build")) {
+        if matches!(self.mode, Some("compare" | "build" | "debate")) {
             2
         } else {
             1
@@ -189,8 +248,32 @@ impl Decisions {
         );
     }
 
+    fn catalog(&mut self, payload: &Value) {
+        self.choices = destinations(payload);
+        let debate = self.mode == Some("debate");
+        let providers = j::array(
+            &self.data,
+            if debate {
+                "debateProviders"
+            } else {
+                "providers"
+            },
+        );
+        let rank =
+            |choice: &Destination| providers.iter().position(|p| p == choice.provider.as_str());
+        self.choices.retain(|choice| rank(choice).is_some());
+        if debate {
+            // Include custom OMP providers alongside the built-in one.
+            self.choices.sort_by_key(rank);
+        }
+        self.suggest();
+    }
+
     fn plan(&self) -> Result<Value, String> {
         let mode = self.mode.ok_or_else(|| tr("work.unavailable"))?;
+        if !self.mode_available(mode) {
+            return Err(tr("desk.update"));
+        }
         let prompt = self.prompt.text();
         if prompt.trim().is_empty() || prompt.len() > 8192 {
             return Err(label("promptError"));
@@ -242,6 +325,15 @@ impl Decisions {
 
     fn request(&mut self, ops: &mut SheetOps, input: Value, background: bool) {
         if self.pending {
+            return;
+        }
+        let debate = input["plan"]["mode"] == "debate"
+            || (input["action"] == "retry" && self.data["run"]["mode"] == "debate");
+        if debate
+            && !inbox::session_owner(&ops.state, &self.target)
+                .is_some_and(|(host, _)| host.supports("agentStudio"))
+        {
+            self.error = Some(tr("desk.update"));
             return;
         }
         self.generation += 1;
@@ -311,6 +403,8 @@ impl Decisions {
         } else {
             for i in 0..self.count() {
                 let title = match (mode, i) {
+                    ("debate", 0) => label("debateA"),
+                    ("debate", _) => label("debateB"),
                     ("build", 0) => tr("reviewCenter.author"),
                     ("build", 1) | ("review", _) => tr("reviewCenter.reviewer"),
                     _ => format!("{} {}", label("model"), i + 1),
@@ -350,35 +444,70 @@ impl Decisions {
         } else {
             b.note(&tr("desk.update"), true);
         }
-        b.note(&label("scope"), false);
+        b.note(
+            &label(if mode == "debate" {
+                "debateScope"
+            } else {
+                "scope"
+            }),
+            false,
+        );
         if !self.pending && !self.catalog_pending && !self.choices.is_empty() {
-            b.action("start", "play", &label("start"));
+            if mode == "debate" && self.model(1).is_none() {
+                b.note(&label("debatePair"), true);
+            } else {
+                b.action("start", "play", &label("start"));
+            }
         }
     }
 
     fn attempt(&self, b: &mut Body<'_, '_, '_, '_>, attempt: &Value, index: usize) {
         let run = &self.data["run"];
         let slot = attempt["slot"].as_u64().unwrap_or_default() as usize;
-        let model = &run["models"][slot];
+        let debate = run["mode"] == "debate";
+        let step = &run["debate"]["steps"][slot];
+        let participant = step["participant"].as_u64().map_or(slot, |i| i as usize);
+        let model = &run["models"][participant];
         let id = j::text(attempt, "agentId");
         let title = format!(
             "{} · {}",
             j::text(model, "provider"),
             j::text(model, "model")
         );
-        let title = if run["mode"] == "goal" {
+        let title = if debate {
+            format!("{} · {title}", stage_label(step))
+        } else if run["mode"] == "goal" {
             format!("{} · {title}", index + 1)
         } else {
             title
         };
         b.note(&title, false);
-        b.action(&format!("open:{id}"), "message-square", &label("open"));
+        if debate {
+            if let Some(usd) = attempt["costUsd"].as_f64() {
+                b.note(
+                    &tr_args("decisions.debateCost", &[("usd", &format!("{usd:.6}"))]),
+                    false,
+                );
+            }
+            b.action(
+                &format!("open:{id}"),
+                "message-square",
+                &format!("{} · {}", label("open"), stage_label(step)),
+            );
+        } else {
+            b.action(&format!("open:{id}"), "message-square", &label("open"));
+        }
         let outcome = &attempt["outcome"];
         if outcome.is_null() {
-            if attempt["failed"] == true || run["phase"] != "running" {
+            if attempt["rejected"] == true {
+                b.note(&label("debateRejected"), true);
+            } else if attempt["failed"] == true || run["phase"] != "running" {
                 b.note(&label("unfinished"), true);
             } else {
-                b.note(&label("approvals"), false);
+                b.note(
+                    &label(if debate { "debateWaiting" } else { "approvals" }),
+                    false,
+                );
             }
             return;
         }
@@ -400,6 +529,28 @@ impl Decisions {
                 &format!("{result} · {}", criterion.as_str().unwrap_or_default()),
                 passed != true,
             );
+        }
+        if debate {
+            if step["code"] == "S" {
+                return;
+            }
+            let expanded = self.expanded == Some(index);
+            b.action(
+                &format!("argument:{index}"),
+                if expanded {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                },
+                &format!(
+                    "{} · {}",
+                    label(if expanded { "debateHide" } else { "debateShow" }),
+                    stage_label(step)
+                ),
+            );
+            if !expanded {
+                return;
+            }
         }
         b.note(j::text(outcome, "answer"), false);
     }
@@ -436,6 +587,22 @@ impl Decisions {
                     }
                 }
             }
+            if run["mode"] == "debate" {
+                let debate = &run["debate"];
+                let steps = j::array(debate, "steps");
+                let done = debate["completed"].as_u64().unwrap_or_default() as usize;
+                let mut status = tr_args(
+                    "decisions.debateProgress",
+                    &[
+                        ("done", &done.to_string()),
+                        ("total", &steps.len().to_string()),
+                    ],
+                );
+                if let Some(step) = steps.get(done) {
+                    status.push_str(&format!(" · {}", stage_label(step)));
+                }
+                b.note(&status, false);
+            }
             if run["mode"] == "goal" {
                 b.note(
                     &format!(
@@ -459,14 +626,15 @@ impl Decisions {
             if matches!(phase, "paused" | "running") && self.data["stopping"] != true {
                 b.action("cancel", "square", &label("cancel"));
             }
-            if run["canRetry"] == true {
+            if run["canRetry"] == true && (run["mode"] != "debate" || self.mode_available("debate"))
+            {
                 b.action("retry", "refresh-cw", &label("retry"))
             }
             b.action("get", "refresh-cw", &tr("reviewCenter.refresh"));
             if !self.data.is_null() && !matches!(phase, "paused" | "running") {
                 b.divider();
                 for mode in MODES {
-                    if mode == "review" && !self.data["sourceTurn"].is_string() {
+                    if !self.mode_available(mode) {
                         continue;
                     }
                     b.action(mode, "bot", &label(mode));
@@ -478,6 +646,21 @@ impl Decisions {
         }
         b.divider();
         b.note(j::text(run, "prompt"), false);
+        if run["mode"] == "debate" {
+            let summary = &run["debate"]["summary"];
+            if !summary.is_null() {
+                for (key, field) in [
+                    ("debateAnswer", "answer"),
+                    ("debateEvidence", "evidence"),
+                    ("debateDisagreements", "disagreements"),
+                ] {
+                    b.divider();
+                    b.note(&label(key), false);
+                    b.note(j::text(summary, field), false);
+                }
+            }
+            b.note(&label("debateSources"), false);
+        }
         let review = &run["review"];
         if !review.is_null() {
             b.note(
@@ -577,6 +760,9 @@ impl Sheet for Decisions {
         match id {
             "sheet:back" => {
                 if self.selecting.take().is_none() {
+                    if self.mode == Some("debate") {
+                        self.choices.clear();
+                    }
                     self.mode = None;
                     self.error = None;
                     self.request(ops, json!({"action":"get"}), false);
@@ -608,19 +794,21 @@ impl Sheet for Decisions {
                 }
                 self.stop_poll(cx);
                 self.generation += 1;
-                let mut message = label(if id == "cancel" {
-                    "stopInfo"
-                } else if id == "retry" {
-                    "retryInfo"
+                let settings = if id == "start" {
+                    &input["plan"]
                 } else {
-                    "confirm"
-                });
-                if id != "cancel" {
-                    let settings = if id == "start" {
-                        &input["plan"]
+                    &self.data["run"]
+                };
+                let message = if id == "cancel" {
+                    label("stopInfo")
+                } else if settings["mode"] == "debate" {
+                    debate_preview(settings, id == "retry")
+                } else {
+                    let mut message = label(if id == "retry" {
+                        "retryInfo"
                     } else {
-                        &self.data["run"]
-                    };
+                        "confirm"
+                    });
                     message.push_str("\n\n");
                     message.push_str(&limit_label(&settings["costLimitUsd"]));
                     for model in j::array(settings, "models") {
@@ -630,7 +818,8 @@ impl Sheet for Decisions {
                             j::text(model, "model")
                         ));
                     }
-                }
+                    message
+                };
                 self.confirmation = Some(input);
                 return SheetFlow::Push(Box::new(ConfirmSheet::new(
                     ops,
@@ -643,6 +832,14 @@ impl Sheet for Decisions {
                     id == "cancel",
                     &self.generation.to_string(),
                 )));
+            }
+            _ if id.starts_with("argument:") => {
+                if let Ok(index) = id["argument:".len()..].parse::<usize>()
+                    && self.data["run"]["mode"] == "debate"
+                    && self.data["run"]["attempts"][index]["outcome"].is_object()
+                {
+                    self.expanded = (self.expanded != Some(index)).then_some(index);
+                }
             }
             _ if id.starts_with("open:") => {
                 let agent_id = &id[5..];
@@ -667,7 +864,13 @@ impl Sheet for Decisions {
                 ops.toast(tr("work.unavailable"), true);
             }
             _ => {
-                if let Some(mode) = MODES.into_iter().find(|&m| m == id) {
+                if let Some(mode) = MODES
+                    .into_iter()
+                    .find(|&m| m == id && self.mode_available(m))
+                {
+                    if mode == "debate" {
+                        self.choices.clear();
+                    }
                     self.mode = Some(mode);
                     self.automatic = false;
                     self.error = None;
@@ -755,13 +958,7 @@ impl Sheet for Decisions {
             if let Some(error) = response_message(result) {
                 self.error = Some(error)
             } else if let Ok(payload) = result {
-                self.choices = destinations(payload);
-                self.choices.retain(|choice| {
-                    j::array(&self.data, "providers")
-                        .iter()
-                        .any(|p| p == choice.provider.as_str())
-                });
-                self.suggest();
+                self.catalog(payload);
             }
             return SheetFlow::Stay;
         }
@@ -774,9 +971,17 @@ impl Sheet for Decisions {
         self.pending = false;
         match desk::result(ops, &self.target, result) {
             Ok(data) => {
+                self.studio = inbox::session_owner(&ops.state, &self.target)
+                    .is_some_and(|(host, _)| host.supports("agentStudio"));
+                if data["run"]["id"] != self.data["run"]["id"] {
+                    self.expanded = None;
+                }
                 self.data = data.clone();
                 self.error = None;
                 if action == "start" {
+                    if self.mode == Some("debate") {
+                        self.choices.clear();
+                    }
                     self.mode = None;
                     self.prompt.set_text(cx, "");
                     self.criteria.set_text(cx, "");
@@ -786,7 +991,15 @@ impl Sheet for Decisions {
                     self.poll = Some(cx.start_timeout(2.0))
                 }
             }
-            Err(message) => self.error = Some(message),
+            Err(message) => {
+                self.error = Some(match message.as_str() {
+                    "Remove sensitive or hidden text from the debate question" => {
+                        label("debateSensitive")
+                    }
+                    "Invalid debate participant" => label("debatePair"),
+                    _ => message,
+                })
+            }
         }
         SheetFlow::Stay
     }
@@ -835,6 +1048,30 @@ mod tests {
         sheet.suggest();
         sheet.select_model(0, 2);
         assert_eq!(sheet.plan().unwrap()["models"][0]["model"], "two/reviewer");
+    }
+
+    #[test]
+    fn debate_requires_studio_and_uses_only_distinct_restricted_models() {
+        let mut sheet = build();
+        sheet.mode = Some("debate");
+        sheet.data =
+            json!({"debateProviders":["custom-omp", "codex", "claude"], "supportsCostLimit":true});
+        assert!(sheet.plan().is_err());
+        sheet.studio = true;
+        sheet.catalog(&json!({"entries":[
+            {"provider":"omp", "status":"ready", "models":[{"id":"unsafe"}]},
+            {"provider":"codex", "status":"ready", "models":[{"id":"REASONER"}, {"id":"alternative"}]},
+            {"provider":"custom-omp", "status":"ready", "models":[{"id":"one/reasoner"}]}
+        ]}));
+        sheet.cost_limit = Field::new("1.25", "");
+        let plan = sheet.plan().unwrap();
+        assert_eq!(plan["mode"], "debate");
+        assert_eq!(plan["models"][0]["model"], "one/reasoner");
+        assert_eq!(plan["models"][1]["model"], "alternative");
+        assert_eq!(plan["costLimitUsd"], 1.25);
+        assert!(!sheet.choices.iter().any(|m| m.model == "unsafe"));
+        sheet.select_model(0, sheet.selected[1].unwrap());
+        assert!(sheet.plan().is_err());
     }
 
     #[test]

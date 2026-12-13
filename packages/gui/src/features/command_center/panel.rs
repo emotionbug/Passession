@@ -866,7 +866,34 @@ impl CommandCenterPanel {
                         vec![area.into(), tools.clone(), "tools".into(), "도구".into()];
                     let aliases: &[&str] = match area {
                         "overview" => &["dashboard", "대시보드"],
-                        "missions" => &["mission", "board", "작업 보드", "미션"],
+                        "missions" => &["mission", "board", "plan", "계획", "작업 보드", "미션"],
+                        "rules" => &["config.yml", "omp", "policy", "설정", "규칙", "추천"],
+                        "models" => &["usage", "fallback", "quota", "비용", "대체 모델"],
+                        "checks" => &["test", "rerun", "테스트", "재실행"],
+                        "verification" => {
+                            &["ci", "matrix", "verify", "최종 검증", "자동 수정", "분산"]
+                        }
+                        "changes" => &["hunk", "revert", "partial commit", "되돌리기", "부분 커밋"],
+                        "impact" => &["diagnosis", "review", "오류", "영향 분석"],
+                        "constellation" => &[
+                            "side question",
+                            "agent graph",
+                            "context",
+                            "독립 질문",
+                            "관계도",
+                        ],
+                        "knowledge" => &["search", "semantic", "지식", "의미 검색"],
+                        "field" => &[
+                            "mobile",
+                            "preview",
+                            "continuity",
+                            "지휘",
+                            "기기 간",
+                            "미리보기",
+                        ],
+                        "devices" => &["android", "ios", "qa", "실기기"],
+                        "upkeep" => &["schedule", "maintenance", "유지보수"],
+                        "decisions" => &["debate", "토론", "비교", "goal"],
                         "review" => &["검토", "리뷰"],
                         "handoff" => &["인계"],
                         "workflows" => &["워크플로"],

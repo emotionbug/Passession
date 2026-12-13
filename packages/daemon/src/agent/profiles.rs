@@ -1,7 +1,10 @@
 //! Project-owned execution policy. Only names, never MCP configuration or credentials,
 //! are portable. Each new OMP runtime takes one snapshot for both argv and host tools.
-use super::{AgentManager, required, storage, teams};
-use crate::{providers::api::LaunchContext, transport::RequestContext};
+use super::{AgentManager, required, rules, storage, teams};
+use crate::{
+    providers::api::{LaunchContext, ProviderSpec},
+    transport::RequestContext,
+};
 use anyhow::{Context, Result, bail, ensure};
 use paseo_protocol::agent_team::Role;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -454,6 +457,9 @@ pub(super) async fn active(home: &Path, project: &str) -> Result<Option<Profile>
 pub(crate) struct Policy {
     pub profile: Profile,
     pub worker: Option<Role>,
+    #[serde(default)]
+    rules_only: bool,
+    project: Option<rules::ProjectRules>,
 }
 
 impl Policy {
@@ -467,6 +473,56 @@ impl Policy {
             .map(|value| serde_json::from_str(value))
             .transpose()
             .context("Invalid bound OMP policy")
+    }
+
+    // The session metadata and the actual command must agree on the model.
+    // Never reinterpret a persisted session using today's project defaults.
+    pub(crate) fn for_launch(
+        context: &LaunchContext,
+        spec: &ProviderSpec,
+        fresh: bool,
+    ) -> Result<Option<Self>> {
+        let Some(mut policy) = Self::get(context)? else {
+            return Ok(None);
+        };
+        if !fresh {
+            policy.project = None;
+            return Ok((!policy.rules_only).then_some(policy));
+        }
+        if let Some(rules) = &policy.project {
+            let supplied = |flag: &str| {
+                spec.command
+                    .iter()
+                    .skip(1)
+                    .any(|arg| arg.split('=').next() == Some(flag))
+            };
+            let p = &mut policy.profile;
+            if policy.worker.is_none() {
+                if p.model.is_empty() && !supplied("--model") && !supplied("-m") {
+                    p.model.clone_from(&rules.model);
+                }
+                if p.effort.is_empty() && !supplied("--thinking") {
+                    p.effort.clone_from(&rules.effort);
+                }
+            }
+            if rules.max_parallel > 0 && (p.concurrency == 0 || rules.max_parallel < p.concurrency)
+            {
+                p.concurrency = rules.max_parallel;
+            }
+            if !p.instructions.is_empty() {
+                p.instructions.push_str("\n\n");
+            }
+            p.instructions.push_str(
+                "Passession project rules (subject to assigned role and file restrictions):\n",
+            );
+            p.instructions.push_str(&rules.instructions);
+            p.instructions.push_str("\nVerify only after all code work, including delegated edits, is complete. Verification commands and repairs require separate approval in Passession. Never commit, push or publish a release on the strength of these rules. Obtain separate user approval for each in Passession.");
+        }
+        Ok(Some(policy))
+    }
+
+    pub(crate) fn project_approvals(&self) -> bool {
+        self.project.is_some()
     }
 
     pub(crate) fn orchestrator(&self) -> bool {
@@ -490,11 +546,13 @@ impl Policy {
 
 pub(super) async fn bind(context: &mut LaunchContext, project: &str) -> Result<()> {
     context.env.remove(PROFILE_CONTEXT);
-    let (profile, worker) = tokio::try_join!(
+    let (profile, worker, mut rules) = tokio::try_join!(
         active(&context.home, project),
-        Worker::load(&context.home, project, &context.agent_id)
+        Worker::load(&context.home, project, &context.agent_id),
+        rules::load(&context.home, project)
     )?;
-    if profile.is_none() && worker.is_none() {
+    let rules_only = profile.is_none() && worker.is_none();
+    if rules_only && !rules.enabled {
         return Ok(());
     }
     let mut profile = match profile {
@@ -518,9 +576,14 @@ pub(super) async fn bind(context: &mut LaunchContext, project: &str) -> Result<(
     } else {
         None
     };
+    // The verifier reads the reviewed commands separately. They do not
+    // belong in a provider's launch context or system prompt.
+    rules.final_checks.clear();
     let policy = Policy {
         profile,
         worker: role,
+        rules_only,
+        project: rules.enabled.then_some(rules),
     };
     context
         .env

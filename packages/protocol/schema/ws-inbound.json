@@ -6104,7 +6104,7 @@
                 "agentId": {"type": "string", "minLength": 1},
                 "workspaceId": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "minLength": 1},
-                "area": {"enum": ["inspector", "profiles", "missions", "memory", "routing", "releases", "attribution", "artifacts", "decisions", "signals", "library"]},
+                "area": {"enum": ["inspector", "profiles", "missions", "memory", "routing", "releases", "attribution", "artifacts", "decisions", "signals", "library", "rules", "models", "constellation", "knowledge", "upkeep", "checks", "verification", "impact", "changes", "field", "devices"]},
                 "input": {"type": "object", "properties": {"action": {"type": "string", "minLength": 1, "maxLength": 64}}, "required": ["action"]}
               },
               "required": ["type", "requestId", "agentId", "workspaceId", "cwd", "area", "input"]

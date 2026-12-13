@@ -487,6 +487,10 @@ pub enum UiEffect {
         tab_key: String,
         anchor: Rect,
     },
+    OpenTerminalDiagnosis {
+        tab_key: String,
+        excerpt: String,
+    },
     Toast {
         message: String,
         is_error: bool,

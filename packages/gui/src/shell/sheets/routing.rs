@@ -27,6 +27,7 @@ pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
     let mut sheet = Routing {
         target,
         host: host.display_label(),
+        studio: host.supports("agentStudio"),
         provider: j::text(agent, "provider").into(),
         team: Value::Null,
         data: Value::Null,
@@ -53,6 +54,7 @@ enum Page {
 struct Routing {
     target: PanelTarget,
     host: String,
+    studio: bool,
     provider: String,
     team: Value,
     data: Value,
@@ -386,6 +388,9 @@ impl Sheet for Routing {
                     info!(&tr("routing.partial"));
                 }
                 row!("metrics", &tr("routing.metrics"), "chevron-right");
+                if self.studio && !self.dirty() {
+                    row!("models", &desk::label("models"), "activity");
+                }
                 info!(&tr("routing.scope"));
                 if j::array(&self.data, "accounts").is_empty() {
                     info!(&tr("routing.noUsage"));
@@ -635,6 +640,10 @@ impl Sheet for Routing {
                 "save" => self.save(ops),
                 "metrics" => self.page = Page::Metrics(0),
                 "candidates" => self.page = Page::Candidates(0),
+                "models" if self.studio && !self.dirty() => {
+                    desk::launch(ops, self.target.clone(), "models");
+                    return SheetFlow::Close;
+                }
                 "teams" => {
                     desk::launch(ops, self.target.clone(), "teams");
                     return SheetFlow::Close;
