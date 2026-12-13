@@ -112,7 +112,10 @@ async fn execute(
         "artifacts" | "field" | "constellation" | "changes" => &["workspace.write"],
         "signals" => &["automation.manage"],
         "missions" | "decisions" | "upkeep" => &["workspace.write", "automation.manage"],
-        "verification" => &["workspace.write", "automation.manage", "daemon.manage"],
+        "verification" | "workhome" | "simulation" | "recovery" | "expansion" | "proof"
+        | "symbols" | "selection" | "regression" | "visual" => {
+            &["workspace.write", "automation.manage", "daemon.manage"]
+        }
         "checks" => &["workspace.write", "daemon.manage"],
         "models" => &["daemon.read", "workspace.write", "automation.manage"],
         "memory" | "profiles" | "releases" | "devices" | "knowledge" | "rules" => {
@@ -129,6 +132,23 @@ async fn execute(
         "inspector" => super::inspector::execute(manager, context, &agent, &workspace, input).await,
         "profiles" => super::profiles::execute(manager, context, &agent, &workspace, input).await,
         "missions" => super::missions::execute(manager, context, &agent, &workspace, input).await,
+        "expansion" => {
+            super::missions::expansion::execute(manager, context, &agent, &workspace, input).await
+        }
+        "simulation" => {
+            super::missions::simulation::execute(manager, context, &agent, &workspace, input).await
+        }
+        "recovery" => {
+            super::missions::recovery::execute(manager, context, &agent, &workspace, input).await
+        }
+        "proof" => super::proof::execute(manager, context, &agent, &workspace, input).await,
+        "symbols" => super::symbols::execute(manager, context, &agent, &workspace, input).await,
+        "selection" => super::selection::execute(manager, context, &agent, &workspace, input).await,
+        "regression" => {
+            super::regression::execute(manager, context, &agent, &workspace, input).await
+        }
+        "visual" => super::visual::execute(manager, context, &agent, &workspace, input).await,
+        "workhome" => super::workhome::execute(manager, context, &agent, &workspace, input).await,
         "memory" => super::memory::execute(manager, context, &agent, &workspace, input).await,
         "routing" => super::routing::execute(manager, context, &agent, &workspace, input).await,
         "releases" => super::releases::execute(manager, context, &agent, &workspace, input).await,

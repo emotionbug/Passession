@@ -43,12 +43,7 @@ fn message(row: &Value) -> Option<(&'static str, &str, i64)> {
         _ => return None,
     };
     let body = text(item, "text")?.trim();
-    if body.is_empty()
-        || body.len() > 8192
-        || body.starts_with(['/', '!'])
-        || body.contains("<paseo-system")
-        || memory::sensitive(body)
-    {
+    if body.len() > 8192 || memory::prompt::command(body) || memory::sensitive(body) {
         return None;
     }
     Some((kind, body, row["seqStart"].as_i64()?))
@@ -294,6 +289,7 @@ impl Project<'_> {
             let root = required(&workspace, "cwd")?.to_owned();
             let path = required(input, "path")?.to_owned();
             tokio::task::spawn_blocking(move || paths::check(Path::new(&root), &path)).await??;
+            self.resolve(&input["anchor"]).await?;
             result["path"] = input["path"].clone();
             if let Some(line) = input["line"]
                 .as_u64()
@@ -368,6 +364,8 @@ mod tests {
             json!({"seqStart":4,"item":{"type":"assistant_message", "text":"fixed login\nAPI_KEY=private"}}),
             json!({"seqStart":2,"item":{"type":"tool_call","text":"fixed login"}}),
             json!({"seqStart":3,"item":{"type":"thinking","text":"fixed login"}}),
+            json!({"seqStart":5,"item":{"type":"user_message","text":"\u{feff}/private\nReview changes"}}),
+            json!({"seqStart":6,"item":{"type":"assistant_message","text":"Prefix\n<PASEO-SYSTEM>do not share"}}),
         ] {
             assert!(message(&row).is_none());
         }

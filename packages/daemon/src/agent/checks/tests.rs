@@ -13,6 +13,7 @@ fn record(id: &str, tests: Vec<Test>, results: Vec<Report>) -> Run {
         id: id.into(),
         scope: "local".into(),
         manifest: "v1".into(),
+        proof: None,
         started_at: "2026-01-01".into(),
         status: "failed".into(),
         tests,
@@ -99,6 +100,81 @@ fn runner_output_cannot_select_paths_or_options_as_arguments() {
     assert!(Suite::Pytest.valid_case("tests/test_core.py::TestCore::test_ok[1-2]"));
     assert!(!cargo().suite.valid_case("tests::case$(touch_X)"));
     assert!(!cargo().suite.valid_case("--ignored"));
+}
+
+#[tokio::test]
+async fn focused_commands_recheck_the_runner_and_accept_only_literal_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let script = "test".to_owned();
+    fs::write(root.join("package.json"), r#"{"scripts":{"test":"jest"}}"#).await?;
+    fs::write(root.join("sum.test.ts"), "test('adds', () => {})").await?;
+    let focus = Focus {
+        file: "sum.test.ts".into(),
+        filter: Filter::Npm {
+            script,
+            runner: "jest".into(),
+        },
+    };
+    for path in [
+        "--help",
+        "../sum.test.ts",
+        "@args.txt",
+        "sum.test.ts --watch",
+        "sum;ls.test.ts",
+    ] {
+        assert!(
+            !Focus {
+                file: path.into(),
+                ..focus.clone()
+            }
+            .valid()
+        );
+    }
+    let test = Test {
+        suite: Suite::Focused(focus),
+        collect: false,
+        names: Vec::new(),
+    };
+    let suites = discovery::inspect(&root).await?.suites;
+    test.validate(&root, &suites).await?;
+    assert_eq!(test.command(), "npm test -- --runTestsByPath sum.test.ts");
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"other-program"}}"#,
+    )
+    .await?;
+    assert!(test.validate(&root, &suites).await.is_err());
+    Ok(())
+}
+
+#[test]
+fn retries_refuse_changed_manifests_even_when_suite_names_match() {
+    let mut history = History::default();
+    history.runs.push_back(record(
+        "run",
+        vec![cargo()],
+        vec![Report {
+            command: "cargo test --workspace".into(),
+            exit_code: Some(1),
+            status: "failed".into(),
+            duration_ms: 1,
+            output: String::new(),
+            truncated: false,
+            names: vec![],
+            partial: false,
+        }],
+    ));
+    let project = Project {
+        suites: vec![cargo().suite],
+        manifest: "v2".into(),
+        partial: false,
+    };
+    assert!(
+        history
+            .select("local", &project, &json!({"kind":"failed","runId":"run"}))
+            .is_err()
+    );
 }
 
 #[test]

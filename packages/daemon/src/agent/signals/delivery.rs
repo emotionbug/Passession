@@ -173,12 +173,23 @@ pub(super) async fn deliver(app: &AppState, alert: Alert) -> Result<()> {
     if rule.scope.workspace != alert.workspace
         || !rule.choices.notify.contains(&alert.kind)
         || alert.at <= rule.enabled
-        || !rule.scope.active(app, &alert.agent).await?
     {
         return Ok(());
     }
     let client = client()?;
     for (channel, approved) in rule.choices.channels {
+        // A preceding channel may have taken a full HTTP timeout.
+        if !rule.scope.active(app, &alert.agent).await? {
+            break;
+        }
+        if alert.kind.github() {
+            let Some(repo) = rule.choices.repository.as_deref() else {
+                break;
+            };
+            if super::github::origin(app, &rule.scope.cwd).await.as_deref() != Some(repo) {
+                break;
+            }
+        }
         let destinations = Destinations::read(app).await;
         let guard = runtime.gate.lock().await;
         let mut store = Store::load(app).await?;

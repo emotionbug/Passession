@@ -44,19 +44,25 @@ pub(crate) mod missions;
 mod models;
 pub mod notifications;
 pub(crate) mod profiles;
+mod proof;
 pub mod receipts;
+mod regression;
 mod releases;
 mod routing;
 mod rules;
 mod runtime;
+mod selection;
 pub(crate) mod signals;
 mod state_publications;
 pub mod storage;
+mod symbols;
 pub(crate) mod teams;
 pub mod timeline;
 pub(crate) mod upkeep;
 mod verification;
+mod visual;
 mod wire;
+mod workhome;
 use event_stage::EventStage;
 pub use generation::{
     StructuredAgentFallbackError, StructuredAgentResponseError, StructuredGenerationSchema,

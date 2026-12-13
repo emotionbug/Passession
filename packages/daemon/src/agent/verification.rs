@@ -27,6 +27,7 @@ pub(super) struct Service {
 
 struct Active {
     id: String,
+    parent: String,
     workspace: String,
     stop: CancellationToken,
     sealed: bool,
@@ -35,20 +36,49 @@ struct Active {
 }
 
 impl Service {
-    pub(super) fn prompt(&self, agent: &Value, id: &str, message: Option<&str>) {
-        let mut runs = self.active.lock().unwrap();
-        for run in runs
-            .values_mut()
-            .filter(|r| r.sealed && agent["workspaceId"] == r.workspace)
-        {
-            if run.repair.as_ref().is_some_and(|(worker, expected)| {
-                worker == id && Some(expected.as_str()) == message
-            }) {
-                run.repair = None;
-            } else {
+    pub(super) fn stop_parent(&self, id: &str) {
+        for run in self.active.lock().unwrap().values() {
+            if run.parent == id || run.repair.as_ref().is_some_and(|(worker, _)| worker == id) {
                 run.stop.cancel();
             }
         }
+    }
+
+    pub(super) fn prompt(
+        &self,
+        agent: &Value,
+        id: &str,
+        message: Option<&str>,
+        repair_run: Option<&str>,
+    ) -> Result<()> {
+        let mut runs = self.active.lock().unwrap();
+        if let Some(expected) = repair_run {
+            // Stop may have won while this prompt was waiting on the worker's
+            // admission lane or its durable receipt. Never turn a stale repair
+            // into an ordinary prompt, even after a provider reload.
+            let run = runs
+                .values_mut()
+                .find(|run| run.id == expected)
+                .context("Verification ended")?;
+            ensure!(
+                run.sealed
+                    && !run.stop.is_cancelled()
+                    && agent["workspaceId"] == run.workspace
+                    && run.repair.as_ref().is_some_and(|(worker, client)| {
+                        worker == id && Some(client.as_str()) == message
+                    }),
+                "Verification stopped or repair changed"
+            );
+            run.repair = None;
+            return Ok(());
+        }
+        for run in runs
+            .values()
+            .filter(|r| r.sealed && agent["workspaceId"] == r.workspace)
+        {
+            run.stop.cancel();
+        }
+        Ok(())
     }
 
     async fn read(&self, path: &Path, project: &str) -> Result<Value> {
@@ -108,7 +138,6 @@ impl Plan {
             "Review the final checks first"
         );
         rules::validate_checks(&self.commands)?;
-        checks::validate_commands(&self.commands)?;
         ensure!(self.repairs <= max.min(3), "Project repair limit exceeded");
         if self.repairs != 0 {
             ensure!(
@@ -310,6 +339,11 @@ pub(super) async fn execute(
     if plan.repairs > 0 {
         missions::check_omp_scope(&app.home, project, cwd, &plan.files).await?;
     }
+    desk::reauthorize(manager, context, agent, workspace).await?;
+    ensure!(
+        context.allows("automation.manage"),
+        "Session tool not permitted"
+    );
     let id = Uuid::new_v4().to_string();
     let stop = app.cancel.child_token();
     let run = json!({"id":id,"active":true,"phase":"waiting","parent":parent,"workspaceId":ws,"cwd":cwd,
@@ -325,6 +359,7 @@ pub(super) async fn execute(
         cwd: cwd.into(),
         provider: required(agent, "provider")?.into(),
         initial_turn: text(agent, "activeTurnId").map(str::to_owned),
+        initial_last: text(agent, "lastTurnId").map(str::to_owned),
         plan,
         stop: stop.clone(),
         path,
@@ -338,6 +373,7 @@ pub(super) async fn execute(
             project.into(),
             Active {
                 id,
+                parent: parent.into(),
                 workspace: ws.into(),
                 stop,
                 sealed: false,
@@ -367,6 +403,7 @@ struct Job {
     cwd: String,
     provider: String,
     initial_turn: Option<String>,
+    initial_last: Option<String>,
     plan: Plan,
     stop: CancellationToken,
     path: PathBuf,
@@ -381,6 +418,18 @@ impl Drop for Job {
         if runs.get(&self.project).is_some_and(|r| r.id == self.id) {
             runs.remove(&self.project);
         }
+    }
+}
+
+fn original_turn(agent: &Value, active: Option<&str>, last: Option<&str>) -> bool {
+    match text(agent, "activeTurnId") {
+        Some(current) => active == Some(current),
+        None => match active {
+            Some(turn) => {
+                agent["lastTurnId"] == turn && agent["lastTurnOutcome"] == "turn_completed"
+            }
+            None => text(agent, "lastTurnId") == last,
+        },
     }
 }
 
@@ -460,14 +509,14 @@ impl Job {
                 && desk::in_directory(&workspace, &self.cwd).await,
             "Session or directory changed"
         );
-        if let Some(turn) = &self.initial_turn {
-            ensure!(
-                agent["activeTurnId"] == *turn
-                    || (agent["lastTurnId"] == *turn
-                        && agent["lastTurnOutcome"] == "turn_completed"),
-                "Original edit was stopped or replaced"
-            );
-        }
+        ensure!(
+            original_turn(
+                &agent,
+                self.initial_turn.as_deref(),
+                self.initial_last.as_deref()
+            ),
+            "Original edit was stopped or replaced"
+        );
         ensure!(
             self.plan.repairs == 0 || repair_model(app, &agent) == Some(self.plan.model.as_str()),
             "Approved model changed"
@@ -490,14 +539,25 @@ impl Job {
         for cell in cells {
             let data = cell.data.lock().await;
             let a = &data.snapshot;
-            if a["workspaceId"] == self.workspace
-                && (is_busy(a)
-                    || !a["activeTurnId"].is_null()
-                    || a["liveProviderTasks"]
-                        .as_array()
-                        .is_some_and(|rows| rows.iter().any(|r| r["background"] == true))
-                    || cell.mutation.try_lock().is_err())
+            if a["workspaceId"] != self.workspace {
+                continue;
+            }
+            if is_busy(a)
+                || !a["activeTurnId"].is_null()
+                || !a["activeForegroundTurnId"].is_null()
+                || a["queuedMessages"]
+                    .as_array()
+                    .is_some_and(|q| !q.is_empty())
+                || a["liveProviderTasks"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["background"] == true))
+                || cell.mutation.try_lock().is_err()
             {
+                return Ok(false);
+            }
+            let id = required(a, "id")?.to_owned();
+            drop(data);
+            if manager.message_delivery.has_pending_delivery(&id).await {
                 return Ok(false);
             }
         }
@@ -539,8 +599,15 @@ impl Job {
             self.run["phase"] = json!("checking");
             self.save().await?;
             self.live()?;
-            let mut suite =
-                checks::run_suite(Path::new(&self.cwd), &self.plan.commands, &self.stop).await?;
+            let cwd = Path::new(&self.cwd);
+            let before = super::proof::stamp(cwd, &self.stop).await;
+            self.source().await?;
+            ensure!(self.idle().await?, "Another edit started; review again");
+            self.verify_revision().await?;
+            let mut suite = checks::run_suite(cwd, &self.plan.commands, &self.stop).await?;
+            if before.is_some() && before == super::proof::stamp(cwd, &self.stop).await {
+                suite["proof"] = json!(before);
+            }
             let ok = passed(&suite, &self.plan.commands);
             let mut evidence = String::new();
             let rows = suite["results"]
@@ -589,13 +656,18 @@ impl Job {
         let owner = self.app.clone();
         let app = &owner;
         let manager = &app.agents;
-        let catalog = app
-            .providers
-            .catalog(&self.provider, Some(Path::new(&self.cwd)), true)
-            .await
-            .map_err(|_| anyhow::anyhow!("Provider catalog unavailable"))?;
+        let catalog = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("Verification stopped"),
+            result = app.providers.catalog(&self.provider, Some(Path::new(&self.cwd)), true) =>
+                result.map_err(|_| anyhow::anyhow!("Provider catalog unavailable"))?,
+        };
         teams::select_model(&catalog, &self.plan.model, None)?;
-        let _team = manager.team_locks.lock(&self.project).await;
+        let _team = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("Verification stopped"),
+            guard = manager.team_locks.lock(&self.project) => guard,
+        };
         let policy = rules::load(&app.home, &self.project).await?;
         ensure!(
             self.plan.repairs <= policy.max_repairs,
@@ -607,6 +679,7 @@ impl Job {
         let limit = [
             profile.as_ref().map_or(0, |p| p.concurrency),
             policy.max_parallel,
+            teams::max_concurrent(&app.home, &self.project).await?,
         ]
         .into_iter()
         .filter(|n| *n > 0)
@@ -616,6 +689,7 @@ impl Job {
             manager,
             &self.project,
             &self.workspace,
+            &self.cwd,
             Role::Implement,
             &files,
             limit,
@@ -623,6 +697,14 @@ impl Job {
         .await?;
         let id = Uuid::new_v4().to_string();
         let msg = Uuid::new_v4().to_string();
+        manager
+            .verification
+            .active
+            .lock()
+            .unwrap()
+            .get_mut(&self.project)
+            .unwrap()
+            .repair = Some((id.clone(), msg.clone()));
         self.run["phase"] = json!("repairing");
         self.run["workers"]
             .as_array_mut()
@@ -665,18 +747,13 @@ impl Job {
             serde_json::to_string(files)?,
             evidence
         );
-        manager
-            .verification
-            .active
-            .lock()
-            .unwrap()
-            .get_mut(&self.project)
-            .unwrap()
-            .repair = Some((id.clone(), msg.clone()));
         let result = async {
             self.live()?;
             let sent = manager.send_immediate(&self.actor,&id,json!({"prompt":prompt,"initialPrompt":true,
-                "clientMessageId":msg,"requireIdle":true,"unarchive":false})).await?;
+                "clientMessageId":msg,"requireIdle":true,"unarchive":false,"expectedManagedParent":self.parent,
+                "verificationRun":self.id,"expectedRuntimeModel":self.plan.model,"expectedWorkerMode":s["currentModeId"],
+                "expectedPersistence":{"provider":s["provider"],"sessionId":s["persistence"]["sessionId"],
+                    "nativeHandle":s["persistence"]["nativeHandle"]}})).await?;
             drop(_team);
             let turn=required(&sent,"turnId")?;
             self.run["workers"].as_array_mut().unwrap().last_mut().unwrap()["turnId"] = json!(turn);
@@ -695,8 +772,8 @@ impl Job {
                     }
                 }
             }.await;
-            if outcome.is_err() && manager.agent_snapshot(&id).await?.is_some_and(|a|a["activeTurnId"]==turn)
-                && manager.control(&self.actor,&id,"cancel",json!({"expectedTurnId":turn})).await.is_err() {
+            if outcome.is_err()
+                && manager.stop_managed_turn(&self.actor, &id, &self.parent, &json!({"expectedTurnId":turn})).await.is_err() {
                 return Err(StopFailed.into());
             }
             outcome
@@ -787,6 +864,18 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_edit_is_not_authority_to_verify_its_successor() {
+        let mut agent = json!({"lastTurnId":"a","lastTurnOutcome":"turn_completed"});
+        assert!(original_turn(&agent, Some("a"), None));
+        assert!(original_turn(&agent, None, Some("a")));
+        assert!(!original_turn(&agent, None, None));
+        agent["activeTurnId"] = json!("b");
+        assert!(!original_turn(&agent, Some("a"), None));
+        assert!(!original_turn(&agent, None, Some("a")));
+        assert!(original_turn(&agent, Some("b"), Some("a")));
+    }
+
+    #[test]
     fn repair_exemption_is_for_one_message_not_the_worker() {
         let svc = Service::default();
         let stop = CancellationToken::new();
@@ -795,17 +884,57 @@ mod tests {
             "p".into(),
             Active {
                 id: "r".into(),
+                parent: "source".into(),
                 workspace: "here".into(),
                 stop: stop.clone(),
                 sealed: true,
                 repair: Some(("worker".into(), "message".into())),
             },
         );
-        svc.prompt(&json!({"workspaceId":"there"}), "other", None);
-        svc.prompt(&a, "worker", Some("message"));
+        svc.prompt(&json!({"workspaceId":"there"}), "other", None, None)
+            .unwrap();
+        assert!(
+            svc.prompt(&a, "worker", Some("message"), Some("old"))
+                .is_err()
+        );
+        svc.prompt(&a, "worker", Some("message"), Some("r"))
+            .unwrap();
+        assert!(
+            svc.prompt(&a, "worker", Some("message"), Some("r"))
+                .is_err()
+        );
         assert!(!stop.is_cancelled());
-        svc.prompt(&a, "worker", Some("new"));
+        svc.prompt(&a, "worker", Some("new"), None).unwrap();
         assert!(stop.is_cancelled());
+    }
+
+    #[test]
+    fn parent_stop_revokes_a_repair_still_waiting_for_admission() {
+        let svc = Service::default();
+        let stop = CancellationToken::new();
+        svc.active.lock().unwrap().insert(
+            "p".into(),
+            Active {
+                id: "r".into(),
+                parent: "parent".into(),
+                workspace: "here".into(),
+                stop: stop.clone(),
+                sealed: true,
+                repair: Some(("worker".into(), "message".into())),
+            },
+        );
+        svc.stop_parent("another");
+        assert!(!stop.is_cancelled());
+        svc.stop_parent("parent");
+        assert!(
+            svc.prompt(
+                &json!({"workspaceId":"here"}),
+                "worker",
+                Some("message"),
+                Some("r")
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

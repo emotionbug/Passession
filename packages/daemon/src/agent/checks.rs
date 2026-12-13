@@ -7,6 +7,7 @@ mod engine;
 use super::{AgentManager, required, storage};
 use crate::transport::RequestContext;
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use discovery::{Filter, Focus, Target};
 use discovery::{Project, Suite, Test};
 use engine::Report;
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,8 @@ struct Run {
     id: String,
     scope: String,
     manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<String>,
     started_at: String,
     status: String,
     tests: Vec<Test>,
@@ -215,7 +218,11 @@ impl History {
                     names: vec![],
                 }])
             }
-            "failed" => self.find(scope, required(input, "runId")?)?.retry(),
+            "failed" => {
+                let run = self.find(scope, required(input, "runId")?)?;
+                ensure!(run.manifest == project.manifest, CHANGED);
+                run.retry()
+            }
             "selected" => {
                 let selected: Vec<(usize, Option<usize>)> =
                     serde_json::from_value(input["selected"].clone())?;
@@ -332,6 +339,7 @@ async fn drive(
         .front_mut()
         .context("Missing test reservation")?;
     let deadline = Instant::now() + engine::LIMIT;
+    let before = run.proof.take();
     for test in &run.tests {
         let result = engine::run(&root, test.command(), Some(test), &cancel, deadline).await;
         let stop = matches!(result.status.as_str(), "cancelled" | "timedOut");
@@ -354,6 +362,9 @@ async fn drive(
     } else {
         "failed".into()
     };
+    if before.is_some() && before == super::proof::stamp(&root, &cancel).await {
+        run.proof = before;
+    }
     let _gate = LOCKS.lock(&reservation.0.to_string_lossy()).await;
     history.save(&reservation.0).await
 }
@@ -370,6 +381,48 @@ async fn directory(agent: &Value, workspace: &Value) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn history_path(home: &Path, project: &str) -> PathBuf {
+    home.join("checks").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(project.as_bytes()))
+    ))
+}
+
+fn directory_scope(project: &str, agent: &Value, root: &Path) -> Result<String> {
+    let canonical = root.to_str().context("Test directory must be UTF-8")?;
+    Ok(hex::encode(Sha256::digest(
+        json!([project, agent["workspaceId"], agent["cwd"], canonical]).to_string(),
+    )))
+}
+
+pub(super) async fn proof_runs(
+    home: &Path,
+    project: &str,
+    agent: &Value,
+    root: &Path,
+) -> Result<Vec<Value>> {
+    let scope = directory_scope(project, agent, root)?;
+    let history = History::load(&history_path(home, project)).await?;
+    Ok(history
+        .runs
+        .into_iter()
+        .filter(|run| run.scope == scope && !run.tests.iter().any(|test| test.collect))
+        .map(|run| {
+            let commands = run.tests.iter().map(Test::command).collect::<Vec<_>>();
+            let results = run
+                .results
+                .iter()
+                .map(|row| {
+                    json!({"command":row.command, "exitCode":row.exit_code, "status":row.status,
+                    "durationMs":row.duration_ms, "partial":row.partial})
+                })
+                .collect::<Vec<_>>();
+            json!({"id":run.id, "status":run.status, "startedAt":run.started_at,
+                "proof":run.proof, "commands":commands, "results":results})
+        })
+        .collect())
+}
+
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -377,19 +430,24 @@ pub(super) async fn execute(
     workspace: &Value,
     input: &Value,
 ) -> Result<Value> {
+    perform(manager, context, agent, workspace, input, false).await
+}
+
+pub(super) async fn perform(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    workspace: &Value,
+    input: &Value,
+    changes: bool,
+) -> Result<Value> {
     let action = required(input, "action")?;
     let app = manager.app()?;
     let project_id = required(workspace, "projectId")?;
     let workspace_id = required(agent, "workspaceId")?;
-    let path = app.home.join("checks").join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(project_id.as_bytes()))
-    ));
+    let path = history_path(&app.home, project_id);
     let root = directory(agent, workspace).await?;
-    let canonical = root.to_str().context("Test directory must be UTF-8")?;
-    let scope = hex::encode(Sha256::digest(
-        json!([project_id, workspace_id, agent["cwd"], canonical]).to_string(),
-    ));
+    let scope = directory_scope(project_id, agent, &root)?;
     let allowed = || {
         context.is_live()
             && !context.is_host_channel()
@@ -413,6 +471,25 @@ pub(super) async fn execute(
         run.cancel.cancel();
         return Ok(json!({"stopping":true}));
     }
+    let plan = if changes {
+        let project = discovery::inspect(&root).await?;
+        let python = project.suites.contains(&Suite::Pytest);
+        let scripts = project
+            .suites
+            .iter()
+            .filter_map(|suite| match suite {
+                Suite::Npm(script) => Some(script.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut plan =
+            super::selection::analyze(&root, context.cancellation(), python, scripts, MAX_SELECTED)
+                .await?;
+        plan.partial |= project.partial;
+        Some((plan, project.manifest))
+    } else {
+        None
+    };
     let _gate = LOCKS.lock(&path.to_string_lossy()).await;
     let mut history = History::load(&path).await?;
     if action == "detail" {
@@ -422,7 +499,16 @@ pub(super) async fn execute(
         return Ok(detail);
     }
     let project = discovery::inspect(&root).await?;
-    let revision = history.revision(&scope, &project);
+    let mut revision = history.revision(&scope, &project);
+    if let Some((plan, manifest)) = &plan {
+        ensure!(manifest == &project.manifest, CHANGED);
+        revision.push_str(&plan.revision);
+        if action == "scan" {
+            return Ok(
+                json!({"projectId":project_id, "revision":revision, "active":active(&path,&scope), "plan":plan}),
+            );
+        }
+    }
     if action == "list" {
         let suites = project.suites.iter().map(|suite| {
             let index = history.catalogue(&scope, &project, suite);
@@ -453,7 +539,25 @@ pub(super) async fn execute(
         path.to_string_lossy()
     ])
     .to_string();
+    let selection_stamp = plan.as_ref().map(|(plan, _)| {
+        if plan.partial {
+            None
+        } else {
+            super::proof::sampled_stamp(&root, &plan.revision)
+        }
+    });
     let tests = match action {
+        "preview" if changes => plan
+            .context(CHANGED)?
+            .0
+            .selected
+            .into_iter()
+            .map(|choice| Test {
+                suite: Suite::Focused(choice.test),
+                collect: false,
+                names: Vec::new(),
+            })
+            .collect(),
         "preview" => history.select(&scope, &project, input)?,
         "confirm" => Preview::consume(&owner, &revision, required(input, "token")?)?,
         _ => bail!("Unknown test action"),
@@ -466,6 +570,7 @@ pub(super) async fn execute(
         test.validate(&root, &project.suites).await?;
     }
     app.projects.assert_automation_allowed(workspace_id).await?;
+    super::desk::reauthorize(manager, context, agent, workspace).await?;
     if action == "preview" {
         return Ok(Preview::issue(owner, revision, tests));
     }
@@ -477,6 +582,7 @@ pub(super) async fn execute(
         id: id.clone(),
         scope: scope.clone(),
         manifest: project.manifest,
+        proof: None,
         started_at: chrono::Utc::now()
             .format("%Y-%m-%d %H:%M:%S UTC")
             .to_string(),
@@ -485,6 +591,11 @@ pub(super) async fn execute(
         results: Vec::new(),
     });
     history.save(&path).await?;
+    if let Some(stamp) = selection_stamp {
+        history.runs[0].proof = stamp;
+    } else if !history.runs[0].tests.iter().any(|test| test.collect) {
+        history.runs[0].proof = super::proof::stamp(&root, &cancel).await;
+    }
     // Persist an unrepeatable reservation before starting any process. Never
     // resume one after a restart, lost connection or stale workspace binding.
     let agent_id = required(agent, "id")?;

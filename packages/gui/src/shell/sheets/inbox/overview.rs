@@ -3,7 +3,7 @@
 use super::*;
 use crate::features::git::{pull_request as pr, wire};
 use crate::shell::response_message;
-use crate::shell::sheets::{apply_ops, desk, review_center as review};
+use crate::shell::sheets::{apply_ops, desk, review_center as review, workflows::Body};
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::shell::sheets) fn open(
@@ -33,7 +33,7 @@ fn show(
     tree: bool,
     origin: desk::Origin,
 ) {
-    let Some((host, _)) = session_owner(&ui.state, &target) else {
+    let Some((host, agent)) = session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
@@ -41,7 +41,21 @@ fn show(
         ui.toast(tr("work.unavailable"), true);
         return;
     };
-    let mut page = Overview::new(target, project, tree, origin);
+    let Some(generation) = host.0["connectionGeneration"]
+        .as_u64()
+        .filter(|_| host.0["live"] == true)
+    else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
+    let mut page = Overview::new(
+        target,
+        project,
+        tree,
+        origin,
+        generation,
+        j::text(agent, "createdAt"),
+    );
     let mut ops = SheetOps::new(ui);
     if tree {
         if host.supports("providerSubagents") {
@@ -59,7 +73,9 @@ fn show(
 pub(super) fn workspace_ids<'a>(host: hosts::Host<'a>, project: &str) -> HashSet<&'a str> {
     host.workspaces()
         .iter()
-        .filter(|w| w["projectId"] == project && w["archivedAt"].is_null())
+        .filter(|w| {
+            w["projectId"] == project && w["archivedAt"].is_null() && w["archivingAt"].is_null()
+        })
         .filter_map(|w| w["id"].as_str())
         .collect()
 }
@@ -152,7 +168,7 @@ fn lineage_rows<'a>(
 
 #[derive(Default)]
 struct Checkout {
-    branch: Option<String>,
+    branch: Option<review::Evidence>,
     diff: Option<review::Evidence>,
     ci: Option<review::Evidence>,
     observation: Option<review::Observation>,
@@ -180,8 +196,11 @@ impl Checkout {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) {
-        let error =
-            response_message(result).or_else(|| result.as_ref().ok().and_then(wire::payload_error));
+        let error = response_message(result).or_else(|| {
+            let payload = result.as_ref().ok()?;
+            wire::payload_error(payload)
+                .or_else(|| (payload["cwd"] != target.cwd).then(|| tr("work.unavailable")))
+        });
         let failed = |summary| review::Evidence {
             summary,
             problems: true,
@@ -192,7 +211,7 @@ impl Checkout {
         if let Some(message) = error {
             match tag {
                 "branch" => {
-                    self.branch = Some(message);
+                    self.branch = Some(failed(message));
                     self.loading = false;
                     return;
                 }
@@ -203,11 +222,14 @@ impl Checkout {
         } else if let Ok(payload) = result {
             match tag {
                 "branch" if payload["isGit"] == true => {
-                    self.branch = Some(format!(
-                        "{} · {}",
-                        tr("reviewCenter.branch"),
-                        j::text_or(payload, "currentBranch", "HEAD")
-                    ));
+                    self.branch = Some(review::Evidence {
+                        summary: format!(
+                            "{} · {}",
+                            tr("reviewCenter.branch"),
+                            j::text_or(payload, "currentBranch", "HEAD")
+                        ),
+                        problems: false,
+                    });
                     let id = ops.core.observe(&target.server_id,
                         json!({"type":"subscribe_checkout_diff_request","cwd":target.cwd,
                         "compare":{"mode":"uncommitted","detail":"summary","ignoreWhitespace":false}}),
@@ -229,7 +251,14 @@ impl Checkout {
                     }
                 }
                 "branch" => {
-                    self.branch = Some(tr("reviewCenter.noGit"));
+                    self.branch = Some(if payload["isGit"] == false {
+                        review::Evidence {
+                            summary: tr("reviewCenter.noGit"),
+                            problems: false,
+                        }
+                    } else {
+                        failed(tr("reviewCenter.unknown"))
+                    });
                     self.loading = false;
                     return;
                 }
@@ -258,9 +287,14 @@ impl Checkout {
     }
 }
 
-struct Row {
-    id: String,
-    name: String,
+pub(in crate::shell::sheets) struct Row {
+    pub id: String,
+    pub name: String,
+    pub bucket: StatusBucket,
+    pub failed_job: bool,
+    workspace: String,
+    cwd: String,
+    created: String,
     detail: String,
     depth: usize,
     needs_attention: bool,
@@ -281,6 +315,11 @@ impl Row {
         Self {
             id: id.to_owned(),
             name: title(agent),
+            bucket,
+            failed_job: j::int(&agent["backgroundWorkSummary"], "failed", 0) > 0,
+            workspace: j::text(agent, "workspaceId").into(),
+            cwd: j::text(agent, "cwd").into(),
+            created: j::text(agent, "createdAt").into(),
             detail,
             depth,
             needs_attention: matches!(
@@ -289,13 +328,53 @@ impl Row {
             ),
         }
     }
+
+    pub(in crate::shell::sheets) fn target(
+        &self,
+        state: &CoreState,
+        server: &str,
+        project: &str,
+    ) -> Option<PanelTarget> {
+        let target = session(state, server, &self.id)?;
+        let (host, agent) = session_owner(state, &target)?;
+        let ws = host.workspace(&target.workspace_id)?;
+        (desk::project(host, &target) == Some(project)
+            && ws["archivingAt"].is_null()
+            && target.workspace_id == self.workspace
+            && j::text(agent, "cwd") == self.cwd
+            && j::text(agent, "createdAt") == self.created
+            && (j::int(&agent["backgroundWorkSummary"], "failed", 0) > 0) == self.failed_job
+            && work_bucket(agent, jobs(agent)) == self.bucket)
+            .then_some(target)
+    }
 }
+
+fn project_agents<'a>(host: &'a hosts::Host<'a>, project: &str) -> impl Iterator<Item = &'a Value> {
+    let ids = workspace_ids(*host, project);
+    host.agents().filter(move |a| {
+        !hosts::is_archived(a)
+            && a["internal"] != true
+            && !j::text(a, "id").is_empty()
+            && ids.contains(j::text(a, "workspaceId"))
+    })
+}
+
+pub(in crate::shell::sheets) struct Dashboard {
+    pub counts: String,
+    pub usage: String,
+    pub rows: Vec<Row>,
+    pub more: bool,
+}
+
 struct Overview {
     target: PanelTarget,
     project: String,
+    generation: u64,
+    created: String,
     origin: desk::Origin,
     tree: bool,
     has_desk: bool,
+    has_home: bool,
     limit: usize,
     has_more: bool,
     header: String,
@@ -308,13 +387,23 @@ struct Overview {
 }
 
 impl Overview {
-    fn new(target: PanelTarget, project: &str, tree: bool, origin: desk::Origin) -> Self {
+    fn new(
+        target: PanelTarget,
+        project: &str,
+        tree: bool,
+        origin: desk::Origin,
+        generation: u64,
+        created: &str,
+    ) -> Self {
         Self {
+            generation,
+            created: created.into(),
             project: project.to_owned(),
             target,
             tree,
             origin,
             has_desk: false,
+            has_home: false,
             limit: PAGE,
             has_more: false,
             header: String::new(),
@@ -327,14 +416,19 @@ impl Overview {
         }
     }
 
+    fn owns(&self, state: &CoreState) -> bool {
+        session_owner(state, &self.target).is_some_and(|(host, agent)| {
+            host.0["live"] == true
+                && host.0["connectionGeneration"] == self.generation
+                && j::text(agent, "createdAt") == self.created
+                && desk::project(host, &self.target) == Some(self.project.as_str())
+                && host
+                    .workspace(&self.target.workspace_id)
+                    .is_some_and(|ws| ws["archivingAt"].is_null())
+        })
+    }
+
     fn update(&mut self, host: hosts::Host<'_>) {
-        let ids = workspace_ids(host, &self.project);
-        let agents = host.agents().filter(|a| {
-            !hosts::is_archived(a)
-                && a["internal"] != true
-                && !j::text(a, "id").is_empty()
-                && ids.contains(j::text(a, "workspaceId"))
-        });
         let name = host
             .projects()
             .iter()
@@ -348,7 +442,12 @@ impl Overview {
         let focus = self.target.id.as_deref().unwrap_or_default();
         self.rows.clear();
         if self.tree {
-            let rows = lineage_rows(agents, &self.target.server_id, focus, self.limit + 1);
+            let rows = lineage_rows(
+                project_agents(&host, &self.project),
+                &self.target.server_id,
+                focus,
+                self.limit + 1,
+            );
             self.has_more = rows.len() > self.limit;
             self.rows.extend(
                 rows.into_iter()
@@ -365,20 +464,40 @@ impl Overview {
             );
             return;
         }
+        let page = Dashboard::collect(host, &self.project, focus, self.limit, |_, _, _| true);
+        self.header
+            .push_str(&format!("\n{}\n{}", page.counts, page.usage));
+        self.has_more = page.more;
+        self.rows = page.rows;
+    }
+}
+
+impl Dashboard {
+    pub(in crate::shell::sheets) fn collect(
+        host: hosts::Host<'_>,
+        project: &str,
+        focus: &str,
+        limit: usize,
+        include: impl Fn(&Value, StatusBucket, bool) -> bool,
+    ) -> Self {
         let mut ranked = Vec::new();
         let mut running = 0;
         let mut waiting = 0;
         let mut failed = 0;
         let mut review = 0;
-        let mut background = 0;
+        let mut background = 0_usize;
         let mut tokens = 0_u64;
         let mut cost = 0.0;
         let mut reports = 0;
-        let mut costs = 0;
-        for (index, agent) in agents.enumerate() {
+        let mut has_tokens = false;
+        let mut has_cost = false;
+        for (index, agent) in project_agents(&host, project).enumerate() {
             let jobs = jobs(agent);
-            background += jobs.map_or(0, |j| j.0);
             let bucket = work_bucket(agent, jobs);
+            if !include(agent, bucket, jobs.is_some()) {
+                continue;
+            }
+            background = background.saturating_add(jobs.map_or(0, |j| j.0));
             let priority = STATUS_BUCKET_ORDER
                 .iter()
                 .position(|b| *b == bucket)
@@ -399,65 +518,111 @@ impl Overview {
             let usage = &agent["lastUsage"];
             let input = usage["inputTokens"].as_u64();
             let output = usage["outputTokens"].as_u64();
-            if input.is_some() || output.is_some() {
+            let usd = usage["totalCostUsd"].as_f64();
+            if input.is_some() || output.is_some() || usd.is_some() {
                 reports += 1;
+            }
+            if input.is_some() || output.is_some() {
+                has_tokens = true;
                 tokens = tokens
                     .saturating_add(input.unwrap_or(0))
                     .saturating_add(output.unwrap_or(0));
             }
-            if let Some(usd) = usage["totalCostUsd"].as_f64() {
+            if let Some(usd) = usd {
+                has_cost = true;
                 cost += usd;
-                costs += 1;
             }
         }
-        self.header.push_str(&format!(
-            "\n{}\n{}",
-            tr_args(
-                "desk.counts",
-                &[
-                    ("all", &ranked.len().to_string()),
-                    ("working", &running.to_string()),
-                    ("waiting", &waiting.to_string()),
-                    ("failed", &failed.to_string()),
-                    ("review", &review.to_string()),
-                    ("background", &background.to_string())
-                ]
-            ),
-            tr_args(
-                "desk.usage",
-                &[
-                    (
-                        "tokens",
-                        &if reports == 0 {
-                            "—".into()
-                        } else {
-                            tokens.to_string()
-                        }
-                    ),
-                    ("reports", &reports.to_string()),
-                    (
-                        "cost",
-                        &if costs == 0 {
-                            "—".into()
-                        } else {
-                            format!("${cost:.2}")
-                        }
-                    )
-                ]
-            )
-        ));
+        let counts = tr_args(
+            "desk.counts",
+            &[
+                ("all", &ranked.len().to_string()),
+                ("working", &running.to_string()),
+                ("waiting", &waiting.to_string()),
+                ("failed", &failed.to_string()),
+                ("review", &review.to_string()),
+                ("background", &background.to_string()),
+            ],
+        );
+        let usage = tr_args(
+            "desk.usage",
+            &[
+                (
+                    "tokens",
+                    &if has_tokens {
+                        tokens.to_string()
+                    } else {
+                        "—".into()
+                    },
+                ),
+                ("reports", &reports.to_string()),
+                (
+                    "cost",
+                    &if has_cost {
+                        format!("${cost:.2}")
+                    } else {
+                        "—".into()
+                    },
+                ),
+            ],
+        );
         // Keep the full aggregate but only sort and format the requested page.
         // The source index preserves directory order when activity times tie.
-        self.has_more = ranked.len() > self.limit;
-        if self.has_more {
-            ranked.select_nth_unstable_by_key(self.limit, |r| r.0);
-            ranked.truncate(self.limit);
+        let more = ranked.len() > limit;
+        if more {
+            ranked.select_nth_unstable_by_key(limit, |r| r.0);
+            ranked.truncate(limit);
         }
         ranked.sort_unstable_by_key(|r| r.0);
-        self.rows
-            .extend(ranked.into_iter().map(|(_, agent, bucket)| {
-                Row::new(agent, focus, bucket, 0, j::text(agent, "provider"))
-            }));
+        let rows = ranked
+            .into_iter()
+            .map(|(_, agent, bucket)| Row::new(agent, focus, bucket, 0, j::text(agent, "provider")))
+            .collect();
+        Self {
+            counts,
+            usage,
+            rows,
+            more,
+        }
+    }
+}
+
+pub(in crate::shell::sheets) fn draw_rows(body: &mut Body, rows: &[Row], more: bool) {
+    let list = desk::ListRows::new(body.ui, body.cx);
+    for row in rows {
+        let y = body.y;
+        body.y += list.height;
+        if body
+            .ui
+            .hits
+            .clip_bounds(rect(body.x, y, body.w, list.height))
+            .size
+            .y
+            <= 0.0
+        {
+            continue;
+        }
+        let indent = (row.depth.min(8) as f64 * 14.0).min(body.w * 0.3);
+        let icon = if row.needs_attention {
+            "bell"
+        } else if row.depth > 0 {
+            "git-branch"
+        } else {
+            "message-square"
+        };
+        let hit = format!("row:{}", row.id);
+        list.draw(
+            body.ui,
+            body.cx,
+            rect(body.x + indent, y, body.w - indent, list.height),
+            body.interactive.then_some(hit.as_str()),
+            Some(icon),
+            &row.name,
+            &row.detail,
+        );
+    }
+    if more {
+        body.action("more", "chevron-down", &tr("work.more"));
     }
 }
 
@@ -476,7 +641,9 @@ impl Sheet for Overview {
         self.origin != desk::Origin::Direct
     }
     fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
-        let Some(host) = live_host(state, &self.target.server_id) else {
+        let Some(host) = live_host(state, &self.target.server_id).filter(|host| {
+            host.0["live"] == true && host.0["connectionGeneration"] == self.generation
+        }) else {
             self.available = false;
             self.revision = None;
             return;
@@ -489,8 +656,9 @@ impl Sheet for Overview {
             return;
         }
         self.revision = revision;
-        self.available = desk::project(host, &self.target) == Some(self.project.as_str())
-            && session_owner(state, &self.target).is_some();
+        self.has_home =
+            !self.tree && desk::tools(state, &self.target).any(|(area, _)| area == "workhome");
+        self.available = self.owns(state);
         if self.available {
             self.update(host);
         }
@@ -509,6 +677,20 @@ impl Sheet for Overview {
             return hint(ui, cx, x, y, w, &tr("work.unavailable"), true);
         }
         let mut top = y;
+        if self.has_home {
+            top += action_label(
+                ui,
+                cx,
+                rect(x, top, w, 0.0),
+                interactive.then_some("workhome"),
+                &desk::label("workhome"),
+                Some("layout-dashboard"),
+                true,
+                None,
+            )
+            .size
+            .y;
+        }
         if !self.tree && self.has_desk {
             top += desk::pair(
                 ui,
@@ -525,7 +707,7 @@ impl Sheet for Overview {
         if !self.tree {
             top += separator(ui, cx, x, top, w);
             if let Some(branch) = &self.git.branch {
-                top += hint(ui, cx, x, top, w, branch, false);
+                top += hint(ui, cx, x, top, w, &branch.summary, branch.problems);
             }
             for row in [&self.git.ci, &self.git.diff].into_iter().flatten() {
                 let summary = row.summary.lines().next().unwrap_or_default();
@@ -562,35 +744,16 @@ impl Sheet for Overview {
             );
         }
         top += separator(ui, cx, x, top, w);
-        let list = desk::ListRows::new(ui, cx);
-        for row in &self.rows {
-            if ui.hits.clip_bounds(rect(x, top, w, list.height)).size.y <= 0.0 {
-                top += list.height;
-                continue;
-            }
-            let indent = (row.depth.min(8) as f64 * 14.0).min(w * 0.3);
-            let icon = if row.needs_attention {
-                "bell"
-            } else if self.tree && row.depth > 0 {
-                "git-branch"
-            } else {
-                "message-square"
-            };
-            let hit = format!("row:{}", row.id);
-            list.draw(
-                ui,
-                cx,
-                rect(x + indent, top, w - indent, list.height),
-                interactive.then_some(hit.as_str()),
-                Some(icon),
-                &row.name,
-                &row.detail,
-            );
-            top += list.height;
-        }
-        if self.has_more {
-            top += action(ui, cx, x, top, w, "more", "chevron-down", &tr("work.more"));
-        }
+        let mut body = Body {
+            ui,
+            cx,
+            x,
+            y: top,
+            w,
+            interactive,
+        };
+        draw_rows(&mut body, &self.rows, self.has_more);
+        top = body.y;
         if let Some(error) = &self.child_error {
             top += hint(ui, cx, x, top, w, error, true);
         }
@@ -616,20 +779,16 @@ impl Sheet for Overview {
         if id == "sheet:back" {
             return SheetFlow::Close;
         }
-        if !self.available
-            || session_owner(&ops.state, &self.target).is_none_or(|(host, _)| {
-                desk::project(host, &self.target) != Some(self.project.as_str())
-            })
-        {
+        if !self.available || !self.owns(&ops.state) {
             ops.toast(tr("work.unavailable"), true);
             return SheetFlow::Close;
         }
         if let Some(agent) = id.strip_prefix("row:") {
-            if self.rows.iter().any(|r| r.id == agent)
-                && let Some(t) = session(&ops.state, &self.target.server_id, agent)
-                && session_owner(&ops.state, &t)
-                    .and_then(|(host, _)| host.workspace(&t.workspace_id))
-                    .is_some_and(|w| w["projectId"] == self.project)
+            if let Some(t) = self
+                .rows
+                .iter()
+                .find(|row| row.id == agent)
+                .and_then(|row| row.target(&ops.state, &self.target.server_id, &self.project))
             {
                 navigate(ops, t, false);
             } else {
@@ -642,6 +801,9 @@ impl Sheet for Overview {
         } else if id == "more" {
             self.limit += PAGE;
             self.revision = None;
+        } else if id == "workhome" && self.has_home {
+            desk::launch(ops, self.target.clone(), "workhome");
+            return SheetFlow::Close;
         } else if id == "missions" {
             return self.origin.peer(ops, &self.target, "missions");
         } else if id == "refresh" && !self.git.loading {
@@ -661,14 +823,17 @@ impl Sheet for Overview {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) -> SheetFlow {
-        if session_owner(&ops.state, &self.target).is_none() {
+        if !self.owns(&ops.state) {
+            ops.toast(tr("work.unavailable"), true);
             return SheetFlow::Close;
         }
         if tag == "children" {
-            self.child_error = response_message(result);
+            self.child_error = response_message(result).or_else(|| {
+                (result.as_ref().ok()?["parentAgentId"].as_str() != self.target.id.as_deref())
+                    .then(|| tr("work.unavailable"))
+            });
             if self.child_error.is_none()
                 && let Ok(payload) = result
-                && payload["parentAgentId"].as_str() == self.target.id.as_deref()
             {
                 self.children = provider_children(&self.target, payload);
             }
@@ -732,7 +897,7 @@ mod tests {
         let record = json!({"serverId":"host", "directoryKey":1, "status":"connected"});
         let host = hosts::Host(&record, Some(&directory));
         let target = PanelTarget::agent("host", "ws", "/repo", &(COUNT - 1).to_string(), "");
-        let mut page = Overview::new(target, "p", false, desk::Origin::Direct);
+        let mut page = Overview::new(target, "p", false, desk::Origin::Direct, 1, "");
         page.update(host);
         assert!(page.has_more);
         assert_eq!(page.rows.len(), PAGE);

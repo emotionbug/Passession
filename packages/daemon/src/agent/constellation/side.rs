@@ -43,12 +43,8 @@ struct Preview {
 fn scope(context: &RequestContext, agent: &Value, workspace: &Value) -> Result<String> {
     Ok(hash(json!([
         required(context.principal(), "id")?,
-        agent["id"],
-        agent["createdAt"],
-        agent["workspaceId"],
         workspace["projectId"],
-        agent["cwd"],
-        agent["provider"]
+        super::identity(agent)
     ])))
 }
 
@@ -81,6 +77,19 @@ pub(super) fn model<'a>(entry: &ProviderEntry, agent: &'a Value) -> Option<&'a s
                 && s.split_once('/')
                     .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
         })
+}
+
+fn answer_delta<'a>(event: &'a Value, turn: &str) -> Option<&'a str> {
+    let item = &event["item"];
+    if event["turnId"] != turn
+        || item["type"] != "assistant_message"
+        || item["daemonOwned"] == true
+        || item["metadata"]["synthetic"] == true
+        || !item["agentMessage"].is_null()
+    {
+        return None;
+    }
+    text(item, "text")
 }
 
 fn excerpts(page: &Value) -> Vec<Value> {
@@ -442,12 +451,8 @@ impl Question {
                     Some("timeline") if event["item"]["type"] == "tool_call" => {
                         bail!("Tool use forbidden")
                     }
-                    Some("timeline")
-                        if event["item"]["type"] == "assistant_message"
-                            && event["item"]["daemonOwned"] != true
-                            && !truncated =>
-                    {
-                        if let Some(s) = text(&event["item"], "text") {
+                    Some("timeline") if !truncated => {
+                        if let Some(s) = answer_delta(&event, turn) {
                             let keep = s.floor_char_boundary(MAX_BYTES - answer.len());
                             truncated = keep < s.len();
                             answer.push_str(&s[..keep]);
@@ -477,6 +482,19 @@ impl Question {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_side_turns_own_answer_is_returned() {
+        let mut event =
+            json!({"turnId":"side","item":{"type":"assistant_message","text":"answer"}});
+        assert_eq!(answer_delta(&event, "side"), Some("answer"));
+        assert_eq!(answer_delta(&event, "another"), None);
+        event["item"]["metadata"] = json!({"synthetic":true});
+        assert_eq!(answer_delta(&event, "side"), None);
+        event["item"]["metadata"] = Value::Null;
+        event["item"]["agentMessage"] = json!({"from":"remote"});
+        assert_eq!(answer_delta(&event, "side"), None);
+    }
+
     #[test]
     fn preview_excludes_control_data_thinking_secrets_and_pre_compaction_text() {
         let rows = excerpts(&json!({"rows":[

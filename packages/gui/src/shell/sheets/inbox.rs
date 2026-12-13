@@ -535,6 +535,7 @@ pub(crate) fn tools(
         group: None,
         has_desk: false,
         has_studio: false,
+        has_control: false,
         linked: false,
     };
     if tail(&mut ops, &sheet.target, 16, "preview") {
@@ -563,6 +564,7 @@ struct SessionTools {
     group: Option<usize>,
     has_desk: bool,
     has_studio: bool,
+    has_control: bool,
     linked: bool,
 }
 
@@ -594,6 +596,9 @@ impl Sheet for SessionTools {
         self.has_desk = host.supports("agentDesk")
             && !self.target.workspace_id.is_empty()
             && !self.target.cwd.is_empty();
+        self.linked = desk::project(host, &self.target).is_some();
+        self.has_studio = self.linked && host.supports("agentStudio");
+        self.has_control = self.has_studio && host.supports("missionControl");
         let revision = directory_revision(host);
         if revision.is_some() && self.revision == revision {
             return;
@@ -619,8 +624,6 @@ impl Sheet for SessionTools {
         }
         self.context = Some(context);
         self.background = jobs.is_some();
-        self.linked = desk::project(host, &self.target).is_some();
-        self.has_studio = self.linked && host.supports("agentStudio");
     }
     fn draw(
         &mut self,
@@ -661,6 +664,18 @@ impl Sheet for SessionTools {
         top += separator(ui, cx, x, top, w);
         if self.linked {
             if self.has_desk {
+                if self.has_control {
+                    top += action(
+                        ui,
+                        cx,
+                        x,
+                        top,
+                        w,
+                        "workhome",
+                        "layout-dashboard",
+                        &desk::label("workhome"),
+                    );
+                }
                 top += desk::pair(
                     ui,
                     cx,
@@ -711,7 +726,10 @@ impl Sheet for SessionTools {
                     .entries
                     .iter()
                     .copied()
-                    .filter(|(area, _)| self.has_studio || !desk::needs_studio(area))
+                    .filter(|(area, _)| {
+                        (self.has_studio || !desk::needs_studio(area))
+                            && (self.has_control || !desk::needs_control(area))
+                    })
                     .peekable();
                 if entries.peek().is_none() {
                     continue;
@@ -973,6 +991,10 @@ mod tests {
         state.value_mut()["hosts"][1]["serverInfo"]["features"]["agentStudio"] = json!(true);
         assert!(has(&state, "new", "verification"));
         assert!(has(&state, "new", "rules"));
+        assert!(!has(&state, "new", "proof"));
+        state.value_mut()["hosts"][1]["serverInfo"]["features"]["missionControl"] = json!(true);
+        assert!(has(&state, "new", "proof"));
+        assert!(has(&state, "new", "workhome"));
         state.value_mut()["hosts"][1]["status"] = json!("disconnected");
         assert!(!has(&state, "new", "missions"));
         assert!(!has(&state, "new", "overview"));

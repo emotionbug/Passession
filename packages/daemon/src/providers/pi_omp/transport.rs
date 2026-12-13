@@ -131,7 +131,7 @@ impl std::error::Error for CommandError {}
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("OMP: {detail}. Select an available model to continue this same session.")]
 pub(crate) struct SavedModelUnavailable {
-    detail: String,
+    pub(super) detail: String,
 }
 
 #[derive(Clone)]

@@ -4,7 +4,7 @@
 
 Passession is a native environment for running and reviewing coding-agent work. The client is native Rust (Makepad) on **Linux, macOS, Windows, Android, and iOS**. The daemon and `paseo` CLI are Rust. Desktop clients can manage a local daemon; Android and iOS connect to a daemon on another machine.
 
-This checkout is version **0.13.6**. See [release requirements](docs/release.md) for native artifacts, signing and distribution.
+This checkout is version **0.13.68**. See [release requirements](docs/release.md) for native artifacts, signing and distribution.
 
 ## Work across hosts
 
@@ -40,6 +40,16 @@ Use a direct owner connection to an updated host. The tools below are hidden on 
 **Semantic search and knowledge graph** links local conversation evidence, approved notes and code. Use **Scheduled maintenance** for opt-in checks and editable repair drafts, or choose a two-model debate to compare proposals, objections and a synthesis. These do not publish changes.
 
 On mobile, open a session notification or **Mobile command center and device handoff** to review work and act on it. Share a draft and code position with another device connected to the same host; transfers expire after 15 minutes. Open a healthy registered HTTPS service in the external browser. **Physical device QA** uses the host’s Android tools or Xcode on macOS to inspect builds, confirm actions and record results and screenshots.
+
+### When requirements change
+
+Open **Work home** from a project session to pin tools, arrange sections, save session filters and jump to work that needs attention. These tools require an updated host and a direct owner connection.
+
+- On **Mission board**, choose **Revise from latest request** to ask OMP for a comparison. Inspect what stays, changes, stops or starts later. Only applying the proposal changes the board. Returning a set-aside task puts it on hold, not back in the queue. **Simulate mission** compares schedules, file conflicts and available time, token and cost estimates. It does not start workers or reserve capacity.
+- Review **File access requests** before letting an OMP worker continue with more files. Approval starts a new restricted attempt, not a permission change in the running session. Use **Partial reruns and checkpoints** to inspect affected dependents and rerun only ready work. Neither action restores files; check existing edits first.
+- **Code intelligence · LSP** uses an installed language server and a temporary copy of supported sources. Confirm only for trusted projects. Check which files and server capabilities were available. **Tests for changes** suggests tests from local dependencies. Review its omissions and exact commands; run broader tests when coverage is unclear.
+- In **Requirement evidence**, link a requirement to implementation files and passing **Test explorer** results for the current source snapshot. A passing command alone does not prove the requirement. Use **Trace a regression** to compare with a known-good revision without checking out old code. Ranked commits and changed blocks are clues, not a verdict.
+- **Visual regression** compares project PNGs or retained device captures. Original captures stay on the host; the requesting owner receives scaled previews. Check the heatmap and inspect possible clipping and overlap on the actual device.
 
 ## Native application scope
 

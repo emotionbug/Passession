@@ -21,7 +21,7 @@ fn prefix(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(limit)]
 }
 
-pub(super) fn command(text: &str) -> bool {
+pub(in crate::agent) fn command(text: &str) -> bool {
     let text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     text.is_empty() || text.starts_with(['/', '!']) || text.starts_with("<paseo-system")
 }
@@ -223,7 +223,7 @@ const ENV_KEYS: &[&str] = &[
     "CODEX_HOME",
 ];
 
-fn instruction_env(env: &Value) -> BTreeMap<String, String> {
+pub(in crate::agent) fn instruction_env(env: &Value) -> BTreeMap<String, String> {
     ENV_KEYS
         .iter()
         .filter_map(|&key| text(env, key).map(|value| (key.to_owned(), value.to_owned())))

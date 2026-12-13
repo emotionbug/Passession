@@ -67,6 +67,8 @@ enum Destination {
         host: String,
         agent: String,
         workspace: String,
+        cwd: String,
+        created_at: String,
     },
     NewSession {
         host: String,
@@ -84,10 +86,15 @@ impl Destination {
                 host,
                 agent,
                 workspace,
+                cwd,
+                created_at,
             } => {
                 let session = owner.agent(agent)?;
-                (eligible_session(session) && j::text(session, "workspaceId") == workspace.as_str())
-                    .then(|| navigation_agent_target(host, session, None))
+                (eligible_session(session)
+                    && j::text(session, "workspaceId") == workspace.as_str()
+                    && j::text(session, "cwd") == cwd.as_str()
+                    && j::text(session, "createdAt") == created_at.as_str())
+                .then(|| navigation_agent_target(host, session, None))
             }
             Self::NewSession { host } => {
                 Some(PanelTarget::new("new_tab", host, "", "").with_data(json!({
@@ -100,6 +107,7 @@ impl Destination {
 
 fn eligible_session(agent: &Value) -> bool {
     !j::text(agent, "id").is_empty()
+        && agent["internal"] != true
         && !hosts::is_archived(agent)
         && hosts::parent_agent_id(agent).is_empty()
 }
@@ -288,19 +296,24 @@ impl Sheet for ShareSheet {
             for agent in host.agents().filter(|agent| eligible_session(agent)) {
                 let agent_id = j::text(agent, "id");
                 let cwd = j::text(agent, "cwd");
+                let created = j::text(agent, "createdAt");
                 self.rows.push(Row {
                     // Use a length-delimited host/session pair, not the visual position;
                     // refreshes may reorder rows during a gesture.
                     key: format!(
-                        "share:agent:{}:{id}:{}:{agent_id}:{}",
+                        "share:agent:{}:{id}:{}:{agent_id}:{}:{created}:{}:{cwd}:{}",
                         id.len(),
                         agent_id.len(),
+                        created.len(),
+                        cwd.len(),
                         j::text(agent, "workspaceId")
                     ),
                     destination: Destination::Conversation {
                         host: id.into(),
                         agent: agent_id.into(),
                         workspace: j::text(agent, "workspaceId").into(),
+                        cwd: cwd.into(),
+                        created_at: created.into(),
                     },
                     title: agent
                         .get("title")
@@ -645,6 +658,8 @@ mod tests {
             host: "b".into(),
             agent: "same-id".into(),
             workspace: "b-workspace".into(),
+            cwd: "/same-path".into(),
+            created_at: String::new(),
         };
         let target = selected.target(&state).unwrap();
         assert_eq!(target.server_id, "b");
@@ -653,8 +668,23 @@ mod tests {
             host: "b".into(),
             agent: "same-id".into(),
             workspace: "another-workspace".into(),
+            cwd: "/same-path".into(),
+            created_at: String::new(),
         };
         assert!(moved.target(&state).is_none());
+        let mut stale = selected.clone();
+        if let Destination::Conversation { cwd, .. } = &mut stale {
+            cwd.push_str("/sub");
+        }
+        assert!(stale.target(&state).is_none());
+        if let Destination::Conversation {
+            cwd, created_at, ..
+        } = &mut stale
+        {
+            *cwd = "/same-path".into();
+            *created_at = "2026-01-02T00:00:00Z".into();
+        }
+        assert!(stale.target(&state).is_none());
         Arc::make_mut(&mut state.directories).remove(&2);
         assert!(selected.target(&state).is_none());
     }
@@ -673,6 +703,7 @@ mod tests {
     #[test]
     fn image_share_excludes_archived_and_child_sessions() {
         assert!(eligible_session(&json!({"id": "independent"})));
+        assert!(!eligible_session(&json!({"id":"private", "internal":true})));
         assert!(!eligible_session(
             &json!({"id": "archived", "archivedAt": "2026-01-01"})
         ));

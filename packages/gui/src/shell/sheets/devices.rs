@@ -79,8 +79,14 @@ pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
         ui.toast(tr("work.unavailable"), true);
         return;
     };
+    let Some(project) = desk::project(host, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut sheet = Devices {
+        project: project.to_owned(),
         host: host.display_label(),
+        visual: host.supports("missionControl"),
         target,
         page: Page::List,
         data: Value::Null,
@@ -115,6 +121,8 @@ enum Page {
 struct Devices {
     target: PanelTarget,
     host: String,
+    project: String,
+    visual: bool,
     data: Value,
     device: Value,
     build: Value,
@@ -132,12 +140,10 @@ struct Devices {
 
 impl Devices {
     fn owns(&self, ops: &SheetOps, project: &Value) -> bool {
-        inbox::session_owner(&ops.state, &self.target).is_some_and(|(host, _)| {
-            project.is_string()
-                && host
-                    .workspace(&self.target.workspace_id)
-                    .is_none_or(|workspace| workspace["projectId"] == *project)
-        })
+        project.as_str() == Some(self.project.as_str())
+            && inbox::session_owner(&ops.state, &self.target).is_some_and(|(host, _)| {
+                desk::project(host, &self.target) == Some(self.project.as_str())
+            })
     }
     fn send(&mut self, ops: &mut SheetOps, action: &str, mut input: Value) {
         if action != "list" && !self.owns(ops, &self.data["projectId"]) {
@@ -147,7 +153,7 @@ impl Devices {
         self.operation = Uuid::new_v4().to_string();
         input["operation"] = json!(self.operation);
         input["action"] = json!(action);
-        input["projectId"] = self.data["projectId"].clone();
+        input["projectId"] = json!(self.project);
         input["revision"] = self.data["revision"].clone();
         if !matches!(action, "list" | "confirm") {
             input["device"] = self.device.clone();
@@ -263,6 +269,9 @@ impl Devices {
         body.divider();
         body.action("list", "refresh-cw", &label("refresh"));
         body.action("history", "history", &label("history"));
+        if self.visual {
+            body.action("visual", "image", &tr("desk.visual"));
+        }
         body.action("artifacts", "book-open", &tr("desk.artifacts"));
         body.action("verification", "check", &tr("desk.verification"));
     }
@@ -380,6 +389,9 @@ impl Devices {
             body.note(&image_label(&entry["image"]), false);
             body.note(&text(&entry["image"], "path"), false);
             body.action("copyPath", "copy", &label("copyPath"));
+            if self.visual {
+                body.action("visual", "image", &tr("desk.visual"));
+            }
         }
     }
 }
@@ -519,6 +531,10 @@ impl Sheet for Devices {
                     cx.copy_to_clipboard(value);
                     ops.toast(label("copied"), false);
                 }
+            }
+            "visual" if self.visual && self.owns(ops, &self.data["projectId"]) => {
+                desk::launch(ops, self.target.clone(), "visual");
+                return SheetFlow::Close;
             }
             "artifacts" | "verification" => {
                 desk::launch(

@@ -38,7 +38,7 @@ fn unsafe_char(c: char) -> bool {
     (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}'|'\u{feff}')
 }
-fn validate_path(path: &str) -> Result<()> {
+pub(super) fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty()
             && path.len() <= 320
@@ -85,7 +85,7 @@ fn validate_path(path: &str) -> Result<()> {
     }
     Ok(())
 }
-fn safe_text(value: &str) -> Result<()> {
+pub(super) fn safe_text(value: &str) -> Result<()> {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r#"(?i)-----BEGIN .*PRIVATE KEY|\b(?:bearer|basic)\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{8,}|://[^/\s]+:[^/\s]+@|"#,
@@ -415,6 +415,144 @@ impl Store {
         self.sets.push(set);
         Ok(id)
     }
+}
+
+pub(super) fn proof_text(cwd: &Path, path: &str) -> Result<Option<String>> {
+    Ok(files::read(cwd, path)?.map(|image| image.text))
+}
+
+#[derive(Serialize)]
+pub(super) struct CapturedBlock {
+    pub id: String,
+    kind: Kind,
+    pub agent: String,
+    pub path: String,
+    pub number: usize,
+    pub line: usize,
+    pub start: i64,
+    pub conflict: bool,
+    pub sha: Option<String>,
+    #[serde(skip)]
+    pub digest: [u8; 32],
+}
+
+// Compare only the removed/added lines. Git's display diff and captures do
+// not necessarily have the same line offsets, context, or final LF marker.
+pub(super) async fn trace_blocks(
+    home: &Path,
+    project: &str,
+    cwd: PathBuf,
+    paths: BTreeSet<String>,
+    cancel: CancellationToken,
+) -> Result<(Vec<CapturedBlock>, bool)> {
+    let store = Store::load(&store_path(home, project)).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut rows = Vec::new();
+        let mut examined = 0;
+        for set in store
+            .sets
+            .iter()
+            .rev()
+            .filter(|s| s.cwd == cwd && s.end.is_some())
+        {
+            for file in &set.files {
+                ensure!(!cancel.is_cancelled(), "Request cancelled");
+                if !paths.contains(&file.path) || file.applied.is_empty() {
+                    continue;
+                }
+                examined += 1;
+                if examined > 64 {
+                    return Ok((rows, true));
+                }
+                let old = blocks::lines(&file.before);
+                let new = blocks::lines(&file.after);
+                for (i, hunk) in blocks::diff(&file.before, &file.after)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !file.applied.contains(&i) {
+                        continue;
+                    }
+                    if rows.len() == 1024 {
+                        return Ok((rows, true));
+                    }
+                    let mut digest = Sha256::new();
+                    for (prefix, lines) in [(b'-', &old[hunk.old]), (b'+', &new[hunk.new.clone()])]
+                    {
+                        for line in lines {
+                            digest.update([prefix]);
+                            digest.update(line.strip_suffix('\n').unwrap_or(line));
+                            digest.update(b"\n");
+                        }
+                    }
+                    let sha = set
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|event| {
+                            event.action == "commit"
+                                && event.path == file.path
+                                && event.blocks.contains(&i)
+                        })
+                        .and_then(|event| event.sha.clone());
+                    rows.push(CapturedBlock {
+                        id: set.id.clone(),
+                        kind: set.kind,
+                        agent: set.agent.clone(),
+                        path: file.path.clone(),
+                        number: i + 1,
+                        line: hunk.new.start + 1,
+                        start: set.start,
+                        conflict: file.conflict,
+                        sha,
+                        digest: digest.finalize().into(),
+                    });
+                }
+            }
+        }
+        Ok((rows, false))
+    })
+    .await?
+}
+
+pub(super) fn proof_hash(cwd: &Path, path: &str) -> Result<Option<String>> {
+    Ok(files::read(cwd, path)?.map(|image| {
+        let mut hash = Sha256::new();
+        hash.update(image.mode.to_be_bytes());
+        hash.update(image.text);
+        hex::encode(hash.finalize())
+    }))
+}
+
+/// Completed mission intervals only. Callers must match the attempt ID to
+/// their own directory's cards; an interval is not authorship evidence.
+pub(super) async fn proof_sets(home: &Path, project: &str, cwd: &Path) -> Result<Value> {
+    let store = Store::load(&store_path(home, project)).await?;
+    let sets = store
+        .sets
+        .iter()
+        .filter(|set| set.kind == Kind::Mission && set.end.is_some() && set.cwd == cwd);
+    Ok(Value::Array(
+        sets.map(|set| {
+            let mut summary = set.summary();
+            summary["files"] = Value::Array(
+                set.files
+                    .iter()
+                    .map(|file| {
+                        let mut row = file.view(true, false);
+                        if file.before != file.after
+                            && let Some(image) = &file.after
+                        {
+                            row["digest"] = json!(hex::encode(Sha256::digest(&image.text)));
+                        }
+                        row
+                    })
+                    .collect(),
+            );
+            summary
+        })
+        .collect(),
+    ))
 }
 
 async fn repo_lock(

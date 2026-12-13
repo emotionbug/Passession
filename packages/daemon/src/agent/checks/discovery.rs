@@ -13,6 +13,123 @@ pub(super) enum Suite {
     Cargo { workspace: bool },
     Pytest,
     Npm(String),
+    Focused(Focus),
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(in crate::agent) enum Target {
+    Library,
+    Binary(String),
+    Integration(String),
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(in crate::agent) enum Filter {
+    Cargo {
+        package: String,
+        target: Target,
+        module: String,
+    },
+    Pytest,
+    Npm {
+        script: String,
+        runner: String,
+    },
+}
+
+/// Commands selected by the host's static analysis, never by client arguments.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(in crate::agent) struct Focus {
+    pub file: String,
+    pub filter: Filter,
+}
+
+fn safe_file(path: &str) -> bool {
+    !path.starts_with('-')
+        && path.len() <= 384
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+impl Focus {
+    pub(in crate::agent) fn valid(&self) -> bool {
+        let ident = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        };
+        if !safe_file(&self.file) {
+            return false;
+        }
+        match &self.filter {
+            Filter::Pytest => self.file.ends_with(".py"),
+            Filter::Cargo {
+                package,
+                target,
+                module,
+            } => {
+                let valid_target = match target {
+                    Target::Library => true,
+                    Target::Binary(name) | Target::Integration(name) => ident(name),
+                };
+                self.file.ends_with(".rs")
+                    && ident(package)
+                    && valid_target
+                    && (module.is_empty() || module.split("::").all(ident))
+            }
+            Filter::Npm { script, runner } => {
+                (script == "test" || script.starts_with("test:"))
+                    && script.len() <= 80
+                    && script
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":._-".contains(&b))
+                    && matches!(
+                        runner.as_str(),
+                        "jest" | "vitest" | "vitest run" | "node --test" | "mocha"
+                    )
+            }
+        }
+    }
+
+    pub(in crate::agent) fn command(&self) -> String {
+        match &self.filter {
+            Filter::Pytest => format!("{} -q {}", Suite::Pytest.command(), self.file),
+            Filter::Cargo {
+                package,
+                target,
+                module,
+            } => {
+                let target = match target {
+                    Target::Library => "--lib".into(),
+                    Target::Binary(name) => format!("--bin {name}"),
+                    Target::Integration(name) => format!("--test {name}"),
+                };
+                let mut command = format!("cargo test -p {package} {target}");
+                if !module.is_empty() {
+                    command.push_str(&format!(" {module}::"));
+                }
+                command
+            }
+            Filter::Npm { script, runner } => {
+                let flags = match runner.as_str() {
+                    "jest" => " --runTestsByPath",
+                    "vitest" => " run",
+                    _ => "",
+                };
+                format!(
+                    "{} --{flags} {}",
+                    Suite::Npm(script.clone()).command(),
+                    self.file
+                )
+            }
+        }
+    }
 }
 
 impl Suite {
@@ -28,11 +145,12 @@ impl Suite {
             .into(),
             Self::Npm(script) if script == "test" => "npm test".into(),
             Self::Npm(script) => format!("npm run {script}"),
+            Self::Focused(test) => test.command(),
         }
     }
 
     pub(super) fn supports_cases(&self) -> bool {
-        !matches!(self, Self::Npm(_))
+        !matches!(self, Self::Npm(_) | Self::Focused(_))
     }
 
     pub(super) fn valid_case(&self, name: &str) -> bool {
@@ -47,20 +165,14 @@ impl Suite {
                 let Some((path, item)) = name.split_once("::") else {
                     return false;
                 };
-                !path.starts_with('-')
+                safe_file(path)
                     && path.ends_with(".py")
-                    && path.split('/').all(|part| {
-                        !matches!(part, "" | "." | "..")
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    })
                     && !item.is_empty()
                     && item
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-:[]".contains(&b))
             }
-            Self::Npm(_) => false,
+            Self::Npm(_) | Self::Focused(_) => false,
         }
     }
 }
@@ -90,6 +202,27 @@ impl Test {
     }
 
     pub(super) async fn validate(&self, root: &Path, suites: &[Suite]) -> Result<()> {
+        if let Suite::Focused(focus) = &self.suite {
+            ensure!(
+                !self.collect && self.names.is_empty() && focus.valid(),
+                super::CHANGED
+            );
+            let present = match &focus.filter {
+                Filter::Cargo { .. } => suites.iter().any(|s| matches!(s, Suite::Cargo { .. })),
+                Filter::Pytest => suites.contains(&Suite::Pytest),
+                Filter::Npm { script, runner } => {
+                    let bytes = manifest(root, "package.json")
+                        .await?
+                        .context(super::CHANGED)?;
+                    let package: Value = serde_json::from_slice(&bytes)?;
+                    suites.contains(&Suite::Npm(script.clone()))
+                        && package["scripts"][script].as_str().map(str::trim)
+                            == Some(runner.as_str())
+                }
+            };
+            ensure!(present, super::CHANGED);
+            return validate_file(root, &focus.file).await;
+        }
         ensure!(
             suites.contains(&self.suite)
                 && (!self.collect || (self.names.is_empty() && self.suite.supports_cases())),
@@ -102,16 +235,20 @@ impl Test {
         for name in &self.names {
             ensure!(self.suite.valid_case(name), "Invalid test name");
             if self.suite == Suite::Pytest {
-                let file = root.join(name.split_once("::").context("Invalid test node")?.0);
-                ensure!(
-                    fs::canonicalize(&file).await?.starts_with(root)
-                        && fs::symlink_metadata(&file).await?.is_file(),
-                    "Test file changed; collect tests again"
-                );
+                validate_file(root, name.split_once("::").context("Invalid test node")?.0).await?;
             }
         }
         Ok(())
     }
+}
+
+async fn validate_file(root: &Path, name: &str) -> Result<()> {
+    let path = root.join(name);
+    ensure!(
+        fs::canonicalize(&path).await? == path && fs::symlink_metadata(&path).await?.is_file(),
+        "Test file changed; collect tests again"
+    );
+    Ok(())
 }
 
 pub(super) struct Project {

@@ -728,6 +728,32 @@ impl Overlays {
         })
     }
 
+    // A sheet's operations run first and can open a different tool at the
+    // same stack position. Navigation still belongs to the original sheet.
+    pub(super) fn apply_flow(&mut self, cx: &mut Cx, sheet: u64, flow: SheetFlow) {
+        if matches!(flow, SheetFlow::Stay) {
+            return;
+        }
+        let Some(index) = self
+            .stack
+            .iter()
+            .position(|modal| matches!(modal, Modal::Sheet { id, .. } if *id == sheet))
+        else {
+            return;
+        };
+        match flow {
+            SheetFlow::Stay => {}
+            SheetFlow::Close => self.remove(cx, index),
+            SheetFlow::Replace(next) => {
+                self.remove(cx, index);
+                self.open_sheet(next);
+            }
+            SheetFlow::Push(next) => {
+                self.open_sheet(next);
+            }
+        }
+    }
+
     fn remove_with<R>(
         &mut self,
         cx: &mut Cx,
@@ -2928,7 +2954,7 @@ pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &
             }
             Modal::Sheet { .. } => {
                 if let Some(flow) = sheet_event(shell, cx, event, scope, top) {
-                    apply_flow(shell, cx, scope, top, flow);
+                    shell.data.overlays.apply_flow(cx, owner, flow);
                 }
             }
             _ => {}
@@ -3599,7 +3625,7 @@ fn click(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, id: &str) {
             let mut ops = SheetOps::for_sheet(ui, sheet_id);
             let flow = sheet.click(cx, id, &mut ops);
             crate::shell::sheets::apply_ops(shell, cx, ui, ops, Some(sheet_id));
-            apply_flow(shell, cx, scope, top, flow);
+            shell.data.overlays.apply_flow(cx, sheet_id, flow);
         }
     }
     shell.invalidate_region(cx, crate::shell::ShellRegion::Overlays);
@@ -3637,34 +3663,6 @@ fn sheet_event(
     } else {
         flow
     })
-}
-
-/// Applies a sheet's navigation result to the overlay stack.
-pub fn apply_flow(
-    shell: &mut PaseoShell,
-    cx: &mut Cx,
-    _scope: &mut Scope,
-    index: usize,
-    flow: SheetFlow,
-) {
-    match flow {
-        SheetFlow::Stay => {}
-        SheetFlow::Close => {
-            if index < shell.data.overlays.stack.len() {
-                shell.data.overlays.remove(cx, index);
-            }
-        }
-        SheetFlow::Replace(next) => {
-            if index < shell.data.overlays.stack.len() {
-                shell.data.overlays.remove(cx, index);
-            }
-            shell.data.overlays.open_sheet(next);
-        }
-        SheetFlow::Push(next) => {
-            shell.data.overlays.open_sheet(next);
-        }
-    }
-    shell.invalidate_region(cx, crate::shell::ShellRegion::Overlays);
 }
 
 /// Margin helper for sheets.
@@ -3845,6 +3843,27 @@ mod tests {
         tick(&mut overlays, &mut cx, 4.0);
         tick(&mut overlays, &mut cx, 5.0);
         assert!(overlays.layers.is_empty());
+        assert!(!overlays.is_modal());
+    }
+
+    #[test]
+    fn opening_a_tool_at_the_same_depth_does_not_inherit_a_previous_close() {
+        use crate::shell::sheets::host_dialog::ScanSheet;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut overlays = Overlays::default();
+        let previous = overlays.open_sheet(Box::new(ScanSheet::new()));
+        overlays.pop(&mut cx);
+        let tool = overlays.open_sheet(Box::new(ScanSheet::new()));
+
+        overlays.apply_flow(&mut cx, previous, SheetFlow::Close);
+        assert_eq!(overlays.stack.last().map(Modal::id), Some(tool));
+        overlays.apply_flow(
+            &mut cx,
+            previous,
+            SheetFlow::Push(Box::new(ScanSheet::new())),
+        );
+        assert_eq!(overlays.stack.last().map(Modal::id), Some(tool));
+        overlays.apply_flow(&mut cx, tool, SheetFlow::Close);
         assert!(!overlays.is_modal());
     }
 

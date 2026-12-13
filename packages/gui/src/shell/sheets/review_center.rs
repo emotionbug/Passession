@@ -4,6 +4,7 @@ use makepad_widgets::*;
 use paseo_gui_core::{CoreError, CoreHandle};
 use serde_json::{Value, json};
 
+use super::desk::binding::Session;
 use super::handoff::{Destination, ModelPicker, destinations, reviewed_draft};
 use super::inbox::{action, open_destination, session_owner, tail};
 use super::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, hint, separator};
@@ -15,8 +16,14 @@ const FILES: usize = 32;
 const MODEL_ROWS: usize = 30;
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = session_owner(&ui.state, &target)
+        .and_then(|(host, agent)| Session::capture(host, &target, agent))
+    else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut ops = SheetOps::new(ui);
-    let mut review = Review::new(target);
+    let mut review = Review::new(target, owner);
     review.load(&mut ops);
     let id = shell.data.overlays.open_sheet(Box::new(review));
     apply_ops(shell, cx, ui, ops, Some(id));
@@ -246,6 +253,7 @@ fn checks_in_session(payload: &Value) -> Evidence {
 
 struct Review {
     target: PanelTarget,
+    owner: Session,
     studio: bool,
     source_model: String,
     observation: Option<Observation>,
@@ -263,9 +271,10 @@ struct Review {
 }
 
 impl Review {
-    fn new(target: PanelTarget) -> Self {
+    fn new(target: PanelTarget, owner: Session) -> Self {
         Self {
             target,
+            owner,
             studio: false,
             source_model: String::new(),
             observation: None,
@@ -297,7 +306,7 @@ impl Review {
 
     fn load(&mut self, ops: &mut SheetOps) {
         let t = &self.target;
-        if let Some((_, a)) = session_owner(&ops.state, t) {
+        if let Some((_, a)) = self.owner.live(&ops.state, t) {
             self.source_model =
                 j::text_or(&a["runtimeInfo"], "model", j::text(a, "model")).to_owned();
         }
@@ -594,7 +603,7 @@ impl Sheet for Review {
             "sheet:back" => self.choosing = false,
             "refresh" | "draft" if self.ready() => {
                 let t = &self.target;
-                if session_owner(&ops.state, t).is_none() {
+                if self.owner.live(&ops.state, t).is_none() {
                     ops.toast(tr("work.unavailable"), true);
                     return SheetFlow::Close;
                 }
@@ -638,8 +647,13 @@ impl Sheet for Review {
                 let payload = result.as_ref().ok()?;
                 let wrong_session =
                     tag == "commands" && payload["agentId"].as_str() != self.target.id.as_deref();
-                (wrong_session || session_owner(&ops.state, &self.target).is_none())
-                    .then(|| tr("work.unavailable"))
+                let wrong_directory = payload
+                    .get("cwd")
+                    .is_some_and(|cwd| cwd != &self.target.cwd);
+                (wrong_session
+                    || wrong_directory
+                    || self.owner.live(&ops.state, &self.target).is_none())
+                .then(|| tr("work.unavailable"))
             });
         if let Some(error) = error {
             // Diagnostics are local; a new reviewer may use a different host account.
@@ -697,7 +711,10 @@ mod tests {
 
     #[test]
     fn evidence_refresh_drops_the_previous_pr_but_keeps_the_chosen_reviewer() {
-        let mut review = Review::new(PanelTarget::agent("host", "dir", "/repo", "session", ""));
+        let mut review = Review::new(
+            PanelTarget::agent("host", "dir", "/repo", "session", ""),
+            Session::default(),
+        );
         let choices = || {
             destinations(&json!({"entries":[
                 {"provider":"omp","status":"ready","models":[{"id":"auto"},{"id":"chosen"}]}

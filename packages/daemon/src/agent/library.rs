@@ -17,14 +17,14 @@ use std::{
     collections::BTreeMap,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::LazyLock,
 };
 
 const FILE: &str = "SKILL.md";
 const LIMIT: usize = 64 * 1024;
 const SCAN_LIMIT: usize = 512;
 const MAX_HEADER: usize = 8192;
-static MUTATION: Mutex<()> = Mutex::new(());
+static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,7 +60,7 @@ pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
     agent: &Value,
-    _workspace: &Value,
+    workspace: &Value,
     input: &Value,
 ) -> Result<Value> {
     let action: Action = serde_json::from_value(input["action"].clone())?;
@@ -84,6 +84,11 @@ pub(super) async fn execute(
         "SKILL.md exceeds 64 KiB"
     );
 
+    let mutation = if action.writes() {
+        Some(MUTATION.lock().await)
+    } else {
+        None
+    };
     let app = manager.app()?;
     let spec = &app.providers.entry(required(agent, "provider")?)?.spec;
     ensure!(
@@ -106,6 +111,9 @@ pub(super) async fn execute(
     } else {
         let mut env = app.config.environment();
         env.extend(spec.env.clone());
+        env.extend(super::memory::prompt::instruction_env(
+            &agent["config"]["env"],
+        ));
         (env, spec.command.clone())
     };
     let journal = live
@@ -119,8 +127,15 @@ pub(super) async fn execute(
         .or_else(dirs::home_dir)
         .context("OMP home is unavailable")?;
     let roots = roots(scope, &cwd, &home, &env, &command, journal)?;
+    if mutation.is_some() {
+        super::desk::reauthorize(manager, context, agent, workspace).await?;
+    }
+    let cancel = context.cancellation();
     let input = input.clone();
     tokio::task::spawn_blocking(move || {
+        // Keep the writer lock through the blocking operation even if the client disconnects.
+        let _mutation = mutation;
+        ensure!(!cancel.is_cancelled(), "Session tool not permitted");
         let mut result = operate(&cwd, &roots, action, &input)?;
         if action == Action::List {
             result["canManage"] = json!(manage);
@@ -306,6 +321,14 @@ fn parse(content: &str, fallback: Option<&str>, authored: bool) -> Result<Header
     if head.name.is_none() {
         head.name = fallback.map(str::to_owned);
     }
+    // YAML escape sequences and folded lines can form credentials not present
+    // literally in the source. Check the decoded strings before projecting them.
+    if let Some(description) = &head.description {
+        check_content(description)?;
+    }
+    if let Some(name) = &head.name {
+        check_content(name)?;
+    }
     ensure!(
         head.name.as_deref().is_some_and(safe_name),
         "Use a name starting with a letter or digit, with only letters, digits, dots, underscores and hyphens"
@@ -437,15 +460,6 @@ fn operate(cwd: &Path, roots: &[Root], action: Action, input: &Value) -> Result<
     if action == Action::Import {
         return import(cwd, required(input, "path")?);
     }
-    let _lock = if action.writes() {
-        Some(
-            MUTATION
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Skill store unavailable"))?,
-        )
-    } else {
-        None
-    };
     if matches!(action, Action::Install | Action::Preview) {
         let content = required(input, "content")?;
         let edit = text(input, "dir");

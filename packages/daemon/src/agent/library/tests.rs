@@ -110,6 +110,8 @@ fn invalid_input_does_not_escape_or_expose_sensitive_skills() -> Result<()> {
     let summary = list(&roots)?;
     assert_eq!(summary["skills"], json!([]));
     assert_eq!(summary["skipped"], 1);
+    let encoded = SAMPLE.replace("Check changes", r#""api\x5fkey=not-a-public-value""#);
+    assert!(parse(&encoded, Some("audit"), true).is_err());
     let error = import(&cwd, ".omp/skills/audit/SKILL.md")
         .unwrap_err()
         .to_string();

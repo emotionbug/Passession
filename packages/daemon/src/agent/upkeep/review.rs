@@ -173,6 +173,7 @@ fn parse(answer: &str, evidence: &[evidence::Sample]) -> Result<Vec<Finding>> {
         ensure!(
             (f.before.is_empty() && f.after.is_empty())
                 || (!f.before.trim().is_empty()
+                    && !f.path.to_ascii_lowercase().ends_with(".log")
                     && f.before != f.after
                     && !f.before.contains("[… omitted …]")
                     && sample.excerpt.contains(&f.before)),
@@ -246,5 +247,13 @@ mod tests {
         answer[0]["before"] = "{ 2 }".into();
         answer[0]["after"] = "Authorization: Bearer abc".into();
         assert!(parse(&answer.to_string(), &samples).is_err());
+        let mut logs = samples;
+        logs[0].source.path = "checks.LOG".into();
+        answer[0]["path"] = "checks.LOG".into();
+        answer[0]["after"] = "{ 1 }".into();
+        assert!(parse(&answer.to_string(), &logs).is_err());
+        answer[0]["before"] = "".into();
+        answer[0]["after"] = "".into();
+        assert!(parse(&answer.to_string(), &logs).is_ok());
     }
 }

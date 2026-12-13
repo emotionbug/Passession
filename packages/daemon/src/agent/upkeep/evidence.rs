@@ -96,7 +96,10 @@ pub(super) fn safe(text: &str) -> bool {
     // Generic token assignments and registry auth keys also occur in logs
     // without an Authorization header. Reject the whole sample, not one line.
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)(?:-----BEGIN .*PRIVATE KEY|\b(?:authorization|cookie|password|passwd|api[_-]?key|secret|token|_auth(?:token)?|accesskey|clientsecret|authtoken|access[_-]?token|\w+[_-](?:token|secret|password))['"]?\s*[:=]|\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[a-z0-9_-]{8,}|://[^/\s]+:[^/\s]+@)"#).expect("credential pattern")
+        Regex::new(concat!(
+            r#"(?i)-----BEGIN .*PRIVATE KEY|\b(?:authorization|cookie|password|passwd|api[_-]?key|secret|token|_auth(?:token)?|accesskey|clientsecret|authtoken|access[_-]?token|\w+[_-](?:token|secret|password))['"]?\s*[:=]|"#,
+            r"\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{8,}|://[^/\s@]+@|<[/!]?(?:passession-memory|paseo-system)|\$\$SEC\d+\$\$"
+        )).expect("credential pattern")
     });
     !text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))

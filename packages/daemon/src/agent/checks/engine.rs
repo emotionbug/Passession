@@ -1,4 +1,4 @@
-use super::discovery::{Suite, Test};
+use super::discovery::{Filter, Focus, Suite, Test};
 use anyhow::Result;
 use paseo_client::process::{CommandSpec, ManagedProcess};
 use regex::Regex;
@@ -127,7 +127,11 @@ impl Observed {
     fn record(&mut self, test: &Test, line: &str) {
         let name = match test.suite {
             Suite::Cargo { .. } if test.collect => line.strip_suffix(": test"),
-            Suite::Cargo { .. } => {
+            Suite::Cargo { .. }
+            | Suite::Focused(Focus {
+                filter: Filter::Cargo { .. },
+                ..
+            }) => {
                 if let Some(item) = line
                     .strip_prefix("test ")
                     .and_then(|line| line.strip_suffix(" ... ok"))
@@ -147,7 +151,7 @@ impl Observed {
                 .strip_prefix("FAILED ")
                 .or_else(|| line.strip_prefix("ERROR "))
                 .map(|s| s.split_once(" - ").map_or(s, |(name, _)| name)),
-            Suite::Npm(_) => None,
+            Suite::Npm(_) | Suite::Focused(_) => None,
         };
         let Some(name) = name else { return };
         if self.names.contains(name) {
@@ -312,12 +316,33 @@ pub(super) async fn run(
         let empty = if test.collect {
             observed.names.is_empty()
         } else {
-            matches!(test.suite, Suite::Cargo { .. })
-                && (!observed.passed || observed.matched.count_ones() as usize != test.names.len())
+            matches!(
+                test.suite,
+                Suite::Cargo { .. }
+                    | Suite::Focused(Focus {
+                        filter: Filter::Cargo { .. },
+                        ..
+                    })
+            ) && (!observed.passed || observed.matched.count_ones() as usize != test.names.len())
         };
         if empty {
             report.status = "empty".into();
         }
+    }
+    if report.exit_code == Some(5)
+        && exit == "failed"
+        && test.is_some_and(|t| {
+            matches!(
+                t.suite,
+                Suite::Pytest
+                    | Suite::Focused(Focus {
+                        filter: Filter::Pytest,
+                        ..
+                    })
+            )
+        })
+    {
+        report.status = "empty".into();
     }
     report.truncated = out.truncated || err.truncated;
     for part in [out.render(), err.render()] {

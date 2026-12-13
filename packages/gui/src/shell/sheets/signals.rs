@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::handoff::reviewed_draft;
-use super::inbox::{action, open_destination, session_owner};
+use super::inbox::{action, open_destination};
 use super::{Sheet, SheetFlow, SheetOps, apply_ops, desk, hint, separator};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
 use crate::shell::{PaseoShell, ui::Ui};
@@ -16,8 +16,13 @@ const SESSION: [&str; 3] = ["finished", "error", "permission"];
 const CHANNELS: [&str; 3] = ["ntfy", "discord", "telegram"];
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut ops = SheetOps::new(ui);
     let mut sheet = Signals {
+        owner,
         location: desk::location(ui, &target),
         target,
         snapshot: Value::Null,
@@ -176,6 +181,7 @@ enum Screen {
 
 struct Signals {
     location: String,
+    owner: desk::binding::Session,
     target: PanelTarget,
     snapshot: Value,
     choices: Choices,
@@ -184,9 +190,25 @@ struct Signals {
     error: Option<String>,
 }
 
+fn current_task<'a>(snapshot: &Value, current: &'a Value, key: &str) -> Option<&'a Value> {
+    if current["revision"] != snapshot["revision"]
+        || !current["origin"].is_string()
+        || current["origin"] != snapshot["origin"]
+    {
+        return None;
+    }
+    let selected = j::array(snapshot, "tasks")
+        .iter()
+        .find(|t| t["id"] == key)?;
+    j::array(current, "tasks")
+        .iter()
+        .find(|t| *t == selected && t["repository"] == current["origin"])
+}
+
 impl Signals {
     fn request(&mut self, ops: &mut SheetOps, input: Value, tag: &str) {
-        self.pending = desk::request(ops, &self.target, "signals", input, tag);
+        self.pending = self.owner.live(&ops.state, &self.target).is_some()
+            && desk::request(ops, &self.target, "signals", input, tag);
         self.error = (!self.pending).then(|| tr("work.unavailable"));
     }
 
@@ -439,21 +461,7 @@ impl Sheet for Signals {
                 if action == "dismiss" {
                     self.request(ops, json!({"action":"dismiss", "revision":self.snapshot["revision"], "task":key}), "dismiss");
                 } else if action == "draft" && task["repository"] == self.snapshot["origin"] {
-                    let Some((_, agent)) = session_owner(&ops.state, &self.target) else {
-                        ops.toast(tr("work.unavailable"), true);
-                        return SheetFlow::Close;
-                    };
-                    let title = task_label(task);
-                    let prompt = tr_args("signals.prompt", &[("task", &title)]);
-                    let draft = reviewed_draft(
-                        &self.target,
-                        title,
-                        prompt,
-                        j::text(agent, "provider"),
-                        None,
-                    );
-                    open_destination(ops, draft);
-                    return SheetFlow::Close;
+                    self.request(ops, json!({"action":"list"}), id);
                 }
             }
             _ => (),
@@ -469,12 +477,27 @@ impl Sheet for Signals {
         ops: &mut SheetOps,
     ) -> SheetFlow {
         self.pending = false;
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            ops.toast(tr("work.unavailable"), true);
+            return SheetFlow::Close;
+        }
         match desk::result(ops, &self.target, result) {
             Ok(data) => {
+                if let Some(key) = tag.strip_prefix("draft:") {
+                    if let Some(task) = current_task(&self.snapshot, data, key) {
+                        let title = task_label(task);
+                        let prompt = tr_args("signals.prompt", &[("task", &title)]);
+                        let draft =
+                            reviewed_draft(&self.target, title, prompt, &self.owner.provider, None);
+                        open_destination(ops, draft);
+                        return SheetFlow::Close;
+                    }
+                    self.error = Some(tr("work.unavailable"));
+                }
                 self.snapshot = data.clone();
                 self.choices = Choices::from_snapshot(data);
                 self.screen = Screen::Overview;
-                if tag != "list" {
+                if matches!(tag, "save" | "dismiss") {
                     ops.toast(
                         label(if tag == "save" { "saved" } else { "dismissed" }),
                         false,
@@ -490,6 +513,21 @@ impl Sheet for Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_requires_the_reviewed_task_and_current_origin() {
+        let snapshot = json!({"revision":"r","origin":"org/project",
+            "tasks":[{"id":"a","repository":"org/project","number":42}]});
+        let mut current = snapshot.clone();
+        assert!(current_task(&snapshot, &current, "a").is_some());
+        current["origin"] = "org/replacement".into();
+        assert!(current_task(&snapshot, &current, "a").is_none());
+        current["origin"] = snapshot["origin"].clone();
+        current["tasks"][0]["number"] = json!(43);
+        assert!(current_task(&snapshot, &current, "a").is_none());
+        current["tasks"] = json!([]);
+        assert!(current_task(&snapshot, &current, "a").is_none());
+    }
 
     #[test]
     fn removing_watch_revokes_dependent_alert_and_changed_destinations_need_reselection() {

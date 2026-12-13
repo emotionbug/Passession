@@ -1,5 +1,5 @@
 //! Session-scoped change previews and explicitly saved diagnosis drafts.
-mod scan;
+pub(super) mod scan;
 
 use super::{AgentManager, missions, required, text};
 use crate::transport::RequestContext;

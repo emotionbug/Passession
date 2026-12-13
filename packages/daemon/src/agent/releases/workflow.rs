@@ -118,6 +118,10 @@ fn validate_inputs(fields: &[Value], supplied: &Value) -> Result<Value> {
             .context("Missing workflow input")?;
         let text = scalar(value)?;
         ensure!(
+            text.is_empty() || clean(&text, 100).is_some(),
+            "Sensitive-looking default or workflow choice; review this workflow on GitHub"
+        );
+        ensure!(
             !text.is_empty() || field["required"] != true,
             "Enter a value for {key}"
         );
@@ -360,6 +364,13 @@ mod tests {
         let document =
             json!({"on":{"workflow_dispatch":{"inputs":{"version":{"default":"ghp_redacted"}}}}});
         assert!(dispatch_fields(&document, false).is_err());
+        let fields = dispatch_fields(
+            &json!({"on":{"workflow_dispatch":{"inputs":{"version":{"type":"string"}}}}}),
+            false,
+        )
+        .unwrap();
+        assert!(validate_inputs(&fields, &json!({"version":"ghp_redacted"})).is_err());
+        assert!(validate_inputs(&fields, &json!({"version":"v1.2.3"})).is_ok());
     }
 
     #[test]

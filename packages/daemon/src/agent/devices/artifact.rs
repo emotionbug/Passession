@@ -55,10 +55,82 @@ fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
 fn open(root: &Path, relative: &str, max: u64) -> Result<fs::File> {
     let path = resolve(root, relative)?;
     ensure!(path.symlink_metadata()?.is_file(), "devices.invalidPath");
+    // A directory checked by resolve can be replaced before the final open.
+    // Pin each component instead of following a swapped parent into another tree.
+    #[cfg(unix)]
+    let file = {
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::Mode,
+        };
+        use std::os::unix::fs::MetadataExt;
+        let mut file = files::open_no_follow(root)?;
+        for part in relative.split('/') {
+            file = fs::File::from(openat(
+                &file,
+                part,
+                OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+                Mode::empty(),
+            )?);
+        }
+        ensure!(file.metadata()?.nlink() == 1, "devices.invalidPath");
+        file
+    };
+    #[cfg(windows)]
+    let file = open_windows(&path)?;
+    #[cfg(not(any(unix, windows)))]
     let file = files::open_no_follow(&path)?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && (1..=max).contains(&meta.len()),
+        "devices.invalidPath"
+    );
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_windows(path: &Path) -> Result<fs::File> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle,
+    };
+    // Deny directory replacement until the regular file handle has been opened.
+    let mut pins = Vec::new();
+    let mut prefix = PathBuf::new();
+    for component in path.parent().context("devices.invalidPath")?.components() {
+        prefix.push(component.as_os_str());
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        let pin = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&prefix)?;
+        let meta = pin.metadata()?;
+        ensure!(
+            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "devices.invalidPath"
+        );
+        pins.push(pin);
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle is live and a successful call initializes the structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let info = unsafe { info.assume_init() };
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && info.nNumberOfLinks == 1,
         "devices.invalidPath"
     );
     Ok(file)
@@ -213,22 +285,30 @@ fn extract(ipa: &Path, app: &Path, cancel: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::agent) fn read_png(root: &Path, relative: &str) -> Result<Vec<u8>> {
+    ensure!(
+        relative
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("png")),
+        "devices.invalidPath"
+    );
+    let file = open(root, relative, MAX_PNG).context("devices.invalidPath")?;
+    let meta = file.metadata()?;
+    let revision = files::revision(&file, &meta)?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file).take(meta.len() + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == meta.len() && files::revision(&file, &file.metadata()?)? == revision,
+        "devices.buildChanged"
+    );
+    Ok(bytes)
+}
+
 impl Picture {
     pub(super) async fn read(root: &Path, relative: &str) -> Result<Self> {
-        ensure!(
-            relative.ends_with(".png") && safe(relative),
-            "devices.invalidPath"
-        );
         let root = root.to_owned();
         let path = relative.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let mut bytes = Vec::new();
-            open(&root, &path, MAX_PNG)?
-                .take(MAX_PNG + 1)
-                .read_to_end(&mut bytes)?;
-            Self::new(bytes)
-        })
-        .await?
+        tokio::task::spawn_blocking(move || Self::new(read_png(&root, &path)?)).await?
     }
 
     pub(super) fn new(bytes: Vec<u8>) -> Result<Self> {
@@ -241,8 +321,14 @@ impl Picture {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn image_size(bytes: &[u8]) -> Result<(u32, u32)> {
-    let mut png = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+pub(in crate::agent) fn png_reader(bytes: &[u8]) -> Result<png::Reader<std::io::Cursor<&[u8]>>> {
+    ensure!(bytes.len() as u64 <= MAX_PNG, "devices.invalidImage");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_limits(png::Limits { bytes: 8 << 20 });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let png = decoder.read_info()?;
     let (width, height) = png.info().size();
     ensure!(
         (1..=8192).contains(&width)
@@ -251,6 +337,13 @@ fn image_size(bytes: &[u8]) -> Result<(u32, u32)> {
             && png.info().animation_control.is_none(),
         "Invalid dimensions"
     );
+    Ok(png)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn image_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut png = png_reader(bytes)?;
+    let (width, height) = png.info().size();
     while png.next_row()?.is_some() {}
     png.finish()?;
     Ok((width, height))
@@ -290,6 +383,20 @@ mod tests {
         std::os::unix::fs::symlink(other.path(), root.path().join("link")).unwrap();
         fs::write(other.path().join("image.png"), [0]).unwrap();
         assert!(open(root.path(), "link/image.png", MAX_PNG).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinks_cannot_import_another_directorys_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("image.png"), [1]).unwrap();
+        fs::hard_link(
+            other.path().join("image.png"),
+            root.path().join("screen.png"),
+        )
+        .unwrap();
+        assert!(read_png(root.path(), "screen.png").is_err());
     }
 
     #[test]

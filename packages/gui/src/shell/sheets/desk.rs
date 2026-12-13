@@ -12,6 +12,8 @@ use paseo_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+pub(super) mod binding;
+
 type Tool = (&'static str, &'static str);
 
 pub(super) struct Group {
@@ -37,6 +39,9 @@ pub(super) const GROUPS: &[Group] = &[
         title: "desk.execution",
         icon: "workflow",
         entries: &[
+            ("simulation", "workflow"),
+            ("expansion", "folder-open"),
+            ("recovery", "history"),
             ("constellation", "git-branch"),
             ("decisions", "bot"),
             ("templates", "layers"),
@@ -49,8 +54,13 @@ pub(super) const GROUPS: &[Group] = &[
         icon: "circle-check",
         entries: &[
             ("impact", "search"),
+            ("symbols", "git-branch"),
+            ("selection", "list-checks"),
             ("checks", "list-checks"),
             ("verification", "circle-check"),
+            ("proof", "circle-check"),
+            ("regression", "history"),
+            ("visual", "image"),
         ],
     },
     Group {
@@ -77,6 +87,7 @@ pub(super) const GROUPS: &[Group] = &[
 
 const SHORTCUTS: &[Tool] = &[
     ("overview", "layout-dashboard"),
+    ("workhome", "layout-dashboard"),
     ("missions", "columns-3"),
     ("briefing", "history"),
     ("lineage", "git-branch"),
@@ -87,21 +98,37 @@ const SHORTCUTS: &[Tool] = &[
     ("extensions", "blocks"),
 ];
 
-pub(super) fn needs_studio(area: &str) -> bool {
+pub(super) fn needs_control(area: &str) -> bool {
     matches!(
         area,
-        "rules"
-            | "models"
-            | "constellation"
-            | "knowledge"
-            | "upkeep"
-            | "checks"
-            | "verification"
-            | "impact"
-            | "changes"
-            | "field"
-            | "devices"
+        "workhome"
+            | "simulation"
+            | "expansion"
+            | "recovery"
+            | "proof"
+            | "symbols"
+            | "selection"
+            | "regression"
+            | "visual"
     )
+}
+
+pub(super) fn needs_studio(area: &str) -> bool {
+    needs_control(area)
+        || matches!(
+            area,
+            "rules"
+                | "models"
+                | "constellation"
+                | "knowledge"
+                | "upkeep"
+                | "checks"
+                | "verification"
+                | "impact"
+                | "changes"
+                | "field"
+                | "devices"
+        )
 }
 
 pub(crate) fn catalog() -> impl Iterator<Item = Tool> {
@@ -144,7 +171,12 @@ pub(crate) fn tools<'a>(
         match area {
             "overview" | "briefing" | "lineage" => linked,
             "missions" => linked && desk,
-            area if needs_studio(area) => linked && desk && host.supports("agentStudio"),
+            area if needs_studio(area) => {
+                linked
+                    && desk
+                    && host.supports("agentStudio")
+                    && (!needs_control(area) || host.supports("missionControl"))
+            }
             "review" => !target.cwd.is_empty(),
             "teams" => host.supports("agentTeams"),
             "handoff" => host.supports("agentStructuredHandoff"),
@@ -312,6 +344,7 @@ pub(super) fn open_from(
         "lineage" => super::overview::lineage,
         "briefing" => inbox::briefing::open,
         _ if !host.supports("agentDesk")
+            || (needs_control(area) && !host.supports("missionControl"))
             || (needs_studio(area)
                 && (!host.supports("agentStudio") || project(host, &target).is_none()))
             || target.workspace_id.is_empty()
@@ -321,6 +354,15 @@ pub(super) fn open_from(
             return;
         }
         "inspector" => super::inspector::open,
+        "workhome" => super::workhome::open,
+        "simulation" => super::simulation::open,
+        "expansion" => super::expansion::open,
+        "recovery" => super::recovery::open,
+        "proof" => super::proof::open,
+        "symbols" => super::symbols::open,
+        "selection" => super::selection::open,
+        "regression" => super::regression::open,
+        "visual" => super::visual::open,
         "rules" => super::rules::open,
         "models" => super::models::open,
         "constellation" => super::constellation::open,
@@ -362,6 +404,7 @@ pub(super) fn request(
     };
     if !host.supports("agentDesk")
         || (needs_studio(area) && !host.supports("agentStudio"))
+        || (needs_control(area) && !host.supports("missionControl"))
         || target.workspace_id.is_empty()
         || target.cwd.is_empty()
     {
@@ -376,7 +419,8 @@ pub(super) fn request(
     let timeout = match (area, message["input"]["action"].as_str()) {
         ("releases" | "changes", _)
         | ("knowledge", Some("search"))
-        | ("missions", Some("plan")) => 300,
+        | ("missions", Some("plan" | "replan"))
+        | ("symbols" | "selection" | "regression", _) => 300,
         _ => 60,
     };
     let id = ops.core.request_with_timeout(
@@ -417,6 +461,7 @@ pub(super) fn tool_error(response: &Result<Value, CoreError>) -> Option<String> 
             | "Routing preferences changed. Reopen routing before saving."
             | "Routing changed. Refresh the team and review the new proposal."
             | "Mission board changed. Refresh before applying changes."
+            | "Test selection changed; refresh and review again"
             | "This run changed; refresh before continuing"
             | "The implementation turn changed; refresh before reviewing"
             | "Worker changed; refresh and check the current turn"

@@ -14,12 +14,17 @@ const PAGE_SIZE: usize = 16;
 const MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let Some((host, _)) = session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
     let mut sheet = Library {
         host: host.display_label(),
+        owner,
         target,
         global: false,
         page: Page::Catalog,
@@ -51,6 +56,7 @@ enum Page {
 
 struct Library {
     target: PanelTarget,
+    owner: desk::binding::Session,
     host: String,
     global: bool,
     page: Page,
@@ -108,7 +114,9 @@ impl Library {
         if tag != "list" {
             input["root"] = self.catalog["root"].clone();
         }
-        if desk::request(ops, &self.target, "library", input, tag) {
+        if self.owner.live(&ops.state, &self.target).is_some()
+            && desk::request(ops, &self.target, "library", input, tag)
+        {
             self.pending = Some(tag);
             self.error = None;
         } else {
@@ -472,6 +480,10 @@ impl Sheet for Library {
             return SheetFlow::Stay;
         }
         self.pending = None;
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            self.error = Some(tr("work.unavailable"));
+            return SheetFlow::Stay;
+        }
         let data = match desk::result(ops, &self.target, result) {
             Ok(data) => data,
             Err(error) => {

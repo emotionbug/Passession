@@ -16,7 +16,10 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+pub(super) mod expansion;
 mod planning;
+pub(super) mod recovery;
+pub(super) mod simulation;
 
 const MAX_TASKS: usize = 64;
 const MAX_PARALLEL: usize = 6;
@@ -57,6 +60,8 @@ enum Outcome {
 #[serde(rename_all = "camelCase")]
 struct Attempt {
     agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
     // Older attempts were created with an inline prompt and have no send receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<String>,
@@ -77,6 +82,14 @@ struct Attempt {
     capture_project: Option<String>,
     #[serde(default)]
     capture_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expansion: Option<expansion::Record>,
+}
+
+fn public_attempt(attempt: &mut Value) {
+    if let Some(extra) = attempt.get_mut("expansion").and_then(Value::as_object_mut) {
+        extra.retain(|key, _| key == "status");
+    }
 }
 
 impl Attempt {
@@ -84,6 +97,7 @@ impl Attempt {
         Self {
             agent_id: Uuid::new_v4().to_string(),
             message_id: Some(Uuid::new_v4().to_string()),
+            parent_id: None,
             turn_id: None,
             provider: spec.provider.clone(),
             model: spec.model.clone(),
@@ -97,6 +111,7 @@ impl Attempt {
             approvals: 0,
             capture_project: None,
             capture_unavailable: false,
+            expansion: None,
         }
     }
 
@@ -239,13 +254,7 @@ pub(super) async fn check_omp_scope(
 
 async fn check_files(cwd: &str, files: &[String]) -> Result<()> {
     profiles::validate_files(files)?;
-    for (i, file) in files.iter().enumerate() {
-        ensure!(
-            !files[..i]
-                .iter()
-                .any(|other| overlap(("", file), ("", other))),
-            "OMP cannot assign both a file and a path inside it: {file}"
-        );
+    for file in files {
         let mut path = PathBuf::from(cwd);
         let mut parts = file.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -370,6 +379,7 @@ impl Task {
             attempt.capture_unavailable = true;
             tracing::warn!(%error, card = self.id, "Could not finalize mission changes");
         }
+        expansion::finish(app, self).await;
     }
 
     async fn cancel(&mut self, manager: &AgentManager, actor: &Value, input: &Value) -> Result<()> {
@@ -419,10 +429,17 @@ impl Task {
             .await?
             .context("Mission worker missing")?;
         ensure!(self.owns(&snapshot, id), "Worker identity changed");
-        manager
-            .control(actor, id, "cancel", target)
-            .await
-            .context("Unable to confirm stop; check the worker before trying again")?;
+        let parent = attempt
+            .parent_id
+            .as_deref()
+            .context("Check this legacy worker in its session before stopping")?;
+        ensure!(
+            manager
+                .stop_managed_turn(actor, id, parent, &target)
+                .await
+                .context("Unable to confirm stop; check the worker before trying again")?,
+            "The worker changed or was taken over. Check the session before stopping."
+        );
         let outcome = self.observe(manager, Outcome::Interrupted).await?;
         self.record(outcome);
         Ok(())
@@ -458,7 +475,7 @@ impl Task {
 
 // A project can contain both a root workspace and a nested directory. Compare
 // through the end of the shorter path: owning a folder also owns its contents.
-fn overlap((a, left): (&str, &str), (b, right): (&str, &str)) -> bool {
+pub(super) fn overlap((a, left): (&str, &str), (b, right): (&str, &str)) -> bool {
     fn parts<'a>(cwd: &'a str, file: &'a str) -> impl Iterator<Item = &'a str> {
         cwd.split(['/', '\\'])
             .chain(file.split('/'))
@@ -480,6 +497,10 @@ struct Board {
     tasks: Vec<Task>,
     #[serde(default)]
     final_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery: Vec<recovery::Checkpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<Task>,
 }
 
 impl Default for Board {
@@ -491,6 +512,8 @@ impl Default for Board {
             next_id: 1,
             tasks: Vec::new(),
             final_checks: Vec::new(),
+            recovery: Vec::new(),
+            retired: Vec::new(),
         }
     }
 }
@@ -716,6 +739,7 @@ impl Board {
                 .filter(|t| t.lane == Lane::Running)
                 .count(),
         );
+        let mut omp_slots = wave.omp_slots;
         let mut launches = Vec::new();
         for i in 0..self.tasks.len() {
             if slots == 0 {
@@ -733,8 +757,20 @@ impl Board {
             {
                 continue;
             }
+            if let Some(worker) = wave.workers.get(&task.id) {
+                if omp_slots == 0
+                    || (!worker.files.is_empty()
+                        && wave.occupied.iter().any(|(cwd, owner)| {
+                            teams::overlaps_at(&task.cwd, &worker.files, cwd, owner)
+                        }))
+                {
+                    continue;
+                }
+                omp_slots -= 1;
+            }
             let task = &mut self.tasks[i];
             let mut attempt = Attempt::new(&task.spec);
+            attempt.parent_id = Some(wave.parent.clone());
             if wave
                 .workers
                 .get(&task.id)
@@ -755,10 +791,13 @@ impl Board {
                     task.spec.scopes.join(", ")
                 )
             };
-            let prompt = format!(
+            let mut prompt = format!(
                 "Work only on the following mission card in the current directory. Do not commit, push, publish, deploy or delegate. If anything requires action outside the declared scope, stop and report it. Report changes, checks and blockers for human review.\n{scope}\n\nGoal: {}\nTask: {}\n{}",
                 self.goal, task.spec.title, task.spec.brief
             );
+            if wave.workers.contains_key(&task.id) {
+                expansion::instruct(&mut prompt, task, &self.goal, &mut attempt);
+            }
             launches.push(Launch {
                 id: task.id,
                 agent_id: attempt.agent_id.clone(),
@@ -789,6 +828,10 @@ impl Board {
     }
 
     async fn reconcile(&mut self, manager: &AgentManager) -> Result<bool> {
+        self.observe_running(manager, true).await
+    }
+
+    async fn observe_running(&mut self, manager: &AgentManager, finalize: bool) -> Result<bool> {
         let mut changed = false;
         for task in &mut self.tasks {
             if !task.locked() {
@@ -815,7 +858,7 @@ impl Board {
             changed |=
                 outcome != previous || (unbound && task.attempts.last().unwrap().turn_id.is_some());
             task.record(outcome);
-            if task.lane != Lane::Running {
+            if finalize && task.lane != Lane::Running {
                 task.finish_capture(manager.app()?.as_ref()).await;
             }
         }
@@ -825,13 +868,24 @@ impl Board {
     fn session_view(&self, app: &AppState, agent: &Value) -> Result<Value> {
         let mut data = self.view(app)?;
         data["sessionProvider"] = agent["provider"].clone();
+        data["retired"] = self
+            .retired
+            .iter()
+            .filter(|t| agent["workspaceId"] == t.workspace_id && agent["cwd"] == t.cwd)
+            .map(|t| json!({"id":t.id,"spec":{"title":t.spec.title},"tries":t.tries}))
+            .collect::<Vec<_>>()
+            .into();
+        data["lastUserMessageAt"] = agent["lastUserMessageAt"].clone();
         data["sessionModel"] =
             json!(text(&agent["runtimeInfo"], "model").or_else(|| text(&agent["config"], "model")));
         Ok(data)
     }
 
     fn view(&self, app: &AppState) -> Result<Value> {
-        let mut data = serde_json::to_value(self)?;
+        let mut data = json!({
+            "revision":self.revision,"goal":self.goal,"limit":self.limit,
+            "nextId":self.next_id,"tasks":self.tasks,"finalChecks":self.final_checks,
+        });
         data["now"] = json!(timestamp());
         data["maxParallel"] = json!(MAX_PARALLEL);
         let mut providers = Vec::new();
@@ -856,6 +910,9 @@ impl Board {
         );
         for (i, task) in self.tasks.iter().enumerate() {
             let row = &mut data["tasks"][i];
+            for attempt in row["attempts"].as_array_mut().into_iter().flatten() {
+                public_attempt(attempt);
+            }
             row["queued"] = json!(task.wave.is_some() && task.lane == Lane::Backlog);
             row["ready"] = json!(self.ready(i));
             let conflicts: Vec<_> = self
@@ -970,6 +1027,8 @@ struct Wave {
     actor: Value,
     workers: HashMap<u32, profiles::Worker>,
     limit: usize,
+    omp_slots: usize,
+    occupied: Vec<(String, profiles::Worker)>,
 }
 
 impl Drop for Wave {
@@ -978,12 +1037,38 @@ impl Drop for Wave {
     }
 }
 
+async fn project_limit(home: &Path, project: &str, omp: bool) -> Result<u8> {
+    let project_max = super::rules::load(home, project).await?.max_parallel;
+    let team_max = if omp {
+        teams::max_concurrent(home, project).await?
+    } else {
+        0
+    };
+    Ok([project_max, team_max]
+        .into_iter()
+        .filter(|n| *n != 0)
+        .min()
+        .unwrap_or(u8::MAX))
+}
+
 impl Wave {
+    fn new(context: &RequestContext, agent: &Value, project: &str) -> Result<Self> {
+        Ok(Self {
+            id: Uuid::new_v4().to_string(),
+            parent: required(agent, "id")?.to_owned(),
+            project: project.to_owned(),
+            workspace: required(agent, "workspaceId")?.to_owned(),
+            cwd: required(agent, "cwd")?.to_owned(),
+            actor: context.principal().clone(),
+            workers: HashMap::new(),
+            limit: usize::from(u8::MAX),
+            omp_slots: MAX_PARALLEL,
+            occupied: Vec::new(),
+        })
+    }
+
     async fn rule_limit(&self, app: &AppState) -> Result<u8> {
-        let max = super::rules::load(&app.home, &self.project)
-            .await?
-            .max_parallel;
-        Ok(if max == 0 { u8::MAX } else { max })
+        project_limit(&app.home, &self.project, !self.workers.is_empty()).await
     }
 
     async fn prepare(&mut self, app: &AppState, board: &Board) -> Result<()> {
@@ -994,6 +1079,7 @@ impl Wave {
         {
             task.check_previous(&app.agents, None).await?;
             let provider = app.providers.entry(&task.spec.provider)?;
+            expansion::check_provider(task, provider.spec.family.as_str())?;
             ensure!(
                 provider.enabled
                     && matches!(provider.spec.family.as_str(), "omp" | "codex" | "claude"),
@@ -1097,6 +1183,7 @@ impl Wave {
                 &app.agents,
                 &self.project,
                 &self.workspace,
+                &self.cwd,
                 worker.role,
                 &worker.files,
                 self.rule_limit(app)
@@ -1208,6 +1295,52 @@ impl Wave {
         save(path, &mut board).await
     }
 
+    // The board counts reservations before the provider sends its first event.
+    // Linked team workers consume managed slots too, but not board slots.
+    async fn refresh_capacity(
+        &mut self,
+        app: &AppState,
+        board: &Board,
+        profile_limit: usize,
+    ) -> Result<()> {
+        let rules = usize::from(self.rule_limit(app).await?);
+        self.limit = rules.min(profile_limit);
+        if self.workers.is_empty() {
+            return Ok(());
+        }
+        let active: HashSet<_> = board
+            .tasks
+            .iter()
+            .filter(|t| t.lane == Lane::Running)
+            .filter_map(|t| t.attempts.last())
+            .filter(|a| {
+                app.providers
+                    .entry(&a.provider)
+                    .is_ok_and(|p| p.spec.family == "omp")
+            })
+            .map(|a| a.agent_id.as_str())
+            .collect();
+        let mut slots = rules.min(profile_limit).saturating_sub(active.len());
+        self.occupied.clear();
+        let check_files = self.workers.values().any(|w| !w.files.is_empty());
+        for (id, cwd) in teams::busy_workers(&app.agents, &self.project).await? {
+            if active.contains(id.as_str()) {
+                continue;
+            }
+            slots = slots.saturating_sub(1);
+            if slots == 0 {
+                break;
+            }
+            if check_files
+                && let Some(owner) = teams::worker_scope(&app.agents, &self.project, &id).await?
+            {
+                self.occupied.push((cwd, owner));
+            }
+        }
+        self.omp_slots = slots;
+        Ok(())
+    }
+
     async fn drive(mut self, app: Arc<AppState>, path: PathBuf) -> Result<()> {
         let profile_limit = self.limit;
         while !app.cancel.is_cancelled() {
@@ -1223,7 +1356,7 @@ impl Wave {
                     }) && super::verification::ensure_launch_allowed(&app.agents, &self.project)
                         .is_ok()
                     {
-                        self.limit = profile_limit.min(usize::from(self.rule_limit(&app).await?));
+                        self.refresh_capacity(&app, &board, profile_limit).await?;
                         board.reserve(&self)
                     } else {
                         Vec::new()
@@ -1332,6 +1465,12 @@ async fn reconciled(manager: &AgentManager, path: &Path) -> Result<Board> {
     Ok(board)
 }
 
+/// Observational tools must not finish captures or mutate a board while reading it.
+pub(super) async fn snapshot(manager: &AgentManager, project: &str) -> Result<Value> {
+    let app = manager.app()?;
+    load(&file(&app.home, project)).await?.view(&app)
+}
+
 pub(super) async fn current(manager: &AgentManager, project: &str) -> Result<Value> {
     let app = manager.app()?;
     let path = file(&app.home, project);
@@ -1382,6 +1521,68 @@ pub(super) async fn add_draft(
     Ok(id)
 }
 
+// The caller holds the board lock. A failed preparation must leave no runnable
+// reservations behind. In particular, never widen a targeted retry to startAll.
+async fn queue_selected(
+    app: &Arc<AppState>,
+    context: &RequestContext,
+    agent: &Value,
+    project: &str,
+    path: &Path,
+    board: &mut Board,
+    ids: &[u32],
+) -> Result<()> {
+    ensure!(!ids.is_empty(), "Select a mission card");
+    let mut batch = Wave::new(context, agent, project)?;
+    for &id in ids {
+        board.enqueue(&batch, Some(board.index(id)?), None)?;
+    }
+    launch_wave(app, context, agent, path, board, &mut batch).await?;
+    drive(app, path, batch);
+    Ok(())
+}
+
+async fn launch_wave(
+    app: &AppState,
+    context: &RequestContext,
+    agent: &Value,
+    path: &Path,
+    board: &mut Board,
+    batch: &mut Wave,
+) -> Result<()> {
+    ensure!(
+        !board
+            .tasks
+            .iter()
+            .any(|t| t.belongs(&batch.workspace, &batch.cwd) && t.paused),
+        "Resume the paused queue first"
+    );
+    batch.prepare(app, board).await?;
+    planning::check_source(app, agent, &batch.project).await?;
+    app.projects
+        .assert_automation_allowed(&batch.workspace)
+        .await?;
+    super::verification::ensure_launch_allowed(&app.agents, &batch.project)?;
+    ensure!(
+        context.is_live()
+            && context.allows("workspace.write")
+            && context.allows("automation.manage"),
+        "Mission operation canceled"
+    );
+    LIVE.lock().unwrap().insert(batch.id.clone());
+    save(path, board).await
+}
+
+fn drive(app: &Arc<AppState>, path: &Path, wave: Wave) {
+    let state = app.clone();
+    let path = path.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = wave.drive(state, path).await {
+            tracing::warn!(%error, "Mission wave stopped");
+        }
+    });
+}
+
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
@@ -1397,11 +1598,11 @@ pub(super) async fn execute(
     if action == "models" {
         return Ok(json!({"models":models(&app, required(input,"provider")?, cwd).await?}));
     }
-    if action == "plan" || action == "stopPlan" {
-        return planning::execute(app, context, agent, project, input).await;
+    if matches!(action, "plan" | "replan" | "stopPlan") {
+        return planning::execute(app, context, agent, workspace, input).await;
     }
     // Model catalogs can involve provider I/O. Keep this outside the queue lock.
-    let draft = if action == "appendPlan" {
+    let draft = if matches!(action, "appendPlan" | "applyRevision") {
         Some(planning::Draft::parse(&app, agent, project, input).await?)
     } else {
         None
@@ -1421,7 +1622,11 @@ pub(super) async fn execute(
                 .tasks
                 .iter()
                 .filter(|task| task.lane == Lane::Running)
-                .map(|task| json!({"id":task.id,"attempt":task.attempts.last()}))
+                .map(|task| {
+                    let mut row = json!({"id":task.id,"attempt":task.attempts.last()});
+                    public_attempt(&mut row["attempt"]);
+                    row
+                })
                 .collect();
             return Ok(json!({"unchanged":true,"now":timestamp(),"running":running}));
         }
@@ -1442,12 +1647,31 @@ pub(super) async fn execute(
         Some(index)
     };
     let index = || selected.context("Select a mission card");
-    let mut wave = None;
     match action {
-        "appendPlan" => {
-            draft
-                .context("Missing plan")?
-                .append(&mut board, workspace_id, cwd)?;
+        "appendPlan" | "applyRevision" => {
+            let draft = draft.context("Missing plan")?;
+            super::desk::reauthorize(manager, context, agent, workspace).await?;
+            draft.confirm_source(&app, agent, project).await?;
+            if action == "applyRevision" {
+                draft
+                    .revise(&app, context, agent, &path, &mut board)
+                    .await?;
+            } else {
+                draft.append(&mut board, workspace_id, cwd)?;
+            }
+        }
+        "returnToBoard" => {
+            let id = task_id(&input["retiredId"])?;
+            let pos = board
+                .retired
+                .iter()
+                .position(|t| t.id == id && t.belongs(workspace_id, cwd))
+                .context("Mission card not found")?;
+            let mut task = board.retired.remove(pos);
+            task.lane = Lane::Backlog;
+            task.held = true;
+            task.spec.depends.retain(|dep| board.index(*dep).is_ok());
+            board.tasks.push(task);
         }
         "hold" | "release" => {
             let task = &mut board.tasks[index()?];
@@ -1530,25 +1754,7 @@ pub(super) async fn execute(
             board.tasks.remove(index);
         }
         "start" | "startAll" | "approveNext" => {
-            app.projects.assert_automation_allowed(workspace_id).await?;
-            super::verification::ensure_launch_allowed(manager, project)?;
-            ensure!(
-                !board
-                    .tasks
-                    .iter()
-                    .any(|t| t.belongs(workspace_id, cwd) && t.paused),
-                "Resume the paused queue first"
-            );
-            let mut batch = Wave {
-                id: Uuid::new_v4().to_string(),
-                parent: required(agent, "id")?.to_owned(),
-                project: project.to_owned(),
-                workspace: workspace_id.to_owned(),
-                cwd: cwd.to_owned(),
-                actor: context.principal().clone(),
-                workers: HashMap::new(),
-                limit: MAX_PARALLEL,
-            };
+            let mut batch = Wave::new(context, agent, project)?;
             match action {
                 "approveNext" => {
                     let index = index()?;
@@ -1561,9 +1767,9 @@ pub(super) async fn execute(
                     board.enqueue(&batch, None, None)?;
                 }
             }
-            batch.prepare(&app, &board).await?;
-            LIVE.lock().unwrap().insert(batch.id.clone());
-            wave = Some(batch);
+            launch_wave(&app, context, agent, &path, &mut board, &mut batch).await?;
+            drive(&app, &path, batch);
+            return board.session_view(&app, agent);
         }
         "cancel" => {
             board.tasks[index()?]
@@ -1592,14 +1798,6 @@ pub(super) async fn execute(
         _ => bail!("Unknown mission action"),
     }
     save(&path, &mut board).await?;
-    if let Some(wave) = wave {
-        let state = app.clone();
-        tokio::spawn(async move {
-            if let Err(error) = wave.drive(state, path).await {
-                tracing::warn!(%error, "Mission wave stopped");
-            }
-        });
-    }
     board.session_view(&app, agent)
 }
 
@@ -1639,7 +1837,41 @@ mod tests {
             actor: json!({"kind":"owner"}),
             workers: HashMap::new(),
             limit: MAX_PARALLEL,
+            omp_slots: MAX_PARALLEL,
+            occupied: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_busy_linked_worker_defers_only_its_files_and_managed_slots() -> Result<()> {
+        let mut board = Board {
+            tasks: vec![
+                card(1, "src/a", &[]),
+                card(2, "src/b", &[]),
+                card(3, "src/c", &[]),
+                card(4, "docs", &[]),
+            ],
+            limit: 4,
+            next_id: 5,
+            ..Board::default()
+        };
+        board.tasks[3].spec.provider = "codex".into();
+        let mut batch = wave();
+        batch.workers = board.tasks[..3]
+            .iter()
+            .map(|t| (t.id, t.spec.worker()))
+            .collect();
+        batch.omp_slots = 1;
+        batch
+            .occupied
+            .push(("/work/src".into(), card(5, "a", &[]).spec.worker()));
+        board.enqueue(&batch, None, None)?;
+        let first = board.reserve(&batch);
+        assert_eq!(first.iter().map(|l| l.id).collect::<Vec<_>>(), [2, 4]);
+        assert!(board.tasks[0].attempts.is_empty() && board.tasks[2].attempts.is_empty());
+        batch.occupied.clear();
+        assert_eq!(board.reserve(&batch)[0].id, 1);
+        Ok(())
     }
 
     #[test]
@@ -2039,10 +2271,10 @@ mod tests {
                 let mut data = cell.data.lock().await;
                 data.snapshot["cwd"] = json!(batch.cwd);
                 data.snapshot["workspaceId"] = json!(batch.workspace);
-                data.snapshot["labels"] = json!({(LABEL):id});
+                data.snapshot["labels"] = json!({(LABEL):id,"paseo.parent-agent-id":batch.parent});
             }
             manager.send_immediate(&batch.actor, id, json!({
-                "prompt":prompt, "clientMessageId":launch.message_id, "activeTurnBehavior":"interrupt"
+                "prompt":prompt, "initialPrompt":true, "clientMessageId":launch.message_id, "activeTurnBehavior":"interrupt"
             })).await?;
         }
         let stop =

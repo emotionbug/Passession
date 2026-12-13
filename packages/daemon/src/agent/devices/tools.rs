@@ -68,7 +68,10 @@ impl Tools {
         seconds: u64,
     ) -> Result<Vec<u8>> {
         let mut cmd = Command::new(self.adb.as_ref().context("devices.noAdb")?);
-        cmd.args(["-s", &device.id]).args(args);
+        // A reconnect can reuse a serial between selection and the next
+        // command. Target only the transport that the owner reviewed.
+        let transport = device.transport.context("devices.changed")?;
+        cmd.arg("-t").arg(transport.to_string()).args(args);
         output(cmd, limit, seconds).await
     }
 

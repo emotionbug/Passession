@@ -11,6 +11,7 @@ mod constellation;
 mod decisions;
 pub(crate) mod desk;
 mod devices;
+mod expansion;
 pub(crate) mod extensions;
 pub(crate) mod field;
 pub(crate) mod handoff;
@@ -28,19 +29,27 @@ mod missions;
 mod models;
 use inbox::overview;
 mod profiles;
+mod proof;
 pub mod qr_code;
+mod recovery;
+mod regression;
 mod releases;
 pub(crate) mod review_center;
 mod routing;
 mod rules;
+mod selection;
 pub mod shortcut_help;
 mod signals;
+mod simulation;
+mod symbols;
 pub(crate) mod teams;
 mod templates;
 mod upkeep;
 mod verification;
+mod visual;
 pub mod welcome;
 pub(crate) mod workflows;
+mod workhome;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -511,7 +520,7 @@ pub fn route_response(
         }
     };
     apply_ops(shell, cx, ui, ops, Some(sheet));
-    apply_sheet_flow(shell, cx, sheet, flow);
+    shell.data.overlays.apply_flow(cx, sheet, flow);
 }
 
 fn deliver(
@@ -528,17 +537,7 @@ fn deliver(
         None => SheetFlow::Stay,
     };
     apply_ops(shell, cx, ui, ops, Some(sheet));
-    apply_sheet_flow(shell, cx, sheet, flow);
-}
-
-fn apply_sheet_flow(shell: &mut PaseoShell, cx: &mut Cx, sheet: u64, flow: SheetFlow) {
-    let index =
-        shell.data.overlays.stack.iter().position(
-            |m| matches!(m, crate::shell::overlays::Modal::Sheet { id, .. } if *id == sheet),
-        );
-    if let Some(index) = index {
-        crate::shell::overlays::apply_flow(shell, cx, &mut Scope::empty(), index, flow);
-    }
+    shell.data.overlays.apply_flow(cx, sheet, flow);
 }
 
 /// Original `confirmAction` above a sheet: answers the sheet that pushed it through

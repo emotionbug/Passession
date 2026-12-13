@@ -110,7 +110,9 @@ pub(super) fn validate_files(files: &[String]) -> Result<()> {
                             .all(|c| c.is_alphanumeric() || "_-. +()".contains(c))
                         && !reserved_device(part)
                 })
-                && !files[..i].iter().any(|s| s.eq_ignore_ascii_case(file)),
+                && !files[..i]
+                    .iter()
+                    .any(|s| super::missions::overlap(("", s), ("", file))),
             "Use unique workspace-relative file names without selectors, glob or parent components"
         );
     }
@@ -385,11 +387,10 @@ pub(super) async fn execute(
         }
         let bytes = serde_json::to_vec(&saved)?;
         ensure!(bytes.len() <= MAX_BYTES, "Project profiles exceed 256 KiB");
+        super::desk::reauthorize(manager, context, agent, workspace).await?;
         ensure!(
-            context.is_live()
-                && context.allows("workspace.write")
-                && context.allows("daemon.manage"),
-            "Profile change canceled"
+            std::sync::Arc::ptr_eq(&entry, &app.providers.entry(provider)?),
+            "Session project or provider changed. Reopen the profile editor."
         );
         storage::atomic_bytes(&path, &bytes).await?;
     }
@@ -690,6 +691,8 @@ mod tests {
         ] {
             assert!(validate_files(&[invalid.into()]).is_err(), "{invalid}");
         }
+        assert!(validate_files(&["src".into(), "Src/lib.rs".into()]).is_err());
+        assert!(validate_files(&["src/main.rs".into(), "src".into()]).is_err());
         validate_files(&["src/이름.rs".into(), "foo bar.txt".into()]).unwrap();
     }
 }

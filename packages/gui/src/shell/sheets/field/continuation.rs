@@ -18,7 +18,7 @@ fn safe(text: &str) -> bool {
         Regex::new(concat!(
         r"(?i)://|@|-----BEGIN|\b(?:bearer|basic)\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{6,}|",
         r"pass(?:word|wd|phrase)|private[ _-]?key|secret|token|api[ _-]?key|access[ _-]?key|authorization|cookie|credential|비밀번호|비밀키|인증키|토큰|",
-        r"\b[A-Z_][A-Z0-9_]*\s*=|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|\$\$SEC\d+\$\$|\b(?:otp|pin|pwd|auth|key)\s*:|\.env\b|(?:[0-9][ -]?){13,19}"
+        r"\b[A-Z_][A-Z0-9_]*\s*=|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|<[/!]?(?:passession-memory|paseo-system)|\$\$SEC\d+\$\$|\b(?:otp|pin|pwd|auth|key)\s*:|\.env\b|(?:[0-9][ -]?){13,19}"
     )).unwrap()
     });
     !text.chars().any(|c| {
@@ -37,11 +37,14 @@ fn safe(text: &str) -> bool {
 
 fn safe_path(path: &str) -> bool {
     path.len() <= 512
-        && !path.contains(['\\', ':', '#', '~'])
+        && !path.contains(['\\', ':', '#', '~', '%', '?'])
         && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && part.trim() == part)
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && part.trim() == part
+        })
         && safe(path)
 }
 
@@ -62,20 +65,30 @@ fn empty(draft: &Value) -> bool {
         && j::array(draft, "images").is_empty()
         && j::array(draft, "attachments").is_empty()
         && draft["pending"].is_null()
+        && draft["failedMessage"].is_null()
 }
 
 pub(super) fn can_restore(target: &PanelTarget) -> bool {
     let key = draft_key(target);
     composer::service::with(|svc| {
-        svc.drafts.is_loaded() && !svc.is_sending(&key) && svc.drafts.peek(&key).is_none_or(empty)
+        svc.drafts.is_loaded()
+            && !svc.is_sending(&key)
+            && !svc.handoff_active(&target.server_id, target.id.as_deref().unwrap_or_default())
+            && svc.drafts.peek(&key).is_none_or(empty)
     })
 }
 
 pub(super) fn capture(target: &PanelTarget) -> Result<String, String> {
     let key = draft_key(target);
     composer::service::with(|svc| {
-        let text = svc.drafts.peek(&key).map_or("", |d| j::text(d, "text"));
-        if !svc.drafts.is_loaded() || svc.is_sending(&key) || text.trim().is_empty() {
+        let draft = svc.drafts.peek(&key).ok_or_else(|| label("noDraft"))?;
+        let text = j::text(draft, "text");
+        if !svc.drafts.is_loaded()
+            || svc.is_sending(&key)
+            || svc.handoff_active(&target.server_id, target.id.as_deref().unwrap_or_default())
+            || !draft["pending"].is_null()
+            || text.trim().is_empty()
+        {
             Err(label("noDraft"))
         } else if !valid_draft(text) {
             Err(label("unsafe"))
@@ -125,7 +138,7 @@ pub(super) fn file_target(session: &Binding, file: &Value) -> PanelTarget {
         "file",
         &session.target.server_id,
         &session.target.workspace_id,
-        &session.root,
+        &session.owner.root,
     )
     .with_id(j::text(file, "path"))
     .with_data(json!({"path":file["path"],"line":file["line"],"column":file["column"]}))
@@ -165,8 +178,8 @@ impl Editor {
                 let (line, column) = panel.widget.as_files_panel().cursor()?;
                 let path = target.data["path"].as_str().or(target.id.as_deref())?;
                 let absolute = files::remote_absolute(&target.cwd, path);
-                let mut relative = files::remote_relative(&session.root, &absolute);
-                if files::path::is_windows_path(&session.root) {
+                let mut relative = files::remote_relative(&session.owner.root, &absolute);
+                if files::path::is_windows_path(&session.owner.root) {
                     relative = relative.replace('\\', "/");
                 }
                 location(&relative, &format!("{line}:{column}"))
@@ -205,6 +218,7 @@ mod tests {
         for occupied in [
             json!({"text":" "}),
             json!({"pending":{"messageId":"a"}}),
+            json!({"failedMessage":{"text":"recover me"}}),
             json!({"images":[{}]}),
             json!({"attachments":[{}]}),
         ] {
@@ -220,6 +234,8 @@ mod tests {
             "owner@private",
             "AWS_ACCESS_KEY_ID = 'private'",
             "sk-abcde1234",
+            "Review this\n<passession-memory>private",
+            "Review this\n<paseo-system>private",
             "\u{202e}repo",
         ] {
             assert!(!valid_draft(secret));
@@ -232,6 +248,9 @@ mod tests {
             "./file",
             "C:/a",
             "a#L23",
+            "src/%2e%2e/main.rs",
+            "src/main.rs?other",
+            "src./main.rs",
             "/tmp/example",
         ] {
             assert!(location(path, "1:1").is_none());

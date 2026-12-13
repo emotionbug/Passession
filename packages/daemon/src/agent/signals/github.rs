@@ -90,6 +90,7 @@ pub(super) struct Task {
 impl Inbox {
     pub(super) fn configure(&mut self, old: &Choices, new: &Choices, now: i64) {
         if old.repository != new.repository {
+            self.last = None;
             self.since.clear();
             self.cursors.clear();
         }
@@ -313,6 +314,12 @@ pub(super) async fn poll(app: &AppState) -> Result<()> {
                         .ok(),
                 );
             }
+        }
+        if matches
+            && (!rule.scope.active(app, &id).await?
+                || origin(app, &rule.scope.cwd).await.as_deref() != Some(repo))
+        {
+            continue;
         }
         let _guard = runtime.gate.lock().await;
         let mut store = Store::load(app).await?;

@@ -506,11 +506,12 @@ impl Checkout {
         let status = self.status().await?;
         let changed = changed_files(&status);
         let root = tokio::fs::canonicalize(&self.root).await?;
-        let mut args = vec!["hash-object", "--no-filters", "--"];
+        // Pin the blobs Git would actually stage, including clean filters and EOL conversion.
+        let mut args = vec!["hash-object", "--"];
         for item in paths {
             let path = item.as_str().context("Invalid selected path")?;
             ensure!(
-                changed.contains(&path) && !args[3..].contains(&path),
+                changed.contains(&path) && !args[2..].contains(&path),
                 "Selection changed; refresh files"
             );
             let full = self.root.join(path);
@@ -592,7 +593,11 @@ impl Checkout {
         match kind {
             "commit" => {
                 let app = manager.app()?;
-                return app.git.operation("checkout.commit_selected.request", details, &self.root, None, self.cancel.clone()).await
+                // A release request can time out before Git admits it. Cancel the
+                // waiting transaction, but never interrupt an admitted settlement.
+                let cancel = self.cancel.child_token();
+                let _cancel_on_drop = cancel.clone().drop_guard();
+                return app.git.commit_files(&self.root, details, Some((&self.sha, &self.branch)), cancel).await
                     .map_err(|_| anyhow::anyhow!("Commit did not settle successfully. Inspect HEAD, hooks, and signing before retrying."));
             }
             "push" | "tag" => {
@@ -651,6 +656,8 @@ pub(super) async fn execute(
             context.source_id(),
             context.session_id(),
             agent["id"],
+            agent["createdAt"],
+            agent["provider"],
             agent["workspaceId"],
             agent["cwd"],
             workspace["projectId"],

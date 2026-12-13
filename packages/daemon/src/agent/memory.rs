@@ -242,11 +242,6 @@ impl Owner {
             }
             Request::Suggest => unreachable!(),
         };
-        let _writer = if scope.is_some() {
-            Some(WRITES.lock().await)
-        } else {
-            None
-        };
         let (owner, mut entries) = tokio::task::spawn_blocking(move || {
             let entries = self.visible()?;
             Ok::<_, anyhow::Error>((self, entries))
@@ -405,7 +400,7 @@ pub(super) fn sensitive(value: &str) -> bool {
         Regex::new(concat!(
         r"(?i)://|@|-----BEGIN|\b(?:bearer|basic)\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{6,}|",
         r"(?:pass(?:word|wd|phrase)|private[ _-]?key|secret|token|api[ _-]?key|access[ _-]?key|authorization|cookie|credential|비밀번호|비밀키|인증키|토큰)|",
-        r"\b[A-Z_][A-Z0-9_]*\s*=\s*\S|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|<[/!]?passession-memory|\$\$SEC\d+\$\$|",
+        r"\b[A-Z_][A-Z0-9_]*\s*=\s*\S|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|<[/!]?(?:passession-memory|paseo-system)|\$\$SEC\d+\$\$|",
         r"\b(?:otp|pin|pwd|auth|key)\s*[:=]\s*\S|\.env\b|(?:[0-9][ -]?){13,19}"
     )).unwrap()
     });
@@ -497,7 +492,15 @@ pub(super) async fn execute(
         let page = manager
             .observe_timeline(&owner.session, &json!({"direction":"before","limit":80}))
             .await?;
+        super::desk::reauthorize(manager, context, agent, workspace).await?;
         return Ok(json!({"suggestions":suggestions(&page)}));
     }
+    if matches!(request, Request::List) {
+        let data = owner.apply(request).await?;
+        super::desk::reauthorize(manager, context, agent, workspace).await?;
+        return Ok(data);
+    }
+    let _writer = WRITES.lock().await;
+    super::desk::reauthorize(manager, context, agent, workspace).await?;
     owner.apply(request).await
 }

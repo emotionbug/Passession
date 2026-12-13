@@ -19,7 +19,12 @@ fn label(key: &str) -> String {
 }
 
 pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut sheet = Knowledge {
+        owner,
         location: desk::location(ui, &target),
         target,
         query: Field::new("", &label("example")).autofocus(),
@@ -189,6 +194,7 @@ impl Graph {
 
 struct Knowledge {
     target: PanelTarget,
+    owner: desk::binding::Session,
     location: String,
     query: Field,
     submitted: bool,
@@ -215,7 +221,9 @@ fn pair(body: &mut Body, actions: [(&str, &str, &str); 2]) {
 impl Knowledge {
     fn send(&mut self, ops: &mut SheetOps, action: &'static str, mut input: Value) {
         input["action"] = json!(action);
-        if desk::request(ops, &self.target, "knowledge", input, action) {
+        if self.owner.live(&ops.state, &self.target).is_some()
+            && desk::request(ops, &self.target, "knowledge", input, action)
+        {
             self.pending = Some(action);
             self.error = None;
         } else {
@@ -441,7 +449,27 @@ impl Knowledge {
             return false;
         };
         let anchor = &source["anchor"];
-        if result["id"] != anchor["id"] || result["workspaceId"] != anchor["workspaceId"] {
+        let Some((host, _)) = self.owner.live(&ops.state, &self.target) else {
+            return false;
+        };
+        let Some(workspace) = host.workspace(j::text(anchor, "workspaceId")) else {
+            return false;
+        };
+        if result["id"] != anchor["id"]
+            || result["workspaceId"] != anchor["workspaceId"]
+            || anchor["projectId"] != self.owner.project
+            || workspace["projectId"] != anchor["projectId"]
+            || workspace["workspaceDirectory"] != anchor["root"]
+            || !workspace["archivedAt"].is_null()
+            || !workspace["archivingAt"].is_null()
+            || host.agent(j::text(anchor, "id")).is_some_and(|agent| {
+                agent["internal"] == true
+                    || !agent["archivedAt"].is_null()
+                    || ["workspaceId", "provider", "createdAt", "cwd"]
+                        .iter()
+                        .any(|&key| agent[key] != anchor[key])
+            })
+        {
             return false;
         }
         let host_id = self.target.server_id.clone();
@@ -565,6 +593,10 @@ impl Sheet for Knowledge {
         if self.pending.is_some() {
             return SheetFlow::Stay;
         }
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            ops.toast(tr("work.unavailable"), true);
+            return SheetFlow::Close;
+        }
         self.error = None;
         if let Some(i) = id
             .strip_prefix("node:")
@@ -684,6 +716,10 @@ impl Sheet for Knowledge {
             return SheetFlow::Stay;
         }
         self.pending = None;
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            ops.toast(tr("work.unavailable"), true);
+            return SheetFlow::Close;
+        }
         match desk::result(ops, &self.target, result) {
             Err(error) => {
                 if tag == "search" {

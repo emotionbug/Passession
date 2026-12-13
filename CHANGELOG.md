@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.13.68 - 2026-12-13
 
 ### Added
 
+- Revise a mission from a new request, compare proposed changes and estimates, and review OMP requests for extra files. Simulate parallel work and save checkpoints before rerunning affected steps.
+- Connect requirements to implementation files and passing tests. Look up symbols, types and callers with a language server, choose tests for changed code and trace possible regressions to commits or worker edits.
+- Pin project tools and save session filters on **Work home**. Compare desktop or mobile screenshots with highlighted changes and possible layout issues.
 - **Session tools** now includes a project dashboard, session tree, context and timing breakdowns, OMP execution profiles, scoped team roles, quota-aware model recommendations, project memory and skill management.
 - **Mission board** schedules dependent tasks and independent work in parallel. Compare models, request a separate review, run a goal with limits, or share a reusable template.
 - **Work inbox** shows changes since you left or last acknowledged them. Configure event rules and optional external alerts, inspect recorded changes by agent, and browse downloadable artifacts.
@@ -24,6 +27,9 @@
 ### Fixed
 
 - Reopen a never-used OMP session after a restart, even before OMP writes its first file. If an existing conversation's file is missing, saved messages remain visible with recovery instructions instead of repeated sync attempts.
+- Interrupting work now checks the exact worker turn and cancels pending automatic repairs. Linked workers count toward available capacity, including across nested directories.
+- Reject outdated approvals after a changed checkout, branch, session or host. Mobile shares stay with the chosen session. Session alerts need fresh approval if the original session has been replaced.
+- Opening a pinned or related tool now leaves the destination open on desktop and mobile.
 - A late acknowledgment, reconnect or Stop no longer replays an accepted instruction or cancels a replacement turn. Normal direct WebSocket disconnects return the peer's close status.
 - Session notes stay with their project. Duplicate context is reduced, and only authorized requests can include saved memory.
 - GitHub confirmations expire on changes and cannot be reused. If a reply is lost, refresh and check GitHub before retrying. Duplicate submissions are blocked for three minutes on the running host.

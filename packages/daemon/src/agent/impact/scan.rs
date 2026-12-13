@@ -87,7 +87,7 @@ fn source(path: &str) -> bool {
         )
 }
 
-pub(super) fn root(cwd: &Path, workspace: &Path) -> Result<PathBuf> {
+pub(in crate::agent) fn root(cwd: &Path, workspace: &Path) -> Result<PathBuf> {
     ensure!(
         cwd.is_absolute() && workspace.is_absolute(),
         "Invalid directory"
@@ -101,7 +101,7 @@ pub(super) fn root(cwd: &Path, workspace: &Path) -> Result<PathBuf> {
 }
 
 // Bound directory entries, not just successful matches. A query with zero hits must still finish.
-fn inventory(
+pub(in crate::agent) fn inventory(
     root: &Path,
     query: &str,
     limit: usize,
@@ -156,12 +156,20 @@ fn inventory(
     Ok((paths, partial))
 }
 
-pub(super) fn files(root: &Path, query: &str, cancel: &CancellationToken) -> Result<Value> {
+pub(in crate::agent) fn files(
+    root: &Path,
+    query: &str,
+    cancel: &CancellationToken,
+) -> Result<Value> {
     let (paths, partial) = inventory(root, query, 48, cancel)?;
     Ok(json!({"paths":paths,"partial":partial}))
 }
 
-fn read(root: &Path, path: &str, remaining: &mut usize) -> Result<(String, String)> {
+pub(in crate::agent) fn read(
+    root: &Path,
+    path: &str,
+    remaining: &mut usize,
+) -> Result<(String, String)> {
     ensure!(source(path), "Choose a relative source file");
     let mut full = root.to_path_buf();
     for part in path.split('/') {
@@ -206,7 +214,12 @@ fn read(root: &Path, path: &str, remaining: &mut usize) -> Result<(String, Strin
     ))
 }
 
-pub(super) fn locate(root: &Path, path: &str, line: u64, revision: &str) -> Result<Value> {
+pub(in crate::agent) fn locate(
+    root: &Path,
+    path: &str,
+    line: u64,
+    revision: &str,
+) -> Result<Value> {
     let mut remaining = PER_FILE;
     let (code, current) = read(root, path, &mut remaining)?;
     ensure!(

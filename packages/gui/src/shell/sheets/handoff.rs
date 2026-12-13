@@ -4,6 +4,7 @@ use makepad_widgets::*;
 use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
 
+use super::desk::binding::Session;
 use super::inbox::{live_host, matches_target, open_destination};
 use super::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, apply_ops, hint};
 use crate::common::paint::rect;
@@ -54,9 +55,12 @@ pub(crate) fn open_at_cursor(
         ui.toast(tr("work.unavailable"), true);
         return;
     }
-    let provider = j::text(agent, "provider").to_owned();
+    let Some(owner) = Session::capture(host, &target, agent) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let model = j::text_or(&agent["runtimeInfo"], "model", j::text(agent, "model")).to_owned();
-    let sheet = HandoffSheet::new(target, boundary, provider, model);
+    let sheet = HandoffSheet::new(target, boundary, owner, model);
     let mut ops = SheetOps::new(ui);
     sheet.request_brief(&mut ops);
     sheet.request_models(&mut ops);
@@ -267,6 +271,20 @@ impl ModelPicker {
     }
 }
 
+// The host determines OMP family support, including custom provider IDs.
+fn available_for_native(agent: &Value) -> bool {
+    !hosts::is_archived(agent)
+        && agent["running"] != true
+        && agent["activeTurn"].is_null()
+        && !matches!(
+            j::text(agent, "status"),
+            "running" | "starting" | "stopping"
+        )
+        && j::array(agent, "queuedMessages").is_empty()
+        && j::array(agent, "pendingPermissions").is_empty()
+        && agent["pendingPermissionCount"].as_u64().unwrap_or(0) == 0
+}
+
 fn empty_composer(draft: &Value) -> bool {
     j::text(draft, "text").is_empty()
         && j::array(draft, "images").is_empty()
@@ -297,7 +315,7 @@ fn suggested_destination(
 struct HandoffSheet {
     source: PanelTarget,
     boundary: Value,
-    source_provider: String,
+    owner: Session,
     source_model: String,
     native_omp: bool,
     brief: Option<Brief>,
@@ -316,16 +334,11 @@ struct HandoffSheet {
 }
 
 impl HandoffSheet {
-    fn new(
-        source: PanelTarget,
-        boundary: Value,
-        source_provider: String,
-        source_model: String,
-    ) -> Self {
+    fn new(source: PanelTarget, boundary: Value, owner: Session, source_model: String) -> Self {
         Self {
             source,
             boundary,
-            source_provider,
+            owner,
             source_model,
             native_omp: false,
             brief: None,
@@ -383,7 +396,7 @@ impl HandoffSheet {
             .unwrap_or(&Value::Null);
         host.supports("agentStructuredHandoff")
             && source_matches(agent, &self.source, &self.boundary)
-            && (self.source_provider.is_empty() || agent["provider"] == self.source_provider)
+            && self.owner.matches(host, &self.source, agent)
     }
 
     fn matches_brief(&self, body: &Value) -> bool {
@@ -429,6 +442,14 @@ impl HandoffSheet {
         let host = &self.source.server_id;
         let workspace = &self.source.workspace_id;
         let id = self.source.id.as_deref().unwrap_or_default();
+        if !self
+            .owner
+            .live(&ops.state, &self.source)
+            .is_some_and(|(_, agent)| available_for_native(agent))
+        {
+            self.form_error = Some(tr("work.unavailable"));
+            return SheetFlow::Stay;
+        }
         let key = composer::drafts::draft_key(host, workspace, id);
         let empty = composer::service::with(|svc| {
             svc.drafts.is_loaded()
@@ -834,7 +855,7 @@ impl Sheet for HandoffSheet {
                     && self.catalog_error.is_none()
                 {
                     self.picker.loaded(destinations(body), |choices| {
-                        suggested_destination(choices, &self.source_provider, &self.source_model)
+                        suggested_destination(choices, &self.owner.provider, &self.source_model)
                     });
                 }
             }
@@ -991,7 +1012,7 @@ mod tests {
         let boundary = json!({"boundaryCursor":{"epoch":"old","seq":12}});
         assert!(source_matches(&Value::Null, &target, &boundary));
         assert!(!source_matches(&Value::Null, &target, &json!({})));
-        let sheet = HandoffSheet::new(target, boundary, "omp".into(), String::new());
+        let sheet = HandoffSheet::new(target, boundary, Session::default(), String::new());
         let mut reply = json!({"agentId":"source","handoff":{"goal":"before"},
             "boundaryCursor":{"epoch":"old","seq":12}});
         assert!(sheet.matches_brief(&reply));
@@ -1022,6 +1043,23 @@ mod tests {
         picker.refresh();
         picker.loaded(catalog(json!([{"id":"a"}])), |_| Some(0));
         assert!(picker.current().is_none());
+    }
+
+    #[test]
+    fn native_commands_require_an_idle_omp_source() {
+        let idle = json!({"status":"idle","provider":"omp"});
+        assert!(available_for_native(&idle));
+        for (key, value) in [
+            ("status", json!("running")),
+            ("activeTurn", json!({"turnId":"next"})),
+            ("pendingPermissionCount", json!(1)),
+            ("queuedMessages", json!([{"id":"pending"}])),
+            ("running", json!(true)),
+        ] {
+            let mut agent = idle.clone();
+            agent[key] = value;
+            assert!(!available_for_native(&agent));
+        }
     }
 
     #[test]

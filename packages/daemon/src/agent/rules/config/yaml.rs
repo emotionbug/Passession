@@ -426,6 +426,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn nested_model_ids_keep_catalog_suffixes_distinct_from_effort() -> Result<()> {
+        let chain = "router/vendor/chat:free:high, router/vendor/other:free";
+        let raw = patch("", &[("modelRoles.plan".into(), chain.into())].into())?;
+        assert_eq!(roles(&raw)?["plan"], chain);
+        for invalid in [
+            "provider:bad/model",
+            "router/chat:",
+            "router/chat::high",
+            "router/chat:token",
+        ] {
+            assert!(!role(invalid));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ambiguous_yaml_and_credential_shaped_selectors_are_not_projected() -> Result<()> {
         let raw = "modelRoles:\n  default: auth/secret-value\n  smol: https://user:private@example.test\n";
         assert!(roles(raw)?.is_empty());

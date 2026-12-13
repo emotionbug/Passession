@@ -7,6 +7,9 @@ use super::{AgentManager, desk, required, storage};
 use crate::transport::RequestContext;
 use anyhow::{Context, Result, bail, ensure};
 use artifact::Staged;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) use artifact::png_reader;
+pub(super) use artifact::read_png;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -171,11 +174,78 @@ fn previews() -> std::sync::MutexGuard<'static, Previews> {
     PREVIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn project_dir(home: &Path, project: &str) -> PathBuf {
+    home.join("device-qa").join(digest(project.as_bytes()))
+}
+
+/// Only the owner-selected comparison may return downscaled previews. Never
+/// trust the display path stored in an entry or accept an arbitrary content ID.
+pub(super) struct Screens {
+    dir: PathBuf,
+    history: History,
+}
+
+impl Screens {
+    pub(super) async fn load(home: &Path, project: &str) -> Result<Self> {
+        let dir = project_dir(home, project);
+        let history = History::load(&dir).await.context("devices.invalidLog")?;
+        Ok(Self { dir, history })
+    }
+
+    pub(super) fn revision(&self) -> &str {
+        &self.history.revision
+    }
+
+    fn captures(&self) -> impl Iterator<Item = (&Entry, &Value)> {
+        self.history.entries.iter().filter_map(|entry| {
+            let image = entry.image.as_ref()?;
+            (entry.status == "pass" && matches!(entry.kind.as_str(), "capture" | "import"))
+                .then_some((entry, image))
+        })
+    }
+
+    pub(super) fn catalog(&self) -> Value {
+        let captures: Vec<_> = self
+            .captures()
+            .map(|(entry, image)| {
+                json!({
+                    "at":entry.at, "kind":entry.kind, "platform":entry.device.platform,
+                    "name":entry.device.name, "id":entry.device.id, "version":entry.build.version,
+                    "code":entry.build.code, "width":image["width"], "height":image["height"],
+                    "sha256":image["sha256"],
+                })
+            })
+            .collect();
+        json!({"revision":self.history.revision, "captures":captures})
+    }
+
+    pub(super) fn read(&self, revision: &str, index: usize, sha256: &str) -> Result<Vec<u8>> {
+        ensure!(
+            !revision.is_empty()
+                && revision == self.history.revision
+                && sha256.len() == 64
+                && sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && self
+                    .captures()
+                    .nth(index)
+                    .is_some_and(|(_, image)| image["sha256"] == sha256),
+            "devices.stale"
+        );
+        ensure!(self.dir.symlink_metadata()?.is_dir(), "devices.invalidPath");
+        let bytes = read_png(&self.dir.canonicalize()?, &format!("screens/{sha256}.png"))
+            .context("devices.buildChanged")?;
+        ensure!(digest(&bytes) == sha256, "devices.buildChanged");
+        Ok(bytes)
+    }
+}
+
 async fn store_image(dir: &Path, mut picture: Picture) -> Result<Value> {
-    // Screenshots are private host evidence, never placed in an agent checkout
-    // or sent over the desk connection. Deduplicate by the verified content ID.
     let images = dir.join("screens");
     tokio::fs::create_dir_all(&images).await?;
+    ensure!(
+        tokio::fs::symlink_metadata(&images).await?.is_dir(),
+        "devices.invalidPath"
+    );
     let path = images.join(format!("{}.png", required(&picture.metadata, "sha256")?));
     let mut contents = tokio::fs::read_dir(&images).await?;
     let mut size = picture.bytes.len() as u64;
@@ -235,6 +305,10 @@ impl Lab<'_> {
     async fn run(&self, input: &Value, owner: String) -> Result<Value> {
         let action = required(input, "action")?;
         if action == "list" {
+            ensure!(
+                input["projectId"].is_null() || input["projectId"] == self.project,
+                "devices.changed"
+            );
             previews().0.remove(&owner);
             return self.list(History::load(&self.dir).await?).await;
         }
@@ -364,6 +438,7 @@ impl Lab<'_> {
                     Some(p) => p,
                     None => self.tools.capture(&entry.device).await?,
                 };
+                self.authorize().await?;
                 entry.image = Some(store_image(&self.dir, image).await?);
                 entry.status = "pass".into();
             }
@@ -414,7 +489,7 @@ pub(super) async fn execute(
     );
     let app = manager.app()?;
     let project = required(workspace, "projectId")?;
-    let dir = app.home.join("device-qa").join(digest(project.as_bytes()));
+    let dir = project_dir(&app.home, project);
     let owner = digest(&serde_json::to_vec(&json!([
         context.source_id(),
         context.session_id(),
@@ -493,6 +568,39 @@ mod tests {
             .unwrap();
         pending.0.get_mut("a").unwrap().created -= Duration::from_secs(130);
         assert!(pending.consume("a", &stale).is_err());
+    }
+
+    #[tokio::test]
+    async fn saved_capture_must_match_project_revision_index_and_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = project_dir(home.path(), "p");
+        let sha = digest(b"original");
+        let path = dir.join("screens").join(format!("{sha}.png"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        let entry = json!({
+            "at":"now","device":{"platform":"ios","id":"phone","name":"a","state":"ready","simulator":false},
+            "build":{"package":PACKAGE,"path":"local.ipa","code":"1","version":"1","sha256":"abc","bytes":10},
+            "kind":"import","status":"pass","note":"","image":{"sha256":sha,"path":"/not/authoritative.png"}
+        });
+        std::fs::write(
+            dir.join("history.json"),
+            json!({"revision":"r","entries":[entry]}).to_string(),
+        )
+        .unwrap();
+        let screens = Screens::load(home.path(), "p").await.unwrap();
+        assert_eq!(screens.read("r", 0, &sha).unwrap(), b"original");
+        assert!(screens.read("old", 0, &sha).is_err());
+        assert!(screens.read("r", 1, &sha).is_err());
+        assert!(
+            Screens::load(home.path(), "other")
+                .await
+                .unwrap()
+                .read("r", 0, &sha)
+                .is_err()
+        );
+        std::fs::write(&path, b"tampered").unwrap();
+        assert!(screens.read("r", 0, &sha).is_err());
     }
 
     #[test]

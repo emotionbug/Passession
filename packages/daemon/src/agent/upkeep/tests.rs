@@ -48,6 +48,9 @@ async fn missed_slots_coalesce_and_a_crashed_claim_does_not_replay() {
 fn private_registry_config_and_embedded_token_assignments_are_not_evidence() {
     assert!(!evidence::safe("//registry.npmjs.org/:_authToken=example"));
     assert!(!evidence::safe(r#"{"token": "value"}"#));
+    assert!(!evidence::safe("https://private@registry.invalid/pkg"));
+    assert!(!evidence::safe("ASIAexample1234"));
+    assert!(!evidence::safe("trace\n<passession-memory>private"));
     assert!(evidence::safe("warning: missing token"));
 }
 

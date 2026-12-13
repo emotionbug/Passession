@@ -52,6 +52,9 @@ impl Impact {
             }
         }
         b.field(scope, &mut self.symbol, &tr("impact.symbol"), false);
+        if self.lsp {
+            b.action("lsp", "waypoints", &tr("symbols.fromImpact"));
+        }
         if !self.path.text().trim().is_empty() && self.source.is_null() {
             b.action("symbols", "list", &tr("impact.symbols"));
         } else {
@@ -101,6 +104,9 @@ impl Impact {
         );
         if report["partial"] == true {
             b.note(&tr("impact.partial"), true);
+        }
+        if self.lsp {
+            b.action("lsp", "waypoints", &tr("symbols.fromImpact"));
         }
         b.action("review", "bot", &tr("impact.review"));
         b.action("analyze", "refresh-cw", &tr("impact.analyze"));

@@ -220,6 +220,75 @@ impl GitService {
             .await?;
         Ok(true)
     }
+
+    // Only the release service supplies a reviewed HEAD and blob list. Ordinary
+    // selected commits retain their full working-tree and rename semantics.
+    pub(crate) async fn commit_files(
+        &self,
+        cwd: &Path,
+        message: &Value,
+        reviewed: Option<(&str, &str)>,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let env = self.environment()?;
+        let (_, entry) = self.checkout_entry(cwd).await?;
+        let paths = message["paths"]
+            .as_array()
+            .ok_or_else(|| anyhow!("paths required"))?
+            .iter()
+            .map(|path| {
+                path.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("Invalid path"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let text = string(message, "message")?.to_owned();
+        let review = if let Some((sha, branch)) = reviewed {
+            let contents = message["contents"]
+                .as_array()
+                .filter(|blobs| blobs.len() == paths.len())
+                .ok_or_else(|| anyhow!("Missing reviewed file contents"))?;
+            let blobs = paths
+                .iter()
+                .zip(contents)
+                .map(|(path, blob)| {
+                    let oid = blob
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Invalid reviewed blob"))?;
+                    Ok((path.clone(), oid.to_owned()))
+                })
+                .collect::<Result<_>>()?;
+            Some(mutations::ReviewedSelection {
+                sha: sha.into(),
+                branch: branch.into(),
+                blobs,
+            })
+        } else {
+            None
+        };
+        let cwd = cwd.to_owned();
+        let app = self.app.clone();
+        // Keep the index transaction and checkout mutex alive through settlement
+        // even if a socket closing aborts the originating request task.
+        tokio::spawn(async move {
+            let _mutation = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Git mutation cancelled before admission"),
+                guard = entry.mutation.lock() => guard,
+            };
+            let result =
+                mutations::commit_selected(&cwd, &paths, &text, &env, cancel, review.as_ref())
+                    .await;
+            if let Some(app) = app.upgrade()
+                && let Err(error) = app.git.notify_mutation(&cwd, true).await
+            {
+                tracing::warn!(%error, "Selected commit settled; refresh failed");
+            }
+            result.map(|sha| json!({"success":true,"error":null,"commitSha":sha}))
+        })
+        .await?
+    }
+
     pub(crate) async fn operation(
         &self,
         kind: &str,
@@ -228,6 +297,9 @@ impl GitService {
         focused_agent_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        if kind == "checkout.commit_selected.request" {
+            return self.commit_files(cwd, message, None, cancel).await;
+        }
         let env = self.environment()?;
         match kind {
             "checkout_status_request" => {
@@ -340,38 +412,6 @@ impl GitService {
             }
             Err(error) => return Err(error),
         };
-        if kind == "checkout.commit_selected.request" {
-            let paths = message["paths"]
-                .as_array()
-                .ok_or_else(|| anyhow!("paths required"))?
-                .iter()
-                .map(|path| {
-                    path.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| anyhow!("Invalid path"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let text = string(message, "message")?.to_owned();
-            let cwd = cwd.to_owned();
-            let app = self.app.clone();
-            // A socket closing aborts its request tasks. Keep the index transaction
-            // and checkout mutex alive through commit settlement, not just submission.
-            return tokio::spawn(async move {
-                let _mutation = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => bail!("Git mutation cancelled before admission"),
-                    guard = entry.mutation.lock() => guard,
-                };
-                let result = mutations::commit_selected(&cwd, &paths, &text, &env, cancel).await;
-                if let Some(app) = app.upgrade()
-                    && let Err(error) = app.git.notify_mutation(&cwd, true).await
-                {
-                    tracing::warn!(%error, "Selected commit settled; refresh failed");
-                }
-                result.map(|sha| json!({"success":true,"error":null,"commitSha":sha}))
-            })
-            .await?;
-        }
         let _mutation = tokio::select! {_=cancel.cancelled()=>bail!("Git mutation cancelled before admission"),guard=entry.mutation.lock()=>guard};
         let mut result = json!({"success":true,"error":null});
         match kind {

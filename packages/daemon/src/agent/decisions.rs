@@ -31,7 +31,42 @@ const TURN_LIMIT: Duration = Duration::from_secs(30 * 60);
 #[derive(Default)]
 pub(super) struct Service {
     lanes: storage::KeyLocks,
-    active: Mutex<HashMap<String, CancellationToken>>,
+    active: Mutex<HashMap<String, Active>>,
+}
+
+struct Active {
+    parent: String,
+    workers: Vec<String>,
+    stop: CancellationToken,
+}
+
+impl Service {
+    pub(super) async fn stop_parent(&self, parent: &str) {
+        for run in self.active.lock().await.values() {
+            if run.parent == parent || run.workers.iter().any(|id| id == parent) {
+                run.stop.cancel();
+            }
+        }
+    }
+
+    // Stop can target a child as soon as it appears during initialization.
+    async fn register(&self, key: &str, id: &str) -> Result<()> {
+        let mut active = self.active.lock().await;
+        let run = active.get_mut(key).context("Decision ended")?;
+        ensure!(!run.stop.is_cancelled(), "Run canceled");
+        run.workers.push(id.to_owned());
+        Ok(())
+    }
+
+    pub(super) async fn admit(&self, key: &str, id: &str) -> Result<()> {
+        let active = self.active.lock().await;
+        let run = active.get(key).context("Decision ended")?;
+        ensure!(
+            !run.stop.is_cancelled() && run.workers.iter().any(|worker| worker == id),
+            "Run canceled or worker changed"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -82,6 +117,16 @@ fn policy(family: &str) -> Option<&'static str> {
 }
 
 impl Model {
+    fn matches(&self, actual: &str, policy: &str) -> bool {
+        // OMP reports the native provider/account as part of the selector.
+        // The same model name under another account is not interchangeable.
+        if policy == "ask" {
+            self.model == actual
+        } else {
+            model_name(actual).eq_ignore_ascii_case(model_name(&self.model))
+        }
+    }
+
     async fn policy(&self, app: &AppState, cwd: &str, mode: Mode) -> Result<&'static str> {
         let provider = app.providers.entry(&self.provider)?;
         let mode = if mode == Mode::Debate {
@@ -405,7 +450,13 @@ pub(super) async fn execute(
         app,
     };
     let _lane = manager.decisions.lanes.lock(&job.key).await;
-    let live = manager.decisions.active.lock().await.get(&job.key).cloned();
+    let live = manager
+        .decisions
+        .active
+        .lock()
+        .await
+        .get(&job.key)
+        .map(|run| run.stop.clone());
     let mut previous = job.load().await?;
     if let Some(run) = &mut previous
         && run.phase == Phase::Running
@@ -494,7 +545,14 @@ pub(super) async fn execute(
         {
             let mut active = app.agents.decisions.active.lock().await;
             ensure!(active.len() < MAX_RUNS, "Too many active decision runs");
-            active.insert(key.clone(), job.stop.clone());
+            active.insert(
+                key.clone(),
+                Active {
+                    parent: job.parent.clone(),
+                    workers: Vec::new(),
+                    stop: job.stop.clone(),
+                },
+            );
         }
         if let Err(error) = job.save(&run).await {
             app.agents.decisions.active.lock().await.remove(&key);
@@ -731,16 +789,21 @@ impl Job {
         let result: Result<evidence::Outcome> = async {
             let manager = &self.app.agents;
             let team = if debate && policy == "ask" {
-                Some(manager.team_locks.lock(&self.project).await)
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => bail!("Run canceled"),
+                    guard = manager.team_locks.lock(&self.project) => Some(guard),
+                }
             } else { None };
             let parent = self.check_source().await?;
             plan.validate(&parent)?;
-            ensure!(!self.stop.is_cancelled(), "Run canceled");
+            manager.decisions.register(&self.key, id).await?;
             let created = if debate {
                 self.create_debater(model, policy, id, attempt.slot).await?
             } else {
                 manager.create(&self.actor, json!({
-                "type":"agent.create.request", "workspaceId":self.workspace, "agentId":id,
+                 "kind":"mcp", "workspaceId":self.workspace, "agentId":id,
+                 "provider":model.provider, "cwd":self.cwd,
                 "labels":{"paseo.parent-agent-id":self.parent, "passession.decision":plan.mode},
                 "config":{"cwd":self.cwd, "provider":model.provider, "model":model.model,
                     "modeId":policy, "title":format!("{} · {}", model.provider, model.model.chars().take(72).collect::<String>())}
@@ -749,16 +812,16 @@ impl Job {
             let child = &created["liveSnapshot"];
             ensure!(child["id"] == id.as_str() && child["cwd"] == self.cwd && child["currentModeId"] == policy,
                 "Child identity or permission mode changed");
-            ensure!(reported(child).is_some_and(|actual| model_name(actual).eq_ignore_ascii_case(model_name(&model.model))),
+            ensure!(reported(child).is_some_and(|actual| model.matches(actual, policy)),
                 "Provider did not select the requested model");
             plan.validate(&self.check_source().await?)?;
             ensure!(!self.stop.is_cancelled(), "Run canceled");
-            let mut send = json!({"prompt":prompt, "unarchive":false, "requireIdle":true,
-                "clientMessageId":Uuid::new_v4().to_string()});
-            if debate {
-                send["expectedPersistence"] = json!({"provider":child["provider"],
-                    "sessionId":child["persistence"]["sessionId"], "nativeHandle":child["persistence"]["nativeHandle"]});
-            }
+            let send = json!({"prompt":prompt, "unarchive":false, "requireIdle":true,
+                "initialPrompt":true, "expectedManagedParent":self.parent, "decisionRun":self.key,
+                "expectedWorkerMode":policy, "expectedRuntimeModel":child["runtimeInfo"]["model"],
+                "clientMessageId":Uuid::new_v4().to_string(),
+                "expectedPersistence":{"provider":child["provider"],
+                    "sessionId":child["persistence"]["sessionId"], "nativeHandle":child["persistence"]["nativeHandle"]}});
             attempt.cost_usd = None;
             let receipt = manager.send_immediate(&self.actor, id, send).await?;
             drop(team);
@@ -767,7 +830,8 @@ impl Job {
             attempt.cost_usd = cost;
             ensure!(agent["lastTurnOutcome"] == "turn_completed", "Turn was interrupted");
             let actual = reported(&agent).context("Model unknown")?;
-            ensure!(model_name(actual).eq_ignore_ascii_case(model_name(&model.model)), "Model changed during execution");
+            ensure!(!self.stop.is_cancelled(), "Run canceled");
+            ensure!(model.matches(actual, policy), "Model changed during execution");
             if debate {
                 ensure!(agent["currentModeId"] == policy && agent["provider"] == model.provider
                     && actual.len() <= 512 && evidence::safe_debate_text(actual), "Debate identity changed");
@@ -843,28 +907,35 @@ impl Job {
     async fn wait(&self, id: &str, turn: &str, owned: bool) -> Result<Value> {
         let manager = &self.app.agents;
         let cancel = self.app.cancel.child_token();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => (),
-            _ = tokio::time::sleep(TURN_LIMIT) => (),
+            _ = self.stop.cancelled() => Err(anyhow::anyhow!("Run canceled")),
+            _ = tokio::time::sleep(TURN_LIMIT) => Err(anyhow::anyhow!("Decision turn time limit reached")),
             result = manager.wait_for_state(&self.actor, id, json!({"phase":"workflow-finish"}), cancel) => {
-                let (agent, permission) = result?;
-                ensure!(permission.is_null() && agent["lastTurnId"] == turn
-                    && (owned || agent["lastTurnOutcome"] == "turn_completed") && agent["archivedAt"].is_null(),
-                    "Turn was interrupted or replaced");
-                return Ok(agent);
+                result.and_then(|(agent, permission)| {
+                    ensure!(permission.is_null() && agent["lastTurnId"] == turn
+                        && (owned || agent["lastTurnOutcome"] == "turn_completed") && agent["archivedAt"].is_null(),
+                        "Turn was interrupted or replaced");
+                    Ok(agent)
+                })
             }
-        }
+        };
         // Watching an existing implementation confers no authority to stop it.
-        if owned
+        if result.is_err()
+            && owned
             && manager
-                .control(&self.actor, id, "cancel", json!({"expectedTurnId":turn}))
+                .stop_managed_turn(
+                    &self.actor,
+                    id,
+                    &self.parent,
+                    &json!({"expectedTurnId":turn}),
+                )
                 .await
                 .is_err()
         {
             return Err(StopFailed.into());
         }
-        bail!("Decision stopped or turn time limit reached")
+        result
     }
 }
 
@@ -890,6 +961,36 @@ mod tests {
         serde_json::from_value(json!({"mode":mode, "prompt":"Check the parser",
             "models":[{"provider":"omp","model":"one/reviewer"}]}))
         .unwrap()
+    }
+
+    #[test]
+    fn omp_review_cannot_switch_to_another_pin_with_the_same_model_name() {
+        let model = &plan("review").models[0];
+        assert!(model.matches("one/reviewer", "ask"));
+        assert!(!model.matches("two/reviewer", "ask"));
+        assert!(!model.matches("one/alias/reviewer", "ask"));
+    }
+
+    #[tokio::test]
+    async fn operator_takeover_of_one_parallel_worker_revokes_the_next_dispatch() {
+        let service = Service::default();
+        let stop = CancellationToken::new();
+        service.active.lock().await.insert(
+            "key".into(),
+            Active {
+                parent: "parent".into(),
+                workers: Vec::new(),
+                stop: stop.clone(),
+            },
+        );
+        service.register("key", "worker").await.unwrap();
+        service.register("key", "second").await.unwrap();
+        service.admit("key", "worker").await.unwrap();
+        service.stop_parent("other").await;
+        assert!(!stop.is_cancelled());
+        service.stop_parent("worker").await;
+        assert!(stop.is_cancelled());
+        assert!(service.admit("key", "second").await.is_err());
     }
 
     #[test]

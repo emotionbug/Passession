@@ -249,7 +249,7 @@ impl Teams {
         } else {
             super::routing::advisory(report, role, model)
         };
-        let body = format!(
+        let mut body = format!(
             "{} · {model} · {}\n{}\n{advisory}\n{}",
             role_label(role),
             effort_label(settings.effort),
@@ -257,7 +257,24 @@ impl Teams {
             tr("teams.confirmAssignment")
         );
         let reviewed = model.to_owned();
-        self.assignment(role).reviewed_model = Some(reviewed);
+        let assignment = self.assignment(role);
+        if role == Role::Implement {
+            let files = assignment.files.text();
+            if !files.trim().is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&tr("ompProfiles.files"));
+                for file in files
+                    .lines()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .take(32)
+                {
+                    body.push('\n');
+                    body.push_str(&file[..file.floor_char_boundary(256)]);
+                }
+            }
+        }
+        assignment.reviewed_model = Some(reviewed);
         self.confirm(ops, "start", &body)
     }
 

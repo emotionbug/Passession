@@ -7,6 +7,12 @@ pub(in crate::agent) struct ManagedWork {
     revision: u64,
     independent: bool,
     delegation: Option<DelegatedTurn>,
+    pub(super) workflow: Option<CancellationToken>,
+}
+
+pub(super) enum ManagedStop {
+    Linked(String),
+    Workflow,
 }
 
 struct DelegatedTurn {
@@ -16,6 +22,12 @@ struct DelegatedTurn {
 
 impl ManagedWork {
     pub(super) fn started(&mut self, input: &Value, operator: bool, turn: &str) {
+        if let Some(previous) = self.workflow.take() {
+            previous.cancel();
+        }
+        if !operator && input["workflowStep"] == true {
+            self.workflow = Some(CancellationToken::new());
+        }
         self.revision += 1;
         self.independent =
             input["initialPrompt"] != true && (operator || !input["delegationId"].is_string());
@@ -32,6 +44,9 @@ impl ManagedWork {
             self.revision += 1;
             self.independent = true;
             self.delegation = None;
+            if let Some(workflow) = self.workflow.take() {
+                workflow.cancel();
+            }
         } else if !self.independent
             && input["delegationId"].is_string()
             && let Some(turn) = turn
@@ -302,7 +317,29 @@ impl AgentManager {
         result.and(closed)
     }
 
-    pub(super) async fn stop_user_work(&self, id: &str, input: &Value) -> Result<Value> {
+    /// A workflow's cancellation authority ends at detach, replacement, or a
+    /// direct operator steer (which keeps the same provider turn ID).
+    pub(in crate::agent) async fn stop_managed_turn(
+        &self,
+        actor: &Value,
+        id: &str,
+        parent: &str,
+        target: &Value,
+    ) -> Result<bool> {
+        let _resident = self.keep_runtime(id).await;
+        self.authorize(actor, id).await?;
+        let reply = self
+            .stop_user_work(id, target, Some(ManagedStop::Linked(parent.to_owned())))
+            .await?;
+        Ok(reply["status"] != "superseded")
+    }
+
+    pub(super) async fn stop_user_work(
+        &self,
+        id: &str,
+        input: &Value,
+        managed: Option<ManagedStop>,
+    ) -> Result<Value> {
         let expected = input.get("expectedDelegation").cloned();
         let expected_turn = input.get("expectedTurnId").cloned();
         let message = text(input, "expectedMessageId").map(str::to_owned);
@@ -373,6 +410,21 @@ impl AgentManager {
                     manager.drain_events(cell).await?;
                 }
                 let data = cell.data.lock().await;
+                let owned = match &managed {
+                    Some(ManagedStop::Linked(owner)) => {
+                        !data.work.independent
+                            && parent(&data.snapshot, children.local_server.as_deref())
+                                == Some(owner.as_str())
+                            && matches_turn(&data.snapshot)
+                    }
+                    Some(ManagedStop::Workflow) => {
+                        data.work.workflow.is_some() && (!scoped || matches_turn(&data.snapshot))
+                    }
+                    None => true,
+                };
+                if !owned {
+                    return Ok(json!({"status":"superseded"}));
+                }
                 if run.as_ref().is_some_and(|run| !run.current(&data)) {
                     if scoped {
                         bail!("Agent work changed. Nothing was stopped.");
@@ -386,6 +438,9 @@ impl AgentManager {
                 }
                 data.session.is_some() && !data.owner_ended
             } else {
+                if managed.is_some() {
+                    return Ok(json!({"status":"not_running"}));
+                }
                 if scoped {
                     let snapshot = manager
                         .agent_snapshot(&id)
@@ -397,10 +452,10 @@ impl AgentManager {
                 }
                 false
             };
-            if let Some(expected) = expected {
-                let owner = required(&expected, "parentAgentId")?;
-                let server = required(&expected, "parentServerId")?;
-                let delegation = required(&expected, "id")?;
+            if let Some(expected) = &expected {
+                let owner = required(expected, "parentAgentId")?;
+                let server = required(expected, "parentServerId")?;
+                let delegation = required(expected, "id")?;
                 let snapshot = manager
                     .agent_snapshot(&id)
                     .await?
@@ -421,6 +476,12 @@ impl AgentManager {
                 if data.work.independent || !data.work.delegated(&data.snapshot, delegation) {
                     return Ok(json!({"status":"superseded"}));
                 }
+            }
+            // Never cancel a pending automatic run on a stale or delegated Stop.
+            // A confirmed operator Stop also covers gaps between worker turns.
+            if managed.is_none() && expected.is_none() {
+                manager.verification.stop_parent(&id);
+                manager.decisions.stop_parent(&id).await;
             }
             let result = if let Some(cell) = current.as_ref().filter(|_| live) {
                 manager.interrupt_work(&id, cell, true).await

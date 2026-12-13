@@ -1,0 +1,8 @@
+Added
+- Review changes to active OMP missions, approve file requests, compare schedules and restart affected steps from checkpoints.
+- Pin tools and filters, inspect code with LSP, select tests for edits and track evidence by requirement. Compare screenshots and trace regressions.
+
+Fixed
+- Safer stops, reconnects, shares and release confirmations.
+
+Full notes: https://github.com/emotionbug/Passession/releases

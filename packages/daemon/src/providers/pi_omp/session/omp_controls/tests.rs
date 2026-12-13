@@ -302,6 +302,7 @@ fn fake_native_omp() {
                 assert_eq!(q["modelId"], "one");
                 match q["provider"].as_str().unwrap() {
                     "kiro-existing-team" => provider = "kiro-existing-team",
+                    "kiro-ignored-team" => {}
                     "kiro-work-team" if cached_model_loaded => provider = "kiro-work-team",
                     "kiro-work-team" => {
                         error(&q, "Model not found: kiro-work-team/one");
@@ -2876,6 +2877,10 @@ async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
     let switched = until(&mut events, |e| e["model"] == "kiro-work-team/one").await;
     assert_eq!(switched["runtimeInfo"]["sessionId"], "source");
     for (model, error) in [
+        (
+            "kiro-ignored-team/one",
+            "OMP did not select the exact requested model kiro-ignored-team/one",
+        ),
         (
             "kiro-absent-team/one",
             "Model not found: kiro-absent-team/one",

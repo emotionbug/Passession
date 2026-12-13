@@ -41,6 +41,8 @@ impl Kind {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Scope {
     server: String,
+    #[serde(default)]
+    created_at: String,
     workspace: String,
     project: String,
     cwd: String,
@@ -57,6 +59,7 @@ impl Scope {
         );
         Ok(Self {
             server: required(&app.transport.identity(), "serverId")?.into(),
+            created_at: required(agent, "createdAt")?.into(),
             workspace: required(agent, "workspaceId")?.into(),
             project: required(workspace, "projectId")?.into(),
             cwd: required(agent, "cwd")?.into(),
@@ -72,7 +75,12 @@ impl Scope {
         };
         Ok(
             Self::new(app, &agent, &workspace).is_ok_and(|scope| scope == *self)
-                && super::desk::in_directory(&workspace, &self.cwd).await,
+                && super::desk::in_directory(&workspace, &self.cwd).await
+                && app
+                    .projects
+                    .project(&self.project)
+                    .await?
+                    .is_some_and(|project| project["archivedAt"].is_null()),
         )
     }
 }
@@ -129,7 +137,12 @@ struct Rule {
 impl Rule {
     fn configure(&mut self, choices: Choices, now: i64) {
         self.github.configure(&self.choices, &choices, now);
-        if self.choices.channels != choices.channels || self.choices.notify != choices.notify {
+        // A queued alert carries its session, not the repository. Never let
+        // authorizing a replacement origin release the former origin's alerts.
+        if self.choices.channels != choices.channels
+            || self.choices.notify != choices.notify
+            || self.choices.repository != choices.repository
+        {
             self.enabled = now;
             self.delivery.clear();
         }
@@ -292,11 +305,29 @@ pub(super) async fn execute(
     let id = required(agent, "id")?;
     let scope = Scope::new(&app, agent, workspace)?;
     let runtime = &manager.notifications.signals;
-    let origin = github::origin(&app, &scope.cwd).await;
-    let can_deliver = context.allows("daemon.manage");
-    let destinations = Destinations::read(&app).await;
+    let (origin, destinations) =
+        tokio::join!(github::origin(&app, &scope.cwd), Destinations::read(&app));
     let _guard = runtime.gate.lock().await;
     let mut store = Store::load(&app).await?;
+    ensure!(
+        scope.active(&app, id).await?
+            && context.is_live()
+            && !context.is_routed()
+            && !context.is_host_channel()
+            && context.allows("automation.manage")
+            && context.allows("workspace.read"),
+        "Session unavailable"
+    );
+    let can_deliver = context.allows("daemon.manage");
+    // Never inherit alerts, external delivery grants or inbox items when a
+    // session ID is reused. Old records require fresh opt-in on this session.
+    if store
+        .rules
+        .get(id)
+        .is_some_and(|rule| rule.scope.created_at != scope.created_at)
+    {
+        store.rules.remove(id);
+    }
     if let Some(rule) = store.rules.get(id) {
         ensure!(rule.scope == scope, "Signal session scope changed");
     }
@@ -359,6 +390,35 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_origin_invalidates_queued_alerts_even_with_the_same_channel() {
+        let mut rule = Rule {
+            scope: Scope {
+                server: "server".into(),
+                workspace: "w".into(),
+                project: "p".into(),
+                cwd: "/repo".into(),
+                created_at: "first".into(),
+            },
+            revision: String::new(),
+            enabled: 0,
+            choices: Choices::default(),
+            github: github::Inbox::default(),
+            delivery: BTreeMap::new(),
+        };
+        let choices = |repo: &str| Choices {
+            repository: Some(repo.into()),
+            watch: BTreeSet::from([Kind::Issue]),
+            notify: BTreeSet::from([Kind::Issue]),
+            channels: BTreeMap::from([(Channel::Ntfy, "approved".into())]),
+        };
+        rule.configure(choices("org/old"), 10);
+        rule.configure(choices("org/new"), 20);
+        assert_eq!(rule.enabled, 20);
+        rule.configure(choices("org/new"), 30);
+        assert_eq!(rule.enabled, 20);
+    }
 
     #[test]
     fn event_subscription_is_bound_to_origin_and_destination_consent() {

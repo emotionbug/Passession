@@ -14,7 +14,12 @@ use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
 
 pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut sheet = Upkeep {
+        owner,
         location: desk::location(ui, &target),
         target,
         data: Value::Null,
@@ -214,6 +219,7 @@ impl Editor {
 
 struct Upkeep {
     target: PanelTarget,
+    owner: desk::binding::Session,
     location: String,
     data: Value,
     editor: Option<Editor>,
@@ -242,13 +248,11 @@ impl Upkeep {
     }
     fn request(&mut self, ops: &mut SheetOps, mut input: Value, passive: bool) {
         let action = j::text(&input, "action").to_owned();
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            self.error = Some(tr("work.unavailable"));
+            return;
+        }
         if action != "get" {
-            let project = inbox::session_owner(&ops.state, &self.target)
-                .and_then(|(host, _)| desk::project(host, &self.target));
-            if project.is_none() || project != self.data["projectId"].as_str() {
-                self.error = Some(tr("work.unavailable"));
-                return;
-            }
             input["projectId"] = self.data["projectId"].clone();
             input["revision"] = self.data["revision"].clone();
         }
@@ -437,7 +441,7 @@ impl Upkeep {
         let finding = &self.data["report"]["findings"][index];
         b.note(&label("review"), true);
         b.note(&proposal_text(finding), false);
-        if here(&self.data, &self.target) {
+        if here(&self.data, &self.target) && !busy(&self.data) {
             b.note(&label("draftHint"), false);
             b.action("draft", "message-square", &label("draft"));
         }
@@ -524,6 +528,10 @@ impl Sheet for Upkeep {
     }
     fn click(&mut self, cx: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
         if self.pending {
+            return SheetFlow::Stay;
+        }
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            self.error = Some(tr("work.unavailable"));
             return SheetFlow::Stay;
         }
         self.error = None;
@@ -657,6 +665,14 @@ impl Sheet for Upkeep {
         if generation.parse::<u64>().ok() != Some(self.generation) {
             return SheetFlow::Stay;
         }
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            self.pending = false;
+            if let Some(editor) = &mut self.editor {
+                editor.loading = false;
+            }
+            self.error = Some(tr("work.unavailable"));
+            return SheetFlow::Stay;
+        }
         if action == "catalog" {
             let Some(editor) = &mut self.editor else {
                 return SheetFlow::Stay;
@@ -700,6 +716,9 @@ impl Sheet for Upkeep {
                     "Maintenance files exceed the active OMP profile" => label("profile"),
                     _ => e,
                 })
+            }
+            Ok(data) if data["projectId"] != self.owner.project => {
+                self.error = Some(tr("work.unavailable"));
             }
             Ok(data) if action == "draft" => {
                 if let Some(i) = self.finding

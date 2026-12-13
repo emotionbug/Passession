@@ -252,15 +252,48 @@ fn selected_index_paths(bytes: &[u8]) -> Result<std::collections::BTreeSet<Strin
     Ok(paths)
 }
 
+pub(super) struct ReviewedSelection {
+    pub sha: String,
+    pub branch: String,
+    pub blobs: BTreeMap<String, String>,
+}
+
+impl ReviewedSelection {
+    // Check the isolated index, not the worktree: another writer may have
+    // changed a path after preview, including while waiting for the Git lock.
+    fn check_staged(&self, staged: &[u8]) -> Result<()> {
+        let mut expected = self.blobs.iter();
+        for row in std::str::from_utf8(staged)?.split_terminator('\0') {
+            let Some((info, path)) = row.split_once('\t') else {
+                bail!("Invalid Git index record");
+            };
+            let mut fields = info.split(' ');
+            if !matches!(fields.next(), Some("100644" | "100755"))
+                || expected
+                    .next()
+                    .is_none_or(|(name, oid)| name != path || fields.next() != Some(oid.as_str()))
+                || fields.next() != Some("0")
+            {
+                bail!("Release inputs changed. Refresh and review again.");
+            }
+        }
+        if expected.next().is_some() {
+            bail!("Release inputs changed. Refresh and review again.");
+        }
+        Ok(())
+    }
+}
+
 /// Commit full working-tree contents of exact changed paths, never the rest of
 /// the user's index. Build the commit from HEAD in a private index, then update
 /// only selected entries in a copy of the real index after Git advances HEAD.
-pub async fn commit_selected(
+pub(super) async fn commit_selected(
     cwd: &Path,
     paths: &[String],
     message: &str,
     env: &BTreeMap<String, String>,
     cancel: CancellationToken,
+    review: Option<&ReviewedSelection>,
 ) -> Result<String> {
     if message.trim().is_empty() || message.contains('\0') {
         bail!("Commit message is required and must not contain NUL");
@@ -377,6 +410,9 @@ pub async fn commit_selected(
             selected.insert(destination);
         }
     }
+    if review.is_some_and(|r| r.blobs.keys().ne(selected.iter())) {
+        bail!("Release inputs changed. Refresh and review again.");
+    }
     let selected: Vec<String> = selected.into_iter().collect();
     let mut inventory = vec![
         "--literal-pathspecs".into(),
@@ -403,6 +439,9 @@ pub async fn commit_selected(
         cancel.clone(),
     )
     .await?;
+    if review.is_some_and(|r| root != cwd || before.as_deref() != Some(r.sha.as_str())) {
+        bail!("Release inputs changed. Refresh and review again.");
+    }
     let preserved_index = scratch.path().join("preserved-index");
     tokio::fs::copy(&temporary_index, &preserved_index).await?;
     execute(
@@ -470,6 +509,51 @@ pub async fn commit_selected(
     for path in selected_index_paths(&staged)? {
         if selected.binary_search(&path).is_err() {
             bail!("Selected file became a directory; refresh before committing: {path}");
+        }
+    }
+    if let Some(review) = review {
+        review.check_staged(&staged)?;
+        // Adding a file underneath a former file can also delete its ancestor,
+        // which would be invisible to ls-files scoped to the selected names.
+        let changed = checked(
+            &root,
+            &[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                &review.sha,
+                "--",
+            ]
+            .map(str::to_owned),
+            &isolated,
+            cancel.clone(),
+            READ_LIMIT,
+            READ_TIMEOUT,
+        )
+        .await?;
+        if std::str::from_utf8(&changed)?
+            .split_terminator('\0')
+            .any(|path| !review.blobs.contains_key(path))
+            || text(
+                &root,
+                &["branch", "--show-current"],
+                &isolated,
+                cancel.clone(),
+            )
+            .await?
+                != review.branch
+            || text(
+                &root,
+                &["rev-parse", "--verify", "HEAD"],
+                &isolated,
+                cancel.clone(),
+            )
+            .await?
+                != review.sha
+        {
+            bail!("Release inputs changed. Refresh and review again.");
         }
     }
     if cancel.is_cancelled() {

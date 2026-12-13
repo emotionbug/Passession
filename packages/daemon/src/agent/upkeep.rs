@@ -414,6 +414,28 @@ pub(super) async fn execute(
     let action = required(input, "action")?;
     let _lane = LOCKS.lock(&path.to_string_lossy()).await;
     let mut existing = load(&app.home, &path).await?;
+    let recheck = || async {
+        let request = json!({"agentId":agent["id"], "workspaceId":workspace_id, "cwd":cwd});
+        let (current, directory) = super::desk::resolve(manager, context, &request).await?;
+        ensure!(
+            directory["projectId"] == project
+                && directory["cwd"] == workspace["cwd"]
+                && current["createdAt"] == agent["createdAt"]
+                && current["provider"] == agent["provider"],
+            "Session or directory changed"
+        );
+        ensure!(
+            context.is_live()
+                && !context.is_routed()
+                && !context.is_host_channel()
+                && context.allows("workspace.read")
+                && context.allows("workspace.write")
+                && context.allows("automation.manage"),
+            "Session tool not permitted"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    recheck().await?;
     if action == "get" {
         return Ok(view(&app, project, existing.as_ref()));
     }
@@ -457,16 +479,8 @@ pub(super) async fn execute(
                     .any(|m| m["isSelectable"] != false && m["id"] == plan.settings.model)),
             "{MODEL}"
         );
-        ensure!(
-            context.is_live()
-                && manager
-                    .agent_snapshot(required(agent, "id")?)
-                    .await?
-                    .is_some_and(|a| a["archivedAt"].is_null()
-                        && a["workspaceId"] == workspace_id
-                        && a["cwd"] == cwd),
-            "Session or directory changed"
-        );
+        plan.check(&app, project).await?;
+        recheck().await?;
         let next = enabled.then(|| plan.settings.next()).transpose()?;
         let mut state = Schedule {
             project: project.into(),
@@ -503,7 +517,7 @@ pub(super) async fn execute(
                 "{CONFLICT}"
             );
             state.plan.check(&app, project).await?;
-            ensure!(context.is_live(), "Session or directory changed");
+            recheck().await?;
             if action == "resume" {
                 ensure!(state.next.is_none(), "{CONFLICT}");
                 state.next = Some(state.plan.settings.next()?);
@@ -514,7 +528,10 @@ pub(super) async fn execute(
         }
         "draft" => {
             let report = state.report.as_ref().context(CONFLICT)?;
-            ensure!(here && input["run"] == report.run, "{CONFLICT}");
+            ensure!(
+                here && !state.busy() && input["run"] == report.run,
+                "{CONFLICT}"
+            );
             state.plan.check(&app, project).await?;
             let sources = evidence::read(&state.plan, vec![]).await?;
             ensure!(
@@ -524,6 +541,7 @@ pub(super) async fn execute(
                     .eq(report.sources.iter().map(|s| &s.digest)),
                 "Maintenance evidence changed; run again"
             );
+            recheck().await?;
         }
         "forget" => {
             ensure!(

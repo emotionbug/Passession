@@ -9,14 +9,18 @@ use paseo_gui_core::CoreError;
 use serde_json::{Value, json};
 
 use super::handoff::reviewed_draft;
-use super::inbox::{open_destination, session_owner};
+use super::inbox::open_destination;
 use super::{ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, desk};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
 use crate::shell::{PaseoShell, ui::Ui};
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let mut ops = SheetOps::new(ui);
-    let mut sheet = Releases::new(desk::location(ui, &target), target);
+    let mut sheet = Releases::new(desk::location(ui, &target), target, owner);
     sheet.request(cx, &mut ops, "inspect", json!({}));
     let id = shell.data.overlays.open_sheet(Box::new(sheet));
     apply_ops(shell, cx, ui, ops, Some(id));
@@ -87,6 +91,7 @@ impl Input {
 
 struct Releases {
     location: String,
+    owner: desk::binding::Session,
     studio: bool,
     target: PanelTarget,
     screen: Screen,
@@ -117,44 +122,65 @@ fn index(id: &str, prefix: &str) -> Option<usize> {
     id.strip_prefix(prefix)?.parse().ok()
 }
 
-struct Intent {
-    kind: String,
-    workflow: Option<String>,
-    publish: Option<bool>,
-}
+struct Intent(Value);
 
 impl Intent {
     fn matches(&self, checkout: &Value, data: &Value) -> bool {
         let plan = &data["plan"];
         let details = &plan["details"];
-        if let Some(workflow) = &self.workflow {
-            let inputs = &details["body"]["inputs"];
-            let expected = self
-                .publish
-                .map(|publish| if publish { "true" } else { "false" });
-            if details["workflow"].as_str() != Some(workflow.as_str())
-                || !inputs.is_object()
-                || inputs.get("publish").is_some() != expected.is_some()
-                || inputs["publish"].as_str() != expected
-            {
-                return false;
-            }
-        }
-        !j::text(data, "token").is_empty()
-            && plan["kind"] == self.kind
-            && details.is_object()
-            && checkout["sha"].is_string()
-            && ["sha", "repo", "branch"]
+        let op = &self.0;
+        if j::text(data, "token").is_empty()
+            || plan["kind"] != op["kind"]
+            || !details.is_object()
+            || !checkout["sha"].is_string()
+            || ["sha", "repo", "branch"]
                 .iter()
-                .all(|&key| plan[key] == checkout[key])
+                .any(|&key| plan[key] != checkout[key])
+        {
+            return false;
+        }
+        match j::text(op, "kind") {
+            "commit" => details["paths"] == op["paths"] && details["message"] == op["message"],
+            "push" => details["ref"] == format!("refs/heads/{}", j::text(checkout, "branch")),
+            "tag" => details["ref"] == format!("refs/tags/v{}", j::text(op, "version")),
+            "retry" => details["id"] == op["run"] && details["attempt"] == op["attempt"],
+            "publish" => {
+                details["tag_name"] == format!("v{}", j::text(op, "version"))
+                    && details["target_commitish"] == checkout["sha"]
+                    && details["body"] == op["notes"]
+            }
+            "dispatch" => {
+                let body = &details["body"];
+                let native = details["native"] == true;
+                let branch = if native {
+                    "main"
+                } else {
+                    j::text(checkout, "branch")
+                };
+                let Some(inputs) = op["inputs"].as_object() else {
+                    return false;
+                };
+                let Some(actual) = body["inputs"].as_object() else {
+                    return false;
+                };
+                details["workflow"] == op["workflow"]
+                    && body["ref"] == branch
+                    && actual.len() == inputs.len() + usize::from(native)
+                    && inputs
+                        .iter()
+                        .all(|(key, value)| actual.get(key) == Some(value))
+                    && (!native || body["inputs"]["checkout_ref"] == checkout["sha"])
+            }
+            _ => false,
+        }
     }
 
     fn acknowledged(&self, data: &Value) -> bool {
         data["success"] == true
-            && if self.kind == "commit" {
+            && if self.0["kind"] == "commit" {
                 !j::text(data, "commitSha").is_empty()
             } else {
-                data["kind"] == self.kind
+                data["kind"] == self.0["kind"]
             }
     }
 }
@@ -184,9 +210,10 @@ fn confirmation(host: &str, plan: &Value) -> (String, String, String) {
 }
 
 impl Releases {
-    fn new(location: String, target: PanelTarget) -> Self {
+    fn new(location: String, target: PanelTarget, owner: desk::binding::Session) -> Self {
         Self {
             location,
+            owner,
             target,
             studio: false,
             screen: Screen::Home,
@@ -239,7 +266,8 @@ impl Releases {
         input["sha"] = self.checkout["sha"].clone();
         input["repo"] = self.checkout["repo"].clone();
         input["branch"] = self.checkout["branch"].clone();
-        desk::request(ops, &self.target, "releases", input, tag)
+        self.owner.live(&ops.state, &self.target).is_some()
+            && desk::request(ops, &self.target, "releases", input, tag)
     }
 
     fn request(&mut self, cx: &mut Cx, ops: &mut SheetOps, action: &str, input: Value) {
@@ -252,12 +280,8 @@ impl Releases {
     }
 
     fn preview(&mut self, cx: &mut Cx, ops: &mut SheetOps, operation: Value) {
-        self.intent = Some(Intent {
-            kind: j::text(&operation, "kind").to_owned(),
-            workflow: operation["workflow"].as_str().map(str::to_owned),
-            publish: operation["inputs"].get("publish").map(|v| v == "true"),
-        });
         self.request(cx, ops, "preview", json!({"operation":operation}));
+        self.intent = Some(Intent(operation));
     }
 
     fn cancel_preview(&mut self, ops: &mut SheetOps) {
@@ -302,10 +326,6 @@ impl Releases {
     }
 
     fn draft(&self, ops: &mut SheetOps, provider: &str) -> SheetFlow {
-        if session_owner(&ops.state, &self.target).is_none() {
-            ops.toast(tr("work.unavailable"), true);
-            return SheetFlow::Close;
-        }
         let (title, intro, evidence) = match self.screen {
             Screen::Logs => (
                 "releaseDesk.logs",
@@ -451,6 +471,10 @@ impl Sheet for Releases {
         {
             return SheetFlow::Stay;
         }
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            ops.toast(tr("work.unavailable"), true);
+            return SheetFlow::Close;
+        }
         self.error = None;
         match id {
             "sheet:back" => {
@@ -573,7 +597,9 @@ impl Sheet for Releases {
                 "confirm" => self.intent.as_ref().is_some_and(|i| i.acknowledged(data)),
                 _ => true,
             };
-            valid.then_some(data).ok_or_else(|| tr("work.unavailable"))
+            (valid && self.owner.live(&ops.state, &self.target).is_some())
+                .then_some(data)
+                .ok_or_else(|| tr("work.unavailable"))
         });
         let data = match response {
             Ok(data) => data,
@@ -713,19 +739,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_preview_cannot_change_reviewed_paths_or_message() {
+        let checkout = json!({"repo":null,"branch":"main","sha":"123"});
+        let intent = Intent(json!({"kind":"commit","paths":["one"],"message":"intended"}));
+        let mut response = json!({"token":"one", "plan":{"kind":"commit","repo":null,"branch":"main",
+            "sha":"123","details":{"paths":["one"],"message":"intended"}}});
+        assert!(intent.matches(&checkout, &response));
+        response["plan"]["details"]["paths"] = json!(["one", "two"]);
+        assert!(!intent.matches(&checkout, &response));
+        response["plan"]["details"]["paths"] = json!(["one"]);
+        response["plan"]["details"]["message"] = json!("different");
+        assert!(!intent.matches(&checkout, &response));
+    }
+
+    #[test]
     fn stale_publication_preview_and_missing_acknowledgement_are_not_accepted() {
         let checkout = json!({"repo":"owner/repo","branch":"main","sha":"123"});
-        let intent = Intent {
-            kind: "dispatch".into(),
-            workflow: Some("build.yml".into()),
-            publish: Some(false),
-        };
+        let intent =
+            Intent(json!({"kind":"dispatch","workflow":"build.yml","inputs":{"publish":"false"}}));
         let mut data = json!({"token":"one","plan":{"repo":"owner/repo","branch":"main","sha":"123",
-            "kind":"dispatch","details":{"workflow":"build.yml","body":{"inputs":{}}}}});
+            "kind":"dispatch","details":{"workflow":"build.yml","body":{"ref":"main","inputs":{}}}}});
         assert!(!intent.matches(&checkout, &data));
         data["plan"]["details"]["body"]["inputs"]["publish"] = json!("true");
         assert!(!intent.matches(&checkout, &data));
         data["plan"]["details"]["body"]["inputs"]["publish"] = json!("false");
+        assert!(intent.matches(&checkout, &data));
+        data["plan"]["details"]["body"]["inputs"]["checkout_ref"] = json!("other");
+        assert!(!intent.matches(&checkout, &data));
+        data["plan"]["details"]["native"] = json!(true);
+        assert!(!intent.matches(&checkout, &data));
+        data["plan"]["details"]["body"]["inputs"]["checkout_ref"] = json!("123");
         assert!(intent.matches(&checkout, &data));
         data["plan"]["branch"] = json!("other");
         assert!(!intent.matches(&checkout, &data));
@@ -739,6 +782,7 @@ mod tests {
         let mut sheet = Releases::new(
             "host · /repo".into(),
             PanelTarget::agent("host", "workspace", "/repo", "source", ""),
+            desk::binding::Session::default(),
         );
         let mut run = json!({"run":{"id":1,"attempt":1},"assets":[{"id":10,"expired":false}]});
         sheet.update_run(&run);
@@ -757,6 +801,7 @@ mod tests {
         let mut sheet = Releases::new(
             "host · /repo".into(),
             PanelTarget::agent("host", "workspace", "/repo", "source", ""),
+            desk::binding::Session::default(),
         );
         sheet
             .inputs

@@ -14,12 +14,17 @@ const SCOPES: [&str; 3] = ["session", "project", "host"];
 const MODES: [&str; 2] = ["relevant", "pinned"];
 
 pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+    let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
+        ui.toast(tr("work.unavailable"), true);
+        return;
+    };
     let Some((host, _)) = super::inbox::session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
     let mut sheet = Memory {
         host: host.display_label(),
+        owner,
         target,
         pending: None,
         confirmation: None,
@@ -56,6 +61,7 @@ struct Draft {
 
 struct Memory {
     host: String,
+    owner: desk::binding::Session,
     target: PanelTarget,
     pending: Option<&'static str>,
     confirmation: Option<Value>,
@@ -99,7 +105,9 @@ fn matches(entry: &Value, query: &str) -> bool {
 impl Memory {
     fn request(&mut self, ops: &mut SheetOps, action: &'static str, mut input: Value) {
         input["action"] = json!(action);
-        if desk::request(ops, &self.target, "memory", input, action) {
+        if self.owner.live(&ops.state, &self.target).is_some()
+            && desk::request(ops, &self.target, "memory", input, action)
+        {
             self.pending = Some(action);
             self.error = None;
         } else {
@@ -395,12 +403,22 @@ impl Sheet for Memory {
                 let Some(index) = self.draft.as_ref().and_then(|draft| draft.entry) else {
                     return SheetFlow::Stay;
                 };
-                if super::inbox::session_owner(&ops.state, &self.target).is_none() {
+                let entry = &self.entries[index];
+                let server = self.target.server_id.clone();
+                let source = j::text(entry, "source").to_owned();
+                let Some((host, _)) = self.owner.live(&ops.state, &self.target) else {
+                    self.error = Some(tr("work.unavailable"));
+                    return SheetFlow::Stay;
+                };
+                let allowed =
+                    super::inbox::session(&ops.state, &server, &source).is_some_and(|target| {
+                        entry["scope"] == "host"
+                            || desk::project(host, &target) == Some(self.owner.project.as_str())
+                    });
+                if !allowed {
                     self.error = Some(tr("work.unavailable"));
                     return SheetFlow::Stay;
                 }
-                let server = self.target.server_id.clone();
-                let source = j::text(&self.entries[index], "source").to_owned();
                 ops.run(move |shell, cx, ui| {
                     if shell.data.page.is_some() {
                         commands::close_page(shell, cx);
@@ -491,11 +509,18 @@ impl Sheet for Memory {
             return SheetFlow::Stay;
         }
         self.pending = None;
+        if self.owner.live(&ops.state, &self.target).is_none() {
+            self.error = Some(tr("work.unavailable"));
+            return SheetFlow::Stay;
+        }
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
             Ok(body) if tag == "suggest" => {
                 self.suggestions = j::array(body, "suggestions").to_vec();
                 self.page = Page::Suggestions;
+            }
+            Ok(body) if body["project"] != self.owner.project => {
+                self.error = Some(tr("work.unavailable"));
             }
             Ok(body) => {
                 self.entries = j::array(body, "entries").to_vec();

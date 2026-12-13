@@ -138,16 +138,22 @@ pub(super) fn project(
         if let Some(original) = &original {
             let left = block.old.start.saturating_sub(1);
             let right = (block.old.end + 1).min(original.len());
-            let context = &original[left..right];
-            ensure!(
+            // A pre-existing deletion can make the surrounding lines unique
+            // in the capture while leaving two valid locations in HEAD/index.
+            let unique = |lines: &[&str], range: Range<usize>| {
+                let context = &lines[range];
                 !context.is_empty()
-                    && original[block.old.clone()] == a[pos..end]
-                    && original
+                    && lines
                         .windows(context.len())
                         .filter(|slice| *slice == context)
                         .take(2)
                         .count()
-                        == 1,
+                        == 1
+            };
+            ensure!(
+                original[block.old.clone()] == a[pos..end]
+                    && unique(original, left..right)
+                    && unique(&a, pos.saturating_sub(1)..(end + 1).min(a.len())),
                 "Ambiguous selection in pre-existing work"
             );
         }

@@ -1,5 +1,5 @@
 //! Host-owned project team configuration and explicit managed assignments.
-use super::{AgentManager, is_busy, profiles, required, routing, storage, text};
+use super::{AgentManager, is_busy, missions, profiles, required, routing, rules, storage, text};
 use crate::{providers::api::ProviderSpec, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
 use paseo_protocol::agent_team::{Effort, MAX_DOCUMENT_BYTES, Role, Team};
@@ -51,6 +51,18 @@ fn read(home: &Path, project: &str) -> Result<Saved> {
     let saved: Saved = serde_json::from_reader(input).context("Saved agent team is unreadable")?;
     saved.team.validate()?;
     Ok(saved)
+}
+
+/// The editor's initial team is a draft, not an implicit cap on project work.
+pub(super) async fn max_concurrent(home: &Path, project: &str) -> Result<u8> {
+    let home = home.to_owned();
+    let project = project.to_owned();
+    let saved = tokio::task::spawn_blocking(move || read(&home, &project)).await??;
+    Ok(if saved.revision.is_empty() {
+        0
+    } else {
+        saved.team.max_concurrent
+    })
 }
 
 pub(super) fn native_supported(spec: &ProviderSpec) -> bool {
@@ -280,8 +292,28 @@ async fn operate(
             }
         }
         ensure!(
-            context.is_live() && context.allows("workspace.write"),
-            "Team save canceled"
+            context.is_live()
+                && context.allows("workspace.write")
+                && std::sync::Arc::ptr_eq(&entry, &app.providers.entry(provider)?)
+                && manager
+                    .agent_snapshot(parent_id)
+                    .await?
+                    .is_some_and(|current| {
+                        current["archivedAt"].is_null()
+                            && current["provider"] == provider
+                            && current["workspaceId"] == workspace_id
+                            && current["cwd"] == agent["cwd"]
+                    })
+                && app
+                    .projects
+                    .workspace(workspace_id)
+                    .await?
+                    .is_some_and(|current| {
+                        current["archivedAt"].is_null()
+                            && current["projectId"] == project_id
+                            && current["cwd"] == workspace["cwd"]
+                    }),
+            "Team save canceled or destination changed"
         );
         saved = Saved {
             team,
@@ -303,8 +335,9 @@ async fn operate(
     );
     app.projects.assert_automation_allowed(workspace_id).await?;
     ensure!(
-        agent["cwd"] == workspace["cwd"] && message["cwd"] == agent["cwd"],
-        "Session directory changed or differs from its workspace. Open a session in the workspace directory."
+        message["cwd"] == agent["cwd"]
+            && super::desk::in_directory(&workspace, required(&agent, "cwd")?).await,
+        "Session directory changed or is outside the workspace"
     );
     let role: Role = serde_json::from_value(message["role"].clone())?;
     let task = required(message, "task")?.trim();
@@ -312,6 +345,7 @@ async fn operate(
         !task.is_empty() && task.len() <= 16 * 1024,
         "Assignment must be between 1 and 16384 bytes"
     );
+    let delegation = manager.notifications.delegation_id(parent_id).await;
     let assignment = saved.team.role(role);
     let title = required(message, "title")?;
     ensure!(
@@ -376,8 +410,16 @@ async fn operate(
             }
         }
     }
+    let cwd = required(&agent, "cwd")?;
+    if !files.is_empty() {
+        missions::check_omp_scope(&app.home, project_id, cwd, &files).await?;
+    }
+    let parallel = rules::load(&app.home, project_id).await?.max_parallel;
+    if parallel != 0 {
+        limit = limit.min(parallel);
+    }
     routing::check_assignment(manager, context, &agent, family, selected).await?;
-    check_capacity(manager, project_id, workspace_id, role, &files, limit).await?;
+    check_capacity(manager, project_id, workspace_id, cwd, role, &files, limit).await?;
     let agent_id = required(message, "assignmentId")?
         .parse::<uuid::Uuid>()?
         .to_string();
@@ -409,8 +451,8 @@ async fn operate(
             .await?;
     }
     let result = manager.create(actor, json!({
-        "type": "agent.create.request", "agentId": agent_id,
-        "workspaceId": workspace_id, "config": config,
+        "kind": "mcp", "agentId": agent_id, "promptFailure": "return-error", "delegationId":delegation,
+        "workspaceId": workspace_id, "cwd": agent["cwd"], "provider":provider, "config": config,
         "labels": { (PROJECT_LABEL): project_id, "passession.team-role": role.id(),
             "paseo.parent-agent-id": parent_id },
         "initialPrompt": format!("{}\n\n{}\n\nAssignment:\n{task}", role.brief(), assignment.instructions),
@@ -428,19 +470,84 @@ async fn operate(
     )
 }
 
-fn overlaps(files: &[String], owner: &profiles::Worker) -> bool {
+pub(super) fn overlaps(files: &[String], owner: &profiles::Worker) -> bool {
+    overlaps_at("", files, "", owner)
+}
+
+pub(super) fn overlaps_at(
+    cwd: &str,
+    files: &[String],
+    owner_cwd: &str,
+    owner: &profiles::Worker,
+) -> bool {
     if owner.role != Role::Implement {
         return false;
     }
-    // An unscoped implementation has access to every reserved path. If
+    // A worker without a reservation can edit anything below its cwd. If
     // neither worker reserved files, only the team's concurrency cap applies.
-    if files.is_empty() || owner.files.is_empty() {
-        return files.is_empty() != owner.files.is_empty();
+    match (files, owner.files.as_slice()) {
+        ([], []) => false,
+        ([], held) => held
+            .iter()
+            .any(|h| missions::overlap((cwd, ""), (owner_cwd, h))),
+        (files, []) => files
+            .iter()
+            .any(|f| missions::overlap((cwd, f), (owner_cwd, ""))),
+        (files, held) => held.iter().any(|h| {
+            files
+                .iter()
+                .any(|f| missions::overlap((cwd, f), (owner_cwd, h)))
+        }),
     }
-    owner
-        .files
-        .iter()
-        .any(|held| files.iter().any(|f| f.eq_ignore_ascii_case(held)))
+}
+
+// Only resident cells can own work. A directory listing can substitute
+// an idle persisted row while a worker is committing its busy transition.
+pub(super) async fn busy_workers(
+    manager: &AgentManager,
+    project: &str,
+) -> Result<Vec<(String, String)>> {
+    let cells: Vec<_> = manager.agents.read().await.values().cloned().collect();
+    let mut workers = Vec::new();
+    for cell in cells {
+        let data = cell.data.lock().await;
+        let agent = &data.snapshot;
+        if agent["labels"][PROJECT_LABEL] == project
+            && agent["archivedAt"].is_null()
+            && is_busy(agent)
+        {
+            workers.push((
+                required(agent, "id")?.to_owned(),
+                required(agent, "cwd")?.to_owned(),
+            ));
+        }
+    }
+    Ok(workers)
+}
+
+// Non-native providers can also run a linked implementation. They have no
+// immutable OMP policy, so they cannot promise to stay off any reserved file.
+pub(super) async fn worker_scope(
+    manager: &AgentManager,
+    project: &str,
+    id: &str,
+) -> Result<Option<profiles::Worker>> {
+    if let Some(worker) = profiles::Worker::load(&manager.app()?.home, project, id).await? {
+        return Ok(Some(worker));
+    }
+    let Some(cell) = manager.agents.read().await.get(id).cloned() else {
+        return Ok(None);
+    };
+    let data = cell.data.lock().await;
+    let labels = &data.snapshot["labels"];
+    Ok(
+        (labels[PROJECT_LABEL] == project
+            && labels["passession.team-role"] == Role::Implement.id())
+        .then(|| profiles::Worker {
+            role: Role::Implement,
+            files: Vec::new(),
+        }),
+    )
 }
 
 // Called under the project team lock by both linked and mission launches.
@@ -448,33 +555,38 @@ pub(super) async fn check_capacity(
     manager: &AgentManager,
     project_id: &str,
     workspace_id: &str,
+    cwd: &str,
     role: Role,
     files: &[String],
     limit: u8,
 ) -> Result<()> {
     let app = manager.app()?;
-    let mut active = 0;
-    for other in manager.list_snapshots().await? {
-        if other["labels"][PROJECT_LABEL] != project_id
-            || !other["archivedAt"].is_null()
-            || !is_busy(&other)
-        {
-            continue;
-        }
-        active += 1;
-        ensure!(
-            active < usize::from(limit),
-            "The project's managed team is at its concurrency limit"
-        );
-        if role == Role::Implement
-            && other["workspaceId"] == workspace_id
-            && let Some(owner) =
-                profiles::Worker::load(&app.home, project_id, required(&other, "id")?).await?
-        {
-            ensure!(
-                !overlaps(files, &owner),
-                "A busy worker already owns one of these files"
-            );
+    let workspace = app
+        .projects
+        .workspace(workspace_id)
+        .await?
+        .context("Workspace removed")?;
+    ensure!(
+        workspace["projectId"] == project_id
+            && workspace["archivedAt"].is_null()
+            && super::desk::in_directory(&workspace, cwd).await,
+        "Workspace changed"
+    );
+    let workers = busy_workers(manager, project_id).await?;
+    ensure!(
+        workers.len() < usize::from(limit),
+        "The project's managed team is at its concurrency limit"
+    );
+    if role == Role::Implement {
+        for (id, root) in workers {
+            if let Some(owner) = worker_scope(manager, project_id, &id).await? {
+                let conflict = if root == cwd {
+                    overlaps(files, &owner)
+                } else {
+                    overlaps_at(cwd, files, &root, &owner)
+                };
+                ensure!(!conflict, "A busy worker already owns one of these files");
+            }
         }
     }
     Ok(())
@@ -669,6 +781,8 @@ mod tests {
             &serde_json::to_value(saved)?,
         )
         .await?;
+        assert_eq!(max_concurrent(temp.path(), "selected").await?, 3);
+        assert_eq!(max_concurrent(temp.path(), "other").await?, 0);
         let mut argv = vec!["--config".into(), "original.yml".into()];
         let prepare = |spec: &ProviderSpec, project: &str, args: &mut Vec<String>| {
             prepare_omp(spec, temp.path(), project, temp.path(), args, 0, &Role::ALL)
@@ -754,6 +868,37 @@ mod tests {
         assert!(!matches_proposal(&saved, &proposed, &report));
     }
 
+    #[tokio::test]
+    async fn a_non_native_linked_implementation_cannot_share_an_omp_reservation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = crate::state::AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let worker = super::super::runtime::tests::staged_cell(&app, "writer").await;
+        manager.release_event_stage(&worker).await?;
+        {
+            let mut data = worker.data.lock().await;
+            data.snapshot["cwd"] = json!(root.path());
+            data.snapshot["labels"] = json!({
+                (PROJECT_LABEL):"project", "passession.team-role":Role::Implement.id()
+            });
+        }
+        assert!(busy_workers(manager, "other").await?.is_empty());
+        let workers = busy_workers(manager, "project").await?;
+        let [(id, cwd)] = workers.as_slice() else {
+            panic!("Expected one linked implementation");
+        };
+        let owner = worker_scope(manager, "project", id).await?.unwrap();
+        assert!(overlaps_at(cwd, &["src/main.rs".into()], cwd, &owner));
+        assert!(worker_scope(manager, "other", id).await?.is_none());
+        worker.cancel.cancel();
+        worker.task.lock().await.take().unwrap().await?;
+        Ok(())
+    }
+
     #[test]
     fn scoped_implementation_rejects_overlapping_or_unbounded_writers_but_not_readers() {
         let mut owner = profiles::Worker {
@@ -764,7 +909,14 @@ mod tests {
         assert!(overlaps(&files, &owner));
         assert!(overlaps(&[], &owner));
         assert!(!overlaps(&["src/other.rs".into()], &owner));
+        assert!(overlaps(&["src".into()], &owner));
+        assert!(overlaps_at("/w/src", &["task.rs".into()], "/w", &owner));
+        assert!(overlaps_at("/w/src", &[], "/w", &owner));
+        assert!(!overlaps_at("/w/src2", &[], "/w", &owner));
+        assert!(!overlaps_at("/other", &files, "/w", &owner));
         owner.files.clear();
+        assert!(overlaps_at("/w", &files, "/w/src", &owner));
+        assert!(!overlaps_at("/w", &files, "/w/docs", &owner));
         assert!(overlaps(&files, &owner));
         owner.role = Role::Review;
         assert!(!overlaps(&files, &owner));

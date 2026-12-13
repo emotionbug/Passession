@@ -2310,12 +2310,20 @@ async fn initialized_state(
                 .request(json!({"type":"set_model","provider":provider,"modelId":id}))
                 .await?;
             state = read_state().await?;
-        } else {
+        } else if !omp {
             let current = catalog::model_id(&state["model"])
                 .unwrap_or_else(|| "the provider's default model".into());
             notice = Some(format!(
                 "The saved model {provider}/{id} is not available now, so this session continues with {current}."
             ));
+        }
+        // Some OMP builds reopen with a default even when the saved
+        // account disappeared. Treat that like an explicit startup refusal.
+        if omp && (state["model"]["provider"] != provider || state["model"]["id"] != id) {
+            return Err(super::SavedModelUnavailable {
+                detail: format!("Could not restore the saved model {provider}/{id}"),
+            }
+            .into());
         }
     }
     if omp
@@ -2410,7 +2418,7 @@ impl Session {
         } else {
             false
         };
-        if omp && persistence.is_none() && config["model"].as_str().is_none() {
+        if omp && persistence.is_none() && config["model"].as_str().is_none_or(str::is_empty) {
             let policy = crate::agent::profiles::Policy::for_launch(&context, &spec, true)?;
             if let Some(model) = launch::fresh_model(&config, policy.as_ref()) {
                 config["model"] = json!(model);
@@ -3730,7 +3738,11 @@ impl AgentSession for Session {
             result => result?,
         };
         if self.inner.spec.family == "omp" {
-            self.inner.refresh_control_state().await?;
+            let native = self.inner.refresh_control_state().await?;
+            ensure!(
+                native["model"]["provider"] == provider && native["model"]["id"] == id,
+                "OMP did not select the exact requested model {provider}/{id}"
+            );
         } else {
             self.inner.refresh().await?;
             self.inner.state.lock().unwrap().config["model"] =
@@ -4196,6 +4208,9 @@ mod resume_tests {
                     *'"type":"get_state"'*)
                         printf '{{"type":"response","success":true,"id":"%s","data":%s}}\n' "$id" "$state"
                         ;;
+                    *'"type":"get_available_models"'*)
+                        printf '{{"type":"response","success":true,"id":"%s","data":{{"models":[]}}}}\n' "$id"
+                        ;;
                     *'"type":"set_model"'*)
                         case "$request" in *'"provider":"native"'*) ;; *) exit 1 ;; esac
                         case "$request" in *'"modelId":"router/model:free"'*) ;; *) exit 1 ;; esac
@@ -4292,6 +4307,15 @@ mod resume_tests {
             runtime.close().await.unwrap();
             assert!(error.to_string().contains("original session file and id"));
         }
+
+        let (runtime, _events) = fixture(&another_provider, &expected).await;
+        runtime.negotiate(Duration::from_secs(2)).await.unwrap();
+        let config = json!({"model":model.selector});
+        let error = initialized_state(&runtime, &config, true, true, Some(&resume))
+            .await
+            .unwrap_err();
+        runtime.close().await.unwrap();
+        assert!(error.is::<super::super::SavedModelUnavailable>());
 
         resume.model = Some(model);
         for (before, after, error) in [

@@ -86,6 +86,23 @@ fn links_and_intervening_edits_do_not_redirect_or_overwrite() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn preexisting_deletion_cannot_redirect_a_block_to_the_wrong_duplicate() {
+    let head = image("left\nvalue\nright\nleft\nvalue\nright\n");
+    let before = image("left\nvalue\nright\n");
+    let after = image("left\nupdated\nright\n");
+    assert!(
+        blocks::project(
+            &before,
+            &after,
+            &head,
+            &blocks::diff(&before, &after),
+            &BTreeSet::from([0]),
+        )
+        .is_err()
+    );
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)

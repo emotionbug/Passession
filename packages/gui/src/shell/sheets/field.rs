@@ -102,11 +102,7 @@ pub(crate) fn notification(
 
 struct Binding {
     target: PanelTarget,
-    generation: u64,
-    project: String,
-    root: String,
-    provider: String,
-    created: String,
+    owner: desk::binding::Session,
     title: String,
     status: String,
     host: String,
@@ -116,23 +112,12 @@ struct Binding {
 impl Binding {
     fn new(state: &CoreState, target: &PanelTarget) -> Option<Self> {
         let (host, agent) = inbox::session_owner(state, target)?;
-        let workspace = host.workspace(&target.workspace_id)?;
-        let root = workspace["workspaceDirectory"].as_str()?;
-        if !supported(host)
-            || host.0["live"] != true
-            || target.cwd.is_empty()
-            || root.is_empty()
-            || !workspace["archivingAt"].is_null()
-        {
+        if !supported(host) {
             return None;
         }
         Some(Self {
             target: target.clone(),
-            generation: host.0["connectionGeneration"].as_u64()?,
-            project: desk::project(host, target)?.to_owned(),
-            root: root.to_owned(),
-            provider: agent["provider"].as_str()?.to_owned(),
-            created: agent["createdAt"].as_str()?.to_owned(),
+            owner: desk::binding::Session::new(state, target)?,
             title: name(agent),
             status: display(&sidebar::agent_status_label(
                 agent,
@@ -146,32 +131,24 @@ impl Binding {
     }
 
     fn live<'a>(&self, state: &'a CoreState) -> Option<(hosts::Host<'a>, &'a Value)> {
-        let (host, agent) = inbox::session_owner(state, &self.target)?;
-        let workspace = host.workspace(&self.target.workspace_id)?;
-        (supported(host)
-            && host.0["live"] == true
-            && host.0["connectionGeneration"] == self.generation
-            && desk::project(host, &self.target) == Some(self.project.as_str())
-            && workspace["archivingAt"].is_null()
-            && workspace["workspaceDirectory"] == self.root
-            && agent["provider"] == self.provider
-            && agent["createdAt"] == self.created)
-            .then_some((host, agent))
+        self.owner
+            .live(state, &self.target)
+            .filter(|(host, _)| supported(*host))
     }
 
     fn matches(&self, source: &Value) -> bool {
         source["agentId"].as_str() == self.target.id.as_deref()
             && source["workspaceId"] == self.target.workspace_id
             && source["cwd"] == self.target.cwd
-            && source["provider"] == self.provider
-            && source["createdAt"] == self.created
+            && source["provider"] == self.owner.provider
+            && source["createdAt"] == self.owner.created
     }
 
     fn summary(&self) -> String {
         format!(
             "{} · {} · {}\n{} · {}",
             self.title,
-            display(&self.provider),
+            display(&self.owner.provider),
             self.status,
             self.host,
             display(&self.target.cwd)
@@ -325,10 +302,10 @@ impl Commands {
     fn send(&mut self, ops: &mut SheetOps, tag: &'static str, mut input: Value) {
         let session = &self.session;
         input["action"] = json!(tag);
-        input["projectId"] = json!(session.project);
-        input["root"] = json!(session.root);
-        input["provider"] = json!(session.provider);
-        input["createdAt"] = json!(session.created);
+        input["projectId"] = json!(session.owner.project);
+        input["root"] = json!(session.owner.root);
+        input["provider"] = json!(session.owner.provider);
+        input["createdAt"] = json!(session.owner.created);
         if matches!(tag, "inspect" | "consume" | "clear") {
             input["id"] = self.transfer["id"].clone();
         }
@@ -348,8 +325,8 @@ impl Commands {
             source["agentId"].as_str()?,
         )?;
         let next = Binding::new(state, &target)?;
-        (next.project == self.session.project
-            && next.generation == self.session.generation
+        (next.owner.project == self.session.owner.project
+            && next.owner.generation == self.session.owner.generation
             && next.matches(source))
         .then_some(next)
     }
@@ -538,7 +515,18 @@ impl Sheet for Commands {
         self.pending.is_none() && self.page != Page::Home
     }
 
-    fn sync(&mut self, shell: &PaseoShell, _: &CoreState) {
+    fn sync(&mut self, shell: &PaseoShell, state: &CoreState) {
+        if self.ready && self.session.live(state).is_none() {
+            self.ready = false;
+            self.page = Page::Home;
+            self.editor = None;
+            self.transfer = Value::Null;
+            self.contents = Value::Null;
+            self.rows.clear();
+            self.services.clear();
+            self.note = None;
+            self.error = Some(unavailable());
+        }
         if self.page == Page::Files
             && let Some(editor) = &mut self.editor
             && editor.files.is_none()
@@ -628,7 +616,7 @@ impl Sheet for Commands {
             }
             (Page::Home, "sessions") => {
                 self.offset = 0;
-                self.rows = sessions(host, &self.session.project);
+                self.rows = sessions(host, &self.session.owner.project);
                 self.page = Page::Sessions;
             }
             (Page::Sessions, "prev") => self.offset = self.offset.saturating_sub(PAGE),
@@ -816,7 +804,7 @@ impl Sheet for Commands {
         let data = match desk::result(ops, &self.session.target, result) {
             Ok(data)
                 if self.session.live(&ops.state).is_some()
-                    && data["projectId"] == self.session.project =>
+                    && data["projectId"] == self.session.owner.project =>
             {
                 data
             }
@@ -825,6 +813,12 @@ impl Sheet for Commands {
                 return SheetFlow::Stay;
             }
             Err(error) => {
+                if tag == "consume" {
+                    self.contents = Value::Null;
+                    self.transfer = Value::Null;
+                    self.page = Page::Home;
+                    self.ready = false;
+                }
                 self.error = Some(match error.as_str() {
                     "Continuation changed or expired" => label("expired"),
                     "Unsafe continuation content" => label("unsafe"),

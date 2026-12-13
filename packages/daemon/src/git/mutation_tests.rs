@@ -202,6 +202,56 @@ fn selected_commit_cleaned_up(root: &Path) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn selected_commit_rejects_changed_release_blobs_branch_and_rename_scope()
+-> anyhow::Result<()> {
+    let dir = repository().await?;
+    let root =
+        command::require_worktree_root(dir.path(), &BTreeMap::new(), CancellationToken::new())
+            .await?;
+    let file = root.join("tracked.txt");
+    tokio::fs::write(&file, b"reviewed\n").await?;
+    let head = git(&root, &["rev-parse", "HEAD"]).await?;
+    let oid = git(&root, &["hash-object", "--", "tracked.txt"]).await?;
+    let mut review = mutations::ReviewedSelection {
+        sha: head.clone(),
+        branch: "main".into(),
+        blobs: BTreeMap::from([("tracked.txt".into(), oid.clone())]),
+    };
+    async fn submit(root: &Path, review: &mutations::ReviewedSelection) -> anyhow::Result<String> {
+        mutations::commit_selected(
+            root,
+            &review.blobs.keys().cloned().collect::<Vec<_>>(),
+            "reviewed release",
+            &BTreeMap::new(),
+            CancellationToken::new(),
+            Some(review),
+        )
+        .await
+    }
+    tokio::fs::write(&file, b"not approved\n").await?;
+    assert!(submit(&root, &review).await.is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]).await?, head);
+    assert!(
+        git(&root, &["diff", "--cached", "--name-only"])
+            .await?
+            .is_empty()
+    );
+    tokio::fs::write(&file, b"reviewed\n").await?;
+    git(&root, &["checkout", "-b", "another"]).await?;
+    assert!(submit(&root, &review).await.is_err());
+    git(&root, &["checkout", "main"]).await?;
+    let committed = submit(&root, &review).await?;
+    assert_eq!(git(&root, &["rev-parse", "HEAD:tracked.txt"]).await?, oid);
+    git(&root, &["mv", "tracked.txt", "renamed.txt"]).await?;
+    review.sha = committed.clone();
+    review.blobs = BTreeMap::from([("renamed.txt".into(), oid)]);
+    assert!(submit(&root, &review).await.is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]).await?, committed);
+    assert_eq!(git(&root, &["ls-files"]).await?, "renamed.txt");
+    selected_commit_cleaned_up(&root)
+}
+
+#[tokio::test]
 async fn selected_commit_preserves_unselected_index_and_worktree() -> anyhow::Result<()> {
     let dir = repository().await?;
     let root = dir.path();
@@ -248,6 +298,7 @@ async fn selected_commit_preserves_unselected_index_and_worktree() -> anyhow::Re
         "Selected files\n\nFull contents, not staged hunks.",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(sha, git(root, &["rev-parse", "HEAD"]).await?);
@@ -327,6 +378,7 @@ async fn selected_commit_supports_unborn_head_without_committing_unselected_stag
         "Initial selection",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(
@@ -381,6 +433,7 @@ async fn selected_commit_rejects_invalid_empty_and_unchanged_selections() -> any
                 message,
                 &BTreeMap::new(),
                 CancellationToken::new(),
+                None,
             )
             .await
             .is_err(),
@@ -398,6 +451,7 @@ async fn selected_commit_rejects_invalid_empty_and_unchanged_selections() -> any
             "cancelled",
             &BTreeMap::new(),
             cancelled,
+            None,
         )
         .await
         .is_err()
@@ -431,6 +485,7 @@ async fn selected_commit_rejects_conflicts_without_touching_index() -> anyhow::R
             "not a merge",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .is_err()
@@ -443,6 +498,7 @@ async fn selected_commit_rejects_conflicts_without_touching_index() -> anyhow::R
         "not a conflict resolution",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await
     .unwrap_err();
@@ -474,6 +530,7 @@ async fn selected_commit_failed_hook_restores_index_and_removes_temporary_state(
             "rejected",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .is_err()
@@ -511,6 +568,7 @@ async fn selected_commit_settles_index_after_cancellation_during_commit() -> any
             "finish admitted commit",
             &BTreeMap::new(),
             task_cancel,
+            None,
         )
         .await
     });
@@ -565,6 +623,7 @@ async fn selected_commit_unborn_without_existing_index() -> anyhow::Result<()> {
         "first commit",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(sha, git(root, &["rev-parse", "HEAD"]).await?);
@@ -594,6 +653,7 @@ async fn selected_commit_empty_tree_change_keeps_staged_version() -> anyhow::Res
             "no working changes",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .is_err()
@@ -615,6 +675,7 @@ async fn selected_commit_rename_can_select_source() -> anyhow::Result<()> {
         "rename",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(
@@ -640,6 +701,7 @@ async fn selected_commit_does_not_remove_another_writers_lock() -> anyhow::Resul
             "must wait",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .is_err()
@@ -686,6 +748,7 @@ async fn selected_commit_from_inventory_ignores_embedded_repositories() -> anyho
                 "not a nested commit",
                 &BTreeMap::new(),
                 CancellationToken::new(),
+                None,
             )
             .await
             .is_err()
@@ -700,6 +763,7 @@ async fn selected_commit_from_inventory_ignores_embedded_repositories() -> anyho
         "Parent files only",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(
@@ -757,6 +821,7 @@ async fn selected_commit_rejects_staged_dirty_and_deleted_gitlinks() -> anyhow::
             "must not claim nested contents",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -802,6 +867,7 @@ async fn selected_commit_rejects_file_replaced_by_directory() -> anyhow::Result<
         "not a directory selection",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await
     .unwrap_err();
@@ -834,6 +900,7 @@ async fn selected_commit_symlink_stores_link_not_target_and_rejects_fifo() -> an
         "link contents",
         &BTreeMap::new(),
         CancellationToken::new(),
+        None,
     )
     .await?;
     assert_eq!(git(root, &["show", "HEAD:link"]).await?, "absent-target");
@@ -854,6 +921,7 @@ async fn selected_commit_symlink_stores_link_not_target_and_rejects_fifo() -> an
             "not a FIFO",
             &BTreeMap::new(),
             CancellationToken::new(),
+            None,
         )
         .await
         .is_err()

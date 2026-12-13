@@ -63,7 +63,8 @@ fn model_id(value: &str) -> bool {
     value.len() <= 256
         && value.contains('/')
         && !value.starts_with('-')
-        && value.split('/').all(|part| {
+        && !value.split('/').next().unwrap_or_default().contains(':')
+        && value.split(['/', ':']).all(|part| {
             let base = part
                 .rsplit_once('-')
                 .filter(|(_, suffix)| {
@@ -259,6 +260,10 @@ pub(super) async fn execute(
                 let bytes = serde_json::to_vec(&next)?;
                 ensure!(bytes.len() <= MAX_POLICY, "Project rules exceed 32 KiB");
                 desk::reauthorize(manager, context, agent, workspace).await?;
+                ensure!(
+                    std::sync::Arc::ptr_eq(&entry, &app.providers.entry(provider)?),
+                    "Provider changed. Preview project rules again."
+                );
                 storage::atomic_bytes(&path, &bytes).await?;
                 json!({"revision":next.revision,"rules":next.rules})
             }
@@ -269,6 +274,10 @@ pub(super) async fn execute(
             let _lock = config::LOCK.lock().await;
             if matches!(action, "applyConfig" | "restore") {
                 desk::reauthorize(manager, context, agent, workspace).await?;
+                ensure!(
+                    std::sync::Arc::ptr_eq(&entry, &app.providers.entry(provider)?),
+                    "Provider changed. Preview OMP settings again."
+                );
             }
             let owner = owner();
             let context = context.clone();

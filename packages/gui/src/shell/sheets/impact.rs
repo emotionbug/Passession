@@ -58,6 +58,7 @@ fn show(
     let mut sheet = Impact {
         location: desk::location(ui, &target),
         project: project.to_owned(),
+        lsp: super::symbols::available(&ui.state, &target),
         source_model: model(agent).to_owned(),
         terminals: shell
             .data
@@ -202,6 +203,7 @@ enum Page {
 struct Impact {
     location: String,
     project: String,
+    lsp: bool,
     target: PanelTarget,
     source_model: String,
     terminals: Vec<PanelTarget>,
@@ -494,6 +496,18 @@ impl Sheet for Impact {
             "files"=>{self.source=Value::Null;self.request(ops,"files",json!({"path":self.path.text().trim()}));}
             "symbols"=>self.request(ops,"symbols",json!({"path":self.path.text().trim()})),
             "analyze"=>self.analyze(ops),
+            "lsp" if self.lsp => {
+                let (path, symbol, source) = if self.page == Page::Results {
+                    (j::text(&self.report, "path").to_owned(), j::text(&self.report, "symbol").to_owned(), &self.report)
+                } else {
+                    (self.path.text().trim().to_owned(), self.symbol.text().trim().to_owned(), &self.source)
+                };
+                let revision = j::text(source, "revision").to_owned();
+                let target = self.target.clone();
+                ops.run(move |shell, cx, ui| {
+                    super::symbols::open_at(shell, cx, ui, target, &path, &symbol, &revision)
+                });
+            }
             "previous"=>self.offset=self.offset.saturating_sub(PAGE),
             "next"=>self.offset+=PAGE,
             "failures"=>{self.page=Page::Failures;self.request(ops,"failures",json!({}));}

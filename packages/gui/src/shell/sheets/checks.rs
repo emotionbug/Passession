@@ -26,6 +26,36 @@ pub(super) fn status(row: &Value) -> String {
     label(state)
 }
 
+pub(super) fn review(
+    ops: &mut SheetOps,
+    location: &str,
+    data: &Value,
+) -> Option<(String, SheetFlow)> {
+    let commands = j::array(data, "commands")
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?
+        .join("\n");
+    let token = data["token"].as_str()?;
+    if commands.is_empty() || token.is_empty() {
+        return None;
+    }
+    let hint = tr_args(
+        "checks.confirmHint",
+        &[("seconds", &data["seconds"].to_string())],
+    );
+    let text = format!("{location}\n\n{commands}\n\n{hint}");
+    let sheet = ConfirmSheet::new(
+        ops,
+        &label("confirm"),
+        &text,
+        &label("start"),
+        true,
+        "execute",
+    );
+    Some((token.to_owned(), SheetFlow::Push(Box::new(sheet))))
+}
+
 fn summary(row: &Value) -> String {
     format!(
         "{} · {} · {}",
@@ -77,6 +107,8 @@ fn failure_excerpt(row: &Value) -> Option<String> {
 pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut sheet = Checks {
         location: desk::location(ui, &target),
+        selection: super::inbox::session_owner(&ui.state, &target)
+            .is_some_and(|(host, _)| host.supports("missionControl")),
         target,
         data: Value::Null,
         detail: Value::Null,
@@ -109,6 +141,7 @@ enum Page {
 
 struct Checks {
     location: String,
+    selection: bool,
     target: PanelTarget,
     data: Value,
     detail: Value,
@@ -225,6 +258,9 @@ impl Checks {
             && latest["status"] != "running"
         {
             body.action("history:0", "history", &summary(latest));
+        }
+        if self.selection && active.is_null() {
+            body.action("selection", "git-branch", &tr("desk.selection"));
         }
         body.action("history", "history", &label("history"));
         body.action("list", "refresh-cw", &label("refresh"));
@@ -490,6 +526,10 @@ impl Sheet for Checks {
                 }
                 self.error = Some(tr("work.unavailable"));
             }
+            "selection" => {
+                desk::launch(ops, self.target.clone(), "selection");
+                return SheetFlow::Close;
+            }
             "verification" => {
                 desk::launch(ops, self.target.clone(), "verification");
                 return SheetFlow::Close;
@@ -603,26 +643,9 @@ impl Sheet for Checks {
                     self.page = Page::Run;
                 }
                 "preview" => {
-                    let commands = j::array(data, "commands")
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.token = data["token"].as_str().map(str::to_owned);
-                    if !commands.is_empty() && self.token.is_some() {
-                        let hint = tr_args(
-                            "checks.confirmHint",
-                            &[("seconds", &data["seconds"].to_string())],
-                        );
-                        let text = format!("{}\n\n{commands}\n\n{hint}", self.location);
-                        return SheetFlow::Push(Box::new(ConfirmSheet::new(
-                            ops,
-                            &label("confirm"),
-                            &text,
-                            &label("start"),
-                            true,
-                            "execute",
-                        )));
+                    if let Some((token, flow)) = review(ops, &self.location, data) {
+                        self.token = Some(token);
+                        return flow;
                     }
                     self.error = Some(tr("work.unavailable"));
                 }

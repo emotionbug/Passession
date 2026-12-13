@@ -174,14 +174,25 @@ impl Job {
             "readOnlyDebate":true,"systemPrompt":RULES,
             "title":format!("{} · {}", STEPS[slot].code, model.model.chars().take(72).collect::<String>())});
         if family == "omp" {
-            let limit = profiles::active(&app.home, &self.project)
-                .await?
-                .map_or(0, |p| p.concurrency);
-            if limit != 0 {
+            let (profile, rules, team) = tokio::try_join!(
+                profiles::active(&app.home, &self.project),
+                crate::agent::rules::load(&app.home, &self.project),
+                teams::max_concurrent(&app.home, &self.project)
+            )?;
+            if let Some(limit) = [
+                profile.map_or(0, |p| p.concurrency),
+                rules.max_parallel,
+                team,
+            ]
+            .into_iter()
+            .filter(|n| *n > 0)
+            .min()
+            {
                 teams::check_capacity(
                     &app.agents,
                     &self.project,
                     &self.workspace,
+                    &self.cwd,
                     Role::Review,
                     &[],
                     limit,
