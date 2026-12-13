@@ -137,6 +137,24 @@ fn relocate_elf(file: &Path, destination: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The host EGL driver can require newer Wayland protocol symbols than the
+/// build host provides. Keep its whole Wayland stack together, even when a
+/// bundled library pulls in a Wayland soname transitively.
+fn bundled_dependencies(ldd: &str) -> impl Iterator<Item = (&Path, &str)> {
+    static HOST: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|nss_[^.]+|anl|util)\.so|lib(GL|GLX|EGL|GLdispatch|drm|gbm|wayland)[-.])",
+        )
+        .unwrap()
+    });
+    ldd.lines().filter_map(|line| {
+        let (_, tail) = line.split_once("=>")?;
+        let path = tail.split_whitespace().next()?;
+        let (_, name) = path.rsplit_once('/')?;
+        (path.starts_with('/') && !HOST.is_match(name)).then_some((Path::new(path), name))
+    })
+}
+
 /// Collect the complete non-host ELF closure and patch every ELF's own RPATH.
 /// The daemon remains independently runnable, without an AppRun environment.
 /// `dlopened` names sonames the payload loads at runtime (absent from
@@ -152,9 +170,6 @@ fn bundle(root: &Path, destination: &Path, notices: &Path, dlopened: &[&str]) ->
     fs::create_dir_all(notices)?;
     let root = fs::canonicalize(root)?;
     let destination = fs::canonicalize(destination)?;
-    let host = Regex::new(
-        r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|nss_[^.]+|anl|util)\.so|lib(GL|GLX|EGL|GLdispatch|drm|gbm)[-.])",
-    )?;
     let mut queue = VecDeque::new();
     // Relocate the whole payload before resolving transitive dependencies.
     // Otherwise a plugin's old absolute RPATH can select the build-tree engine.
@@ -203,22 +218,8 @@ fn bundle(root: &Path, destination: &Path, notices: &Path, dlopened: &[&str]) ->
             "Unresolved runtime libraries for {}:\n{result}",
             file.display()
         );
-        for line in result.lines() {
-            let Some((_, tail)) = line.split_once("=>") else {
-                continue;
-            };
-            let Some(source) = tail
-                .split_whitespace()
-                .next()
-                .filter(|s| s.starts_with('/'))
-            else {
-                continue;
-            };
-            let source = Path::new(source);
-            let basename = source.file_name().context("Invalid ldd library path")?;
-            if fs::canonicalize(source)?.starts_with(&root)
-                || host.is_match(&basename.to_string_lossy())
-            {
+        for (source, basename) in bundled_dependencies(&result) {
+            if fs::canonicalize(source)?.starts_with(&root) {
                 continue;
             }
             let target = destination.join(basename);
@@ -226,8 +227,7 @@ fn bundle(root: &Path, destination: &Path, notices: &Path, dlopened: &[&str]) ->
                 ensure!(
                     fs::canonicalize(previous)? == fs::canonicalize(source)?
                         || sha256_file(previous)? == sha256_file(source)?,
-                    "Conflicting shared library {}",
-                    basename.to_string_lossy()
+                    "Conflicting shared library {basename}"
                 );
             } else {
                 ensure!(
@@ -271,12 +271,9 @@ pub fn component_app(root: &Path) -> Result<()> {
 /// Libraries the desktop client opens with `dlopen` (psess-gui-platform): native
 /// window activation and idle time (`libX11`, `libXss`) and XSMP logout
 /// without a GNOME SessionManager (`libSM`, `libICE`), plus system-font discovery
-/// (`libfontconfig`) and the native Wayland display, EGL windows and keymaps.
-/// The Debian package declares the same set in `package.rs`. WebKitGTK
-/// (HTML forms) is only recommended there: an AppImage uses the system's copy, if any.
-pub const LINUX_DLOPENED: [&str; 8] = [
-    "libwayland-client.so.0",
-    "libwayland-egl.so.1",
+/// (`libfontconfig`) and keymaps (`libxkbcommon`). Wayland and EGL must
+/// come from the host graphics stack. Debian declares them in `package.rs`.
+pub const LINUX_DLOPENED: [&str; 6] = [
     "libxkbcommon.so.0",
     "libX11.so.6",
     "libXss.so.1",
@@ -407,6 +404,23 @@ mod tests {
         fs::write(&path, &bytes)?;
         assert!(has_dynamic_segment(&path).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn desktop_closure_does_not_shadow_the_host_wayland_driver() {
+        let deps = "\
+            libwayland-client.so.0 => /lib/libwayland-client.so.0 (0x1)\n\
+            libwayland-egl.so.1 => /lib/libwayland-egl.so.1 (0x2)\n\
+            libEGL.so.1 => /lib/libEGL.so.1 (0x3)\n\
+            libxkbcommon.so.0 => /lib/libxkbcommon.so.0 (0x4)\n\
+            libXcursor.so.1 => /lib/libXcursor.so.1 (0x5)";
+        assert_eq!(
+            bundled_dependencies(deps).collect::<Vec<_>>(),
+            [
+                (Path::new("/lib/libxkbcommon.so.0"), "libxkbcommon.so.0"),
+                (Path::new("/lib/libXcursor.so.1"), "libXcursor.so.1"),
+            ]
+        );
     }
 
     #[test]

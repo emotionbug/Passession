@@ -521,15 +521,16 @@ async fn launch_desktop(args: &[String], tray_home: Option<&Path>) -> Result<()>
     if let Some(home) = tray_home
         && std::env::var_os("INVOCATION_ID").is_some()
     {
-        // Leaving the process group is not enough to leave a systemd unit's
-        // cgroup. The user manager starts the app in a separate unit with the
-        // current desktop environment (which may postdate daemon startup).
+        // Use the user manager's current desktop environment, outside the daemon
+        // unit. The updater waits for the original GUI to exit before launching
+        // its replacement. Keep the unit alive across that handoff.
         let mut home_env = std::ffi::OsString::from("--setenv=PSESS_HOME=");
         home_env.push(home);
         let status = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             tokio::process::Command::new("systemd-run")
                 .args(["--user", "--collect", "--quiet"])
+                .arg("--property=ExitType=cgroup")
                 .arg(home_env)
                 .arg("--")
                 .arg(path)
