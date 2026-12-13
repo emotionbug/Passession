@@ -19,23 +19,9 @@ use crate::{CoreError, ids::encode_component};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 
-/// Mobile installations and explicit state directories keep their support root
-/// (including shared_preferences.json); only the native subtree changes names.
+/// Native client data lives under this directory inside the application support root.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn import_native_profile(support: &Path) -> anyhow::Result<()> {
-    use psess_client::migration::{LEGACY_NATIVE_DIR, NATIVE_DIR, Profile, import_once};
-
-    anyhow::ensure!(
-        support.is_absolute(),
-        "Cannot resolve the application support directory"
-    );
-    import_once(
-        &support.join(LEGACY_NATIVE_DIR),
-        &support.join(NATIVE_DIR),
-        Profile::Native,
-    )?;
-    Ok(())
-}
+pub const NATIVE_DIR: &str = "psess-native";
 
 #[derive(Clone)]
 pub(crate) struct Paths {
@@ -48,7 +34,7 @@ impl Paths {
         Self {
             app: state_dir.to_path_buf(),
             #[cfg(not(target_arch = "wasm32"))]
-            dir: state_dir.join(psess_client::migration::NATIVE_DIR),
+            dir: state_dir.join(NATIVE_DIR),
             // Browser storage uses file names under the existing origin-local prefix.
             #[cfg(target_arch = "wasm32")]
             dir: PathBuf::new(),
@@ -605,45 +591,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_import_restores_saved_hosts_layout_and_draft_images_once() {
+    fn native_startup_ignores_an_old_only_profile_and_saves_separately() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path());
         let old = dir.path().join("paseo-native");
-        fs::create_dir_all(old.join("composer-blobs")).unwrap();
-        fs::write(old.join("composer-blobs/image"), b"draft image").unwrap();
-        let state = br#"{"version":1,"preferences":{"theme":"dark"},"hosts":[{"serverId":"box","config":{"id":"c","label":"Box","endpoint":"example.test:6767"}}]}"#;
-        fs::write(old.join("state.json"), state).unwrap();
-        fs::write(old.join("layout-main.json"), br#"{"tabs":["chat"]}"#).unwrap();
-        let prefs = br#"{"flutter.paseo.chat.drafts.v1":"{\"blobId\":\"image\"}","flutter.paseo.relayProtected.key":true}"#;
-        fs::write(paths.prefs(), prefs).unwrap();
+        fs::create_dir(&old).unwrap();
+        let original = br#"{"version":1,"preferences":{"theme":"dark"}}"#;
+        fs::write(old.join("state.json"), original).unwrap();
+        fs::write(old.join("layout-main.json"), br#"{"tabs":["old"]}"#).unwrap();
 
-        import_native_profile(dir.path()).unwrap();
+        let core = crate::GuiCore::start(
+            crate::CoreConfig {
+                state_dir: dir.path().to_owned(),
+                daemon_home: Some(dir.path().join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            std::sync::Arc::new(|| {}),
+        )
+        .unwrap();
+        core.handle().save_state("layout", json!({"tabs":["new"]}));
+        drop(core);
+
+        let loaded = load(&Paths::new(dir.path()));
+        assert!(loaded.writable);
+        assert!(!loaded.preferences.contains_key("theme"));
+        assert_eq!(loaded.layouts[MAIN_WINDOW]["tabs"], json!(["new"]));
+        assert_eq!(fs::read(old.join("state.json")).unwrap(), original);
+        assert_eq!(
+            fs::read(old.join("layout-main.json")).unwrap(),
+            br#"{"tabs":["old"]}"#
+        );
+    }
+
+    #[test]
+    fn native_profile_reads_existing_hosts_layout_and_shared_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("psess-native");
+        fs::create_dir(&current).unwrap();
+        let state = br#"{"version":1,"preferences":{"theme":"dark"},"hosts":[{"serverId":"box","config":{"id":"c","label":"Box","endpoint":"example.test:6767"}}]}"#;
+        fs::write(current.join("state.json"), state).unwrap();
+        fs::write(current.join("layout-main.json"), br#"{"tabs":["chat"]}"#).unwrap();
+        let paths = Paths::new(dir.path());
+        fs::write(paths.prefs(), br#"{"flutter.paseo.clientId":"saved"}"#).unwrap();
+
         let loaded = load(&paths);
         assert!(loaded.writable);
         assert_eq!(loaded.hosts[0].server_id, "box");
         assert_eq!(loaded.preferences["theme"], "dark");
         assert_eq!(loaded.layouts[MAIN_WINDOW]["tabs"], json!(["chat"]));
-        let values = prefs::load(&paths).values;
-        assert_eq!(values["paseo.relayProtected.key"], true);
-        assert_eq!(values["paseo.chat.drafts.v1"], r#"{"blobId":"image"}"#);
-        assert_eq!(
-            fs::read(paths.dir.join("composer-blobs/image")).unwrap(),
-            b"draft image"
-        );
-
-        fs::write(paths.state(), b"{}").unwrap();
-        import_native_profile(dir.path()).unwrap();
-        assert!(load(&paths).hosts.is_empty());
-        assert_eq!(fs::read(old.join("state.json")).unwrap(), state);
-        assert_eq!(fs::read(paths.prefs()).unwrap(), prefs);
-    }
-
-    #[test]
-    fn native_import_failure_does_not_initialize_empty_state() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("paseo-native"), b"not a directory").unwrap();
-        assert!(import_native_profile(dir.path()).is_err());
-        assert!(!Paths::new(dir.path()).dir.exists());
+        assert_eq!(prefs::load(&paths).values["paseo.clientId"], "saved");
     }
 
     #[cfg(unix)]

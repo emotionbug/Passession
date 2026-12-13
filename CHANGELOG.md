@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.69 - 2026-12-13
+
+### Before upgrading
+
+- Already using PSESS? Your sessions, saved hosts, drafts and settings stay in place.
+- Still using a Paseo profile? Follow the [v0.13.68 upgrade steps](https://github.com/emotionbug/Passession/releases/tag/v0.13.68) first if you want to keep that data. Verify your sessions and connections before installing this version.
+
+### Changed
+
+- New installs start with an independent PSESS profile. They no longer copy Paseo data or credentials.
+- `psess daemon ensure` leaves a running desktop-managed daemon under its existing supervisor.
+
 ## 0.13.68 - 2026-12-13
 
 ### Before upgrading to PSESS

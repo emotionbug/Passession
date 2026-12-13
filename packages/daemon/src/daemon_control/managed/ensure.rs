@@ -4,7 +4,7 @@ use super::{
     image_path, lock, probe_executable, read_daemon_instance, run_standalone_launcher,
     same_daemon_instance,
 };
-use crate::{daemon_admin::update_operation, transport};
+use crate::transport;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,19 +43,6 @@ pub(crate) struct EnsureResult {
     pub owner: &'static str,
     pub pid: u32,
     pub listen: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub migration: Option<&'static str>,
-}
-
-pub(crate) async fn check_launch(home: &Path) -> Result<()> {
-    let previous = super::check_profile(home).await?;
-    #[cfg(target_os = "linux")]
-    if let Some(previous) = previous {
-        systemd::Manager::default().check_previous(&previous).await?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = previous;
-    Ok(())
 }
 
 pub(crate) async fn ensure_daemon(
@@ -73,28 +60,15 @@ pub(crate) async fn ensure_daemon(
         Ok(path.canonicalize()?)
     })
     .await?;
-    // A ready, non-legacy daemon needs no installation files or locks.
-    if let Some(instance) = read_daemon_instance(&home).await?
-        && !instance.desktop_managed
-    {
-        let instance = ready(&home, Some(&instance), cancel).await?;
-        let owner = existing_owner(&home, &instance).await;
-        return report("running", owner, instance, None);
+    // Observing a running daemon requires no installation files or locks.
+    if let Some(result) = running(&home, cancel).await? {
+        return Ok(result);
     }
-    check_launch(&home).await?;
+    super::check_profile(&home).await?;
     let _ensure = acquire_lease(&home.join(".native-ensure.lock"), cancel).await?;
-
-    // A daemon we did not install is never adopted, configured, or stopped.
-    let legacy = if let Some(instance) = read_daemon_instance(&home).await? {
-        let instance = ready(&home, Some(&instance), cancel).await?;
-        if !instance.desktop_managed {
-            let owner = existing_owner(&home, &instance).await;
-            return report("running", owner, instance, None);
-        }
-        Some(instance)
-    } else {
-        None
-    };
+    if let Some(result) = running(&home, cancel).await? {
+        return Ok(result);
+    }
 
     let installation = Installation::for_home(&home)?;
     let lease = installation
@@ -108,12 +82,11 @@ pub(crate) async fn ensure_daemon(
                 installation.control_intact(&selection)?,
                 "Managed control entry is missing or changed"
             );
-            if legacy.is_none() {
-                ensure!(
-                    super::stored_server_id(&home)?.as_deref() == Some(selection.server_id.as_str()),
-                    "Managed installation belongs to another server identity"
-                );
-            }
+            ensure!(
+                transport::stored_server_id(&home).await?.as_deref()
+                    == Some(selection.server_id.as_str()),
+                "Managed installation belongs to another server identity"
+            );
             installation.bind_home()?;
             (selection, false)
         }
@@ -130,14 +103,7 @@ pub(crate) async fn ensure_daemon(
                 .context("Bundled runtime reports no version")?
                 .to_owned();
             active.source_sha = probe["sourceSha"].as_str().unwrap_or_default().to_owned();
-            ensure!(
-                probe["legacyMigrationCredential"] == true,
-                "Use a bundled runtime that supports independent installation and legacy credential handover"
-            );
-            let override_id = legacy
-                .as_ref()
-                .and_then(|instance| instance.server_id.as_deref());
-            let server_id = transport::ensure_server_id(&home, override_id).await?;
+            let server_id = transport::ensure_server_id(&home, None).await?;
             let control = installation.install_control().await?;
             #[cfg(target_os = "linux")]
             let registration = {
@@ -166,34 +132,14 @@ pub(crate) async fn ensure_daemon(
             (selection, true)
         }
     };
-    if legacy.is_none()
-        && let Some(instance) = read_daemon_instance(&home).await?
-    {
-        // A non-ensure launcher may have won while the runtime was being copied.
-        let instance = ready(&home, Some(&instance), cancel).await?;
-        let owner = existing_owner(&home, &instance).await;
-        return report("running", owner, instance, None);
+    // A non-ensure launcher may have won while the runtime was being copied.
+    if let Some(result) = running(&home, cancel).await? {
+        return Ok(result);
     }
     #[cfg(target_os = "linux")]
     {
         manager.prepare(&selection).await?;
         drop(registration_lease);
-    }
-
-    if let Some(legacy) = legacy {
-        ensure!(
-            legacy.server_id.as_deref() == Some(&selection.server_id),
-            "Managed installation belongs to another server identity"
-        );
-        ensure!(
-            selection.registration.is_some(),
-            "This installation was not prepared for legacy desktop migration"
-        );
-        if !update_operation::migrate_desktop_legacy(&home, &legacy, installation.root(), cancel)
-            .await?
-        {
-            return report("running", "desktop-legacy", legacy, Some("pending"));
-        }
     }
 
     // The launcher checks this lease to distinguish a live update trial from
@@ -236,36 +182,41 @@ pub(crate) async fn ensure_daemon(
         instance.server_id.as_deref() == Some(&selection.server_id),
         "Started daemon published a different server identity"
     );
-    ensure!(
-        !instance.desktop_managed,
-        "A legacy desktop supervisor took this daemon home during startup"
-    );
     let pid = instance.pid;
-    let image = blocking(move || image_path(pid)).await?;
-    if !image.starts_with(installation.runtimes()) {
+    if instance.desktop_managed
+        || !blocking(move || image_path(pid))
+            .await?
+            .starts_with(installation.runtimes())
+    {
         let owner = existing_owner(&home, &instance).await;
-        return report("running", owner, instance, None);
+        return report("running", owner, instance);
     }
     report(
         if created { "installed" } else { "started" },
         owner,
         instance,
-        None,
     )
+}
+
+async fn running(home: &Path, cancel: &CancellationToken) -> Result<Option<EnsureResult>> {
+    let Some(instance) = read_daemon_instance(home).await? else {
+        return Ok(None);
+    };
+    let instance = ready(home, Some(&instance), cancel).await?;
+    let owner = existing_owner(home, &instance).await;
+    report("running", owner, instance).map(Some)
 }
 
 fn report(
     state: &'static str,
     owner: &'static str,
     instance: DaemonInstance,
-    migration: Option<&'static str>,
 ) -> Result<EnsureResult> {
     Ok(EnsureResult {
         state,
         owner,
         pid: instance.pid,
         listen: instance.listen.context("Daemon has no listen address")?,
-        migration,
     })
 }
 

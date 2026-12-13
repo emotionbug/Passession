@@ -43,11 +43,9 @@ async fn release_drain(operation: &Operation) -> Result<()> {
 async fn drain(operation: &Operation) -> Result<Value> {
     let client = continuation::connect(operation).await?;
     if client.server_info()["features"]["durableDaemonUpdates"] != true {
-        // The first migration cannot fabricate an admission barrier in an old
-        // executable. It requires the operator's explicit interruption policy.
         ensure!(
             operation.request.force_running,
-            "LEGACY_DRAIN_UNSUPPORTED: this daemon predates admission drain; first migration requires --force-running with permission to interrupt its running work"
+            "LEGACY_DRAIN_UNSUPPORTED: this daemon predates admission drain; updating it requires --force-running with permission to interrupt its running work"
         );
         return Ok(json!({"ready":true,"forced":true,"admissionBarrier":"legacy-owner-stop"}));
     }
@@ -147,7 +145,7 @@ async fn activate(
         // A matching marker alone does not prove this runtime can use the
         // selected profile. Refuse the candidate before pausing any work.
         managed::probe_candidate(&candidate).await?;
-        managed::check_launch(&operation.home).await?;
+        managed::check_profile(&operation.home).await?;
         operation.phase = Phase::Draining;
         journal::save(operation).await?;
         drain(operation).await?;
@@ -262,8 +260,8 @@ async fn rollback(
                     .executable
                     .starts_with(installation.root().join("runtimes")) =>
         {
-            // Only first migration may restore the original service binding.
-            // Later operations must not revive a much older installation.
+            // Only restore a service that ran outside the managed store at
+            // admission. Later operations must not revive an older installation.
             managed::stop_owner(installation, &operation.launch_owner, STOP_DEADLINE).await?;
             managed::restore_service(installation, lease, &operation.launch_owner).await?;
             managed::start_owner(installation, &operation.launch_owner, READY_DEADLINE).await?;
@@ -433,9 +431,6 @@ pub async fn recover_bootstrap(home: &Path) -> Result<()> {
     let Some(lease) = installation.try_lease()? else {
         return Ok(());
     };
-    if operation.owner["kind"] == super::migration::LEGACY {
-        return journal::restore_migration(&operation).await;
-    }
     let handoff = match operation.phase {
         Phase::Committed => {
             let candidate = operation

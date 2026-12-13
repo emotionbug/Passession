@@ -5,29 +5,31 @@ use psess_protocol::crypto::KeyPair;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+pub(crate) async fn stored_server_id(home: &Path) -> Result<Option<String>> {
+    let Some(bytes) = storage::read_private(&home.join("server-id")).await? else {
+        return Ok(None);
+    };
+    let id = std::str::from_utf8(&bytes)?.trim();
+    if id.is_empty() {
+        bail!("Persisted server identity is empty");
+    }
+    Ok(Some(id.to_owned()))
+}
+
 pub(crate) async fn ensure_server_id(home: &Path, override_id: Option<&str>) -> Result<String> {
-    let server_path = home.join("server-id");
-    let stored = storage::read_private(&server_path).await?;
     let override_id = override_id.map(str::trim).filter(|s| !s.is_empty());
-    let server_id = if let Some(id) = override_id {
-        if stored.is_none() {
-            storage::write_private(&server_path, format!("{id}\n").as_bytes()).await?;
-        }
+    if let Some(stored) = stored_server_id(home).await? {
+        return Ok(override_id.map_or(stored, str::to_owned));
+    }
+    let id = if let Some(id) = override_id {
         id.to_owned()
-    } else if let Some(bytes) = stored {
-        let id = String::from_utf8(bytes)?.trim().to_owned();
-        if id.is_empty() {
-            bail!("Persisted server identity is empty");
-        }
-        id
     } else {
         let mut bytes = [0u8; 9];
         getrandom::fill(&mut bytes).expect("OS randomness unavailable");
-        let id = format!("srv_{}", URL_SAFE_NO_PAD.encode(bytes));
-        storage::write_private(&server_path, format!("{id}\n").as_bytes()).await?;
-        id
+        format!("srv_{}", URL_SAFE_NO_PAD.encode(bytes))
     };
-    Ok(server_id)
+    storage::write_private(&home.join("server-id"), format!("{id}\n").as_bytes()).await?;
+    Ok(id)
 }
 
 pub(super) async fn load(

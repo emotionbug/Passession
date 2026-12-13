@@ -110,13 +110,8 @@ fn mark(path: &Path) -> Result<()> {
             "Unknown build directory marker"
         );
     } else {
-        // A checkout can already have staging outputs from before the CLI rename.
-        // Require its exact ownership record, not just a familiar directory name.
-        let previous = path.join(".paseo-managed");
         ensure!(
-            fs::read_dir(path)?.next().is_none()
-                || (fs::symlink_metadata(&previous).is_ok_and(|m| m.is_file())
-                    && fs::read_to_string(previous)? == "paseo-build-cache-v1\n"),
+            fs::read_dir(path)?.next().is_none(),
             "Refusing to adopt existing unmarked build directory {}",
             path.display()
         );
@@ -444,20 +439,12 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_only_a_recognized_legacy_build_directory() {
+    fn a_marker_from_another_tool_does_not_authorize_cache_pruning() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let previous = root.join(".paseo-managed");
-        fs::write(&previous, b"unknown\n").unwrap();
+        fs::write(root.join(".paseo-managed"), b"paseo-build-cache-v1\n").unwrap();
         assert!(mark(root).is_err());
-        fs::write(&previous, b"paseo-build-cache-v1\n").unwrap();
-        fs::write(root.join("bundle"), b"built").unwrap();
-        mark(root).unwrap();
-        assert_eq!(fs::read(root.join("bundle")).unwrap(), b"built");
-        assert_eq!(
-            fs::read_to_string(root.join(".psess-managed")).unwrap(),
-            MARKER
-        );
+        assert!(!root.join(".psess-managed").exists());
     }
 
     #[test]

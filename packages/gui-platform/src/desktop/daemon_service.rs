@@ -147,12 +147,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 pub(crate) fn home() -> Result<PathBuf, PlatformError> {
     if let Some(home) = std::env::var_os("PSESS_HOME").filter(|v| !v.is_empty()) {
-        let path = std::path::absolute(home)?;
-        if path.try_exists()? {
-            psess_client::migration::require_stopped(&path.canonicalize()?)
-                .map_err(|error| PlatformError::new("DAEMON_HOME", format!("{error:#}")))?;
-        }
-        return Ok(path);
+        return Ok(std::path::absolute(home)?);
     }
     if std::env::var_os("PSESS_GUI_STATE_DIR").is_some_and(|v| !v.is_empty()) {
         return Err(PlatformError::new(
@@ -160,8 +155,6 @@ pub(crate) fn home() -> Result<PathBuf, PlatformError> {
             "Set PSESS_HOME to an isolated daemon directory when using PSESS_GUI_STATE_DIR.",
         ));
     }
-    // The bundled CLI receives an explicit --home. Import before passing that
-    // path to either the CLI or the desktop update bridge.
     psess_client::resolve_home(None)
         .map_err(|error| PlatformError::new("DAEMON_HOME", format!("{error:#}")))
 }
@@ -457,10 +450,6 @@ pub(super) async fn status(
         }
     }
     .into();
-    if observed["desktopManaged"] == true {
-        observed["owner"] = "desktop-legacy".into();
-        observed["migration"] = "pending".into();
-    }
     Ok(observed)
 }
 
@@ -471,36 +460,24 @@ pub(super) async fn ensure(
     observed: Value,
     starting: impl FnOnce(),
 ) -> Result<Value, PlatformError> {
-    if !should_ensure(enabled, &observed) {
-        return Ok(observed);
-    }
-    let runtime = runtime(cached).await?;
-    ensure_with(runtime, home, enabled, observed, starting, |args| {
-        run(runtime, args)
-    })
-    .await
-}
-
-fn should_ensure(enabled: bool, observed: &Value) -> bool {
-    enabled
-        && (observed["status"] == "stopped"
-            || (observed["status"] == "running" && observed["owner"] == "desktop-legacy"))
+    ensure_with(cached, home, enabled, observed, starting, run).await
 }
 
 async fn ensure_with(
-    runtime: &DaemonRuntime,
+    cached: &OnceCell<DaemonRuntime>,
     home: &Path,
     enabled: bool,
     observed: Value,
     starting: impl FnOnce(),
-    run: impl AsyncFnOnce(Vec<OsString>) -> Result<Value, PlatformError>,
+    run: impl AsyncFnOnce(&DaemonRuntime, Vec<OsString>) -> Result<Value, PlatformError>,
 ) -> Result<Value, PlatformError> {
-    if !should_ensure(enabled, &observed) {
+    if !enabled || observed["status"] != "stopped" {
         return Ok(observed);
     }
+    let runtime = runtime(cached).await?;
     starting();
     let args = arguments("ensure", home, Some(&runtime.working_directory));
-    let mut result = run(args).await?;
+    let mut result = run(runtime, args).await?;
     match result["state"].as_str() {
         Some("running" | "started" | "installed") => {
             result["status"] = "running".into();
@@ -522,7 +499,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn desktop_daemon_home_imports_only_before_default_handoff() {
+    fn desktop_daemon_home_keeps_custom_gui_state_isolated() {
         const PROBE: &str = "PSESS_TEST_DAEMON_HOME_PROBE";
         if let Some(mode) = std::env::var_os(PROBE) {
             let base = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -538,11 +515,13 @@ mod tests {
         // Keep the process environment and the installed profile out of the test.
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
-        std::fs::create_dir(base.join(".paseo")).unwrap();
-        std::fs::write(base.join(".paseo/server-id"), b"srv_original\n").unwrap();
         for mode in ["isolated", "explicit", "default"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "desktop::daemon_service::tests::desktop_daemon_home_imports_only_before_default_handoff"])
+            child
+                .args([
+                    "--exact",
+                    "desktop::daemon_service::tests::desktop_daemon_home_keeps_custom_gui_state_isolated",
+                ])
                 .env("HOME", &base)
                 .env_remove("PSESS_HOME")
                 .env_remove("PSESS_GUI_STATE_DIR")
@@ -554,13 +533,9 @@ mod tests {
                 child.env("PSESS_HOME", base.join("custom"));
             }
             assert!(child.status().unwrap().success());
-            assert_eq!(base.join(".psess").exists(), mode == "default");
+            assert!(!base.join(".psess").exists());
             assert!(!base.join("custom").exists());
         }
-        assert_eq!(
-            std::fs::read(base.join(".psess/server-id")).unwrap(),
-            b"srv_original\n"
-        );
     }
 
     #[cfg(unix)]
@@ -699,7 +674,7 @@ fi
     }
 
     #[tokio::test]
-    async fn startup_only_ensures_stopped_or_legacy_daemons_when_enabled() {
+    async fn startup_only_ensures_stopped_daemons_when_enabled() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("daemon-home");
         let bundled = directory.path().join("bundle");
@@ -708,24 +683,27 @@ fi
             working_directory: bundled.clone(),
             environment: HashMap::new(),
         };
-        for (enabled, status, owner, expect_ensure) in [
-            (false, "stopped", "", false),
-            (true, "running", "detached", false),
-            (true, "starting", "", false),
-            (false, "running", "desktop-legacy", false),
-            (true, "running", "desktop-legacy", true),
-            (true, "stopped", "", true),
+        let cached = OnceCell::new_with(Some(runtime));
+        for (enabled, observed, expect_ensure) in [
+            (false, json!({"status":"stopped"}), false),
+            (true, json!({"status":"running","owner":"detached"}), false),
+            (
+                true,
+                json!({"status":"running","desktopManaged":true}),
+                false,
+            ),
+            (true, json!({"status":"starting"}), false),
+            (true, json!({"status":"stopped"}), true),
         ] {
-            let observed = json!({"status": status, "owner": owner});
             let starting = std::cell::Cell::new(false);
             let ran = std::cell::Cell::new(false);
             let result = ensure_with(
-                &runtime,
+                &cached,
                 &home,
                 enabled,
                 observed.clone(),
                 || starting.set(true),
-                async |args| {
+                async |_, args| {
                     ran.set(true);
                     assert_eq!(args, [
                         "daemon".into(), "ensure".into(), "--home".into(),

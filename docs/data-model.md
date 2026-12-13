@@ -22,11 +22,7 @@ The session-only product retains these records and foreign keys without presenti
 
 PSESS uses **file-based JSON persistence**. The Rust daemon owns validation and mutation in `packages/daemon/src/config`, `agent`, `projects`, and `automation`. Existing persisted records, IDs, provider handles and configuration shapes remain compatible; the TypeScript-style shapes below describe data, not a Node runtime. Store implementations own atomic writes and compatibility normalization. Do not reset a home or rekey existing records as part of the native client cutover.
 
-All server-side stores live under `$PSESS_HOME` (defaults to `~/.psess`).
-
-On the first local start, the default home imports the previous `~/.paseo` directory. Stop its daemon and disable automatic restarts first. An explicit `--home` or `PSESS_HOME` chooses exactly that directory instead; it never imports the default profile. For a custom home, keep selecting your directory explicitly. Change any `PASEO_` variables in service and shell configuration to `PSESS_`. Repository configuration now uses `psess.json`; rename a previous `paseo.json` in the project if it should be used. No checkout files are changed by the import.
-
-The importer makes a private, independent copy next to the destination and publishes it only after copying succeeds. Keep enough free space for a second copy. It preserves the server ID and keypair, settings, sessions, projects, uploads and schedules. It excludes live process records, per-run credentials, logs and updater state. It does not follow symlinks or replace a nonempty destination. If an import is blocked, stop the reported process or correct the file permissions and retry. Verify the imported history and connections before retiring the original. To roll back, stop PSESS first; the previous installation still sees the original data, not changes made after migration. Never start both profiles with the same server ID.
+All server-side stores live under `$PSESS_HOME` (defaults to `~/.psess`). An explicit `--home` takes precedence. A new home starts independently and never imports another profile. Keep selecting the same home to use its server identity, sessions and projects. Never start two copies of a profile with the same server ID. Repository configuration lives in `psess.json`.
 
 ## Store Surface Rules
 
@@ -541,7 +537,7 @@ These small files are persisted under `$PSESS_HOME` for native daemon identity a
 
 ## Client-side stores
 
-The native client stores hosts, preferences, layout and drafts separately from the daemon. On desktop, the first launch copies these from the previous application-support directory to `sh.psess.sessions.desktop` under the Linux or macOS application-support root, or `%APPDATA%\PSESS\PSESS Sessions` on Windows. The installer and component store remain bound to their installation, not the copied user data. On mobile the OS keeps the application's sandbox and only the `paseo-native` subtree moves to `psess-native`. An explicit `PSESS_GUI_STATE_DIR` uses only that profile, not the installed one. Set `PSESS_HOME` too if an isolated client should discover a local daemon.
+The native client stores hosts, preferences, layout and drafts separately from the daemon. The support directory is `sh.psess.sessions.desktop` under the Linux or macOS application-support root, `%APPDATA%\PSESS\PSESS Sessions` on Windows, or the app sandbox on mobile. The installer and component store remain bound to their installation. `PSESS_GUI_STATE_DIR` selects a separate client profile. Set `PSESS_HOME` too if an isolated client should discover a local daemon.
 
 Under `psess-native/`:
 

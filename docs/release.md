@@ -1,6 +1,6 @@
 # Release
 
-The checkout version is **0.13.68**. Normal CI runs tests on one Ubuntu x64 runner. Building, packaging and publishing artifacts require an explicit manual workflow dispatch; commit and tag pushes do not start those operations.
+The checkout version is **0.13.69**. Normal CI runs tests on one Ubuntu x64 runner. Building, packaging and publishing artifacts require an explicit manual workflow dispatch; commit and tag pushes do not start those operations.
 
 ## Distribution requirements
 
@@ -103,7 +103,7 @@ The Visual C++ ARM64 redistributable directory can also contain x64-view DLLs fo
 
 The product name stays Passession. The CLI is `psess`, and the desktop executable is `psess-sessions` (`psess-sessions.exe` on Windows). Linux installs in `/opt/psess-sessions` with a `/usr/bin/psess-sessions` launcher. New Windows installs use `%LOCALAPPDATA%\Programs\Passession`; upgrades keep the registered installation path. On macOS the bundle stays `Passession.app`. The desktop feed and mobile signing identities stay `sh.paseo.sessions.desktop` and `sh.paseo.sessions` respectively; these are platform contracts, not display names.
 
-**First PSESS upgrade:** stop the old daemon and its autostart service, then install the full desktop package (replace the AppImage if applicable) or replace the standalone runtime. Previous updaters cannot switch the executable, controller and profile together. Do not force a component-only update across that boundary. Install the mobile update over the existing app using the same signing identity. [Profile import](data-model.md#directory-layout) runs on first launch; do not uninstall or purge the previous data first. Subsequent PSESS builds use normal component updates.
+Updates reuse the existing [PSESS profile](data-model.md#directory-layout). New installations do not import data from other applications. Install mobile updates over the existing app using the same signing identity.
 
 Linux packages also cover libraries the client opens at runtime, which `ldd` and `dpkg-shlibdeps` cannot see: Makepad's `libEGL`, `libX11` (idle time and native window activation), and the optional `libXss` (X11 idle time), `libSM`/`libICE` (session logout without a GNOME SessionManager), and `libfontconfig` (system-font discovery). The AppImage bundles these X11/XSMP/fontconfig libraries with their closure (`libraries::LINUX_DLOPENED`; the packaging host must have them installed); the Debian package depends on `libegl1`, `libx11-6` and `xdg-utils` and recommends `libxss1`, `libsm6`, `libice6` and `libfontconfig1`. Add any new `dlopen` library to both lists. The exception is WebKitGTK 4.1 (HTML forms in question cards, with GTK 3 and GLib): its web processes and dependency closure belong to the system, so the Debian package only recommends `libwebkit2gtk-4.1-0`, the AppImage never bundles it, and both show plain questions where it is missing.
 

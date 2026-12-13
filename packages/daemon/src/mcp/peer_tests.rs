@@ -567,8 +567,12 @@ async fn peer_fixture() -> Result<()> {
             .await?["isError"],
         true
     );
-    opts.local_credential =
-        crate::transport::read_daemon_credential(&peer.home.join("local-credential")).await?;
+    opts.local_credential = Some(
+        tokio::fs::read_to_string(peer.home.join("local-credential"))
+            .await?
+            .trim()
+            .to_owned(),
+    );
     let operator = DaemonClient::connect(opts, CancellationToken::new()).await?;
     let listing = operator
         .request(

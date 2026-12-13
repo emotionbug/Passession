@@ -272,7 +272,7 @@ pub async fn run_internal(command: &str, args: &[String]) -> Result<i32> {
     }
     let rest = &args[2..];
     if matches!(command, "__launcher" | "__update-executor" | "__supervisor") {
-        // Never log into a predecessor's home on a rejected launch.
+        // Validate ownership before writing a log in the requested home.
         super::managed::check_profile(&home).await?;
     }
     let managed = match (command, rest) {

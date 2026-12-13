@@ -66,7 +66,7 @@ cargo xtask build-gui ios
 
 正常数据目录为 `~/.psess`，可通过 `PSESS_HOME` 或 `--home` 覆盖。`config.json`、智能体历史、项目/工作区元数据与连接凭据沿用原有持久化约定。用 `--host` 连接远程守护进程，需要时设置 `PSESS_PASSWORD`。SSH 传输连接已存在的守护进程，不会代为安装。[Docker 指南](docs/docker.md)构建的是原生守护进程容器，不在 HTTP 根路径提供应用。
 
-**迁移到 PSESS：** 请先停止原有守护进程及其自动启动服务，再安装完整的桌面软件包或替换独立运行时。旧版更新器无法更换可执行文件名。首次使用默认目录启动时，PSESS 会将 `~/.paseo` 复制到空的 `~/.psess` 中，保留原数据，不合并已有的配置。两份数据使用同一服务器 ID，请勿同时运行。自定义目录请使用 `PSESS_HOME`，并将脚本中的命令改为 `psess`。[存储与恢复](docs/data-model.md#directory-layout)
+PSESS 仅使用指定的[数据目录](docs/data-model.md#directory-layout)。全新安装时不会自动导入其他配置文件。
 
 ## CLI 与 SDK
 

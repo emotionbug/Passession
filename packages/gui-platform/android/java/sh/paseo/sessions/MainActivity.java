@@ -112,9 +112,8 @@ public class MainActivity extends MakepadActivity {
     }
 
     /** Blocking JNI entry point; the caller must be a native worker thread. */
-    public byte[] psessTailnetKey(String identity, boolean delete, boolean hasState,
-                                  String importFrom) throws Exception {
-        return PsessTailnetKeys.access(getApplicationContext(), identity, delete, hasState, importFrom);
+    public byte[] psessTailnetKey(String identity, boolean delete, boolean hasState) throws Exception {
+        return PsessTailnetKeys.access(getApplicationContext(), identity, delete, hasState);
     }
 
     public void psessAudioPlay(long request, byte[] pcm16, int channels, int sampleRate) {

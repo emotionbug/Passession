@@ -204,7 +204,6 @@ pub fn draw_local_daemon_card(ui: &mut Ui, s: &Settings, local: Option<&HostView
     let owner = match str_of(&state.daemon, "owner") {
         "systemd-user" => Some("desktop.daemon.owner.service"),
         "detached" => Some("desktop.daemon.owner.background"),
-        "desktop-legacy" => Some("desktop.daemon.owner.legacy"),
         _ => None,
     };
     let enabled = daemon_settings["startDaemonIfNotRunning"]

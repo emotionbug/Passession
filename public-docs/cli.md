@@ -356,7 +356,7 @@ psess daemon stop --home ~/psess-test
 `psess daemon ensure [--home <directory>] [--runtime <bundled-runtime-directory>] --json`
 installs or starts an independent daemon. Use the complete bundled runtime directory
 (including adjacent assets) for the first install; after that `--runtime` is unnecessary.
-If an independent daemon already runs for the home, `ensure` leaves it alone. Simultaneous
+If a daemon already runs for the home, `ensure` leaves it and its supervisor alone. Simultaneous
 requests for the same home share one installation. Success reports `state` (`installed`,
 `started`, or `running`), `owner`, `pid`, and `listen`, after the daemon publishes its listen
 address and local credential. Failure exits nonzero with `{"state":"failed","error":"…"}`.
@@ -388,12 +388,6 @@ available. Headless, SSH-only, and container sessions do not show an icon.
 
 The tray is enabled by default. Run `psess daemon config set daemon.tray false`
 and restart the daemon to turn it off for that home.
-
-A daemon started by an older Passession is replaced only after its running work
-has drained and new work is paused. During active work `ensure` returns
-`owner: "desktop-legacy"` and `migration: "pending"` and leaves that daemon running.
-Run `ensure` again after work finishes. Migration keeps the same daemon home,
-server identity, database, and local credential.
 
 `restart` requests a replacement worker from the existing supervisor. It rereads the file and retains the supervisor's original environment and arguments. Success confirms a different ready worker, following a changed address for a home target. It never starts a stopped daemon or refreshes the supervisor binary. A timeout reports whether the request was acknowledged; it does not prove why reconnection failed.
 

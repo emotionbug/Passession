@@ -35,7 +35,7 @@ pub async fn submit(
     let home = tokio::fs::canonicalize(home)
         .await
         .context("Daemon home does not exist")?;
-    managed::check_launch(&home).await?;
+    managed::check_profile(&home).await?;
     let _admission = journal::Lease::acquire(&home, "admission")?;
     let digest = match &mut request.source {
         UpdateSource::Local(source) => {

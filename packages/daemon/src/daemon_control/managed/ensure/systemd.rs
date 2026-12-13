@@ -67,26 +67,6 @@ impl Manager {
         .await
     }
 
-    // Imported credentials still identify the same server. An enabled
-    // predecessor can reclaim it on login even if there is no live PID now.
-    pub(super) async fn check_previous(&self, home: &Path) -> Result<()> {
-        if self
-            .run(&["show-environment"], Duration::from_secs(5))
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        let files = self.unit_files().await?;
-        let home = home.canonicalize()?;
-        for chunk in unit_names(&files).chunks(64) {
-            for unit in self.properties(chunk).await? {
-                check_registration(&unit, &home, None)?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn select(
         &self,
         home: &Path,
@@ -112,7 +92,7 @@ impl Manager {
         for chunk in names.chunks(64) {
             let props = self.properties(chunk).await?;
             for unit in props {
-                check_registration(&unit, home, Some(control))?;
+                check_registration(&unit, home, control)?;
                 if !matches_home(&unit, home, control, default_home.as_deref()) {
                     continue;
                 }
@@ -326,7 +306,7 @@ fn unit_names(files: &str) -> Vec<&str> {
 fn check_registration(
     properties: &BTreeMap<String, String>,
     home: &Path,
-    control: Option<&Path>,
+    control: &Path,
 ) -> Result<()> {
     let Some(exec) = properties.get("ExecStart") else {
         return Ok(());
@@ -334,18 +314,11 @@ fn check_registration(
     for path in exec_start_paths(exec) {
         let executable = Path::new(&path);
         let name = executable.file_name().and_then(|name| name.to_str());
-        let other_launcher = name == Some(EXECUTABLE)
-            && control != Some(executable)
-            && due_for_home(exec, executable, home, "__launcher");
-        let previous = name == Some("paseo")
-            && (due_for_home(exec, executable, home, "__launcher")
-                || due_for_home(exec, executable, home, "daemon run")
-                || (control.is_none()
-                    && matches!(
-                        argv(exec, executable),
-                        Some("daemon run" | "daemon run --no-tray")
-                    )));
-        if !other_launcher && !previous {
+        let other_launcher =
+            executable != control && due_for_home(exec, executable, home, "__launcher");
+        let other_daemon =
+            name == Some("paseo") && due_for_home(exec, executable, home, "daemon run");
+        if !other_launcher && !other_daemon {
             continue;
         }
         let inactive = properties
@@ -538,25 +511,27 @@ mod tests {
                     home.display()
                 ),
             );
-            assert!(check_registration(&properties, &home, Some(&control)).is_err());
+            assert!(check_registration(&properties, &home, &control).is_err());
             assert!(!matches_home(&properties, &home, &control, None));
             let unrelated = tempfile::tempdir()?;
-            check_registration(
-                &properties,
-                &unrelated.path().canonicalize()?,
-                Some(&control),
-            )?;
+            check_registration(&properties, &unrelated.path().canonicalize()?, &control)?;
         }
         properties.insert(
             "ExecStart".into(),
             "{ path=/bin/paseo ; argv[]=/bin/paseo daemon run ; }".into(),
         );
-        check_registration(&properties, &home, Some(&control))?;
-        assert!(check_registration(&properties, &home, None).is_err());
+        check_registration(&properties, &home, &control)?;
+        properties.insert(
+            "ExecStart".into(),
+            format!(
+                "{{ path=/bin/paseo ; argv[]=/bin/paseo daemon run --home {} ; }}",
+                home.display()
+            ),
+        );
         properties.insert("UnitFileState".into(), "disabled".into());
-        check_registration(&properties, &home, None)?;
+        check_registration(&properties, &home, &control)?;
         properties.insert("ActiveState".into(), "activating".into());
-        assert!(check_registration(&properties, &home, None).is_err());
+        assert!(check_registration(&properties, &home, &control).is_err());
         Ok(())
     }
 }

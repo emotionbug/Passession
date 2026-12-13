@@ -287,9 +287,6 @@ impl App {
                 platform.observe_core_event(event);
             }
             match event {
-                CoreEvent::Error { error, .. } if error.code == "STORAGE_MIGRATION" => {
-                    shell::set_startup_error(Some(error.message.clone()));
-                }
                 CoreEvent::Response {
                     request_id, result, ..
                 } => ui.terminal_terminations.settle(request_id, result),

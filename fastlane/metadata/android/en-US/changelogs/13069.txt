@@ -1,0 +1,8 @@
+Before upgrading
+- Already using PSESS? Your sessions, saved hosts, drafts and settings stay in place.
+- Still using a Paseo profile? Follow the v0.13.68 upgrade steps first if you want to keep that data. Verify your sessions and connections before installing this version.
+
+Changed
+- New installs start with an independent PSESS profile. They no longer copy Paseo data or credentials.
+
+Full notes: https://github.com/emotionbug/Passession/releases

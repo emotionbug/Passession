@@ -4,7 +4,7 @@
 //! The operation journal (native-update-operation.json) belongs to
 //! `daemon_admin::update_operation`; the selection here is not a second journal.
 mod ensure;
-pub(crate) use ensure::{check_launch, ensure_daemon, registered_owner};
+pub(crate) use ensure::{ensure_daemon, registered_owner};
 
 use super::{
     DaemonInstance, StopOptions, error, identity, lock, read_daemon_instance, same_daemon_instance,
@@ -12,7 +12,6 @@ use super::{
 };
 use crate::daemon_admin::update_operation::RuntimeIdentity;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use psess_client::migration::{require_stopped, stored_server_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -81,60 +80,21 @@ fn read_pointer(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(root))
 }
 
-fn shared_predecessor(home: &Path, user: &Path) -> Result<Option<PathBuf>> {
-    if home.parent() != Some(user) && home.parent() != Some(user.canonicalize()?.as_path()) {
-        return Ok(None);
-    }
-    let Some(id) = stored_server_id(home)? else {
-        return Ok(None);
-    };
-    let previous = user.join(if home.ends_with(".psess") {
-        ".paseo"
-    } else {
-        ".psess"
-    });
-    if stored_server_id(&previous)?.as_deref() != Some(id.as_str()) {
-        return Ok(None);
-    }
-    require_stopped(&previous)?;
-    if let Some(instance) = lock::read(&previous)? {
-        ensure!(
-            !identity::owner_running(&instance)?,
-            "A daemon is using the same server identity in {}. Stop it before starting another copy.",
-            previous.display()
-        );
-    }
-    // Only the previous default can have a predecessor service registration.
-    Ok(previous.ends_with(".paseo").then_some(previous))
-}
-
-/// A predecessor's PID or installation is never authority to stop, upgrade
-/// or clean up its daemon. This also covers explicit legacy launch arguments.
-pub(super) async fn check_profile(home: &Path) -> Result<Option<PathBuf>> {
+/// Validate only the selected home. A different supervisor's lock or control
+/// entry is not authority to launch a second daemon there.
+pub(crate) async fn check_profile(home: &Path) -> Result<()> {
     let home = home.to_owned();
     blocking(move || {
-        if !home.try_exists()? {
-            return Ok(None);
-        }
-        let home = home.canonicalize()?;
-        require_stopped(&home)?;
-        if let Some(root) = read_pointer(&home)? {
-            let installation = Installation::at(root, home.clone())?;
-            if installation.load()?.is_none() {
-                let old_control = installation.root().join("bin")
-                    .join(format!("paseo{}", std::env::consts::EXE_SUFFIX));
-                ensure!(
-                    !old_control.try_exists()?,
-                    "An incomplete previous daemon installation owns this profile. Stop and disable it, then start psess without --home."
-                );
+        if home.try_exists()? {
+            ensure!(
+                !home.join("paseo.pid").try_exists()?,
+                "Another supervisor owns this daemon home. Choose a separate PSESS_HOME."
+            );
+            if let Some(installation) = Installation::recorded(&home)? {
+                installation.load()?;
             }
         }
-        if (home.ends_with(".psess") || home.ends_with(".paseo"))
-            && let Some(user) = dirs::home_dir()
-        {
-            return shared_predecessor(&home, &user);
-        }
-        Ok(None)
+        Ok(())
     })
     .await
 }
@@ -146,7 +106,6 @@ pub(crate) fn probe_report() -> Value {
         "version": crate::VERSION,
         "sourceSha": option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),
         "controlProtocol": CONTROL_PROTOCOL,
-        "legacyMigrationCredential": true,
     })
 }
 
@@ -696,7 +655,7 @@ pub(crate) async fn discover_owner(home: &Path) -> Result<LaunchOwner> {
     })?;
     if instance.desktop_managed {
         return Err(unsupported(
-            "This daemon must be migrated with `psess daemon ensure` before it can update independently.",
+            "A desktop-managed daemon cannot be updated independently.",
         ));
     }
     let server_id = match (&instance.listen, &instance.server_id) {
@@ -771,71 +730,6 @@ pub(crate) async fn discover_owner(home: &Path) -> Result<LaunchOwner> {
         executable_sha256,
         service,
         launch,
-    })
-}
-
-pub(crate) async fn legacy_migration_owner(
-    home: &Path,
-    instance: &DaemonInstance,
-    client: &psess_client::DaemonClient,
-) -> Result<LaunchOwner> {
-    ensure!(
-        instance.desktop_managed
-            && instance.uid == identity::uid()
-            && instance.hostname == hostname::get()?.to_string_lossy()
-            && identity::verified(instance)?,
-        "Cannot verify the legacy desktop supervisor's identity"
-    );
-    let birth = instance
-        .process_start_identity
-        .clone()
-        .context("Missing supervisor identity")?;
-    let pid = instance.pid;
-    let (executable, executable_sha256) = blocking(move || {
-        let (image, digest) = pinned_image(pid, &birth)?;
-        ensure!(
-            image.file_name().and_then(|name| name.to_str()) == Some(EXECUTABLE)
-                && process_facts(pid, false)?.is_some_and(|facts| {
-                    facts.cmd.get(1).is_some_and(|arg| arg == "__supervisor")
-                }),
-            "Legacy daemon does not run as a native PSESS supervisor"
-        );
-        Ok((image, digest))
-    })
-    .await?;
-    let status = client.daemon_status(Duration::from_secs(5)).await?;
-    let server_id = instance
-        .server_id
-        .clone()
-        .context("Legacy daemon has no server ID")?;
-    ensure!(
-        status["serverId"] == server_id,
-        "Legacy daemon status identity changed"
-    );
-    let worker = status["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .context("Legacy daemon status has no worker PID")?;
-    ensure!(
-        blocking(move || Ok(process_facts(worker, false)?.and_then(|worker| worker.parent)))
-            .await?
-            == Some(pid),
-        "Legacy daemon worker does not belong to the pinned supervisor"
-    );
-    Ok(LaunchOwner {
-        kind: OwnerKind::Standalone,
-        home: home.to_owned(),
-        server_id,
-        version: status["version"]
-            .as_str()
-            .context("Legacy daemon version is missing")?
-            .to_owned(),
-        source_sha: status["sourceSha"].as_str().unwrap_or_default().to_owned(),
-        supervisor: instance.clone(),
-        executable,
-        executable_sha256,
-        service: None,
-        launch: None,
     })
 }
 
@@ -1215,7 +1109,7 @@ impl Installation {
         );
         ensure!(
             selection.control.path == self.root.join("bin").join(EXECUTABLE),
-            "This home is bound to a different daemon control entry. Stop and disable the previous daemon, then run psess without --home to import the default profile."
+            "This home is bound to a different daemon control entry."
         );
         let runtimes = self.runtimes();
         let owned = |runtime: &RuntimeIdentity| runtime.root.parent() == Some(runtimes.as_path());
@@ -2898,7 +2792,7 @@ mod tests {
         fs::write(installation.root().join(SELECTION), &previous)?;
 
         let home = &installation.home;
-        let error = check_launch(home).await.unwrap_err();
+        let error = check_profile(home).await.unwrap_err();
         assert!(error.to_string().contains("different daemon control entry"));
         let args = vec!["--home".into(), home.to_str().unwrap().to_owned()];
         assert!(
@@ -2909,29 +2803,6 @@ mod tests {
         assert!(!home.join("daemon.log").exists());
         assert!(!home.join("psess.pid").exists());
         assert_eq!(fs::read(installation.root().join(SELECTION))?, previous);
-        Ok(())
-    }
-
-    #[test]
-    fn a_restarted_predecessor_blocks_only_the_shared_server_identity() -> Result<()> {
-        let base = tempfile::tempdir()?;
-        let user = base.path().canonicalize()?;
-        let previous = user.join(".paseo");
-        let current = user.join(".psess");
-        fs::create_dir(&previous)?;
-        fs::create_dir(&current)?;
-        let pid = serde_json::to_vec(&json!({"pid":std::process::id()}))?;
-        fs::write(previous.join("paseo.pid"), &pid)?;
-        fs::write(previous.join("server-id"), b"srv_one\n")?;
-        fs::write(current.join("server-id"), b"srv_other\n")?;
-        assert_eq!(shared_predecessor(&current, &user)?, None);
-        fs::write(current.join("server-id"), b"srv_one\n")?;
-        assert!(shared_predecessor(&current, &user).is_err());
-        assert_eq!(fs::read(previous.join("paseo.pid"))?, pid);
-        fs::remove_file(previous.join("paseo.pid"))?;
-        assert_eq!(shared_predecessor(&current, &user)?, Some(previous.clone()));
-        let _current = lock::PidLock::acquire(&current)?;
-        assert!(shared_predecessor(&previous, &user).is_err());
         Ok(())
     }
 

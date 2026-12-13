@@ -263,12 +263,6 @@ fn store_directory(
     Ok(directory)
 }
 
-fn previous_daemon(components: &Installed) -> bool {
-    components.get(&ComponentId::Daemon).is_some_and(|daemon| {
-        daemon.component.executable == if cfg!(windows) { "paseo.exe" } else { "paseo" }
-    })
-}
-
 pub(super) const DAEMON_IMAGE: &str = if cfg!(windows) { "psess.exe" } else { "psess" };
 const INSTALL_REQUIRED: &str = "This desktop update needs the new psess runtime. Install the complete Passession desktop package for this PC before using in-app updates.";
 
@@ -314,7 +308,7 @@ impl Store {
         }
         if let Some(payload) = &mounted {
             let bootstrap = mounted_bootstrap(payload, &executable, &store.target)?;
-            if !has_selection || previous_daemon(&store.read_selection()?.active) {
+            if !has_selection {
                 store.import_appimage(payload, bootstrap)?;
             }
         } else if !has_selection && !entry_exists(&store.base_root.join("components.json"))? {
@@ -417,23 +411,13 @@ impl Store {
                 reference.root == "base" || reference.root.starts_with("base/")
             })
             .peekable();
-        if base.peek().is_none() && !previous_daemon(&selection.active) {
+        if base.peek().is_none() {
             return false;
         }
         let Ok(manifest) = read_json::<Bootstrap>(&self.base_root.join("components.json"), false)
         else {
             return false;
         };
-        // An older helper could have moved every component into the object store.
-        // The first complete psess install must still replace its bundled runtime.
-        if previous_daemon(&selection.active)
-            && manifest
-                .components
-                .get(&ComponentId::Daemon)
-                .is_some_and(|daemon| daemon.executable == DAEMON_IMAGE)
-        {
-            return true;
-        }
         base.any(|(id, reference)| {
             let listed = manifest.roots.get(id).map(|root| {
                 if root == "." {
@@ -461,13 +445,6 @@ impl Store {
         let current = self.read_selection()?;
         if !self.base_replaced(&current) {
             return Ok(Some(current));
-        }
-        if current
-            .active
-            .values()
-            .all(|item| item.root.starts_with("objects/"))
-        {
-            self.validate_map(&current.active)?;
         }
         let Ok(installed) = self.bootstrap() else {
             return Ok(None);
@@ -549,19 +526,10 @@ impl Store {
                 && status["expectedComponents"] == operation["targetComponents"],
             "Failed helper journal does not match its request"
         );
-        // AppImage installations have no base references. Only replacing the
-        // image can change the daemon; a helper transaction cannot do so.
-        let replaced_appimage = self.base_root.is_file()
-            && previous_daemon(&target)
-            && selection
-                .active
-                .get(&ComponentId::Daemon)
-                .is_some_and(|daemon| daemon.component.executable == DAEMON_IMAGE);
-        if !replaced_appimage
-            && !selection
-                .active
-                .values()
-                .all(|r| r.root == "base" || r.root.starts_with("base/"))
+        if !selection
+            .active
+            .values()
+            .all(|r| r.root == "base" || r.root.starts_with("base/"))
         {
             return Ok(None);
         }
@@ -866,37 +834,14 @@ impl Store {
         create_private(&self.directory)?;
         let lease = open_private(&self.directory.join("lease"), false)?;
         let selection_path = self.directory.join("selection.json");
+        lease.lock()?;
         if entry_exists(&selection_path)? {
-            lease
-                .try_lock()
-                .context("AppImage component store is busy")?;
-        } else {
-            lease.lock()?;
+            return Ok(());
         }
-        let generation = if entry_exists(&selection_path)? {
-            let current = self.read_selection()?;
-            if !previous_daemon(&current.active) {
-                return Ok(());
-            }
-            ensure!(
-                bootstrap
-                    .components
-                    .get(&ComponentId::Daemon)
-                    .is_some_and(|daemon| daemon.executable == DAEMON_IMAGE),
-                "{INSTALL_REQUIRED}"
-            );
-            self.validate_map(&current.active)?;
-            current
-                .generation
-                .checked_add(1)
-                .context("Component selection generation overflow")?
-        } else {
-            ensure!(
-                !entry_exists(&self.directory.join("established"))?,
-                "Interrupted component bootstrap requires recovery"
-            );
-            0
-        };
+        ensure!(
+            !entry_exists(&self.directory.join("established"))?,
+            "Interrupted component bootstrap requires recovery"
+        );
         for name in ["archives", "receipts", "objects"] {
             create_private(&self.directory.join(name))?;
         }
@@ -967,7 +912,7 @@ impl Store {
             installation_id: self.installation_id.clone(),
             base_root: self.base_root.clone(),
             target: self.target.clone(),
-            generation,
+            generation: 0,
             active: installed,
             previous: None,
             trial: None,
@@ -1838,7 +1783,7 @@ mod selection_tests {
     }
 
     #[test]
-    fn replacing_an_appimage_upgrades_the_previous_runtime_under_the_store_lease() {
+    fn appimage_bootstrap_verifies_the_launcher_and_preserves_an_existing_selection() {
         use flate2::{Compression, write::GzEncoder};
         let (temp, mut store) = fixture();
         let payload = store.base_root.clone();
@@ -1873,21 +1818,12 @@ mod selection_tests {
             mounted_bootstrap(&payload, &payload.join(app), &store.target).unwrap()
         };
         store
-            .import_appimage(&payload, package("paseo_sessions", "paseo"))
-            .unwrap();
-        let lease = try_existing_lease(&store.directory).unwrap().unwrap();
-        assert!(
-            store
-                .import_appimage(&payload, package("psess-sessions", "psess"))
-                .is_err()
-        );
-        assert!(previous_daemon(&store.selection().unwrap().active));
-        drop(lease);
-        store
             .import_appimage(&payload, package("psess-sessions", "psess"))
             .unwrap();
+        store
+            .import_appimage(&payload, package("other-app", "psess"))
+            .unwrap();
         let selected = store.selection().unwrap();
-        assert_eq!(selected.generation, 1);
         assert_eq!(
             selected.active[&ComponentId::Daemon].component.executable,
             "psess"
@@ -1896,7 +1832,7 @@ mod selection_tests {
             selected.active[&ComponentId::App].component.executable,
             "psess-sessions"
         );
-        let launcher = payload.join("psess-sessions");
+        let launcher = payload.join("other-app");
         std::fs::write(&launcher, b"changed").unwrap();
         assert!(mounted_bootstrap(&payload, &launcher, &store.target).is_err());
     }

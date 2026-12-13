@@ -3229,8 +3229,7 @@
       },
       "owner": {
         "service": "System service",
-        "background": "Background process",
-        "legacy": "Started by a previous version of Passession"
+        "background": "Background process"
       },
       "autostart": {
         "title": "Start the local daemon if it is not running",
@@ -5855,7 +5854,7 @@
             "confirmAfterDaemon": "The app update starts only after the daemon update succeeds. The app may restart without stopping the updated daemon.",
             "waitingForDaemon": "Waiting for the daemon update to finish…",
             "notStarted": "The app update did not start because the daemon update did not succeed.",
-            "legacyDaemon": "This daemon was started by a previous version of Passession. Daemon updates are available after it moves to an independent installation."
+            "desktopManaged": "A desktop app manages this daemon. This installation cannot update the daemon separately."
           },
           "appRemote": {
             "title": "Update daemon and app",

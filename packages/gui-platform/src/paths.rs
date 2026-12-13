@@ -93,64 +93,6 @@ pub(crate) fn legacy_support_dir() -> Option<PathBuf> {
         .then(|| SUPPORT_ROOT.join(LEGACY_SUPPORT))
 }
 
-/// Run before component discovery: an AppImage can create its store inside the
-/// destination, which would make a fresh profile indistinguishable from an existing one.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub fn prepare_desktop_support() -> anyhow::Result<()> {
-    use psess_client::migration::{Profile, import_once};
-
-    let destination = &app_paths().support_dir;
-    anyhow::ensure!(
-        destination.is_absolute(),
-        "Cannot resolve the application support directory: {}",
-        destination.display()
-    );
-    if let Some(source) = legacy_support_dir() {
-        import_once(&source, destination, Profile::Desktop)?;
-    } else {
-        psess_gui_core::import_native_profile(destination)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub fn report_migration_error(error: &anyhow::Error) {
-    let message = format!(
-        "Cannot import saved Passession data. The previous profile was not changed. Resolve the error and reopen Passession.\n\n{error:#}"
-    );
-    eprintln!("{message}");
-    rfd::MessageDialog::new()
-        .set_title("Passession could not start")
-        .set_description(message)
-        .set_level(rfd::MessageLevel::Error)
-        .set_buttons(rfd::MessageButtons::Ok)
-        .show();
-}
-
-/// Reconstruct the original canonical key namespace without consulting any
-/// paths in the imported files or requiring the old tree to still be present.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn legacy_tailnet_dir(namespace: &Path) -> anyhow::Result<PathBuf> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if STATE_OVERRIDE.is_none() {
-        let root = SUPPORT_ROOT.canonicalize()?;
-        return tailnet_source(namespace, &root.join(SUPPORT), &root.join(LEGACY_SUPPORT));
-    }
-    let support = app_paths().support_dir.canonicalize()?;
-    tailnet_source(namespace, &support, &support)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn tailnet_source(namespace: &Path, current: &Path, previous: &Path) -> anyhow::Result<PathBuf> {
-    use psess_client::migration::{LEGACY_NATIVE_DIR, NATIVE_DIR};
-
-    anyhow::ensure!(
-        namespace == current.join(NATIVE_DIR).join("tailnet"),
-        "Tailnet key import is restricted to the current application profile"
-    );
-    Ok(previous.join(LEGACY_NATIVE_DIR).join("tailnet"))
-}
-
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn resolve() -> AppPaths {
     crate::native::os_app_paths()
@@ -253,73 +195,6 @@ pub(crate) fn mime_for_name(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn desktop_import_is_separate_from_the_update_store_and_retains_settings() {
-        use super::{LEGACY_SUPPORT, SUPPORT, tailnet_source};
-        use psess_client::migration::{Profile, import_once};
-        use std::fs;
-
-        let root = tempfile::tempdir().unwrap();
-        let previous = root.path().join(LEGACY_SUPPORT);
-        let current = root.path().join(SUPPORT);
-        fs::create_dir_all(previous.join("desktop-components")).unwrap();
-        fs::create_dir_all(previous.join("paseo-native/tailnet")).unwrap();
-        fs::write(previous.join("desktop-components/selection.json"), b"bound").unwrap();
-        let settings = br#"{"settings":{"releaseChannel":"beta"}}"#;
-        let preferences = br#"{"flutter.paseo.clientId":"original"}"#;
-        fs::write(previous.join("desktop-settings.json"), settings).unwrap();
-        fs::write(previous.join("shared_preferences.json"), preferences).unwrap();
-        fs::write(
-            previous.join("paseo-native/tailnet/tailscaled.enc"),
-            b"ciphertext",
-        )
-        .unwrap();
-
-        assert!(import_once(&previous, &current, Profile::Desktop).unwrap());
-        assert_eq!(
-            fs::read(current.join("desktop-settings.json")).unwrap(),
-            settings
-        );
-        assert_eq!(
-            fs::read(current.join("shared_preferences.json")).unwrap(),
-            preferences
-        );
-        assert!(!current.join("desktop-components").exists());
-        assert_eq!(
-            fs::read(previous.join("desktop-components/selection.json")).unwrap(),
-            b"bound"
-        );
-        let namespace = current.join("psess-native/tailnet");
-        assert_eq!(
-            fs::read(namespace.join("tailscaled.enc")).unwrap(),
-            b"ciphertext"
-        );
-        assert!(
-            namespace
-                .join(psess_client::migration::TAILNET_IMPORT_MARKER)
-                .is_file()
-        );
-        assert_eq!(
-            tailnet_source(&namespace, &current, &previous).unwrap(),
-            previous.join("paseo-native/tailnet")
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn explicit_profile_can_only_import_its_own_tailnet_key() {
-        let root = tempfile::tempdir().unwrap();
-        let support = root.path().join("custom");
-        let node = support.join("psess-native/tailnet");
-        assert_eq!(
-            super::tailnet_source(&node, &support, &support).unwrap(),
-            support.join("paseo-native/tailnet")
-        );
-        let other = root.path().join("another/psess-native/tailnet");
-        assert!(super::tailnet_source(&other, &support, &support).is_err());
-    }
-
     #[test]
     fn remote_basename_uses_last_segment() {
         assert_eq!(super::remote_basename("a/b/c.txt"), "c.txt");

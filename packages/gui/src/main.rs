@@ -11,8 +11,8 @@ fn main() {
             argv.get(1).map(String::as_str),
             Some("--component-identity" | "--component-tailnet-probe")
         );
-        if !probe && let Err(error) = paths::prepare_desktop_support() {
-            paths::report_migration_error(&error);
+        if !probe && !paths::app_paths().support_dir.is_absolute() {
+            eprintln!("Cannot resolve the application support directory.");
             std::process::exit(1);
         }
         if let Err(error) = component_store::bootstrap_process(&argv) {

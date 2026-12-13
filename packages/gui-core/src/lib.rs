@@ -31,7 +31,7 @@ pub use error::CoreError;
 pub use host_config::{HostConfigInfo, inspect_host_config};
 pub use protocol::{response_error, response_type_for};
 #[cfg(not(target_arch = "wasm32"))]
-pub use storage::import_native_profile;
+pub use storage::NATIVE_DIR;
 
 use events::EventQueue;
 pub use psess_client::transport::http::HostHttpResponse;
@@ -588,6 +588,11 @@ pub struct GuiCore {
 impl GuiCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start(config: CoreConfig, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<GuiCore> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        anyhow::ensure!(
+            config.state_dir.is_absolute(),
+            "Cannot resolve the application support directory"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .thread_name("psess-gui-core-io")
@@ -600,21 +605,6 @@ impl GuiCore {
         let thread = std::thread::Builder::new()
             .name("psess-gui-core".into())
             .spawn(move || {
-                // Mobile starts from the OS lifecycle, not the desktop bootstrap.
-                // Finish the copy before loading prefs or starting the embedded node.
-                #[cfg(any(target_os = "android", target_os = "ios"))]
-                if let Err(error) = import_native_profile(&config.state_dir) {
-                    events.push(CoreEvent::Error {
-                        host_id: None,
-                        error: CoreError::new(
-                            "STORAGE_MIGRATION",
-                            format!("Cannot import saved Passession data. Resolve the error and reopen Passession: {error:#}"),
-                            false,
-                        ),
-                    });
-                    let _ = done_tx.send(());
-                    return;
-                }
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, runtime::run(config, events, receiver));
                 drop(local);

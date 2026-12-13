@@ -364,11 +364,6 @@ pub async fn run_daemon(home: PathBuf, options: Value) -> Result<i32> {
         agent::missions::start(&app);
         agent::signals::start(&app);
         agent::upkeep::start(&app);
-        match tokio::fs::remove_file(app.home.join(crate::transport::MIGRATION_CREDENTIAL)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Cannot retire the migration credential"),
-        }
         tracing::info!(%listen,%server_id,version=crate::VERSION,"PSESS native daemon ready");
         app.automation.start_background_maintenance();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]

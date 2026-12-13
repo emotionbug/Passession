@@ -2823,7 +2823,7 @@ pub fn draw_version_page(ui: &mut Ui, s: &Settings, host: &HostView) {
         support_error_text(checked.map(|v| str_of(v, "supportError")).unwrap_or(""));
     if local_app && desktop_managed {
         ui.card_row_separator();
-        inset_warning(ui, &ut("unsupportedTitle"), &ut("appLocal.legacyDaemon"));
+        inset_warning(ui, &ut("unsupportedTitle"), &ut("appLocal.desktopManaged"));
     } else if desktop_managed && !du::supports_app(&host.server_info) {
         ui.card_row_separator();
         inset_warning(ui, &ut("unsupportedTitle"), &ut("appUpgradePrerequisite"));

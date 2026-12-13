@@ -593,8 +593,8 @@ fn existing_systemd_unit_for_home_is_reused_without_overwriting_original() {
 }
 
 #[test]
-fn legacy_daemon_waits_for_work_then_migrates_with_same_identity_and_credential() {
-    let fixture = Fixture::new(false);
+fn running_desktop_supervisor_is_observed_without_adopting_or_interrupting_it() {
+    let fixture = Fixture::new(true);
     let started = success(
         fixture
             .command("start")
@@ -621,50 +621,114 @@ fn legacy_daemon_waits_for_work_then_migrates_with_same_identity_and_credential(
     let lock_path = fixture.home.join("psess.pid");
     let mut lock = read_json(&lock_path);
     lock["desktopManaged"] = Value::Bool(true);
-    // A pre-stage-1 supervisor differs on disk only by this ownership bit;
-    // leave its inode intact so the running supervisor retains its lease.
+    // Leave the inode intact so the running supervisor retains its lease.
     fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
-    let credential = fs::read(fixture.home.join("local-credential")).unwrap();
-    let public_key = fs::read(fixture.home.join("daemon-keypair.json")).unwrap();
-    let pending = success(fixture.ensure(true).output().unwrap());
-    assert_eq!(pending["state"], "running");
-    assert_eq!(pending["owner"], "desktop-legacy");
-    assert_eq!(pending["migration"], "pending");
-    assert_eq!(pending["pid"], started["pid"]);
-    assert_eq!(
-        fs::read(fixture.home.join("local-credential")).unwrap(),
-        credential
-    );
-    assert!(!fixture.home.join("native-update-operation.json").exists());
-    success(
+    let profile = [
+        "local-credential",
+        "daemon-keypair.json",
+        "server-id",
+        "config.json",
+    ]
+    .map(|name| (name, fs::read(fixture.home.join(name)).unwrap()));
+    let observe = |bootstrap| {
+        let seen = success(fixture.ensure(bootstrap).output().unwrap());
+        assert_eq!(seen["state"], "running");
+        assert_eq!(seen["owner"], "desktop-legacy");
+        assert_eq!(seen["pid"], started["pid"]);
+        assert_eq!(seen["listen"], started["listen"]);
+        assert!(seen.get("migration").is_none());
+        assert_eq!(read_json(&lock_path), lock);
+        for (name, before) in &profile {
+            assert_eq!(
+                &fs::read(fixture.home.join(name)).unwrap(),
+                before,
+                "{name}"
+            );
+        }
+        for name in [
+            ".native-ensure.lock",
+            "native-installation.json",
+            "native-update-operation.json",
+            "native-update-history",
+        ] {
+            assert!(!fixture.home.join(name).exists(), "unexpected {name}");
+        }
+        assert!(!fixture.root.path().join("calls").exists());
+    };
+    observe(false);
+    let id = agent["agentId"].as_str().unwrap();
+    let waiting = success(
         fixture
             .cli()
-            .args([
-                "stop",
-                agent["agentId"].as_str().unwrap(),
-                "--json",
-                "--home",
-            ])
+            .args(["wait", id, "--timeout", "5s", "--json", "--home"])
             .arg(&fixture.home)
             .output()
             .unwrap(),
     );
-    // Reassert the old bit in case its heartbeat occurred while copying files.
-    fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
-    let migrated = success(fixture.ensure(false).output().unwrap());
-    assert_eq!(migrated["state"], "started");
-    assert_eq!(migrated["owner"], "detached");
-    assert_ne!(started["pid"], migrated["pid"]);
-    assert_eq!(read_json(&lock_path)["serverId"], lock["serverId"]);
-    assert_eq!(
-        fs::read(fixture.home.join("local-credential")).unwrap(),
-        credential
+    assert_eq!(waiting["status"], "permission");
+    success(
+        fixture
+            .cli()
+            .args(["stop", id, "--json", "--home"])
+            .arg(&fixture.home)
+            .output()
+            .unwrap(),
     );
-    assert_eq!(
-        fs::read(fixture.home.join("daemon-keypair.json")).unwrap(),
-        public_key
+    observe(true);
+}
+
+#[test]
+fn default_install_ignores_a_previous_home_and_rejects_a_changed_identity() {
+    let mut fixture = Fixture::new(true);
+    fixture.home = fixture.root.path().join(".psess");
+    let previous = fixture.root.path().join(".paseo");
+    fs::create_dir(&previous).unwrap();
+    let old_files = [
+        ("server-id", "srv_previous\n"),
+        ("paseo.pid", "not a valid lock"),
+        ("config.json", "not valid JSON"),
+    ];
+    for (name, contents) in old_files {
+        fs::write(previous.join(name), contents).unwrap();
+    }
+    // cli() clears the inherited environment. The fixture's systemd service
+    // runs in the foreground, so the isolated listen override reaches it.
+    let mut ensure = fixture.cli();
+    ensure
+        .args(["daemon", "ensure", "--json", "--runtime"])
+        .arg(&fixture.runtime)
+        .env("PSESS_LISTEN", "127.0.0.1:0")
+        .env("PSESS_RELAY_ENABLED", "false")
+        .env("PSESS_SERVICE_PROXY_ENABLED", "false");
+    let started = success(ensure.output().unwrap());
+    assert_eq!(started["state"], "installed");
+    assert_eq!(started["owner"], "systemd-user");
+    let identity = fixture.home.join("server-id");
+    let server = fs::read_to_string(&identity).unwrap();
+    assert_ne!(server.trim(), "srv_previous");
+    let selection = fixture.selection();
+    assert_eq!(selection["serverId"], server.trim());
+    let lock = read_json(&fixture.home.join("psess.pid"));
+    assert_eq!(lock["serverId"], server.trim());
+    assert_eq!(lock["pid"], started["pid"]);
+
+    success(fixture.command("stop").output().unwrap());
+    fs::write(&identity, "srv_previous\n").unwrap();
+    let refused = ensure.output().unwrap();
+    assert!(!refused.status.success());
+    let failure: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(failure["state"], "failed");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("server identity")
     );
-    assert!(!fixture.home.join("native-update-operation.json").exists());
+    assert_eq!(fixture.selection(), selection);
+    assert_eq!(fs::read_to_string(identity).unwrap(), "srv_previous\n");
+    for (name, contents) in old_files {
+        assert_eq!(fs::read_to_string(previous.join(name)).unwrap(), contents);
+    }
 }
 
 #[test]

@@ -5,14 +5,12 @@ mod continuation;
 mod drain;
 mod execution;
 mod journal;
-mod migration;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use admission::submit;
 pub(crate) use drain::{handle_drain, initialize as initialize_admission, wire_admission};
 pub(crate) use execution::{clean_store_after_start, execute, recover_bootstrap};
-pub(crate) use migration::handover as migrate_desktop_legacy;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

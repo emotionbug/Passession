@@ -131,14 +131,10 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
                 &ctx.cancel,
             )
             .await?;
-            let mut description = format!(
+            let description = format!(
                 "Daemon {} ({}): PID {}, listening on {}",
                 result.state, result.owner, result.pid, result.listen,
             );
-            if result.migration.is_some() {
-                description
-                    .push_str("\nMigration is pending; the existing daemon remains running.");
-            }
             Ok(Output::new(serde_json::to_value(result)?)
                 .id("pid")
                 .human(description))

@@ -4,7 +4,7 @@
 
 Passession is a native environment for running and reviewing coding-agent work. The client is native Rust (Makepad) on **Linux, macOS, Windows, Android, and iOS**. The daemon and `psess` CLI are Rust. Desktop clients can manage a local daemon; Android and iOS connect to a daemon on another machine.
 
-This checkout is version **0.13.68**. See [release requirements](docs/release.md) for native artifacts, signing and distribution.
+This checkout is version **0.13.69**. See [release requirements](docs/release.md) for native artifacts, signing and distribution.
 
 ## Work across hosts
 
@@ -106,7 +106,7 @@ For a headless host, the native build produces `target/debug/psess` (`psess.exe`
 
 `psess onboard` is explicit setup. Bare `psess` opens CLI chat; it is not an installer or onboarding command. The normal runtime home is `~/.psess`, overridable with `PSESS_HOME` or `--home`; `config.json`, agent history, project/workspace metadata, and connection credentials keep their existing persistence contracts. Use `--host` for a remote daemon and `PSESS_PASSWORD` when required. SSH transport connects to an existing daemon; it does not install one.
 
-**Upgrading to PSESS:** stop the previous daemon and its automatic service before installing the complete desktop package or replacing the standalone runtime. The previous component updater cannot switch executable names. On first start without a home override, PSESS copies `~/.paseo` into an empty `~/.psess` and keeps the original. It never merges two profiles. Do not run both copies of the same server identity. Use `PSESS_HOME` for custom locations and update scripts to invoke `psess`. See [storage and recovery](docs/data-model.md#directory-layout).
+PSESS uses only the selected [data directory](docs/data-model.md#directory-layout). A fresh installation does not import other profiles.
 
 The [Docker guide](docs/docker.md) builds a native daemon-only container. It does not serve an app at the HTTP root.
 

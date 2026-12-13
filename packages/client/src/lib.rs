@@ -7,8 +7,6 @@ pub mod desktop_app_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 mod discovery;
 mod files;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod migration;
 mod operations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
@@ -165,14 +163,9 @@ impl DaemonTarget {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_home(value: Option<&str>) -> Result<PathBuf> {
     let Some(value) = value.filter(|s| !s.is_empty()) else {
-        let user = dirs::home_dir().ok_or_else(|| anyhow!("User home unavailable"))?;
-        let destination = user.join(".psess");
-        migration::import_once(
-            &user.join(".paseo"),
-            &destination,
-            migration::Profile::Daemon,
-        )?;
-        return Ok(destination);
+        return dirs::home_dir()
+            .map(|home| home.join(".psess"))
+            .ok_or_else(|| anyhow!("User home unavailable"));
     };
     let path = if value == "~" {
         dirs::home_dir().ok_or_else(|| anyhow!("User home unavailable"))?

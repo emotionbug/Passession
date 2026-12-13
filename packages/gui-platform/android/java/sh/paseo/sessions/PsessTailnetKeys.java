@@ -39,22 +39,21 @@ final class PsessTailnetKeys {
     private PsessTailnetKeys() {}
 
     static synchronized byte[] access(Context context, String identity, boolean delete,
-                                      boolean hasState, String importFrom) throws Exception {
+                                      boolean hasState) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IllegalStateException("Tailnet secure storage requires a worker thread");
         }
         if (identity == null || !identity.matches("[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Invalid tailnet key namespace");
         }
-        if (importFrom != null && (delete || !hasState || identity.equals(importFrom)
-                || !importFrom.matches("[0-9a-f]{64}"))) {
-            throw new IllegalArgumentException("Invalid tailnet key migration");
-        }
         File directory = new File(context.getNoBackupFilesDir(), "tailnet-keys");
         if (!directory.isDirectory() && !directory.mkdir()) {
             throw new IOException("Cannot create private tailnet key directory");
         }
-        restrict(directory, true);
+        if (!OsConstants.S_ISDIR(Os.lstat(directory.getPath()).st_mode)) {
+            throw new IOException("Invalid private tailnet key path");
+        }
+        Os.chmod(directory.getPath(), 0700);
         File path = new File(directory, identity + ".wrapped");
         File backup = new File(path.getPath() + ".bak");
         File pending = new File(path.getPath() + ".new");
@@ -91,27 +90,14 @@ final class PsessTailnetKeys {
             if (wrapping == null) {
                 throw new GeneralSecurityException("Existing tailnet wrapping key is unavailable");
             }
-            if (importFrom == null) return unwrap(file.openRead(), wrapping, alias);
-            // A previous launch may have saved the new blob but not yet
-            // removed the pending-import marker. Never overwrite a conflict.
-            byte[] original = readSource(store, directory, importFrom);
-            try {
-                byte[] saved = unwrap(file.openRead(), wrapping, alias);
-                if (!java.security.MessageDigest.isEqual(saved, original)) {
-                    Arrays.fill(saved, (byte) 0);
-                    throw new GeneralSecurityException("Conflicting tailnet credential");
-                }
-                return saved;
-            } finally {
-                Arrays.fill(original, (byte) 0);
-            }
+            return unwrap(file.openRead(), wrapping, alias);
         }
         // Neither a missing blob nor an invalidated alias authorizes replacing
         // the encryption key for an existing node.
-        if (hasState && importFrom == null) {
+        if (hasState) {
             throw new GeneralSecurityException("Wrapped key for existing tailnet state is missing");
         }
-        byte[] key = importFrom == null ? new byte[KEY_LENGTH] : readSource(store, directory, importFrom);
+        byte[] key = new byte[KEY_LENGTH];
         boolean returned = false;
         try {
             SecretKey wrapping;
@@ -132,7 +118,7 @@ final class PsessTailnetKeys {
                         .build());
                 wrapping = generator.generateKey();
             }
-            if (importFrom == null) new SecureRandom().nextBytes(key);
+            new SecureRandom().nextBytes(key);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             // The provider chooses a fresh random IV; callers cannot force IV
             // reuse for this non-exportable encryption key.
@@ -176,22 +162,6 @@ final class PsessTailnetKeys {
         }
     }
 
-    private static byte[] readSource(KeyStore store, File directory, String identity) throws Exception {
-        String alias = SERVICE + "." + identity;
-        SecretKey wrapping = (SecretKey) store.getKey(alias, null);
-        if (wrapping == null) throw new GeneralSecurityException("Original tailnet key is unavailable");
-        File path = new File(directory, identity + ".wrapped");
-        File backup = new File(path.getPath() + ".bak");
-        // AtomicFile.openRead() restores the backup and deletes pending files.
-        // Read the same committed version without modifying the old profile.
-        if (regularFilePresent(backup)) {
-            path = backup;
-        } else if (!regularFilePresent(path)) {
-            throw new IOException("Original wrapped tailnet key is missing");
-        }
-        return unwrap(new FileInputStream(path), wrapping, alias);
-    }
-
     private static byte[] unwrap(FileInputStream source, SecretKey wrapping, String alias)
             throws IOException, GeneralSecurityException {
         byte[] blob = new byte[BLOB_LENGTH + 1];
@@ -218,27 +188,15 @@ final class PsessTailnetKeys {
     }
 
     private static void restrictIfPresent(File path) throws Exception {
-        if (regularFilePresent(path)) Os.chmod(path.getPath(), 0600);
-    }
-
-    private static boolean regularFilePresent(File path) throws Exception {
         // lstat, unlike exists(), also sees dangling symlinks. Only ENOENT is
         // absence; denied access is not mistaken for a missing credential.
         try {
             int mode = Os.lstat(path.getPath()).st_mode;
             if (!OsConstants.S_ISREG(mode)) throw new IOException("Tailnet key blob is not a regular file");
-            return true;
         } catch (android.system.ErrnoException error) {
             if (error.errno != OsConstants.ENOENT) throw error;
-            return false;
+            return;
         }
-    }
-
-    private static void restrict(File path, boolean directory) throws Exception {
-        int mode = Os.lstat(path.getPath()).st_mode;
-        if (directory ? !OsConstants.S_ISDIR(mode) : !OsConstants.S_ISREG(mode)) {
-            throw new IOException("Invalid private tailnet key path");
-        }
-        Os.chmod(path.getPath(), directory ? 0700 : 0600);
+        Os.chmod(path.getPath(), 0600);
     }
 }

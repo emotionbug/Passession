@@ -193,7 +193,7 @@ pub async fn start_daemon_instance(
             exit_code: None,
         });
     }
-    managed::check_launch(&options.home).await?;
+    managed::check_profile(&options.home).await?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("__supervisor")

@@ -42,7 +42,7 @@ pub fn storage_error(state: &Value) -> Option<String> {
 pub fn blob_dir() -> PathBuf {
     psess_gui_platform::paths::app_paths()
         .support_dir
-        .join(psess_client::migration::NATIVE_DIR)
+        .join(psess_gui_core::NATIVE_DIR)
         .join("composer-blobs")
 }
 

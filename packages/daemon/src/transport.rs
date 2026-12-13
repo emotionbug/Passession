@@ -16,7 +16,7 @@ pub use context::{
     RequestContext, has_capability, message_type, request_id,
 };
 pub(crate) use http::direct_access_tcp;
-pub(crate) use identity::ensure_server_id;
+pub(crate) use identity::{ensure_server_id, stored_server_id};
 pub use identity::{generate_local_pairing_offer, hash_daemon_password, offline_pairing_offer};
 
 use crate::state::AppState;
@@ -44,23 +44,6 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, protocol::CloseFrame},
 };
 use tokio_util::sync::CancellationToken;
-
-pub(crate) const MIGRATION_CREDENTIAL: &str = "native-migration-credential";
-
-pub(crate) async fn read_daemon_credential(path: &std::path::Path) -> Result<Option<String>> {
-    let Some(bytes) = storage::read_private(path).await? else {
-        return Ok(None);
-    };
-    let raw = std::str::from_utf8(&bytes)?.trim();
-    anyhow::ensure!(
-        raw.len() == 43
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
-        "Invalid local daemon credential"
-    );
-    Ok(Some(raw.to_owned()))
-}
 
 #[derive(Clone)]
 pub struct Admission {
@@ -286,14 +269,9 @@ impl TransportService {
         *self.identity.write().unwrap() = identity;
         *self.keypair.write().unwrap() = Some(keypair);
         *self.config.write().unwrap() = config;
-        let credential = match read_daemon_credential(&home.join(MIGRATION_CREDENTIAL)).await? {
-            Some(preserved) => preserved,
-            None => {
-                let mut random = [0u8; 32];
-                getrandom::fill(&mut random).expect("OS randomness unavailable");
-                URL_SAFE_NO_PAD.encode(random)
-            }
-        };
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random).expect("OS randomness unavailable");
+        let credential = URL_SAFE_NO_PAD.encode(random);
         storage::write_private(
             &home.join("local-credential"),
             format!("{credential}\n").as_bytes(),

@@ -91,7 +91,7 @@ impl Settings {
             state_dir: core
                 .config
                 .state_dir
-                .join(psess_client::migration::NATIVE_DIR)
+                .join(crate::NATIVE_DIR)
                 .join("tailnet"),
             hostname: self.hostname.clone(),
             control_url: self.control_url.clone(),
