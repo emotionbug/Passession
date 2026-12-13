@@ -2,6 +2,12 @@
 
 ## 0.13.68 - 2026-12-13
 
+### Before upgrading to PSESS
+
+- **Desktop and standalone hosts:** stop the previous daemon, disable its automatic startup and install the full package. The previous in-app updater cannot switch executable names. Update scripts to use `psess`, `psess-sessions` and `PSESS_HOME`.
+- First launch copies the previous default `~/.paseo` to an empty `~/.psess`. No merge or deletion. Do not run both copies of the same server. Custom homes need an explicit `PSESS_HOME` or `--home`. Leave linked Git worktrees at their registered paths.
+- Saved hosts, drafts and layouts migrate separately. **Android:** install over the existing app without uninstalling it first.
+
 ### Added
 
 - Revise a mission from a new request, compare proposed changes and estimates, and review OMP requests for extra files. Simulate parallel work and save checkpoints before rerunning affected steps.
@@ -20,7 +26,6 @@
 
 ### Changed
 
-- Use `psess`, `psess-sessions` and `PSESS_HOME`. For the first PSESS upgrade, stop the old daemon and install the full package. First launch copies the previous default home to `~/.psess`, keeps the original and never merges into an existing profile. Saved hosts, drafts and layouts migrate separately.
 - Jump to the dashboard or mission board from the session menu and switch between them without losing your place. Compact layouts fit more controls, and search and the dashboard do less work on long session lists.
 - OMP missions use exact file lists or read-only access. Team assignments check the current model, effort and account quota before launch. Project profile defaults no longer override explicit choices.
 - Set a shared USD limit for a comparison, cross-review or goal. With a limit, missing estimates or exhausted funds stop new sessions, including retries. Work already in progress can still incur charges.

@@ -1845,6 +1845,7 @@ mod selection_tests {
         store.base_root = temp.path().join("Passession.AppImage");
         std::fs::write(&store.base_root, b"image").unwrap();
         store.installation_id = installation_key(&store.base_root).unwrap();
+        store.directory = store_directory(temp.path(), None, &store.installation_id, None).unwrap();
         let manifest = payload.join("components.json");
         let archives = payload.join("component-bootstrap");
         create_private(&archives).unwrap();
