@@ -1270,6 +1270,7 @@ async fn upload_registration_drains_rejected_frames_without_blocking_other_messa
     let (outbound, mut output) = mpsc::channel(8);
     let cancel = CancellationToken::new();
     let payload = "한글 첨부 파일\n".as_bytes();
+    let oversized = psess_protocol::FILE_UPLOAD_MAX_BYTES + 1;
     // Queue the complete transfer before running the reader. Uploads have no
     // intermediate acknowledgement, so these frames must remain ordered.
     input
@@ -1285,7 +1286,7 @@ async fn upload_registration_drains_rejected_frames_without_blocking_other_messa
     input
         .send(OutboundFrame::Text(
             json!({"type":"session","message":{"type":"file.upload.request",
-                "requestId":"too-large","fileName":"oversized.txt","size":51 * 1024 * 1024,
+                "requestId":"too-large","fileName":"oversized.txt","size":oversized,
                 "mimeType":"text/plain","modifiedAt":""}})
             .to_string(),
         ))
@@ -1296,7 +1297,7 @@ async fn upload_registration_drains_rejected_frames_without_blocking_other_messa
             request_id: "too-large",
             metadata: FileBeginMetadata {
                 mime: "text/plain".into(),
-                size: 51 * 1024 * 1024,
+                size: oversized,
                 encoding: FileEncoding::Binary,
                 modified_at: String::new(),
                 revision: None,
