@@ -153,21 +153,7 @@ pub(super) async fn install_local(
         }
         return updates.status(&root, &request.operation_id).await;
     }
-    let mut entries = tokio::fs::read_dir(&root).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_type().await?.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if validate_id(&id).is_ok() {
-            let operation = updates.status(&root, &id).await?;
-            if operation["terminal"] != true || operation["recoveryRequired"] == true {
-                return Err(error(format!(
-                    "APP update {id} is active or requires recovery. Inspect it on this PC. If it failed, close the trial app and install a newer complete desktop package; keep the recovery files."
-                )));
-            }
-        }
-    }
+    updates.check_admission(&root).await?;
     if !helper_path()?.is_file() {
         return Err(error(
             "One-time packaged upgrade required: updater helper is missing.",
@@ -209,6 +195,41 @@ pub async fn status_local(shared: &Arc<Shared>, args: &Value) -> Result<Value, P
 }
 
 impl Operations {
+    async fn check_admission(&self, root: &Path) -> Result<(), PlatformError> {
+        let mut entries = tokio::fs::read_dir(root).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if validate_id(&id).is_err() {
+                continue;
+            }
+            let status = self.status(root, &id).await;
+            // A failed staging attempt can predate user-owned journal creation.
+            // It can never supply status, authorize a retry or repair a handoff.
+            #[cfg(windows)]
+            if status.is_err() {
+                let directory = entry.path();
+                let session = self.session.clone();
+                let discarded =
+                    tokio::task::spawn_blocking(move || discarded_staging(&directory, &session))
+                        .await
+                        .map_err(|e| error(e.to_string()))?;
+                if matches!(discarded, Ok(true)) {
+                    continue;
+                }
+            }
+            let operation = status?;
+            if operation["terminal"] != true || operation["recoveryRequired"] == true {
+                return Err(error(format!(
+                    "APP update {id} is active or requires recovery. Inspect it on this PC. If it failed, close the trial app and install a newer complete desktop package; keep the recovery files."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn status(&self, root: &Path, id: &str) -> Result<Value, PlatformError> {
         validate_id(id)?;
         let directory = root.join(id);
@@ -297,6 +318,66 @@ impl Operations {
         }
         Ok(public_operation(operation))
     }
+}
+
+#[cfg(windows)]
+fn discarded_staging(directory: &Path, session: &str) -> anyhow::Result<bool> {
+    component_store::private(directory)?;
+    let record = psess_client::windows_security::open_admin_owned_staging_record(
+        &directory.join("operation.json"),
+    )?;
+    let bytes = component_store::bounded_metadata(record, LIMIT)?;
+    let operation = component_store::strict_json(&bytes)?;
+    failed_before_helper(directory, &operation, session)
+}
+
+// Treat the record only as a reason to veto admission. Independently require
+// a staging-only directory: even an unpublished helper journal blocks updates.
+#[cfg(any(windows, test))]
+fn failed_before_helper(directory: &Path, op: &Value, session: &str) -> anyhow::Result<bool> {
+    let Some(id) = directory.file_name().and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    if op["operationId"] != id
+        || op["request"]["operationId"] != id
+        || op["targetKind"] != "app"
+        || op["accepted"] != true
+        || op["ownerSession"]
+            .as_str()
+            .is_none_or(|owner| owner == session || validate_id(owner).is_err())
+        || op["terminal"] != true
+        || op["phase"] != "failed"
+        || op["outcome"] != "failed"
+        || op["recoveryRequired"] != false
+        || op["helperStarted"] != false
+        || op["restartGroup"] != "none"
+        || !op["candidate"].is_null()
+        || op["targetComponents"]
+            .as_object()
+            .is_none_or(|set| !set.is_empty())
+    {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let kind = entry.file_type()?;
+        let staging = if kind.is_dir() {
+            name.starts_with("validate-")
+        } else {
+            kind.is_file()
+                && (matches!(name, "operation.json" | "inventory.json")
+                    || name.ends_with(".zip")
+                    || (name.starts_with("probe-") && name.ends_with(".json")))
+        };
+        if !staging {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn interrupted(operation: &mut Value, message: &str, recovery: bool) {
@@ -1171,6 +1252,92 @@ mod tests {
             atomic_json(&path, &authorized).await.unwrap();
             assert_eq!(read_private(&path), authorized, "{name}");
         }
+    }
+
+    fn staging_failure(id: &str) -> Value {
+        json!({
+            "operationId":id,"request":{"operationId":id},"targetKind":"app","accepted":true,
+            "ownerSession":uuid::Uuid::new_v4().to_string(),"phase":"failed","outcome":"failed",
+            "terminal":true,"recoveryRequired":false,"helperStarted":false,"restartGroup":"none",
+            "candidate":null,"targetComponents":{}
+        })
+    }
+
+    #[test]
+    fn only_previous_failed_staging_without_any_helper_evidence_is_discardable() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let directory = temp.path().join(&id);
+        std::fs::create_dir(&directory).unwrap();
+        let operation = staging_failure(&id);
+        let session = uuid::Uuid::new_v4().to_string();
+        std::fs::write(directory.join("operation.json"), operation.to_string()).unwrap();
+        std::fs::create_dir(directory.join("validate-archive")).unwrap();
+        std::fs::write(directory.join("probe-tailnet.json"), b"{}").unwrap();
+        assert!(failed_before_helper(&directory, &operation, &session).unwrap());
+        for (key, value) in [
+            ("operationId", json!("other")),
+            ("request", json!({"operationId":"other"})),
+            ("ownerSession", json!(session)),
+            ("terminal", json!(false)),
+            ("phase", json!("preparation")),
+            ("helperStarted", json!(true)),
+            ("recoveryRequired", json!(true)),
+            ("recoveryRequired", Value::Null),
+            ("targetComponents", json!({"app":{}})),
+        ] {
+            let mut changed = operation.clone();
+            changed[key] = value;
+            assert!(
+                !failed_before_helper(&directory, &changed, &session).unwrap(),
+                "{key}"
+            );
+        }
+        for name in [
+            "request.json",
+            "lease",
+            "journal.json",
+            "status.json",
+            "handoff.json",
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, b"{}").unwrap();
+            assert!(
+                !failed_before_helper(&directory, &operation, &session).unwrap(),
+                "{name}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_update_failed_elevated_staging_does_not_poison_new_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = component_store::canonical_path(temp.path()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let directory = root.join(&id);
+        private_dir(&directory).await.unwrap();
+        let path = directory.join("operation.json");
+        let mut operation = staging_failure(&id);
+        // Use the token's default owner, not the updater's private file creator.
+        let bytes = serde_json::to_vec(&operation).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let updates = Operations::default();
+        let private = component_store::private(&path).is_ok();
+        updates.check_admission(&root).await.unwrap();
+        assert_eq!(updates.status(&root, &id).await.is_ok(), private);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        if !private {
+            std::fs::write(directory.join("journal.json"), b"{}").unwrap();
+            assert!(updates.check_admission(&root).await.is_err());
+            std::fs::remove_file(directory.join("journal.json")).unwrap();
+        }
+        operation["recoveryRequired"] = json!(true);
+        std::fs::write(&path, operation.to_string()).unwrap();
+        assert!(updates.check_admission(&root).await.is_err());
+        std::fs::write(&path, b"{} {}").unwrap();
+        assert!(updates.check_admission(&root).await.is_err());
     }
 
     #[tokio::test]

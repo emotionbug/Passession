@@ -15,7 +15,7 @@ use std::{
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
@@ -35,7 +35,7 @@ use windows_sys::Win32::{
         ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
         Authorization::{
             GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
-            SetNamedSecurityInfoW,
+            SE_OBJECT_TYPE, SetNamedSecurityInfoW,
         },
         CONTAINER_INHERIT_ACE, CopySid, CreateWellKnownSid,
         Cryptography::Catalog::{
@@ -48,7 +48,8 @@ use windows_sys::Win32::{
         OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
         SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
         SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinLocalSystemSid,
+        TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
         WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
             WINTRUST_FILE_INFO, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE,
@@ -58,8 +59,8 @@ use windows_sys::Win32::{
         },
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
     System::{
         SystemServices::SECURITY_DESCRIPTOR_REVISION,
@@ -140,7 +141,7 @@ pub fn verify_private_directory(path: &Path, allowed: AllowedDirectoryUsers) -> 
         path.display(),
         std::io::Error::from_raw_os_error(status as i32)
     );
-    verify_private_descriptor(owner, dacl, &descriptor, &sids)
+    verify_private_descriptor(owner, dacl, &descriptor, &sids[0], &sids)
         .with_context(|| format!("{} is not private to the current user", path.display()))
 }
 
@@ -148,6 +149,7 @@ fn verify_private_descriptor(
     owner: PSID,
     dacl: *mut ACL,
     descriptor: &LocalAllocation,
+    expected_owner: &Sid,
     allowed: &[Sid],
 ) -> Result<()> {
     ensure!(!descriptor.0.is_null(), "Missing security descriptor");
@@ -161,8 +163,8 @@ fn verify_private_descriptor(
     unsafe { sid_length(owner as *const u8, end - owner as usize) }?;
     ensure!(
         // SAFETY: both SIDs were validated.
-        unsafe { EqualSid(owner, allowed[0].as_psid()) } != 0,
-        "Object is not owned by the current user",
+        unsafe { EqualSid(owner, expected_owner.as_psid()) } != 0,
+        "Unexpected Windows object owner",
     );
     ensure!(!dacl.is_null(), "Object has an unrestricted (NULL) DACL");
     ensure!(within(dacl as usize), "DACL lies outside its descriptor");
@@ -295,19 +297,50 @@ pub(crate) fn create_private_named_pipe(
     })?)
 }
 
+/// Read-only inspection of discarded staging records created by an elevated
+/// token. The DACL must still be user-only. Never use this for trusted state.
+pub fn open_admin_owned_staging_record(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Not a regular staging record"
+    );
+    verify_handle(
+        &file,
+        SE_FILE_OBJECT,
+        &well_known_sid(WinBuiltinAdministratorsSid)?,
+        &[current_user_sid()?],
+    )?;
+    Ok(file)
+}
+
 pub(crate) fn verify_private_named_pipe(
     pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
 ) -> Result<()> {
     let user = current_user_sid()?;
+    verify_handle(pipe, SE_KERNEL_OBJECT, &user, std::slice::from_ref(&user))
+}
+
+fn verify_handle(
+    handle: &impl AsRawHandle,
+    kind: SE_OBJECT_TYPE,
+    expected_owner: &Sid,
+    allowed: &[Sid],
+) -> Result<()> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
-    // SAFETY: use the connected pipe handle, not its name; returned pointers
+    // SAFETY: use the open handle, not its name; returned pointers
     // are backed by the descriptor allocation below.
     let status = unsafe {
         GetSecurityInfo(
-            pipe.as_raw_handle() as HANDLE,
-            SE_KERNEL_OBJECT,
+            handle.as_raw_handle() as HANDLE,
+            kind,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
@@ -320,7 +353,7 @@ pub(crate) fn verify_private_named_pipe(
     if status != ERROR_SUCCESS {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
-    verify_private_descriptor(owner, dacl, &descriptor, &[user])
+    verify_private_descriptor(owner, dacl, &descriptor, expected_owner, allowed)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1054,6 +1087,36 @@ mod tests {
         };
         assert_eq!(status, ERROR_SUCCESS);
         assert!(verify_private_directory(&path, AllowedDirectoryUsers::CurrentUserAndSystem).is_err());
+    }
+
+    #[test]
+    fn elevated_staging_inspection_rejects_other_readers_and_user_owned_files() {
+        let dir = tempfile::tempdir().unwrap();
+        restrict_directory_to_current_user(dir.path()).unwrap();
+        let path = dir.path().join("operation.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let private = verify_private_directory(&path, AllowedDirectoryUsers::CurrentUser).is_ok();
+        assert_eq!(open_admin_owned_staging_record(&path).is_ok(), !private);
+
+        let user = current_user_sid().unwrap();
+        let everyone = well_known_sid(WinWorldSid).unwrap();
+        let widened = acl(&[(true, &user), (true, &everyone)]);
+        let name = wide(&path).unwrap();
+        // SAFETY: name and ACL storage remain valid for the call.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                widened.as_ptr().cast::<ACL>(),
+                null(),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        assert!(open_admin_owned_staging_record(&path).is_err());
+        assert!(verify_private_directory(&path, AllowedDirectoryUsers::CurrentUser).is_err());
     }
 
     #[test]

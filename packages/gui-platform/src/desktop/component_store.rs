@@ -127,9 +127,9 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
 /// `/` on Windows, and a mixed-separator path never compares equal to the
 /// canonical path, so the selected image would be refused.
 pub(super) fn join_relative(root: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .fold(root.to_owned(), |path, segment| path.join(segment))
+    let mut path = root.to_owned();
+    path.extend(relative.split('/'));
+    path
 }
 fn canonical(path: &Path) -> Result<()> {
     ensure!(
@@ -188,7 +188,10 @@ fn metadata_bytes(path: &Path, is_private: bool, limit: u64) -> Result<Vec<u8>> 
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    bounded_metadata(options.open(path)?, limit)
+}
+
+pub(super) fn bounded_metadata(file: File, limit: u64) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= limit,
@@ -1250,8 +1253,12 @@ pub(super) fn extract(archive: &Path, format: &str, destination: &Path) -> Resul
             );
             for n in 0..zip.len() {
                 let mut entry = zip.by_index(n)?;
-                let relative = entry.enclosed_name().context("Unsafe ZIP path")?;
-                safe_member(&relative)?;
+                // Validate the archive spelling, before native path construction
+                // turns valid '/' separators into '\\' on Windows.
+                let name = entry.name()?;
+                let relative = name.strip_suffix('/').unwrap_or(&name);
+                components::validate_relative_image(relative).context("Unsafe ZIP path")?;
+                let output = join_relative(destination, relative);
                 let mode = entry.unix_mode().unwrap_or(0);
                 ensure!(
                     mode & 0o170000 == 0
@@ -1262,7 +1269,7 @@ pub(super) fn extract(archive: &Path, format: &str, destination: &Path) -> Resul
                     ensure!(entry.size() <= 4096, "Component link target exceeds limit");
                     let mut target = String::new();
                     entry.read_to_string(&mut target)?;
-                    links.push((destination.join(relative), PathBuf::from(target)));
+                    links.push((output, PathBuf::from(target)));
                     continue;
                 }
                 total = total
@@ -1272,7 +1279,6 @@ pub(super) fn extract(archive: &Path, format: &str, destination: &Path) -> Resul
                     total <= 16 * 1024 * 1024 * 1024,
                     "Expanded component exceeds limit"
                 );
-                let output = destination.join(relative);
                 if entry.is_dir() {
                     std::fs::create_dir_all(&output)?;
                 } else {
@@ -1381,6 +1387,56 @@ mod tests {
         assert!(extract(&archive, "tar.gz", &output).is_err());
         assert_eq!(std::fs::read(output.join("image")).unwrap(), b"old");
     }
+    #[test]
+    fn windows_update_zip_extracts_nested_resources_using_native_separators() {
+        use zip::write::SimpleFileOptions;
+
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("component.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.add_directory("makepad/", options).unwrap();
+        zip.add_directory("makepad/fonts/", options).unwrap();
+        zip.start_file("makepad/fonts/resources/font.ttf", options)
+            .unwrap();
+        zip.write_all(b"font bytes").unwrap();
+        zip.finish().unwrap();
+
+        let output = canonical_path(temp.path()).unwrap().join("unpacked");
+        extract(&archive, "zip", &output).unwrap();
+        let font = join_relative(&output, "makepad/fonts/resources/font.ttf");
+        assert!(same_path(&canonical_path(&font).unwrap(), &font));
+        assert_eq!(std::fs::read(font).unwrap(), b"font bytes");
+    }
+
+    #[test]
+    fn windows_update_zip_rejects_unsafe_names_before_normalization() {
+        use zip::write::SimpleFileOptions;
+
+        for name in [
+            "../outside",
+            "makepad/../alias",
+            "/absolute",
+            "C:/drive",
+            "fonts\\file",
+            "fonts//file",
+            "fonts/file:stream",
+            "fonts/CON.ttf",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("component.zip");
+            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"invalid").unwrap();
+            zip.finish().unwrap();
+
+            let output = temp.path().join("unpacked");
+            assert!(extract(&archive, "zip", &output).is_err(), "{name}");
+            assert!(output.read_dir().unwrap().next().is_none(), "{name}");
+            assert!(!temp.path().join("outside").exists());
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_update_archive_rejects_even_internal_links() {
