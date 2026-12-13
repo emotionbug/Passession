@@ -62,6 +62,7 @@ impl AgentManager {
         let app = self.app()?;
         let mut context = app.mcp.launch_context(id, config, env).await?;
         context.env.remove(super::teams::PROJECT_CONTEXT);
+        context.env.remove(super::profiles::PROFILE_CONTEXT);
         if app
             .providers
             .entry(required(config, "provider")?)?
@@ -121,6 +122,7 @@ impl AgentManager {
             .and_then(|h| h.get("metadata"))
             .cloned()
             .unwrap_or(json!({}));
+        object(&mut config).remove("ompDraft");
         merge(&mut config, &record["config"]);
         // A live cell may still carry the lastModeId it was loaded from.
         // Reload must use the effective mode, just like a cold resume.
@@ -164,7 +166,15 @@ impl AgentManager {
                 object(&mut options).remove("env");
             }
         }
-        let config = self.normalize_config(config, true).await?;
+        // Keep an omitted OMP model distinct from an explicit choice. Only
+        // the launch context knows the project defaults and worker role.
+        let omp = app
+            .providers
+            .entry(required(&config, "provider")?)?
+            .spec
+            .family
+            == "omp";
+        let config = self.normalize_config(config, !omp).await?;
         let provider = required(&config, "provider")?;
         let factory = app.providers.get(provider)?;
         if !factory
@@ -306,6 +316,12 @@ impl AgentManager {
             snapshot["runtimeInfo"] = info;
         }
         if let Some(handle) = session.describe_persistence().or(persistence) {
+            if restoring
+                && snapshot["_historyOnly"] != true
+                && handle["metadata"]["ompDraft"] == true
+            {
+                clear_legacy_draft_failure(&mut snapshot);
+            }
             snapshot["persistence"] = with_cwd(handle, &snapshot["cwd"]);
         }
         let permissions = session.pending_permissions();
@@ -404,10 +420,7 @@ impl AgentManager {
         if handle.is_none() {
             // agent-loading.ts: without a provider handle this starts the agent's first
             // session, so stored attention is not carried over.
-            record["requiresAttention"] = json!(false);
-            record["attentionReason"] = Value::Null;
-            record["attentionTimestamp"] = Value::Null;
-            record["attention"] = json!({"requiresAttention":false});
+            clear_attention(&mut record);
         }
         let provider = handle
             .as_ref()
@@ -442,6 +455,12 @@ impl AgentManager {
             .filter(|owner| !owner.is_null())
             .cloned();
         let config_internal = config["internal"] == true;
+        let draft = !history
+            && !config_internal
+            && handle
+                .as_ref()
+                .is_some_and(|handle| unwritten_omp_candidate(&record, handle))
+            && app.providers.entry(&provider)?.spec.family == "omp";
         let (cell, receiver) = self.make_cell(id, record, false).await?;
         *cell.task.lock().await = Some(self.start_events(id, &cell, receiver));
         let result = async {
@@ -458,7 +477,14 @@ impl AgentManager {
             let launch = self.launch_config(config)?;
             let session = if let Some(handle) = handle.as_ref() {
                 let mut options = cell
-                    .read_timeline(move |timeline| resume_options(history, timeline))
+                    .read_timeline(move |timeline| {
+                        let mut options = resume_options(history, timeline)?;
+                        if draft && timeline.next_seq() == 1 && timeline.native_revision().is_none()
+                        {
+                            options["emptyOmpDraft"] = json!(true);
+                        }
+                        Ok(options)
+                    })
                     .await?;
                 // Only a caller's explicit replacement may override OMP's saved-model
                 // restore before RPC is ready. A stored setting or catalog default is not consent.
@@ -1277,6 +1303,9 @@ impl AgentManager {
         let previous_lifecycle = snapshot["lifecycle"].as_str().map(str::to_owned);
         let kind = required(&event, "type")?.to_owned();
         let session_ended = !from_history && kind == "turn_failed" && event["sessionEnded"] == true;
+        let stopped = session_ended
+            && (cell.cancel.is_cancelled()
+                || self.app().is_ok_and(|app| app.cancel.is_cancelled()));
         if owner_ended
             && (matches!(
                 kind.as_str(),
@@ -1372,6 +1401,12 @@ impl AgentManager {
                             snapshot["_live"] = json!(false);
                             clear_runtime_controls(&mut snapshot);
                             cell.owner_ended.cancel();
+                            // Provider shutdown can precede close_cell. An idle exit
+                            // owns no turn and cannot overwrite the last real outcome.
+                            if stopped && turn.is_none() {
+                                cell.replace_snapshot(&mut data, &snapshot);
+                                return Ok(());
+                            }
                         }
                         if let Some(turn) = &turn
                             && !data.finalized.contains(turn)
@@ -1432,10 +1467,6 @@ impl AgentManager {
                     if let Some(usage) = event.get("usage") {
                         merge(&mut snapshot["lastUsage"], usage);
                     }
-                    // A provider the daemon itself stopped (shutdown or close) did not fail.
-                    let stopped = session_ended
-                        && (cell.cancel.is_cancelled()
-                            || self.app().is_ok_and(|app| app.cancel.is_cancelled()));
                     if kind == "turn_failed" && !stopped {
                         snapshot["lastError"] = event["error"].clone();
                         // appendSystemErrorTimelineMessage: the failure is an assistant row,
@@ -1554,10 +1585,7 @@ impl AgentManager {
                     .is_some_and(Vec::is_empty)
                     && snapshot["attentionReason"] == "permission"
                 {
-                    snapshot["requiresAttention"] = json!(false);
-                    snapshot["attentionReason"] = Value::Null;
-                    snapshot["attentionTimestamp"] = Value::Null;
-                    snapshot["attention"] = json!({"requiresAttention":false});
+                    clear_attention(&mut snapshot);
                 }
             }
             "attention_required" => {
@@ -2006,6 +2034,62 @@ impl AgentManager {
         }
     }
 }
+
+fn clear_attention(snapshot: &mut Value) {
+    snapshot["requiresAttention"] = json!(false);
+    snapshot["attentionReason"] = Value::Null;
+    snapshot["attentionTimestamp"] = Value::Null;
+    snapshot["attention"] = json!({"requiresAttention":false});
+}
+
+// Only the newly registered runtime can confirm the draft was still empty.
+// Do not acknowledge unrelated notifications or clear an actual turn failure.
+fn clear_legacy_draft_failure(snapshot: &mut Value) {
+    if snapshot["lastTurnOutcome"] == "turn_failed"
+        && snapshot["lastTurnId"].is_null()
+        && snapshot["lastError"].is_null()
+        && snapshot["lastUserMessageAt"].is_null()
+    {
+        object(snapshot).remove("lastTurnOutcome");
+        if snapshot["attentionReason"] == "error" {
+            clear_attention(snapshot);
+        }
+    }
+}
+
+fn unwritten_omp_candidate(record: &Value, handle: &Value) -> bool {
+    // Older records predate the native draft marker. Require positive
+    // evidence of the original, idle runtime as well as an empty projection.
+    let Some(id) = text(handle, "sessionId") else {
+        return false;
+    };
+    handle["metadata"]["ompDraft"] != false
+        && record["provider"] == handle["provider"]
+        && record["runtimeInfo"]["sessionId"] == id
+        && record.get("lastUserMessageAt") == Some(&Value::Null)
+        && record["lastTurnId"].is_null()
+        // Older hosts sometimes recorded an idle provider exit as a failure
+        // with no turn ID, error, usage, user message or saved timeline.
+        && (record["lastTurnOutcome"].is_null()
+            || (record["status"] == "closed" && record["lastTurnOutcome"] == "turn_failed"
+                && record["lastError"].is_null()))
+        && record["lastUsage"].is_null()
+        && record["activeTurn"].is_null()
+        && record["labels"]["passession.fork-of"].is_null()
+        && matches!(text(record, "status"), Some("idle" | "closed"))
+        && text(handle, "nativeHandle").is_some_and(|file| {
+            let file = Path::new(file);
+            file.is_absolute()
+                && file.extension().is_some_and(|ext| ext == "jsonl")
+                && file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|stem| stem.rsplit_once('_'))
+                    .is_some_and(|(prefix, suffix)| !prefix.is_empty() && suffix == id)
+                && uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
+        })
+}
+
 /// `resume_session` options. `subagentCardLogs` carries each stored
 /// sub-agent card's recorded log by call ID, and `subagentCardEntries` the
 /// recorded identities of that log's entries, so a provider keeps the log
@@ -2108,9 +2192,8 @@ pub(super) fn turn_failed_message(event: &Value) -> String {
     parts.join("\n\n")
 }
 
-/// agent-manager.ts checkAndSetAttention: attention is an edge-triggered unread signal,
-/// raised once on running -> idle (finished) or on entering error, and never replacing
-/// an attention the user has not cleared yet.
+/// Notify once on completion or entering error. A canceled attempt also goes
+/// idle, but has no result to review. Preserve any earlier unread notification.
 pub(super) fn transition_attention(
     previous: Option<&str>,
     snapshot: &mut Value,
@@ -2119,7 +2202,10 @@ pub(super) fn transition_attention(
         return None;
     }
     let current = text(snapshot, "lifecycle");
-    let reason = if previous == Some("running") && current == Some("idle") {
+    let reason = if previous == Some("running")
+        && current == Some("idle")
+        && snapshot["lastTurnOutcome"] != "turn_canceled"
+    {
         "finished"
     } else if previous != Some("error") && current == Some("error") {
         "error"
@@ -2312,6 +2398,97 @@ pub(super) mod tests {
             .await?;
         let id = required(&imported, "id")?.to_owned();
         Ok((root, app, id))
+    }
+
+    #[test]
+    fn omp_draft_upgrade_requires_positive_identity_and_no_activity() {
+        let id = "019a9796-217f-7000-8000-ac4deb3aae4d";
+        let file = std::env::temp_dir().join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl"));
+        let mut handle =
+            json!({"provider":"custom-omp","sessionId":id,"nativeHandle":file,"metadata":{}});
+        let record = json!({"provider":"custom-omp","runtimeInfo":{"sessionId":id},"status":"closed","lastUserMessageAt":null});
+        assert!(unwritten_omp_candidate(&record, &handle));
+        let mut legacy = record.clone();
+        legacy["lastTurnOutcome"] = json!("turn_failed");
+        assert!(unwritten_omp_candidate(&legacy, &handle));
+        legacy["lastError"] = json!("Model request failed");
+        assert!(!unwritten_omp_candidate(&legacy, &handle));
+        for changed in [
+            json!({"lastUserMessageAt":"2026-01-01T00:00:00Z"}),
+            json!({"lastTurnOutcome":"turn_canceled"}),
+            json!({"lastTurnId":"first"}),
+            json!({"lastUsage":{"outputTokens":1}}),
+            json!({"status":"running"}),
+            json!({"labels":{"passession.fork-of":"source"}}),
+            json!({"runtimeInfo":{"sessionId":"different"}}),
+        ] {
+            let mut used = record.clone();
+            merge(&mut used, &changed);
+            assert!(!unwritten_omp_candidate(&used, &handle), "{changed}");
+        }
+        handle["metadata"]["ompDraft"] = json!(false);
+        assert!(!unwritten_omp_candidate(&record, &handle));
+        handle["metadata"]["ompDraft"] = json!(true);
+        handle["nativeHandle"] = json!(std::env::temp_dir().join("another.jsonl"));
+        assert!(!unwritten_omp_candidate(&record, &handle));
+    }
+
+    #[test]
+    fn restored_draft_drops_only_the_spurious_exit_badge() {
+        let failed = json!({"lastTurnOutcome":"turn_failed","attentionReason":"error",
+            "attentionTimestamp":"2026-01-01T00:00:00Z","requiresAttention":true,
+            "attention":{"requiresAttention":true,"attentionReason":"error"}});
+        let mut draft = failed.clone();
+        clear_legacy_draft_failure(&mut draft);
+        assert!(draft["lastTurnOutcome"].is_null());
+        assert_eq!(draft["requiresAttention"], false);
+        assert_eq!(draft["attention"]["requiresAttention"], false);
+        assert!(draft["attentionTimestamp"].is_null());
+        let mut real = failed.clone();
+        real["lastTurnId"] = json!("submitted");
+        clear_legacy_draft_failure(&mut real);
+        assert_eq!(real["lastTurnOutcome"], "turn_failed");
+        assert_eq!(real["attentionReason"], "error");
+
+        let mut permission = failed;
+        permission["attentionReason"] = json!("permission");
+        clear_legacy_draft_failure(&mut permission);
+        assert_eq!(permission["requiresAttention"], true);
+        assert_eq!(permission["attentionReason"], "permission");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_missing_used_journal_keeps_saved_projection_and_can_retry() -> Result<()> {
+        let (root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        let path = root.path().join("source.jsonl");
+        let removed = root.path().join("moved.jsonl");
+        tokio::fs::rename(&path, &removed).await?;
+        let error = manager.resume(&id, json!({}), false).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("OMP_HISTORY_UNAVAILABLE:"),
+            "{error}"
+        );
+        let page = manager
+            .observe_timeline(&id, &json!({"direction":"tail","limit":10}))
+            .await?;
+        assert!(
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["item"]["text"] == "previous question")
+        );
+        assert!(!path.exists());
+        tokio::fs::rename(&removed, &path).await?;
+        let resumed = manager.resume(&id, json!({}), false).await?;
+        assert_eq!(resumed["persistence"]["sessionId"], "source");
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -3270,6 +3447,50 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn idle_provider_exit_on_shutdown_does_not_invent_or_replace_a_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let blank = staged_cell(&app, "blank").await;
+        let done = staged_cell(&app, "done").await;
+        for cell in [&blank, &done] {
+            manager.release_event_stage(cell).await?;
+        }
+        {
+            let mut data = blank.data.lock().await;
+            for key in ["activeTurn", "activeTurnId", "activeForegroundTurnId"] {
+                data.snapshot[key] = Value::Null;
+            }
+            data.snapshot["status"] = json!("idle");
+            data.snapshot["lifecycle"] = json!("idle");
+        }
+        manager
+            .apply_event(
+                "done",
+                &done,
+                json!({"type":"turn_completed","provider":"mock","turnId":"live-turn"}),
+                false,
+            )
+            .await?;
+        app.cancel.cancel();
+        for (id, cell, outcome) in [
+            ("blank", &blank, Value::Null),
+            ("done", &done, json!("turn_completed")),
+        ] {
+            manager.apply_event(id, cell, json!({"type":"turn_failed","sessionEnded":true,"provider":"mock","error":"process ended"}), false).await?;
+            let data = cell.data.lock().await;
+            assert!(data.owner_ended && data.session.is_none());
+            assert_eq!(data.snapshot["lastTurnOutcome"], outcome);
+            assert_eq!(data.snapshot["status"], "idle");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn provider_exit_during_daemon_shutdown_is_not_a_system_error() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -3999,6 +4220,24 @@ pub(super) mod tests {
             turn_failed_message(&json!({"error":"","diagnostic":"stderr tail"})),
             "Provider run failed\n\nstderr tail"
         );
+    }
+
+    #[test]
+    fn canceled_work_is_not_ready_for_review_but_its_retry_can_be() {
+        let mut worker =
+            json!({"lifecycle":"idle","lastTurnOutcome":"turn_canceled","requiresAttention":false});
+        assert_eq!(transition_attention(Some("running"), &mut worker), None);
+        assert_eq!(worker["requiresAttention"], false);
+
+        worker["lastTurnOutcome"] = json!("turn_completed");
+        assert_eq!(
+            transition_attention(Some("running"), &mut worker),
+            Some("finished")
+        );
+        let notification = worker["attention"].clone();
+        worker["lastTurnOutcome"] = json!("turn_canceled");
+        assert_eq!(transition_attention(Some("running"), &mut worker), None);
+        assert_eq!(worker["attention"], notification);
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl Conn {
         if self.closed.get() {
             return Err(not_connected());
         }
-        let (reply, receiver) = oneshot::channel();
+        let (reply, mut receiver) = oneshot::channel();
         {
             let mut pending = self.pending.borrow_mut();
             if pending.contains_key(&id) {
@@ -306,6 +306,9 @@ impl Conn {
         let sent = tokio::select! { biased;
             _ = &mut cancelled => Err(cancelled_before_submission()),
             _ = &mut deadline => Err(CoreError::new("DAEMON_REQUEST_TIMEOUT", "Daemon request timed out before submission", false)),
+            // fail_all can retire this connection while the SDK queue is full.
+            // Drop the blocked send before the old writer can take it on wake.
+            _ = &mut receiver => Err(not_connected()),
             result = self.send(message) => result,
         };
         if let Err(error) = sent {
@@ -885,12 +888,7 @@ impl Observation {
         self.starting = false;
     }
 
-    fn new(
-        host_key: u64,
-        mut message: Value,
-        response_type: String,
-        owner: Owner,
-    ) -> Self {
+    fn new(host_key: u64, mut message: Value, response_type: String, owner: Owner) -> Self {
         let request_type = message["type"].as_str().unwrap_or_default().to_owned();
         if let Some(map) = message.as_object_mut() {
             map.remove("type");
@@ -985,7 +983,12 @@ pub(crate) async fn observe_internal(
     let id = ids::new_id();
     core.observations.borrow_mut().insert(
         id.clone(),
-        Observation::new(host.key, message, response_type.to_owned(), Owner::Directory),
+        Observation::new(
+            host.key,
+            message,
+            response_type.to_owned(),
+            Owner::Directory,
+        ),
     );
     match subscribe(core, host, &conn, &id).await {
         Ok(snapshot) => Ok((id, snapshot)),

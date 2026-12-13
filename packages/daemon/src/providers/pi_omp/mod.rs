@@ -225,7 +225,7 @@ impl AgentProvider for JsonlProvider {
             return Err(anyhow!("{} resume requires cwd", self.spec.family));
         }
         // Credentials, MCP bindings and tool authority are exclusively in LaunchContext.
-        for key in ["mcpServers", "toolCatalog", "paseoTools"] {
+        for key in ["mcpServers", "toolCatalog", "paseoTools", "ompDraft"] {
             merged.remove(key);
         }
         let session = Session::open(

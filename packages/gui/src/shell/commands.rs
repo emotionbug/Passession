@@ -3295,6 +3295,11 @@ fn header_menu(
         if !shell.data.compact {
             entries.push(MenuEntry::Label(session_title.clone().unwrap_or_default()));
         }
+        for (area, icon) in sheets::desk::tools(state, agent) {
+            if matches!(area, "overview" | "missions") {
+                entries.push(item(area, sheets::desk::label(area), icon));
+            }
+        }
         let conversation = if shell.data.panels.contains_key(&agent.key()) {
             panels::conversation_actions(agent)
         } else {
@@ -3388,6 +3393,11 @@ fn header_menu_result(
         return;
     }
     match value {
+        "overview" | "missions" => {
+            if let Some(target) = target {
+                sheets::desk::open(shell, cx, ui, target, value);
+            }
+        }
         "tools" => {
             if let Some(target) = target {
                 sheets::inbox::tools(

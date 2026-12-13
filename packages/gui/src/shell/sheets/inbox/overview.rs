@@ -6,8 +6,14 @@ use crate::shell::response_message;
 use crate::shell::sheets::{apply_ops, desk, review_center as review};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
-    show(shell, cx, ui, target, false);
+pub(in crate::shell::sheets) fn open(
+    shell: &mut PaseoShell,
+    cx: &mut Cx,
+    ui: &mut UiContext,
+    target: PanelTarget,
+    origin: desk::Origin,
+) {
+    show(shell, cx, ui, target, false, origin);
 }
 
 pub(crate) fn lineage(
@@ -16,35 +22,26 @@ pub(crate) fn lineage(
     ui: &mut UiContext,
     target: PanelTarget,
 ) {
-    show(shell, cx, ui, target, true);
+    show(shell, cx, ui, target, true, desk::Origin::Direct);
 }
 
-fn show(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget, tree: bool) {
+fn show(
+    shell: &mut PaseoShell,
+    cx: &mut Cx,
+    ui: &mut UiContext,
+    target: PanelTarget,
+    tree: bool,
+    origin: desk::Origin,
+) {
     let Some((host, _)) = session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
-    let Some(project) = host
-        .workspace(&target.workspace_id)
-        .and_then(|w| w["projectId"].as_str())
-    else {
+    let Some(project) = desk::project(host, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
-    let mut page = Overview {
-        project: project.to_owned(),
-        target,
-        tree,
-        limit: PAGE,
-        header: String::new(),
-        rows: Vec::new(),
-        revision: None,
-        available: true,
-        git: Checkout::default(),
-        children: Vec::new(),
-        child_error: None,
-    };
-    page.update(host);
+    let mut page = Overview::new(target, project, tree, origin);
     let mut ops = SheetOps::new(ui);
     if tree {
         if host.supports("providerSubagents") {
@@ -100,21 +97,17 @@ fn ancestor<'a>(agent: &'a Value, server: &str) -> Option<(&'a str, &'static str
 /// Build only the connected component containing the selected session. Imported
 /// labels can be stale or cyclic, and deep trees must not grow the call stack.
 fn lineage_rows<'a>(
-    agents: &[&'a Value],
+    agents: impl Iterator<Item = &'a Value>,
     server: &str,
     focus: &str,
+    limit: usize,
 ) -> Vec<(&'a Value, usize, &'static str)> {
-    let by_id: HashMap<_, _> = agents
-        .iter()
-        .map(|&agent| (j::text(agent, "id"), agent))
-        .collect();
-    let mut children = HashMap::<&str, Vec<&str>>::new();
-    for &agent in agents {
+    let mut by_id = HashMap::new();
+    let mut children = HashMap::<&str, Vec<&Value>>::new();
+    for agent in agents {
+        by_id.insert(j::text(agent, "id"), agent);
         if let Some((parent, _)) = ancestor(agent, server) {
-            children
-                .entry(parent)
-                .or_default()
-                .push(j::text(agent, "id"));
+            children.entry(parent).or_default().push(agent);
         }
     }
     let mut seen = HashSet::new();
@@ -141,8 +134,17 @@ fn lineage_rows<'a>(
             None => "desk.root",
         };
         result.push((agent, depth, label));
-        if let Some(next) = children.get(id) {
-            stack.extend(next.iter().rev().map(|&child| (child, depth + 1)));
+        if result.len() == limit {
+            break;
+        }
+        // Unrelated branches are not displayed; order only siblings we actually visit.
+        if let Some(next) = children.get_mut(id) {
+            next.sort_by_key(|&a| j::text(a, "createdAt"));
+            stack.extend(
+                next.iter()
+                    .rev()
+                    .map(|&child| (j::text(child, "id"), depth + 1)),
+            );
         }
     }
     result
@@ -258,18 +260,47 @@ impl Checkout {
 
 struct Row {
     id: String,
-    label: String,
+    name: String,
+    detail: String,
     depth: usize,
     needs_attention: bool,
+}
+
+impl Row {
+    fn new(agent: &Value, focus: &str, bucket: StatusBucket, depth: usize, kind: &str) -> Self {
+        let id = j::text(agent, "id");
+        let mut detail = sidebar::agent_status_label(agent, bucket);
+        if id == focus {
+            detail.push_str(" · ");
+            detail.push_str(&tr("desk.selected"));
+        }
+        if !kind.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(kind);
+        }
+        Self {
+            id: id.to_owned(),
+            name: title(agent),
+            detail,
+            depth,
+            needs_attention: matches!(
+                bucket,
+                StatusBucket::NeedsInput | StatusBucket::Failed | StatusBucket::Attention
+            ),
+        }
+    }
 }
 struct Overview {
     target: PanelTarget,
     project: String,
+    origin: desk::Origin,
     tree: bool,
+    has_desk: bool,
     limit: usize,
+    has_more: bool,
     header: String,
     rows: Vec<Row>,
-    revision: Option<(Option<u64>, u64)>,
+    revision: Option<(u64, u64, &'static str)>,
     available: bool,
     git: Checkout,
     children: Vec<PanelTarget>,
@@ -277,24 +308,64 @@ struct Overview {
 }
 
 impl Overview {
+    fn new(target: PanelTarget, project: &str, tree: bool, origin: desk::Origin) -> Self {
+        Self {
+            project: project.to_owned(),
+            target,
+            tree,
+            origin,
+            has_desk: false,
+            limit: PAGE,
+            has_more: false,
+            header: String::new(),
+            rows: Vec::new(),
+            revision: None,
+            available: true,
+            git: Checkout::default(),
+            children: Vec::new(),
+            child_error: None,
+        }
+    }
+
     fn update(&mut self, host: hosts::Host<'_>) {
-        let revision = host
-            .1
-            .map(|d| (host.0["directoryKey"].as_u64(), d.revision));
-        if revision.is_some() && revision == self.revision {
+        let ids = workspace_ids(host, &self.project);
+        let agents = host.agents().filter(|a| {
+            !hosts::is_archived(a)
+                && a["internal"] != true
+                && !j::text(a, "id").is_empty()
+                && ids.contains(j::text(a, "workspaceId"))
+        });
+        let name = host
+            .projects()
+            .iter()
+            .find(|p| p["projectId"] == self.project)
+            .map(|p| p.as_ref())
+            .or_else(|| host.workspace(&self.target.workspace_id))
+            .map(crate::features::workspace::host::project_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::features::workspace::host::last_segment(&self.target.cwd));
+        self.header = format!("{name} · {}\n{}", host.display_label(), self.target.cwd);
+        let focus = self.target.id.as_deref().unwrap_or_default();
+        self.rows.clear();
+        if self.tree {
+            let rows = lineage_rows(agents, &self.target.server_id, focus, self.limit + 1);
+            self.has_more = rows.len() > self.limit;
+            self.rows.extend(
+                rows.into_iter()
+                    .take(self.limit)
+                    .map(|(agent, depth, relation)| {
+                        Row::new(
+                            agent,
+                            focus,
+                            work_bucket(agent, jobs(agent)),
+                            depth,
+                            &tr(relation),
+                        )
+                    }),
+            );
             return;
         }
-        self.revision = revision;
-        let ids = workspace_ids(host, &self.project);
-        let mut agents: Vec<_> = host
-            .agents()
-            .filter(|a| {
-                !hosts::is_archived(a)
-                    && a["internal"] != true
-                    && !j::text(a, "id").is_empty()
-                    && ids.contains(j::text(a, "workspaceId"))
-            })
-            .collect();
+        let mut ranked = Vec::new();
         let mut running = 0;
         let mut waiting = 0;
         let mut failed = 0;
@@ -304,10 +375,21 @@ impl Overview {
         let mut cost = 0.0;
         let mut reports = 0;
         let mut costs = 0;
-        for &agent in &agents {
+        for (index, agent) in agents.enumerate() {
             let jobs = jobs(agent);
             background += jobs.map_or(0, |j| j.0);
-            match work_bucket(agent, jobs) {
+            let bucket = work_bucket(agent, jobs);
+            let priority = STATUS_BUCKET_ORDER
+                .iter()
+                .position(|b| *b == bucket)
+                .unwrap();
+            let key = (
+                priority,
+                Reverse(sidebar::time_ms(agent, "updatedAt")),
+                index,
+            );
+            ranked.push((key, agent, bucket));
+            match bucket {
                 StatusBucket::Running => running += 1,
                 StatusBucket::NeedsInput => waiting += 1,
                 StatusBucket::Failed => failed += 1,
@@ -328,98 +410,54 @@ impl Overview {
                 costs += 1;
             }
         }
-        let name = host
-            .projects()
-            .iter()
-            .find(|p| p["projectId"] == self.project)
-            .map(|p| p.as_ref())
-            .or_else(|| host.workspace(&self.target.workspace_id))
-            .map(crate::features::workspace::host::project_name)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| crate::features::workspace::host::last_segment(&self.target.cwd));
-        self.header = format!("{name} · {}\n{}", host.display_label(), self.target.cwd);
-        let focus = self.target.id.as_deref().unwrap_or_default();
-        let ordered = if self.tree {
-            agents.sort_unstable_by_key(|a| j::text(a, "createdAt"));
-            lineage_rows(&agents, &self.target.server_id, focus)
-        } else {
-            self.header.push_str(&format!(
-                "\n{}\n{}",
-                tr_args(
-                    "desk.counts",
-                    &[
-                        ("all", &agents.len().to_string()),
-                        ("working", &running.to_string()),
-                        ("waiting", &waiting.to_string()),
-                        ("failed", &failed.to_string()),
-                        ("review", &review.to_string()),
-                        ("background", &background.to_string())
-                    ]
-                ),
-                tr_args(
-                    "desk.usage",
-                    &[
-                        (
-                            "tokens",
-                            &if reports == 0 {
-                                "—".into()
-                            } else {
-                                tokens.to_string()
-                            }
-                        ),
-                        ("reports", &reports.to_string()),
-                        (
-                            "cost",
-                            &if costs == 0 {
-                                "—".into()
-                            } else {
-                                format!("${cost:.2}")
-                            }
-                        )
-                    ]
-                )
-            ));
-            agents.sort_by_cached_key(|a| {
-                (
-                    STATUS_BUCKET_ORDER
-                        .iter()
-                        .position(|b| *b == work_bucket(a, jobs(a))),
-                    Reverse(sidebar::time_ms(a, "updatedAt")),
-                )
-            });
-            agents.into_iter().map(|a| (a, 0, "")).collect()
-        };
-        self.rows = ordered
-            .into_iter()
-            .map(|(agent, depth, relation)| {
-                let id = j::text(agent, "id");
-                let bucket = work_bucket(agent, jobs(agent));
-                let kind = if relation.is_empty() {
-                    j::text(agent, "provider").to_owned()
-                } else {
-                    tr(relation)
-                };
-                let label = format!(
-                    "{kind} · {} · {}{}",
-                    title(agent),
-                    sidebar::agent_status_label(agent, bucket),
-                    if id == focus {
-                        format!(" · {}", tr("desk.selected"))
-                    } else {
-                        String::new()
-                    }
-                );
-                Row {
-                    id: id.to_owned(),
-                    label,
-                    depth,
-                    needs_attention: matches!(
-                        bucket,
-                        StatusBucket::NeedsInput | StatusBucket::Failed | StatusBucket::Attention
+        self.header.push_str(&format!(
+            "\n{}\n{}",
+            tr_args(
+                "desk.counts",
+                &[
+                    ("all", &ranked.len().to_string()),
+                    ("working", &running.to_string()),
+                    ("waiting", &waiting.to_string()),
+                    ("failed", &failed.to_string()),
+                    ("review", &review.to_string()),
+                    ("background", &background.to_string())
+                ]
+            ),
+            tr_args(
+                "desk.usage",
+                &[
+                    (
+                        "tokens",
+                        &if reports == 0 {
+                            "—".into()
+                        } else {
+                            tokens.to_string()
+                        }
                     ),
-                }
-            })
-            .collect();
+                    ("reports", &reports.to_string()),
+                    (
+                        "cost",
+                        &if costs == 0 {
+                            "—".into()
+                        } else {
+                            format!("${cost:.2}")
+                        }
+                    )
+                ]
+            )
+        ));
+        // Keep the full aggregate but only sort and format the requested page.
+        // The source index preserves directory order when activity times tie.
+        self.has_more = ranked.len() > self.limit;
+        if self.has_more {
+            ranked.select_nth_unstable_by_key(self.limit, |r| r.0);
+            ranked.truncate(self.limit);
+        }
+        ranked.sort_unstable_by_key(|r| r.0);
+        self.rows
+            .extend(ranked.into_iter().map(|(_, agent, bucket)| {
+                Row::new(agent, focus, bucket, 0, j::text(agent, "provider"))
+            }));
     }
 }
 
@@ -434,16 +472,28 @@ impl Sheet for Overview {
     fn max_width(&self) -> f64 {
         720.0
     }
+    fn can_go_back(&self) -> bool {
+        self.origin != desk::Origin::Direct
+    }
     fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
-        let Some((host, _)) = session_owner(state, &self.target).filter(|(h, _)| {
-            h.workspace(&self.target.workspace_id)
-                .is_some_and(|w| w["projectId"] == self.project)
-        }) else {
+        let Some(host) = live_host(state, &self.target.server_id) else {
             self.available = false;
+            self.revision = None;
             return;
         };
-        self.available = true;
-        self.update(host);
+        self.has_desk = host.supports("agentDesk")
+            && !self.target.workspace_id.is_empty()
+            && !self.target.cwd.is_empty();
+        let revision = directory_revision(host);
+        if revision.is_some() && revision == self.revision {
+            return;
+        }
+        self.revision = revision;
+        self.available = desk::project(host, &self.target) == Some(self.project.as_str())
+            && session_owner(state, &self.target).is_some();
+        if self.available {
+            self.update(host);
+        }
     }
     fn draw(
         &mut self,
@@ -453,12 +503,25 @@ impl Sheet for Overview {
         x: f64,
         y: f64,
         w: f64,
-        _: bool,
+        interactive: bool,
     ) -> f64 {
         if !self.available {
             return hint(ui, cx, x, y, w, &tr("work.unavailable"), true);
         }
-        let mut top = y + hint(ui, cx, x, y, w, &self.header, false);
+        let mut top = y;
+        if !self.tree && self.has_desk {
+            top += desk::pair(
+                ui,
+                cx,
+                rect(x, top, w, 0.0),
+                interactive,
+                [
+                    ("missions", "columns-3", &tr("desk.missions")),
+                    ("briefing", "history", &tr("desk.briefing")),
+                ],
+            );
+        }
+        top += hint(ui, cx, x, top, w, &self.header, false);
         if !self.tree {
             top += separator(ui, cx, x, top, w);
             if let Some(branch) = &self.git.branch {
@@ -482,17 +545,29 @@ impl Sheet for Overview {
                     &tr("reviewCenter.refresh"),
                 );
             }
-            for (key, icon, label) in [
-                ("review", "circle-check", "work.review"),
-                ("missions", "columns-3", "desk.missions"),
-                ("routing", "waypoints", "desk.routing"),
-                ("briefing", "history", "desk.briefing"),
-            ] {
-                top += action(ui, cx, x, top, w, key, icon, &tr(label));
-            }
+            let second = if self.has_desk {
+                ("routing", "waypoints", tr("desk.routing"))
+            } else {
+                ("briefing", "history", tr("desk.briefing"))
+            };
+            top += desk::pair(
+                ui,
+                cx,
+                rect(x, top, w, 0.0),
+                interactive,
+                [
+                    ("review", "circle-check", &tr("work.review")),
+                    (second.0, second.1, &second.2),
+                ],
+            );
         }
         top += separator(ui, cx, x, top, w);
-        for row in self.rows.iter().take(self.limit) {
+        let list = desk::ListRows::new(ui, cx);
+        for row in &self.rows {
+            if ui.hits.clip_bounds(rect(x, top, w, list.height)).size.y <= 0.0 {
+                top += list.height;
+                continue;
+            }
             let indent = (row.depth.min(8) as f64 * 14.0).min(w * 0.3);
             let icon = if row.needs_attention {
                 "bell"
@@ -501,18 +576,19 @@ impl Sheet for Overview {
             } else {
                 "message-square"
             };
-            top += action(
+            let hit = format!("row:{}", row.id);
+            list.draw(
                 ui,
                 cx,
-                x + indent,
-                top,
-                w - indent,
-                &format!("row:{}", row.id),
-                icon,
-                &row.label,
+                rect(x + indent, top, w - indent, list.height),
+                interactive.then_some(hit.as_str()),
+                Some(icon),
+                &row.name,
+                &row.detail,
             );
+            top += list.height;
         }
-        if self.rows.len() > self.limit {
+        if self.has_more {
             top += action(ui, cx, x, top, w, "more", "chevron-down", &tr("work.more"));
         }
         if let Some(error) = &self.child_error {
@@ -537,7 +613,14 @@ impl Sheet for Overview {
         top - y
     }
     fn click(&mut self, _: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
-        if !self.available || session_owner(&ops.state, &self.target).is_none() {
+        if id == "sheet:back" {
+            return SheetFlow::Close;
+        }
+        if !self.available
+            || session_owner(&ops.state, &self.target).is_none_or(|(host, _)| {
+                desk::project(host, &self.target) != Some(self.project.as_str())
+            })
+        {
             ops.toast(tr("work.unavailable"), true);
             return SheetFlow::Close;
         }
@@ -558,9 +641,12 @@ impl Sheet for Overview {
             }
         } else if id == "more" {
             self.limit += PAGE;
+            self.revision = None;
+        } else if id == "missions" {
+            return self.origin.peer(ops, &self.target, "missions");
         } else if id == "refresh" && !self.git.loading {
             self.git.load(&self.target, ops);
-        } else if let Some(area) = ["missions", "routing", "review", "briefing"]
+        } else if let Some(area) = ["routing", "review", "briefing"]
             .into_iter()
             .find(|k| *k == id)
         {
@@ -603,8 +689,8 @@ mod tests {
             {"id":"d","parentAgentId":"a"},
             {"id":"remote","labels":{"paseo.parent-agent-id":"a","paseo.parent-server-id":"foreign"}},
             {"id":"x","parentAgentId":"y"},{"id":"y","parentAgentId":"x"}]);
-        let agents = rows.as_array().unwrap().iter().collect::<Vec<_>>();
-        let branch = lineage_rows(&agents, "here", "c");
+        let agents = rows.as_array().unwrap();
+        let branch = lineage_rows(agents.iter(), "here", "c", PAGE);
         assert_eq!(
             branch
                 .into_iter()
@@ -617,7 +703,7 @@ mod tests {
                 ("d", 1, "desk.child")
             ]
         );
-        let cycle = lineage_rows(&agents, "here", "x");
+        let cycle = lineage_rows(agents.iter(), "here", "x", PAGE);
         assert_eq!(
             cycle
                 .iter()
@@ -626,5 +712,42 @@ mod tests {
             ["x", "y"]
         );
         assert_eq!(cycle[0].2, "desk.detached");
+    }
+
+    #[test]
+    fn perf_large_project_pages_preserve_priority_ties_and_deep_lineage() {
+        const COUNT: usize = 4096;
+        let rows = (0..COUNT).map(|index| {
+            Arc::new(json!({
+                "id": index.to_string(), "workspaceId": "ws", "cwd": "/repo",
+                "status": "idle", "parentAgentId": index.checked_sub(1).map(|n| n.to_string()),
+                "pendingPermissionCount": usize::from(index == COUNT - 1),
+            }))
+        });
+        let directory = paseo_gui_core::DirectorySnapshot {
+            workspaces: Arc::new(vec![Arc::new(json!({"id":"ws", "projectId":"p"}))]),
+            agents: rows.collect(),
+            ..Default::default()
+        };
+        let record = json!({"serverId":"host", "directoryKey":1, "status":"connected"});
+        let host = hosts::Host(&record, Some(&directory));
+        let target = PanelTarget::agent("host", "ws", "/repo", &(COUNT - 1).to_string(), "");
+        let mut page = Overview::new(target, "p", false, desk::Origin::Direct);
+        page.update(host);
+        assert!(page.has_more);
+        assert_eq!(page.rows.len(), PAGE);
+        assert_eq!(page.rows[0].id, (COUNT - 1).to_string());
+        assert!(page.rows[0].needs_attention);
+        page.limit += PAGE;
+        page.update(host);
+        for (index, row) in page.rows[1..].iter().enumerate() {
+            assert_eq!(row.id, index.to_string());
+        }
+        page.tree = true;
+        page.update(host);
+        assert!(page.has_more);
+        assert_eq!(page.rows.len(), 2 * PAGE);
+        assert_eq!(page.rows[0].id, "0");
+        assert_eq!(page.rows.last().unwrap().depth, 2 * PAGE - 1);
     }
 }

@@ -267,6 +267,7 @@ pub fn history_overlay(cx: &mut Cx2d, d: &mut Draw, rect: Rect) {
 pub enum Callout {
     SyncError {
         retrying: bool,
+        history_unavailable: bool,
     },
     Preparation {
         subagent: bool,
@@ -276,9 +277,7 @@ pub enum Callout {
         retrying: bool,
     },
     /// The host link is down; the client reconnects on its own, Retry reconnects now.
-    Disconnected {
-        host: String,
-    },
+    Disconnected { host: String },
 }
 
 /// A callout's trailing button: label, enabled, chrome hit id.
@@ -297,9 +296,16 @@ pub fn callout(cx: &mut Cx2d, d: &mut Draw, callout: &Callout, x: f64, y: f64, w
         bool,
         Option<CalloutButton>,
     ) = match callout {
-        Callout::SyncError { retrying } => (
+        Callout::SyncError {
+            retrying,
+            history_unavailable,
+        } => (
             p.danger,
-            t("agentPanel.states.timelineSyncFailed"),
+            if *history_unavailable {
+                super::session::unavailable_history_message()
+            } else {
+                t("agentPanel.states.timelineSyncFailed")
+            },
             None,
             false,
             Some((

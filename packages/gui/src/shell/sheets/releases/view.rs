@@ -142,7 +142,9 @@ impl Body<'_, '_, '_, '_> {
         );
         self.action("run", "refresh-cw", &tr("releaseDesk.refresh"));
         if run["status"] != "completed" {
-            self.note(&tr("releaseDesk.live"), false);
+            if desk.error.is_none() {
+                self.note(&tr("releaseDesk.live"), false);
+            }
         } else if run["conclusion"] == "failure" {
             self.action("retry", "rotate-ccw", &tr("releaseDesk.retry"));
         }
@@ -407,6 +409,10 @@ impl Body<'_, '_, '_, '_> {
         }
         match desk.screen {
             Screen::Home => self.home(desk),
+            Screen::Recovery => {
+                self.note(&desk.location, false);
+                self.action("inspect", "refresh-cw", &tr("releaseDesk.refresh"));
+            }
             Screen::Runs => {
                 self.action("runs", "refresh-cw", &tr("releaseDesk.refresh"));
                 let rows = j::array(&desk.runs, "runs");

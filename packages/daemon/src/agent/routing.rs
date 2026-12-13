@@ -1,6 +1,6 @@
 //! Opt-in project team routing. This module never selects credentials, changes a
 //! provider session, or starts work. Team changes go through the team revision gate.
-use super::{AgentManager, required, storage, text};
+use super::{AgentManager, required, storage, teams, text};
 use crate::{providers::pi_omp::omp_worker_usage, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
 use paseo_protocol::agent_team::Role;
@@ -102,7 +102,7 @@ impl Policy {
     }
 }
 
-fn valid_model(id: &str) -> bool {
+pub(super) fn valid_model(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && !id.starts_with(['-', '@'])
@@ -329,7 +329,9 @@ impl Measurements {
                         && turns[0]["outcome"] == "turn_completed"
                         && turns[0]["model"] == id
                         && analytics["partial"] != true
-                        && child
+                        && analytics["totalTokens"].as_u64() == Some(amount)
+                        && amount > 0
+                        && managed
                     {
                         let row = self.models.get_mut(id).unwrap();
                         row.sample(role, None, Some(amount));
@@ -372,7 +374,7 @@ impl Measurements {
                 continue;
             };
             self.account(model, amount, true, tree);
-            if completed && models.len() == 1 && journal["partial"] != true {
+            if completed && amount > 0 && models.len() == 1 && journal["partial"] != true {
                 let row = self.models.get_mut(model).unwrap();
                 row.sample(role, journal["durationMs"].as_u64(), Some(amount));
                 row.record_cost(&journal["usd"]);
@@ -531,6 +533,34 @@ fn available(entry: &Value, family: &str, native: &str) -> bool {
                         .is_some_and(|rows| !rows.is_empty()))))
 }
 
+fn active_account<'a>(entries: &'a [Value], family: &str, native: &str) -> Option<&'a Value> {
+    let mut applicable = entries.iter().filter(|entry| {
+        entry["sourceId"] == family
+            && (family != "omp"
+                || (entry["analytics"]["provider"] == native
+                    && entry["analytics"]["active"] == true))
+    });
+    let account = applicable.next()?;
+    applicable.next().is_none().then_some(account)
+}
+
+fn applies(family: &str, window: &str, metadata: &Value, model: &str) -> bool {
+    match family {
+        "omp" => text(metadata, "modelId").is_none_or(|scope| {
+            scope == model || model.split_once('/').is_some_and(|(_, id)| id == scope)
+        }),
+        // These are separate feature meters, not the quota for a normal turn.
+        "codex" => !window.starts_with("code_review:") && !window.starts_with("limit:"),
+        "claude" => {
+            !window.starts_with("weekly_surface_")
+                && window.strip_prefix("weekly_model_").is_none_or(|scope| {
+                    model == scope || model.split('-').any(|part| part == scope)
+                })
+        }
+        _ => true,
+    }
+}
+
 // Use only the selected account's tightest applicable window. A different
 // account's free capacity is not evidence that a model can use that capacity.
 fn quota<'a>(entry: &'a Value, model: Option<&str>) -> Option<(u8, Option<&'a str>)> {
@@ -541,24 +571,60 @@ fn quota<'a>(entry: &'a Value, model: Option<&str>) -> Option<(u8, Option<&'a st
         .as_array()?
         .iter()
         .filter_map(|window| {
-            let metadata = &entry["analytics"]["windows"][text(window, "id")?];
-            if let Some(scope) = text(metadata, "modelId")
-                && let Some(model) = model
-                && scope != model
-                && model.split_once('/').is_none_or(|(_, id)| id != scope)
+            let id = text(window, "id")?;
+            let metadata = &entry["analytics"]["windows"][id];
+            if let Some(model) = model
+                && !applies(text(entry, "sourceId")?, id, metadata, model)
             {
                 return None;
             }
             let pct = if metadata["status"] == "exhausted" {
                 0
             } else {
-                window["remainingPct"].as_f64()?.clamp(0., 100.) as u8
+                // Reserve comparisons use whole percentages, but a positive
+                // fraction of a percent is not an exhausted account.
+                window["remainingPct"].as_f64()?.clamp(0., 100.).ceil() as u8
             };
             let reset = text(window, "resetsAt")
                 .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
             Some((pct, reset))
         })
         .min_by_key(|(pct, _)| *pct)
+}
+
+pub(super) async fn check_assignment(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    family: &str,
+    model: &str,
+) -> Result<()> {
+    if !context.allows("daemon.read") || !matches!(family, "omp" | "codex" | "claude") {
+        return Ok(());
+    }
+    let app = manager.app()?;
+    let usage = app.usage_context().await?;
+    let native = if family == "omp" {
+        model.split_once('/').context("Invalid OMP model")?.0
+    } else {
+        family
+    };
+    let request = json!({"agentId":agent["id"],"analytics":true});
+    // Missing usage is advisory for a manually reviewed assignment. Never
+    // substitute another model or borrow a different account's quota.
+    if let Ok(Value::Array(entries)) = app
+        .usage
+        .list_reports(&request, &usage, context.cancellation())
+        .await
+        && let Some(account) = active_account(&entries, family, native)
+    {
+        ensure!(
+            account["analytics"]["authFailure"] != true
+                && !matches!(quota(account, Some(model)), Some((0, _))),
+            "The selected model's active account is unavailable or out of quota. Check account usage before starting."
+        );
+    }
+    Ok(())
 }
 
 struct Candidate<'a> {
@@ -616,7 +682,7 @@ fn recommend(policy: &Policy, models: &[Candidate<'_>], role: Role) -> Value {
         Mode::Auto => ranked.first().map(|(c, _)| c.id),
         Mode::Pin => models
             .iter()
-            .find(|m| Some(m.id) == rule.pin.as_deref())
+            .find(|m| Some(m.id) == rule.pin.as_deref() && m.left != Some(0))
             .map(|m| m.id),
     };
     let alternative = ranked
@@ -632,6 +698,41 @@ fn recommend(policy: &Policy, models: &[Candidate<'_>], role: Role) -> Value {
     let cheapest = eligible.clone().filter_map(|m| m.estimate(role).0).min();
     let lowest_cost = eligible.filter_map(|m| m.stats?.usd_micros.average()).min();
     json!({"model":selected,"alternative":alternative,"cheapest":cheapest,"lowestCost":lowest_cost})
+}
+
+// Only the reviewed roles matter. Activity on another model must not block a
+// save, but changed account, policy, effort support or quota must prompt review.
+fn proposal(
+    scope: &str,
+    revision: &str,
+    agent: &Value,
+    account: Option<&Value>,
+    models: &[Candidate<'_>],
+    routes: &BTreeMap<&str, Value>,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(
+        scope,
+        revision,
+        &agent["id"],
+        &agent["workspaceId"],
+        &agent["cwd"],
+        account.and_then(|a| text(a, "id")),
+    ))?);
+    for role in Role::ALL {
+        let route = &routes[role.id()];
+        if let Some(model) = models.iter().find(|model| route["model"] == model.id) {
+            hash.update(serde_json::to_vec(&(
+                role,
+                route,
+                model.left,
+                &model.efforts,
+                model.estimate(role).0,
+                model.stats.and_then(|stats| stats.usd_micros.average()),
+            ))?);
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 pub(super) async fn execute(
@@ -695,39 +796,21 @@ pub(super) async fn execute(
         .as_ref()
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let auth_failure = family == "omp"
-        && entries.iter().any(|s| {
-            s["sourceId"] == "omp"
-                && s["analytics"]["provider"] == native
-                && s["analytics"]["active"] == true
-                && s["analytics"]["authFailure"] == true
-        });
-    let accounts: Vec<_> = entries
-        .iter()
-        .filter(|s| available(s, family, native))
-        .collect();
-    let active = if family == "omp" {
-        accounts
-            .iter()
-            .copied()
-            .find(|e| e["analytics"]["active"] == true)
-    } else if accounts.len() == 1 {
-        Some(accounts[0])
-    } else {
-        None
-    };
+    let active = active_account(entries, family, native);
+    let auth_failure = active.is_some_and(|entry| entry["analytics"]["authFailure"] == true);
+    let accounts = entries.iter().filter(|s| available(s, family, native));
+    let default_model = teams::select_model(&catalog, "", teams::parent_model(agent, family))
+        .ok()
+        .and_then(|model| text(model, "id"));
     let catalog_rows = catalog["models"].as_array().context("Missing catalog")?;
-    let selectable = || catalog_rows.iter().filter(|m| m["isSelectable"] != false);
-    let default_model = selectable()
-        .find(|m| m["isDefault"] == true)
-        .or_else(|| selectable().next())
-        .and_then(|m| text(m, "id"))
-        .filter(|s| valid_model(s));
     let mut seen = HashSet::new();
-    let models: Vec<_> = selectable()
+    let models: Vec<_> = catalog_rows
+        .iter()
+        .filter(|m| m["isSelectable"] != false)
         .filter_map(|m| {
             let id = text(m, "id")?;
             if auth_failure
+                || id == "default"
                 || !valid_model(id)
                 || (family == "omp"
                     && id
@@ -787,12 +870,12 @@ pub(super) async fn execute(
         .into_iter()
         .map(|role| (role.id(), recommend(&saved.policy, &models, role)))
         .collect();
+    let proposal = proposal(&key, &saved.revision, agent, active, &models, &routes)?;
     let account_rows = accounts
-        .iter()
         .take(16)
         .map(|e| {
             let window = quota(e, None);
-            json!({"active":active.is_some_and(|current| std::ptr::eq(current, *e)),
+            json!({"active":active.is_some_and(|current| std::ptr::eq(current, e)),
             "left":window.map(|w| w.0),"reset":window.and_then(|w| w.1)})
         })
         .collect::<Vec<_>>();
@@ -813,7 +896,7 @@ pub(super) async fn execute(
     }).collect::<Vec<_>>();
     Ok(
         json!({"provider":provider,"projectId":project,"native":native,"scope":key,"defaultModel":default_model,
-        "revision":saved.revision,"policy":saved.policy,"routes":routes,"catalog":catalog,
+        "revision":saved.revision,"proposal":proposal,"policy":saved.policy,"routes":routes,"catalog":catalog,
         "accounts":account_rows,"metrics":metrics,"total":stats.total,"children":stats.children,
         "partial":stats.partial || measured.len() > 128}),
     )
@@ -842,7 +925,7 @@ mod tests {
         cheap.sample(Some(role), Some(20), Some(50));
         let mut costly = Model::default();
         costly.sample(Some(role), Some(1), Some(110));
-        let models = [
+        let mut models = [
             Candidate {
                 id: "a",
                 stats: Some(&cheap),
@@ -874,8 +957,63 @@ mod tests {
         let rec = recommend(&policy, &models, role);
         assert_eq!(rec["model"], "a");
         assert_eq!(rec["alternative"], "c");
+        models[0].left = Some(0);
+        let exhausted = recommend(&policy, &models, role);
+        assert!(exhausted["model"].is_null());
+        assert_eq!(exhausted["alternative"], "c");
         policy.candidates.remove(0);
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn reviewed_route_expires_on_account_policy_effort_or_quota_change() {
+        let agent = json!({"id":"root","workspaceId":"ws","cwd":"/repo"});
+        let routes = Role::ALL
+            .into_iter()
+            .map(|role| (role.id(), json!({"model":"p/a"})))
+            .collect();
+        let reviewed = |revision: &str, account: &str, left, effort: &str| {
+            let models = [Candidate {
+                id: "p/a",
+                stats: None,
+                left,
+                efforts: vec![effort],
+            }];
+            proposal(
+                "project-provider",
+                revision,
+                &agent,
+                Some(&json!({"id":account})),
+                &models,
+                &routes,
+            )
+            .unwrap()
+        };
+        let original = reviewed("one", "active", Some(30), "high");
+        assert_ne!(original, reviewed("two", "active", Some(30), "high"));
+        assert_ne!(original, reviewed("one", "other", Some(30), "high"));
+        assert_ne!(original, reviewed("one", "active", Some(0), "high"));
+        assert_ne!(original, reviewed("one", "active", Some(30), "low"));
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_worker_usage_does_not_become_a_budget_estimate() {
+        let worker = json!({"id":"a","labels":{"paseo.parent-agent-id":"root",
+            "passession.team-role":"review","passession.team-project":"project"},
+            "inspectorSamples":{"turns":[{"model":"p/m","outcome":"turn_completed"}]}});
+        let usage =
+            json!({"usageAnalytics":{"totalTokens":100,"models":[{"model":"p/m","tokens":30}]}});
+        let mut measured = Measurements::default();
+        measured.session(&worker, &usage, "omp", true, "root");
+        assert!(measured.partial);
+        assert_eq!(measured.total, 30);
+        assert_eq!(measured.models["p/m"].estimate(Role::Review).0, None);
+        let mut complete = Measurements::default();
+        let usage =
+            json!({"usageAnalytics":{"totalTokens":100,"models":[{"model":"p/m","tokens":100}]}});
+        complete.session(&worker, &usage, "omp", true, "a");
+        assert_eq!(complete.children, 0);
+        assert_eq!(complete.models["p/m"].estimate(Role::Review).0, Some(100));
     }
 
     #[test]
@@ -926,6 +1064,29 @@ mod tests {
             (Some(49), Some(160))
         );
         assert!(!stats.models.contains_key("foreign"));
+    }
+
+    #[test]
+    fn quota_uses_only_active_model_windows_and_does_not_round_positive_capacity_to_zero() {
+        let entries = [
+            json!({"sourceId":"omp","analytics":{"provider":"p","switchTargets":["p/2"]},
+                "report":{"status":"available","windows":[{"id":"session","remainingPct":90}]}}),
+            json!({"sourceId":"omp","analytics":{"provider":"p","active":true,
+                "windows":{"model":{"modelId":"p/one","status":"exhausted"}}},
+                "report":{"status":"available","windows":[
+                    {"id":"session","remainingPct":0.1},{"id":"model","remainingPct":20}]}}),
+        ];
+        let active = active_account(&entries, "omp", "p").unwrap();
+        assert_eq!(quota(active, Some("p/one")).unwrap().0, 0);
+        assert_eq!(quota(active, Some("p/two")).unwrap().0, 1);
+        assert!(active_account(&entries, "omp", "other").is_none());
+        let claude = json!({"sourceId":"claude","report":{"status":"available","windows":[
+            {"id":"weekly_model_opus","remainingPct":0},{"id":"weekly","remainingPct":40}]}});
+        assert_eq!(quota(&claude, Some("claude-opus-4")).unwrap().0, 0);
+        assert_eq!(quota(&claude, Some("claude-sonnet-4")).unwrap().0, 40);
+        let codex = json!({"sourceId":"codex","report":{"status":"available","windows":[
+            {"id":"code_review:weekly","remainingPct":0},{"id":"weekly","remainingPct":22}]}});
+        assert_eq!(quota(&codex, Some("gpt-5")).unwrap().0, 22);
     }
 
     #[test]

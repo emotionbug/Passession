@@ -96,6 +96,7 @@ struct State {
 }
 struct Delegation {
     id: String,
+    local: HashSet<String>,
     children: HashSet<(String, String)>,
 }
 
@@ -203,20 +204,24 @@ impl FinishSubscriptions {
             .entry(caller.to_owned())
             .or_insert_with(|| Delegation {
                 id: uuid::Uuid::new_v4().to_string(),
+                local: HashSet::new(),
                 children: HashSet::new(),
             })
             .id
             .clone()
     }
 
-    pub(super) async fn owns_delegation(&self, caller: &str, id: &str) -> bool {
-        self.inner
-            .state
-            .lock()
-            .await
-            .delegations
-            .get(caller)
-            .is_some_and(|run| run.id == id)
+    // Admission and withdrawal share this lock: even a child created after
+    // the tree snapshot must either join this Stop or never reach the provider.
+    pub(super) async fn track_local(&self, caller: &str, child: &str, id: &str) -> bool {
+        let mut state = self.inner.state.lock().await;
+        let Some(run) = state.delegations.get_mut(caller).filter(|run| run.id == id) else {
+            return false;
+        };
+        if !run.local.contains(child) {
+            run.local.insert(child.to_owned());
+        }
+        true
     }
 
     pub(crate) async fn track_remote(
@@ -266,12 +271,13 @@ impl FinishSubscriptions {
     pub(super) async fn withdraw(
         &self,
         caller: &str,
-        children: &HashSet<String>,
+        children: &mut HashSet<String>,
     ) -> (Option<String>, HashSet<RemoteChild>, Result<()>) {
         let mut state = self.inner.state.lock().await;
         let mut remote = HashSet::new();
         let mut delegation = None;
         if let Some(run) = state.delegations.remove(caller) {
+            children.extend(run.local);
             for (server, child) in run.children {
                 remote.insert(RemoteChild {
                     server,

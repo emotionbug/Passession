@@ -78,6 +78,7 @@ fn import(text: &str) -> Result<Team, String> {
 struct RoleDraft {
     task: Field,
     files: Field,
+    reviewed_model: Option<String>,
     linked: Option<String>,
 }
 
@@ -140,6 +141,7 @@ impl Teams {
         self.assignments[role as usize].get_or_insert_with(|| RoleDraft {
             task: Field::new("", &tr("teams.task")).multiline(),
             files: Field::new("", &tr("ompProfiles.files")).multiline(),
+            reviewed_model: None,
             linked: None,
         })
     }
@@ -224,13 +226,28 @@ impl Teams {
         )))
     }
 
-    fn confirm_assignment(&self, ops: &SheetOps, role: Role, advisory: &str) -> SheetFlow {
+    fn confirm_assignment(&mut self, ops: &SheetOps, role: Role, report: &Value) -> SheetFlow {
         let settings = self.draft.role(role);
-        let default_model = tr("teams.defaultModel");
         let model = if settings.model.is_empty() {
-            &default_model
+            j::text(report, "defaultModel")
         } else {
             &settings.model
+        };
+        if model.is_empty() {
+            self.error = Some(tr("teams.chooseModel"));
+            return SheetFlow::Stay;
+        }
+        if j::array(report, "catalog")
+            .iter()
+            .any(|row| row["id"] == model && row["left"] == 0)
+        {
+            self.error = Some(tr("routing.exhausted"));
+            return SheetFlow::Stay;
+        }
+        let advisory = if report.is_null() {
+            tr("routing.noCheck")
+        } else {
+            super::routing::advisory(report, role, model)
         };
         let body = format!(
             "{} · {model} · {}\n{}\n{advisory}\n{}",
@@ -239,6 +256,8 @@ impl Teams {
             self.target.cwd,
             tr("teams.confirmAssignment")
         );
+        let reviewed = model.to_owned();
+        self.assignment(role).reviewed_model = Some(reviewed);
         self.confirm(ops, "start", &body)
     }
 
@@ -423,7 +442,9 @@ impl Sheet for Teams {
                 );
                 top += minus.size.y.max(plus.size.y);
                 top += separator(ui, cx, x, top, w);
-                if !self.clean() {
+                if self.native_enabled && !self.native_supported {
+                    info!(&tr("routing.nativeOnly"));
+                } else if !self.clean() {
                     action!(
                         "save",
                         &tr(if self.native_enabled {
@@ -653,7 +674,7 @@ impl Sheet for Teams {
                         "routing",
                     );
                 } else {
-                    return self.confirm_assignment(ops, role, "");
+                    return self.confirm_assignment(ops, role, &Value::Null);
                 }
             }
             Page::Assign(role) if id == "open" => {
@@ -729,9 +750,11 @@ impl Sheet for Teams {
         match (tag, self.page) {
             ("activate" | "disable", Page::Team) => self.save(ops, tag == "activate"),
             ("start", Page::Assign(role)) if self.clean() && self.can_apply(&ops.state) => {
-                self.busy = true;
                 let assignment = self.assignment(role);
-                assignment.linked = None;
+                let Some(model) = assignment.reviewed_model.take() else {
+                    self.error = Some(tr("teams.chooseModel"));
+                    return SheetFlow::Stay;
+                };
                 let task = assignment.task.text();
                 let files = assignment.files.text();
                 let files: Vec<_> = files
@@ -739,8 +762,10 @@ impl Sheet for Teams {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
+                self.busy = true;
                 let mut request = json!({
                     "type":"agent.team.assign_role.request", "agentId":self.target.id, "revision":self.revision,
+                    "expectedModel":model,
                     "role": role, "title": role_label(role), "task": task,
                     "projectId": self.project_id, "provider": self.provider, "cwd": self.target.cwd,
                     "assignmentId": uuid::Uuid::new_v4().to_string(),
@@ -780,20 +805,20 @@ impl Sheet for Teams {
                 && self.clean()
                 && self.can_apply(&ops.state)
             {
-                let advisory = match super::desk::result(ops, &self.target, result) {
+                let report = match super::desk::result(ops, &self.target, result) {
                     Ok(data)
                         if data["projectId"] == self.project_id
                             && data["provider"] == self.provider =>
                     {
-                        super::routing::advisory(data, role, &self.draft.role(role).model)
+                        data
                     }
                     Ok(_) => {
                         self.error = Some(tr("work.unavailable"));
                         return SheetFlow::Stay;
                     }
-                    Err(_) => tr("routing.noCheck"),
+                    Err(_) => &Value::Null,
                 };
-                return self.confirm_assignment(ops, role, &advisory);
+                return self.confirm_assignment(ops, role, report);
             }
             return SheetFlow::Stay;
         }
@@ -831,7 +856,7 @@ impl Sheet for Teams {
             return SheetFlow::Stay;
         }
         self.busy = false;
-        self.error = response_message(result);
+        self.error = super::desk::tool_error(result);
         if let Ok(body) = result
             && self.error.is_none()
         {

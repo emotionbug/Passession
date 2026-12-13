@@ -141,6 +141,30 @@ enum CatchUp {
     Running,
     Complete,
     Error,
+    /// A missing transcript needs an explicit retry or a new host connection.
+    Unavailable,
+}
+
+#[derive(PartialEq, Eq)]
+enum PageOutcome {
+    Accepted,
+    NeedsTail,
+}
+
+fn omp_history_unavailable(message: &str) -> bool {
+    if message.starts_with("OMP_HISTORY_UNAVAILABLE:") {
+        return true;
+    }
+    // COMPAT(ompHistoryUnavailable): added in v0.13.67, remove after 2027-06-13 once hosts mark missing transcripts.
+    message.starts_with("JSONL process exited:")
+        && message.lines().any(|line| {
+            line.split_once("Session ")
+                .is_some_and(|(_, detail)| detail.contains(" not found"))
+        })
+}
+
+pub(super) fn unavailable_history_message() -> String {
+    super::i18n::t("agentPanel.states.ompHistoryUnavailable")
 }
 
 /// agent-snapshots.ts derivePendingPermissionKey, scoped to one agent.
@@ -489,10 +513,23 @@ impl ChatSession {
         }
     }
 
-    /// The provider's own failure message, shown verbatim.
-    pub fn preparation_error(&self) -> Option<String> {
+    fn preparation_failure(&self) -> Option<&str> {
         (self.execution() == ExecutionStatus::Failed)
-            .then(|| str_of(get(get(&self.agent, "preparation"), "error")).to_owned())
+            .then(|| str_of(get(get(&self.agent, "preparation"), "error")))
+    }
+
+    pub fn preparation_error(&self) -> Option<String> {
+        self.preparation_failure().map(str::to_owned)
+    }
+
+    pub(super) fn history_unavailable(&self) -> bool {
+        self.catch_up == Some(CatchUp::Unavailable)
+            || self.error.as_deref().is_some_and(omp_history_unavailable)
+    }
+
+    pub(super) fn preparation_unavailable(&self) -> bool {
+        self.preparation_failure()
+            .is_some_and(omp_history_unavailable)
     }
 
     pub fn preparation_retrying(&self) -> bool {
@@ -510,7 +547,10 @@ impl ChatSession {
 
     /// Sends, send-now and agent controls need a live snapshot.
     pub fn execution_authorized(&self, create_handoff: bool) -> bool {
-        self.execution() == ExecutionStatus::Ready && (self.live_observed || create_handoff)
+        self.connected
+            && self.catch_up != Some(CatchUp::Unavailable)
+            && self.execution() == ExecutionStatus::Ready
+            && (self.live_observed || create_handoff)
     }
 
     pub fn child_refreshing(&self) -> bool {
@@ -786,9 +826,17 @@ impl ChatSession {
         io.stop_timer(self.membership_retry);
         self.membership_retry = Timer::empty();
         self.membership_delay = None;
-        // A fetch that was already in flight at suspension must finish before
-        // the single resume catch-up, not stand in for that catch-up.
-        self.request_refresh(io);
+        if self.needs_manual_retry() && !self.manual_retry && !self.preparation_retry {
+            // Reattaching after the visibility grace isn't a new connection.
+            self.pending = false;
+            if self.catch_up != Some(CatchUp::Unavailable) {
+                self.error = None;
+            }
+            self.notify();
+        } else {
+            // A fetch already in flight at suspension cannot stand in for the resume.
+            self.request_refresh(io);
+        }
         self.refresh_subagents(io);
     }
 
@@ -926,8 +974,10 @@ impl ChatSession {
                 self.hidden_timer = io.start_timeout(&self.key, HIDDEN_SUBSCRIPTION_GRACE);
             }
             VisibilityChange::Resume => {
-                self.pending = true;
-                self.error = None;
+                if !self.needs_manual_retry() {
+                    self.pending = true;
+                    self.error = None;
+                }
                 self.membership_delay = None;
                 self.catch_up_delay = None;
                 self.reconcile_membership(io);
@@ -940,7 +990,7 @@ impl ChatSession {
     /// A mobile suspension can interrupt delivery before a grace timer fires.
     /// If membership survived, foreground still probes authoritative history.
     pub fn resume_foreground(&mut self, io: &mut Io) {
-        if self.visibility.visible && self.subscribed && !self.visibility.suspended {
+        if self.visibility.visible && self.can_catch_up() && !self.needs_manual_retry() {
             self.pending = true;
             self.error = None;
             self.request_refresh(io);
@@ -965,10 +1015,12 @@ impl ChatSession {
         // Unsent catch-ups no longer need to keep an invisible agent resident.
         self.queue
             .retain(|op| !matches!(op, LoadOp::CatchUp { .. }));
-        if !matches!(
-            self.active.as_ref().map(|a| &a.op),
-            Some(LoadOp::CatchUp { .. })
-        ) {
+        if !self.needs_manual_retry()
+            && !matches!(
+                self.active.as_ref().map(|a| &a.op),
+                Some(LoadOp::CatchUp { .. })
+            )
+        {
             self.catch_up = None;
         }
         self.gap_pending = false;
@@ -979,25 +1031,23 @@ impl ChatSession {
     /// viewed-timeline-sync.ts retryVisibleAgentTimeline: the sync-error
     /// callout's retry owns a `retrying` state until the attempt settles.
     pub fn retry_sync(&mut self, io: &mut Io) {
-        if self.disposed || self.manual_retry {
+        if self.disposed || self.manual_retry || !self.connected || self.visibility.suspended {
             return;
         }
-        let membership_retryable = self.membership_needs_retry && self.connected;
-        if self.catch_up != Some(CatchUp::Error) && !membership_retryable {
+        let failed = matches!(self.catch_up, Some(CatchUp::Error | CatchUp::Unavailable));
+        if !failed && !self.membership_needs_retry {
             return;
         }
         self.manual_retry = true;
         self.notify();
-        if self.catch_up == Some(CatchUp::Error) {
-            io.stop_timer(self.catch_up_retry);
-            self.catch_up_retry = Timer::empty();
+        if !self.subscribed {
+            io.stop_timer(self.membership_retry);
+            self.membership_retry = Timer::empty();
+            self.membership_delay = None;
+            self.reconcile_membership(io);
+        } else {
             self.start_catch_up(io, false, true);
-            return;
         }
-        io.stop_timer(self.membership_retry);
-        self.membership_retry = Timer::empty();
-        self.membership_delay = None;
-        self.reconcile_membership(io);
     }
 
     /// Retry a failed provider preparation: any parent timeline fetch
@@ -1005,6 +1055,7 @@ impl ChatSession {
     pub fn retry_preparation(&mut self, io: &mut Io) {
         if self.disposed
             || self.is_subagent()
+            || self.manual_retry
             || self.preparation_retry
             || self.execution() != ExecutionStatus::Failed
         {
@@ -1065,6 +1116,16 @@ impl ChatSession {
         !self.disposed && self.connected && self.subscribed && !self.visibility.suspended
     }
 
+    // A saved page can succeed even though the provider cannot load its native
+    // transcript. Fetching again automatically also restarts that preparation.
+    fn needs_manual_retry(&self) -> bool {
+        match self.catch_up {
+            Some(CatchUp::Unavailable) => true,
+            Some(CatchUp::Complete) if self.history_saved => self.preparation_unavailable(),
+            _ => false,
+        }
+    }
+
     fn cancel_catch_up(&mut self, io: &mut Io) {
         self.catch_up_generation += 1;
         io.stop_timer(self.catch_up_retry);
@@ -1121,7 +1182,7 @@ impl ChatSession {
     /// live subscription. Walk forward from the last accepted cursor, even
     /// if the dropped messages were the final ones in the stream.
     pub fn recover_delivery_gap(&mut self, io: &mut Io) {
-        if !self.disposed && !self.visibility.suspended {
+        if !self.disposed && !self.visibility.suspended && !self.needs_manual_retry() {
             self.pending = true;
             self.gap_pending = true;
             self.recover_if_needed(io);
@@ -1315,18 +1376,16 @@ impl ChatSession {
             return;
         }
         active.request = None;
-        let page = match result {
-            Ok(mut page) => {
-                if !self.disposed && generation == self.generation {
-                    self.apply_page(direction, &mut page, force_replace);
-                }
-                page
-            }
+        let mut page = match result {
+            Ok(page) => page,
             Err(error) => {
                 self.load_failed(io, active, error.message);
                 return;
             }
         };
+        let needs_tail = !self.disposed
+            && generation == self.generation
+            && self.apply_page(direction, &mut page, force_replace) == PageOutcome::NeedsTail;
         match active.op.clone() {
             LoadOp::CatchUp {
                 generation: owner, ..
@@ -1340,7 +1399,7 @@ impl ChatSession {
                     return;
                 }
                 let has_newer = is_true(get(&page, "hasNewer"));
-                if has_newer && !get(&page, "endCursor").is_object() {
+                if has_newer && !needs_tail && !get(&page, "endCursor").is_object() {
                     let message = format!(
                         "Timeline page for {} hasNewer without an end cursor",
                         self.key.agent_id
@@ -1348,16 +1407,8 @@ impl ChatSession {
                     self.load_failed(io, active, message);
                     return;
                 }
-                // An `after` cursor beyond a restored checkpoint returns an
-                // empty page, not a stale-epoch reset. Re-establish its tail.
-                let rewound = direction == "after"
-                    && self.end_cursor.as_ref().is_some_and(|end| {
-                        page["window"]["maxSeq"]
-                            .as_i64()
-                            .is_some_and(|max| max < end.seq)
-                    });
-                if has_newer || rewound {
-                    if active.fallback_to_latest_tail || rewound {
+                if has_newer || needs_tail {
+                    if active.fallback_to_latest_tail || needs_tail {
                         active.forced_tail = true;
                         active.request = Some(self.fetch(io, "tail", true));
                     } else {
@@ -1400,16 +1451,21 @@ impl ChatSession {
             LoadOp::CatchUp { generation, gap } => {
                 if !self.disposed && generation == self.catch_up_generation {
                     self.gap_pending |= gap;
-                    let delay = next_retry_delay(self.catch_up_delay);
-                    self.catch_up_delay = Some(delay);
-                    self.catch_up = Some(CatchUp::Error);
                     io.stop_timer(self.catch_up_retry);
-                    self.catch_up_retry = if self.visibility.suspended {
-                        Timer::empty()
-                    } else {
-                        io.start_timeout(&self.key, delay)
-                    };
+                    self.catch_up_retry = Timer::empty();
                     log_sync_failure(&self.key, &message);
+                    if omp_history_unavailable(&message) {
+                        self.catch_up = Some(CatchUp::Unavailable);
+                        self.catch_up_delay = None;
+                        self.live_observed = false;
+                    } else {
+                        self.catch_up = Some(CatchUp::Error);
+                        let delay = next_retry_delay(self.catch_up_delay);
+                        self.catch_up_delay = Some(delay);
+                        if !self.visibility.suspended {
+                            self.catch_up_retry = io.start_timeout(&self.key, delay);
+                        }
+                    }
                     self.set_error(message);
                 }
             }
@@ -1483,7 +1539,12 @@ impl ChatSession {
     // ── authoritative pages ─────────────────────────────────────────────
 
     /// session-stream-reducers.ts processTimelineResponse.
-    fn apply_page(&mut self, direction: &str, result: &mut Value, force_replace: bool) {
+    fn apply_page(
+        &mut self,
+        direction: &str,
+        result: &mut Value,
+        force_replace: bool,
+    ) -> PageOutcome {
         let next_epoch = str_of(get(result, "epoch")).to_owned();
         let row_key = if self.is_subagent() {
             "rows"
@@ -1549,26 +1610,31 @@ impl ChatSession {
                 Some(_) => Mode::Replace,
             }
         } else if direction == "after" {
-            // acceptIncrementalTimelineUnits.
-            match (page_start, page_end, local_end) {
-                (None, _, _) | (_, None, _) => Mode::Discard,
-                (_, _, None) => {
-                    if self.synced {
-                        Mode::Append
-                    } else {
-                        Mode::Replace
-                    }
+            // A restored checkpoint may be behind our cursor. A discontinuous
+            // or stalled page also cannot be repaired by repeating that cursor.
+            // Keep the displayed range until one bounded tail replaces it.
+            if let Some(local) = local_end {
+                let max = result["window"]["maxSeq"].as_i64();
+                let advanced = page_end.is_some_and(|end| end > local) && page_start.is_some();
+                let more = result["hasNewer"] == true || max.is_some_and(|end| end > local);
+                if self.epoch.as_deref() != Some(next_epoch.as_str())
+                    || max.is_some_and(|end| end < local)
+                    || page_start.is_some_and(|start| start > local.saturating_add(1))
+                    || (more && !advanced)
+                {
+                    return PageOutcome::NeedsTail;
                 }
-                (Some(start), Some(end), Some(local)) => {
-                    if self.epoch.as_deref() != Some(next_epoch.as_str()) || end <= local {
-                        Mode::Discard
-                    } else if start > local + 1 {
-                        self.gap_pending = true;
-                        Mode::Discard
-                    } else {
-                        Mode::Append
-                    }
+                if advanced {
+                    Mode::Append
+                } else {
+                    Mode::Discard
                 }
+            } else if page_start.is_none() || page_end.is_none() {
+                Mode::Discard
+            } else if self.synced {
+                Mode::Append
+            } else {
+                Mode::Replace
             }
         } else {
             // acceptOlderTimelineUnits: only a page adjacent to the history start.
@@ -1653,12 +1719,16 @@ impl ChatSession {
             self.child_refresh = get(result, "nativeRefresh").clone();
         }
         self.notify();
+        PageOutcome::Accepted
     }
 
     /// Live delivery and buffered replay share one recovery decision. A gap
     /// also satisfies a parked resume or saved-to-live refresh, never vice versa.
     fn recover_if_needed(&mut self, io: &mut Io) {
-        if !self.can_catch_up() || self.catch_up == Some(CatchUp::Error) {
+        if !self.can_catch_up()
+            || self.catch_up == Some(CatchUp::Error)
+            || self.needs_manual_retry()
+        {
             return;
         }
         if self.history_saved && self.live_observed && !self.live_refresh_done {
@@ -1961,6 +2031,10 @@ impl ChatSession {
                 seq,
             });
         } else if ty == "turn_started" {
+            // A buffered start can predate the page's terminal snapshot.
+            if event["turnId"].is_string() && self.agent["lastTurnId"] == event["turnId"] {
+                return;
+            }
             let turn_id = get(event, "turnId").as_str().map(str::to_owned);
             let active = get(&self.agent, "activeTurn").clone();
             let running = self.running(false);
@@ -2382,6 +2456,15 @@ mod replica_tests {
     }
 
     fn page(session: &mut ChatSession, io: &mut Io, expected: &str, body: Value) {
+        fetch_result(session, io, expected, Ok(body));
+    }
+
+    fn fetch_result(
+        session: &mut ChatSession,
+        io: &mut Io,
+        expected: &str,
+        result: Result<Value, CoreError>,
+    ) {
         let id = session.active.as_ref().unwrap().request.clone().unwrap();
         let Pending::Fetch {
             direction,
@@ -2392,7 +2475,7 @@ mod replica_tests {
             panic!("expected timeline fetch");
         };
         assert_eq!(direction, expected);
-        session.on_fetch(io, &id, direction, force_replace, generation, Ok(body));
+        session.on_fetch(io, &id, direction, force_replace, generation, result);
     }
 
     fn row(seq: i64, text: &str) -> Value {
@@ -2405,6 +2488,202 @@ mod replica_tests {
 
     fn update(agent: Value) -> Value {
         json!({"type":"agent_update","payload":{"kind":"upsert","agent":agent}})
+    }
+
+    #[test]
+    fn missing_omp_history_keeps_the_replica_until_manual_retry_or_reconnect() {
+        with_io(|io| {
+            let mut session = open(io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","agent":{"id":"parent","status":"idle"},"entries":[
+                    {"seqStart":1,"item":{"type":"user_message","clientMessageId":"m","text":"keep"}}
+                ]}),
+            );
+            let fail = |session: &mut ChatSession, io: &mut Io, message: &str| {
+                let error = paseo_gui_core::response_error(
+                    &json!({"error":message}),
+                    "fetch_agent_timeline_request",
+                )
+                .unwrap();
+                fetch_result(session, io, "after", Err(error));
+                assert_eq!(session.sync_status(), SyncStatus::Error);
+                assert_eq!(session.timeline[0]["item"]["text"], "keep");
+                assert!(!session.execution_authorized(false));
+                assert!(io.timer_sessions.is_empty());
+                assert!(io.requests.is_empty());
+            };
+            session.resume_foreground(io);
+            session.resume_foreground(io);
+            fail(
+                &mut session,
+                io,
+                "OMP_HISTORY_UNAVAILABLE: session file missing",
+            );
+            session.recover_delivery_gap(io);
+            session.resume_foreground(io);
+            session.set_visible(io, false);
+            assert!(session.visibility.expire());
+            session.suspend_membership(io);
+            session.set_visible(io, true);
+            acknowledge(&mut session, io);
+            assert!(io.requests.is_empty());
+            assert_eq!(session.sync_status(), SyncStatus::Error);
+
+            session.retry_sync(io);
+            session.retry_sync(io);
+            assert_eq!(session.sync_status(), SyncStatus::Retrying);
+            fail(
+                &mut session,
+                io,
+                "JSONL process exited: Ok(1)\nError: Session abc not found",
+            );
+            assert!(session.history_unavailable());
+            session.connection_changed(io, false);
+            session.connection_changed(io, true);
+            let restored = json!({"type":"subscription.restored",
+                "payload":{"observationId":session.observation}});
+            session.on_subscription_event(io, &restored);
+            session.on_subscription_event(io, &restored);
+            session.on_event(io, &row(2, "answer"));
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","agent":{"id":"parent","status":"idle"},"entries":[
+                    {"seqStart":2,"item":{"type":"assistant_message","text":"answer"}}
+                ]}),
+            );
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert!(session.execution_authorized(false));
+            assert_eq!(session.timeline.len(), 2);
+            assert_eq!(session.timeline[0]["item"]["clientMessageId"], "m");
+            assert_eq!(session.timeline[1]["item"]["text"], "answer");
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn saved_history_does_not_restart_a_missing_provider_on_wake() {
+        with_io(|io| {
+            let mut session = open(io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","historySource":"saved","entries":[
+                    {"seqStart":1,"item":{"type":"user_message","text":"saved"}}
+                ],"agent":{"id":"parent","preparation":{"status":"failed",
+                    "error":"OMP_HISTORY_UNAVAILABLE: missing native file"}}}),
+            );
+            session.resume_foreground(io);
+            session.recover_delivery_gap(io);
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert_eq!(session.execution(), ExecutionStatus::Failed);
+            assert_eq!(session.timeline[0]["item"]["text"], "saved");
+            assert!(io.requests.is_empty());
+
+            // Retry is already visible while the observation is reattaching.
+            session.set_visible(io, false);
+            assert!(session.visibility.expire());
+            session.suspend_membership(io);
+            session.set_visible(io, true);
+            session.retry_preparation(io);
+            assert!(session.preparation_retrying());
+            acknowledge(&mut session, io);
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","historySource":"live","entries":[],
+                    "agent":{"id":"parent","status":"idle"}}),
+            );
+            assert!(!session.preparation_retrying());
+            assert!(session.execution_authorized(false));
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn transient_provider_failure_backs_off_until_history_recovers() {
+        with_io(|io| {
+            let mut session = open(io);
+            for delay in [1.0, 2.0, 4.0] {
+                fetch_result(
+                    &mut session,
+                    io,
+                    "tail",
+                    Err(CoreError {
+                        code: "DAEMON_RPC_ERROR".into(),
+                        message: "JSONL process exited: Ok(1)\nModel not found".into(),
+                        outcome_unknown: false,
+                    }),
+                );
+                session.recover_delivery_gap(io);
+                assert_eq!(session.catch_up_delay, Some(delay));
+                assert!(io.requests.is_empty());
+                let timer_id = session.catch_up_retry.0;
+                assert_eq!(
+                    io.timer_sessions.remove(&timer_id),
+                    Some(session.key.clone())
+                );
+                let event = makepad_widgets::Event::Timer(makepad_widgets::event::TimerEvent {
+                    timer_id,
+                    time: None,
+                });
+                assert!(session.on_timer(io, &event));
+            }
+            page(&mut session, io, "tail", json!({"epoch":"e","entries":[]}));
+            assert_eq!(session.sync_status(), SyncStatus::Ready);
+            assert!(io.requests.is_empty());
+            assert!(io.timer_sessions.is_empty());
+        });
+    }
+
+    #[test]
+    fn stalled_or_discontinuous_gap_pages_rebase_once_without_reviving_a_finished_turn() {
+        with_io(|io| {
+            for next in [1, 3] {
+                let mut session = open(io);
+                page(
+                    &mut session,
+                    io,
+                    "tail",
+                    json!({"epoch":"e","entries":[
+                        {"seqStart":1,"item":{"type":"user_message","text":"question"}}
+                    ]}),
+                );
+                session.recover_delivery_gap(io);
+                page(
+                    &mut session,
+                    io,
+                    "after",
+                    json!({"epoch":"e","hasNewer":true,"endCursor":{"epoch":"e","seq":next},
+                        "entries":[{"seqStart":next,"item":{"type":"assistant_message","text":"partial"}}]}),
+                );
+                assert_eq!(session.timeline[0]["item"]["text"], "question");
+                session.on_event(
+                    io,
+                    &json!({"type":"agent_stream","payload":{
+                        "agentId":"parent","event":{"type":"turn_started","turnId":"run"}
+                    }}),
+                );
+                page(
+                    &mut session,
+                    io,
+                    "tail",
+                    json!({"epoch":"e","agent":{"id":"parent","status":"idle","lastTurnId":"run"},
+                        "entries":[{"seqStart":1,"item":{"type":"user_message","text":"question"}},
+                            {"seqStart":2,"item":{"type":"assistant_message","text":"complete"}}]}),
+                );
+                assert_eq!(session.timeline[1]["item"]["text"], "complete");
+                assert_eq!(session.sync_status(), SyncStatus::Ready);
+                assert!(!session.running(false));
+                assert!(io.requests.is_empty());
+            }
+        });
     }
 
     #[test]

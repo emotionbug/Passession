@@ -6,16 +6,45 @@ use super::*;
 pub(in crate::agent) struct ManagedWork {
     revision: u64,
     independent: bool,
-    delegation: Option<String>,
+    delegation: Option<DelegatedTurn>,
+}
+
+struct DelegatedTurn {
+    id: String,
+    turn: String,
 }
 
 impl ManagedWork {
-    pub(super) fn accepted(&mut self, input: &Value, operator: bool) {
-        if operator || input["initialPrompt"] == true || input["delegationId"].is_string() {
+    pub(super) fn started(&mut self, input: &Value, operator: bool, turn: &str) {
+        self.revision += 1;
+        self.independent =
+            input["initialPrompt"] != true && (operator || !input["delegationId"].is_string());
+        self.delegation = text(input, "delegationId")
+            .filter(|_| !self.independent)
+            .map(|id| DelegatedTurn {
+                id: id.to_owned(),
+                turn: turn.to_owned(),
+            });
+    }
+
+    pub(super) fn steered(&mut self, input: &Value, operator: bool, turn: Option<&str>) {
+        if operator {
             self.revision += 1;
-            self.independent = operator && input["initialPrompt"] != true;
-            self.delegation = text(input, "delegationId").map(str::to_owned);
+            self.independent = true;
+            self.delegation = None;
+        } else if !self.independent
+            && input["delegationId"].is_string()
+            && let Some(turn) = turn
+        {
+            // A message from the parent cannot reclaim an operator's turn.
+            self.started(input, false, turn);
         }
+    }
+
+    fn delegated(&self, snapshot: &Value, id: &str) -> bool {
+        self.delegation
+            .as_ref()
+            .is_some_and(|work| work.id == id && stop_turn(snapshot) == Some(work.turn.as_str()))
     }
 }
 
@@ -35,17 +64,15 @@ impl CapturedRun {
     }
 
     fn current(&self, data: &AgentData) -> bool {
-        self.revision == data.work.revision
-            && text(&data.snapshot, "activeTurnId")
-                .is_none_or(|id| self.turn.as_deref() == Some(id))
+        self.revision == data.work.revision && stop_turn(&data.snapshot) == self.turn.as_deref()
     }
 }
 
-fn stop_turn(snapshot: &Value) -> Option<&str> {
+pub(super) fn stop_turn(snapshot: &Value) -> Option<&str> {
     text(snapshot, "activeTurnId").or_else(|| text(snapshot, "lastTurnId"))
 }
 
-fn parent<'a>(snapshot: &'a Value, local: Option<&str>) -> Option<&'a str> {
+pub(super) fn parent<'a>(snapshot: &'a Value, local: Option<&str>) -> Option<&'a str> {
     if !snapshot["archivedAt"].is_null() {
         return None;
     }
@@ -69,12 +96,6 @@ pub(in crate::agent) struct Descendants {
 }
 
 impl Descendants {
-    pub(super) async fn capture(manager: &AgentManager, root: &str) -> Result<Self> {
-        let mut tree = Self::snapshot(manager, root).await?;
-        tree.withdraw(manager, root).await;
-        Ok(tree)
-    }
-
     pub(super) async fn snapshot(manager: &AgentManager, root: &str) -> Result<Self> {
         let identity = manager.app()?.transport.identity();
         let local_server = text(&identity, "serverId").map(str::to_owned);
@@ -86,6 +107,11 @@ impl Descendants {
             let id = required(&data.snapshot, "id")?;
             if seen.insert(id.to_owned())
                 && !data.work.independent
+                && data
+                    .work
+                    .delegation
+                    .as_ref()
+                    .is_none_or(|work| stop_turn(&data.snapshot) == Some(work.turn.as_str()))
                 && let Some(owner) = parent(&data.snapshot, local_server.as_deref())
             {
                 children
@@ -122,24 +148,28 @@ impl Descendants {
     }
 
     pub(super) async fn withdraw(&mut self, manager: &AgentManager, owner: &str) {
-        let ids = self
+        let mut ids = self
             .children
             .get(owner)
             .map(|group| group.keys().cloned().collect())
             .unwrap_or_default();
-        let (delegation, remote, persisted) = manager.notifications.withdraw(owner, &ids).await;
+        let (delegation, remote, persisted) = manager.notifications.withdraw(owner, &mut ids).await;
         if let Err(error) = persisted {
             self.withdrawal_error.get_or_insert(error);
         }
-        for child in &ids {
-            manager
-                .message_delivery
-                .withdraw(owner, child, None, None)
-                .await;
-            manager
-                .message_delivery
-                .withdraw(child, owner, None, None)
-                .await;
+        if !ids.is_empty() {
+            let group = self.children.entry(owner.to_owned()).or_default();
+            for child in ids {
+                manager
+                    .message_delivery
+                    .withdraw(owner, &child, None, None)
+                    .await;
+                manager
+                    .message_delivery
+                    .withdraw(&child, owner, None, delegation.as_deref())
+                    .await;
+                group.entry(child).or_insert(None);
+            }
         }
         for target in remote {
             manager
@@ -161,32 +191,30 @@ impl Descendants {
     ) -> Result<()> {
         let lane = manager.lane(child).await;
         let _lane = lane.lock().await;
-        let Some(run) = run else {
-            let resident = manager.agents.read().await.contains_key(child);
-            if !resident
-                && let Some(snapshot) = manager.storage()?.get(child).await?
+        let cell = manager.agents.read().await.get(child).cloned();
+        let Some(cell) = cell else {
+            if run.is_none()
+                && let Some(storage) = manager.storage.get()
+                && let Some(snapshot) = storage.get(child).await?
                 && parent(&snapshot, self.local_server.as_deref()) == Some(owner)
             {
                 self.withdraw(manager, child).await;
             }
             return Ok(());
         };
-        let _mutation = run.cell.mutation.lock().await;
-        if !manager
-            .agents
-            .read()
-            .await
-            .get(child)
-            .is_some_and(|cell| Arc::ptr_eq(cell, &run.cell))
-        {
-            return Ok(());
+        let _mutation = cell.mutation.lock().await;
+        if !cell.owner_ended.is_cancelled() {
+            manager.drain_events(&cell).await?;
         }
         let live = {
-            let data = run.cell.data.lock().await;
-            // A prompt already starting when Stop was captured may have
-            // obtained its provider turn id while we waited on the child.
-            let admitted = delegation.is_some() && data.work.delegation.as_deref() == delegation;
-            if (!run.current(&data) && !admitted)
+            let data = cell.data.lock().await;
+            let captured = run
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&cell, &run.cell) && run.current(&data));
+            // A late start has no captured run. Only the retired delegation
+            // and the exact turn it started can authorize cancellation.
+            let admitted = delegation.is_some_and(|id| data.work.delegated(&data.snapshot, id));
+            if (!captured && !admitted)
                 || data.work.independent
                 || parent(&data.snapshot, self.local_server.as_deref()) != Some(owner)
             {
@@ -194,18 +222,25 @@ impl Descendants {
             }
             data.session.is_some() && !data.owner_ended
         };
+        let result = if live {
+            manager.interrupt_work(child, &cell, true).await.map(|_| ())
+        } else {
+            Ok(())
+        };
         self.withdraw(manager, child).await;
-        if live {
-            manager.interrupt_work(child, &run.cell, true).await?;
-        }
-        Ok(())
+        result
     }
 
     pub(super) async fn stop(mut self, manager: &AgentManager) -> Result<()> {
         let mut failure = None;
+        let mut visited = HashSet::new();
         while let Some((owner, delegation)) = self.pending.pop_front() {
+            visited.insert(owner.clone());
             if let Some(group) = self.children.remove(&owner) {
                 for (child, run) in group {
+                    if visited.contains(&child) {
+                        continue;
+                    }
                     if let Err(error) = self
                         .stop_child(manager, &owner, &child, delegation.as_deref(), run)
                         .await
@@ -283,7 +318,11 @@ impl AgentManager {
         } else {
             None
         };
-        let cell = { self.agents.read().await.get(id).cloned() };
+        let cell = if expected.is_none() {
+            self.agents.read().await.get(id).cloned()
+        } else {
+            None
+        };
         let run = if let Some(cell) = cell {
             let data = cell.data.lock().await;
             Some(CapturedRun::new(&cell, &data))
@@ -299,6 +338,7 @@ impl AgentManager {
             let lane = lane.lock().await;
             let current = manager.agents.read().await.get(&id).cloned();
             let mutation = match (&current, &run) {
+                (Some(cell), _) if expected.is_some() => Some(cell.mutation.lock().await),
                 (Some(cell), Some(run)) if Arc::ptr_eq(cell, &run.cell) => {
                     Some(cell.mutation.lock().await)
                 }
@@ -311,17 +351,29 @@ impl AgentManager {
             let observed = expected_turn.as_ref().map(Value::as_str);
             let mut sent = None;
             if let Some(message) = message
-                && let Some(run) = &run
-                && observed != Some(run.turn.as_deref())
+                && run
+                    .as_ref()
+                    .is_none_or(|run| observed != Some(run.turn.as_deref()))
             {
                 let mut receipt = manager.receipts()?.get(&id, &message).await?;
                 if receipt["correlation"]["delivery"] == "start" {
                     sent = Some(receipt["correlation"]["turnId"].take());
                 }
             }
-            let live = if let Some(run) = &run {
-                let data = run.cell.data.lock().await;
-                if expected.is_none() && !run.current(&data) {
+            let matches_turn = |snapshot: &Value| {
+                let turn = stop_turn(snapshot);
+                observed == Some(turn)
+                    || sent
+                        .as_ref()
+                        .is_some_and(|id| id.is_string() && id.as_str() == turn)
+            };
+            let mut children = Descendants::snapshot(&manager, &id).await?;
+            let live = if let Some(cell) = &current {
+                if !cell.owner_ended.is_cancelled() {
+                    manager.drain_events(cell).await?;
+                }
+                let data = cell.data.lock().await;
+                if run.as_ref().is_some_and(|run| !run.current(&data)) {
                     if scoped {
                         bail!("Agent work changed. Nothing was stopped.");
                     }
@@ -329,19 +381,19 @@ impl AgentManager {
                 }
                 // Compare under the replacement lock before withdrawing any
                 // notification or touching the descendants of a newer turn.
-                let turn = stop_turn(&data.snapshot);
-                if scoped
-                    && observed != Some(turn)
-                    && !sent
-                        .as_ref()
-                        .is_some_and(|id| id.is_string() && id.as_str() == turn)
-                {
+                if scoped && !matches_turn(&data.snapshot) {
                     bail!("The active turn changed. Nothing was stopped.");
                 }
                 data.session.is_some() && !data.owner_ended
             } else {
-                if scoped && observed != Some(None) {
-                    bail!("Agent session changed. Nothing was stopped.");
+                if scoped {
+                    let snapshot = manager
+                        .agent_snapshot(&id)
+                        .await?
+                        .context("Agent not found")?;
+                    if !matches_turn(&snapshot) {
+                        bail!("Agent session changed. Nothing was stopped.");
+                    }
                 }
                 false
             };
@@ -366,16 +418,18 @@ impl AgentManager {
                     return Ok(json!({"status":"not_running"}));
                 };
                 let data = cell.data.lock().await;
-                if data.work.independent || data.work.delegation.as_deref() != Some(delegation) {
+                if data.work.independent || !data.work.delegated(&data.snapshot, delegation) {
                     return Ok(json!({"status":"superseded"}));
                 }
             }
-            let children = Descendants::capture(&manager, &id).await?;
             let result = if let Some(cell) = current.as_ref().filter(|_| live) {
                 manager.interrupt_work(&id, cell, true).await
             } else {
                 Ok(json!({"status":"not_running"}))
             };
+            // Close the delegation after the provider stops launching work,
+            // before releasing the recipient lock or admitting the next turn.
+            children.withdraw(&manager, &id).await;
             drop(mutation);
             drop(lane);
             let stopped = children.stop(&manager).await;

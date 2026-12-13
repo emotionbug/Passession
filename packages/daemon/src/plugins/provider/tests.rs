@@ -95,6 +95,36 @@ fn slash_commands_only_dispatch_when_advertised_and_string_prompts() {
 }
 
 #[test]
+fn plugin_steer_never_requests_replacement_after_dispatch() {
+    use super::session::steer_result;
+    use crate::providers::api::PromptDeliveryError;
+
+    let accepted = steer_result(&json!({"type":"steer","turnId":"old"}), "old").unwrap();
+    assert_eq!(accepted["status"], "accepted");
+    for reply in [
+        json!({"type":"turn","turnId":"new"}),
+        json!({"type":"steer","turnId":"new"}),
+        json!({"type":"completed"}),
+    ] {
+        let error = steer_result(&reply, "old").unwrap_err();
+        assert!(!error.is::<PromptDeliveryError>());
+        assert!(!error.is::<super::StaleProviderSessionError>());
+    }
+    let refusal = json!({"type":"failed","error":{"message":"Policy refused","code":"POLICY"}});
+    let error = steer_result(&refusal, "old").unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<PromptDeliveryError>()
+            .unwrap()
+            .rejected
+    );
+    let provider = error
+        .downcast_ref::<super::ProviderOperationError>()
+        .unwrap();
+    assert_eq!(provider.code.as_deref(), Some("POLICY"));
+}
+
+#[test]
 fn prompt_requirements_distinguish_steering_images_and_null_output_schema() {
     let input = json!({"type":"session.prompt","prompt":{"delivery":"steer","input":{"type":"message","content":[{"type":"image","data":"fixture","mimeType":"image/png"}]},"outputSchema":null}});
     let mut capabilities: Vec<String> = Vec::new();

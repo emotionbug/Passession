@@ -18,12 +18,15 @@ Sessions run in existing local directories on the selected host. There is no sep
 
 Open **Work inbox** to see requests, errors, and recent updates across hosts. **While you were away** uses saved events, not a model. Mark only the displayed updates as seen, or open a project briefing to prepare an editable AI summary request. Use **Ctrl+K** (**Cmd+K** on macOS) to search for sessions, models, files, commands, and settings.
 
-Open **Session tools** for a project session on an updated host:
+Open a project session on an updated host. Use the session menu to jump directly to **Project dashboard** or **Mission board**, or search for a tool with **Ctrl+K** / **Cmd+K**. Switch between the dashboard and board with their shortcuts; Back returns to your previous view. **Session tools** groups the rest:
 
 - **Project dashboard** shows the selected checkout, CI, work needing attention, and reported usage. **Session tree** links forks, handoffs, and workers. **Context and time breakdown** distinguishes measured usage from estimates.
-- **Models, tools and memory** includes OMP execution profiles, skills, team routing, and approved notes. OMP 19.5 or newer is recommended. Tool restrictions are not an OS sandbox; use a separate environment for untrusted code.
-- **Tasks and automation** includes dependency boards, comparisons, independent reviews, bounded goals, and templates. GitHub events can create tasks to review. External alerts are opt-in and require host-side destination configuration.
+- **Models, tools and memory** includes execution profiles for OMP 19.5+, skills, team routing, and approved notes. Choose a project profile for new sessions, or explicitly select a model and effort to override its defaults. Check the active account's quota before applying a team recommendation. Approve reusable notes only at the intended scope: session, project or host.
+- **Mission board** runs independent tasks in parallel up to the selected limit. For OMP, list exact project-relative file paths, one per line, or leave the list blank for read-only work. Codex and Claude treat paths as guidance. Tool restrictions are not an OS sandbox. Review a completed task before starting its dependents. After an interruption, check the linked worker before retrying; existing changes are not rolled back.
+- **Tasks and automation** also offers comparisons, cross-review, goals and templates. A USD limit checks reported costs **between** sessions, including retries. With a limit, comparisons run sequentially and missing cost information stops further launches. This is not a billing cap. GitHub events can create tasks to review. External alerts require opt-in and a host-side destination.
 - **Results, changes and releases** provides file previews and downloads, change attribution, and GitHub Actions. Attribution only covers retained evidence, not every external edit. GitHub operations require an authenticated `gh` on the host. Review the exact commit, push, or publication operation before confirming.
+
+On mobile, use **Share** from another app, choose Passession, then select a destination. Review the unsent draft and any attachments before sending. See [OMP session recovery](docs/custom-providers.md) if a host cannot reopen a saved conversation.
 
 ## Native application scope
 

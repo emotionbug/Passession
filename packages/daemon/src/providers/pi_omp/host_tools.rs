@@ -52,7 +52,15 @@ impl Router {
     ) -> Result<Arc<Self>> {
         let policy = Policy::get(context)?;
         let load = policy.as_ref().map_or(Tools::History, |p| p.profile.tools);
-        let disabled = load == Tools::Disabled || policy.as_ref().is_some_and(Policy::restricted);
+        // In OMP 19.5 --no-tools makes any explicit --tools the entire catalog.
+        // Registering RPC host tools afterwards would widen that selection.
+        let disabled = load == Tools::Disabled
+            || policy.as_ref().is_some_and(Policy::restricted)
+            || command
+                .iter()
+                .skip(1)
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg.split('=').next() == Some("--no-tools"));
         let native = context
             .tool_catalog
             .as_array()
@@ -63,38 +71,47 @@ impl Router {
         if !native.is_empty() && context.tool_executor.is_none() {
             bail!("OMP native tool catalog has no executable tool dispatcher");
         }
-        let mut definitions = Vec::new();
+        let mut definitions = Vec::with_capacity(native.len());
+        let load_mode = if load == Tools::Essential {
+            "essential"
+        } else {
+            "discoverable"
+        };
         for tool in native {
             let name = tool["name"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Native tool definition requires a name"))?;
-            let mut definition = json!({"name":name,"description":tool["description"].as_str().unwrap_or(""),"loadMode":"essential","parameters":tool.get("inputSchema").or_else(||tool.get("parameters")).cloned().unwrap_or_else(||json!({"type":"object","properties":{}}))});
+            let mut definition = json!({
+                "name":name, "description":tool["description"].as_str().unwrap_or(""),
+                "loadMode":load_mode,
+            });
+            definition["parameters"] = tool
+                .get("inputSchema")
+                .or_else(|| tool.get("parameters"))
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
             if let Some(title) = tool["title"].as_str() {
                 definition["label"] = json!(title);
             }
             definitions.push(definition);
         }
         let cancel = context.cancel.child_token();
-        let mut servers = if disabled {
-            json!({})
+        let allowed = policy.as_ref().and_then(|p| p.profile.mcp.as_deref());
+        let servers = if disabled || matches!(allowed, Some([])) {
+            Value::Null
         } else {
             crate::mcp::strip_internal_servers(context.mcp_servers.clone())
         };
-        if let Some(names) = policy.as_ref().and_then(|p| p.profile.mcp.as_ref()) {
-            servers
-                .as_object_mut()
-                .unwrap()
-                .retain(|server, _| names.contains(server));
-        }
         let mut connections = futures_util::stream::FuturesUnordered::new();
         for (server, config) in servers.as_object().into_iter().flatten() {
-            let server = server.clone();
-            let config = config.clone();
+            if allowed.is_some_and(|names| !names.contains(server)) {
+                continue;
+            }
             let cancel = cancel.child_token();
             connections.push(async move {
                 let opened = tokio::time::timeout(
                     Duration::from_secs(10),
-                    McpConnection::connect(&server, &config, cwd, env, cancel.clone()),
+                    McpConnection::connect(server, config, cwd, env, cancel.clone()),
                 )
                 .await;
                 let client = match opened {
@@ -138,12 +155,20 @@ impl Router {
                     continue;
                 }
             };
-            for tool in listed {
+            for mut tool in listed {
                 let Some(name) = tool["name"].as_str() else {
                     continue;
                 };
-                let mapped = bridge_name(&server, name);
-                definitions.push(json!({"name":mapped,"label":format!("{server} / {name}"),"description":tool["description"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||format!("{name} from {server}")),"loadMode":"essential","parameters":tool["inputSchema"]}));
+                let mapped = bridge_name(server, name);
+                let mut definition = json!({
+                    "name":mapped,"label":format!("{server} / {name}"),"loadMode":load_mode,
+                });
+                let description = tool["description"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{name} from {server}"));
+                definition["description"] = Value::String(description);
                 tools.insert(
                     mapped,
                     BridgedTool {
@@ -152,6 +177,8 @@ impl Router {
                         name: name.into(),
                     },
                 );
+                definition["parameters"] = tool["inputSchema"].take();
+                definitions.push(definition);
             }
             clients.push(client);
         }
@@ -165,14 +192,7 @@ impl Router {
         }
         // Which tools were used before decides their load mode; with no tool to
         // register, the session history is not read at all.
-        let history = if definitions.is_empty() {
-            None
-        } else if load != Tools::History {
-            if load == Tools::Discoverable {
-                for definition in &mut definitions {
-                    definition["loadMode"] = json!("discoverable");
-                }
-            }
+        let history = if definitions.is_empty() || load != Tools::History {
             None
         } else {
             let mut history_options = session_options.clone();
@@ -189,11 +209,9 @@ impl Router {
                 let identity = catalog
                     .identity(definition["name"].as_str().unwrap())
                     .unwrap();
-                definition["loadMode"] = json!(if observed.contains(identity) {
-                    "essential"
-                } else {
-                    "discoverable"
-                });
+                if observed.contains(identity) {
+                    definition["loadMode"] = json!("essential");
+                }
             }
             Some(history)
         };
@@ -220,14 +238,13 @@ impl Router {
         // Controls are dispatched by the stdout reader, independently of the
         // ordered transcript consumer. A weak reference avoids a runtime cycle.
         router.runtime.set_host_tools(Arc::downgrade(&router));
-        if (!native.is_empty() || servers.as_object().is_some_and(|s| !s.is_empty()))
-            && let Err(error) = router
-                .runtime
-                .request(json!({"type":"set_host_tools","tools":definitions}))
-                .await
-        {
-            router.close().await;
-            return Err(error);
+        if !definitions.is_empty() {
+            let mut request = json!({"type":"set_host_tools"});
+            request["tools"] = Value::Array(definitions);
+            if let Err(error) = router.runtime.request(request).await {
+                router.close().await;
+                return Err(error);
+            }
         }
         Ok(router)
     }
@@ -778,8 +795,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn review_role_does_not_connect_mcp_or_dispatch_even_an_explicit_host_call() -> Result<()>
-    {
+    async fn restricted_launches_never_connect_mcp_or_dispatch_explicit_host_calls() -> Result<()> {
+        for (profile, worker, command) in [
+            (json!({"role":"review","tools":"essential"}), None, vec![]),
+            (
+                json!({"role":"orchestrator","tools":"essential"}),
+                None,
+                vec![],
+            ),
+            (json!({"role":"development"}), Some("explore"), vec![]),
+            (
+                json!({"role":"custom","files":["one.rs"]}),
+                Some("implement"),
+                vec![],
+            ),
+            (
+                json!({"role":"development","tools":"disabled"}),
+                None,
+                vec![],
+            ),
+            (
+                json!({"role":"development","tools":"essential"}),
+                None,
+                vec!["omp".into(), "--no-tools".into(), "--tools=read".into()],
+            ),
+        ] {
+            assert_host_denied(profile, worker, &command).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn assert_host_denied(
+        mut profile: Value,
+        worker: Option<&str>,
+        command: &[String],
+    ) -> Result<()> {
+        profile["name"] = json!("Test");
         let home = tempfile::tempdir()?;
         let cancel = CancellationToken::new();
         let _cleanup = cancel.clone().drop_guard();
@@ -807,8 +859,7 @@ mod tests {
                 ),
                 (
                     crate::agent::profiles::PROFILE_CONTEXT.into(),
-                    json!({"profile":{"name":"Review","role":"review","tools":"essential"}})
-                        .to_string(),
+                    json!({"profile":profile,"worker":worker}).to_string(),
                 ),
             ]),
             mcp_servers: json!({"not-loaded":{"type":"http","url":"not-a-url"}}),
@@ -822,7 +873,7 @@ mod tests {
             &context,
             home.path(),
             &BTreeMap::new(),
-            &[],
+            command,
             &json!({}),
         )
         .await?;

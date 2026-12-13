@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -103,15 +103,42 @@ struct Owner {
     session: String,
 }
 
+fn legacy_session(root: &Path, id: &str) -> PathBuf {
+    let hash = hex::encode(Sha256::digest(id.as_bytes()));
+    root.join(format!("session-{hash}.json"))
+}
+
+// Old files carry only a session ID. Resolve the original project *before*
+// unarchive can reassign that ID, even if memory was never opened in the UI.
+pub(super) async fn bind_legacy_session(manager: &AgentManager, agent: &Value) -> Result<()> {
+    let app = manager.app()?;
+    let old = legacy_session(&app.home.join(DIRECTORY), required(agent, "id")?);
+    let _writer = WRITES.lock().await;
+    match tokio::fs::symlink_metadata(&old).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) => ensure!(meta.is_file(), "Invalid session memory file"),
+    }
+    let workspace = app
+        .projects
+        .workspace(required(agent, "workspaceId")?)
+        .await?
+        .context("Original session memory project is unavailable")?;
+    let owner = Owner::new(&app.home, agent, &workspace)?;
+    owner.bind_session(&old).await
+}
+
 impl Owner {
     fn new(home: &Path, agent: &Value, workspace: &Value) -> Result<Self> {
         let session = required(agent, "id")?;
         let project = required(workspace, "projectId")?;
+        let workspace_id = required(workspace, "workspaceId")?;
         ensure!(
             !session.is_empty()
                 && session.len() <= 256
                 && !project.is_empty()
-                && agent["workspaceId"] == workspace["workspaceId"],
+                && !workspace_id.is_empty()
+                && agent["workspaceId"] == workspace_id,
             "Session location changed"
         );
         Ok(Self {
@@ -127,15 +154,36 @@ impl Owner {
         self.root.join(match scope {
             Scope::Host => "host.json".to_owned(),
             Scope::Project => format!("project-{}.json", key(&self.project)),
-            Scope::Session => format!("session-{}.json", key(&self.session)),
+            Scope::Session => format!("session-{}-{}.json", key(&self.project), key(&self.session)),
         })
     }
 
+    async fn bind_session(&self, old: &Path) -> Result<()> {
+        ensure!(
+            tokio::fs::symlink_metadata(&self.root).await?.is_dir(),
+            "Invalid memory directory"
+        );
+        let path = self.path(Scope::Session);
+        ensure!(
+            !tokio::fs::try_exists(&path).await?,
+            "Conflicting session memory files"
+        );
+        tokio::fs::rename(old, path).await?;
+        storage::sync_directory(&self.root).await
+    }
+
     fn read(&self, scope: Scope) -> Result<Vec<Entry>> {
-        let path = self.path(scope);
+        let mut path = self.path(scope);
         let meta = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound && scope == Scope::Session => {
+                path = legacy_session(&self.root, &self.session);
+                fs::symlink_metadata(&path)
+            }
+            result => result,
+        };
+        let meta = match meta {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
         ensure!(
@@ -171,7 +219,7 @@ impl Owner {
     fn visible(&self) -> Result<Vec<Entry>> {
         match fs::symlink_metadata(&self.root) {
             Ok(meta) => ensure!(meta.is_dir(), "Invalid memory directory"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         }
         let mut entries = self.read(Scope::Session)?;
@@ -207,6 +255,12 @@ impl Owner {
                 .collect::<Vec<_>>();
             let bytes = serde_json::to_vec(&records)?;
             ensure!(bytes.len() <= MAX_FILE, "Memory file too large");
+            if scope == Scope::Session {
+                let old = legacy_session(&owner.root, &owner.session);
+                if tokio::fs::try_exists(&old).await? {
+                    owner.bind_session(&old).await?;
+                }
+            }
             storage::atomic_bytes(&owner.path(scope), &bytes).await?;
         }
         entries.sort_unstable_by(|a, b| b.updated.cmp(&a.updated));
@@ -292,18 +346,30 @@ fn change(entries: &mut Vec<Entry>, session: &str, request: Request) -> Result<(
     Ok(())
 }
 
+// Pad both ends so phrase matches never mistake "Rustfmt" for "Rust".
 fn normalized(value: &str) -> String {
-    value
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut result = String::with_capacity(value.len() + 2);
+    let mut space = true;
+    for c in value.chars() {
+        if !c.is_alphanumeric() {
+            space = true;
+            continue;
+        }
+        if space {
+            result.push(' ');
+            space = false;
+        }
+        result.extend(c.to_lowercase());
+    }
+    if !result.is_empty() {
+        result.push(' ');
+    }
+    result
 }
 
 // Reject the whole draft or message. Redacting one line of a pasted key, URL,
 // credential assignment or environment dump could expose the rest as a suggestion.
-fn sensitive(value: &str) -> bool {
+pub(super) fn sensitive(value: &str) -> bool {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"(?i)://|@|-----BEGIN|\b(?:bearer|basic)\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{6,}|",
@@ -329,7 +395,9 @@ fn sensitive(value: &str) -> bool {
 
 fn validate(note: &str, reason: &str) -> Result<()> {
     ensure!(
-        note.len() <= MAX_NOTE && reason.len() <= MAX_REASON && !normalized(note).is_empty(),
+        note.len() <= MAX_NOTE
+            && reason.len() <= MAX_REASON
+            && note.contains(char::is_alphanumeric),
         "Use a short note (1024 bytes) and reason (512 bytes)"
     );
     ensure!(
@@ -358,12 +426,16 @@ fn suggestions(page: &Value) -> Vec<Value> {
         let Some(message) = text(item, "text") else {
             continue;
         };
-        if message.len() > 4096 || sensitive(message) || message.contains("```") {
+        if message.len() > 4096
+            || prompt::command(message)
+            || message.contains("```")
+            || sensitive(message)
+        {
             continue;
         }
         for line in message.lines().map(str::trim) {
             if !(8..=MAX_NOTE).contains(&line.len())
-                || line.starts_with(['/', '<', '>'])
+                || line.starts_with(['/', '!', '<', '>'])
                 || !DECISION.is_match(line)
                 || !seen.insert(normalized(line))
             {
@@ -387,13 +459,12 @@ pub(super) async fn execute(
     input: &Value,
 ) -> Result<Value> {
     ensure!(direct_owner(context), "Only the host owner can use memory");
-    let request: Request =
-        serde_json::from_value(input.clone()).context("Invalid memory request")?;
+    let request = Request::deserialize(input).context("Invalid memory request")?;
     let app = manager.app()?;
     let owner = Owner::new(&app.home, agent, workspace)?;
     if matches!(request, Request::Suggest) {
         let page = manager
-            .observe_timeline(&owner.session, &json!({"direction":"tail","limit":80}))
+            .observe_timeline(&owner.session, &json!({"direction":"before","limit":80}))
             .await?;
         return Ok(json!({"suggestions":suggestions(&page)}));
     }

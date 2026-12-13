@@ -22,6 +22,7 @@ use crate::{state::AppState, transport::RequestContext};
 mod evidence;
 
 const MAX_RUNS: usize = 4;
+const MAX_SLOT_ATTEMPTS: usize = 2;
 const TURN_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
@@ -58,9 +59,12 @@ struct Model {
     model: String,
 }
 
+fn model_name(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or_default().trim()
+}
+
 fn distinct(a: &str, b: &str) -> bool {
-    let a = a.rsplit('/').next().unwrap_or_default().trim();
-    let b = b.rsplit('/').next().unwrap_or_default().trim();
+    let (a, b) = (model_name(a), model_name(b));
     !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b)
 }
 
@@ -105,6 +109,7 @@ struct Plan {
     limit: usize,
     #[serde(default)]
     automatic: bool,
+    cost_limit_usd: Option<f64>,
     source_turn: Option<String>,
 }
 
@@ -129,6 +134,12 @@ impl Plan {
             self.prompt.len() <= 8192 && !self.prompt.trim().is_empty(),
             "Enter a prompt of 1–8192 bytes"
         );
+        if let Some(limit) = self.cost_limit_usd {
+            ensure!(
+                (0.01..=1_000_000.0).contains(&limit) && (limit * 100.0).round() / 100.0 == limit,
+                "Enter a USD limit between 0.01 and 1,000,000 with up to two decimal places"
+            );
+        }
         let pair = matches!(self.mode, Mode::Compare | Mode::Build);
         ensure!(
             self.models.len() == if pair { 2 } else { 1 },
@@ -138,7 +149,7 @@ impl Plan {
             ensure!(
                 !m.provider.is_empty()
                     && m.provider.len() <= 128
-                    && !m.model.is_empty()
+                    && !model_name(&m.model).is_empty()
                     && m.model.len() <= 512
                     && !m.model.chars().any(char::is_control),
                 "Invalid model"
@@ -185,6 +196,7 @@ struct Attempt {
     slot: usize,
     outcome: Option<evidence::Outcome>,
     failed: bool,
+    cost_usd: Option<f64>,
 }
 
 impl Attempt {
@@ -194,6 +206,8 @@ impl Attempt {
             slot,
             outcome: None,
             failed: false,
+            // A crash after this checkpoint may have left a paid turn in flight.
+            cost_usd: None,
         }
     }
 }
@@ -215,17 +229,64 @@ struct Review {
 }
 
 impl Run {
+    fn estimated_cost(&self) -> Option<f64> {
+        self.attempts.iter().map(|a| a.cost_usd).sum()
+    }
+
+    fn budget_blocked(&self) -> bool {
+        self.plan.cost_limit_usd.is_some_and(|limit| {
+            // Compare at micro-dollar precision so e.g. 0.70 + 0.10 reaches 0.80.
+            self.estimated_cost()
+                .is_none_or(|cost| (cost * 1e6).round() >= (limit * 1e6).round())
+        })
+    }
+
+    fn completed(&self, slot: usize) -> Option<(&str, &evidence::Outcome)> {
+        self.attempts
+            .iter()
+            .filter(|a| a.slot == slot)
+            .find_map(|a| Some((a.agent_id.as_str(), a.outcome.as_ref()?)))
+    }
+
+    fn can_attempt(&self, slot: usize) -> bool {
+        if self.budget_blocked() {
+            return false;
+        }
+        if self.plan.mode == Mode::Goal {
+            let last = self.attempts.last().and_then(|a| a.outcome.as_ref());
+            return self.attempts.len() < self.plan.limit
+                && !last.is_some_and(|o| o.checks.iter().all(|passed| *passed));
+        }
+        self.completed(slot).is_none()
+            && self.attempts.iter().filter(|a| a.slot == slot).count() < MAX_SLOT_ATTEMPTS
+    }
+
+    fn reserve(&mut self, slot: usize, stop: &CancellationToken) -> Result<()> {
+        ensure!(!stop.is_cancelled(), "Run canceled");
+        ensure!(self.can_attempt(slot), "Decision limit reached");
+        self.attempts.push(Attempt::new(slot));
+        Ok(())
+    }
+
     fn can_retry(&self) -> bool {
-        matches!(
+        if !matches!(
             self.phase,
             Phase::Canceled | Phase::Failed | Phase::Interrupted
-        ) && (self.plan.mode != Mode::Goal || self.attempts.len() < self.plan.limit)
+        ) {
+            return false;
+        }
+        if self.plan.mode == Mode::Goal {
+            return self.can_attempt(0);
+        }
+        (0..self.plan.models.len())
+            .find(|&slot| self.completed(slot).is_none())
+            .is_some_and(|slot| self.can_attempt(slot))
     }
 
     fn next(&mut self, action: &str) -> Result<()> {
         ensure!(
             match action {
-                "continue" => self.phase == Phase::Paused && self.attempts.len() < self.plan.limit,
+                "continue" => self.phase == Phase::Paused && self.can_attempt(0),
                 "retry" => self.can_retry(),
                 _ => false,
             },
@@ -234,18 +295,8 @@ impl Run {
         // A late Stop from an earlier approval must not stop the newly approved turn.
         self.id = Uuid::new_v4().to_string();
         self.phase = Phase::Running;
-        if self.plan.mode != Mode::Goal {
-            // Never replay an implementation merely because its review failed.
-            self.attempts.retain(|a| {
-                a.outcome.is_some()
-                    && match self.plan.mode {
-                        Mode::Build => a.slot == 0,
-                        Mode::Compare => true,
-                        _ => false,
-                    }
-            });
-            self.review = None;
-        }
+        // Keep failed attempts: retries share their spend and attempt limits.
+        self.review = None;
         Ok(())
     }
 
@@ -253,6 +304,8 @@ impl Run {
         json!({"id":self.id, "phase":self.phase, "mode":self.plan.mode,
             "models":self.plan.models, "prompt":evidence::excerpt(&self.plan.prompt),
             "criteria":self.plan.criteria, "limit":self.plan.limit, "automatic":self.plan.automatic,
+            "costLimitUsd":self.plan.cost_limit_usd, "estimatedCostUsd":self.estimated_cost(),
+            "budgetBlocked":self.budget_blocked(),
             "attempts":self.attempts, "review":self.review, "canRetry":self.can_retry()})
     }
 }
@@ -277,6 +330,17 @@ fn scope(actor: &Value, agent: &Value, workspace: &Value) -> Result<String> {
         required(agent, "cwd")?
     ]);
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)))
+}
+
+fn check_run_id(input: &Value, previous: Option<&Run>) -> Result<()> {
+    ensure!(
+        input.get("runId").is_some_and(|id| match previous {
+            None => id.is_null(),
+            Some(run) => id == run.id.as_str(),
+        }),
+        "This run changed; refresh before continuing"
+    );
+    Ok(())
 }
 
 pub(super) async fn execute(
@@ -317,6 +381,7 @@ pub(super) async fn execute(
             .map(|p| p.spec.id.clone())
             .collect();
         json!({"run":run.map(Run::view), "stopping":stopping, "providers":providers,
+            "supportsCostLimit":true,
             "sourceTurn":source_turn(agent), "sourceModel":reported(agent)})
     };
     if action == "get" {
@@ -325,13 +390,7 @@ pub(super) async fn execute(
             live.is_some_and(|token| token.is_cancelled()),
         ));
     }
-    ensure!(
-        input.get("runId").is_some_and(|id| match &previous {
-            None => id.is_null(),
-            Some(run) => id == run.id.as_str(),
-        }),
-        "This run changed; refresh before continuing"
-    );
+    check_run_id(input, previous.as_ref())?;
     if action == "cancel" {
         let run = previous.as_mut().context("No run to stop")?;
         if let Some(token) = live {
@@ -375,17 +434,41 @@ pub(super) async fn execute(
         let _lane = _lane;
         let app = job.app.clone();
         let key = job.key.clone();
-        let mut active = app.agents.decisions.active.lock().await;
-        ensure!(active.len() < MAX_RUNS, "Too many active decision runs");
-        job.save(&run).await?;
-        active.insert(key.clone(), job.stop.clone());
-        drop(active);
+        {
+            let mut active = app.agents.decisions.active.lock().await;
+            ensure!(active.len() < MAX_RUNS, "Too many active decision runs");
+            active.insert(key.clone(), job.stop.clone());
+        }
+        if let Err(error) = job.save(&run).await {
+            app.agents.decisions.active.lock().await.remove(&key);
+            return Err(error);
+        }
         tokio::spawn(async move {
-            let worker = tokio::spawn(async move { job.drive(run, &policies).await });
-            if !matches!(worker.await, Ok(Ok(()))) {
+            let worker = tokio::spawn(async move {
+                let mut run = run;
+                let phase = job.work(&mut run, &policies).await;
+                (job, run, phase)
+            });
+            let result = worker.await;
+            // Serialize the terminal checkpoint and removal with Stop. A Stop
+            // acknowledged during the final step must not leave a paused goal.
+            let _lane = app.agents.decisions.lanes.lock(&key).await;
+            let saved = match result {
+                Ok((job, mut run, phase)) => {
+                    run.phase = match phase {
+                        Err(error) if error.is::<StopFailed>() => Phase::StopFailed,
+                        _ if job.stop.is_cancelled() => Phase::Canceled,
+                        Ok(phase) => phase,
+                        Err(_) => Phase::Failed,
+                    };
+                    job.save(&run).await.is_ok()
+                }
+                Err(_) => false,
+            };
+            app.agents.decisions.active.lock().await.remove(&key);
+            if !saved {
                 tracing::error!("Decision worker interrupted before final checkpoint");
             }
-            app.agents.decisions.active.lock().await.remove(&key);
         });
         Ok::<_, anyhow::Error>(result)
     })
@@ -443,20 +526,6 @@ impl Job {
         Ok(agent)
     }
 
-    async fn drive(self, mut run: Run, policies: &[&str]) -> Result<()> {
-        let phase = match self.work(&mut run, policies).await {
-            Ok(phase) => phase,
-            Err(error) if error.is::<StopFailed>() => Phase::StopFailed,
-            Err(_) => Phase::Failed,
-        };
-        run.phase = if self.stop.is_cancelled() && phase != Phase::StopFailed {
-            Phase::Canceled
-        } else {
-            phase
-        };
-        self.save(&run).await
-    }
-
     async fn work(&self, run: &mut Run, policies: &[&str]) -> Result<Phase> {
         match run.plan.mode {
             Mode::Compare => {
@@ -464,30 +533,38 @@ impl Job {
                     "Answer independently. Do not modify files or run commands. Never include credentials.\n\n{}",
                     run.plan.prompt
                 );
-                for slot in 0..2 {
-                    if !run.attempts.iter().any(|a| a.slot == slot) {
-                        run.attempts.push(Attempt::new(slot));
+                if run.plan.cost_limit_usd.is_none() && run.attempts.is_empty() {
+                    run.reserve(0, &self.stop)?;
+                    run.reserve(1, &self.stop)?;
+                    self.save(run).await?;
+                    let (first, second) = run.attempts.split_at_mut(1);
+                    let (a, b) = tokio::join!(
+                        self.dispatch(&run.plan, &mut first[0], policies[0], &prompt),
+                        self.dispatch(&run.plan, &mut second[0], policies[1], &prompt)
+                    );
+                    if [&a, &b]
+                        .iter()
+                        .any(|r| r.as_ref().is_err_and(|e| e.is::<StopFailed>()))
+                    {
+                        return Err(StopFailed.into());
+                    }
+                    a?;
+                    b?;
+                } else {
+                    // A capped comparison needs the first bill before starting the second.
+                    for (slot, policy) in policies.iter().enumerate() {
+                        if run.completed(slot).is_none() {
+                            if run.budget_blocked() {
+                                return Ok(Phase::Exhausted);
+                            }
+                            self.step(run, slot, policy, &prompt).await?;
+                        }
                     }
                 }
-                run.attempts.sort_by_key(|a| a.slot);
-                self.save(run).await?;
-                let (first, second) = run.attempts.split_at_mut(1);
-                let (a, b) = tokio::join!(
-                    self.dispatch(&run.plan, &mut first[0], policies[0], &prompt),
-                    self.dispatch(&run.plan, &mut second[0], policies[1], &prompt)
-                );
-                if [&a, &b]
-                    .iter()
-                    .any(|r| r.as_ref().is_err_and(|e| e.is::<StopFailed>()))
-                {
-                    return Err(StopFailed.into());
-                }
-                a?;
-                b?;
-                let first = &run.attempts[0].outcome.as_ref().unwrap().model;
-                let second = &run.attempts[1].outcome.as_ref().unwrap().model;
+                let (_, first) = run.completed(0).context("Missing first answer")?;
+                let (_, second) = run.completed(1).context("Missing second answer")?;
                 ensure!(
-                    distinct(first, second),
+                    distinct(&first.model, &second.model),
                     "Both agents reported the same model"
                 );
             }
@@ -497,22 +574,22 @@ impl Job {
                     let model = reported(&agent)
                         .context("Implementation model unknown")?
                         .to_owned();
-                    (&self.parent, turn, model, 0)
+                    (self.parent.as_str(), turn, model, 0)
                 } else {
-                    if run.attempts.is_empty() {
+                    if run.completed(0).is_none() {
                         let prompt = format!(
                             "Implement this task. Report the changes and verification, without credentials.\n\n{}",
                             run.plan.prompt
                         );
                         self.step(run, 0, policies[0], &prompt).await?;
                     }
-                    let attempt = &run.attempts[0];
-                    let outcome = attempt
-                        .outcome
-                        .as_ref()
-                        .context("Implementation did not complete")?;
-                    (&attempt.agent_id, &outcome.turn, outcome.model.clone(), 1)
+                    if run.budget_blocked() {
+                        return Ok(Phase::Exhausted);
+                    }
+                    let (id, outcome) = run.completed(0).context("Implementation missing")?;
+                    (id, &outcome.turn, outcome.model.clone(), 1)
                 };
+                ensure!(!self.stop.is_cancelled(), "Run canceled");
                 ensure!(
                     distinct(&model, &run.plan.models[slot].model),
                     "Reviewer matches actual author"
@@ -552,7 +629,7 @@ impl Job {
                 if outcome.checks.iter().all(|passed| *passed) {
                     return Ok(Phase::Completed);
                 }
-                if run.attempts.len() >= run.plan.limit {
+                if !run.can_attempt(0) {
                     return Ok(Phase::Exhausted);
                 }
                 if !run.plan.automatic {
@@ -564,7 +641,7 @@ impl Job {
     }
 
     async fn step(&self, run: &mut Run, slot: usize, policy: &str, prompt: &str) -> Result<()> {
-        run.attempts.push(Attempt::new(slot));
+        run.reserve(slot, &self.stop)?;
         self.save(run).await?;
         let attempt = run.attempts.last_mut().unwrap();
         self.dispatch(&run.plan, attempt, policy, prompt).await?;
@@ -578,15 +655,15 @@ impl Job {
         policy: &str,
         prompt: &str,
     ) -> Result<()> {
-        if attempt.outcome.is_some() {
-            return Ok(());
-        }
         let model = &plan.models[attempt.slot];
+        // A preparation failure is known not to have sent a prompt.
+        attempt.cost_usd = Some(0.0);
         let id = &attempt.agent_id;
         let result: Result<evidence::Outcome> = async {
             let parent = self.check_source().await?;
             plan.validate(&parent)?;
             let manager = &self.app.agents;
+            ensure!(!self.stop.is_cancelled(), "Run canceled");
             let created = manager.create(&self.actor, json!({
                 "type":"agent.create.request", "workspaceId":self.workspace, "agentId":id,
                 "labels":{"paseo.parent-agent-id":self.parent, "passession.decision":plan.mode},
@@ -596,16 +673,19 @@ impl Job {
             let child = &created["liveSnapshot"];
             ensure!(child["id"] == id.as_str() && child["cwd"] == self.cwd && child["currentModeId"] == policy,
                 "Child identity or permission mode changed");
-            ensure!(reported(child).is_some_and(|actual| !distinct(actual, &model.model)),
+            ensure!(reported(child).is_some_and(|actual| model_name(actual).eq_ignore_ascii_case(model_name(&model.model))),
                 "Provider did not select the requested model");
             plan.validate(&self.check_source().await?)?;
             ensure!(!self.stop.is_cancelled(), "Run canceled");
+            attempt.cost_usd = None;
             let receipt = manager.send_immediate(&self.actor, id, json!({"prompt":prompt,
                 "unarchive":false, "requireIdle":true, "clientMessageId":Uuid::new_v4().to_string()})).await?;
             let turn = required(&receipt, "turnId")?;
-            let agent = self.wait(id, turn, true).await?;
+            let (agent, cost) = self.wait_owned(id, turn, model).await?;
+            attempt.cost_usd = cost;
+            ensure!(agent["lastTurnOutcome"] == "turn_completed", "Turn was interrupted");
             let actual = reported(&agent).context("Model unknown")?;
-            ensure!(!distinct(actual, &model.model), "Model changed during execution");
+            ensure!(model_name(actual).eq_ignore_ascii_case(model_name(&model.model)), "Model changed during execution");
             evidence::outcome(manager, id, turn, actual, &self.cwd, &plan.criteria).await
         }.await;
         attempt.failed = result.is_err();
@@ -613,20 +693,76 @@ impl Job {
         Ok(())
     }
 
+    async fn wait_owned(
+        &self,
+        id: &str,
+        turn: &str,
+        model: &Model,
+    ) -> Result<(Value, Option<f64>)> {
+        // OMP polls usage after completion. Subscribe before waiting so a fast
+        // final poll isn't lost; identical stats need not emit another event.
+        let manager = &self.app.agents;
+        let wait = self.wait(id, turn, true);
+        if !self
+            .app
+            .providers
+            .entry(&model.provider)
+            .is_ok_and(|p| p.spec.family == "omp")
+        {
+            let agent = wait.await?;
+            let cost = settled_cost(&agent, turn);
+            return Ok((agent, cost));
+        }
+        let mut events = manager.subscribe_events();
+        let update = async {
+            loop {
+                match events.recv().await {
+                    Ok(event)
+                        if event["agentId"] == id
+                            && event["event"]["type"] == "usage_updated"
+                            && event["event"]["turnId"] == turn =>
+                    {
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => (),
+                }
+            }
+        };
+        // Drain the broadcast while the turn runs, not just at the end; an
+        // idle receiver would retain unrelated sessions' stream payloads.
+        tokio::pin!(wait, update);
+        let agent = tokio::select! {
+            result = &mut wait => {
+                let agent = result?;
+                tokio::select! {
+                    _ = self.stop.cancelled() => return Ok((agent, None)),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => (),
+                    _ = update => (),
+                }
+                agent
+            }
+            _ = &mut update => wait.await?,
+        };
+        let current = manager.agent_snapshot(id).await?;
+        let cost = current.as_ref().and_then(|s| settled_cost(s, turn));
+        Ok((agent, cost))
+    }
+
     async fn wait(&self, id: &str, turn: &str, owned: bool) -> Result<Value> {
         let manager = &self.app.agents;
         let cancel = self.app.cancel.child_token();
         tokio::select! {
             biased;
+            _ = self.stop.cancelled() => (),
+            _ = tokio::time::sleep(TURN_LIMIT) => (),
             result = manager.wait_for_state(&self.actor, id, json!({"phase":"workflow-finish"}), cancel) => {
                 let (agent, permission) = result?;
                 ensure!(permission.is_null() && agent["lastTurnId"] == turn
-                    && agent["lastTurnOutcome"] == "turn_completed" && agent["archivedAt"].is_null(),
+                    && (owned || agent["lastTurnOutcome"] == "turn_completed") && agent["archivedAt"].is_null(),
                     "Turn was interrupted or replaced");
                 return Ok(agent);
             }
-            _ = self.stop.cancelled() => (),
-            _ = tokio::time::sleep(TURN_LIMIT) => (),
         }
         // Watching an existing implementation confers no authority to stop it.
         if owned
@@ -639,6 +775,16 @@ impl Job {
         }
         bail!("Decision stopped or turn time limit reached")
     }
+}
+
+fn settled_cost(agent: &Value, turn: &str) -> Option<f64> {
+    if agent["lastTurnId"] != turn || !agent["activeTurnId"].is_null() || super::is_busy(agent) {
+        return None;
+    }
+    // OMP can report zero when session stats contain no pricing.
+    agent["lastUsage"]["totalCostUsd"]
+        .as_f64()
+        .filter(|usd| *usd > 0.0)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -672,6 +818,98 @@ mod tests {
         assert!(review.validate(&parent).is_err());
         parent["lastTurnOutcome"] = json!("turn_completed");
         review.validate(&parent).unwrap();
+    }
+
+    #[test]
+    fn invalid_limits_cannot_turn_a_capped_run_into_unlimited_work() {
+        let mut plan = plan("goal");
+        plan.limit = 2;
+        plan.criteria = vec!["cargo test".into()];
+        plan.cost_limit_usd = Some(0.29);
+        plan.validate(&Value::Null).unwrap();
+        for limit in [0.0, -1.0, 0.019, 1_000_000.01] {
+            plan.cost_limit_usd = Some(limit);
+            assert!(plan.validate(&Value::Null).is_err());
+        }
+    }
+
+    #[test]
+    fn unknown_or_spent_budget_stops_automatic_manual_and_retry_attempts() {
+        let mut run: Run = serde_json::from_value(json!({
+            "id":"initial","phase":"paused",
+            "plan":{"mode":"goal","limit":5,"automatic":true,"prompt":"Fix parser",
+                "criteria":["cargo test"],"models":[{"provider":"omp","model":"one"}]},
+            "attempts":[{"agentId":"worker","slot":0,"failed":false,
+                "outcome":{"turn":"t","model":"one","checks":[false],"answer":"Unmet"}}]
+        }))
+        .unwrap();
+        let stop = CancellationToken::new();
+        // A checkpoint predating cost tracking is readable, not a zero-dollar bill.
+        assert!(run.estimated_cost().is_none());
+        assert!(run.can_attempt(0));
+        run.plan.cost_limit_usd = Some(0.80);
+        assert!(run.next("continue").is_err());
+        assert!(run.reserve(0, &stop).is_err());
+        run.attempts[0].cost_usd = Some(0.70);
+        let approval = json!({"action":"continue","runId":"initial"});
+        check_run_id(&approval, Some(&run)).unwrap();
+        run.next("continue").unwrap();
+        run.reserve(0, &stop).unwrap();
+        let last = run.attempts.last_mut().unwrap();
+        last.cost_usd = Some(0.10);
+        last.failed = true;
+        run.phase = Phase::Failed;
+        assert!(check_run_id(&approval, Some(&run)).is_err());
+        assert!(run.reserve(0, &stop).is_err());
+        assert!(run.next("retry").is_err());
+        assert_eq!(run.view()["canRetry"], false);
+    }
+
+    #[test]
+    fn review_never_replays_the_builder_or_runs_past_stop_or_spend_limit() {
+        let mut run: Run = serde_json::from_value(json!({
+            "id":"initial","phase":"interrupted",
+            "plan":{"mode":"build","prompt":"Fix parser","costLimitUsd":1.0,
+                "models":[{"provider":"omp","model":"one"},{"provider":"omp","model":"two"}]},
+            "attempts":[{"agentId":"author","slot":0,"failed":false,"costUsd":1.0,
+                "outcome":{"turn":"t","model":"one","checks":[],"answer":"Done"}}]
+        }))
+        .unwrap();
+        let stop = CancellationToken::new();
+        assert!(run.reserve(1, &stop).is_err());
+        assert!(run.next("retry").is_err());
+
+        run.attempts[0].cost_usd = Some(0.25);
+        run.next("retry").unwrap();
+        assert!(run.reserve(0, &stop).is_err());
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert!(run.reserve(1, &stopped).is_err());
+        run.reserve(1, &stop).unwrap();
+        run.attempts[1].failed = true;
+        run.attempts[1].cost_usd = Some(0.35);
+        run.phase = Phase::Failed;
+        run.next("retry").unwrap();
+        assert_eq!(run.completed(0).unwrap().0, "author");
+        assert_eq!(run.estimated_cost(), Some(0.60));
+        run.reserve(1, &stop).unwrap();
+        run.attempts[2].failed = true;
+        run.attempts[2].cost_usd = Some(0.05);
+        run.phase = Phase::Failed;
+        assert!(run.next("retry").is_err());
+    }
+
+    #[test]
+    fn missing_prices_and_usage_from_replacement_turns_are_not_bills() {
+        let mut snapshot = json!({"lastTurnId":"owned","lastUsage":{"totalCostUsd":0.0}});
+        assert_eq!(settled_cost(&snapshot, "owned"), None);
+        snapshot["lastUsage"]["totalCostUsd"] = json!(0.05);
+        assert_eq!(settled_cost(&snapshot, "owned"), Some(0.05));
+        snapshot["activeTurnId"] = json!("replacement");
+        assert_eq!(settled_cost(&snapshot, "owned"), None);
+        snapshot["activeTurnId"] = Value::Null;
+        snapshot["lastTurnId"] = json!("replacement");
+        assert_eq!(settled_cost(&snapshot, "owned"), None);
     }
 
     #[test]

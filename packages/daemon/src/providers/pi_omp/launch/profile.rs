@@ -6,11 +6,60 @@ use crate::agent::{
 use anyhow::{Context, Result, ensure};
 use paseo_protocol::agent_team::Role;
 use serde_json::json;
-use std::{fmt::Write as _, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf};
 
 impl Policy {
-    pub(super) fn exclusive_extension(&self) -> bool {
-        self.restricted() && !self.orchestrator()
+    pub(super) fn team_roles(&self) -> &'static [Role] {
+        if !self.orchestrator() {
+            &Role::ALL
+        } else if self.profile.files.is_empty() {
+            &[Role::Explore, Role::Implement, Role::Review, Role::Verify]
+        } else {
+            &[Role::Explore, Role::Review]
+        }
+    }
+
+    fn tools_and_brief(&self) -> (&'static str, &'static str) {
+        if self.orchestrator() {
+            return (
+                "read,grep,glob,task,wait",
+                "Pure Orchestrator: inspect, delegate disjoint scopes and review results. No direct edits, commands or second lead.",
+            );
+        }
+        if self.restricted() {
+            // Only Implement can own a managed file assignment. An inherited
+            // project file list cannot turn a review or verification into one.
+            if !self.read_only() && matches!(self.worker, None | Some(Role::Implement)) {
+                return (
+                    "read,grep,glob,write",
+                    "Read each existing file first. Write whole files only at the exact assigned paths. No shell, patches or delegation.",
+                );
+            }
+            return (
+                "read,grep,glob",
+                "Inspect and report findings only. No edits, commands or delegation.",
+            );
+        }
+        if self.worker.is_some() {
+            // A managed assignment already carries the role brief in its initial prompt.
+            return ("", "");
+        }
+        match self.profile.role {
+            Mode::Minimal => (
+                "read,grep,glob,write,edit",
+                "Use the minimum tools necessary for the request.",
+            ),
+            Mode::Development => ("", "Implement and verify focused changes."),
+            Mode::Research => (
+                "read,grep,glob,web_search",
+                "Research the question, cite sources and separate evidence from inference.",
+            ),
+            Mode::Autonomous => (
+                "",
+                "Work through the approved scope independently. Stop for decisions, new permissions or out-of-scope work.",
+            ),
+            _ => ("", ""),
+        }
     }
 
     pub(super) fn settings(
@@ -27,9 +76,16 @@ impl Policy {
         );
         if self.restricted() {
             ensure!(
-                !["--extension", "-e", "--hook", "--tools", "--cwd"]
-                    .into_iter()
-                    .any(&has_flag),
+                ![
+                    "--extension",
+                    "-e",
+                    "--hook",
+                    "--plugin-dir",
+                    "--tools",
+                    "--cwd"
+                ]
+                .into_iter()
+                .any(&has_flag),
                 "Restricted OMP roles require a command without custom extensions, cwd or tool flags"
             );
         }
@@ -70,12 +126,11 @@ impl Policy {
         }
         if self.restricted() {
             argv.push("--no-lsp".into());
+            // A speculative spawn can run before the tool_call guard sees the batch.
             overlay["task"]["speculativeLaunch"] = json!(false);
             overlay["task"]["perCallModel"] = json!("off");
             overlay["task"]["enableEffort"] = json!(false);
-            if self.orchestrator() {
-                argv.push("--no-extensions".into());
-            }
+            overlay["eval"]["tools"]["enabled"] = json!(false);
         }
         if overlay.as_object().is_some_and(|map| !map.is_empty()) {
             let file = assets
@@ -103,45 +158,20 @@ impl Policy {
             };
             argv.extend(["--only-mcp".into(), names]);
         }
-        let (tools, brief) = if self.read_only() {
-            (
-                "read,grep,glob",
-                "Read-only review: inspect and report findings; do not modify files or run commands.",
-            )
-        } else if self.orchestrator() {
-            (
-                "read,grep,glob,task,wait",
-                "Pure Orchestrator: analyze, assign disjoint scopes to workers, review results and decide. Never edit or execute commands yourself. Use only the listed team when enabled; otherwise use task or scout. Do not delegate to a second lead.",
-            )
-        } else if !p.files.is_empty() {
-            (
-                "read,grep,glob,write",
-                "File-scoped worker: read before changing an existing file. Use write with a complete file and its exact assigned relative path. Shell, patch and delegation are unavailable.",
-            )
-        } else if let Some(role) = self.worker {
-            ("", role.brief())
-        } else {
-            match p.role {
-                Mode::Minimal => (
-                    "read,grep,glob,write,edit",
-                    "Use the minimum tools necessary for the request.",
-                ),
-                Mode::Development => ("", "Implement and verify focused changes."),
-                Mode::Research => (
-                    "read,grep,glob,web_search",
-                    "Research the question, cite sources and separate evidence from inference.",
-                ),
-                Mode::Autonomous => (
-                    "",
-                    "Work through the approved scope independently. Stop for decisions, new permissions or out-of-scope work.",
-                ),
-                _ => ("", "Follow the user's approved scope."),
-            }
-        };
+        let (tools, brief) = self.tools_and_brief();
         if !tools.is_empty() {
             argv.extend(["--tools".into(), tools.into()]);
         }
-        writeln!(prompt, "\n\nPassession OMP profile: {brief}")?;
+        let instructions = p.instructions.trim();
+        if brief.is_empty() && p.files.is_empty() && p.budget == 0 && instructions.is_empty() {
+            return Ok(());
+        }
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        if !brief.is_empty() {
+            writeln!(prompt, "Passession OMP profile: {brief}")?;
+        }
         if !p.files.is_empty() {
             writeln!(
                 prompt,
@@ -159,7 +189,9 @@ impl Policy {
                 p.budget
             )?;
         }
-        prompt.push_str(&p.instructions);
+        if !instructions.is_empty() {
+            write!(prompt, "Profile instructions: {instructions}")?;
+        }
         Ok(())
     }
 
@@ -167,29 +199,26 @@ impl Policy {
         &self,
         assets: &Assets,
         project: &str,
-        team_enabled: bool,
+        team_roles: &[Role],
     ) -> Result<PathBuf> {
-        let mut workers = Vec::new();
+        let mut workers = BTreeMap::new();
         if self.orchestrator() {
-            if team_enabled {
-                for role in Role::ALL {
-                    if role == Role::Lead
-                        || (!self.profile.files.is_empty()
-                            && !matches!(role, Role::Explore | Role::Review))
-                    {
-                        continue;
-                    }
-                    workers.push(teams::role_name(project, role));
+            if team_roles.is_empty() {
+                workers.insert("scout".to_owned(), "scout");
+                if self.profile.files.is_empty() {
+                    workers.insert("task".to_owned(), "task");
                 }
             } else {
-                workers.push("scout".into());
-                if self.profile.files.is_empty() {
-                    workers.push("task".into());
+                for &role in team_roles {
+                    workers.insert(teams::role_name(project, role), role.id());
                 }
             }
         }
-        let gate = json!({"workers":workers,"files":self.profile.files,
-            "writer":!self.orchestrator() && !self.read_only() && !self.profile.files.is_empty()});
+        let tools = self.tools_and_brief().0.split(',').collect::<Vec<_>>();
+        let mut gate = json!({"workers":workers,"tools":tools});
+        if tools.contains(&"write") {
+            gate["files"] = json!(self.profile.files);
+        }
         let path = assets
             .directory
             .path()

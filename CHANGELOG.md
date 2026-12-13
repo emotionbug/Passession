@@ -10,6 +10,19 @@
 - **GitHub Actions and releases** shows runs, diagnostics and version differences. Committing, pushing and publishing have separate confirmations.
 - Search sessions, files, settings, commands and models with **Ctrl+K** or **Cmd+K**. Annotate screenshots and share content from another mobile app into an unsent draft.
 
+### Changed
+
+- Jump to the dashboard or mission board from the session menu and switch between them without losing your place. Compact layouts fit more controls, and search and the dashboard do less work on long session lists.
+- OMP missions use exact file lists or read-only access. Team assignments check the current model, effort and account quota before launch. Project profile defaults no longer override explicit choices.
+- Set a shared USD limit for a comparison, cross-review or goal. With a limit, missing estimates or exhausted funds stop new sessions, including retries. Work already in progress can still incur charges.
+
+### Fixed
+
+- Reopen a never-used OMP session after a restart, even before OMP writes its first file. If an existing conversation's file is missing, saved messages remain visible with recovery instructions instead of repeated sync attempts.
+- A late acknowledgment, reconnect or Stop no longer replays an accepted instruction or cancels a replacement turn. Normal direct WebSocket disconnects return the peer's close status.
+- Session notes stay with their project. Duplicate context is reduced, and only authorized requests can include saved memory.
+- GitHub confirmations expire on changes and cannot be reused. If a reply is lost, refresh and check GitHub before retrying. Duplicate submissions are blocked for three minutes on the running host.
+
 ## 0.13.67 - 2026-12-12
 
 ### Fixed

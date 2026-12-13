@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use serde_json::Value;
 
 use super::matching::{MatchScore, compare_scores, score_text_fields};
-use crate::common::UiEffect;
+use crate::common::{TabPlacement, UiEffect, widgets::agent_status_bucket};
+use crate::features::workspace::{i18n::t, rpc::str_of};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -91,8 +92,6 @@ pub struct ResultRow {
     pub kind: Kind,
     pub title: String,
     pub subtitle: String,
-    /// Matched but never rendered (an agent's cwd).
-    pub hidden: Vec<String>,
     /// Activity time in ms since epoch.
     pub activity_at: Option<i64>,
     pub shortcut: String,
@@ -108,7 +107,6 @@ impl ResultRow {
             kind,
             title: title.into(),
             subtitle: String::new(),
-            hidden: Vec::new(),
             activity_at: None,
             shortcut: String::new(),
             icon: Icon::None,
@@ -151,19 +149,112 @@ fn by_recency(a: &ResultRow, b: &ResultRow) -> Ordering {
     b.activity_at.unwrap_or(0).cmp(&a.activity_at.unwrap_or(0))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Session<'a> {
+    pub server: &'a str,
+    pub label: Option<&'a str>,
+    pub agent: &'a Value,
+}
+
+impl Session<'_> {
+    fn activity(self) -> Option<i64> {
+        super::parse_ms(
+            self.agent
+                .get("lastActivityAt")
+                .filter(|v| !v.is_null())
+                .or_else(|| self.agent.get("updatedAt")),
+        )
+    }
+
+    fn row(self, query: &str, activity: Option<i64>) -> Option<ResultRow> {
+        let agent = self.agent;
+        let cwd = str_of(agent, "cwd");
+        let title =
+            agent_label(str_of(agent, "title")).unwrap_or_else(|| t("workspace.tabs.loading"));
+        let subtitle = join_subtitle(&[self.label, Some(&super::shorten(cwd))]);
+        let provider = str_of(agent, "provider");
+        let score = if query.is_empty() {
+            None
+        } else {
+            let fields = [
+                title.as_str(),
+                subtitle.as_str(),
+                cwd,
+                str_of(agent, "id"),
+                provider,
+                str_of(agent, "model"),
+                self.server,
+            ];
+            Some(
+                if let Some(matched) = score_text_fields(query, &fields[..2], false) {
+                    Score {
+                        field_rank: 0,
+                        matched,
+                    }
+                } else {
+                    Score {
+                        field_rank: 1,
+                        matched: score_text_fields(query, &fields, false)?,
+                    }
+                },
+            )
+        };
+        // The target owns a copy of the directory's project data. Build it only
+        // after matching or selecting the recent list, never for discarded rows.
+        let target = crate::shell::commands::navigation_agent_target(self.server, agent, None);
+        let mut row = ResultRow::new(
+            target.key(),
+            Kind::Agent,
+            title,
+            Run::Effect(UiEffect::OpenTab {
+                target,
+                placement: TabPlacement::Main,
+            }),
+        );
+        row.subtitle = subtitle;
+        row.score = score;
+        row.activity_at = activity;
+        row.icon = Icon::Provider {
+            provider: provider.to_owned(),
+            bucket: Some(agent_status_bucket(agent)),
+        };
+        Some(row)
+    }
+}
+
 /// With a query, compete with commands on match quality. Otherwise show
 /// recent sessions in All and the whole directory in the Sessions filter.
-pub fn rank_built_in(mut rows: Vec<ResultRow>, query: &str, show_all: bool) -> Vec<ResultRow> {
-    if query.trim().is_empty() {
-        rows.sort_by(by_recency);
-        if !show_all {
-            rows.truncate(5);
+pub(super) fn rank_built_in<'a>(
+    sessions: impl Iterator<Item = Session<'a>>,
+    query: &str,
+    show_all: bool,
+) -> Vec<ResultRow> {
+    const RECENT: usize = 5;
+    let query = query.trim();
+    if query.is_empty() && !show_all {
+        // Stable ties follow host and directory order, even at the cutoff.
+        let mut recent: Vec<(Option<i64>, Session<'a>)> = Vec::with_capacity(RECENT);
+        for session in sessions {
+            let at = session.activity();
+            let position = recent.partition_point(|(time, _)| time.unwrap_or(0) >= at.unwrap_or(0));
+            if position < RECENT {
+                if recent.len() == RECENT {
+                    recent.pop();
+                }
+                recent.insert(position, (at, session));
+            }
         }
+        return recent
+            .into_iter()
+            .filter_map(|(at, session)| session.row(query, at))
+            .collect();
+    }
+    let mut rows: Vec<_> = sessions
+        .filter_map(|s| s.row(query, s.activity()))
+        .collect();
+    if query.is_empty() {
+        rows.sort_by(by_recency);
     } else {
-        rows.retain_mut(|row| {
-            row.score = score_fields(query, &[&row.title, &row.subtitle], &row.hidden);
-            row.score.is_some()
-        });
         rows.sort_by(|a, b| {
             compare(&a.score.unwrap(), &b.score.unwrap()).then_with(|| by_recency(a, b))
         });
@@ -455,10 +546,12 @@ pub fn agent_label(title: &str) -> Option<String> {
 
 /// `pickAttentionAgent`: the top-level attention agent with the most urgent reason
 /// (permission, error, finished), oldest first; the first listed wins a tie.
-pub fn pick_attention_agent<'a>(agents: impl Iterator<Item = &'a Value>) -> Option<&'a Value> {
-    use crate::features::workspace::rpc::str_of;
-    let mut selected: Option<(i64, i64, &'a Value)> = None;
-    for agent in agents {
+pub(super) fn pick_attention_agent<'a>(
+    sessions: impl Iterator<Item = Session<'a>>,
+) -> Option<Session<'a>> {
+    let mut selected: Option<(i64, i64, Session<'a>)> = None;
+    for session in sessions {
+        let agent = session.agent;
         if agent.get("requiresAttention") != Some(&Value::Bool(true))
             || !str_of(agent, "parentAgentId").is_empty()
         {
@@ -475,7 +568,7 @@ pub fn pick_attention_agent<'a>(agents: impl Iterator<Item = &'a Value>) -> Opti
             .as_ref()
             .is_none_or(|(p, t, _)| priority < *p || (priority == *p && timestamp < *t))
         {
-            selected = Some((priority, timestamp, agent));
+            selected = Some((priority, timestamp, session));
         }
     }
     selected.map(|(_, _, agent)| agent)
@@ -491,26 +584,58 @@ mod tests {
         row
     }
 
+    fn sessions(agents: &[Value]) -> impl Iterator<Item = Session<'_>> {
+        agents.iter().map(|agent| Session {
+            server: str_of(agent, "serverId"),
+            label: None,
+            agent,
+        })
+    }
+
+    fn agent(id: usize, title: &str, at: usize) -> Value {
+        serde_json::json!({
+            "serverId":"here", "id":id.to_string(), "title":title, "cwd":"/work",
+            "updatedAt": format!("2026-01-01T00:00:{at:02}Z")
+        })
+    }
+
     #[test]
     fn built_in_rows_take_five_most_recent_without_query() {
-        let rows = (0..7).map(|i| row(&i.to_string(), "x", i)).collect();
-        let ranked = rank_built_in(rows, "", false);
+        let agents: Vec<_> = (0..7).map(|i| agent(i, &i.to_string(), i)).collect();
+        let ranked = rank_built_in(sessions(&agents), "", false);
         assert_eq!(
-            ranked.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ranked.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
             ["6", "5", "4", "3", "2"]
         );
     }
 
     #[test]
     fn scoped_sessions_keep_older_matches_and_exact_titles_beat_recent_substrings() {
-        let rows = (0..7)
-            .map(|i| row(&i.to_string(), if i == 0 { "build" } else { "rebuild" }, i))
+        let agents: Vec<_> = (0..7)
+            .map(|i| agent(i, if i == 0 { "build" } else { "rebuild" }, i))
             .collect();
-        let ranked = rank_built_in(rows, "", true);
-        assert_eq!(ranked.last().unwrap().id, "0");
-        let ranked = rank_built_in(ranked, "build", false);
-        assert_eq!(ranked[0].id, "0");
-        assert_eq!(ranked[1].id, "6");
+        let ranked = rank_built_in(sessions(&agents), "", true);
+        assert_eq!(ranked.last().unwrap().title, "build");
+        let ranked = rank_built_in(sessions(&agents), "build", false);
+        assert_eq!(ranked[0].title, "build");
+        assert_eq!(
+            ranked[1].activity_at,
+            super::super::parse_ms(agents[6].get("updatedAt"))
+        );
+    }
+
+    #[test]
+    fn perf_recent_sessions_keep_ties_and_search_finds_older_hidden_labels() {
+        let mut agents: Vec<_> = (0..4096).map(|i| agent(i, &i.to_string(), 1)).collect();
+        agents[4095]["lastActivityAt"] = serde_json::json!("2026-01-02T00:00:00Z");
+        agents[4094]["model"] = serde_json::json!("distinct-model");
+        let ranked = rank_built_in(sessions(&agents), "", false);
+        assert_eq!(
+            ranked.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["4095", "0", "1", "2", "3"]
+        );
+        let matches = rank_built_in(sessions(&agents[4093..]), "distinct-model", false);
+        assert_eq!(matches[0].title, "4094");
     }
 
     #[test]
@@ -520,17 +645,21 @@ mod tests {
             serde_json::json!({"id": "e2", "requiresAttention": true, "attentionReason": "error", "attentionTimestamp": "2026-01-02T00:00:00Z"}),
             serde_json::json!({"id": "e1", "requiresAttention": true, "attentionReason": "error", "attentionTimestamp": "2026-01-01T00:00:00Z"}),
         ];
-        assert_eq!(pick_attention_agent(agents.iter()), Some(&agents[2]));
+        assert_eq!(
+            pick_attention_agent(sessions(&agents)).unwrap().agent,
+            &agents[2]
+        );
     }
 
     #[test]
     fn attention_selection_preserves_identity_when_ids_collide() {
         let agents = [
-            serde_json::json!({"id": "same", "requiresAttention": true, "attentionReason": "finished"}),
-            serde_json::json!({"id": "same", "requiresAttention": true, "attentionReason": "permission"}),
+            serde_json::json!({"serverId": "a", "id": "same", "requiresAttention": true, "attentionReason": "finished"}),
+            serde_json::json!({"serverId": "b", "id": "same", "requiresAttention": true, "attentionReason": "permission"}),
         ];
-        let chosen = pick_attention_agent(agents.iter()).unwrap();
-        assert!(std::ptr::eq(chosen, &agents[1]));
+        let chosen = pick_attention_agent(sessions(&agents)).unwrap();
+        assert_eq!(chosen.server, "b");
+        assert!(std::ptr::eq(chosen.agent, &agents[1]));
     }
 
     fn section(title: Option<&str>, divider: bool) -> ListRow {

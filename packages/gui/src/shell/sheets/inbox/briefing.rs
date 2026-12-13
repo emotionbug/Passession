@@ -91,55 +91,29 @@ struct Briefing {
     rows: Vec<Change>,
     since_leave: bool,
     has_leave: bool,
-    offline: usize,
-    limit: usize,
+    snapshot: Snapshot,
     cursor: usize,
     fetching: usize,
     files: HashSet<(String, String, String)>,
     partial: bool,
 }
 
-fn snapshot(
-    state: &CoreState,
-    target: Option<&PanelTarget>,
-    project: Option<&str>,
-    seen: &Stamps,
-    away: &Stamps,
-) -> (Vec<Change>, usize) {
-    let mut inbox = Inbox::default();
-    inbox.update(state);
-    let dirs = target
-        .and_then(|t| live_host(state, &t.server_id))
-        .zip(project)
-        .map(|(host, project)| overview::workspace_ids(host, project));
-    let offline = inbox
-        .hosts
-        .iter()
-        .filter(|h| target.is_none_or(|t| t.server_id == h.id) && (!h.connected || h.loading))
-        .count();
-    let rows = inbox
-        .rows
-        .into_iter()
-        .filter_map(|row| {
-            let h = &inbox.hosts[row.host];
+#[derive(Default)]
+struct Snapshot {
+    hosts: Vec<Source>,
+    pending: Vec<(Entry, i64)>,
+    counts: [usize; STATUS_BUCKET_ORDER.len()],
+    offline: usize,
+}
+
+impl Snapshot {
+    fn next_page(&mut self, rows: &mut Vec<Change>) {
+        for _ in 0..BATCH {
+            let Some((row, before)) = self.pending.pop() else {
+                break;
+            };
+            let h = &self.hosts[row.host];
             let agent = j::agent_of(&row.row);
-            if target.is_some_and(|t| h.id != t.server_id)
-                || dirs
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(j::text(agent, "workspaceId")))
-            {
-                return None;
-            }
-            let before = seen
-                .get(&row.hit)
-                .into_iter()
-                .chain(away.get(&row.hit))
-                .copied()
-                .max()
-                .unwrap_or(0);
-            if row.time <= before {
-                return None;
-            }
             let target = commands::navigation_agent_target(&h.id, agent, None);
             let label = format!(
                 "{} · {} · {} · {}",
@@ -151,7 +125,7 @@ fn snapshot(
             let summary = attention(agent)
                 .or_else(|| row.jobs.map(job_label))
                 .unwrap_or_default();
-            Some(Change {
+            rows.push(Change {
                 key: row.hit,
                 target,
                 label,
@@ -159,10 +133,62 @@ fn snapshot(
                 before,
                 through: row.time,
                 summary,
-            })
+            });
+        }
+    }
+}
+
+fn snapshot(
+    state: &CoreState,
+    target: Option<&PanelTarget>,
+    project: Option<&str>,
+    seen: &Stamps,
+    away: &Stamps,
+) -> Snapshot {
+    let mut inbox = Inbox::default();
+    let dirs = target
+        .and_then(|t| live_host(state, &t.server_id))
+        .zip(project)
+        .map(|(host, project)| overview::workspace_ids(host, project));
+    inbox.update_matching(state, |server, agent| {
+        target.is_none_or(|t| t.server_id == server)
+            && dirs
+                .as_ref()
+                .is_none_or(|ids| ids.contains(j::text(agent, "workspaceId")))
+    });
+    let offline = inbox
+        .hosts
+        .iter()
+        .filter(|h| target.is_none_or(|t| t.server_id == h.id) && (!h.connected || h.loading))
+        .count();
+    // Keep shared directory rows until requested; don't copy project data or
+    // format potentially long excerpts for sessions outside the current page.
+    let mut counts = [0; STATUS_BUCKET_ORDER.len()];
+    let pending = inbox
+        .rows
+        .into_iter()
+        .rev()
+        .filter_map(|row| {
+            let before = seen
+                .get(&row.hit)
+                .into_iter()
+                .chain(away.get(&row.hit))
+                .copied()
+                .max()
+                .unwrap_or(0);
+            if row.time <= before {
+                return None;
+            }
+            counts[row.bucket as usize] += 1;
+            Some((row, before))
         })
         .collect();
-    (rows, offline)
+    Snapshot {
+        hosts: inbox.hosts,
+        pending,
+        counts,
+        offline,
+    }
 }
 
 fn acknowledge(seen: &mut Stamps, rows: &[Change]) {
@@ -241,9 +267,8 @@ fn excerpt(
 impl Briefing {
     fn collect(&mut self, ops: &mut SheetOps) -> bool {
         if let Some(t) = &self.target {
-            let Some(project) = session_owner(&ops.state, t)
-                .and_then(|(h, _)| h.workspace(&t.workspace_id))
-                .and_then(|w| w["projectId"].as_str())
+            let Some(project) =
+                session_owner(&ops.state, t).and_then(|(host, _)| desk::project(host, t))
             else {
                 return false;
             };
@@ -258,7 +283,7 @@ impl Briefing {
         } else {
             Stamps::new()
         };
-        (self.rows, self.offline) = snapshot(
+        self.snapshot = snapshot(
             &ops.state,
             self.target.as_ref(),
             self.project.as_deref(),
@@ -266,14 +291,15 @@ impl Briefing {
             &away,
         );
         self.cursor = 0;
-        self.limit = BATCH.min(self.rows.len());
+        self.rows.clear();
+        self.snapshot.next_page(&mut self.rows);
         self.files.clear();
         self.partial = false;
         self.load(ops);
         true
     }
     fn load(&mut self, ops: &mut SheetOps) {
-        while self.fetching < 2 && self.cursor < self.limit {
+        while self.fetching < 2 && self.cursor < self.rows.len() {
             let i = self.cursor;
             self.cursor += 1;
             let row = &self.rows[i];
@@ -295,16 +321,10 @@ impl Briefing {
             return;
         };
         let project = self.project.as_deref();
-        if host
-            .workspace(&t.workspace_id)
-            .and_then(|w| w["projectId"].as_str())
-            != project
-            || self.rows[..self.limit].iter().any(|r| {
+        if desk::project(host, t) != project
+            || self.rows.iter().any(|r| {
                 r.target.server_id != t.server_id
-                    || host
-                        .workspace(&r.target.workspace_id)
-                        .and_then(|w| w["projectId"].as_str())
-                        != project
+                    || desk::project(host, &r.target) != project
                     || session_owner(&ops.state, &r.target).is_none()
             })
         {
@@ -312,7 +332,7 @@ impl Briefing {
             return;
         }
         let mut prompt = tr("desk.summaryPrompt");
-        for row in &self.rows[..self.limit] {
+        for row in &self.rows {
             prompt.push('\n');
             prompt.push_str(&json!({"session":row.label,"event":row.summary}).to_string());
         }
@@ -342,9 +362,9 @@ impl Sheet for Briefing {
         x: f64,
         y: f64,
         w: f64,
-        _: bool,
+        interactive: bool,
     ) -> f64 {
-        let count = |bucket| self.rows.iter().filter(|r| r.bucket == bucket).count();
+        let count = |bucket: StatusBucket| self.snapshot.counts[bucket as usize];
         let totals = tr_args(
             "desk.briefCounts",
             &[
@@ -372,18 +392,21 @@ impl Sheet for Briefing {
             false,
         );
         top += hint(ui, cx, x, top, w, &totals, false);
-        if self.offline > 0 {
+        if self.snapshot.offline > 0 {
             top += hint(
                 ui,
                 cx,
                 x,
                 top,
                 w,
-                &tr_args("desk.offline", &[("count", &self.offline.to_string())]),
+                &tr_args(
+                    "desk.offline",
+                    &[("count", &self.snapshot.offline.to_string())],
+                ),
                 true,
             );
         }
-        if self.partial || self.limit < self.rows.len() {
+        if self.partial || !self.snapshot.pending.is_empty() {
             top += hint(ui, cx, x, top, w, &tr("desk.partial"), false);
         }
         if self.fetching == 0 {
@@ -413,7 +436,7 @@ impl Sheet for Briefing {
                 "refresh-cw",
                 &tr("reviewCenter.refresh"),
             );
-            if self.target.is_some() && self.limit > 0 {
+            if self.target.is_some() && !self.rows.is_empty() {
                 top += action(
                     ui,
                     cx,
@@ -431,7 +454,7 @@ impl Sheet for Briefing {
         if self.rows.is_empty() {
             top += hint(ui, cx, x, top, w, &tr("desk.empty"), false);
         }
-        for row in &self.rows[..self.limit] {
+        for row in &self.rows {
             top += separator(ui, cx, x, top, w);
             top += hint(ui, cx, x, top, w, &row.label, false);
             if !row.summary.is_empty() {
@@ -442,29 +465,23 @@ impl Sheet for Briefing {
                 StatusBucket::Failed => "desk.troubleshoot",
                 _ => "sessions.actions.open",
             };
-            top += action(
+            top += desk::pair(
                 ui,
                 cx,
-                x,
-                top,
-                w,
-                &format!("open:{}", row.key),
-                "message-square",
-                &tr(key),
-            );
-            top += action(
-                ui,
-                cx,
-                x,
-                top,
-                w,
-                &format!("review:{}", row.key),
-                "circle-check",
-                &tr("work.review"),
+                rect(x, top, w, 0.0),
+                interactive,
+                [
+                    (&format!("open:{}", row.key), "message-square", &tr(key)),
+                    (
+                        &format!("review:{}", row.key),
+                        "circle-check",
+                        &tr("work.review"),
+                    ),
+                ],
             );
         }
-        if self.fetching == 0 && self.limit > 0 {
-            if self.limit < self.rows.len() {
+        if self.fetching == 0 && !self.rows.is_empty() {
+            if !self.snapshot.pending.is_empty() {
                 top += action(ui, cx, x, top, w, "more", "chevron-down", &tr("work.more"));
             }
             top += action(
@@ -475,14 +492,14 @@ impl Sheet for Briefing {
                 w,
                 "seen",
                 "circle-check",
-                &tr_args("desk.ack", &[("count", &self.limit.to_string())]),
+                &tr_args("desk.ack", &[("count", &self.rows.len().to_string())]),
             );
         }
         top - y
     }
     fn click(&mut self, _: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
         if let Some((action, key)) = id.split_once(':')
-            && let Some(row) = self.rows[..self.limit].iter().find(|r| r.key == key)
+            && let Some(row) = self.rows.iter().find(|r| r.key == key)
         {
             if session_owner(&ops.state, &row.target).is_none() {
                 ops.toast(tr("work.unavailable"), true);
@@ -495,12 +512,12 @@ impl Sheet for Briefing {
             match id {
                 "seen" => {
                     let mut seen = read(&ops.state, SEEN);
-                    acknowledge(&mut seen, &self.rows[..self.limit]);
+                    acknowledge(&mut seen, &self.rows);
                     store(&ops.core, SEEN, seen);
                     return SheetFlow::Close;
                 }
                 "more" => {
-                    self.limit = (self.limit + BATCH).min(self.rows.len());
+                    self.snapshot.next_page(&mut self.rows);
                     self.load(ops);
                 }
                 "refresh" | "toggle" => {
@@ -563,6 +580,43 @@ mod tests {
             summary: String::new(),
         }
     }
+    #[test]
+    fn project_briefing_acknowledges_only_the_displayed_page_on_its_host() {
+        let mut state = CoreState::new(json!({"hosts":[
+            {"serverId":"a","directoryKey":1,"status":"connected"},
+            {"serverId":"b","directoryKey":2,"status":"connected"}
+        ]}));
+        let directory = Arc::new(paseo_gui_core::DirectorySnapshot {
+            workspaces: Arc::new(vec![Arc::new(json!({"id":"ws","projectId":"p"}))]),
+            agents: (0..=BATCH + 1)
+                .map(|i| {
+                    Arc::new(json!({
+                        "id":i.to_string(), "workspaceId":if i == 0 {"other"} else {"ws"},
+                        "status":"idle", "updatedAt":"2026-01-01T00:00:10Z",
+                        "pendingPermissionCount":usize::from(i == BATCH+1)
+                    }))
+                })
+                .collect(),
+            ..Default::default()
+        });
+        state.directories = Arc::new([(1, directory.clone()), (2, directory)].into());
+        let target = PanelTarget::agent("b", "ws", "/repo", "1", "");
+        let mut marks = Stamps::new();
+        let mut snap = snapshot(&state, Some(&target), Some("p"), &marks, &Stamps::new());
+        let mut page = Vec::new();
+        snap.next_page(&mut page);
+        assert_eq!(page[0].bucket, StatusBucket::NeedsInput);
+        assert_eq!(page.len(), BATCH);
+        acknowledge(&mut marks, &page);
+        snap.next_page(&mut page);
+        assert_eq!(page.len(), BATCH + 1);
+        assert!(!marks.contains_key(&page[BATCH].key));
+        assert!(
+            page.iter()
+                .all(|r| r.target.server_id == "b" && r.target.workspace_id == "ws")
+        );
+    }
+
     #[test]
     fn earlier_answer_private_events_and_newer_updates_are_not_in_the_brief() {
         let mut row = event();

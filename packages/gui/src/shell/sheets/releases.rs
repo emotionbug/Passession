@@ -25,6 +25,7 @@ pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, targ
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Home,
+    Recovery,
     Runs,
     Run,
     Logs,
@@ -105,6 +106,7 @@ struct Releases {
     pending: bool,
     error: Option<String>,
     approval: Option<String>,
+    intent: Option<Intent>,
     poll: Option<Timer>,
     poll_due: bool,
     generation: u64,
@@ -112,6 +114,48 @@ struct Releases {
 
 fn index(id: &str, prefix: &str) -> Option<usize> {
     id.strip_prefix(prefix)?.parse().ok()
+}
+
+struct Intent {
+    kind: String,
+    workflow: Option<String>,
+    publish: Option<bool>,
+}
+
+impl Intent {
+    fn matches(&self, checkout: &Value, data: &Value) -> bool {
+        let plan = &data["plan"];
+        let details = &plan["details"];
+        if let Some(workflow) = &self.workflow {
+            let inputs = &details["body"]["inputs"];
+            let expected = self
+                .publish
+                .map(|publish| if publish { "true" } else { "false" });
+            if details["workflow"].as_str() != Some(workflow.as_str())
+                || !inputs.is_object()
+                || inputs.get("publish").is_some() != expected.is_some()
+                || inputs["publish"].as_str() != expected
+            {
+                return false;
+            }
+        }
+        !j::text(data, "token").is_empty()
+            && plan["kind"] == self.kind
+            && details.is_object()
+            && checkout["sha"].is_string()
+            && ["sha", "repo", "branch"]
+                .iter()
+                .all(|&key| plan[key] == checkout[key])
+    }
+
+    fn acknowledged(&self, data: &Value) -> bool {
+        data["success"] == true
+            && if self.kind == "commit" {
+                !j::text(data, "commitSha").is_empty()
+            } else {
+                data["kind"] == self.kind
+            }
+    }
 }
 
 fn confirmation(host: &str, plan: &Value) -> (String, String, String) {
@@ -161,6 +205,7 @@ impl Releases {
             pending: false,
             error: None,
             approval: None,
+            intent: None,
             poll: None,
             poll_due: false,
             generation: 0,
@@ -191,17 +236,51 @@ impl Releases {
         input["action"] = json!(action);
         input["sha"] = self.checkout["sha"].clone();
         input["repo"] = self.checkout["repo"].clone();
+        input["branch"] = self.checkout["branch"].clone();
         desk::request(ops, &self.target, "releases", input, tag)
     }
 
     fn request(&mut self, cx: &mut Cx, ops: &mut SheetOps, action: &str, input: Value) {
         self.cancel_poll(cx);
         self.error = None;
-        self.pending = self.send(ops, action, input, action);
+        self.pending = self.send(ops, action, input, &format!("{action}:{}", self.generation));
+        if !self.pending {
+            self.error = Some(tr("work.unavailable"));
+        }
     }
 
     fn preview(&mut self, cx: &mut Cx, ops: &mut SheetOps, operation: Value) {
+        self.intent = Some(Intent {
+            kind: j::text(&operation, "kind").to_owned(),
+            workflow: operation["workflow"].as_str().map(str::to_owned),
+            publish: operation["inputs"].get("publish").map(|v| v == "true"),
+        });
         self.request(cx, ops, "preview", json!({"operation":operation}));
+    }
+
+    fn cancel_preview(&mut self, ops: &mut SheetOps) {
+        if let Some(token) = self.approval.take() {
+            self.send(ops, "cancel", json!({"token":token}), "cancel");
+        }
+        self.intent = None;
+    }
+
+    fn recover(&mut self) {
+        self.screen = Screen::Recovery;
+        self.intent = None;
+        self.selected.clear();
+        self.verification = Value::Null;
+    }
+
+    fn update_run(&mut self, data: &Value) {
+        if data["run"]["id"] != self.detail["run"]["id"]
+            || data["run"]["attempt"] != self.detail["run"]["attempt"]
+            || data["assets"] != self.detail["assets"]
+        {
+            self.verification = Value::Null;
+        }
+        self.detail = data.clone();
+        self.screen = Screen::Run;
     }
 
     fn release(&self, i: usize) -> &Value {
@@ -313,7 +392,7 @@ impl Releases {
 impl Sheet for Releases {
     fn title(&self) -> String {
         tr(match self.screen {
-            Screen::Home => "desk.releases",
+            Screen::Home | Screen::Recovery => "desk.releases",
             Screen::Runs => "releaseDesk.runs",
             Screen::Run => "releaseDesk.jobs",
             Screen::Logs => "releaseDesk.logs",
@@ -332,7 +411,9 @@ impl Sheet for Releases {
         700.0
     }
     fn can_go_back(&self) -> bool {
-        !self.pending && self.screen != Screen::Home
+        !self.pending
+            && self.approval.is_none()
+            && !matches!(self.screen, Screen::Home | Screen::Recovery)
     }
 
     fn draw(
@@ -358,7 +439,10 @@ impl Sheet for Releases {
     }
 
     fn click(&mut self, cx: &mut Cx, id: &str, ops: &mut SheetOps) -> SheetFlow {
-        if self.pending || self.approval.is_some() {
+        if self.pending
+            || self.approval.is_some()
+            || (self.screen == Screen::Recovery && id != "inspect")
+        {
             return SheetFlow::Stay;
         }
         self.error = None;
@@ -369,7 +453,7 @@ impl Sheet for Releases {
             }
             "inspect" | "runs" | "history" => self.request(cx, ops, id, json!({})),
             "run" => self.request(cx, ops, "run", json!({"run":self.detail["run"]["id"]})),
-            "retry" => self.preview(cx, ops, json!({"kind":"retry","run":self.detail["run"]["id"]})),
+            "retry" => self.preview(cx, ops, json!({"kind":"retry","run":self.detail["run"]["id"],"attempt":self.detail["run"]["attempt"]})),
             "prepare" => self.screen = Screen::Prepare,
             "generate" => self.request(cx, ops, "prepare", json!({"version":self.version.text().trim()})),
             "commit" => self.screen = Screen::Commit,
@@ -437,7 +521,9 @@ impl Sheet for Releases {
                 Screen::Runs => ("runs", json!({})),
                 _ => return SheetFlow::Stay,
             };
-            self.send(ops, action, input, &format!("live:{}", self.generation));
+            if !self.send(ops, action, input, &format!("live:{}", self.generation)) {
+                self.error = Some(tr("work.unavailable"));
+            }
         }
         SheetFlow::Stay
     }
@@ -449,23 +535,36 @@ impl Sheet for Releases {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) -> SheetFlow {
-        let action = if let Some(generation) = tag.strip_prefix("live:") {
-            if generation.parse().ok() != Some(self.generation) {
-                return SheetFlow::Stay;
-            }
-            if self.screen == Screen::Runs {
-                "runs"
-            } else {
-                "run"
-            }
-        } else {
-            self.pending = false;
-            tag
+        let Some((action, generation)) = tag.split_once(':') else {
+            // Best-effort cancellation has no UI state to settle.
+            return SheetFlow::Stay;
         };
-        let data = match desk::result(ops, &self.target, result) {
+        if generation.parse().ok() != Some(self.generation) {
+            return SheetFlow::Stay;
+        }
+        let action = match action {
+            "live" if self.screen == Screen::Runs => "runs",
+            "live" if self.screen == Screen::Run => "run",
+            "live" => return SheetFlow::Stay,
+            _ if !std::mem::take(&mut self.pending) => return SheetFlow::Stay,
+            _ => action,
+        };
+        let response = desk::result(ops, &self.target, result).and_then(|data| {
+            let valid = match action {
+                "preview" => self
+                    .intent
+                    .as_ref()
+                    .is_some_and(|i| i.matches(&self.checkout, data)),
+                "confirm" => self.intent.as_ref().is_some_and(|i| i.acknowledged(data)),
+                _ => true,
+            };
+            valid.then_some(data).ok_or_else(|| tr("work.unavailable"))
+        });
+        let data = match response {
             Ok(data) => data,
             Err(error) => {
                 let message = if action == "confirm" {
+                    self.recover();
                     format!("{}\n{error}", tr("releaseDesk.unknown"))
                 } else {
                     error
@@ -477,10 +576,16 @@ impl Sheet for Releases {
         };
         match action {
             "inspect" => {
-                if data["sha"] != self.checkout["sha"] || data["repo"] != self.checkout["repo"] {
+                if ["sha", "repo", "branch"]
+                    .iter()
+                    .any(|&key| data[key] != self.checkout[key])
+                {
                     self.version.set_text(cx, j::text(data, "next"));
                     self.generated = Value::Null;
+                    self.workflow = Value::Null;
+                    self.inputs.clear();
                 }
+                self.verification = Value::Null;
                 self.selected.clear();
                 self.checkout = data.clone();
                 self.screen = Screen::Home;
@@ -489,15 +594,13 @@ impl Sheet for Releases {
                 self.runs = data.clone();
                 self.screen = Screen::Runs;
             }
-            "run" => {
-                self.detail = data.clone();
-                self.screen = Screen::Run;
-            }
+            "run" => self.update_run(data),
             "logs" => {
                 self.logs = data.clone();
                 self.screen = Screen::Logs;
             }
             "history" => {
+                self.verification = Value::Null;
                 self.versions = data.clone();
                 self.screen = Screen::Versions;
             }
@@ -524,22 +627,26 @@ impl Sheet for Releases {
                 self.generated = data.clone();
             }
             "workflow" => {
-                let current = j::text(&self.checkout, "version");
-                self.inputs = j::array(data, "fields")
-                    .iter()
-                    .map(|field| Input::new(field, current))
-                    .collect();
-                self.workflow = data.clone();
+                if self.workflow != *data {
+                    let current = j::text(&self.checkout, "version");
+                    self.inputs = j::array(data, "fields")
+                        .iter()
+                        .map(|field| Input::new(field, current))
+                        .collect();
+                    self.workflow = data.clone();
+                }
                 self.screen = Screen::Dispatch;
             }
             "preview" => {
                 let (title, message, confirm) = confirmation(&self.target.server_id, &data["plan"]);
-                self.approval = Some(j::text(data, "token").to_string());
+                let token = j::text(data, "token");
+                self.approval = Some(token.to_owned());
                 return SheetFlow::Push(Box::new(ConfirmSheet::new(
-                    ops, &title, &message, &confirm, true, "release",
+                    ops, &title, &message, &confirm, true, token,
                 )));
             }
             "confirm" => {
+                self.intent = None;
                 let message = if let Some(sha) = data["commitSha"].as_str() {
                     self.message.set_text(cx, "");
                     tr_args("releaseDesk.committed", &[("sha", sha)])
@@ -565,26 +672,70 @@ impl Sheet for Releases {
         value: &Value,
         ops: &mut SheetOps,
     ) -> SheetFlow {
-        if tag == "release"
-            && let Some(token) = self.approval.take()
-        {
+        if !self.pending && self.approval.as_deref() == Some(tag) {
             if value == true {
-                self.request(cx, ops, "confirm", json!({"token":token}));
+                self.approval = None;
+                self.request(cx, ops, "confirm", json!({"token":tag}));
+                if !self.pending {
+                    self.recover();
+                }
             } else {
+                self.cancel_preview(ops);
                 self.schedule(cx);
             }
         }
         SheetFlow::Stay
     }
 
-    fn closed(&mut self, cx: &mut Cx, _: &mut SheetOps) {
+    fn closed(&mut self, cx: &mut Cx, ops: &mut SheetOps) {
         self.cancel_poll(cx);
+        self.cancel_preview(ops);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_publication_preview_and_missing_acknowledgement_are_not_accepted() {
+        let checkout = json!({"repo":"owner/repo","branch":"main","sha":"123"});
+        let intent = Intent {
+            kind: "dispatch".into(),
+            workflow: Some("build.yml".into()),
+            publish: Some(false),
+        };
+        let mut data = json!({"token":"one","plan":{"repo":"owner/repo","branch":"main","sha":"123",
+            "kind":"dispatch","details":{"workflow":"build.yml","body":{"inputs":{}}}}});
+        assert!(!intent.matches(&checkout, &data));
+        data["plan"]["details"]["body"]["inputs"]["publish"] = json!("true");
+        assert!(!intent.matches(&checkout, &data));
+        data["plan"]["details"]["body"]["inputs"]["publish"] = json!("false");
+        assert!(intent.matches(&checkout, &data));
+        data["plan"]["branch"] = json!("other");
+        assert!(!intent.matches(&checkout, &data));
+        assert!(!intent.acknowledged(&json!({"success":true})));
+        assert!(!intent.acknowledged(&json!({"kind":"dispatch","success":false})));
+        assert!(intent.acknowledged(&json!({"kind":"dispatch","success":true})));
+    }
+
+    #[test]
+    fn refreshed_run_cannot_keep_verification_for_a_previous_attempt_or_asset() {
+        let mut sheet = Releases::new(
+            "host · /repo".into(),
+            PanelTarget::agent("host", "workspace", "/repo", "source", ""),
+        );
+        let mut run = json!({"run":{"id":1,"attempt":1},"assets":[{"id":10,"expired":false}]});
+        sheet.update_run(&run);
+        sheet.verification = json!({"verified":true});
+        run["run"]["attempt"] = json!(2);
+        sheet.update_run(&run);
+        assert!(sheet.verification.is_null());
+        sheet.verification = json!({"verified":true});
+        run["assets"][0]["expired"] = json!(true);
+        sheet.update_run(&run);
+        assert!(sheet.verification.is_null());
+    }
 
     #[test]
     fn native_build_and_publication_do_not_share_the_workflow_default() {

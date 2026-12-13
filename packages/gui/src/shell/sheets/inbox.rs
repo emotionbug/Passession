@@ -7,7 +7,7 @@ use makepad_widgets::*;
 use paseo_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 
-use super::{Sheet, SheetFlow, SheetOps, action_label, hint, separator};
+use super::{Sheet, SheetFlow, SheetOps, action_label, desk, hint, separator};
 use crate::common::paint::{Font, rect};
 use crate::common::widgets::{
     RowMetrics, STATUS_BUCKET_ORDER, StatusBucket, agent_live_status_bucket, status_dot_color,
@@ -133,6 +133,10 @@ impl Entry {
 
 impl Inbox {
     fn update(&mut self, state: &CoreState) {
+        self.update_matching(state, |_, _| true);
+    }
+
+    fn update_matching(&mut self, state: &CoreState, include: impl Fn(&str, &Value) -> bool) {
         let hosts = hosts::hosts(state);
         let sources: Vec<_> = hosts
             .iter()
@@ -156,7 +160,11 @@ impl Inbox {
             for row in directory.agents.iter() {
                 let agent = j::agent_of(row);
                 let id = j::text(agent, "id");
-                if id.is_empty() || hosts::is_archived(agent) || agent["internal"] == true {
+                if id.is_empty()
+                    || hosts::is_archived(agent)
+                    || agent["internal"] == true
+                    || !include(h.server_id(), agent)
+                {
                     continue;
                 }
                 let jobs = jobs(agent);
@@ -210,21 +218,19 @@ impl Sheet for Inbox {
         x: f64,
         y: f64,
         w: f64,
-        _: bool,
+        interactive: bool,
     ) -> f64 {
-        let mut top = y;
         let p = ui.p;
-        top += action(
+        let mut top = y + desk::pair(
             ui,
             cx,
-            x,
-            top,
-            w,
-            "briefing",
-            "history",
-            &tr("desk.briefing"),
+            rect(x, y, w, 0.0),
+            interactive,
+            [
+                ("briefing", "history", &tr("desk.briefing")),
+                ("alerts", "bell", &tr("work.alerts")),
+            ],
         );
-        top += action(ui, cx, x, top, w, "alerts", "bell", &tr("work.alerts"));
         let spec = ui.spec(Font::Medium, 12.0, p.foreground);
         let height =
             (ui.painter.line_height(cx, spec) + 12.0).max(if ui.compact { 44.0 } else { 32.0 });
@@ -294,6 +300,10 @@ impl Sheet for Inbox {
             .filter(|r| r.matches(self.filter))
             .take(limit)
         {
+            if ui.hits.clip_bounds(rect(x, top, w, height)).size.y <= 0.0 {
+                top += height;
+                continue;
+            }
             let agent = j::agent_of(&entry.row);
             let source = &self.hosts[entry.host];
             let slots = metrics.layout(rect(x, top, w, height), 6.0, 16.0, 44.0, 8.0);
@@ -393,6 +403,13 @@ pub(super) fn live_host<'a>(state: &'a CoreState, server: &str) -> Option<hosts:
     hosts::host(state, server).filter(|host| host.server_id() == server && host.connected())
 }
 
+fn directory_revision(host: hosts::Host<'_>) -> Option<(u64, u64, &'static str)> {
+    host.0["directoryKey"]
+        .as_u64()
+        .zip(host.1)
+        .map(|(key, directory)| (key, directory.revision, crate::common::locale_tag()))
+}
+
 pub(super) fn session(state: &CoreState, server: &str, id: &str) -> Option<PanelTarget> {
     let host = live_host(state, server)?;
     let agent = host
@@ -431,7 +448,7 @@ pub(super) fn open_destination(ops: &mut SheetOps, effect: UiEffect) {
     });
 }
 
-fn navigate(ops: &mut SheetOps, target: PanelTarget, background: bool) {
+pub(super) fn navigate(ops: &mut SheetOps, target: PanelTarget, background: bool) {
     ops.run(move |shell, cx, ui| {
         overlays::dismiss_all(shell, cx, ui);
         if shell.data.page.is_some() {
@@ -513,9 +530,11 @@ pub(crate) fn tools(
         children: Vec::new(),
         children_error: None,
         context: None,
+        revision: None,
         background: false,
         group: None,
         has_desk: false,
+        linked: false,
     };
     if tail(&mut ops, &sheet.target, 16, "preview") {
         sheet.preview = Some(tr("work.loading"));
@@ -535,17 +554,19 @@ pub(crate) fn tools(
 struct SessionTools {
     target: PanelTarget,
     context: Option<String>,
+    revision: Option<(u64, u64, &'static str)>,
     background: bool,
     preview: Option<String>,
     children: Vec<PanelTarget>,
     children_error: Option<String>,
     group: Option<usize>,
     has_desk: bool,
+    linked: bool,
 }
 
 const GROUPS: [(&str, &str, std::ops::Range<usize>); 3] = [
     ("desk.environment", "settings-2", 3..8),
-    ("desk.execution", "workflow", 8..12),
+    ("desk.execution", "workflow", 9..12),
     ("desk.delivery", "package", 12..15),
 ];
 
@@ -569,7 +590,20 @@ impl Sheet for SessionTools {
         tr("work.tools")
     }
     fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
-        let Some((host, agent)) = session_owner(state, &self.target) else {
+        let Some(host) = live_host(state, &self.target.server_id) else {
+            self.context = None;
+            self.revision = None;
+            return;
+        };
+        self.has_desk = host.supports("agentDesk")
+            && !self.target.workspace_id.is_empty()
+            && !self.target.cwd.is_empty();
+        let revision = directory_revision(host);
+        if revision.is_some() && self.revision == revision {
+            return;
+        }
+        self.revision = revision;
+        let Some((_, agent)) = session_owner(state, &self.target) else {
             self.context = None;
             return;
         };
@@ -589,7 +623,7 @@ impl Sheet for SessionTools {
         }
         self.context = Some(context);
         self.background = jobs.is_some();
-        self.has_desk = host.supports("agentDesk");
+        self.linked = desk::project(host, &self.target).is_some();
     }
     fn draw(
         &mut self,
@@ -599,7 +633,7 @@ impl Sheet for SessionTools {
         x: f64,
         y: f64,
         w: f64,
-        _: bool,
+        interactive: bool,
     ) -> f64 {
         let Some(context) = &self.context else {
             return hint(ui, cx, x, y, w, &tr("work.unavailable"), true);
@@ -628,9 +662,51 @@ impl Sheet for SessionTools {
             );
         }
         top += separator(ui, cx, x, top, w);
-        for &(id, icon) in &super::desk::TOOLS[..3] {
-            top += action(ui, cx, x, top, w, id, icon, &tr(&format!("desk.{id}")));
+        if self.linked {
+            if self.has_desk {
+                top += desk::pair(
+                    ui,
+                    cx,
+                    rect(x, top, w, 0.0),
+                    interactive,
+                    [
+                        ("overview", "layout-dashboard", &tr("desk.overview")),
+                        ("missions", "columns-3", &tr("desk.missions")),
+                    ],
+                );
+            } else {
+                top += action(
+                    ui,
+                    cx,
+                    x,
+                    top,
+                    w,
+                    "overview",
+                    "layout-dashboard",
+                    &tr("desk.overview"),
+                );
+            }
+            top += desk::pair(
+                ui,
+                cx,
+                rect(x, top, w, 0.0),
+                interactive,
+                [
+                    ("briefing", "history", &tr("desk.briefing")),
+                    ("lineage", "git-branch", &tr("desk.lineage")),
+                ],
+            );
         }
+        top += desk::pair(
+            ui,
+            cx,
+            rect(x, top, w, 0.0),
+            interactive,
+            [
+                ("review", "circle-check", &tr("work.review")),
+                ("handoff", "arrow-right", &tr("work.handoff")),
+            ],
+        );
         if self.has_desk {
             top += separator(ui, cx, x, top, w);
             for (i, (label, icon, range)) in GROUPS.into_iter().enumerate() {
@@ -646,7 +722,7 @@ impl Sheet for SessionTools {
                     &tr(label),
                 );
                 if expanded {
-                    for &(id, icon) in &super::desk::TOOLS[range] {
+                    for &(id, icon) in &desk::TOOLS[range] {
                         top += action(
                             ui,
                             cx,
@@ -664,8 +740,6 @@ impl Sheet for SessionTools {
         top += separator(ui, cx, x, top, w);
         for (id, icon, key) in [
             ("teams", "users", "work.teams"),
-            ("handoff", "arrow-right", "work.handoff"),
-            ("review", "circle-check", "work.review"),
             ("workflows", "calendar-clock", "workflows.title"),
             ("extensions", "blocks", "extensions.title"),
         ] {
@@ -719,27 +793,14 @@ impl Sheet for SessionTools {
             self.group = (self.group != Some(i)).then_some(i);
             return SheetFlow::Stay;
         }
-        if let Some(&(area, _)) = super::desk::TOOLS.iter().find(|(area, _)| *area == id) {
-            super::desk::launch(ops, self.target.clone(), area);
-            return SheetFlow::Stay;
-        }
         let target = commands::navigation_agent_target(&self.target.server_id, agent, None);
-        let open = match id {
-            "open" | "jobs" => {
-                navigate(ops, target, id == "jobs");
-                return SheetFlow::Stay;
-            }
-            "teams" => super::teams::open,
-            "handoff" => super::handoff::open,
-            "review" => super::review_center::open,
-            "workflows" => super::workflows::open,
-            "extensions" => super::extensions::open,
-            _ => return SheetFlow::Stay,
-        };
-        ops.run(move |shell, cx, ui| {
-            overlays::dismiss_all(shell, cx, ui);
-            open(shell, cx, ui, target);
-        });
+        if matches!(id, "open" | "jobs") {
+            navigate(ops, target, id == "jobs");
+        } else if let Some(&(area, _)) = desk::TOOLS.iter().find(|(area, _)| *area == id) {
+            ops.run(move |shell, cx, ui| {
+                desk::open_from(shell, cx, ui, target, area, desk::Origin::Tools);
+            });
+        }
         SheetFlow::Stay
     }
     fn on_response(
@@ -876,6 +937,35 @@ mod tests {
         assert!(session_owner(&state, &target).is_none());
         state.directories = Arc::new([(2, directory("first", Value::Null))].into());
         assert!(session_owner(&state, &target).is_some());
+    }
+
+    #[test]
+    fn dashboard_and_mission_shortcuts_follow_the_selected_host_capabilities() {
+        let mut state = CoreState::new(json!({"hosts":[
+            {"serverId":"old","directoryKey":1,"status":"connected"},
+            {"serverId":"new","directoryKey":2,"status":"connected",
+                "serverInfo":{"features":{"agentDesk":true}}}
+        ]}));
+        let directory = Arc::new(DirectorySnapshot {
+            workspaces: Arc::new(vec![Arc::new(json!({"id":"ws", "projectId":"p"}))]),
+            agents: [Arc::new(
+                json!({"id":"same","cwd":"/repo","workspaceId":"ws"}),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        state.directories = Arc::new([(1, directory.clone()), (2, directory)].into());
+        let has = |state: &CoreState, server: &str, key: &str| {
+            let target = PanelTarget::agent(server, "ws", "/repo", "same", "");
+            desk::tools(state, &target).any(|(area, _)| area == key)
+        };
+        assert!(has(&state, "old", "overview"));
+        assert!(!has(&state, "old", "missions"));
+        assert!(has(&state, "new", "missions"));
+        state.value_mut()["hosts"][1]["status"] = json!("disconnected");
+        assert!(!has(&state, "new", "missions"));
+        assert!(!has(&state, "new", "overview"));
     }
 
     #[test]

@@ -353,7 +353,9 @@ struct Snap {
     error: Option<String>,
     notice: Option<String>,
     sync: SyncStatus,
+    history_unavailable: bool,
     execution: ExecutionStatus,
+    preparation_unavailable: bool,
     preparation_error: Option<String>,
     preparation_retrying: bool,
     child_refreshing: bool,
@@ -406,7 +408,9 @@ impl Snap {
             error: s.error.clone(),
             notice: s.notice.clone(),
             sync: s.sync_status(),
+            history_unavailable: s.history_unavailable(),
             execution: s.execution(),
+            preparation_unavailable: s.preparation_unavailable(),
             preparation_error: s.preparation_error(),
             preparation_retrying: s.preparation_retrying(),
             child_refreshing: s.child_refreshing(),
@@ -1484,6 +1488,7 @@ impl ChatPanel {
                     let chrome_changed = self.snap.as_ref().is_none_or(|old| {
                         old.sync != snap.sync
                             || old.error != snap.error
+                            || old.history_unavailable != snap.history_unavailable
                             || old.execution != snap.execution
                             || old.preparation_error != snap.preparation_error
                             || can_recover_model(&old.agent) != can_recover_model(&snap.agent)
@@ -4898,14 +4903,20 @@ impl Widget for ChatPanel {
             {
                 callouts.push(Callout::SyncError {
                     retrying: s.sync == SyncStatus::Retrying,
+                    history_unavailable: s.history_unavailable,
                 });
             }
-            if !subagent && !archived && s.execution != ExecutionStatus::Ready {
+            let same_failure = connected && s.history_unavailable && s.preparation_unavailable;
+            if !subagent && !archived && s.execution != ExecutionStatus::Ready && !same_failure {
                 callouts.push(Callout::Preparation {
                     subagent: false,
                     failed: s.execution == ExecutionStatus::Failed,
                     recover_model: self.composer_shown() && can_recover_model(&s.agent),
-                    error: s.preparation_error.clone(),
+                    error: if s.preparation_unavailable {
+                        Some(super::session::unavailable_history_message())
+                    } else {
+                        s.preparation_error.clone()
+                    },
                     retrying: s.preparation_retrying,
                 });
             }
@@ -5729,6 +5740,12 @@ impl ChatPanel {
             });
         }
         if let (Some(message), SyncStatus::Error) = (&snap.error, snap.sync) {
+            // A missing provider transcript is retryable, unlike a deleted agent.
+            if snap.history_unavailable {
+                return Some(NonReady::LoadError(
+                    super::session::unavailable_history_message(),
+                ));
+            }
             let lower = message.to_lowercase();
             if lower.contains("agent not found") || lower.contains("not found") {
                 return Some(NonReady::NotFound);
@@ -7828,9 +7845,15 @@ mod reading_hold_tests {
                 let start = Instant::now();
                 for step in 1..=24 {
                     let at = step * panel.items.len() / 25;
-                    panel.list.as_portal_list().set_first_id_and_scroll(at, -4.0);
+                    panel
+                        .list
+                        .as_portal_list()
+                        .set_first_id_and_scroll(at, -4.0);
                     paint(&mut cx, &mut panel, &mut ui);
-                    assert!(panel.presentations.recent.len() <= 128.max(panel.presentations.mounted.len()));
+                    assert!(
+                        panel.presentations.recent.len()
+                            <= 128.max(panel.presentations.mounted.len())
+                    );
                 }
                 let scroll = start.elapsed();
                 let full = Rc::downgrade(&panel.stream_rows);
@@ -7840,7 +7863,10 @@ mod reading_hold_tests {
                 paint(&mut cx, &mut panel, &mut ui);
                 let trim = start.elapsed();
                 assert!(full.upgrade().is_none());
-                assert_eq!(panel.snap.as_ref().unwrap().timeline.len(), RETAINED_ENTRIES);
+                assert_eq!(
+                    panel.snap.as_ref().unwrap().timeline.len(),
+                    RETAINED_ENTRIES
+                );
 
                 let source = "한글 **‘버전’**을 `<b>` <i>ready</i> [label](<path>)\n\n```rust\nlet n = 1;\n```\n\n".repeat(count / 25);
                 let bytes = source.len();
@@ -7853,7 +7879,11 @@ mod reading_hold_tests {
                         ("row", "host", &key.agent_id),
                         entry.clone(),
                         false,
-                        ParseOptions { root: None, linkify: true, find: None },
+                        ParseOptions {
+                            root: None,
+                            linkify: true,
+                            find: None,
+                        },
                         0.0,
                         |_| false,
                     );
@@ -7882,7 +7912,10 @@ mod reading_hold_tests {
                         }).unwrap();
                     });
                     paint(&mut cx, &mut panel, &mut ui);
-                    assert_eq!(panel.stream_rows[0].entry["item"]["text"], format!("session {id}"));
+                    assert_eq!(
+                        panel.stream_rows[0].entry["item"]["text"],
+                        format!("session {id}")
+                    );
                     panel.set_visible(&mut cx, false);
                     panel.set_visible(&mut cx, true);
                     paint(&mut cx, &mut panel, &mut ui);

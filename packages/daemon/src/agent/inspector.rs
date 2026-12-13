@@ -27,14 +27,19 @@ fn array(value: &Value) -> &[Value] {
 }
 
 fn push_bounded(list: &mut Value, sample: Value) {
-    if list.is_null() {
+    if !list.is_array() {
         *list = json!([]);
     }
     let list = list.as_array_mut().expect("inspector sample array");
-    if list.len() == TURNS {
-        list.remove(0);
+    if list.len() >= TURNS {
+        list.drain(..=list.len() - TURNS);
     }
     list.push(sample);
+}
+
+fn samples(list: &Value) -> &[Value] {
+    let list = array(list);
+    &list[list.len().saturating_sub(TURNS)..]
 }
 
 fn timestamp(value: &Value) -> Option<i64> {
@@ -47,18 +52,20 @@ fn timestamp(value: &Value) -> Option<i64> {
 fn counters(usage: &Value) -> Value {
     let mut result = json!({});
     for field in COUNTERS {
-        if let Some(n) = usage[field]
-            .as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-        {
-            result[field] = json!(n as u64);
+        if let Some(n) = usage[field].as_u64().or_else(|| {
+            usage[field]
+                .as_f64()
+                .filter(|n| *n >= 0.0 && *n < u64::MAX as f64 && n.fract() == 0.0)
+                .map(|n| n as u64)
+        }) {
+            result[field] = json!(n);
         }
     }
     result
 }
 
 fn is_build(command: &str) -> bool {
-    let mut words = command.split_ascii_whitespace();
+    let mut words = command[..command.floor_char_boundary(4096)].split_ascii_whitespace();
     let tool = words
         .next()
         .and_then(|word| word.rsplit(['/', '\\']).next());
@@ -109,9 +116,16 @@ fn advance(turn: &mut Value, now: i64) {
     turn["at"] = json!(now);
 }
 
+// Notices and messages use tool cards for presentation, not tool execution.
+fn tool_call(item: &Value) -> bool {
+    item["type"] == "tool_call"
+        && item["metadata"]["synthetic"] != true
+        && !item["agentMessage"].is_object()
+}
+
 pub(super) fn record(snapshot: &mut Value, event: &Value) {
     let kind = event["type"].as_str().unwrap_or_default();
-    if kind == "timeline" && event["item"]["type"] != "tool_call" {
+    if kind == "timeline" && !tool_call(&event["item"]) {
         // Most calls are streaming text. An accepted foreground start may
         // precede the first provider lifecycle event.
         if !snapshot["activeTurnId"].is_string()
@@ -186,32 +200,50 @@ fn record_at(snapshot: &mut Value, event: &Value, now: i64) {
     if turn["endMs"].is_number() {
         return;
     }
-    advance(turn, now);
     let item = &event["item"];
-    if item["type"] == "tool_call" {
-        let Some(call) = item["callId"].as_str().filter(|v| v.len() <= 1024) else {
+    if tool_call(item) {
+        let Some(call) = item["callId"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 1024)
+        else {
             turn["partial"] = json!(true);
             return;
         };
-        let key = hex::encode(&Sha256::digest(call.as_bytes())[..12]);
+        let mut key = [0; 24];
+        hex::encode_to_slice(&Sha256::digest(call.as_bytes())[..12], &mut key)
+            .expect("two hex digits per byte");
+        let key = std::str::from_utf8(&key).expect("ASCII hex");
         if item["status"] == "running" {
-            if turn["open"]
-                .as_object()
-                .is_some_and(|calls| calls.len() >= 32)
+            let build = item["detail"]["type"] == "shell"
+                && item["detail"]["command"].as_str().is_some_and(is_build);
+            // Streaming output often replaces a running card many times. It
+            // doesn't change the interval or consume another concurrent slot.
+            let previous = turn["open"][key].as_bool();
+            if previous == Some(build) && turn["waiting"] == waiting {
+                return;
+            }
+            advance(turn, now);
+            if previous.is_none()
+                && turn["open"]
+                    .as_object()
+                    .is_some_and(|calls| calls.len() >= 32)
             {
                 turn["partial"] = json!(true);
             } else {
-                let build = item["detail"]["type"] == "shell"
-                    && item["detail"]["command"].as_str().is_some_and(is_build);
                 turn["open"][key] = json!(build);
             }
-        } else if turn["open"]
-            .as_object_mut()
-            .and_then(|calls| calls.remove(&key))
-            .is_none()
-        {
-            turn["partial"] = json!(true);
+        } else {
+            advance(turn, now);
+            if turn["open"]
+                .as_object_mut()
+                .and_then(|calls| calls.remove(key))
+                .is_none()
+            {
+                turn["partial"] = json!(true);
+            }
         }
+    } else {
+        advance(turn, now);
     }
     if finished {
         if turn["open"]
@@ -235,12 +267,10 @@ fn record_at(snapshot: &mut Value, event: &Value, now: i64) {
 // Bound traversal of arbitrary structured tool results, including nested data.
 fn bytes(value: &Value) -> u64 {
     fn visit(value: &Value, remaining: &mut usize, depth: usize) -> u64 {
-        if *remaining == 0 || depth == 0 {
-            return 0;
-        }
         *remaining -= 1;
         match value {
             Value::String(s) => s.len() as u64,
+            Value::Array(_) | Value::Object(_) if depth == 1 => 0,
             Value::Array(items) => {
                 let mut size = 0;
                 for item in items {
@@ -300,6 +330,9 @@ impl Content {
                         };
                     }
                 }
+            }
+            Some("tool_call") if !tool_call(item) => {
+                self.text += bytes(&item["detail"]["text"]);
             }
             Some("tool_call") => {
                 let detail = &item["detail"];
@@ -380,17 +413,19 @@ fn compactions(markers: &[&Value], windows: &[Value]) -> Vec<Value> {
             let time = timestamp(&row["timestamp"]);
             let adjacent =
                 |index: usize| markers.get(index).and_then(|r| timestamp(&r["timestamp"]));
+            let previous = i.checked_sub(1).and_then(adjacent);
+            let next = adjacent(i + 1);
             let earlier = time.and_then(|at| {
                 windows.iter().rev().find(|s| {
-                    s[0].as_i64().is_some_and(|ms| {
-                        ms < at && (i == 0 || adjacent(i - 1).is_some_and(|t| ms > t))
-                    })
+                    s[0].as_i64()
+                        .is_some_and(|ms| ms < at && (i == 0 || previous.is_some_and(|t| ms > t)))
                 })
             });
             let later = time.and_then(|at| {
                 windows.iter().find(|s| {
-                    s[0].as_i64()
-                        .is_some_and(|ms| ms > at && adjacent(i + 1).is_none_or(|t| ms < t))
+                    s[0].as_i64().is_some_and(|ms| {
+                        ms > at && (i + 1 == markers.len() || next.is_some_and(|t| ms < t))
+                    })
                 })
             });
             let completed = item["status"] == "completed";
@@ -432,6 +467,7 @@ fn path_key<'a>(path: &'a str, cwd: &str) -> Option<&'a str> {
         return None;
     }
     let relative = relative.strip_prefix(".").unwrap_or(relative).to_str()?;
+    let relative = relative.strip_suffix(":raw").unwrap_or(relative);
     let file = relative
         .rsplit_once(':')
         .filter(|(_, suffix)| {
@@ -441,6 +477,7 @@ fn path_key<'a>(path: &'a str, cwd: &str) -> Option<&'a str> {
                     .all(|b| b.is_ascii_digit() || b"-,+".contains(&b))
         })
         .map_or(relative, |(file, _)| file);
+    let file = file.strip_suffix(":raw").unwrap_or(file);
     (!file.is_empty()).then_some(file)
 }
 
@@ -456,6 +493,7 @@ fn file_label(path: &str) -> Option<&str> {
         || !name
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        || super::memory::sensitive(name)
     {
         return None;
     }
@@ -487,7 +525,7 @@ fn report(page: &Value, journal: &Value, cwd: &str) -> Value {
             continue;
         }
         let size = content.add(item);
-        if item["type"] == "tool_call" {
+        if tool_call(item) {
             let detail = &item["detail"];
             let kind = match detail["type"].as_str() {
                 Some("read") => "read",
@@ -514,11 +552,13 @@ fn report(page: &Value, journal: &Value, cwd: &str) -> Value {
             }
         } else if !matches!(
             item["type"].as_str(),
-            Some("user_message" | "assistant_message" | "reasoning")
+            Some("user_message" | "assistant_message" | "reasoning" | "tool_call")
         ) {
             continue;
         }
-        let id = row["turnId"].as_str();
+        let id = row["turnId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256);
         let starts = groups.last().is_none_or(|g| match id {
             Some(id) => g.id != Some(id),
             None => item["type"] == "user_message",
@@ -537,7 +577,7 @@ fn report(page: &Value, journal: &Value, cwd: &str) -> Value {
         }
         group.size += size;
     }
-    let samples = array(&journal["turns"]);
+    let recorded = samples(&journal["turns"]);
     let turns: Vec<_> = groups
         .iter()
         .rev()
@@ -545,7 +585,7 @@ fn report(page: &Value, journal: &Value, cwd: &str) -> Value {
         .map(|group| {
             let sample = group
                 .id
-                .and_then(|id| samples.iter().find(|turn| turn["id"] == id));
+                .and_then(|id| recorded.iter().rev().find(|turn| turn["id"] == id));
             let usage = sample
                 .filter(|turn| turn["usage"].is_object())
                 .map(|turn| &turn["usage"]);
@@ -571,8 +611,8 @@ fn report(page: &Value, journal: &Value, cwd: &str) -> Value {
         json!({"seq":seq,"file":file_label(path),"count":count,"tokens":tokens(size)})
     }).collect();
     json!({"rows":rows.len(),"older":page["hasOlder"] == true,
-        "turns":turns,"time":timing(samples, &groups),"outputs":outputs,"repeated":repeated,
-        "compactions":compactions(&markers, array(&journal["windows"])),
+        "turns":turns,"time":timing(recorded, &groups),"outputs":outputs,"repeated":repeated,
+        "compactions":compactions(&markers, samples(&journal["windows"])),
         "conversation":tokens(content.text),"tools":tokens(content.tools),
         "attachments":tokens(content.attachments),"images":content.images,"files":content.files})
 }
@@ -591,8 +631,10 @@ pub(super) async fn execute(
     let app = manager.app()?;
     let entry = app.providers.entry(provider).ok();
     let family = entry.as_ref().map_or(provider, |p| p.spec.family.as_str());
+    // Tail pages expand to cover overlapping sequence ranges for sync. This
+    // view only needs the most recent projected rows, even for long-lived cards.
     let page = manager
-        .observe_timeline(id, &json!({"direction":"tail","limit":ROWS}))
+        .observe_timeline(id, &json!({"direction":"before","limit":ROWS}))
         .await?;
     let mut data = report(&page, &agent[KEY], cwd);
     drop(page);
@@ -761,6 +803,149 @@ mod tests {
     }
 
     #[test]
+    fn projected_notices_are_not_tool_runs_or_outputs() {
+        let mut snapshot = json!({"activeTurnId":"t"});
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_started","turnId":"t"}),
+            0,
+        );
+        let mut rows = Vec::new();
+        for item in [
+            json!({"type":"tool_call","status":"completed","callId":"notice",
+                "metadata":{"synthetic":true},"detail":{"type":"plain_text","text":"notice!!"}}),
+            json!({"type":"tool_call","status":"completed","callId":"sender",
+                "agentMessage":{"text":"sent"},"detail":{"type":"plain_text","text":"sent"}}),
+        ] {
+            record_at(&mut snapshot, &json!({"type":"timeline","item":item}), 1);
+            rows.push(json!({"turnId":"t","item":item}));
+        }
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_completed","turnId":"t"}),
+            10,
+        );
+        let data = report(&json!({"rows":rows}), &snapshot[KEY], "/repo");
+        assert_eq!(data["conversation"], 3);
+        assert_eq!(data["tools"], 0);
+        assert_eq!(data["turns"][0]["added"], 3);
+        assert!(array(&data["outputs"]).is_empty());
+        assert_eq!(data["time"]["partial"], false);
+    }
+
+    #[test]
+    fn read_ranges_are_local_and_preserve_first_output_attribution() {
+        let rows: Vec<_> = [
+            "src/lib.rs:raw:1-5",
+            "../other/lib.rs",
+            "src/lib.rs:8+2:raw",
+            "./src/lib.rs",
+            "https://example.test/lib.rs",
+            "../other/lib.rs",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            json!({"seqStart":i+1,"item":{"type":"tool_call","status":"completed",
+            "detail":{"type":"read","filePath":path,"content":"1234"}}})
+        })
+        .collect();
+        let data = report(&json!({"rows":rows}), &Value::Null, "/repo");
+        assert_eq!(
+            data["repeated"],
+            json!([{"seq":1,"file":"lib.rs","count":3,"tokens":3}])
+        );
+        assert_eq!(data["tools"], 6);
+    }
+
+    #[test]
+    fn sensitive_basenames_keep_the_read_counts_but_not_the_name() {
+        let rows: Vec<_> = (1..=2)
+            .map(|seq| {
+                json!({"seqStart":seq,"item":{"type":"tool_call","status":"completed",
+                "detail":{"type":"read","filePath":"src/api-key.json","content":"private data"}}})
+            })
+            .collect();
+        let data = report(&json!({"rows":rows}), &Value::Null, "/repo");
+        assert_eq!(data["repeated"][0]["count"], 2);
+        assert_eq!(data["repeated"][0]["tokens"], 6);
+        assert!(data["repeated"][0]["file"].is_null());
+        assert!(!data.to_string().contains("api-key"));
+    }
+
+    #[test]
+    fn depth_cutoff_does_not_count_unvisited_children_as_output() {
+        let mut output = Value::Array(vec![Value::Null; 128]);
+        for _ in 0..15 {
+            output = Value::Array(vec![output]);
+        }
+        let page = json!({"rows":[{"seqStart":1,"item":{"type":"tool_call",
+            "detail":{"type":"unknown","output":output}}}]});
+        let data = report(&page, &Value::Null, "/repo");
+        assert_eq!(data["tools"], 4);
+        assert_eq!(data["outputs"][0]["tokens"], 4);
+    }
+
+    #[test]
+    fn a_streamed_update_at_capacity_is_not_a_missing_tool() {
+        let mut snapshot = json!({"activeTurnId":"t"});
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_started","turnId":"t"}),
+            0,
+        );
+        let tool = |i: usize, status: &str| {
+            json!({"type":"timeline","item":{"type":"tool_call","callId":i.to_string(),
+                "status":status,"detail":{"type":"shell","command":"ls"}}})
+        };
+        for i in 0..32 {
+            record_at(&mut snapshot, &tool(i, "running"), 1);
+        }
+        record_at(&mut snapshot, &tool(0, "running"), 2);
+        for i in 0..32 {
+            record_at(&mut snapshot, &tool(i, "completed"), 3);
+        }
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_completed","turnId":"t"}),
+            4,
+        );
+        let time = timing(samples(&snapshot[KEY]["turns"]), &[]);
+        assert_eq!(time["partial"], false);
+        assert_eq!(time["tool"], 2);
+        assert_eq!(time["response"], 2);
+    }
+
+    #[test]
+    #[ignore = "explicit inspector streaming timing"]
+    fn perf_inspector_running_cards() {
+        let mut snapshot = json!({"activeTurnId":"t"});
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_started","turnId":"t"}),
+            0,
+        );
+        let mut event = json!({"type":"timeline","item":{"type":"tool_call","status":"running",
+            "callId":"one","detail":{"type":"shell","command":"cargo check"}}});
+        let start = std::time::Instant::now();
+        for at in 1..=2048 {
+            record_at(&mut snapshot, &event, at);
+        }
+        eprintln!("2048 running tool updates: {:?}", start.elapsed());
+        event["item"]["status"] = json!("completed");
+        record_at(&mut snapshot, &event, 2049);
+        record_at(
+            &mut snapshot,
+            &json!({"type":"turn_completed","turnId":"t"}),
+            2050,
+        );
+        let time = timing(samples(&snapshot[KEY]["turns"]), &[]);
+        assert_eq!(time["build"], 2048);
+        assert_eq!(time["response"], 2);
+        assert_eq!(time["partial"], false);
+    }
+
+    #[test]
     fn missing_samples_stay_unknown_and_window_readings_do_not_cross_compactions() {
         let page = json!({"rows":[
             {"seqStart":1,"timestamp":"1970-01-01T00:00:01Z","item":{"type":"compaction","status":"completed"}},
@@ -773,5 +958,10 @@ mod tests {
         assert!(data["turns"][0]["used"].is_null());
         assert!(data["compactions"][1]["next"].is_null());
         assert_eq!(data["compactions"][0]["next"], 800);
+
+        let mut missing_time = page;
+        missing_time["rows"][1]["timestamp"] = Value::Null;
+        let data = report(&missing_time, &json!({"windows":[[4000,800]]}), "/repo");
+        assert!(data["compactions"][1]["next"].is_null());
     }
 }

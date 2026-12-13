@@ -1,13 +1,14 @@
 //! Project mission cards. A queued wave owns only the ready cards the user selected;
 //! accepting a review never authorizes another wave unless explicitly requested.
-use super::{AgentManager, is_busy, required, storage, text};
+use super::{AgentManager, is_busy, profiles, required, storage, teams, text};
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, bail, ensure};
+use paseo_protocol::agent_team::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
@@ -54,6 +55,9 @@ enum Outcome {
 #[serde(rename_all = "camelCase")]
 struct Attempt {
     agent_id: String,
+    // Older attempts were created with an inline prompt and have no send receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
     turn_id: Option<String>,
     provider: String,
     model: String,
@@ -72,6 +76,7 @@ impl Attempt {
     fn new(spec: &Spec) -> Self {
         Self {
             agent_id: Uuid::new_v4().to_string(),
+            message_id: Some(Uuid::new_v4().to_string()),
             turn_id: None,
             provider: spec.provider.clone(),
             model: spec.model.clone(),
@@ -91,6 +96,9 @@ impl Attempt {
         if let Some(expected) = self.turn_id.as_deref() {
             if turn.is_some_and(|id| id != expected) {
                 return Outcome::Replaced;
+            }
+            if turn.is_none() && !is_busy(snapshot) {
+                return Outcome::Interrupted;
             }
         } else {
             self.turn_id = turn.map(str::to_owned);
@@ -147,6 +155,22 @@ fn valid_path(path: &str) -> bool {
         && (path == "." || path.split('/').all(|part| !matches!(part, "" | "." | "..")))
 }
 
+fn check_profile(files: &[String], profile: Option<&profiles::Profile>) -> Result<()> {
+    if !files.is_empty()
+        && let Some(profile) = profile
+    {
+        ensure!(
+            profile.role != profiles::Mode::Review,
+            "Disable Review before assigning OMP edits"
+        );
+        ensure!(
+            profile.files.is_empty() || files.iter().all(|file| profile.files.contains(file)),
+            "Choose files within the active OMP profile"
+        );
+    }
+    Ok(())
+}
+
 impl Spec {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -171,6 +195,61 @@ impl Spec {
             "Invalid or repeated prerequisite"
         );
         Ok(())
+    }
+
+    // Board storage also supports advisory directory scopes for other providers.
+    // Check the stricter OMP contract at edit and admission, not when reading old boards.
+    async fn check_omp_files(&self, cwd: &str) -> Result<()> {
+        profiles::validate_files(&self.scopes).with_context(|| {
+            format!(
+                "{}: OMP requires unique, exact relative file names, not . or folders. Leave blank for read-only.",
+                self.title
+            )
+        })?;
+        for (i, file) in self.scopes.iter().enumerate() {
+            ensure!(
+                !self.scopes[..i]
+                    .iter()
+                    .any(|other| overlap(("", file), ("", other))),
+                "OMP cannot assign both a file and a path inside it: {file}"
+            );
+            let mut path = PathBuf::from(cwd);
+            let mut parts = file.split('/').peekable();
+            while let Some(part) = parts.next() {
+                path.push(part);
+                let metadata = match tokio::fs::symlink_metadata(&path).await {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let valid = if parts.peek().is_some() {
+                    metadata.is_dir()
+                } else {
+                    metadata.is_file()
+                };
+                #[cfg(unix)]
+                if metadata.is_file() {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(metadata.nlink() == 1, "OMP cannot edit hard links: {file}");
+                }
+                ensure!(
+                    valid,
+                    "OMP requires exact file names without symlinks. Replace the folder or link in {file}."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn worker(&self) -> profiles::Worker {
+        profiles::Worker {
+            role: if self.scopes.is_empty() {
+                Role::Review
+            } else {
+                Role::Implement
+            },
+            files: self.scopes.clone(),
+        }
     }
 }
 
@@ -203,6 +282,111 @@ impl Task {
             && snapshot["cwd"] == self.cwd
     }
 
+    async fn check_previous(&self, manager: &AgentManager, current: Option<&str>) -> Result<()> {
+        for attempt in &self.attempts {
+            if Some(attempt.agent_id.as_str()) == current {
+                continue;
+            }
+            if let Some(agent) = manager.agent_snapshot(&attempt.agent_id).await? {
+                ensure!(
+                    !is_busy(&agent)
+                        && agent["pendingPermissions"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty),
+                    "A previous worker for card #{} is active. Check it before retrying.",
+                    self.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe(&mut self, manager: &AgentManager, missing: Outcome) -> Result<Outcome> {
+        let attempt = self.attempts.last().context("Missing worker record")?;
+        let Some(snapshot) = manager.agent_snapshot(&attempt.agent_id).await? else {
+            return Ok(missing);
+        };
+        if !self.owns(&snapshot, &attempt.agent_id) {
+            return Ok(Outcome::Replaced);
+        }
+        let attempt = self.attempts.last_mut().unwrap();
+        // A crash can land between provider admission and the board write. Only the
+        // exact receipt can attribute a subsequent turn to this reservation.
+        if attempt.turn_id.is_none()
+            && let Some(message) = &attempt.message_id
+        {
+            let receipt = manager.receipts()?.get(&attempt.agent_id, message).await?;
+            let correlation = &receipt["correlation"];
+            if correlation["delivery"] != "start" || !correlation["turnId"].is_string() {
+                if receipt["dismissed"] == true {
+                    return Ok(Outcome::Canceled);
+                }
+                if snapshot["activeTurnId"].is_string() || snapshot["lastTurnId"].is_string() {
+                    return Ok(Outcome::Replaced);
+                }
+                return Ok(missing);
+            }
+            attempt.turn_id = text(correlation, "turnId").map(str::to_owned);
+        }
+        Ok(attempt.observe(&snapshot))
+    }
+
+    async fn cancel(&mut self, manager: &AgentManager, actor: &Value, input: &Value) -> Result<()> {
+        if self.lane == Lane::Backlog && self.wave.is_some() {
+            self.wave = None;
+            return Ok(());
+        }
+        let attempt = self.attempts.last().context("No worker for this card")?;
+        let id = &attempt.agent_id;
+        ensure!(
+            self.lane == Lane::Running
+                && input["workerId"] == *id
+                && input
+                    .get("expectedTurnId")
+                    .is_some_and(|expected| match &attempt.turn_id {
+                        Some(turn) => expected == turn,
+                        None => expected.is_null(),
+                    }),
+            "Worker changed; refresh and check the current turn"
+        );
+        let target = match attempt.outcome {
+            Outcome::Starting => {
+                let message = attempt
+                    .message_id
+                    .as_deref()
+                    .context("Missing worker send ID")?;
+                // Dismissal and provider admission share the durable receipt lock.
+                // If dispatch won, stop only the turn that this send actually started.
+                let receipt = manager.receipts()?.dismiss(id, message).await?;
+                if matches!(
+                    text(&receipt, "phase"),
+                    Some("missing" | "preparing" | "not_delivered")
+                ) {
+                    self.record(Outcome::Canceled);
+                    return Ok(());
+                }
+                json!({"expectedMessageId":message})
+            }
+            Outcome::Working => {
+                let turn = attempt.turn_id.as_deref().context("Worker turn unknown")?;
+                json!({"expectedTurnId":turn})
+            }
+            _ => bail!("Worker is not running"),
+        };
+        let snapshot = manager
+            .agent_snapshot(id)
+            .await?
+            .context("Mission worker missing")?;
+        ensure!(self.owns(&snapshot, id), "Worker identity changed");
+        manager
+            .control(actor, id, "cancel", target)
+            .await
+            .context("Unable to confirm stop; check the worker before trying again")?;
+        let outcome = self.observe(manager, Outcome::Interrupted).await?;
+        self.record(outcome);
+        Ok(())
+    }
+
     fn record(&mut self, outcome: Outcome) {
         let run = self.attempts.last_mut().unwrap();
         run.outcome = outcome;
@@ -221,28 +405,28 @@ impl Task {
 
     fn conflicts(&self, other: &Task) -> bool {
         self.id != other.id
-            && self.cwd == other.cwd
-            && self
-                .spec
-                .scopes
-                .iter()
-                .any(|left| other.spec.scopes.iter().any(|right| overlap(left, right)))
+            && self.spec.scopes.iter().any(|left| {
+                other
+                    .spec
+                    .scopes
+                    .iter()
+                    .any(|right| overlap((&self.cwd, left), (&other.cwd, right)))
+            })
     }
 }
 
-fn overlap(left: &str, right: &str) -> bool {
-    if left == "." || right == "." {
-        return true;
+// A project can contain both a root workspace and a nested directory. Compare
+// through the end of the shorter path: owning a folder also owns its contents.
+fn overlap((a, left): (&str, &str), (b, right): (&str, &str)) -> bool {
+    fn parts<'a>(cwd: &'a str, file: &'a str) -> impl Iterator<Item = &'a str> {
+        cwd.split(['/', '\\'])
+            .chain(file.split('/'))
+            .filter(|part| !matches!(*part, "" | "."))
     }
-    let (shorter, longer) = if left.len() <= right.len() {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    longer
-        .get(..shorter.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(shorter))
-        && (shorter.len() == longer.len() || longer.as_bytes()[shorter.len()] == b'/')
+    let (a, b) = if a == b { ("", "") } else { (a, b) };
+    parts(a, left)
+        .zip(parts(b, right))
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -341,8 +525,12 @@ impl Board {
             },
             "Invalid mission move; start a worker or review the task first"
         );
-        task.lane = lane;
-        self.validate()
+        let previous = std::mem::replace(&mut task.lane, lane);
+        if let Err(error) = self.validate() {
+            self.tasks[index].lane = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn enqueue(&mut self, wave: &Wave, single: Option<usize>, after: Option<u32>) -> Result<()> {
@@ -373,8 +561,8 @@ impl Board {
         Ok(())
     }
 
-    fn reserve(&mut self, wave: &str) -> Vec<Launch> {
-        let mut slots = self.limit.saturating_sub(
+    fn reserve(&mut self, wave: &Wave) -> Vec<Launch> {
+        let mut slots = self.limit.min(wave.limit).saturating_sub(
             self.tasks
                 .iter()
                 .filter(|t| t.lane == Lane::Running)
@@ -386,7 +574,7 @@ impl Board {
                 break;
             }
             let task = &self.tasks[i];
-            if task.wave.as_deref() != Some(wave)
+            if task.wave.as_ref() != Some(&wave.id)
                 || task.lane != Lane::Backlog
                 || !self.ready(i)
                 || self
@@ -400,6 +588,11 @@ impl Board {
             let attempt = Attempt::new(&task.spec);
             let scope = if task.spec.scopes.is_empty() {
                 "Read only. Do not edit files.".to_owned()
+            } else if wave.workers.contains_key(&task.id) {
+                format!(
+                    "Only edit these exact files: {}",
+                    task.spec.scopes.join(", ")
+                )
             } else {
                 format!(
                     "Only edit these relative paths or their descendants: {}",
@@ -413,6 +606,7 @@ impl Board {
             launches.push(Launch {
                 id: task.id,
                 agent_id: attempt.agent_id.clone(),
+                message_id: attempt.message_id.clone().unwrap(),
                 config: json!({"provider":task.spec.provider,"model":task.spec.model,"title":task.spec.title,"cwd":task.cwd}),
                 prompt,
             });
@@ -425,6 +619,17 @@ impl Board {
             slots -= 1;
         }
         launches
+    }
+
+    fn reservation(&self, wave: &Wave, launch: &Launch) -> Option<usize> {
+        self.tasks.iter().position(|task| {
+            task.id == launch.id
+                && task.wave.as_ref() == Some(&wave.id)
+                && task.lane == Lane::Running
+                && task.attempts.last().is_some_and(|run| {
+                    run.agent_id == launch.agent_id && run.outcome == Outcome::Starting
+                })
+        })
     }
 
     async fn reconcile(&mut self, manager: &AgentManager) -> Result<bool> {
@@ -447,15 +652,11 @@ impl Board {
             if live && attempt.outcome == Outcome::Starting {
                 continue;
             }
-            let snapshot = manager.agent_snapshot(&attempt.agent_id).await?;
-            let outcome = match snapshot {
-                Some(snapshot) if task.owns(&snapshot, &attempt.agent_id) => {
-                    task.attempts.last_mut().unwrap().observe(&snapshot)
-                }
-                Some(_) => Outcome::Replaced,
-                None => Outcome::Interrupted,
-            };
-            changed |= outcome != Outcome::Working;
+            let unbound = attempt.turn_id.is_none();
+            let previous = attempt.outcome;
+            let outcome = task.observe(manager, Outcome::Interrupted).await?;
+            changed |=
+                outcome != previous || (unbound && task.attempts.last().unwrap().turn_id.is_some());
             task.record(outcome);
         }
         Ok(changed)
@@ -577,6 +778,7 @@ async fn recover(app: &AppState) -> Result<()> {
 struct Launch {
     id: u32,
     agent_id: String,
+    message_id: String,
     config: Value,
     prompt: String,
 }
@@ -590,6 +792,8 @@ struct Wave {
     workspace: String,
     cwd: String,
     actor: Value,
+    workers: HashMap<u32, profiles::Worker>,
+    limit: usize,
 }
 
 impl Drop for Wave {
@@ -599,11 +803,64 @@ impl Drop for Wave {
 }
 
 impl Wave {
-    async fn launch(&self, app: &AppState, launch: &Launch) -> Result<(Outcome, Option<String>)> {
-        let catalog = models(app, required(&launch.config, "provider")?, &self.cwd).await?;
+    async fn prepare(&mut self, app: &AppState, board: &Board) -> Result<()> {
+        for task in board
+            .tasks
+            .iter()
+            .filter(|task| task.wave.as_ref() == Some(&self.id))
+        {
+            task.check_previous(&app.agents, None).await?;
+            let provider = app.providers.entry(&task.spec.provider)?;
+            ensure!(
+                provider.enabled
+                    && matches!(provider.spec.family.as_str(), "omp" | "codex" | "claude"),
+                "Choose an enabled OMP, Codex or Claude mission provider"
+            );
+            if provider.spec.family == "omp" {
+                ensure!(
+                    teams::native_supported(&provider.spec),
+                    "OMP mission workers require a provider with extension support"
+                );
+                task.spec.check_omp_files(&task.cwd).await?;
+                self.workers.insert(task.id, task.spec.worker());
+            }
+        }
+        if !self.workers.is_empty()
+            && let Some(profile) = profiles::active(&app.home, &self.project).await?
+        {
+            for worker in self.workers.values() {
+                check_profile(&worker.files, Some(&profile))?;
+            }
+            if profile.concurrency != 0 {
+                self.limit = usize::from(profile.concurrency);
+            }
+        }
+        Ok(())
+    }
+
+    async fn launch(
+        &self,
+        app: &AppState,
+        path: &Path,
+        launch: &Launch,
+    ) -> Result<(Outcome, Option<String>)> {
+        let provider = required(&launch.config, "provider")?;
+        let catalog = models(app, provider, &self.cwd).await?;
         if !catalog.iter().any(|m| launch.config["model"] == *m) {
             return Ok((Outcome::Unavailable, None));
         }
+        let worker = self.workers.get(&launch.id);
+        let _team = if worker.is_some() {
+            Some(app.agents.team_locks.lock(&self.project).await)
+        } else {
+            None
+        };
+        let entry = app.providers.entry(provider)?;
+        ensure!(
+            (entry.spec.family == "omp") == worker.is_some()
+                && (worker.is_none() || teams::native_supported(&entry.spec)),
+            "Mission provider changed"
+        );
         app.projects
             .assert_automation_allowed(&self.workspace)
             .await?;
@@ -633,53 +890,105 @@ impl Wave {
                 && parent["cwd"] == self.cwd,
             "Mission directory changed"
         );
-        ensure!(!app.cancel.is_cancelled(), "Daemon shutting down");
-        let created = app.agents.create(&self.actor, json!({
-            "type":"agent.create.request", "agentId":launch.agent_id, "workspaceId":self.workspace,
-            "config":launch.config, "initialPrompt":launch.prompt,
-            "labels":{(LABEL):launch.agent_id, "paseo.parent-agent-id":self.parent},
-        })).await?;
-        let snapshot = &created["liveSnapshot"];
-        let turn = text(snapshot, "activeTurnId").or_else(|| text(snapshot, "lastTurnId"));
-        let outcome = if created["initialPromptStarted"] == true {
-            Outcome::Working
+        {
+            let board = load(path).await?;
+            let Some(index) = board.reservation(self, launch) else {
+                return Ok((Outcome::Canceled, None));
+            };
+            let task = &board.tasks[index];
+            task.check_previous(&app.agents, Some(&launch.agent_id))
+                .await?;
+            if worker.is_some() {
+                task.spec.check_omp_files(&self.cwd).await?;
+            }
+        }
+        let id = &launch.agent_id;
+        let mut labels = json!({(LABEL):id, "paseo.parent-agent-id":self.parent});
+        if let Some(worker) = worker {
+            let profile = profiles::active(&app.home, &self.project).await?;
+            check_profile(&worker.files, profile.as_ref())?;
+            let limit = profile.as_ref().map_or(0, |profile| profile.concurrency);
+            teams::check_capacity(
+                &app.agents,
+                &self.project,
+                &self.workspace,
+                worker.role,
+                &worker.files,
+                if limit == 0 { u8::MAX } else { limit },
+            )
+            .await?;
+            ensure!(
+                app.agents.agent_snapshot(id).await?.is_none(),
+                "Worker ID already used"
+            );
+            worker.save(&app.home, &self.project, id).await?;
+            labels[teams::PROJECT_LABEL] = json!(self.project);
+            labels["passession.team-role"] = json!(worker.role.id());
+        }
+        // The internal command retains an explicit subdirectory. Public creation
+        // with a workspace ID always resets cwd to that workspace's root.
+        let created = if app.cancel.is_cancelled() {
+            Err(anyhow::anyhow!("Daemon shutting down"))
         } else {
-            Outcome::NotStarted
+            app.agents.create(&self.actor, json!({
+                "kind":"mcp", "agentId":id, "workspaceId":self.workspace,
+                "provider":provider, "cwd":self.cwd, "config":launch.config, "labels":labels,
+            })).await
         };
-        Ok((outcome, turn.map(str::to_owned)))
+        if worker.is_some() && created.is_err() {
+            profiles::Worker::discard_failed(&app.agents, &self.project, id).await?;
+        }
+        let created = created?;
+        let snapshot = &created["liveSnapshot"];
+        ensure!(
+            snapshot["id"] == *id
+                && snapshot["labels"][LABEL] == *id
+                && snapshot["workspaceId"] == self.workspace
+                && snapshot["cwd"] == self.cwd
+                && snapshot["provider"] == provider,
+            "Mission worker identity changed"
+        );
+        ensure!(!app.cancel.is_cancelled(), "Daemon shutting down");
+        let sent = app
+            .agents
+            .send_immediate(
+                &self.actor,
+                id,
+                json!({
+                    "prompt":launch.prompt, "initialPrompt":true, "requireIdle":true,
+                    "unarchive":false, "clientMessageId":launch.message_id,
+                }),
+            )
+            .await?;
+        Ok((
+            Outcome::Working,
+            Some(required(&sent, "turnId")?.to_owned()),
+        ))
     }
 
     async fn dispatch(&self, app: &AppState, path: &Path, launch: &Launch) -> Result<()> {
-        let (started, turn) = self
-            .launch(app, launch)
-            .await
-            .unwrap_or((Outcome::NotStarted, None));
+        let (started, turn) = match self.launch(app, path, launch).await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error, card = launch.id, "Mission worker launch failed");
+                (Outcome::NotStarted, None)
+            }
+        };
         let _gate = lock(path).await;
         let mut board = load(path).await?;
-        let index = board.index(launch.id)?;
-        let task = &mut board.tasks[index];
-        ensure!(
-            task.wave.as_ref() == Some(&self.id)
-                && task
-                    .attempts
-                    .last()
-                    .is_some_and(|a| a.agent_id == launch.agent_id),
-            "Mission reservation changed"
-        );
-        task.attempts.last_mut().unwrap().turn_id = turn;
-        let outcome = match app.agents.agent_snapshot(&launch.agent_id).await? {
-            Some(snapshot) if task.owns(&snapshot, &launch.agent_id) => {
-                let observed = task.attempts.last_mut().unwrap().observe(&snapshot);
-                if observed == Outcome::Interrupted {
-                    started
-                } else {
-                    observed
-                }
-            }
-            Some(_) => Outcome::Replaced,
-            None if started == Outcome::Working => Outcome::Interrupted,
-            None => started,
+        let Some(index) = board.reservation(self, launch) else {
+            // Cancellation may have won while the provider was opening. A late
+            // acknowledgement must not restore it or end the rest of this wave.
+            return Ok(());
         };
+        let task = &mut board.tasks[index];
+        task.attempts.last_mut().unwrap().turn_id = turn;
+        let missing = if started == Outcome::Working {
+            Outcome::Interrupted
+        } else {
+            started
+        };
+        let outcome = task.observe(&app.agents, missing).await?;
         task.record(outcome);
         save(path, &mut board).await
     }
@@ -690,7 +999,7 @@ impl Wave {
                 let _gate = lock(&path).await;
                 let mut board = load(&path).await?;
                 let changed = board.reconcile(&app.agents).await?;
-                let launches = board.reserve(&self.id);
+                let launches = board.reserve(&self);
                 if changed || !launches.is_empty() {
                     save(&path, &mut board).await?;
                 }
@@ -858,6 +1167,9 @@ pub(super) async fn execute(
         "save" => {
             let spec: Spec = serde_json::from_value(input["spec"].clone())?;
             spec.validate()?;
+            if app.providers.entry(&spec.provider)?.spec.family == "omp" {
+                spec.check_omp_files(cwd).await?;
+            }
             if let Some(index) = selected {
                 let task = &mut board.tasks[index];
                 ensure!(
@@ -894,13 +1206,15 @@ pub(super) async fn execute(
         }
         "start" | "startAll" | "approveNext" => {
             app.projects.assert_automation_allowed(workspace_id).await?;
-            let batch = Wave {
+            let mut batch = Wave {
                 id: Uuid::new_v4().to_string(),
                 parent: required(agent, "id")?.to_owned(),
                 project: project.to_owned(),
                 workspace: workspace_id.to_owned(),
                 cwd: cwd.to_owned(),
                 actor: context.principal().clone(),
+                workers: HashMap::new(),
+                limit: MAX_PARALLEL,
             };
             match action {
                 "approveNext" => {
@@ -914,58 +1228,32 @@ pub(super) async fn execute(
                     board.enqueue(&batch, None, None)?;
                 }
             }
+            batch.prepare(&app, &board).await?;
             LIVE.lock().unwrap().insert(batch.id.clone());
             wave = Some(batch);
         }
-        "cancel" | "files" => {
-            let task = &mut board.tasks[index()?];
-            if action == "cancel" && task.lane == Lane::Backlog && task.wave.is_some() {
-                task.wave = None;
-            } else {
-                let attempt = task.attempts.last().context("No worker for this card")?;
-                let id = &attempt.agent_id;
-                manager.authorize(context.principal(), id).await?;
-                let snapshot = manager
-                    .agent_snapshot(id)
-                    .await?
-                    .context("Mission worker missing")?;
-                ensure!(task.owns(&snapshot, id), "Worker identity changed");
-                if action == "files" {
-                    let page = manager
-                        .observe_timeline(id, &json!({"direction":"tail","limit":96}))
-                        .await?;
-                    let paths = edit_paths(&page);
-                    return Ok(
-                        json!({"paths":paths.iter().take(32).collect::<Vec<_>>(),"partial":paths.len()>32 || page["hasOlder"]==true}),
-                    );
-                }
-                ensure!(
-                    task.lane == Lane::Running && attempt.outcome == Outcome::Working,
-                    "Worker is not ready for cancellation"
-                );
-                let turn = attempt
-                    .turn_id
-                    .as_deref()
-                    .context("Worker has not reported a turn yet")?;
-                ensure!(
-                    input["expectedTurnId"] == turn && input["workerId"] == *id,
-                    "Worker changed; refresh and check the current turn"
-                );
-                manager
-                    .control(
-                        context.principal(),
-                        id,
-                        "cancel",
-                        json!({"expectedTurnId":turn}),
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "Unable to confirm stop; check the worker before trying again"
-                        )
-                    })?;
-                board.reconcile(manager).await?;
-            }
+        "cancel" => {
+            board.tasks[index()?]
+                .cancel(manager, context.principal(), input)
+                .await?;
+        }
+        "files" => {
+            let task = &board.tasks[index()?];
+            let attempt = task.attempts.last().context("No worker for this card")?;
+            let id = &attempt.agent_id;
+            manager.authorize(context.principal(), id).await?;
+            let snapshot = manager
+                .agent_snapshot(id)
+                .await?
+                .context("Mission worker missing")?;
+            ensure!(task.owns(&snapshot, id), "Worker identity changed");
+            let page = manager
+                .observe_timeline(id, &json!({"direction":"tail","limit":96}))
+                .await?;
+            let paths = edit_paths(&page);
+            return Ok(
+                json!({"paths":paths.iter().take(32).collect::<Vec<_>>(),"partial":paths.len()>32 || page["hasOlder"]==true}),
+            );
         }
         _ => bail!("Unknown mission action"),
     }
@@ -1013,6 +1301,8 @@ mod tests {
             workspace: "workspace".into(),
             cwd: "/work".into(),
             actor: json!({"kind":"owner"}),
+            workers: HashMap::new(),
+            limit: MAX_PARALLEL,
         }
     }
 
@@ -1061,27 +1351,27 @@ mod tests {
         };
         let batch = wave();
         board.enqueue(&batch, None, None)?;
-        let started = board.reserve(&batch.id);
+        let started = board.reserve(&batch);
         assert_eq!(started.iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 3]);
-        assert!(board.reserve(&batch.id).is_empty());
+        assert!(board.reserve(&batch).is_empty());
         assert!(!board.tasks[3].locked());
         board.tasks[2].record(Outcome::Failed);
-        assert_eq!(board.reserve(&batch.id)[0].id, 5);
+        assert_eq!(board.reserve(&batch)[0].id, 5);
         board.tasks[0].record(Outcome::Completed);
         assert_eq!(board.tasks[0].lane, Lane::Review);
         assert!(!board.ready(3));
-        assert_eq!(board.reserve(&batch.id)[0].id, 2);
+        assert_eq!(board.reserve(&batch)[0].id, 2);
         board.move_to(0, Lane::Done)?;
         let next = wave();
         board.enqueue(&next, None, Some(1))?;
-        assert!(board.reserve(&next.id).is_empty());
+        assert!(board.reserve(&next).is_empty());
         board.tasks[1].record(Outcome::Completed);
-        assert_eq!(board.reserve(&next.id)[0].id, 4);
+        assert_eq!(board.reserve(&next)[0].id, 4);
         assert_eq!(board.tasks[2].lane, Lane::Blocked);
         let retry = wave();
         board.enqueue(&retry, Some(2), None)?;
         board.tasks[4].record(Outcome::Completed);
-        let retried = board.reserve(&retry.id);
+        let retried = board.reserve(&retry);
         assert_eq!(retried[0].id, 3);
         assert_ne!(retried[0].agent_id, started[1].agent_id);
         assert_eq!(board.tasks[2].attempts[0].outcome, Outcome::Failed);
@@ -1132,7 +1422,13 @@ mod tests {
         };
         let batch = wave();
         board.enqueue(&batch, None, None)?;
-        let launches = board.reserve(&batch.id);
+        let launches = board.reserve(&batch);
+        // Legacy worker creation had no separate message receipt.
+        for task in &mut board.tasks {
+            if let Some(run) = task.attempts.last_mut() {
+                run.message_id = None;
+            }
+        }
         let path = file(&app.home, &batch.project);
         save(&path, &mut board).await?;
         for (index, status) in ["idle", "running"].iter().enumerate() {
@@ -1158,6 +1454,261 @@ mod tests {
         assert_eq!(recovered.tasks[3].tries, 0);
         assert!(recovered.tasks.iter().all(|t| !t.locked()));
         assert_eq!(app.agents.storage()?.list().await?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn dependent_fences_its_predecessors_until_sent_back_to_backlog() -> Result<()> {
+        let mut board = Board {
+            tasks: vec![card(1, "a", &[]), card(2, "b", &[]), card(3, "c", &[1, 2])],
+            next_id: 4,
+            ..Board::default()
+        };
+        let batch = wave();
+        board.move_to(0, Lane::Review)?;
+        board.move_to(0, Lane::Done)?;
+        assert!(board.enqueue(&batch, None, Some(1)).is_err());
+        assert!(board.move_to(2, Lane::Review).is_err());
+        board.move_to(1, Lane::Review)?;
+        board.move_to(1, Lane::Done)?;
+        board.enqueue(&batch, None, Some(2))?;
+        assert!(board.move_to(0, Lane::Blocked).is_err());
+        assert_eq!(board.reserve(&batch)[0].id, 3);
+        assert!(board.move_to(1, Lane::Review).is_err());
+        board.tasks[2].record(Outcome::Completed);
+        assert!(board.move_to(0, Lane::Backlog).is_err());
+        board.move_to(2, Lane::Done)?;
+        assert!(board.move_to(0, Lane::Backlog).is_err());
+        board.move_to(2, Lane::Backlog)?;
+        board.move_to(0, Lane::Backlog)?;
+        assert!(!board.ready(2));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_workspaces_cannot_reserve_the_same_file_in_parallel() -> Result<()> {
+        let mut board = Board {
+            tasks: vec![card(1, "src/file.rs", &[]), card(2, "FILE.rs", &[])],
+            next_id: 3,
+            ..Board::default()
+        };
+        let root = wave();
+        let mut nested = wave();
+        nested.cwd = "/work/src".into();
+        nested.workspace = "nested".into();
+        board.tasks[1].cwd.clone_from(&nested.cwd);
+        board.tasks[1].workspace_id.clone_from(&nested.workspace);
+        board.enqueue(&root, None, None)?;
+        board.enqueue(&nested, None, None)?;
+        assert_eq!(board.reserve(&root)[0].id, 1);
+        assert!(board.reserve(&nested).is_empty());
+        board.tasks[0].record(Outcome::Completed);
+        assert_eq!(board.reserve(&nested)[0].id, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn orchestrator_workers_bind_exact_files_or_read_only_even_on_resume() -> Result<()> {
+        use crate::providers::api::LaunchContext;
+
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().to_str().unwrap();
+        std::fs::create_dir(root.path().join("src"))?;
+        let mut spec = card(1, ".", &[]).spec;
+        spec.validate()?;
+        assert!(spec.check_omp_files(cwd).await.is_err());
+        spec.scopes = vec!["src".into()];
+        assert!(spec.check_omp_files(cwd).await.is_err());
+        spec.scopes = vec!["src/new".into(), "src/new/file".into()];
+        assert!(spec.check_omp_files(cwd).await.is_err());
+        spec.scopes = vec!["src/new.rs".into()];
+        spec.check_omp_files(cwd).await?;
+        let mut context = LaunchContext {
+            agent_id: "child".into(),
+            home: root.path().join("home"),
+            executable: std::env::current_exe()?,
+            env: [(teams::PROJECT_CONTEXT.into(), "project".into())].into(),
+            mcp_servers: json!({}),
+            tool_catalog: json!([]),
+            tool_manifest: json!([]),
+            tool_executor: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let profile = context
+            .home
+            .join("agent-profiles")
+            .join(teams::project_key("project"))
+            .join("profiles.json");
+        storage::atomic_json(
+            &profile,
+            &json!({
+                "revision":"first", "active":"Lead",
+                "profiles":[{"name":"Lead","role":"orchestrator","files":["src/new.rs","other.rs"]}]
+            }),
+        )
+        .await?;
+        let active = profiles::active(&context.home, "project").await?;
+        assert!(check_profile(&["outside.rs".into()], active.as_ref()).is_err());
+        check_profile(&spec.scopes, active.as_ref())?;
+        spec.worker()
+            .save(&context.home, "project", &context.agent_id)
+            .await?;
+        for _ in 0..2 {
+            profiles::bind(&mut context, "project").await?;
+            let policy = profiles::Policy::get(&context)?.unwrap();
+            assert_eq!(policy.worker, Some(Role::Implement));
+            assert!(!policy.orchestrator() && !policy.read_only() && policy.restricted());
+            assert_eq!(policy.profile.files, spec.scopes);
+        }
+        context.agent_id = "reader".into();
+        spec.scopes.clear();
+        spec.worker()
+            .save(&context.home, "project", &context.agent_id)
+            .await?;
+        profiles::bind(&mut context, "project").await?;
+        let reader = profiles::Policy::get(&context)?.unwrap();
+        assert!(reader.read_only() && !reader.orchestrator());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canceled_reservation_fences_late_prompt_and_preserves_other_queued_cards() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let mut board = Board {
+            tasks: vec![card(1, "a", &[]), card(2, "b", &[]), card(3, "c", &[])],
+            next_id: 4,
+            ..Board::default()
+        };
+        let mut batch = wave();
+        batch.limit = 1;
+        board.enqueue(&batch, None, None)?;
+        let launch = board.reserve(&batch).pop().unwrap();
+        let id = &launch.agent_id;
+        app.agents
+            .receipts
+            .get_or_init(|| async {
+                super::super::receipts::MessageReceipts::new(app.home.clone())
+            })
+            .await;
+        let stop = json!({"workerId":id, "expectedTurnId":null});
+        board.tasks[0]
+            .cancel(&app.agents, &batch.actor, &stop)
+            .await?;
+        board.tasks[1]
+            .cancel(&app.agents, &batch.actor, &json!({}))
+            .await?;
+        assert!(board.reservation(&batch, &launch).is_none());
+        assert_eq!(board.tasks[0].attempts[0].outcome, Outcome::Canceled);
+        assert_eq!(board.reserve(&batch)[0].id, 3);
+        assert_eq!(board.tasks[1].tries, 0);
+        let cell = super::super::actions::tests::receipted_cell(&app, id).await;
+        let late = json!({"prompt":"do not dispatch", "clientMessageId":launch.message_id});
+        assert!(
+            app.agents
+                .send_immediate(&batch.actor, id, late)
+                .await
+                .is_err()
+        );
+        assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], "live-turn");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn starting_stop_targets_only_the_receipted_turn_and_recovery_never_adopts_a_replacement()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        // A workspace-bound cancellation publishes attention with the host identity.
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .await?;
+        app.transport.prepare().await?;
+        let mut board = Board {
+            tasks: vec![card(1, "a", &[]), card(2, "b", &[]), card(3, "c", &[])],
+            next_id: 4,
+            limit: 3,
+            ..Board::default()
+        };
+        let batch = wave();
+        board.enqueue(&batch, None, None)?;
+        let launches = board.reserve(&batch);
+        let manager = &app.agents;
+        let prompt = "withhold synthetic user message until interrupted";
+        for launch in &launches {
+            let id = &launch.agent_id;
+            let cell = super::super::actions::tests::receipted_cell(&app, id).await;
+            {
+                let mut data = cell.data.lock().await;
+                data.snapshot["cwd"] = json!(batch.cwd);
+                data.snapshot["workspaceId"] = json!(batch.workspace);
+                data.snapshot["labels"] = json!({(LABEL):id});
+            }
+            manager.send_immediate(&batch.actor, id, json!({
+                "prompt":prompt, "clientMessageId":launch.message_id, "activeTurnBehavior":"interrupt"
+            })).await?;
+        }
+        let stop =
+            |index: usize| json!({"workerId":launches[index].agent_id,"expectedTurnId":null});
+        assert!(
+            board.tasks[0]
+                .cancel(manager, &batch.actor, &stop(1))
+                .await
+                .is_err()
+        );
+        board.tasks[0]
+            .cancel(manager, &batch.actor, &stop(0))
+            .await?;
+        assert_eq!(board.tasks[0].attempts[0].outcome, Outcome::Canceled);
+        let id = &launches[1].agent_id;
+        let replacement = manager
+            .send_immediate(
+                &batch.actor,
+                id,
+                json!({
+                    "prompt":prompt, "activeTurnBehavior":"interrupt"
+                }),
+            )
+            .await?;
+        assert!(
+            board.tasks[1]
+                .cancel(manager, &batch.actor, &stop(1))
+                .await
+                .is_err()
+        );
+        let path = file(&app.home, &batch.project);
+        save(&path, &mut board).await?;
+        drop(batch);
+        recover(&app).await?;
+        let mut recovered = load(&path).await?;
+        assert_eq!(recovered.tasks[1].attempts[0].outcome, Outcome::Replaced);
+        assert!(
+            recovered.tasks[1]
+                .check_previous(manager, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager.agent_snapshot(id).await?.unwrap()["activeTurnId"],
+            replacement["turnId"]
+        );
+        let running = &mut recovered.tasks[2];
+        let run = &running.attempts[0];
+        assert_eq!(run.outcome, Outcome::Working);
+        let target = json!({"workerId":run.agent_id,"expectedTurnId":run.turn_id});
+        let owner = json!({"kind":"owner"});
+        assert!(running.cancel(manager, &owner, &stop(2)).await.is_err());
+        running.cancel(manager, &owner, &target).await?;
+        assert_eq!(running.attempts[0].outcome, Outcome::Canceled);
         Ok(())
     }
 

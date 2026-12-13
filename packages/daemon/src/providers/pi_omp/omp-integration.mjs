@@ -6,7 +6,7 @@ import { join } from "node:path";
 const policy = /*__PASEO_POLICY__*/ null;
 
 async function ownsFile(cwd, path) {
-  if (!policy.writer || !policy.files.includes(path)) return false;
+  if (!policy.files.includes(path)) return false;
   let current = cwd;
   const parts = path.split("/");
   for (const [index, part] of parts.entries()) {
@@ -23,25 +23,71 @@ async function ownsFile(cwd, path) {
   return false;
 }
 
-async function guard({ toolName, input }, ctx) {
-  if (["read", "grep", "glob"].includes(toolName)) return;
-  if (toolName === "write" && await ownsFile(ctx.cwd, input?.path)) return;
-  if (policy.workers.length) {
-    if (toolName === "wait") return;
-    if (toolName === "task") {
-      const items = Array.isArray(input?.tasks) ? input.tasks : [input];
-      if (items.length && items.every(item => policy.workers.includes(item?.agent)
-          && !item.model && !item.effort)) return;
+const blocked = { block: true, reason: "This call is outside the assigned Passession role or file scope." };
+const reader = ["read", "grep", "glob", "yield"];
+const scout = [...reader, "find", "ast_grep", "web_search"];
+
+// OMP 19.5 rebinds the extension in every task session. Only a first-level
+// implementation, verification or general worker uses its native tool set.
+function scope(agent) {
+  if (agent.kind === "main") return policy.tools;
+  if (agent.depth === 1) {
+    switch (policy.workers[agent.name]) {
+      case "scout": return scout;
+      case "explore":
+      case "review": return reader;
+      case "task":
+      case "implement":
+      case "verify": return null;
     }
   }
-  return { block: true, reason: "This call is outside the assigned Passession role or file scope." };
+  return [];
+}
+
+function admitted(tools, name) {
+  return tools === null ? name !== "task" : tools.includes(name);
+}
+
+function overrides(item) {
+  return item.model != null || item.effort != null || item.tools != null;
+}
+
+function validWorker(item) {
+  return typeof item?.agent === "string" && Object.hasOwn(policy.workers, item.agent) && !overrides(item);
+}
+
+async function guard({ toolName, input }, ctx) {
+  if (!admitted(scope(ctx.agent), toolName)) return blocked;
+  if (ctx.agent.kind !== "main") return;
+  if (toolName === "write" && !await ownsFile(ctx.cwd, input?.path)) return blocked;
+  if (toolName === "task") {
+    if (input?.tasks === undefined) return validWorker(input) ? undefined : blocked;
+    if (input.agent !== undefined || overrides(input) || !Array.isArray(input.tasks) ||
+        !input.tasks.length || !input.tasks.every(validWorker)) return blocked;
+  }
 }
 
 // The RPC state exposes neither the running jobs nor explicit OAuth affinity.
 const command = "__PASEO_ACCOUNT_COMMAND__";
 
 export default function paseoOmp(pi) {
-  if (policy) pi.on("tool_call", guard);
+  if (policy) {
+    // --tools alone does not exclude OMP's auto-activated tools. Narrow the
+    // existing set, never activate a tool disabled by the provider or user.
+    const restrict = async (_event, ctx) => {
+      const tools = scope(ctx.agent);
+      const active = pi.getActiveTools();
+      const allowed = active.filter(name => admitted(tools, name));
+      if (allowed.length !== active.length) await pi.setActiveTools(allowed);
+    };
+    pi.on("session_start", restrict);
+    pi.on("session_switch", restrict);
+    pi.on("tool_call", guard);
+    pi.on("before_subagent_spawn", (event, ctx) => {
+      if (ctx.agent.kind !== "main" || event.invocationKind !== "task" ||
+          !Object.hasOwn(policy.workers, event.agent)) return blocked;
+    });
+  }
   // Keep native ids in this process. A recycled id must not inherit a Stop
   // action from an old run, even if the client missed the intervening removal.
   const jobs = new Map();

@@ -59,7 +59,15 @@ fn dispatch_fields(document: &Value, native: bool) -> Result<Vec<Value>> {
                 && clean(key, 50).is_some(),
             "Workflow requires a sensitive or unsupported field"
         );
+        ensure!(
+            !key.eq_ignore_ascii_case("publish") || key == "publish",
+            "Use an explicit lowercase publish input for publication"
+        );
         if native && matches!(key.as_str(), "checkout_ref" | "notice_supplement_sha") {
+            ensure!(
+                spec["default"].is_null() || spec["default"] == "",
+                "Native Release must not default to a different source or notice revision"
+            );
             continue;
         }
         let choices = match spec["type"].as_str().unwrap_or("string") {
@@ -129,8 +137,12 @@ fn validate_inputs(fields: &[Value], supplied: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn native_policy(values: &Value) -> Result<()> {
-    let publishing = required(values, "publish")? == "true";
+fn native_policy(values: &Value) -> Result<Option<u64>> {
+    let publishing = match required(values, "publish")? {
+        "true" => true,
+        "false" => false,
+        _ => bail!("Select a publication mode"),
+    };
     let mode = required(values, "mode")?;
     let platform = required(values, "platform")?;
     let recovery = values["recovery_run_id"].as_str().unwrap_or("");
@@ -150,25 +162,27 @@ fn native_policy(values: &Value) -> Result<()> {
         platform,
         "linux-x64" | "linux-arm64" | "macos-x64" | "macos-arm64" | "windows-x64" | "windows-arm64"
     );
-    if restore || (publishing && single_desktop) {
-        ensure!(
-            recovery.bytes().all(|b| b.is_ascii_digit())
-                && recovery.parse::<u64>().is_ok_and(|n| n > 0),
-            "Enter the exact prior Native Release run ID"
-        );
+    let run = if restore || (publishing && single_desktop) {
+        let id = recovery
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0 && n.to_string() == recovery)
+            .context("Enter the exact prior Native Release run ID")?;
+        Some(id)
     } else {
         ensure!(
             recovery.is_empty(),
             "Clear the recovery run ID for this build"
         );
-    }
+        None
+    };
     ensure!(
         required(values, "rollout_hours")?
             .parse::<f64>()
             .is_ok_and(|n| n.is_finite() && n >= 0.0),
         "Enter a nonnegative rollout duration"
     );
-    Ok(())
+    Ok(run)
 }
 
 impl Checkout {
@@ -194,14 +208,21 @@ impl Checkout {
         let branch = if native { "main" } else { &self.branch };
         command::request_ref(branch, "workflow branch")?;
         let remote = self.api(&format!("git/ref/heads/{branch}")).await?;
+        ensure!(
+            remote["ref"] == format!("refs/heads/{branch}") && remote["object"]["type"] == "commit",
+            "GitHub did not return the exact workflow branch"
+        );
         let revision = required(&remote["object"], "sha")?;
         let mut tag_sha = None;
+        let mut recovery = None;
         if native {
             ensure!(
                 self.canonical(),
                 "Native Release must target emotionbug/Passession"
             );
-            native_policy(&values)?;
+            if let Some(run) = native_policy(&values)? {
+                recovery = Some(self.recovery_run(run).await?);
+            }
             let tag = required(&values, "tag")?;
             let selected = version(&json!({"version":tag}), true)?;
             ensure!(
@@ -209,7 +230,21 @@ impl Checkout {
                     && self.collection().await?.as_ref() == Some(&selected),
                 "Choose the committed collection version tag. Prepare and commit a new version first if needed."
             );
-            tag_sha = Some(self.tag_commit(tag).await?);
+            let tagged = self.tag_commit(tag).await?;
+            if tagged != self.sha {
+                let file = format!("{tagged}:packaging/release.json");
+                let raw = self
+                    .git(&["show", &file])
+                    .await
+                    .context("Fetch the version tag locally to verify its collection version")?;
+                let collection: Value =
+                    serde_json::from_str(&raw).context("Invalid tagged collection")?;
+                ensure!(
+                    version(&collection, true)? == selected,
+                    "The tagged collection version differs from the reviewed source"
+                );
+            }
+            tag_sha = Some(tagged);
             let source = self.api(&format!("git/commits/{}", self.sha)).await?;
             ensure!(source["sha"] == self.sha, "Push the reviewed commit first");
             if revision != self.sha {
@@ -243,7 +278,7 @@ impl Checkout {
         }
         Ok(
             json!({"workflow":filename,"workflowSha":revision,"native":native,"tagSha":tag_sha,
-            "body":{"ref":branch,"inputs":values}}),
+            "recovery":recovery,"body":{"ref":branch,"inputs":values}}),
         )
     }
 
@@ -252,6 +287,10 @@ impl Checkout {
             .api(&format!("git/ref/tags/{tag}"))
             .await
             .context("Check the version tag on GitHub before releasing")?;
+        ensure!(
+            reference["ref"] == format!("refs/tags/{tag}"),
+            "GitHub did not return the exact release tag"
+        );
         let object = &reference["object"];
         let sha = required(object, "sha")?;
         ensure!(
@@ -270,7 +309,12 @@ impl Checkout {
             annotated["object"]["type"] == "commit",
             "Release tag does not point to a commit"
         );
-        Ok(required(&annotated["object"], "sha")?.to_string())
+        let commit = required(&annotated["object"], "sha")?;
+        ensure!(
+            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid annotated tag commit"
+        );
+        Ok(commit.to_string())
     }
 }
 
@@ -295,10 +339,20 @@ mod tests {
         assert!(native_policy(&values).is_ok());
         values["publish"] = json!("true");
         assert!(native_policy(&values).is_err());
+        values["recovery_run_id"] = json!("01234");
+        assert!(native_policy(&values).is_err());
         values["recovery_run_id"] = json!("1234");
-        assert!(native_policy(&values).is_ok());
+        assert_eq!(native_policy(&values).unwrap(), Some(1234));
         values["mode"] = json!("publish-only");
         assert!(native_policy(&values).is_err());
+    }
+
+    #[test]
+    fn workflow_cannot_hide_publication_or_an_unreviewed_notice_revision() {
+        let publish = json!({"on":{"workflow_dispatch":{"inputs":{"Publish":{"default":true}}}}});
+        assert!(dispatch_fields(&publish, false).is_err());
+        let notice = json!({"on":{"workflow_dispatch":{"inputs":{"notice_supplement_sha":{"default":"another"}}}}});
+        assert!(dispatch_fields(&notice, true).is_err());
     }
 
     #[test]

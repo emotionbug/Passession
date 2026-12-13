@@ -79,7 +79,7 @@ fn label(value: &Value, key: &str) -> Option<String> {
 fn run_row(v: &Value) -> Result<Value> {
     Ok(
         json!({"id":number(v,"id")?,"name":label(v,"name"),"branch":label(v,"head_branch"),
-        "sha":v["head_sha"],"attempt":v["run_attempt"],"status":v["status"],"conclusion":v["conclusion"],
+        "sha":v["head_sha"],"attempt":number(v,"run_attempt")?,"status":v["status"],"conclusion":v["conclusion"],
         "event":v["event"],"updated":v["updated_at"]}),
     )
 }
@@ -94,23 +94,42 @@ fn assets(value: &Value, field: &str) -> Vec<Value> {
     }).collect()
 }
 
+fn asset_size(metadata: &Value, id: u64, archive: bool, expected: &str) -> Result<u64> {
+    let digest = required(metadata, "digest")?
+        .strip_prefix("sha256:")
+        .context("No SHA-256 published")?;
+    ensure!(
+        metadata["id"] == id
+            && expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            && digest == expected
+            && (!archive || metadata["expired"] == false),
+        "Artifact changed or expired; refresh"
+    );
+    let size = metadata[if archive { "size_in_bytes" } else { "size" }]
+        .as_u64()
+        .context("Missing asset size")?;
+    ensure!(size <= MAX_ASSET, "Artifact exceeds 1 GiB");
+    Ok(size)
+}
+
 impl Checkout {
     fn api_command(&self, endpoint: &str) -> Result<CommandSpec> {
         let mut env = self.env.clone();
         env.insert("GH_PROMPT_DISABLED".into(), "1".into());
         env.insert("GH_NO_UPDATE_NOTIFIER".into(), "1".into());
         env.insert("GH_PAGER".into(), String::new());
+        let mut path = format!("repos/{}", self.slug()?);
+        if !endpoint.is_empty() {
+            path.push('/');
+            path.push_str(endpoint);
+        }
         Ok(CommandSpec {
             program: "gh".into(),
             cwd: Some(self.root.clone()),
             env,
             clear_env: false,
-            args: vec![
-                "api".into(),
-                "--hostname".into(),
-                "github.com".into(),
-                format!("repos/{}/{endpoint}", self.slug()?),
-            ],
+            args: vec!["api".into(), "--hostname".into(), "github.com".into(), path],
         })
     }
 
@@ -130,6 +149,15 @@ impl Checkout {
     pub(super) async fn api(&self, endpoint: &str) -> Result<Value> {
         serde_json::from_slice(&self.fetch(endpoint, 6 << 20).await?)
             .context("Invalid GitHub reply")
+    }
+
+    pub(super) async fn repository_id(&self) -> Result<u64> {
+        let repo = self.api("").await?;
+        ensure!(
+            required(&repo, "full_name")?.eq_ignore_ascii_case(self.slug()?),
+            "GitHub repository moved; update origin and review again"
+        );
+        number(&repo, "id")
     }
 
     pub(super) async fn post(&self, endpoint: &str, body: Option<&Value>) -> Result<()> {
@@ -167,6 +195,7 @@ impl Checkout {
     pub(super) async fn run(&self, run: u64) -> Result<Value> {
         let endpoint = format!("actions/runs/{run}");
         let raw = self.api(&endpoint).await?;
+        ensure!(raw["id"] == run, "GitHub returned a different run");
         let attempt = number(&raw, "run_attempt")?;
         let jobs_path = format!("{endpoint}/attempts/{attempt}/jobs?per_page=100");
         let assets_path = format!("{endpoint}/artifacts?per_page=100");
@@ -190,6 +219,19 @@ impl Checkout {
                 && value["status"] == "completed"
                 && value["conclusion"] == "failure",
             "Only completed failed runs can be retried"
+        );
+        run_row(&value)
+    }
+
+    pub(super) async fn recovery_run(&self, run: u64) -> Result<Value> {
+        let value = self.api(&format!("actions/runs/{run}")).await?;
+        ensure!(
+            value["id"] == run
+                && value["status"] == "completed"
+                && value["path"] == format!(".github/workflows/{}", super::workflow::NATIVE)
+                && value["event"] == "workflow_dispatch"
+                && value["head_repository"]["full_name"] == super::NATIVE_REPO,
+            "Recovery requires a completed canonical Native Release run"
         );
         run_row(&value)
     }
@@ -257,20 +299,8 @@ impl Checkout {
             _ => bail!("Unknown asset source"),
         };
         let metadata = self.api(&endpoint).await?;
-        let expected = required(&metadata, "digest")?
-            .strip_prefix("sha256:")
-            .context("No SHA-256 published")?;
-        ensure!(
-            expected.len() == 64
-                && expected.bytes().all(|b| b.is_ascii_hexdigit())
-                && input["digest"] == expected
-                && metadata["expired"] != true,
-            "Artifact digest changed or expired; refresh"
-        );
-        let size = metadata[if archive { "size_in_bytes" } else { "size" }]
-            .as_u64()
-            .context("Missing asset size")?;
-        ensure!(size <= MAX_ASSET, "Artifact exceeds 1 GiB");
+        let expected = required(input, "digest")?;
+        let size = asset_size(&metadata, id, archive, expected)?;
         let mut spec = if archive {
             self.api_command(&format!("{endpoint}/zip"))?
         } else {
@@ -292,15 +322,20 @@ impl Checkout {
             }
             count += length as u64;
             ensure!(
-                count <= MAX_ASSET,
-                "Download exceeded the verification limit"
+                count <= size,
+                "Download exceeded the published size; refresh the artifact"
             );
             hasher.update(&buffer[..length]);
         }
         ensure!(child.wait().await? == 0, CLI_ERROR);
+        let current = self.api(&endpoint).await?;
+        ensure!(
+            asset_size(&current, id, archive, expected)? == size,
+            "Artifact size changed during verification; refresh"
+        );
         let actual = hex::encode(hasher.finalize());
         Ok(
-            json!({"name":label(&metadata,"name"),"bytes":count,"expected":expected,"actual":actual,
+            json!({"asset":id,"name":label(&current,"name"),"bytes":count,"expected":expected,"actual":actual,
             "verified":actual.eq_ignore_ascii_case(expected) && count == size}),
         )
     }
@@ -347,6 +382,18 @@ mod tests {
     fn diagnostic_excerpt_excludes_masked_credentials_commands_and_ansi() {
         let log = "2026-01-08T10:00:00Z ##[command]echo failed\nfailed token=abc\nerror: ghp_abc\nerror: sk-abcdefghijklmn\nerror: ***\nerror: https://user:pass@host\nunrelated\n\x1b[31merror[E0308]: mismatched types\x1b[0m";
         assert_eq!(diagnostics(log), ["error[E0308]: mismatched types"]);
+    }
+
+    #[test]
+    fn refreshed_artifact_must_still_identify_the_reviewed_bytes() {
+        let digest = "a".repeat(64);
+        let mut asset =
+            json!({"id":7,"size_in_bytes":4,"expired":false,"digest":format!("sha256:{digest}")});
+        assert_eq!(asset_size(&asset, 7, true, &digest).unwrap(), 4);
+        assert!(asset_size(&asset, 8, true, &digest).is_err());
+        assert!(asset_size(&asset, 7, true, &"b".repeat(64)).is_err());
+        asset["expired"] = json!(true);
+        assert!(asset_size(&asset, 7, true, &digest).is_err());
     }
 
     #[test]

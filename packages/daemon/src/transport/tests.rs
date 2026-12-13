@@ -35,7 +35,11 @@ async fn retained_session_expiration_arms_only_the_earliest_disconnected_session
     assert_eq!(registry.expire(Instant::now()), None);
     assert!(registry.sessions.contains_key("connected"));
     assert!(!registry.sessions.contains_key("later"));
-    assert!(tokio::time::timeout(Duration::from_secs(10), wait_for_deadline(None)).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), wait_for_deadline(None))
+            .await
+            .is_err()
+    );
 }
 
 fn source_config(id: &str, modern: bool) -> SourceConfig {
@@ -101,7 +105,10 @@ async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_
     let wrong = json!({"auth":{"kind":"localCredential","token":"wrong"}});
     let mut routed = local.clone();
     routed["routed"] = json!(true);
-    let (_, provenance) = transport.admit(&local, ChannelAdmission::Direct).await.unwrap();
+    let (_, provenance) = transport
+        .admit(&local, ChannelAdmission::Direct)
+        .await
+        .unwrap();
     assert_eq!(provenance, SourceProvenance::Ordinary);
     *transport.local_credential.write().unwrap() = Some(credential);
     for (hello, channel, expected) in [
@@ -156,11 +163,17 @@ async fn hello_provenance_requires_a_direct_local_credential_or_server_admitted_
         .unwrap();
     assert_eq!(provenance, SourceProvenance::Ordinary);
     assert_eq!(
-        transport.admit(&wrong, ChannelAdmission::Direct).await.err(),
+        transport
+            .admit(&wrong, ChannelAdmission::Direct)
+            .await
+            .err(),
         Some("incorrect_password")
     );
     assert_eq!(
-        transport.admit(&ordinary, ChannelAdmission::Direct).await.err(),
+        transport
+            .admit(&ordinary, ChannelAdmission::Direct)
+            .await
+            .err(),
         Some("password_required")
     );
 }
@@ -171,7 +184,10 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
     let credential = "a".repeat(43);
     *transport.local_credential.write().unwrap() = Some(credential.clone());
     let hello = json!({"clientType":"mobile","auth":{"kind":"localCredential","token":credential}});
-    let (admission, local) = transport.admit(&hello, ChannelAdmission::Direct).await.unwrap();
+    let (admission, local) = transport
+        .admit(&hello, ChannelAdmission::Direct)
+        .await
+        .unwrap();
     assert_eq!(admission.principal["kind"], "owner");
     assert_eq!(local, SourceProvenance::InteractiveLocalOwner);
 
@@ -181,26 +197,45 @@ async fn provider_setup_requires_direct_interactive_owner_hello() {
         ChannelAdmission::HostChannel(Admission::owner()),
     ] {
         let (_, provenance) = transport.admit(&hello, channel).await.unwrap();
-        let (context, _) = RequestContext::attach_admitted(source_config("not-direct", true), provenance);
+        let (context, _) =
+            RequestContext::attach_admitted(source_config("not-direct", true), provenance);
         assert!(!context.allows_provider_setup());
     }
-    for (key, value) in [("clientType", json!("mcp")), ("routed", json!(true)), ("auth", Value::Null)] {
+    for (key, value) in [
+        ("clientType", json!("mcp")),
+        ("routed", json!(true)),
+        ("auth", Value::Null),
+    ] {
         let mut denied = hello.clone();
         denied[key] = value;
-        let (_, provenance) = transport.admit(&denied, ChannelAdmission::Direct).await.unwrap();
-        let (context, _) = RequestContext::attach_admitted(source_config("not-interactive", true), provenance);
+        let (_, provenance) = transport
+            .admit(&denied, ChannelAdmission::Direct)
+            .await
+            .unwrap();
+        let (context, _) =
+            RequestContext::attach_admitted(source_config("not-interactive", true), provenance);
         assert!(!context.allows_provider_setup());
     }
 
     let hash = bcrypt::hash("configured", 4).unwrap();
     transport.config.write().unwrap()["auth"] = json!({"password":hash});
-    let password = json!({"clientType":"browser","auth":{"kind":"password","password":"configured"}});
-    let (_, provenance) = transport.admit(&password, ChannelAdmission::Direct).await.unwrap();
+    let password =
+        json!({"clientType":"browser","auth":{"kind":"password","password":"configured"}});
+    let (_, provenance) = transport
+        .admit(&password, ChannelAdmission::Direct)
+        .await
+        .unwrap();
     assert_eq!(provenance, SourceProvenance::InteractivePasswordOwner);
-    let (context, _) = RequestContext::attach_admitted(source_config("interactive", true), provenance);
+    let (context, _) =
+        RequestContext::attach_admitted(source_config("interactive", true), provenance);
     assert!(context.allows_provider_setup());
     assert!(!context.is_authenticated_owner()); // no change to local-only peer authority
-    context.source.permissions.write().unwrap().remove("daemon.manage");
+    context
+        .source
+        .permissions
+        .write()
+        .unwrap()
+        .remove("daemon.manage");
     assert!(!context.allows_provider_setup());
 }
 
@@ -245,9 +280,20 @@ fn peer_terminal_submission_and_review_use_distinct_permissions() {
     for (operation, required) in [("perform", "workspace.write"), ("review", "access.manage")] {
         let request = json!({"type":format!("terminal.peer.{operation}.request")});
         let response = json!({"type":format!("terminal.peer.{operation}.response")});
-        for grant in ["workspace.read", "workspace.write", "access.manage", "hub.execute"] {
-            assert_eq!(permissions::allows_inbound(&request, |p| p == grant), grant == required);
-            assert_eq!(permissions::allows_outbound(&response, |p| p == grant), grant == required);
+        for grant in [
+            "workspace.read",
+            "workspace.write",
+            "access.manage",
+            "hub.execute",
+        ] {
+            assert_eq!(
+                permissions::allows_inbound(&request, |p| p == grant),
+                grant == required
+            );
+            assert_eq!(
+                permissions::allows_outbound(&response, |p| p == grant),
+                grant == required
+            );
         }
     }
 }
@@ -711,7 +757,8 @@ async fn failed_legacy_attention_lookup_keeps_authorized_subscribers() {
         }
     }
 
-    let snapshot = json!({"id":"agent","provider":"codex","status":"idle","workspaceId":"workspace"});
+    let snapshot =
+        json!({"id":"agent","provider":"codex","status":"idle","workspaceId":"workspace"});
     app.transport
         .publish_attention(
             json!({"type":"agent_attention_required","payload":{"agentId":"agent"}}),
@@ -1046,6 +1093,125 @@ async fn web_ui_serves_assets_after_a_live_config_patch_without_changing_daemon_
     drop(sender);
     app.transport.shutdown().await.unwrap();
     conn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn loopback_websocket_echoes_peer_close_once_after_hello() {
+    let root = tempfile::tempdir().unwrap();
+    let app = AppState::new(
+        root.path().join("home"),
+        root.path().into(),
+        std::env::current_exe().unwrap(),
+    );
+    app.config.initialize().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    for close in [
+        Message::Close(Some(CloseFrame {
+            code: 1000.into(),
+            reason: "done".into(),
+        })),
+        Message::Close(Some(CloseFrame {
+            code: 4100.into(),
+            reason: "완료".into(),
+        })),
+        Message::Close(None),
+    ] {
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            app.transport
+                .run_socket(socket, None, CancellationToken::new())
+                .await
+                .unwrap();
+        };
+        let peer = async {
+            let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+                .await
+                .unwrap();
+            let hello = json!({
+                "type":"hello", "clientId":"close-test", "clientType":"cli", "protocolVersion":1,
+                "capabilities":{"owned_subscriptions":true}
+            });
+            client.send(Message::text(hello.to_string())).await.unwrap();
+            let info = client.next().await.unwrap().unwrap();
+            let info: Value = serde_json::from_str(info.to_text().unwrap()).unwrap();
+            assert_eq!(info["message"]["payload"]["status"], "server_info");
+
+            client.send(close.clone()).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), close);
+            assert!(
+                client.next().await.is_none(),
+                "expected clean EOF after close"
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, peer) })
+            .await
+            .expect("WebSocket close handshake stalled");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_websocket_peer_close_flush_is_bounded_and_cancellable() {
+    use tokio::io::AsyncReadExt;
+    use tungstenite::protocol::Role;
+
+    for interrupt in [false, true] {
+        // Only the opcode fits. Keep the peer alive without draining the reply.
+        let (stream, peer) = tokio::io::duplex(1);
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+        let transport = TransportService::new(Weak::new());
+        let cancel = CancellationToken::new();
+        let server = transport.run_socket(socket, None, cancel.clone());
+        let peer = async {
+            client
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1000.into(),
+                    reason: "done".into(),
+                })))
+                .await
+                .unwrap();
+            assert_eq!(client.get_mut().read_u8().await.unwrap(), 0x88);
+            if interrupt {
+                cancel.cancel();
+            }
+        };
+        let deadline = Duration::from_secs(if interrupt { 1 } else { 15 });
+        let (result, ()) = tokio::time::timeout(deadline, async { tokio::join!(server, peer) })
+            .await
+            .expect("blocked WebSocket close did not terminate");
+        if interrupt {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_websocket_abrupt_eof_is_not_a_peer_close() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tungstenite::{error::ProtocolError, protocol::Role};
+
+    let (stream, mut peer) = tokio::io::duplex(64);
+    let socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+    let transport = TransportService::new(Weak::new());
+    peer.shutdown().await.unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        transport.run_socket(socket, None, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Protocol(
+            ProtocolError::ResetWithoutClosingHandshake
+        ))
+    ));
+    assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
 }
 
 #[tokio::test]

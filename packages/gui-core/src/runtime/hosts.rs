@@ -936,7 +936,12 @@ fn ensure_connected(core: &Rc<Core>, host: &Rc<Host>, verify: bool) {
     match status {
         Status::Connected if verify => verify_connection(core, host),
         Status::Connected | Status::Connecting => {}
-        Status::Error if host.error.borrow().as_ref().is_some_and(CoreError::is_terminal) => {}
+        Status::Error
+            if host
+                .error
+                .borrow()
+                .as_ref()
+                .is_some_and(CoreError::is_terminal) => {}
         Status::Disconnected | Status::Error => start_attempt(core, host),
     }
 }
@@ -1035,7 +1040,11 @@ pub(crate) fn set_app_visible(core: &Rc<Core>, visible: bool) {
         return;
     }
     // Foreground verification also covers path changes queued while suspended.
-    #[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(test, not(target_arch = "wasm32"))
+    ))]
     if let Some(timer) = core.network_change.borrow_mut().take() {
         timer.abort();
     }
@@ -1044,7 +1053,11 @@ pub(crate) fn set_app_visible(core: &Rc<Core>, visible: bool) {
     wake_network(core, true);
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) fn network_changed(core: &Rc<Core>) {
     // Default-network handovers can deliver several consecutive OS callbacks.
     if let Some(timer) = core.network_change.borrow_mut().take() {
@@ -1937,7 +1950,14 @@ pub(super) mod tests {
             liveness: Default::default(),
             security: None,
         };
-        (opened, Peer { outbound, inbound: tx, controls })
+        (
+            opened,
+            Peer {
+                outbound,
+                inbound: tx,
+                controls,
+            },
+        )
     }
 
     pub(in crate::runtime) async fn test_connection(
@@ -2049,7 +2069,10 @@ pub(super) mod tests {
                     ),
                     "agent.timeline.set_subscription.request" if timeline => {
                         assert_eq!(request["agentIds"], json!(["agent"]));
-                        ("agent.timeline.set_subscription.response", json!({"subscriptionId":"chat"}))
+                        (
+                            "agent.timeline.set_subscription.response",
+                            json!({"subscriptionId":"chat"}),
+                        )
                     }
                     _ => panic!("unexpected request on admission: {kind}"),
                 };
@@ -2086,7 +2109,10 @@ pub(super) mod tests {
                 let stale = peer.ping(Duration::from_millis(300)).await;
                 set_app_visible(&core, false);
                 let keepalive = peer.ping(Duration::from_secs(31)).await;
-                assert!(stale.is_closed(), "pre-sleep verification survived suspension");
+                assert!(
+                    stale.is_closed(),
+                    "pre-sleep verification survived suspension"
+                );
                 network_changed(&core);
                 set_app_visible(&core, true);
                 set_app_visible(&core, true);
@@ -2103,7 +2129,10 @@ pub(super) mod tests {
                 let silent = peer.ping(Duration::from_millis(10)).await;
                 tokio::time::sleep(VERIFY_SILENCE + Duration::from_millis(1)).await;
                 assert!(silent.is_closed());
-                assert_eq!(host.error.borrow().as_ref().unwrap().code, "PARENT_CLIENT_CLOSED");
+                assert_eq!(
+                    host.error.borrow().as_ref().unwrap().code,
+                    "PARENT_CLIENT_CLOSED"
+                );
                 assert!(events(&core).iter().any(|event| matches!(
                     event, crate::CoreEvent::Disconnected { error: Some(error), .. }
                     if error.code == "DAEMON_REQUEST_TIMEOUT"
@@ -2152,7 +2181,9 @@ pub(super) mod tests {
                 let (opened, mut peer) = test_transport(&core, &host).await;
                 admit_transport(&core, &host, opened).await;
                 requests::gui_observe(
-                    &core, host.server_id(), "timeline".into(),
+                    &core,
+                    host.server_id(),
+                    "timeline".into(),
                     json!({"type":"agent.timeline.set_subscription.request","agentIds":["agent"]}),
                     "agent.timeline.set_subscription.response".into(),
                 );
@@ -2179,23 +2210,34 @@ pub(super) mod tests {
                     let conn = host.conn().unwrap();
                     assert_eq!(conn.subscriptions.borrow().len(), 4);
                     assert_eq!(host.server_info.borrow()["serverId"], "server");
-                    let restored = events(&core).into_iter().filter(|event| matches!(
-                        event, crate::CoreEvent::HostEvent { event, .. }
-                        if event["type"] == "subscription.restored"
-                            && event["payload"]["observationId"] == "timeline"
-                    )).count();
+                    let restored = events(&core)
+                        .into_iter()
+                        .filter(|event| {
+                            matches!(
+                                event, crate::CoreEvent::HostEvent { event, .. }
+                                if event["type"] == "subscription.restored"
+                                    && event["payload"]["observationId"] == "timeline"
+                            )
+                        })
+                        .count();
                     assert_eq!(restored, 1);
                     peer = next;
                 }
                 // Cancel a subscribe before its delayed acknowledgement, and the live chat.
                 requests::gui_observe(
-                    &core, host.server_id(), "pending".into(),
+                    &core,
+                    host.server_id(),
+                    "pending".into(),
                     json!({"type":"fs.file.subscribe.request","path":"file"}),
                     "fs.file.subscribe.response".into(),
                 );
                 let pending = test_request(&mut peer.outbound).await;
                 requests::cancel(&core, "pending");
-                peer.reply(&pending, "fs.file.subscribe.response", json!({"subscriptionId":"late"}));
+                peer.reply(
+                    &pending,
+                    "fs.file.subscribe.response",
+                    json!({"subscriptionId":"late"}),
+                );
                 requests::cancel(&core, "timeline");
                 let mut releases = Vec::new();
                 for _ in 0..2 {
@@ -2212,6 +2254,87 @@ pub(super) mod tests {
                 admit_transport(&core, &host, opened).await;
                 next.hydrate(false).await;
                 assert_eq!(host.conn().unwrap().subscriptions.borrow().len(), 3);
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_restart_restores_the_reader_but_never_replays_submitted_or_blocked_sends() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (opened, mut peer) = test_transport(&core, &host).await;
+                let (replacement, mut next) = test_transport(&core, &host).await;
+                admit_transport(&core, &host, opened).await;
+                requests::gui_observe(
+                    &core,
+                    host.server_id(),
+                    "timeline".into(),
+                    json!({"type":"agent.timeline.set_subscription.request","agentIds":["agent"]}),
+                    "agent.timeline.set_subscription.response".into(),
+                );
+                peer.hydrate(true).await;
+                let old = host.conn().unwrap();
+                let send = |id: &str| {
+                    requests::gui_request(
+                        &core,
+                        host.server_id(),
+                        id.into(),
+                        json!({"type":"send_agent_message_request","agentId":"agent",
+                            "messageId":id,"message":"prompt"}),
+                        "send_agent_message_response".into(),
+                        None,
+                    );
+                };
+                send("submitted");
+                let prompt = test_request(&mut peer.outbound).await;
+                assert_eq!(prompt["messageId"], "submitted");
+                while peer.outbound.capacity() > 0 {
+                    old.send(json!({"type":"file.upload.chunk"})).await.unwrap();
+                }
+                send("blocked");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                set_app_visible(&core, false);
+                lost(&core, &host, old.generation, connection_closed());
+                // Free the old writer before the asynchronous SDK close can run.
+                while !peer.outbound.is_empty() {
+                    assert_eq!(
+                        test_request(&mut peer.outbound).await["type"],
+                        "file.upload.chunk"
+                    );
+                }
+                admit_transport(&core, &host, replacement).await;
+                requests::handle_message(
+                    &core,
+                    &host,
+                    &old,
+                    json!({
+                        "type":"send_agent_message_response",
+                        "payload":{"requestId":prompt["requestId"],"accepted":true}
+                    }),
+                );
+                next.hydrate(true).await;
+                assert!(peer.outbound.is_empty());
+                let received = events(&core);
+                for (id, unknown) in [("submitted", true), ("blocked", false)] {
+                    let mut replies = received.iter().filter_map(|event| match event {
+                        crate::CoreEvent::Response {
+                            request_id, result, ..
+                        } if request_id == id => Some(result),
+                        _ => None,
+                    });
+                    assert_eq!(
+                        replies
+                            .next()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap_err()
+                            .outcome_unknown,
+                        unknown
+                    );
+                    assert!(replies.next().is_none());
+                }
                 core.cancel.cancel();
             })
             .await;
@@ -2291,15 +2414,23 @@ pub(super) mod tests {
                 admit_transport(&core, &host, opened).await;
                 peer.hydrate(false).await;
                 requests::gui_request(
-                    &core, host.server_id(), "mutation".into(),
+                    &core,
+                    host.server_id(),
+                    "mutation".into(),
                     json!({"type":"send_agent_message_request","agentId":"agent","message":"text"}),
-                    "send_agent_message_response".into(), None,
+                    "send_agent_message_response".into(),
+                    None,
                 );
                 let (ran, invoked) = oneshot::channel();
-                requests::gui_operation(&core, host.server_id(), "operation".into(), Box::new(move |_| {
-                    let _ = ran.send(());
-                    Box::pin(async { Ok(Value::Null) })
-                }));
+                requests::gui_operation(
+                    &core,
+                    host.server_id(),
+                    "operation".into(),
+                    Box::new(move |_| {
+                        let _ = ran.send(());
+                        Box::pin(async { Ok(Value::Null) })
+                    }),
+                );
                 requests::cancel(&core, "mutation");
                 requests::cancel(&core, "operation");
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2317,7 +2448,9 @@ pub(super) mod tests {
                 // must not submit an operation the user already cancelled.
                 let conn = host.conn().unwrap();
                 while peer.outbound.capacity() > 0 {
-                    conn.send(json!({"type":"file.upload.chunk"})).await.unwrap();
+                    conn.send(json!({"type":"file.upload.chunk"}))
+                        .await
+                        .unwrap();
                 }
                 requests::gui_request(
                     &core,
@@ -2336,7 +2469,10 @@ pub(super) mod tests {
                         && !error.outcome_unknown
                 )));
                 while !peer.outbound.is_empty() {
-                    assert_eq!(test_request(&mut peer.outbound).await["type"], "file.upload.chunk");
+                    assert_eq!(
+                        test_request(&mut peer.outbound).await["type"],
+                        "file.upload.chunk"
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 assert!(peer.outbound.is_empty());
@@ -2346,7 +2482,9 @@ pub(super) mod tests {
                 disconnect_host(&core, "server").await;
                 let generation = host.generation();
                 requests::gui_observe(
-                    &core, host.server_id(), "offline".into(),
+                    &core,
+                    host.server_id(),
+                    "offline".into(),
                     json!({"type":"fs.file.subscribe.request","path":"file"}),
                     "fs.file.subscribe.response".into(),
                 );
@@ -2390,10 +2528,14 @@ pub(super) mod tests {
                 );
                 core.hosts.borrow_mut().push(origin.clone());
                 let (conn, mut outbound) = test_connection(&core, &origin).await;
-                discover_routes(&core, &origin, &json!({"hosts":[
-                    {"serverId":"slow","enabled":true,"status":"online"},
-                    {"serverId":"ready","enabled":true,"status":"online"}
-                ]}));
+                discover_routes(
+                    &core,
+                    &origin,
+                    &json!({"hosts":[
+                        {"serverId":"slow","enabled":true,"status":"online"},
+                        {"serverId":"ready","enabled":true,"status":"online"}
+                    ]}),
+                );
                 let first = test_request(&mut outbound).await;
                 let second = test_request(&mut outbound).await;
                 assert_eq!(first["type"], "hosts.route.open.request");
@@ -2405,10 +2547,15 @@ pub(super) mod tests {
                 };
                 assert_eq!(slow["serverId"], "slow");
                 assert_eq!(ready["serverId"], "ready");
-                requests::handle_message(&core, &origin, &conn, json!({
-                    "type":"hosts.route.open.response",
-                    "payload":{"requestId":ready["requestId"],"routeId":"r"}
-                }));
+                requests::handle_message(
+                    &core,
+                    &origin,
+                    &conn,
+                    json!({
+                        "type":"hosts.route.open.response",
+                        "payload":{"requestId":ready["requestId"],"routeId":"r"}
+                    }),
+                );
                 let hello = test_request(&mut outbound).await;
                 assert_eq!(hello["type"], "hosts.route.frame.request");
                 assert_eq!(hello["routeId"], "r");
@@ -2416,14 +2563,25 @@ pub(super) mod tests {
                     "status":"server_info","protocolVersion":1,"serverId":"ready",
                     "features":{"ownedSubscriptions":true,"workspaceMultiplicity":true}
                 }}});
-                requests::handle_message(&core, &origin, &conn, json!({
-                    "type":"hosts.route.frame",
-                    "payload":{"subscriptionId":"r","data":greeting.to_string(),"binary":false}
-                }));
+                requests::handle_message(
+                    &core,
+                    &origin,
+                    &conn,
+                    json!({
+                        "type":"hosts.route.frame",
+                        "payload":{"subscriptionId":"r","data":greeting.to_string(),"binary":false}
+                    }),
+                );
                 let feed = test_request(&mut outbound).await;
                 let inner: Value = serde_json::from_str(feed["data"].as_str().unwrap()).unwrap();
-                assert_eq!(inner["message"]["type"], "session.events.set_subscription.request");
-                assert_eq!(core.host_for("ready").unwrap().origin.as_deref(), Some("origin"));
+                assert_eq!(
+                    inner["message"]["type"],
+                    "session.events.set_subscription.request"
+                );
+                assert_eq!(
+                    core.host_for("ready").unwrap().origin.as_deref(),
+                    Some("origin")
+                );
                 assert!(core.host_for("slow").is_none());
                 core.cancel.cancel();
             })

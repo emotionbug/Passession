@@ -23,48 +23,181 @@ const PREVIEW_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Default)]
 pub(super) struct Service {
-    previews: Mutex<VecDeque<Preview>>,
+    state: Mutex<Approvals>,
 }
 
-struct Preview {
+#[derive(Default)]
+struct Approvals {
+    reviews: VecDeque<Review>,
+    submissions: Vec<Submission>,
+}
+
+struct Review {
     token: String,
     owner: String,
     created: Instant,
+    preview: Option<Preview>,
+}
+
+struct Preview {
     request: Value,
     plan: Value,
 }
 
-impl Service {
-    fn issue(&self, owner: String, request: Value, plan: Value) -> Value {
-        let token = Uuid::new_v4().to_string();
-        let response = json!({"token":token,"plan":plan});
-        let mut previews = self.previews.lock().unwrap();
-        previews.retain(|p| p.created.elapsed() < PREVIEW_TTL);
-        if previews.len() >= 32 {
-            previews.pop_front();
+struct Submission {
+    token: String,
+    root: PathBuf,
+    repo: Option<String>,
+    effect: Option<Value>,
+    finished: Option<Instant>,
+}
+
+// Git ref updates and selected commits have observable postconditions. A POST can
+// have succeeded even when no response arrived or GitHub still shows the old run.
+fn post_identity(plan: &Value) -> Option<Value> {
+    let details = &plan["details"];
+    match plan["kind"].as_str()? {
+        "retry" => Some(json!(["retry", details["id"], details["attempt"]])),
+        "dispatch" => Some(json!(["dispatch", details["workflow"], details["body"]])),
+        "publish" => Some(json!(["publish", details["tag_name"]])),
+        _ => None,
+    }
+}
+
+impl Approvals {
+    fn check(&mut self, token: &str, plan: &Value) -> Result<usize> {
+        let index = self
+            .reviews
+            .iter()
+            .position(|r| r.token == token)
+            .context("Release preview superseded; refresh and review again")?;
+        let created = self.reviews[index].created;
+        ensure!(
+            created.elapsed() < PREVIEW_TTL,
+            "Release preview expired; preview again"
+        );
+        self.submissions
+            .retain(|s| s.finished.is_none_or(|t| t.elapsed() < PREVIEW_TTL));
+        let root = Path::new(required(plan, "root")?);
+        let repo = plan["repo"].as_str();
+        let effect = std::cell::LazyCell::new(|| post_identity(plan));
+        for s in &self.submissions {
+            let same_repo = s
+                .repo
+                .as_deref()
+                .zip(repo)
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+            if !same_repo && s.root != root {
+                continue;
+            }
+            ensure!(
+                s.finished.is_some_and(|t| t < created),
+                "Another release operation started. Inspect the result and review again."
+            );
+            ensure!(
+                !same_repo || s.effect.is_none() || s.effect != *effect,
+                "Already submitted recently. Check GitHub before trying again in three minutes."
+            );
         }
-        previews.push_back(Preview {
-            token,
+        Ok(index)
+    }
+}
+
+struct Admission<'a> {
+    service: &'a Service,
+    token: &'a str,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        // Includes timeouts and disconnects: neither proves the mutation failed.
+        let mut state = self.service.state.lock().unwrap();
+        let submission = state
+            .submissions
+            .iter_mut()
+            .find(|s| s.token == self.token)
+            .unwrap();
+        submission.finished = Some(Instant::now());
+    }
+}
+
+impl Service {
+    // Reserve before any asynchronous reads. A slower, older preview must not
+    // replace a newer one, even when the new request fails validation.
+    fn reserve(&self, owner: String) -> String {
+        let token = Uuid::new_v4().to_string();
+        let mut state = self.state.lock().unwrap();
+        state
+            .reviews
+            .retain(|r| r.owner != owner && r.created.elapsed() < PREVIEW_TTL);
+        if state.reviews.len() >= 32 {
+            state.reviews.pop_front();
+        }
+        state.reviews.push_back(Review {
+            token: token.clone(),
             owner,
             created: Instant::now(),
-            request,
+            preview: None,
+        });
+        token
+    }
+
+    fn invalidate(&self, owner: &str, token: Option<&str>) {
+        self.state
+            .lock()
+            .unwrap()
+            .reviews
+            .retain(|r| r.owner != owner || token.is_some_and(|token| token != r.token));
+    }
+
+    fn issue(&self, token: &str, request: &Value, plan: Value) -> Result<Value> {
+        let mut state = self.state.lock().unwrap();
+        let index = state.check(token, &plan)?;
+        let response = json!({"token":token,"plan":plan});
+        state.reviews[index].preview = Some(Preview {
+            request: request.clone(),
             plan,
         });
-        response
+        Ok(response)
     }
 
     fn consume(&self, owner: &str, token: &str) -> Result<Preview> {
-        let mut previews = self.previews.lock().unwrap();
-        let index = previews
-            .iter()
-            .position(|p| p.token == token && p.owner == owner)
+        let mut state = self.state.lock().unwrap();
+        let review = state
+            .reviews
+            .iter_mut()
+            .find(|r| r.token == token && r.owner == owner)
             .context("Open a new release preview on this connection")?;
-        let preview = previews.remove(index).unwrap();
+        let preview = review
+            .preview
+            .take()
+            .context("Release preview already used")?;
         ensure!(
-            preview.created.elapsed() < PREVIEW_TTL,
+            review.created.elapsed() < PREVIEW_TTL,
             "Release preview expired; preview again"
         );
         Ok(preview)
+    }
+
+    fn admit<'a>(&'a self, token: &'a str, plan: &Value) -> Result<Admission<'a>> {
+        let mut state = self.state.lock().unwrap();
+        let index = state.check(token, plan)?;
+        ensure!(
+            state.submissions.len() < 64,
+            "Too many recent release operations; wait and refresh"
+        );
+        let review = state.reviews.remove(index).unwrap();
+        state.submissions.push(Submission {
+            token: review.token,
+            root: required(plan, "root")?.into(),
+            repo: plan["repo"].as_str().map(str::to_owned),
+            effect: post_identity(plan),
+            finished: None,
+        });
+        Ok(Admission {
+            service: self,
+            token,
+        })
     }
 }
 
@@ -425,27 +558,37 @@ impl Checkout {
 
     async fn plan(&self, request: &Value) -> Result<Value> {
         let kind = required(request, "kind")?;
+        let repository_id = if matches!(kind, "dispatch" | "retry" | "publish") {
+            Some(self.repository_id().await?)
+        } else {
+            None
+        };
         let details = match kind {
             "commit" => self.commit_scope(request).await?,
             "push" | "tag" => self.push_scope(request, kind == "tag").await?,
-            "retry" => self.failed_run(number(request, "run")?).await?,
+            "retry" => {
+                let run = self.failed_run(number(request, "run")?).await?;
+                ensure!(
+                    request
+                        .get("attempt")
+                        .is_none_or(|attempt| attempt == &run["attempt"]),
+                    "The failed attempt changed; refresh the run before retrying"
+                );
+                run
+            }
             "dispatch" => self.dispatch_scope(request).await?,
             "publish" => self.publish_scope(request).await?,
             _ => bail!("Unknown release operation"),
         };
-        Ok(
-            json!({"kind":kind,"root":self.root,"repo":self.repo,"branch":self.branch,"sha":self.sha,"details":details}),
-        )
+        Ok(json!({
+            "kind":kind, "root":self.root, "repo":self.repo, "repositoryId":repository_id,
+            "branch":self.branch, "sha":self.sha, "details":details
+        }))
     }
 
-    async fn apply(&self, manager: &AgentManager, preview: Preview) -> Result<Value> {
-        let plan = self.plan(&preview.request).await?;
-        ensure!(
-            plan == preview.plan,
-            "Release inputs changed. Refresh and review again."
-        );
+    async fn apply(&self, manager: &AgentManager, plan: &Value) -> Result<Value> {
         let details = &plan["details"];
-        let kind = required(&plan, "kind")?;
+        let kind = required(plan, "kind")?;
         match kind {
             "commit" => {
                 let app = manager.app()?;
@@ -490,31 +633,114 @@ impl Checkout {
     }
 }
 
+// A GitHub preflight can take several round trips. Recheck the live desk owner
+// and target after those reads, immediately before mutation admission.
+async fn reauthorize(
+    manager: &AgentManager,
+    context: &RequestContext,
+    agent: &Value,
+    workspace: &Value,
+) -> Result<()> {
+    let id = required(agent, "id")?;
+    manager.authorize(context.principal(), id).await?;
+    let current = manager
+        .agent_snapshot(id)
+        .await?
+        .context("Session no longer exists")?;
+    let app = manager.app()?;
+    let directory = app
+        .projects
+        .workspace(required(agent, "workspaceId")?)
+        .await?
+        .context("Session directory no longer exists")?;
+    ensure!(
+        current["archivedAt"].is_null()
+            && current["internal"] != true
+            && current["workspaceId"] == agent["workspaceId"]
+            && current["cwd"] == agent["cwd"]
+            && directory["archivedAt"].is_null()
+            && directory["cwd"] == workspace["cwd"]
+            && directory["projectId"] == workspace["projectId"]
+            && super::desk::in_directory(&directory, required(agent, "cwd")?).await
+            && app
+                .projects
+                .project(required(workspace, "projectId")?)
+                .await?
+                .is_some_and(|p| p["archivedAt"].is_null()),
+        "Session changed; reopen release tools"
+    );
+    ensure!(
+        context.is_live()
+            && !context.is_host_channel()
+            && !context.is_routed()
+            && context.principal()["kind"] == "owner"
+            && context.allows("workspace.read")
+            && context.allows("workspace.write")
+            && context.allows("daemon.manage"),
+        "Release operation no longer permitted"
+    );
+    Ok(())
+}
+
 pub(super) async fn execute(
     manager: &AgentManager,
     context: &RequestContext,
     agent: &Value,
-    _workspace: &Value,
+    workspace: &Value,
     input: &Value,
 ) -> Result<Value> {
     ensure!(
         serde_json::to_vec(input)?.len() <= 48 * 1024,
         "Release input exceeds 48 KiB"
     );
-    let owner = json!([
-        context.source_id(),
-        context.session_id(),
-        agent["id"],
-        agent["workspaceId"],
-        agent["cwd"]
-    ])
-    .to_string();
     let action = required(input, "action")?;
+    let service = &manager.releases;
+    let owner = || {
+        json!([
+            context.source_id(),
+            context.session_id(),
+            agent["id"],
+            agent["workspaceId"],
+            agent["cwd"],
+            workspace["projectId"],
+            workspace["cwd"]
+        ])
+        .to_string()
+    };
     let task = async {
+        match action {
+            "cancel" => {
+                service.invalidate(&owner(), Some(required(input, "token")?));
+                return Ok(Value::Null);
+            }
+            "inspect" => service.invalidate(&owner(), None),
+            "confirm" => {
+                let token = required(input, "token")?;
+                let preview = service.consume(&owner(), token)?;
+                let checkout = Checkout::open(manager, context, agent).await?;
+                let plan = checkout.plan(&preview.request).await?;
+                ensure!(
+                    plan == preview.plan
+                        && ["sha", "repo", "branch"]
+                            .iter()
+                            .all(|&key| { input.get(key).is_none_or(|value| value == &plan[key]) }),
+                    "Release inputs changed. Refresh and review again."
+                );
+                reauthorize(manager, context, agent, workspace).await?;
+                let _admission = service.admit(token, &plan)?;
+                return checkout.apply(manager, &plan).await;
+            }
+            _ => (),
+        }
+        let token = (action == "preview").then(|| service.reserve(owner()));
         let checkout = Checkout::open(manager, context, agent).await?;
-        if !matches!(action, "inspect" | "confirm") {
+        if action != "inspect" {
             ensure!(
-                input["sha"] == checkout.sha && input["repo"].as_str() == checkout.repo.as_deref(),
+                input["sha"] == checkout.sha
+                    && input["repo"].as_str() == checkout.repo.as_deref()
+                    && input
+                        .get("branch")
+                        .is_none_or(|branch| branch == &checkout.branch),
                 "Checkout changed; refresh release information"
             );
         }
@@ -535,13 +761,7 @@ pub(super) async fn execute(
             "preview" => {
                 let request = &input["operation"];
                 let plan = checkout.plan(request).await?;
-                Ok(manager.releases.issue(owner, request.clone(), plan))
-            }
-            "confirm" => {
-                let preview = manager
-                    .releases
-                    .consume(&owner, required(input, "token")?)?;
-                checkout.apply(manager, preview).await
+                service.issue(token.as_deref().unwrap(), request, plan)
             }
             _ => bail!("Unknown release action"),
         }
@@ -589,10 +809,79 @@ mod tests {
     #[test]
     fn approval_cannot_be_stolen_or_replayed() {
         let service = Service::default();
-        let reply = service.issue("owner".into(), json!({"kind":"push"}), json!({"sha":"123"}));
-        let token = reply["token"].as_str().unwrap();
-        assert!(service.consume("other", token).is_err());
-        assert_eq!(service.consume("owner", token).unwrap().plan["sha"], "123");
-        assert!(service.consume("owner", token).is_err());
+        let token = service.reserve("owner".into());
+        service
+            .issue(
+                &token,
+                &json!({"kind":"push"}),
+                json!({"root":"/a","sha":"123"}),
+            )
+            .unwrap();
+        assert!(service.consume("other", &token).is_err());
+        assert_eq!(service.consume("owner", &token).unwrap().plan["sha"], "123");
+        assert!(service.consume("owner", &token).is_err());
+    }
+
+    #[test]
+    fn late_preview_cancellation_and_refresh_cannot_authorize_stale_plans() {
+        let service = Service::default();
+        let plan = json!({"root":"/a","kind":"push"});
+        let old = service.reserve("owner".into());
+        let new = service.reserve("owner".into());
+        assert!(service.issue(&old, &Value::Null, plan.clone()).is_err());
+        service.issue(&new, &Value::Null, plan.clone()).unwrap();
+        service.invalidate("owner", Some(&old));
+        service.consume("owner", &new).unwrap();
+        service.invalidate("owner", None);
+        assert!(service.admit(&new, &plan).is_err());
+
+        let cancelled = service.reserve("owner".into());
+        service.issue(&cancelled, &Value::Null, plan).unwrap();
+        service.invalidate("owner", Some(&cancelled));
+        assert!(service.consume("owner", &cancelled).is_err());
+    }
+
+    #[test]
+    fn dispatch_cooldown_survives_a_lost_reply_but_does_not_block_other_inputs() {
+        let service = Service::default();
+        let plan = json!({
+            "kind":"dispatch","repo":"owner/repo","root":"/a",
+            "details":{"workflow":"build.yml","body":{"ref":"main","inputs":{"platform":"linux"}}}
+        });
+        let token = service.reserve("owner".into());
+        service.issue(&token, &Value::Null, plan.clone()).unwrap();
+        service.consume("owner", &token).unwrap();
+        drop(service.admit(&token, &plan).unwrap());
+        let next = service.reserve("other".into());
+        assert!(service.issue(&next, &Value::Null, plan.clone()).is_err());
+        let mut changed = plan;
+        changed["details"]["body"]["inputs"]["platform"] = json!("windows");
+        assert!(service.issue(&next, &Value::Null, changed).is_ok());
+    }
+
+    #[test]
+    fn competing_checkouts_and_unknown_post_outcomes_cannot_repeat_a_run_attempt() {
+        let service = Service::default();
+        let first =
+            json!({"root":"/a","repo":"Owner/Repo","kind":"retry","details":{"id":9,"attempt":1}});
+        let mut second =
+            json!({"root":"/b","repo":"owner/repo","kind":"retry","details":{"id":9,"attempt":1}});
+        let review = |owner: &str, plan: &Value| {
+            let token = service.reserve(owner.into());
+            service.issue(&token, &Value::Null, plan.clone()).unwrap();
+            service.consume(owner, &token).unwrap();
+            token
+        };
+        let a = review("one", &first);
+        let b = review("two", &second);
+        let active = service.admit(&a, &first).unwrap();
+        assert!(service.admit(&b, &second).is_err());
+        drop(active);
+        assert!(service.admit(&b, &second).is_err());
+        let fresh = service.reserve("two".into());
+        assert!(service.issue(&fresh, &Value::Null, second.clone()).is_err());
+        second["details"]["attempt"] = json!(2);
+        let next = review("two", &second);
+        assert!(service.admit(&next, &second).is_ok());
     }
 }

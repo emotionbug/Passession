@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args},
-    shell::{PaseoShell, response_message, ui::Ui},
+    shell::{PaseoShell, ui::Ui},
 };
 use makepad_widgets::*;
 use paseo_gui_core::CoreError;
@@ -168,8 +168,19 @@ fn routed_team(team: &Value, data: &Value) -> Result<(Team, String), String> {
             continue;
         };
         let target = model(data, id).ok_or_else(|| tr("routing.unavailable"))?;
+        let rule = &data["policy"]["roles"][role.id()];
+        if target["left"] == 0
+            || rule["mode"] == "keep"
+            || (rule["mode"] == "pin" && rule["pin"] != id)
+        {
+            return Err(tr("routing.unavailable"));
+        }
         let assignment = next.role_mut(role);
-        if assignment.model == id {
+        let reset = assignment
+            .effort
+            .selection()
+            .is_some_and(|effort| !j::array(target, "efforts").iter().any(|v| v == effort));
+        if assignment.model == id && !reset {
             continue;
         }
         let before = if assignment.model.is_empty() {
@@ -183,11 +194,7 @@ fn routed_team(team: &Value, data: &Value) -> Result<(Team, String), String> {
             role_label(role),
             advisory(data, role, id)
         );
-        if assignment
-            .effort
-            .selection()
-            .is_some_and(|effort| !j::array(target, "efforts").iter().any(|v| v == effort))
-        {
+        if reset {
             assignment.effort = Effort::Default;
             change.push('\n');
             change.push_str(&tr("routing.effortReset"));
@@ -211,6 +218,9 @@ impl Routing {
     }
 
     fn reload(&mut self, ops: &mut SheetOps) {
+        self.team = Value::Null;
+        self.data = Value::Null;
+        self.policy = Value::Null;
         self.pending = true;
         ops.request(
             &self.target.server_id,
@@ -267,6 +277,12 @@ impl Routing {
     }
 
     fn confirm(&self, ops: &SheetOps) -> Result<SheetFlow, String> {
+        if !self.data["proposal"].is_string() {
+            return Err(tr("desk.update"));
+        }
+        if self.team["nativeEnabled"] == true && self.team["nativeSupported"] != true {
+            return Err(tr("routing.nativeOnly"));
+        }
         let (_, changes) = routed_team(&self.team, &self.data)?;
         if changes.is_empty() {
             return Err(tr("routing.noChanges"));
@@ -702,10 +718,18 @@ impl Sheet for Routing {
         if tag == "apply" && value == true && !self.pending && !self.dirty() {
             if !self.owns(ops, j::text(&self.team, "projectId")) {
                 self.error = Some(tr("work.unavailable"));
-            } else if let Ok((team, _)) = routed_team(&self.team, &self.data) {
+            } else {
+                let (team, _) = match routed_team(&self.team, &self.data) {
+                    Ok(reviewed) => reviewed,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return SheetFlow::Stay;
+                    }
+                };
                 self.pending = true;
                 ops.request(&self.target.server_id, json!({"type":"agent.team.save_config.request", "agentId":self.target.id,
                     "provider":self.provider,"projectId":self.team["projectId"],"revision":self.team["revision"],
+                    "routingProposal":self.data["proposal"],
                     "nativeEnabled":self.team["nativeEnabled"],"team":team}), "agent.team.save_config.response", "apply");
             }
         }
@@ -721,7 +745,7 @@ impl Sheet for Routing {
     ) -> SheetFlow {
         self.pending = false;
         if matches!(tag, "team" | "apply") {
-            self.error = response_message(result);
+            self.error = desk::tool_error(result);
             if let Ok(body) = result
                 && self.error.is_none()
             {
@@ -748,7 +772,8 @@ impl Sheet for Routing {
             match desk::result(ops, &self.target, result) {
                 Ok(body)
                     if body["provider"] == self.provider
-                        && body["projectId"] == self.team["projectId"] =>
+                        && body["projectId"] == self.team["projectId"]
+                        && self.owns(ops, j::text(body, "projectId")) =>
                 {
                     self.policy = body["policy"].clone();
                     self.data = body.clone();
@@ -767,6 +792,17 @@ impl Sheet for Routing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_route_cannot_overwrite_a_pin_or_assign_exhausted_quota() {
+        let team = json!({"team":Team::default()});
+        let mut report = json!({"policy":{"roles":{"review":{"mode":"pin","pin":"p/other"}}},
+            "routes":{"review":{"model":"p/a"}},"catalog":[{"id":"p/a","left":40}]});
+        assert!(routed_team(&team, &report).is_err());
+        report["policy"]["roles"]["review"]["pin"] = json!("p/a");
+        report["catalog"][0]["left"] = json!(0);
+        assert!(routed_team(&team, &report).is_err());
+    }
 
     #[test]
     fn route_keeps_explicit_roles_and_resets_only_incompatible_effort() {

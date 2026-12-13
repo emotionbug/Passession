@@ -86,6 +86,7 @@ fn fake_native_omp() {
     let mut context_tokens = None::<u32>;
     let mut previous_prompt = Value::Null;
     let mut queue_prompt = false;
+    let mut pending_steer_ack = None;
     let mut pending_steer = std::collections::VecDeque::new();
     let mut workers = std::collections::BTreeSet::new();
     let interrupt_fixture = args.lines().any(|arg| arg == INTERRUPT_FIXTURE);
@@ -356,8 +357,11 @@ fn fake_native_omp() {
             ),
             "fixture_permission" => {
                 pending_question = true;
-                println!("{}", json!({"type":"extension_ui_request","method":"confirm",
-                    "id":"old-approval","title":"Run old tool?"}));
+                println!(
+                    "{}",
+                    json!({"type":"extension_ui_request","method":"confirm",
+                    "id":"old-approval","title":"Run old tool?"})
+                );
                 respond(&q, Value::Null);
             }
             "extension_ui_response" if q["id"] == "stale-question" => {
@@ -372,8 +376,11 @@ fn fake_native_omp() {
             }
             "fixture_retry" => {
                 retrying = true;
-                println!("{}", json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,
-                    "delayMs":30000,"errorMessage":"Rate limit"}));
+                println!(
+                    "{}",
+                    json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,
+                    "delayMs":30000,"errorMessage":"Rate limit"})
+                );
                 respond(&q, Value::Null);
             }
             "extension_ui_response" => {
@@ -414,8 +421,11 @@ fn fake_native_omp() {
                     }
                 }
                 if pending_question {
-                    println!("{}", json!({"type":"extension_ui_request","method":"input",
-                        "id":"new-question","title":"New instructions?"}));
+                    println!(
+                        "{}",
+                        json!({"type":"extension_ui_request","method":"input",
+                        "id":"new-question","title":"New instructions?"})
+                    );
                 }
                 println!("{}", json!({"type":"agent_start"}));
                 println!("{}", json!({"type":"turn_start"}));
@@ -432,6 +442,24 @@ fn fake_native_omp() {
             }
             "steer" if (queue_prompt || interrupt_fixture) && q["message"] == "refuse" => {
                 error(&q, "Rejected by the native input handler");
+            }
+            "steer" if queue_prompt && q["message"] == "finish before ack" => {
+                println!(
+                    "{}",
+                    json!({"type":"message_end","message":{
+                    "role":"user","content":q["message"],"steering":true}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"agent_end","isTerminal":true,"messages":[]})
+                );
+                println!("{}", notice("finished", "Terminal frame sent".into()));
+                queue_prompt = false;
+                pending_steer_ack = Some(q);
+            }
+            "fixture_ack_finished_steer" => {
+                respond(&pending_steer_ack.take().unwrap(), Value::Null);
+                respond(&q, Value::Null);
             }
             "steer" if queue_prompt => {
                 pending_steer.push_back(q["message"].clone());
@@ -470,18 +498,27 @@ fn fake_native_omp() {
                     );
                 }
                 if std::mem::take(&mut compacting) {
-                    println!("{}", json!({"type":"manual_compaction_end","aborted":true,
-                        "errorMessage":"Compaction aborted"}));
+                    println!(
+                        "{}",
+                        json!({"type":"manual_compaction_end","aborted":true,
+                        "errorMessage":"Compaction aborted"})
+                    );
                 }
                 if std::mem::take(&mut retrying) {
-                    println!("{}", json!({"type":"auto_retry_end","success":false,
-                        "attempt":1,"finalError":"Retry cancelled"}));
+                    println!(
+                        "{}",
+                        json!({"type":"auto_retry_end","success":false,
+                        "attempt":1,"finalError":"Retry cancelled"})
+                    );
                 }
                 if fanout {
                     let id = format!("worker-{}", workers.len());
                     workers.insert(id.clone());
-                    println!("{}", json!({"type":"subagent_lifecycle","payload":{
-                        "id":id,"parentToolCallId":"spawn","status":"started"}}));
+                    println!(
+                        "{}",
+                        json!({"type":"subagent_lifecycle","payload":{
+                        "id":id,"parentToolCallId":"spawn","status":"started"}})
+                    );
                     finish_fanout = true;
                 }
                 if abort_count > 1 {
@@ -517,15 +554,20 @@ fn fake_native_omp() {
                 std::fs::write(&file, format!("{header}\n{first}\n")).unwrap();
                 respond(&q, json!({"cancelled":false,"text":"queue fixture"}));
             }
-            "prompt" if q["message"] == "/compact" || q["message"] == "/compact preserve  paths" => {
+            "prompt"
+                if q["message"] == "/compact" || q["message"] == "/compact preserve  paths" =>
+            {
                 respond(&q, json!({"agentInvoked":false}));
                 println!("{}", json!({"type":"manual_compaction_start"}));
                 if interrupt_fixture {
                     assert_eq!(q["message"], "/compact preserve  paths");
                     compacting = true;
                 } else {
-                    println!("{}", json!({"type":"manual_compaction_end","aborted":false,
-                        "skipped":true,"errorMessage":"Nothing to compact (session too small)"}));
+                    println!(
+                        "{}",
+                        json!({"type":"manual_compaction_end","aborted":false,
+                        "skipped":true,"errorMessage":"Nothing to compact (session too small)"})
+                    );
                 }
             }
             "prompt" if q["message"] == "/handoff --local" => {
@@ -650,21 +692,30 @@ fn fake_native_omp() {
                 if !redirected {
                     println!("{}", json!({"type":"agent_start"}));
                     println!("{}", json!({"type":"turn_start"}));
-                    println!("{}", json!({"type":"extension_ui_request","method":"confirm",
-                        "id":"stale-question","title":"Resume the interrupted run?"}));
+                    println!(
+                        "{}",
+                        json!({"type":"extension_ui_request","method":"confirm",
+                        "id":"stale-question","title":"Resume the interrupted run?"})
+                    );
                 }
                 respond(&q, Value::Null);
             }
             "fixture_fanout" => {
                 fanout = true;
-                println!("{}", json!({"type":"tool_execution_start","toolCallId":"spawn",
-                    "toolName":"task","args":{}}));
+                println!(
+                    "{}",
+                    json!({"type":"tool_execution_start","toolCallId":"spawn",
+                    "toolName":"task","args":{}})
+                );
                 for i in 1..q["registered"].as_u64().unwrap() {
                     workers.insert(format!("worker-{}", i - 1));
                 }
                 for id in std::iter::once("child-42").chain(workers.iter().map(String::as_str)) {
-                    println!("{}", json!({"type":"subagent_lifecycle","payload":{
-                        "id":id,"parentToolCallId":"spawn","status":"started"}}));
+                    println!(
+                        "{}",
+                        json!({"type":"subagent_lifecycle","payload":{
+                        "id":id,"parentToolCallId":"spawn","status":"started"}})
+                    );
                 }
                 println!("{}", notice("ready", "Partial roster registered".into()));
                 respond(&q, Value::Null);
@@ -672,10 +723,16 @@ fn fake_native_omp() {
             "fixture_late_worker" => {
                 workers.insert("late-worker".to_owned());
                 replacement = true;
-                println!("{}", json!({"type":"subagent_lifecycle","payload":{
-                    "id":"child-42","parentToolCallId":"replacement","status":"started"}}));
-                println!("{}", json!({"type":"subagent_lifecycle","payload":{
-                    "id":"late-worker","parentToolCallId":"spawn","status":"started"}}));
+                println!(
+                    "{}",
+                    json!({"type":"subagent_lifecycle","payload":{
+                    "id":"child-42","parentToolCallId":"replacement","status":"started"}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"subagent_lifecycle","payload":{
+                    "id":"late-worker","parentToolCallId":"spawn","status":"started"}})
+                );
                 respond(&q, Value::Null);
             }
             "fixture_start_children" => {
@@ -937,7 +994,10 @@ fn fake_native_omp() {
                     }
                     roster.push(row);
                 }
-                respond(&q, json!({"subagents":roster,"aborts":abort_count,"canceled":canceled_workers}));
+                respond(
+                    &q,
+                    json!({"subagents":roster,"aborts":abort_count,"canceled":canceled_workers}),
+                );
                 if std::mem::take(&mut finish_fanout) {
                     // Register after the first snapshot, with no event to
                     // populate the mapper. Only a fresh roster sees them.
@@ -1121,6 +1181,14 @@ async fn open_fixture_with_args(
     hide_accounts: bool,
     args: &[&str],
 ) -> (tempfile::TempDir, Arc<Session>, mpsc::Receiver<Value>) {
+    open_native_fixture("omp", hide_accounts, args).await
+}
+
+async fn open_native_fixture(
+    family: &str,
+    hide_accounts: bool,
+    args: &[&str],
+) -> (tempfile::TempDir, Arc<Session>, mpsc::Receiver<Value>) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().to_str().unwrap();
     tokio::fs::write(root.path().join("source.jsonl"), "source transcript")
@@ -1130,6 +1198,7 @@ async fn open_fixture_with_args(
     let (sink, events) = EventSink::channel(128, cancel.clone());
     let exe = std::env::current_exe().unwrap();
     let mut spec = fixture_provider_spec(root.path());
+    spec.family = family.into();
     spec.command
         .extend(args.iter().map(|arg| (*arg).to_owned()));
     if args.contains(&MODEL_SWITCH_FIXTURE) {
@@ -1171,7 +1240,10 @@ async fn oob(session: &Arc<Session>, command: &str) -> Result<()> {
         .await
 }
 
-async fn until(events: &mut mpsc::Receiver<Value>, mut predicate: impl FnMut(&Value) -> bool) -> Value {
+async fn until(
+    events: &mut mpsc::Receiver<Value>,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value {
     tokio::time::timeout(Duration::from_secs(9), async {
         loop {
             let event = events.recv().await.expect("session event");
@@ -1635,26 +1707,49 @@ async fn omp_user_stop_withdraws_input_stops_children_and_fences_late_wakes() {
 #[tokio::test]
 async fn omp_user_stop_during_partial_native_fanout_catches_all_twelve_workers() {
     for registered in [1, 6, 11] {
-        let (_root, session, mut events) = open_fixture_with_args(
-            false,
-            &[INTERRUPT_FIXTURE, "--paseo-background-fixture"],
-        ).await;
+        let (_root, session, mut events) =
+            open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--paseo-background-fixture"]).await;
         let runtime = session.inner.runtime().unwrap();
-        session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
-        runtime.request(json!({"type":"fixture_fanout","registered":registered})).await.unwrap();
-        until(&mut events, |e| e["item"]["message"] == "Partial roster registered").await;
-        let before = runtime.request(json!({"type":"get_subagents"})).await.unwrap();
+        session
+            .start_turn(json!("queue fixture"), json!({}))
+            .await
+            .unwrap();
+        runtime
+            .request(json!({"type":"fixture_fanout","registered":registered}))
+            .await
+            .unwrap();
+        until(&mut events, |e| {
+            e["item"]["message"] == "Partial roster registered"
+        })
+        .await;
+        let before = runtime
+            .request(json!({"type":"get_subagents"}))
+            .await
+            .unwrap();
         assert_eq!(before["subagents"].as_array().unwrap().len(), registered);
         let jobs = session.provider_tasks();
         assert_eq!(jobs[0]["kind"], "shell");
         tokio::time::timeout(Duration::from_secs(3), session.interrupt_user_work(true))
-            .await.expect("one bounded stop for the entire group").unwrap();
-        let after = runtime.request(json!({"type":"get_subagents"})).await.unwrap();
+            .await
+            .expect("one bounded stop for the entire group")
+            .unwrap();
+        let after = runtime
+            .request(json!({"type":"get_subagents"}))
+            .await
+            .unwrap();
         assert_eq!(after["subagents"], json!([]), "{registered} registered");
         assert_eq!(after["aborts"], 1);
         assert_eq!(after["canceled"].as_array().unwrap().len(), 12);
         assert_eq!(session.provider_tasks(), jobs);
-        assert!(!session.inner.state.lock().unwrap().mapper.has_running_omp_children());
+        assert!(
+            !session
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .mapper
+                .has_running_omp_children()
+        );
         session.close().await.unwrap();
     }
 }
@@ -1663,24 +1758,45 @@ async fn omp_user_stop_during_partial_native_fanout_catches_all_twelve_workers()
 async fn omp_user_stop_late_sibling_after_new_prompt_spares_a_replacement_worker() {
     let (_root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
     let runtime = session.inner.runtime().unwrap();
-    session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
-    runtime.request(json!({"type":"fixture_fanout","registered":1})).await.unwrap();
-    until(&mut events, |e| e["item"]["message"] == "Partial roster registered").await;
+    session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_fanout","registered":1}))
+        .await
+        .unwrap();
+    until(&mut events, |e| {
+        e["item"]["message"] == "Partial roster registered"
+    })
+    .await;
     session.interrupt_user_work(true).await.unwrap();
-    let next = session.start_turn(json!("queue fixture"), json!({"clientMessageId":"next"}))
-        .await.unwrap();
+    let next = session
+        .start_turn(json!("queue fixture"), json!({"clientMessageId":"next"}))
+        .await
+        .unwrap();
     until(&mut events, |e| e["item"]["clientMessageId"] == "next").await;
-    runtime.request(json!({"type":"fixture_late_worker"})).await.unwrap();
+    runtime
+        .request(json!({"type":"fixture_late_worker"}))
+        .await
+        .unwrap();
     until(&mut events, |e| {
         assert_ne!(e["event"]["id"], "late-worker");
         assert!(!terminal_event(e));
         e["item"]["message"] == "Stopped late worker"
-    }).await;
-    let after = runtime.request(json!({"type":"get_subagents"})).await.unwrap();
+    })
+    .await;
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
     assert_eq!(after["aborts"], 1);
-    assert_eq!(after["subagents"], json!([
-        {"id":"child-42","status":"running","parentToolCallId":"replacement"}
-    ]));
+    assert_eq!(
+        after["subagents"],
+        json!([
+            {"id":"child-42","status":"running","parentToolCallId":"replacement"}
+        ])
+    );
     {
         let state = session.inner.state.lock().unwrap();
         assert_eq!(state.active.as_deref(), next["turnId"].as_str());
@@ -1694,19 +1810,40 @@ async fn omp_user_steer_discovers_old_siblings_without_canceling_reused_names_or
     let (_root, session, mut events) =
         open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--paseo-reused-child"]).await;
     let runtime = session.inner.runtime().unwrap();
-    let start = session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
-    runtime.request(json!({"type":"fixture_fanout","registered":1})).await.unwrap();
-    until(&mut events, |e| e["item"]["message"] == "Partial roster registered").await;
-    let reply = session.steer_active_turn(json!("redirect"), json!({
-        "expectedTurnId":start["turnId"],"userInterjection":true
-    })).await.unwrap();
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_fanout","registered":1}))
+        .await
+        .unwrap();
+    until(&mut events, |e| {
+        e["item"]["message"] == "Partial roster registered"
+    })
+    .await;
+    let reply = session
+        .steer_active_turn(
+            json!("redirect"),
+            json!({
+                "expectedTurnId":start["turnId"],"userInterjection":true
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(reply["status"], "accepted");
-    let after = runtime.request(json!({"type":"get_subagents"})).await.unwrap();
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
     assert_eq!(after["canceled"], json!(["joining"]));
-    assert_eq!(after["subagents"], json!([
-        {"id":"child-42","status":"running","parentToolCallId":"replacement"},
-        {"id":"next","status":"running","parentToolCallId":"new-call"}
-    ]));
+    assert_eq!(
+        after["subagents"],
+        json!([
+            {"id":"child-42","status":"running","parentToolCallId":"replacement"},
+            {"id":"next","status":"running","parentToolCallId":"new-call"}
+        ])
+    );
     session.close().await.unwrap();
 }
 
@@ -1714,16 +1851,38 @@ async fn omp_user_steer_discovers_old_siblings_without_canceling_reused_names_or
 async fn omp_user_steer_expires_only_the_old_permission_after_admission() {
     let (_root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
     let runtime = session.inner.runtime().unwrap();
-    let start = session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
-    runtime.request(json!({"type":"fixture_permission"})).await.unwrap();
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_permission"}))
+        .await
+        .unwrap();
     until(&mut events, |e| e["request"]["id"] == "old-approval").await;
     let options = json!({"expectedTurnId":start["turnId"],"userInterjection":true});
-    assert!(session.steer_active_turn(json!("refuse"), options.clone()).await.is_err());
+    assert!(
+        session
+            .steer_active_turn(json!("refuse"), options.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(session.pending_permissions()[0]["id"], "old-approval");
-    let reply = session.steer_active_turn(json!("redirect"), options).await.unwrap();
+    let reply = session
+        .steer_active_turn(json!("redirect"), options)
+        .await
+        .unwrap();
     assert_eq!(reply["status"], "accepted");
-    until(&mut events, |e| e["item"]["message"] == "Previous request declined").await;
-    assert!(session.respond_to_permission("old-approval", json!({"behavior":"allow"})).await.is_err());
+    until(&mut events, |e| {
+        e["item"]["message"] == "Previous request declined"
+    })
+    .await;
+    assert!(
+        session
+            .respond_to_permission("old-approval", json!({"behavior":"allow"}))
+            .await
+            .is_err()
+    );
     let remaining = session.pending_permissions();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["id"], "new-question");
@@ -1737,11 +1896,15 @@ async fn omp_user_compact_does_not_prompt_when_the_native_builtin_is_absent() {
     let (_root, session, mut events) = open_fixture_with_args(true, &["--paseo-no-compact"]).await;
     let refusal = oob(&session, "/compact").await.unwrap_err();
     assert!(refusal.to_string().contains("built-in /compact"));
-    let turn = session.start_turn(json!("no assistant"), json!({})).await.unwrap();
+    let turn = session
+        .start_turn(json!("no assistant"), json!({}))
+        .await
+        .unwrap();
     let terminal = until(&mut events, |e| {
         assert_ne!(e["item"]["type"], "compaction");
         terminal_event(e)
-    }).await;
+    })
+    .await;
     assert_eq!(terminal["turnId"], turn["turnId"]);
     assert_eq!(terminal["type"], "turn_completed");
     session.close().await.unwrap();
@@ -1751,29 +1914,125 @@ async fn omp_user_compact_does_not_prompt_when_the_native_builtin_is_absent() {
 async fn omp_user_stop_aborts_native_retry_and_idle_manual_compaction() {
     let (_root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
     let runtime = session.inner.runtime().unwrap();
-    let start = session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
-    runtime.request(json!({"type":"fixture_retry"})).await.unwrap();
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
+    runtime
+        .request(json!({"type":"fixture_retry"}))
+        .await
+        .unwrap();
     until(&mut events, |e| e["item"]["name"] == "omp_auto_retry").await;
     session.interrupt_user_work(true).await.unwrap();
-    let retry = until(&mut events, |e| e["item"]["metadata"]["source"] == "omp_auto_retry_end").await;
+    let retry = until(&mut events, |e| {
+        e["item"]["metadata"]["source"] == "omp_auto_retry_end"
+    })
+    .await;
     assert_eq!(retry["item"]["error"], "Retry cancelled");
     let ended = until(&mut events, terminal_event).await;
     assert_eq!(ended["type"], "turn_canceled");
     assert_eq!(ended["turnId"], start["turnId"]);
-    let compact = tokio::spawn(session.clone().prepare_out_of_band(&json!("/compact preserve  paths")).unwrap());
+    let compact = tokio::spawn(
+        session
+            .clone()
+            .prepare_out_of_band(&json!("/compact preserve  paths"))
+            .unwrap(),
+    );
     until(&mut events, |e| {
         assert_ne!(e["type"], "turn_started");
         assert_ne!(e["item"]["type"], "user_message");
         e["item"]["type"] == "compaction" && e["item"]["status"] == "loading"
-    }).await;
+    })
+    .await;
     session.interrupt_user_work(false).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), compact).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), compact)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     until(&mut events, |e| {
         e["item"]["message"] == "Compaction stopped: Compaction aborted"
-    }).await;
-    let after = runtime.request(json!({"type":"get_subagents"})).await.unwrap();
+    })
+    .await;
+    let after = runtime
+        .request(json!({"type":"get_subagents"}))
+        .await
+        .unwrap();
     assert_eq!(after["aborts"], 2);
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_user_steer_completed_before_ack_does_not_request_a_second_delivery() {
+    for family in ["omp", "pi"] {
+        let (_root, session, mut events) =
+            open_native_fixture(family, true, &[INTERRUPT_FIXTURE]).await;
+        let runtime = session.inner.runtime().unwrap();
+        let turn = session
+            .start_turn(json!("queue fixture"), json!({}))
+            .await
+            .unwrap();
+        if family == "omp" {
+            until(&mut events, |event| {
+                event["item"]["text"] == "queue fixture"
+            })
+            .await;
+        }
+        let steering = session.clone();
+        let id = turn["turnId"].clone();
+        let reply = tokio::spawn(async move {
+            steering
+                .steer_active_turn(
+                    json!("finish before ack"),
+                    json!({
+                        "expectedTurnId":id,"userInterjection":true,"clientMessageId":"delivered"
+                    }),
+                )
+                .await
+        });
+        if family == "omp" {
+            until(&mut events, |event| {
+                event["item"]["clientMessageId"] == "delivered"
+            })
+            .await;
+            // OMP receives the terminal frame before the ACK, but deliberately
+            // defers the idle probe until the steer releases the operation lock.
+            until(&mut events, |event| {
+                event["item"]["message"] == "Terminal frame sent"
+            })
+            .await;
+            assert!(session.inner.state.lock().unwrap().settling);
+        } else {
+            assert_eq!(
+                until(&mut events, terminal_event).await["turnId"],
+                turn["turnId"]
+            );
+        }
+        runtime
+            .request(json!({"type":"fixture_ack_finished_steer"}))
+            .await
+            .unwrap();
+        let ack = reply.await.unwrap().unwrap();
+        assert_eq!(ack["status"], "accepted");
+        assert_eq!(ack["recordsOnDelivery"], family == "omp");
+        if family == "omp" {
+            assert_eq!(
+                until(&mut events, terminal_event).await["turnId"],
+                turn["turnId"]
+            );
+        }
+        let next = session
+            .start_turn(json!("no assistant"), json!({}))
+            .await
+            .unwrap();
+        let ended = until(&mut events, |event| {
+            assert_ne!(event["item"]["clientMessageId"], "delivered");
+            terminal_event(event)
+        })
+        .await;
+        assert_eq!(ended["turnId"], next["turnId"]);
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2037,10 +2296,16 @@ async fn omp_user_stop_idle_parent_cancels_native_roster_without_aborting_shell(
         .unwrap();
     assert_eq!(after["aborts"], 0);
     assert_eq!(after["subagents"], json!([]));
-    let prompt = session.start_turn(json!("queue fixture"), json!({})).await.unwrap();
+    let prompt = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await
+        .unwrap();
     let refusal = session.interrupt_user_work(true).await.unwrap_err();
     assert!(refusal.to_string().contains("/bash-stop"));
-    assert_eq!(session.inner.state.lock().unwrap().active.as_deref(), prompt["turnId"].as_str());
+    assert_eq!(
+        session.inner.state.lock().unwrap().active.as_deref(),
+        prompt["turnId"].as_str()
+    );
     oob(&session, "/bash-stop").await.unwrap();
     bash.await.unwrap().unwrap();
     let shell = until(&mut events, |event| {

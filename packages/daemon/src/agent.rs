@@ -1057,6 +1057,15 @@ impl AgentManager {
         if snapshot["internal"] == true {
             return Ok(());
         }
+        // OMP may not have flushed its first journal yet. Once a turn was
+        // admitted, no subsequent shutdown may classify it as a fresh draft.
+        if snapshot["persistence"]["metadata"]["ompDraft"] == true
+            && (snapshot["activeTurnId"].is_string()
+                || snapshot["lastTurnId"].is_string()
+                || snapshot["lastUserMessageAt"].is_string())
+        {
+            snapshot["persistence"]["metadata"]["ompDraft"] = Value::Bool(false);
+        }
         let mut record = snapshot.clone();
         let fields = record
             .as_object_mut()

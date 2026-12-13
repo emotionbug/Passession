@@ -102,7 +102,8 @@ struct OmpChildren {
 
 impl OmpChildren {
     fn observe_mapper(&mut self, mapper: &Mapper) {
-        self.calls.extend(mapper.omp_task_calls().map(str::to_owned));
+        self.calls
+            .extend(mapper.omp_task_calls().map(str::to_owned));
         for id in mapper.running_omp_children() {
             let owner = mapper.omp_owner(&id).unwrap_or_default();
             let captured = self.owners.entry(id).or_default();
@@ -114,26 +115,27 @@ impl OmpChildren {
 
     fn remember_calls(&mut self) {
         self.calls.extend(
-            self.owners.values().filter(|owner| !owner.is_empty()).cloned(),
+            self.owners
+                .values()
+                .filter(|owner| !owner.is_empty())
+                .cloned(),
         );
     }
 
     fn register(&mut self, id: &str, owner: &str, payload: &Value) {
-        if owner.is_empty() && let Some(file) = payload["sessionFile"].as_str() {
+        if owner.is_empty()
+            && let Some(file) = payload["sessionFile"].as_str()
+        {
             self.files.insert(id.to_owned(), file.to_owned());
         }
         self.owners.insert(id.to_owned(), owner.to_owned());
     }
 
-    fn includes(
-        &self,
-        id: &str,
-        owner: &str,
-        file: Option<&String>,
-        scope: OmpStopScope,
-    ) -> bool {
+    fn includes(&self, id: &str, owner: &str, file: Option<&String>, scope: OmpStopScope) -> bool {
         match self.owners.get(id) {
-            Some(prior) => owner == prior && self.files.get(id).is_none_or(|saved| Some(saved) == file),
+            Some(prior) => {
+                owner == prior && self.files.get(id).is_none_or(|saved| Some(saved) == file)
+            }
             None if owner.is_empty() => scope == OmpStopScope::Session,
             None => self.calls.contains(owner),
         }
@@ -434,6 +436,7 @@ pub struct Session {
     initial_history: Mutex<Option<(Vec<Value>, bool)>>,
     original_persistence: Option<Value>,
     persistence_enabled: bool,
+    omp_draft: bool,
     replay_revision: Mutex<Option<Value>>,
 }
 impl Inner {
@@ -504,11 +507,13 @@ impl Inner {
         // blocking even abort. The built-in runs the same native compactor
         // in the background and takes the host abort signal. Never issue
         // slash text to a runtime that could treat it as a model prompt.
-        let catalog = runtime.request(json!({"type":"get_available_commands"})).await?;
+        let catalog = runtime
+            .request(json!({"type":"get_available_commands"}))
+            .await?;
         ensure!(
-            catalog["commands"].as_array().is_some_and(|list| list.iter().any(|c| {
-                c["source"] == "builtin" && c["name"] == "compact"
-            })),
+            catalog["commands"].as_array().is_some_and(|list| list
+                .iter()
+                .any(|c| { c["source"] == "builtin" && c["name"] == "compact" })),
             "OMP did not advertise its built-in /compact command"
         );
         ensure!(
@@ -522,8 +527,13 @@ impl Inner {
         } else {
             format!("/compact {instructions}")
         };
-        let ack = runtime.request(json!({"type":"prompt","message":message})).await?;
-        ensure!(ack["agentInvoked"] == false, "OMP did not confirm local /compact dispatch");
+        let ack = runtime
+            .request(json!({"type":"prompt","message":message}))
+            .await?;
+        ensure!(
+            ack["agentInvoked"] == false,
+            "OMP did not confirm local /compact dispatch"
+        );
         drop(gate);
         tokio::select! {
             _ = self.context.cancel.cancelled() => bail!("OMP compaction cancelled"),
@@ -911,7 +921,9 @@ impl Inner {
                 // The reader can see the next agent_start before the waiter
                 // resumes. Fence at the receipt, not on the waiting task.
                 let mut state = self.state.lock().unwrap();
-                let State { stopping, mapper, .. } = &mut *state;
+                let State {
+                    stopping, mapper, ..
+                } = &mut *state;
                 if let Some(children) = stopping {
                     children.observe_mapper(mapper);
                     children.remember_calls();
@@ -1001,41 +1013,64 @@ impl Inner {
             return Ok(());
         }
         if frame["type"] == "extension_ui_request"
-            && matches!(frame["method"].as_str(), Some("input" | "select" | "confirm" | "editor" | "form"))
+            && matches!(
+                frame["method"].as_str(),
+                Some("input" | "select" | "confirm" | "editor" | "form")
+            )
             && !self.login_active.load(Ordering::Acquire)
             && self.state.lock().unwrap().operator_stopped
         {
             // A withdrawn run may still be unwinding an approval hook. Do
             // not publish a question that the next turn could answer.
-            return self.runtime()?.send(&json!({
-                "type":"extension_ui_response","id":frame["id"],"cancelled":true
-            })).await;
+            return self
+                .runtime()?
+                .send(&json!({
+                    "type":"extension_ui_response","id":frame["id"],"cancelled":true
+                }))
+                .await;
         }
         let resumed = {
             let mut state = self.state.lock().unwrap();
             if frame["type"] == "subagent_lifecycle"
-                && matches!(frame["payload"]["status"].as_str(), Some("started" | "running"))
+                && matches!(
+                    frame["payload"]["status"].as_str(),
+                    Some("started" | "running")
+                )
                 && let Some(id) = frame["payload"]["id"].as_str()
             {
-                let owner = frame["payload"]["parentToolCallId"].as_str().unwrap_or_default();
+                let owner = frame["payload"]["parentToolCallId"]
+                    .as_str()
+                    .unwrap_or_default();
                 let stopped_call = state.stopped_task_calls.contains(owner)
                     || (state.operator_stopped
-                        && state.stopping.as_ref().is_some_and(|stop| stop.calls.contains(owner)));
+                        && state
+                            .stopping
+                            .as_ref()
+                            .is_some_and(|stop| stop.calls.contains(owner)));
                 let unclaimed = state.operator_stopped
                     && (owner.is_empty() || state.stopped_task_calls.is_empty())
-                    && state.mapper.omp_owner(id).is_none_or(|prior| prior == owner);
+                    && state
+                        .mapper
+                        .omp_owner(id)
+                        .is_none_or(|prior| prior == owner);
                 if stopped_call || unclaimed {
                     // A late registration can cross a prompt boundary. Recheck
                     // this identity only; never sweep the new prompt's roster.
                     let schedule = state.late_children.owners.is_empty();
                     state.late_children.register(id, owner, &frame["payload"]);
                     if schedule {
-                        tokio::spawn(self.clone().stop_late_wake(generation, OmpStopScope::LateWorker));
+                        tokio::spawn(
+                            self.clone()
+                                .stop_late_wake(generation, OmpStopScope::LateWorker),
+                        );
                     }
                     return Ok(());
                 }
             }
-            if matches!(frame["type"].as_str(), Some("subagent_progress" | "subagent_event")) {
+            if matches!(
+                frame["type"].as_str(),
+                Some("subagent_progress" | "subagent_event")
+            ) {
                 let source = frame["payload"]["parentToolCallId"].as_str();
                 if source.is_some_and(|owner| state.stopped_task_calls.contains(owner))
                     || (state.operator_stopped && source.is_none())
@@ -1046,7 +1081,10 @@ impl Inner {
             if state.operator_stopped {
                 if frame["type"] == "agent_start" {
                     // Never wait for another ordered receipt on the frame reader.
-                    tokio::spawn(self.clone().stop_late_wake(generation, OmpStopScope::Session));
+                    tokio::spawn(
+                        self.clone()
+                            .stop_late_wake(generation, OmpStopScope::Session),
+                    );
                     return Ok(());
                 }
                 if frame["type"] == "queue_update" {
@@ -1468,7 +1506,9 @@ impl Inner {
     }
     async fn stop_late_wake(self: Arc<Self>, generation: u64, scope: OmpStopScope) {
         let _gate = self.operation.lock().await;
-        if self.generation.load(Ordering::Acquire) != generation || self.closed.load(Ordering::Acquire) {
+        if self.generation.load(Ordering::Acquire) != generation
+            || self.closed.load(Ordering::Acquire)
+        {
             return;
         }
         let Ok(runtime) = self.runtime() else { return };
@@ -1478,7 +1518,9 @@ impl Inner {
                     let mut state = self.state.lock().unwrap();
                     let mut target = std::mem::take(&mut state.late_children);
                     if !state.operator_stopped {
-                        target.owners.retain(|_, owner| state.stopped_task_calls.contains(owner));
+                        target
+                            .owners
+                            .retain(|_, owner| state.stopped_task_calls.contains(owner));
                     }
                     target
                 };
@@ -1495,7 +1537,9 @@ impl Inner {
             .context("OMP late cancellation timed out")
             .and_then(|result| result);
         if let Err(error) = result
-            && let Err(report) = self.warn(format!("OMP could not stop a late continuation: {error}")).await
+            && let Err(report) = self
+                .warn(format!("OMP could not stop a late continuation: {error}"))
+                .await
         {
             tracing::warn!(%error, %report, "Failed to report a late OMP cancellation");
         }
@@ -1508,7 +1552,9 @@ impl Inner {
             !self.bash_active.load(Ordering::Acquire),
             "OMP cannot interrupt this turn without stopping the running /bash command. Wait for it to finish or use /bash-stop first."
         );
-        runtime.stop_work(json!({"type":"abort_and_restore_queue"})).await
+        runtime
+            .stop_work(json!({"type":"abort_and_restore_queue"}))
+            .await
     }
 
     async fn native_omp_children(&self, runtime: &Transport) -> Result<OmpChildren> {
@@ -1531,10 +1577,15 @@ impl Inner {
         // Jobs can wait for a worker without appearing in get_subagents.
         let bridge = self.state.lock().unwrap().account_command_available;
         if bridge && let Some(command) = self.account_command() {
-            let mut reply = self.extension(&command, json!({"taskSnapshot":true})).await?;
+            let mut reply = self
+                .extension(&command, json!({"taskSnapshot":true}))
+                .await?;
             let jobs: Vec<(String, String)> = serde_json::from_value(reply["result"].take())?;
             if !jobs.is_empty() {
-                children.task_jobs = Some(OmpTaskJobs { command, entries: jobs });
+                children.task_jobs = Some(OmpTaskJobs {
+                    command,
+                    entries: jobs,
+                });
             }
         }
         Ok(children)
@@ -1566,7 +1617,10 @@ impl Inner {
         }
         // The extension compares (job id, type, start time) immediately
         // before cancelling. A recycled job id is not a cancellation target.
-        match self.extension(&jobs.command, json!({"cancelTasks":keys})).await {
+        match self
+            .extension(&jobs.command, json!({"cancelTasks":keys}))
+            .await
+        {
             Ok(reply) if reply["result"] == true => {}
             Ok(_) => errors.push("missing task cancellation acknowledgement".to_owned()),
             Err(error) => errors.push(error.to_string()),
@@ -1579,19 +1633,25 @@ impl Inner {
         mut children: OmpChildren,
         scope: OmpStopScope,
     ) -> Result<()> {
-        if scope != OmpStopScope::Session && children.owners.is_empty() && children.calls.is_empty() {
+        if scope != OmpStopScope::Session && children.owners.is_empty() && children.calls.is_empty()
+        {
             return Ok(());
         }
         if scope != OmpStopScope::LateWorker {
             children.remember_calls();
-            self.state.lock().unwrap().stopped_task_calls.extend(children.calls.iter().cloned());
+            self.state
+                .lock()
+                .unwrap()
+                .stopped_task_calls
+                .extend(children.calls.iter().cloned());
         }
         let mut errors = Vec::new();
         let mut pending = HashMap::new();
         let mut attempted = HashSet::new();
         let mut stopped_jobs = HashSet::new();
         if let Some(jobs) = children.task_jobs.take() {
-            self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors).await;
+            self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors)
+                .await;
         }
         // Refresh after admission, and after each batch that made progress.
         // OMP's id-only cancel_subagent must never be retried against a
@@ -1601,7 +1661,9 @@ impl Inner {
             {
                 let state = self.state.lock().unwrap();
                 for (id, owner) in &mut live.owners {
-                    if owner.is_empty() && let Some(mapped) = state.mapper.omp_owner(id) {
+                    if owner.is_empty()
+                        && let Some(mapped) = state.mapper.omp_owner(id)
+                    {
                         mapped.clone_into(owner);
                     }
                 }
@@ -1617,18 +1679,21 @@ impl Inner {
                     }
                 });
                 if !jobs.entries.is_empty() {
-                    self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors).await;
+                    self.cancel_omp_jobs(jobs, &mut stopped_jobs, &mut errors)
+                        .await;
                     // Revalidate id-only commands after the task job stops.
                     continue;
                 }
             }
             live.owners.retain(|id, owner| {
-                children.includes(id, owner, live.files.get(id), scope) && attempted.insert(id.clone())
+                children.includes(id, owner, live.files.get(id), scope)
+                    && attempted.insert(id.clone())
             });
             if live.owners.is_empty() {
                 break;
             }
-            self.cancel_omp_batch(runtime, live.owners, &mut pending, &mut errors).await?;
+            self.cancel_omp_batch(runtime, live.owners, &mut pending, &mut errors)
+                .await?;
             if scope == OmpStopScope::LateWorker || !runtime.is_running() {
                 break;
             }
@@ -1837,6 +1902,7 @@ impl Inner {
             let resume = if let Some(file) = path {
                 Some(OmpResume {
                     file,
+                    draft: false,
                     session_id: previous["sessionId"]
                         .as_str()
                         .context("Missing OMP session id during approval mode change")?
@@ -2146,17 +2212,41 @@ struct ExplicitModel<'a> {
 
 struct OmpResume<'a> {
     file: &'a str,
+    draft: bool,
     session_id: String,
     model: Option<ExplicitModel<'a>>,
 }
 
+fn verify_omp_selection(state: &Value, config: &Value) -> Result<()> {
+    if let Some(selector) = config["model"].as_str().filter(|id| !id.starts_with('@'))
+        && let Some((provider, model)) = selector.split_once('/')
+    {
+        ensure!(
+            state["model"]["provider"] == provider && state["model"]["id"] == model,
+            "OMP did not select the exact requested model {selector}. Review the model before starting."
+        );
+    }
+    Ok(())
+}
+
 impl OmpResume<'_> {
     fn verify(&self, state: &Value) -> Result<()> {
-        ensure!(
-            state["sessionId"] == self.session_id
-                && state["sessionFile"].as_str().map(Path::new) == Some(Path::new(self.file)),
-            "OMP did not reopen the original session file and id; refused to resume a different session"
-        );
+        let file = state["sessionFile"].as_str().map(Path::new);
+        if self.draft {
+            // OMP reserves a new timestamped path until the first message.
+            // Never attach to an existing conversation found by --session-id.
+            ensure!(
+                state["sessionId"] == self.session_id
+                    && state["messageCount"] == 0
+                    && file.is_some_and(|p| p.parent() == Path::new(self.file).parent()),
+                "OMP_HISTORY_UNAVAILABLE: OMP did not reopen the same empty draft in its original directory."
+            );
+        } else {
+            ensure!(
+                state["sessionId"] == self.session_id && file == Some(Path::new(self.file)),
+                "OMP did not reopen the original session file and id; refused to resume a different session"
+            );
+        }
         if let Some(model) = &self.model {
             ensure!(
                 state["model"]["provider"] == model.provider
@@ -2189,6 +2279,9 @@ async fn initialized_state(
         Ok(state)
     };
     let mut state = read_state().await?;
+    if omp && !resume {
+        verify_omp_selection(&state, config)?;
+    }
     if let Some(model) = omp_resume.and_then(|resume| resume.model.as_ref()) {
         // --model bypasses restoration but does not record a model_change on an
         // existing branch. The exact-match RPC records it even for the active model.
@@ -2298,6 +2391,31 @@ impl Session {
         } else {
             None
         };
+        let draft = if omp
+            && !history_only
+            && before.is_none()
+            && let Some(file) = &path
+        {
+            match tokio::fs::symlink_metadata(file).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ensure!(
+                        options["emptyOmpDraft"] == true,
+                        "OMP_HISTORY_UNAVAILABLE: Restore the original OMP session file and retry. Saved messages have been kept."
+                    );
+                    true
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) => false,
+            }
+        } else {
+            false
+        };
+        if omp && persistence.is_none() && config["model"].as_str().is_none() {
+            let policy = crate::agent::profiles::Policy::get(&context)?;
+            if let Some(model) = launch::fresh_model(&config, policy.as_ref()) {
+                config["model"] = json!(model);
+            }
+        }
         let checkpoint_matches = !history_only
             && before
                 .as_ref()
@@ -2305,7 +2423,7 @@ impl Session {
         let mut loaded = None;
         if let Some(path) = path
             .as_deref()
-            .filter(|_| !checkpoint_matches && !history_only)
+            .filter(|_| !checkpoint_matches && !history_only && !draft)
         {
             loaded = Some(
                 history::load_with_metadata(
@@ -2367,6 +2485,7 @@ impl Session {
         // marker; the adapter must launch the normalized model from config.
         let explicit_model = if omp
             && !history_only
+            && !draft
             && let Some(path) = path.as_deref()
             && options["resumeModel"]
                 .as_str()
@@ -2425,6 +2544,7 @@ impl Session {
             };
             Some(OmpResume {
                 file: path,
+                draft,
                 session_id,
                 model: explicit_model,
             })
@@ -2448,15 +2568,18 @@ impl Session {
                 &spec,
                 &config,
                 &context,
-                path.as_deref().map(|path| {
-                    launch::Source::Resume(
-                        path,
-                        omp_resume
-                            .as_ref()
-                            .and_then(|resume| resume.model.as_ref())
-                            .map(|model| model.selector),
-                    )
-                }),
+                match &omp_resume {
+                    Some(resume) if resume.draft => Some(launch::Source::Empty(&resume.session_id)),
+                    _ => path.as_deref().map(|path| {
+                        launch::Source::Resume(
+                            path,
+                            omp_resume
+                                .as_ref()
+                                .and_then(|resume| resume.model.as_ref())
+                                .map(|model| model.selector),
+                        )
+                    }),
+                },
                 assets.as_ref(),
             )?)
         };
@@ -2522,6 +2645,7 @@ impl Session {
                     .as_ref()
                     .filter(|_| {
                         omp && !history_only
+                            && !draft
                             && config["internal"] != true
                             && config["persistSession"] != false
                     })
@@ -2568,6 +2692,7 @@ impl Session {
             usage_env,
             usage_command,
         });
+        let mut omp_draft = false;
         if let Some(mut command) = launch_command {
             if let Some(name) = &inner.catalog_command {
                 command
@@ -2596,11 +2721,18 @@ impl Session {
                 let (native, notice) = initialized_state(
                     &runtime,
                     &config,
-                    persistence.is_some(),
+                    persistence.is_some() && !draft,
                     omp,
                     omp_resume.as_ref(),
                 )
                 .await?;
+                // OMP assigns a path at creation but writes the journal only on first use.
+                if omp && (draft || persistence.is_none()) && native["messageCount"] == 0
+                    && let Some(file) = native["sessionFile"].as_str()
+                {
+                    omp_draft = tokio::fs::symlink_metadata(file).await
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                }
                 {
                     let mut state = inner.state.lock().unwrap();
                     if let Some(model) = catalog::model_id(&native["model"]) {
@@ -2693,6 +2825,7 @@ impl Session {
                 .any(|arg| arg == "--no-session" || arg.starts_with("--no-session="));
         Ok(Arc::new(Self {
             persistence_enabled,
+            omp_draft: omp_draft && persistence_enabled,
             inner,
             capabilities: catalog::session_capabilities(
                 omp,
@@ -2912,8 +3045,11 @@ impl AgentSession for Session {
         if let Some(mode) = &state.mode {
             metadata["modeId"] = json!(mode);
         }
-        if self.inner.spec.family == "omp" && state.bridged_tools.is_array() {
-            metadata["bridgedTools"] = state.bridged_tools.clone();
+        if self.inner.spec.family == "omp" {
+            metadata["ompDraft"] = json!(self.omp_draft && state.native["messageCount"] == 0);
+            if state.bridged_tools.is_array() {
+                metadata["bridgedTools"] = state.bridged_tools.clone();
+            }
         }
         let id = state.native["sessionId"].as_str()?;
         let mut handle = json!({"provider":self.provider(),"sessionId":id,"metadata":metadata});
@@ -3139,7 +3275,8 @@ impl AgentSession for Session {
         if let Some(children) = children
             && let Err(error) = tokio::time::timeout(
                 OMP_CANCEL_TIMEOUT,
-                self.inner.cancel_omp_children(&runtime, children, OmpStopScope::Interjection),
+                self.inner
+                    .cancel_omp_children(&runtime, children, OmpStopScope::Interjection),
             )
             .await
             .context("OMP interjection accepted, but stopping earlier subagents timed out")
@@ -3151,13 +3288,9 @@ impl AgentSession for Session {
         {
             let mut state = self.inner.state.lock().unwrap();
             if state.active.as_deref() != expected {
-                // A terminal frame can overtake the ACK. OMP already owns the
-                // input; neither submit it twice nor dismiss a new turn's cards.
-                return Ok(if omp {
-                    json!({"status":"accepted","recordsOnDelivery":true})
-                } else {
-                    json!({"status":"unavailable"})
-                });
+                // The provider owns the steer even if a terminal frame overtook
+                // its ACK. Never retry it or dismiss the next turn's cards.
+                return Ok(json!({"status":"accepted","recordsOnDelivery":omp}));
             }
             if !omp {
                 state.mapper.queue_client_message(&text, client);
@@ -3171,8 +3304,9 @@ impl AgentSession for Session {
                     && let Err(error) = self.respond_to_permission(id, json!({
                         "behavior":"deny","message":"The user sent a message instead of approving."
                     })).await
+                    && let Err(report_error) = self.inner.warn(error.to_string()).await
                 {
-                    self.inner.warn(error.to_string()).await?;
+                    tracing::error!(%error, %report_error, "Failed to report permission cleanup after accepted steer");
                 }
             }
         }
@@ -3469,7 +3603,9 @@ impl AgentSession for Session {
             }
             // An abort before manual_compaction_start has no matching end.
             if let Some(reply) = self.inner.state.lock().unwrap().omp_compaction.take() {
-                let _ = reply.send(Err(anyhow!("OMP stopped before reporting a compaction outcome")));
+                let _ = reply.send(Err(anyhow!(
+                    "OMP stopped before reporting a compaction outcome"
+                )));
             }
         }
         let mut children = self.inner.capture_omp_children(&runtime).await?;
@@ -3484,7 +3620,9 @@ impl AgentSession for Session {
                 state.live = false;
             }
         }
-        self.inner.cancel_omp_children(&runtime, children, OmpStopScope::Session).await
+        self.inner
+            .cancel_omp_children(&runtime, children, OmpStopScope::Session)
+            .await
     }
     fn provider_tasks(&self) -> Vec<Value> {
         if self.inner.closed.load(Ordering::Acquire) {
@@ -4085,6 +4223,39 @@ mod resume_tests {
         .unwrap()
     }
 
+    #[test]
+    fn omp_draft_cannot_redirect_to_existing_messages_or_a_different_profile() {
+        let request = OmpResume {
+            file: "/profile/a/old.jsonl",
+            draft: true,
+            session_id: "same".to_owned(),
+            model: None,
+        };
+        let mut state =
+            json!({"sessionFile":"/profile/a/new.jsonl","sessionId":"same","messageCount":0});
+        request.verify(&state).unwrap();
+        for (key, value) in [
+            ("messageCount", json!(1)),
+            ("sessionId", json!("other")),
+            ("sessionFile", json!("/profile/b/new.jsonl")),
+        ] {
+            let old = std::mem::replace(&mut state[key], value);
+            assert!(request.verify(&state).is_err(), "{key}");
+            state[key] = old;
+        }
+    }
+
+    #[test]
+    fn omp_fresh_worker_cannot_silently_substitute_a_different_model() {
+        let state = json!({"model":{"provider":"company","id":"router/model:free"}});
+        assert!(
+            verify_omp_selection(&state, &json!({"model":"company/router/model:free"})).is_ok()
+        );
+        assert!(verify_omp_selection(&state, &json!({"model":"company/router/model"})).is_err());
+        assert!(verify_omp_selection(&state, &json!({"model":"other/router/model:free"})).is_err());
+        assert!(verify_omp_selection(&state, &json!({"model":"@smol"})).is_ok());
+    }
+
     #[tokio::test]
     async fn omp_resume_requires_exact_state_before_and_after_recording_model() {
         let model = ExplicitModel {
@@ -4099,6 +4270,7 @@ mod resume_tests {
         });
         let mut resume = OmpResume {
             file: expected["sessionFile"].as_str().unwrap(),
+            draft: false,
             session_id: expected["sessionId"].as_str().unwrap().into(),
             model: None,
         };

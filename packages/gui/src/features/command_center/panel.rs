@@ -13,12 +13,10 @@ use super::models::{self, Catalog};
 use super::results::{
     self, Contribution, Filter, Icon, Kind, ListRow, Projection, ResultRow, Run, Section,
 };
-use super::{parse_ms, time_ago};
+use super::time_ago;
 use crate::common::paint::{Font, Painter, TextSpec, rect};
 use crate::common::provider_icon::ProviderIconWidgetRefExt;
-use crate::common::widgets::{
-    StatusMarkWidgetRefExt, SurfaceRole, SurfaceWidgetRefExt, agent_status_bucket,
-};
+use crate::common::widgets::{StatusMarkWidgetRefExt, SurfaceRole, SurfaceWidgetRefExt};
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect};
 use crate::features::files::kit::DrawFilesImage;
 use crate::features::workspace::host::{self, agent_of};
@@ -436,6 +434,22 @@ fn listed_agent(agent: &Value) -> bool {
         && crate::shell::hosts::parent_agent_id(agent).is_empty()
 }
 
+fn sessions<'a>(hosts: &'a [host::Host<'a>]) -> impl Iterator<Item = results::Session<'a>> + 'a {
+    let show_host = hosts.len() > 1;
+    hosts.iter().flat_map(move |host| {
+        let server = host.id();
+        let label = show_host.then(|| crate::common::host_display_name(host.raw()));
+        host.agents().filter_map(move |entry| {
+            let agent = agent_of(entry);
+            listed_agent(agent).then_some(results::Session {
+                server,
+                label,
+                agent,
+            })
+        })
+    })
+}
+
 fn same_row(a: &ListRow, b: &ListRow) -> bool {
     match (a, b) {
         (
@@ -715,7 +729,7 @@ impl CommandCenterPanel {
             false,
             "new-agent",
         ));
-        if let Some(effect) = next_attention(ctx, selected.as_ref()) {
+        if let Some(effect) = next_attention(&hosts, selected.as_ref()) {
             out.push(root(
                 "next-attention",
                 3,
@@ -833,20 +847,7 @@ impl CommandCenterPanel {
                 4,
                 t("work.tools"),
                 "blocks",
-                &[
-                    "tools",
-                    "teams",
-                    "handoff",
-                    "workflows",
-                    "review",
-                    "extensions",
-                    "팀",
-                    "인계",
-                    "검토",
-                    "리뷰",
-                    "워크플로",
-                    "확장",
-                ],
+                &["tools", "도구"],
                 command(
                     "session.tools",
                     json!({"serverId":session.server_id,"agentId":session.id}),
@@ -854,18 +855,34 @@ impl CommandCenterPanel {
                 false,
                 "",
             ));
-            if host::host(&ctx.state, &session.server_id).is_some_and(|h| h.supports("agentDesk")) {
+            if self.filter == Filter::Tools
+                || (self.filter == Filter::All && !self.query.trim().is_empty())
+            {
+                use crate::shell::sheets::desk;
                 let tools = t("work.tools");
                 let tab_key = session.key();
-                for (rank, &(area, icon)) in crate::shell::sheets::desk::TOOLS.iter().enumerate() {
+                for (rank, (area, icon)) in desk::tools(&ctx.state, session).enumerate() {
+                    let mut keywords =
+                        vec![area.into(), tools.clone(), "tools".into(), "도구".into()];
+                    let aliases: &[&str] = match area {
+                        "overview" => &["dashboard", "대시보드"],
+                        "missions" => &["mission", "board", "작업 보드", "미션"],
+                        "review" => &["검토", "리뷰"],
+                        "handoff" => &["인계"],
+                        "workflows" => &["워크플로"],
+                        "teams" => &["팀"],
+                        "extensions" => &["확장"],
+                        _ => &[],
+                    };
+                    keywords.extend(aliases.iter().map(|s| s.to_string()));
                     out.push(Contribution {
                         id: format!("desk:{area}"),
                         group: "tools".into(),
                         group_rank: 1,
                         rank: rank as i64,
-                        keywords: vec![area.into(), tools.clone(), "tools".into(), "도구".into()],
+                        keywords,
                         query_only: true,
-                        title: t(&format!("desk.{area}")),
+                        title: desk::label(area),
                         section_title: tools.clone(),
                         icon,
                         shortcut: String::new(),
@@ -1499,53 +1516,11 @@ impl CommandCenterPanel {
 
     fn session_section(&self, ctx: &UiContext) -> Section {
         let hosts = host::hosts(&ctx.state);
-        let show_host = hosts.len() > 1;
-        let mut agents = Vec::new();
-        for host in &hosts {
-            let label = host.display_label();
-            for entry in host.agents() {
-                let agent = agent_of(entry);
-                if !listed_agent(agent) {
-                    continue;
-                }
-                let directory = super::shorten(str_of(agent, "cwd"));
-                let target =
-                    crate::shell::commands::navigation_agent_target(host.id(), agent, None);
-                let mut row = ResultRow::new(
-                    target.key(),
-                    Kind::Agent,
-                    results::agent_label(str_of(agent, "title"))
-                        .unwrap_or_else(|| t("workspace.tabs.loading")),
-                    Run::Effect(UiEffect::OpenTab {
-                        target,
-                        placement: TabPlacement::Main,
-                    }),
-                );
-                row.subtitle = results::join_subtitle(&[
-                    show_host.then_some(label.as_str()),
-                    Some(&directory),
-                ]);
-                row.hidden = vec![
-                    str_of(agent, "cwd").to_owned(),
-                    str_of(agent, "id").to_owned(),
-                    str_of(agent, "provider").to_owned(),
-                    str_of(agent, "model").to_owned(),
-                    host.id().to_owned(),
-                ];
-                row.activity_at = parse_ms(
-                    agent
-                        .get("lastActivityAt")
-                        .filter(|v| !v.is_null())
-                        .or_else(|| agent.get("updatedAt")),
-                );
-                row.icon = Icon::Provider {
-                    provider: str_of(agent, "provider").to_owned(),
-                    bucket: Some(agent_status_bucket(agent)),
-                };
-                agents.push(row);
-            }
-        }
-        let results = results::rank_built_in(agents, &self.query, self.filter == Filter::Sessions);
+        let results = results::rank_built_in(
+            sessions(&hosts),
+            &self.query,
+            self.filter == Filter::Sessions,
+        );
         Section {
             id: "sessions".into(),
             band: i64::from(self.query.trim().is_empty()),
@@ -2134,32 +2109,15 @@ fn row_id(row: &ListRow) -> Option<&str> {
 
 /// "Next session needing input": across hosts, the top-level session that needs attention
 /// most (permission, error, finished; oldest first), skipping the session already shown.
-fn next_attention(ctx: &UiContext, selected: Option<&PanelTarget>) -> Option<UiEffect> {
-    let current = selected
-        .filter(|t| t.kind == "agent")
-        .and_then(|t| t.id.clone().map(|id| (t.server_id.clone(), id)));
-    let mut candidates: Vec<(String, &Value)> = Vec::new();
-    let hosts = host::hosts(&ctx.state);
-    for h in &hosts {
-        for entry in h.agents() {
-            let agent = agent_of(entry);
-            if !listed_agent(agent) {
-                continue;
-            }
-            if current
-                .as_ref()
-                .is_some_and(|(server, id)| server == h.id() && id == str_of(agent, "id"))
-            {
-                continue;
-            }
-            candidates.push((h.id().to_owned(), agent));
-        }
-    }
-    let chosen = results::pick_attention_agent(candidates.iter().map(|(_, agent)| *agent))?;
-    let (host_id, agent) = candidates
-        .iter()
-        .find(|(_, agent)| std::ptr::eq(*agent, chosen))?;
-    let target = crate::shell::commands::navigation_agent_target(host_id, agent, None);
+fn next_attention(hosts: &[host::Host<'_>], selected: Option<&PanelTarget>) -> Option<UiEffect> {
+    let current = selected.filter(|t| t.kind == "agent");
+    let chosen = results::pick_attention_agent(sessions(hosts).filter(|session| {
+        !current.is_some_and(|target| {
+            target.server_id == session.server
+                && target.id.as_deref() == Some(str_of(session.agent, "id"))
+        })
+    }))?;
+    let target = crate::shell::commands::navigation_agent_target(chosen.server, chosen.agent, None);
     Some(UiEffect::OpenTab {
         target,
         placement: TabPlacement::Main,

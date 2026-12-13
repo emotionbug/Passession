@@ -153,7 +153,7 @@ fn profile_flag(command: &[String]) -> Result<Option<&str>> {
 
 // `getAgentDir()` is profile-scoped even when OMP has migrated its *data*
 // to XDG. Skills stay under the config root, unlike journals and agent.db.
-fn agent_dir(
+pub(super) fn agent_dir(
     cwd: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,

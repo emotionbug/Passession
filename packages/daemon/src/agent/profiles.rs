@@ -91,7 +91,7 @@ fn named_list(names: &[String]) -> bool {
         })
 }
 
-fn validate_files(files: &[String]) -> Result<()> {
+pub(super) fn validate_files(files: &[String]) -> Result<()> {
     ensure!(files.len() <= 32, "Select at most 32 files");
     for (i, file) in files.iter().enumerate() {
         // No URLs, archive/row/range selectors, Windows aliases, shell expansions or globs.
@@ -331,11 +331,13 @@ pub(super) async fn execute(
     }
     let project = required(workspace, "projectId")?;
     let app = manager.app()?;
-    let supported =
-        teams::native_supported(&app.providers.entry(required(agent, "provider")?)?.spec);
+    let provider = required(agent, "provider")?;
+    let entry = app.providers.entry(provider)?;
+    let supported = entry.enabled && teams::native_supported(&entry.spec);
     ensure!(
-        input.get("projectId").is_none_or(|id| id == project),
-        "Session project changed. Reopen the profile editor."
+        input.get("projectId").is_none_or(|id| id == project)
+            && input.get("provider").is_none_or(|id| id == provider),
+        "Session project or provider changed. Reopen the profile editor."
     );
     let path = directory(&app.home, project).join("profiles.json");
     let _gate = if action == "list" {
@@ -349,7 +351,8 @@ pub(super) async fn execute(
     };
     let mut saved = Saved::load(&path).await?.unwrap_or_default();
     if action != "list" {
-        if action == "activate" || input["replaceActive"] == true {
+        let activating = action == "activate" || input["replaceActive"] == true;
+        if activating {
             ensure!(
                 supported,
                 "Activate or replace an active profile from an OMP session with extension support"
@@ -359,8 +362,32 @@ pub(super) async fn execute(
                 .await?;
         }
         saved.change(input)?;
+        if activating
+            && let Some(profile) = saved
+                .profiles
+                .iter()
+                .find(|p| saved.active.as_ref() == Some(&p.name))
+            && !profile.model.is_empty()
+            && !profile.model.starts_with('@')
+        {
+            let catalog = app
+                .providers
+                .catalog(provider, Some(Path::new(required(agent, "cwd")?)), true)
+                .await?;
+            let model = teams::select_model(&catalog, &profile.model, None)?;
+            teams::validate_effort(
+                model,
+                (!profile.effort.is_empty()).then_some(&profile.effort),
+            )?;
+        }
         let bytes = serde_json::to_vec(&saved)?;
         ensure!(bytes.len() <= MAX_BYTES, "Project profiles exceed 256 KiB");
+        ensure!(
+            context.is_live()
+                && context.allows("workspace.write")
+                && context.allows("daemon.manage"),
+            "Profile change canceled"
+        );
         storage::atomic_bytes(&path, &bytes).await?;
     }
     let mut data = serde_json::to_value(saved)?;
@@ -397,6 +424,20 @@ impl Worker {
     pub(super) async fn save(&self, home: &Path, project: &str, id: &str) -> Result<()> {
         validate_files(&self.files)?;
         storage::atomic_json(&Self::path(home, project, id), &serde_json::to_value(self)?).await
+    }
+
+    // A failed launch may still have registered a session. Keep its immutable
+    // scope for resume, but don't grant a future reuse of an unregistered ID
+    // the worker's exemption from the lead's restrictions.
+    pub(super) async fn discard_failed(
+        manager: &AgentManager,
+        project: &str,
+        id: &str,
+    ) -> Result<()> {
+        if manager.agent_snapshot(id).await?.is_none() {
+            tokio::fs::remove_file(Self::path(&manager.app()?.home, project, id)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -435,6 +476,11 @@ impl Policy {
     pub(crate) fn read_only(&self) -> bool {
         self.profile.role == Mode::Review
             || matches!(self.worker, Some(Role::Explore | Role::Review))
+            // Only Implement receives the profile's whole-file writer. In
+            // particular a verification worker must not turn into an editor.
+            || (!self.profile.files.is_empty()
+                && matches!(self.worker, Some(Role::Lead | Role::Verify))
+                && !self.orchestrator())
     }
 
     pub(crate) fn restricted(&self) -> bool {
@@ -456,6 +502,10 @@ pub(super) async fn bind(context: &mut LaunchContext, project: &str) -> Result<(
         None => serde_json::from_value(json!({"name":"Team", "role":"custom"}))?,
     };
     let role = if let Some(worker) = worker {
+        // A linked assignment owns both selectors, even when the role
+        // requested provider-default effort. Keep the project restrictions.
+        profile.model.clear();
+        profile.effort.clear();
         if !worker.files.is_empty() {
             ensure!(
                 profile.files.is_empty()
@@ -499,6 +549,66 @@ mod tests {
         saved.change(&input).unwrap();
         assert_eq!(saved.active.as_deref(), Some("Review"));
         assert!(saved.change(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_binding_keeps_restrictions_but_not_the_leads_model_or_effort() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let project = "project";
+        storage::atomic_json(
+            &directory(home.path(), project).join("profiles.json"),
+            &json!({"revision":"one","active":"Lead","profiles":[{
+                "name":"Lead","role":"orchestrator","model":"provider/lead","effort":"high",
+                "files":["src/a.rs","src/b.rs"],"concurrency":2
+            }]}),
+        )
+        .await?;
+        let mut context = LaunchContext {
+            agent_id: "worker".into(),
+            home: home.path().to_owned(),
+            executable: PathBuf::new(),
+            env: [(teams::PROJECT_CONTEXT.into(), project.into())].into(),
+            mcp_servers: Value::Null,
+            tool_catalog: Value::Null,
+            tool_manifest: Value::Null,
+            tool_executor: None,
+            cancel: Default::default(),
+        };
+        let mut worker = Worker {
+            role: Role::Implement,
+            files: vec!["src/a.rs".into()],
+        };
+        worker.save(home.path(), project, "worker").await?;
+        bind(&mut context, project).await?;
+        let policy = Policy::get(&context)?.unwrap();
+        assert!(policy.profile.model.is_empty() && policy.profile.effort.is_empty());
+        assert_eq!(policy.profile.files, worker.files);
+        assert_eq!(policy.profile.concurrency, 2);
+        worker.files = vec!["src/outside.rs".into()];
+        worker.save(home.path(), project, "worker").await?;
+        assert!(bind(&mut context, project).await.is_err());
+        assert!(Policy::get(&context)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn file_scoped_profile_does_not_promote_reviewers_or_verifiers_to_writers() {
+        let mut policy: Policy = serde_json::from_value(json!({
+            "profile":{"name":"Scoped","role":"orchestrator","files":["src/main.rs"]},
+            "worker":"lead"
+        }))
+        .unwrap();
+        assert!(policy.orchestrator());
+        assert!(!policy.read_only());
+        for role in [Role::Review, Role::Explore, Role::Verify] {
+            policy.worker = Some(role);
+            assert!(policy.read_only());
+        }
+        policy.worker = Some(Role::Implement);
+        assert!(policy.restricted());
+        assert!(!policy.orchestrator() && !policy.read_only());
+        policy.profile.role = Mode::Review;
+        assert!(policy.read_only());
     }
 
     #[test]

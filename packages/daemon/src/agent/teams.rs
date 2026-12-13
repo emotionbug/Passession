@@ -1,8 +1,8 @@
 //! Host-owned project team configuration and explicit managed assignments.
-use super::{AgentManager, is_busy, profiles, required, storage, text};
+use super::{AgentManager, is_busy, profiles, required, routing, storage, text};
 use crate::{providers::api::ProviderSpec, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
-use paseo_protocol::agent_team::{MAX_DOCUMENT_BYTES, Role, Team};
+use paseo_protocol::agent_team::{Effort, MAX_DOCUMENT_BYTES, Role, Team};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ pub const SAVE: &str = "agent.team.save_config.request";
 pub const ASSIGN: &str = "agent.team.assign_role.request";
 // Carried inside the launch context, stripped before starting the provider process.
 pub const PROJECT_CONTEXT: &str = "PASEO_INTERNAL_OMP_TEAM_PROJECT";
-const PROJECT_LABEL: &str = "passession.team-project";
+pub(super) const PROJECT_LABEL: &str = "passession.team-project";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -84,6 +84,35 @@ fn native_team(team: &Team) -> Result<()> {
     Ok(())
 }
 
+fn matches_proposal(saved: &Team, submitted: &Team, report: &Value) -> bool {
+    if saved.max_concurrent != submitted.max_concurrent {
+        return false;
+    }
+    Role::ALL.into_iter().all(|role| {
+        let before = saved.role(role);
+        let after = submitted.role(role);
+        let Some(id) = text(&report["routes"][role.id()], "model") else {
+            return before == after;
+        };
+        let Some(target) = report["catalog"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+        else {
+            return false;
+        };
+        let effort = if before.effort.selection().is_some_and(|effort| {
+            !target["efforts"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|option| option == effort))
+        }) {
+            Effort::Default
+        } else {
+            before.effort
+        };
+        after.model == id && after.effort == effort && after.instructions == before.instructions
+    })
+}
+
 fn status(
     saved: Saved,
     project: &Value,
@@ -120,7 +149,7 @@ pub(super) async fn handle(
         context.allows(permission),
         "Team operation is not permitted"
     );
-    let result = operate(manager, context.principal(), message, kind).await;
+    let result = operate(manager, context, message, kind).await;
     let mut payload = match result {
         Ok(mut payload) => {
             payload["success"] = json!(true);
@@ -138,10 +167,11 @@ pub(super) async fn handle(
 
 async fn operate(
     manager: &AgentManager,
-    actor: &Value,
+    context: &RequestContext,
     message: &Value,
     kind: &str,
 ) -> Result<Value> {
+    let actor = context.principal();
     let app = manager.app()?;
     let parent_id = required(message, "agentId")?;
     manager.authorize(actor, parent_id).await?;
@@ -158,6 +188,7 @@ async fn operate(
         .projects
         .workspace(workspace_id)
         .await?
+        .filter(|workspace| workspace["archivedAt"].is_null())
         .context("Session directory no longer exists")?;
     let project_id = required(&workspace, "projectId")?;
     let project = app
@@ -167,7 +198,8 @@ async fn operate(
         .context("Project no longer exists")?;
     ensure!(project["archivedAt"].is_null(), "The project is archived");
     let provider = required(&agent, "provider")?;
-    let native_supported = native_supported(&app.providers.entry(provider)?.spec);
+    let entry = app.providers.entry(provider)?;
+    let native_supported = entry.enabled && native_supported(&entry.spec);
     let _gate = if kind == GET {
         None
     } else {
@@ -198,11 +230,59 @@ async fn operate(
             .context("Native activation status is required")?;
         if active {
             ensure!(
-                saved.native_enabled || native_supported,
-                "This OMP profile does not support native team loading"
+                native_supported,
+                "Use an OMP session with extension support to update the enabled native team"
             );
+            app.projects.assert_automation_allowed(workspace_id).await?;
             native_team(&team)?;
         }
+        if let Some(proposal) = message.get("routingProposal") {
+            ensure!(
+                !context.is_host_channel()
+                    && !context.is_routed()
+                    && actor["kind"] == "owner"
+                    && context.allows("workspace.read"),
+                "Applying routing requires a direct owner connection"
+            );
+            // Keep the project lock through the policy re-read and the team
+            // write. A new suggestion must never replace the one reviewed.
+            let current = routing::execute(
+                manager,
+                context,
+                &agent,
+                &workspace,
+                &json!({"action":"load"}),
+            )
+            .await?;
+            ensure!(
+                current["proposal"] == *proposal
+                    && active == saved.native_enabled
+                    && matches_proposal(&saved.team, &team, &current),
+                "Routing changed. Refresh the team and review the new proposal."
+            );
+        }
+        if active
+            && Role::ALL.into_iter().any(|role| {
+                let id = &team.role(role).model;
+                !id.is_empty() && !id.starts_with('@')
+            })
+        {
+            let catalog = app
+                .providers
+                .catalog(provider, Some(Path::new(required(&agent, "cwd")?)), true)
+                .await?;
+            for role in Role::ALL {
+                let assignment = team.role(role);
+                if !assignment.model.is_empty() && !assignment.model.starts_with('@') {
+                    let model = select_model(&catalog, &assignment.model, None)?;
+                    validate_effort(model, assignment.effort.selection())?;
+                }
+            }
+        }
+        ensure!(
+            context.is_live() && context.allows("workspace.write"),
+            "Team save canceled"
+        );
         saved = Saved {
             team,
             native_enabled: active,
@@ -238,27 +318,26 @@ async fn operate(
         !title.trim().is_empty() && title.len() <= 256 && !title.chars().any(char::is_control),
         "Invalid assignment title"
     );
+    ensure!(entry.enabled, "The assignment provider is disabled");
+    let family = entry.spec.family.as_str();
     let catalog = app
         .providers
         .catalog(provider, Some(Path::new(required(&agent, "cwd")?)), true)
         .await?;
+    let model = select_model(&catalog, &assignment.model, parent_model(&agent, family))?;
+    let selected = required(model, "id")?;
     ensure!(
-        catalog["status"] == "ready",
-        "Provider catalog is unavailable"
+        message.get("expectedModel").is_none_or(|id| id == selected),
+        "The assignment model changed. Review it again before starting."
     );
-    let model = catalog["models"]
-        .as_array()
-        .and_then(|rows| {
-            let models = || rows.iter().filter(|row| row["isSelectable"] != false);
-            if assignment.model.is_empty() {
-                models()
-                    .find(|m| m["isDefault"] == true)
-                    .or_else(|| models().next())
-            } else {
-                models().find(|m| text(m, "id") == Some(assignment.model.as_str()))
-            }
-        })
-        .context("The selected role model is not available in this provider's catalog")?;
+    if family == "omp" {
+        ensure!(
+            selected
+                .split_once('/')
+                .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty()),
+            "Choose an OMP catalog model with a provider/model ID"
+        );
+    }
     let config = assignment_config(
         provider,
         required(&agent, "cwd")?,
@@ -297,6 +376,83 @@ async fn operate(
             }
         }
     }
+    routing::check_assignment(manager, context, &agent, family, selected).await?;
+    check_capacity(manager, project_id, workspace_id, role, &files, limit).await?;
+    let agent_id = required(message, "assignmentId")?
+        .parse::<uuid::Uuid>()?
+        .to_string();
+    ensure!(
+        manager.agent_snapshot(&agent_id).await?.is_none(),
+        "Assignment already has a linked session"
+    );
+    ensure!(
+        context.is_live()
+            && context.allows("workspace.write")
+            && std::sync::Arc::ptr_eq(&entry, &app.providers.entry(provider)?)
+            && manager
+                .agent_snapshot(parent_id)
+                .await?
+                .is_some_and(|current| {
+                    current["archivedAt"].is_null()
+                        && current["workspaceId"] == workspace_id
+                        && current["cwd"] == agent["cwd"]
+                        && current["provider"] == provider
+                        && (!assignment.model.is_empty()
+                            || model["isDefault"] == true
+                            || parent_model(&current, family) == parent_model(&agent, family))
+                }),
+        "Assignment canceled or session changed. Review the assignment before starting."
+    );
+    if native_supported {
+        profiles::Worker { role, files }
+            .save(&app.home, project_id, &agent_id)
+            .await?;
+    }
+    let result = manager.create(actor, json!({
+        "type": "agent.create.request", "agentId": agent_id,
+        "workspaceId": workspace_id, "config": config,
+        "labels": { (PROJECT_LABEL): project_id, "passession.team-role": role.id(),
+            "paseo.parent-agent-id": parent_id },
+        "initialPrompt": format!("{}\n\n{}\n\nAssignment:\n{task}", role.brief(), assignment.instructions),
+    })).await;
+    if native_supported && result.is_err() {
+        profiles::Worker::discard_failed(manager, project_id, &agent_id).await?;
+    }
+    let result = result?;
+    let created = &result["liveSnapshot"];
+    Ok(
+        json!({"agentId": created["id"], "initialPromptStarted": result["initialPromptStarted"],
+        "assignmentError": result["initialPromptError"], "selectedModel": model["id"], "selectedEffort": assignment.effort.selection(),
+        "reportedModel": created["runtimeInfo"]["model"].as_str(),
+        "reportedEffort": created["runtimeInfo"]["thinkingOptionId"].as_str()}),
+    )
+}
+
+fn overlaps(files: &[String], owner: &profiles::Worker) -> bool {
+    if owner.role != Role::Implement {
+        return false;
+    }
+    // An unscoped implementation has access to every reserved path. If
+    // neither worker reserved files, only the team's concurrency cap applies.
+    if files.is_empty() || owner.files.is_empty() {
+        return files.is_empty() != owner.files.is_empty();
+    }
+    owner
+        .files
+        .iter()
+        .any(|held| files.iter().any(|f| f.eq_ignore_ascii_case(held)))
+}
+
+// Called under the project team lock by both linked and mission launches.
+pub(super) async fn check_capacity(
+    manager: &AgentManager,
+    project_id: &str,
+    workspace_id: &str,
+    role: Role,
+    files: &[String],
+    limit: u8,
+) -> Result<()> {
+    let app = manager.app()?;
     let mut active = 0;
     for other in manager.list_snapshots().await? {
         if other["labels"][PROJECT_LABEL] != project_id
@@ -310,46 +466,72 @@ async fn operate(
             active < usize::from(limit),
             "The project's managed team is at its concurrency limit"
         );
-        if !files.is_empty()
+        if role == Role::Implement
             && other["workspaceId"] == workspace_id
             && let Some(owner) =
                 profiles::Worker::load(&app.home, project_id, required(&other, "id")?).await?
         {
             ensure!(
-                !owner
-                    .files
-                    .iter()
-                    .any(|held| files.iter().any(|f| f.eq_ignore_ascii_case(held))),
+                !overlaps(files, &owner),
                 "A busy worker already owns one of these files"
             );
         }
     }
-    let agent_id = required(message, "assignmentId")?
-        .parse::<uuid::Uuid>()?
-        .to_string();
-    ensure!(
-        manager.agent_snapshot(&agent_id).await?.is_none(),
-        "Assignment already has a linked session"
-    );
-    if native_supported {
-        profiles::Worker { role, files }
-            .save(&app.home, project_id, &agent_id)
-            .await?;
+    Ok(())
+}
+
+pub(super) fn parent_model<'a>(agent: &'a Value, family: &str) -> Option<&'a str> {
+    // Unlike Codex and Claude, OMP does not mark a default in get_available_models.
+    if family == "omp" {
+        text(&agent["runtimeInfo"], "model").filter(|model| !model.is_empty())
+    } else {
+        None
     }
-    let result = manager.create(actor, json!({
-        "type": "agent.create.request", "agentId": agent_id,
-        "workspaceId": workspace_id, "config": config,
-        "labels": { (PROJECT_LABEL): project_id, "passession.team-role": role.id(),
-            "paseo.parent-agent-id": parent_id },
-        "initialPrompt": format!("{}\n\n{}\n\nAssignment:\n{task}", role.brief(), assignment.instructions),
-    })).await?;
-    let created = &result["liveSnapshot"];
-    Ok(
-        json!({"agentId": created["id"], "initialPromptStarted": result["initialPromptStarted"],
-        "assignmentError": result["initialPromptError"], "selectedModel": model["id"], "selectedEffort": assignment.effort.selection(),
-        "reportedModel": created["runtimeInfo"]["model"].as_str(),
-        "reportedEffort": created["runtimeInfo"]["thinkingOptionId"].as_str()}),
-    )
+}
+
+pub(super) fn select_model<'a>(
+    catalog: &'a Value,
+    requested: &str,
+    parent: Option<&str>,
+) -> Result<&'a Value> {
+    ensure!(
+        catalog["status"] == "ready" && catalog["enabled"] != false,
+        "Provider catalog is unavailable"
+    );
+    let rows = catalog["models"].as_array().context("Missing catalog")?;
+    let exact = |id: &str| rows.iter().find(|row| row["id"] == id);
+    // Resolve identity before availability: a disabled default, stale parent or
+    // missing explicit selection is not permission to run a different model.
+    let model = if !requested.is_empty() {
+        exact(requested)
+    } else if let Some(default) = rows.iter().find(|row| row["isDefault"] == true) {
+        Some(default)
+    } else if let Some(parent) = parent {
+        exact(parent)
+    } else if let [only] = rows.as_slice() {
+        Some(only)
+    } else {
+        None
+    }
+    .context("Choose an available model ID from this provider's catalog")?;
+    ensure!(
+        model["isSelectable"] != false
+            && text(model, "id").is_some_and(|id| id != "default" && routing::valid_model(id)),
+        "The selected model is unavailable. Choose another catalog model."
+    );
+    Ok(model)
+}
+
+pub(super) fn validate_effort(model: &Value, effort: Option<&str>) -> Result<()> {
+    if let Some(effort) = effort {
+        ensure!(
+            model["thinkingOptions"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|o| text(o, "id") == Some(effort))),
+            "The selected effort is not supported by this model; choose a supported effort or Provider default"
+        );
+    }
+    Ok(())
 }
 
 fn assignment_config(
@@ -359,15 +541,10 @@ fn assignment_config(
     model: &Value,
     effort: Option<&str>,
 ) -> Result<Value> {
+    validate_effort(model, effort)?;
     let mut config =
         json!({"provider": provider, "cwd": cwd, "title": title, "model": required(model, "id")?});
     if let Some(effort) = effort {
-        ensure!(
-            model["thinkingOptions"]
-                .as_array()
-                .is_some_and(|options| options.iter().any(|o| text(o, "id") == Some(effort))),
-            "The selected effort is not supported by this model; choose a supported effort or Provider default"
-        );
         config["thinkingOptionId"] = json!(effort);
     }
     Ok(config)
@@ -383,6 +560,7 @@ pub(crate) fn prepare_omp(
     assets: &Path,
     argv: &mut Vec<String>,
     concurrency: u8,
+    roles: &[Role],
 ) -> Result<Option<String>> {
     if !native_supported(spec) {
         return Ok(None);
@@ -405,7 +583,7 @@ pub(crate) fn prepare_omp(
     let mut prompt = String::from(
         "This project has a user-configured Passession team. When delegating to this team, call the native task tool using the listed `agent` names. Do not override their model or effort. Never claim the worker ran on a selected target without the runtime result.\n",
     );
-    for role in Role::ALL {
+    for &role in roles {
         let name = role_name(project, role);
         let assignment = saved.team.role(role);
         fs::write(
@@ -493,7 +671,7 @@ mod tests {
         .await?;
         let mut argv = vec!["--config".into(), "original.yml".into()];
         let prepare = |spec: &ProviderSpec, project: &str, args: &mut Vec<String>| {
-            prepare_omp(spec, temp.path(), project, temp.path(), args, 0)
+            prepare_omp(spec, temp.path(), project, temp.path(), args, 0, &Role::ALL)
         };
         assert_eq!(prepare(&spec, "other", &mut argv)?, None);
         spec.command.push("--trusted-extension".into());
@@ -512,6 +690,28 @@ mod tests {
             .join(format!("{name}.md"));
         let definition = fs::read_to_string(file)?;
         assert!(definition.contains("model: \"provider/reader\""));
+        let mut scoped = Vec::new();
+        let prompt = prepare_omp(
+            &spec,
+            temp.path(),
+            "selected",
+            temp.path(),
+            &mut scoped,
+            2,
+            &[Role::Explore, Role::Review],
+        )?
+        .unwrap();
+        let agents = Path::new(&scoped[3]).join("agents");
+        for role in Role::ALL {
+            let name = role_name("selected", role);
+            let allowed = matches!(role, Role::Explore | Role::Review);
+            assert_eq!(prompt.contains(&name), allowed);
+            assert_eq!(agents.join(format!("{name}.md")).exists(), allowed);
+        }
+        assert_eq!(
+            fs::read_to_string(&scoped[1])?,
+            "task:\n  maxConcurrency: 2\n"
+        );
         Ok(())
     }
     #[test]
@@ -534,6 +734,70 @@ mod tests {
         assert_ne!(
             role_name("project-1", Role::Review),
             role_name("project-2", Role::Review)
+        );
+    }
+
+    #[test]
+    fn applying_routing_cannot_replace_the_reviewed_effort_or_untouched_instructions() {
+        let saved = Team::default();
+        let mut proposed = saved.clone();
+        proposed.review.model = "p/selected".into();
+        let report = json!({"routes":{"review":{"model":"p/selected"}},
+            "catalog":[{"id":"p/selected","efforts":["low"]}]});
+        assert!(!matches_proposal(&saved, &proposed, &report));
+        proposed.review.effort = Effort::Default;
+        assert!(matches_proposal(&saved, &proposed, &report));
+        proposed.lead.instructions = "Unreviewed instructions".into();
+        assert!(!matches_proposal(&saved, &proposed, &report));
+        proposed.lead.instructions.clear();
+        proposed.review.model = "p/other".into();
+        assert!(!matches_proposal(&saved, &proposed, &report));
+    }
+
+    #[test]
+    fn scoped_implementation_rejects_overlapping_or_unbounded_writers_but_not_readers() {
+        let mut owner = profiles::Worker {
+            role: Role::Implement,
+            files: vec!["src/Task.rs".into()],
+        };
+        let files = ["src/task.rs".to_owned()];
+        assert!(overlaps(&files, &owner));
+        assert!(overlaps(&[], &owner));
+        assert!(!overlaps(&["src/other.rs".into()], &owner));
+        owner.files.clear();
+        assert!(overlaps(&files, &owner));
+        owner.role = Role::Review;
+        assert!(!overlaps(&files, &owner));
+    }
+
+    #[test]
+    fn assignment_never_substitutes_the_first_catalog_row_for_an_unavailable_selection() {
+        let mut catalog = json!({"status":"ready","models":[
+            {"id":"other/first"}, {"id":"p/current"}, {"id":"p/review"}
+        ]});
+        let current = Some("p/current");
+        assert_eq!(
+            select_model(&catalog, "", current).unwrap()["id"],
+            "p/current"
+        );
+        assert_eq!(
+            select_model(&catalog, "p/review", current).unwrap()["id"],
+            "p/review"
+        );
+        assert!(select_model(&catalog, "p/removed", current).is_err());
+        assert!(select_model(&catalog, "", Some("p/removed")).is_err());
+        assert!(select_model(&catalog, "", None).is_err());
+        catalog["models"][2]["isDefault"] = json!(true);
+        assert_eq!(
+            select_model(&catalog, "", current).unwrap()["id"],
+            "p/review"
+        );
+        catalog["models"][2]["isSelectable"] = json!(false);
+        assert!(select_model(&catalog, "", current).is_err());
+        assert!(select_model(&catalog, "p/review", current).is_err());
+        assert_eq!(
+            select_model(&catalog, "p/current", current).unwrap()["id"],
+            "p/current"
         );
     }
 

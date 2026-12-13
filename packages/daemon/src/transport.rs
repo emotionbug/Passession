@@ -41,7 +41,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, protocol::CloseFrame},
+    tungstenite::{self, Message, protocol::CloseFrame},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -504,34 +504,34 @@ impl TransportService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (sink, mut stream) = socket.split();
-        let cancel = cancel.child_token();
+        let session_cancel = cancel.child_token();
         let (incoming, inbound) = mpsc::channel(1);
         let (outbound, outgoing) = mpsc::channel::<OutboundFrame>(256);
         let (control, controls) = mpsc::channel(1);
-        let reading = async {
-            let result = async {
-                loop {
-                    let frame = tokio::select! { biased; _ = cancel.cancelled() => break, frame = stream.next() => frame };
-                    let Some(frame) = frame else { break; };
-                    let frame = match frame? {
-                        Message::Text(v) => OutboundFrame::Text(v.to_string()), Message::Binary(v) => OutboundFrame::Binary(v),
-                        Message::Ping(v) => { tokio::select! { _ = cancel.cancelled() => break, result = control.send(OutboundFrame::Pong(v)) => if result.is_err() { break; } } continue; },
-                        Message::Pong(_) | Message::Frame(_) => continue, Message::Close(_) => break,
-                    };
-                    if frame.byte_len() > MAX_FRAME_BYTES { let _ = control.send(OutboundFrame::Close {code:1009,reason:"Message too large".into()}).await; break; }
-                    tokio::select! { _ = cancel.cancelled() => break, result = incoming.send(frame) => if result.is_err() { break; } }
+        let socket_io = async {
+            let _cancel_on_exit = session_cancel.drop_guard_ref();
+            let (mut sink, mut stream) = socket.split();
+            {
+                let writing = write_socket(&mut sink, outgoing, controls, &session_cancel);
+                tokio::pin!(writing);
+                tokio::select! {
+                    result = &mut writing => return result,
+                    result = read_socket(&mut stream, incoming, control) => match result? {
+                        SocketReadEnd::DrainWriter => return writing.await,
+                        SocketReadEnd::PeerClose => {}
+                    },
                 }
-                Ok::<(),anyhow::Error>(())
-            }.await;
-            drop(incoming);
-            drop(control);
-            result
-        };
-        let writing = async {
-            let result = write_socket(sink, outgoing, controls, &cancel).await;
-            cancel.cancel();
-            result
+            }
+            // Tungstenite queued the peer's close reply during read. Reunite to
+            // discard any unsent SplitSink slot: sending it now is a protocol error.
+            let mut socket = sink.reunite(stream).expect("matching WebSocket halves");
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                result = tokio::time::timeout(Duration::from_secs(10), socket.flush()) => {
+                    result.context("Timed out flushing WebSocket close reply")??;
+                    Ok(())
+                }
+            }
         };
         // Only a direct WebSocket admits an owner using its own hello. Relay
         // ingress also checks hello credentials, but has no owner provenance.
@@ -539,13 +539,11 @@ impl TransportService {
             None => ChannelAdmission::Direct,
             Some(admission) => ChannelAdmission::Ordinary(Some(admission)),
         };
-        let (session, read, write) = tokio::join!(
-            self.run_channel_with_admission(inbound, outbound, cancel.clone(), channel),
-            reading,
-            writing
+        let (session, io) = tokio::join!(
+            self.run_channel_with_admission(inbound, outbound, session_cancel.clone(), channel),
+            socket_io
         );
-        read?;
-        write?;
+        io?;
         session
     }
     pub fn run_channel(
@@ -1384,6 +1382,44 @@ pub fn extract_http_bearer_token(value: &str) -> Option<&str> {
 fn relay_config(config: &Value) -> Value {
     json!({"enabled":config["relayEnabled"],"endpoint":config["relayEndpoint"],"publicEndpoint":config["relayPublicEndpoint"],"useTls":config["relayUseTls"],"publicUseTls":config["relayPublicUseTls"],"requireProtectedSecurity":config["relayRequireProtectedSecurity"]})
 }
+
+enum SocketReadEnd {
+    PeerClose,
+    DrainWriter,
+}
+
+async fn read_socket<S>(
+    mut stream: S,
+    incoming: mpsc::Sender<OutboundFrame>,
+    control: mpsc::Sender<OutboundFrame>,
+) -> Result<SocketReadEnd>
+where
+    S: futures_util::Stream<Item = tungstenite::Result<Message>> + Unpin,
+{
+    while let Some(frame) = stream.next().await {
+        let frame = match frame? {
+            Message::Text(text) => OutboundFrame::Text(text.to_string()),
+            Message::Binary(bytes) => OutboundFrame::Binary(bytes),
+            Message::Ping(bytes) => {
+                if control.send(OutboundFrame::Pong(bytes)).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            Message::Pong(_) | Message::Frame(_) => continue,
+            Message::Close(_) => return Ok(SocketReadEnd::PeerClose),
+        };
+        if frame.byte_len() > MAX_FRAME_BYTES {
+            send_close(&control, 1009, "Message too large").await;
+            break;
+        }
+        if incoming.send(frame).await.is_err() {
+            break;
+        }
+    }
+    Ok(SocketReadEnd::DrainWriter)
+}
+
 async fn write_socket<S>(
     mut sink: S,
     mut outgoing: mpsc::Receiver<OutboundFrame>,

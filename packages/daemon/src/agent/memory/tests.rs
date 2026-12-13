@@ -80,6 +80,29 @@ async fn scope_and_origin_survive_reload_edit_and_a_stale_forget() -> Result<()>
 }
 
 #[tokio::test]
+async fn restoring_the_same_session_in_another_project_does_not_move_its_notes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let here = || owner(home.path(), "../legacy", "session");
+    let moved = || owner(home.path(), "elsewhere", "session");
+    here()
+        .apply(save(Scope::Session, "Keep plans local"))
+        .await?;
+    let legacy = legacy_session(&here().root, "session");
+    fs::rename(here().path(Scope::Session), &legacy)?;
+    assert_eq!(here().visible()?[0].note, "Keep plans local");
+    here().bind_session(&legacy).await?;
+    assert!(moved().visible()?.is_empty());
+    let mut request = save(Scope::Session, "Use the new plan");
+    if let Request::Save { project, .. } = &mut request {
+        *project = "elsewhere".into();
+    }
+    moved().apply(request).await?;
+    assert_eq!(moved().visible()?[0].note, "Use the new plan");
+    assert_eq!(here().visible()?[0].note, "Keep plans local");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unapproved_or_misdirected_save_creates_no_record() {
     let home = tempfile::tempdir().unwrap();
     let here = || owner(home.path(), "../legacy", "first");
@@ -111,6 +134,9 @@ fn suggestions_ignore_tools_and_entire_sensitive_messages() {
         {"item":{"type":"assistant_message","text":"We decided to use Rust because we need low latency."}},
         {"item":{"type":"user_message","text":"Remember this endpoint\nhttps://public:private@example.test"}},
         {"item":{"type":"assistant_message","text":"Never disclose the password: private"}},
+        {"item":{"type":"user_message","text":" \u{feff}/compact\nAlways include a summary"}},
+        {"item":{"type":"user_message","text":"!echo 'Remember shell commands'"}},
+        {"item":{"type":"user_message","text":"<paseo-system>\nAlways include internal requests"}},
         {"item":{"type":"user_message","text":"항상 한국어로 답해 주세요."}}
     ]});
     assert_eq!(

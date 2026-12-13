@@ -266,11 +266,25 @@ struct Profiles {
 }
 
 impl Profiles {
+    fn owns(&self, ops: &SheetOps, data: &Value) -> bool {
+        super::inbox::session_owner(&ops.state, &self.target).is_some_and(|(host, agent)| {
+            agent["provider"] == data["provider"]
+                && host
+                    .workspace(&self.target.workspace_id)
+                    .is_none_or(|w| w["projectId"] == data["projectId"])
+        })
+    }
+
     fn send(&mut self, ops: &mut SheetOps, action: &str, mut input: Value) {
         input["action"] = json!(action);
         input["revision"] = self.data["revision"].clone();
         if action != "list" {
+            if !self.owns(ops, &self.data) {
+                self.error = Some(tr("work.unavailable"));
+                return;
+            }
             input["projectId"] = self.data["projectId"].clone();
+            input["provider"] = self.data["provider"].clone();
         }
         self.pending = desk::request(ops, &self.target, "profiles", input, action);
         if !self.pending {
@@ -459,14 +473,9 @@ impl Sheet for Profiles {
                             let preview = names
                                 .iter()
                                 .filter_map(Value::as_str)
-                                .take(4)
                                 .collect::<Vec<_>>()
-                                .join(", ");
-                            let more = if names.len() > 4 { "…" } else { "" };
-                            body.note(
-                                &format!("{heading} · {}\\n{preview}{more}", names.len()),
-                                false,
-                            );
+                                .join("\n");
+                            body.note(&format!("{heading} · {}\n{preview}", names.len()), false);
                         }
                     }
                     if !j::array(p, "files").is_empty() {
@@ -479,12 +488,7 @@ impl Sheet for Profiles {
                     }
                     let instructions = j::text(p, "instructions");
                     if !instructions.is_empty() {
-                        let mut chars = instructions.chars();
-                        let mut preview: String = chars.by_ref().take(360).collect();
-                        if chars.next().is_some() {
-                            preview.push('…');
-                        }
-                        body.note(&preview, false);
+                        body.note(instructions, false);
                     }
                     body.action("edit", "pencil", &label("edit"));
                     if p["name"] == self.data["active"] {
@@ -695,10 +699,19 @@ impl Sheet for Profiles {
         self.pending = false;
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
+            Ok(_) if tag != "list" && !self.owns(ops, &self.data) => {
+                self.error = Some(tr("work.unavailable"));
+            }
             Ok(data) if tag == "preview" => {
                 self.draft = Some(Draft::new(&data["profile"], false));
                 self.page = Page::Edit;
                 self.note = Some(label("previewHint"));
+            }
+            Ok(data)
+                if !self.owns(ops, data)
+                    || (tag != "list" && data["projectId"] != self.data["projectId"]) =>
+            {
+                self.error = Some(tr("work.unavailable"));
             }
             Ok(data) => {
                 self.data = data.clone();

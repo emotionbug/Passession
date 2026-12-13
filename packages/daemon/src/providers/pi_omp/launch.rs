@@ -1,13 +1,17 @@
 mod profile;
 
 use super::transport::Transport;
-use crate::agent::profiles::{PROFILE_CONTEXT, Policy};
+use crate::agent::{
+    profiles::{PROFILE_CONTEXT, Policy},
+    teams,
+};
 use crate::providers::{
     api::{LaunchContext, ProviderSpec},
     registry::catalog::memo::{self, Loaded, Memo},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use paseo_client::process::{self, CommandSpec};
+use paseo_protocol::agent_team::Role;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -94,7 +98,7 @@ pub(super) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
         matches!(
             flag,
-            "--trusted-extension" | "--no-extensions" | "--no-ui" | "--no-tools"
+            "--trusted-extension" | "--no-extensions" | "--no-ui" | "--no-tools" | "--"
         )
     })
 }
@@ -123,7 +127,39 @@ pub(super) fn strip_omp_session_id(args: &mut Vec<String>) {
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Resume(&'a str, Option<&'a str>),
+    /// A verified empty conversation that OMP has not written to disk yet.
+    Empty(&'a str),
     Fork(&'a str, &'a Path),
+}
+
+pub(super) fn fresh_model<'a>(config: &'a Value, policy: Option<&'a Policy>) -> Option<&'a str> {
+    config["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+        .or_else(|| {
+            policy
+                .filter(|p| p.worker.is_none())
+                .map(|p| p.profile.model.as_str())
+                .filter(|model| !model.is_empty())
+        })
+}
+
+fn task_enabled(argv: &[String]) -> bool {
+    argv.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, arg)| {
+            if arg == "--tools" {
+                argv.get(i + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix("--tools=")
+            }
+        })
+        .is_none_or(|names| {
+            names
+                .split(',')
+                .any(|s| s.trim().eq_ignore_ascii_case("task"))
+        })
 }
 
 pub(super) fn command(
@@ -144,11 +180,32 @@ pub(super) fn command(
     } else {
         None
     };
-    let selection = policy
-        .as_ref()
-        .filter(|p| session.is_none() && p.worker.is_none());
     let mut argv = command_prefix(spec, &env);
     let program = argv.remove(0);
+    if matches!(session, Some(Source::Empty(_)))
+        && (!omp
+            || config["internal"] == true
+            || config["persistSession"] == false
+            || argv.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next().unwrap(),
+                    "--continue"
+                        | "-c"
+                        | "--restore"
+                        | "--resume"
+                        | "-r"
+                        | "--session"
+                        | "--fork"
+                        | "--no-session"
+                        | "--from-claude"
+                        | "--from-codex"
+                        | "--from-agy"
+                        | "--"
+                )
+            }))
+    {
+        bail!("Cannot reopen an empty OMP conversation with conflicting session options");
+    }
     if omp && (session.is_some() || config["internal"] == true || config["persistSession"] == false)
     {
         strip_omp_session_id(&mut argv);
@@ -194,18 +251,21 @@ pub(super) fn command(
     let model = match session {
         Some(Source::Resume(_, model)) => model,
         Some(Source::Fork(..)) => None,
-        None => selection
-            .map(|p| p.profile.model.as_str())
-            .filter(|model| !model.is_empty())
-            .or_else(|| config["model"].as_str().filter(|model| !model.is_empty())),
+        Some(Source::Empty(_)) => fresh_model(config, None),
+        None => fresh_model(config, policy.as_ref()),
     };
     if let Some(model) = model {
         argv.extend(["--model".into(), model.into()]);
     }
-    if let Some(level) = selection
-        .map(|p| p.profile.effort.as_str())
+    if let Some(level) = config["thinkingOptionId"]
+        .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| config["thinkingOptionId"].as_str())
+        .or_else(|| {
+            policy
+                .as_ref()
+                .filter(|p| session.is_none() && p.worker.is_none())
+                .map(|p| p.profile.effort.as_str())
+        })
         .filter(|s| valid_thinking(s, omp))
     {
         argv.extend(["--thinking".into(), level.into()]);
@@ -215,6 +275,7 @@ pub(super) fn command(
     } else if let Some(source) = session {
         match source {
             Source::Resume(path, _) => argv.extend(["--session".into(), path.into()]),
+            Source::Empty(id) => argv.extend(["--session-id".into(), id.into()]),
             Source::Fork(path, directory) => {
                 let cwd = config["cwd"]
                     .as_str()
@@ -240,33 +301,47 @@ pub(super) fn command(
     }
     let mut guard = None;
     let mut extension_flag = "--extension";
-    if omp {
+    if omp && !matches!(session, Some(Source::Fork(..))) {
         let mut prompt = system_prompt(config);
         if let Some(policy) = &policy {
             let assets = assets.context("This OMP command disables Passession extensions. Disable the project profile or change the provider command.")?;
             policy.settings(assets, &mut argv, &mut prompt)?;
-            if policy.exclusive_extension() {
-                extension_flag = "--trusted-extension";
-            }
         }
-        if let (Some(project), Some(assets)) = (
-            context.env.get(crate::agent::teams::PROJECT_CONTEXT),
-            assets,
-        ) {
-            let team = if extension_flag == "--extension" {
-                crate::agent::teams::prepare_omp(
+        if let (Some(project), Some(assets)) = (context.env.get(teams::PROJECT_CONTEXT), assets) {
+            let roles = policy.as_ref().map_or(&Role::ALL[..], Policy::team_roles);
+            let team = if task_enabled(&argv) {
+                teams::prepare_omp(
                     spec,
                     &context.home,
                     project,
                     assets.directory.path(),
                     &mut argv,
                     policy.as_ref().map_or(0, |p| p.profile.concurrency),
+                    roles,
                 )?
             } else {
                 None
             };
             if let Some(policy) = policy.as_ref().filter(|p| p.restricted()) {
-                guard = Some(policy.extension(assets, project, team.is_some())?);
+                // Trusted paths admit only files. A declarative team is a package, so
+                // use explicit-only discovery for it and the guard together.
+                let team_roles = if team.is_some() {
+                    argv.push("--no-extensions".into());
+                    roles
+                } else {
+                    extension_flag = "--trusted-extension";
+                    &[]
+                };
+                guard = Some(policy.extension(assets, project, team_roles)?);
+                if policy.orchestrator() {
+                    prompt.push_str(if team.is_some() {
+                        "\nDelegate only to the listed team."
+                    } else if policy.profile.files.is_empty() {
+                        "\nUse task with agent `task` or `scout` only."
+                    } else {
+                        "\nUse task with agent `scout` only."
+                    });
+                }
             }
             if let Some(instructions) = team {
                 if !prompt.is_empty() {
@@ -280,12 +355,25 @@ pub(super) fn command(
         }
     }
     if let Some(assets) = assets {
-        let mcp = assets.directory.path().join("mcp.json");
-        if mcp.exists() {
-            argv.extend(["--mcp-config".into(), mcp.to_string_lossy().into_owned()]);
+        if !omp {
+            let mcp = assets.directory.path().join("mcp.json");
+            if mcp.exists() {
+                argv.extend(["--mcp-config".into(), mcp.to_string_lossy().into_owned()]);
+            }
         }
-        let extension =
-            guard.unwrap_or_else(|| assets.directory.path().join("paseo-integration.mjs"));
+        let extension = if let Some(guard) = guard {
+            guard
+        } else {
+            let path = assets.directory.path().join("paseo-integration.mjs");
+            if let Some(command) = &assets.account_command
+                && !path.try_exists()?
+            {
+                let code = include_str!("omp-integration.mjs")
+                    .replace("__PASEO_ACCOUNT_COMMAND__", command);
+                private_write(&path, code.as_bytes())?;
+            }
+            path
+        };
         argv.extend([
             extension_flag.into(),
             extension.to_string_lossy().into_owned(),
@@ -309,10 +397,6 @@ pub fn omp_assets() -> Result<Assets> {
         .prefix("paseo-omp-extension-")
         .tempdir()?;
     let account_command = format!("paseo-account-{}", uuid::Uuid::new_v4().simple());
-    std::fs::write(
-        directory.path().join("paseo-integration.mjs"),
-        include_str!("omp-integration.mjs").replace("__PASEO_ACCOUNT_COMMAND__", &account_command),
-    )?;
     Ok(Assets {
         directory,
         mcp: false,
@@ -326,16 +410,18 @@ pub fn valid_thinking(level: &str, omp: bool) -> bool {
     ) || (omp && level == "auto")
 }
 pub fn system_prompt(config: &Value) -> String {
-    [
-        config["systemPrompt"].as_str(),
-        config["daemonAppendSystemPrompt"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .filter(|v| !v.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n\n")
+    let system = config["systemPrompt"].as_str().unwrap_or_default().trim();
+    let daemon = config["daemonAppendSystemPrompt"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    if system.is_empty() {
+        daemon.into()
+    } else if daemon.is_empty() || daemon == system {
+        system.into()
+    } else {
+        format!("{system}\n\n{daemon}")
+    }
 }
 pub fn timeout(spec: &ProviderSpec, config: &Value) -> Duration {
     Duration::from_millis(
@@ -800,8 +886,17 @@ mod tests {
         let launch = command(&spec, &config, &context, None, Some(&assets))?;
         let value =
             |flag: &str| &launch.args[launch.args.iter().position(|arg| arg == flag).unwrap() + 1];
-        assert_eq!(value("--model"), "provider/new");
-        assert_eq!(value("--thinking"), "high");
+        assert_eq!(value("--model"), "provider/original");
+        assert_eq!(value("--thinking"), "low");
+        let defaults = json!({"cwd":home.path()});
+        let fresh = command(&spec, &defaults, &context, None, Some(&assets))?;
+        assert!(
+            fresh
+                .args
+                .windows(2)
+                .any(|s| s == ["--model", "provider/new"])
+        );
+        assert!(fresh.args.windows(2).any(|s| s == ["--thinking", "high"]));
         assert_eq!(value("--skills"), "docs");
         assert_eq!(value("--only-mcp"), "reference,search");
         assert!(!launch.env.contains_key(super::PROFILE_CONTEXT));
@@ -823,6 +918,18 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["--thinking", "low"])
         );
+        let mut bound: Value = serde_json::from_str(&context.env[super::PROFILE_CONTEXT])?;
+        bound["worker"] = json!("implement");
+        context
+            .env
+            .insert(super::PROFILE_CONTEXT.into(), bound.to_string());
+        let worker = command(&spec, &defaults, &context, None, Some(&assets))?;
+        assert!(
+            !worker
+                .args
+                .iter()
+                .any(|s| s == "--model" || s == "--thinking")
+        );
         context.env.insert(
             super::PROFILE_CONTEXT.into(),
             json!({"profile":{"name":"Lead","role":"orchestrator"}}).to_string(),
@@ -834,6 +941,152 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["--tools", "read,grep,glob,task,wait"])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn project_policy_keeps_team_and_write_authority_with_the_assigned_role() -> anyhow::Result<()>
+    {
+        let spec = ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: vec!["omp".into()],
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: vec![],
+        };
+        let home = tempfile::tempdir()?;
+        let mut context =
+            super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        context.home = home.path().into();
+        context
+            .env
+            .insert(super::teams::PROJECT_CONTEXT.into(), "project".into());
+        let assets = super::omp_assets()?;
+        let config = json!({"cwd":home.path(),"modeId":"write"});
+        let profile = json!({"name":"Scoped","role":"orchestrator","files":["src/lib.rs"]});
+        for (worker, tools) in [
+            ("lead", "read,grep,glob,task,wait"),
+            ("implement", "read,grep,glob,write"),
+            ("verify", "read,grep,glob"),
+            ("explore", "read,grep,glob"),
+            ("review", "read,grep,glob"),
+        ] {
+            context.env.insert(
+                super::PROFILE_CONTEXT.into(),
+                json!({"profile":profile,"worker":worker}).to_string(),
+            );
+            let launch = command(&spec, &config, &context, None, Some(&assets))?;
+            assert!(launch.args.windows(2).any(|s| s == ["--tools", tools]));
+            assert!(
+                launch
+                    .args
+                    .windows(2)
+                    .any(|s| s == ["--approval-mode", "write"])
+            );
+            assert!(launch.args.iter().any(|s| s == "--trusted-extension"));
+            assert!(
+                launch
+                    .args
+                    .windows(2)
+                    .any(|s| s[0] == "--only-mcp" && !s[1].is_empty())
+            );
+        }
+
+        context.env.insert(
+            super::PROFILE_CONTEXT.into(),
+            json!({"profile":{"name":"Plain","role":"custom","tools":"disabled"}}).to_string(),
+        );
+        let plain = command(&spec, &config, &context, None, Some(&assets))?;
+        assert!(!plain.args.iter().any(|s| s == "--append-system-prompt"));
+        let prompt = json!({"cwd":home.path(),"systemPrompt":" Keep scope ","daemonAppendSystemPrompt":"Keep scope"});
+        let launch = command(&spec, &prompt, &context, None, Some(&assets))?;
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|s| s == ["--append-system-prompt", "Keep scope"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_omp_resume_preserves_identity_and_policy_but_not_new_defaults() -> anyhow::Result<()> {
+        let id = "019a9796-217f-7000-8000-ac4deb3aae4d";
+        let mut spec = ProviderSpec {
+            id: "omp".into(),
+            family: "omp".into(),
+            command: vec!["omp".into(), "--session-id=other".into()],
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: vec![],
+        };
+        let home = tempfile::tempdir()?;
+        let mut context =
+            super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        context.home = home.path().into();
+        context
+            .env
+            .insert(super::teams::PROJECT_CONTEXT.into(), "project".into());
+        context.env.insert(
+            super::PROFILE_CONTEXT.into(),
+            json!({"profile":{"name":"Review","role":"review","model":"provider/new","effort":"high"}}).to_string(),
+        );
+        let assets = super::omp_assets()?;
+        let source = Some(Source::Empty(id));
+        let config = json!({"cwd":home.path(),"modeId":"ask","model":"provider/stored","thinkingOptionId":"low"});
+        let launch = command(&spec, &config, &context, source, Some(&assets))?;
+        for pair in [
+            ["--session-id", id],
+            ["--model", "provider/stored"],
+            ["--thinking", "low"],
+            ["--approval-mode", "always-ask"],
+            ["--tools", "read,grep,glob"],
+        ] {
+            assert!(launch.args.windows(2).any(|args| args == pair));
+        }
+        assert!(
+            !launch
+                .args
+                .iter()
+                .any(|s| s == "--session" || s.starts_with("--session-id="))
+        );
+        assert!(launch.args.iter().any(|s| s == "--trusted-extension"));
+        let missing = command(
+            &spec,
+            &json!({"cwd":home.path()}),
+            &context,
+            source,
+            Some(&assets),
+        )?;
+        assert!(
+            !missing
+                .args
+                .iter()
+                .any(|s| s == "--model" || s == "--thinking")
+        );
+        for flag in [
+            "--continue",
+            "-c",
+            "--restore",
+            "--resume=saved",
+            "-r",
+            "--session",
+            "--fork=other",
+            "--no-session",
+            "--",
+        ] {
+            spec.command.push(flag.into());
+            assert!(
+                command(&spec, &config, &context, source, Some(&assets)).is_err(),
+                "{flag}"
+            );
+            spec.command.pop();
+        }
         Ok(())
     }
 

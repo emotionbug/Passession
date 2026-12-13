@@ -3,9 +3,7 @@ use super::{
     ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, apply_ops, desk,
     hint, inbox, separator,
 };
-use crate::common::{
-    PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
-};
+use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
 use crate::shell::{PaseoShell, ui::Ui};
 use makepad_widgets::*;
 use paseo_gui_core::CoreError;
@@ -14,13 +12,24 @@ use serde_json::{Value, json};
 const LANES: [&str; 5] = ["backlog", "running", "review", "done", "blocked"];
 const MODEL_PAGE: usize = 20;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
-    let Some((host, _)) = inbox::session_owner(&ui.state, &target) else {
+pub(super) fn open(
+    shell: &mut PaseoShell,
+    cx: &mut Cx,
+    ui: &mut UiContext,
+    target: PanelTarget,
+    origin: desk::Origin,
+) {
+    let Some((host, project)) = inbox::session_owner(&ui.state, &target)
+        .and_then(|(host, _)| desk::project(host, &target).map(|project| (host, project)))
+    else {
         ui.toast(tr("work.unavailable"), true);
         return;
     };
     let mut sheet = Missions {
         target,
+        project: project.to_owned(),
+        origin,
+        resume_poll: false,
         host: host.display_label(),
         board: Value::Null,
         page: Page::Board,
@@ -95,6 +104,9 @@ impl Draft {
 
 struct Missions {
     target: PanelTarget,
+    project: String,
+    origin: desk::Origin,
+    resume_poll: bool,
     host: String,
     board: Value,
     page: Page,
@@ -157,6 +169,14 @@ fn status(task: &Value) -> String {
         }
     }
     lane_name(j::text(task, "lane"))
+}
+
+fn cancellable(attempt: &Value) -> bool {
+    match j::text(attempt, "outcome") {
+        "starting" => attempt["turnId"].is_null(),
+        "working" => attempt["turnId"].is_string(),
+        _ => false,
+    }
 }
 
 fn attempt_summary(attempt: &Value, now: i64) -> String {
@@ -256,6 +276,10 @@ impl Missions {
     }
 
     fn fetch(&mut self, ops: &mut SheetOps, mut input: Value, tag: &str) {
+        if !self.same_project(ops) {
+            self.error = Some(tr("work.unavailable"));
+            return;
+        }
         if tag != "get" {
             input["revision"] = self.board["revision"].clone();
         }
@@ -263,6 +287,12 @@ impl Missions {
         if !self.pending {
             self.error = Some(tr("work.unavailable"));
         }
+    }
+
+    fn same_project(&self, ops: &SheetOps) -> bool {
+        inbox::live_host(&ops.state, &self.target.server_id)
+            .and_then(|host| desk::project(host, &self.target))
+            == Some(self.project.as_str())
     }
 
     fn filter(&mut self, query: &str) {
@@ -324,36 +354,45 @@ impl Missions {
         let columns = !ui.compact && bounds.size.x >= 920.0;
         let w = bounds.size.x / if columns { LANES.len() as f64 } else { 1.0 };
         let mut bottom = bounds.pos.y;
-        for (i, lane) in LANES.into_iter().enumerate() {
+        let list = desk::ListRows::new(ui, cx);
+        let lanes = if columns {
+            LANES
+        } else {
+            ["running", "review", "blocked", "backlog", "done"]
+        };
+        for (i, lane) in lanes.into_iter().enumerate() {
             let x = bounds.pos.x + if columns { i as f64 * w } else { 0.0 };
             let mut top = if columns { bounds.pos.y } else { bottom };
             let cards = self.tasks().iter().filter(|task| task["lane"] == lane);
-            let label = format!("{} · {}", lane_name(lane), cards.clone().count());
+            let count = cards.clone().count();
+            if !columns && count == 0 {
+                continue;
+            }
+            let label = format!("{} · {count}", lane_name(lane));
             top += separator(ui, cx, x, top, w);
             top += hint(ui, cx, x, top, w, &label, false);
             for task in cards {
-                let hit = format!("card:{}", task["id"]);
-                let mut title = format!(
-                    "{}\n{} · {}",
-                    name(task),
-                    status(task),
-                    j::text(&task["spec"], "model")
-                );
-                if !j::array(task, "conflicts").is_empty() {
-                    title.push_str(&tr("missions.overlap"));
+                let bounds = rect(x, top, w, list.height);
+                top += list.height;
+                if ui.hits.clip_bounds(bounds).size.y <= 0.0 {
+                    continue;
                 }
-                top += action_label(
+                let hit = format!("card:{}", task["id"]);
+                let mut detail = status(task);
+                if !j::array(task, "conflicts").is_empty() {
+                    detail.push_str(&tr("missions.overlap"));
+                }
+                detail.push_str(" · ");
+                detail.push_str(j::text(&task["spec"], "model"));
+                list.draw(
                     ui,
                     cx,
-                    rect(x, top, w, 0.0),
+                    bounds,
                     active.then_some(hit.as_str()),
-                    &title,
-                    None,
-                    !columns,
-                    None,
-                )
-                .size
-                .y;
+                    (!self.local(task)).then_some("folder"),
+                    &name(task),
+                    &detail,
+                );
             }
             bottom = bottom.max(top);
         }
@@ -384,7 +423,7 @@ impl Sheet for Missions {
     }
 
     fn can_go_back(&self) -> bool {
-        !self.pending && self.page != Page::Board
+        !self.pending && (self.page != Page::Board || self.origin != desk::Origin::Direct)
     }
 
     fn draw(
@@ -425,6 +464,11 @@ impl Sheet for Missions {
                 top += $height + 6.0;
             }};
         }
+        // Only the top sheet receives timers. Resume after either a Back gesture
+        // or the dashboard's reverse link, not while the dashboard covers us.
+        if interactive && std::mem::take(&mut self.resume_poll) {
+            self.schedule(cx);
+        }
         if self.pending {
             info!(&tr("missions.pending"));
             return top - y;
@@ -435,7 +479,18 @@ impl Sheet for Missions {
                 action!("refresh", &tr("missions.refreshDraft"), "refresh-cw");
             }
         }
-        if matches!(self.page, Page::Board | Page::Detail) {
+        if self.page == Page::Board {
+            top += desk::pair(
+                ui,
+                cx,
+                rect(x, top, w, 0.0),
+                interactive,
+                [
+                    ("overview", "layout-dashboard", &tr("desk.overview")),
+                    ("refresh", "refresh-cw", &tr("missions.refresh")),
+                ],
+            );
+        } else if self.page == Page::Detail {
             action!("refresh", &tr("missions.refresh"), "refresh-cw");
         }
         if self.board.is_null() {
@@ -466,8 +521,16 @@ impl Sheet for Missions {
                         ("review", &count("review"))
                     ]
                 ));
-                action!("settings", &tr("missions.settings"), "sliders-horizontal");
-                action!("add", &tr("missions.add"), "plus");
+                top += desk::pair(
+                    ui,
+                    cx,
+                    rect(x, top, w, 0.0),
+                    interactive,
+                    [
+                        ("add", "plus", &tr("missions.add")),
+                        ("settings", "sliders-horizontal", &tr("missions.settings")),
+                    ],
+                );
                 if self.tasks().is_empty() {
                     info!(&tr("missions.empty"));
                 } else {
@@ -623,11 +686,7 @@ impl Sheet for Missions {
                     }
                 }
                 if queued || lane == "running" {
-                    if queued
-                        || attempts
-                            .last()
-                            .is_some_and(|a| a["outcome"] == "working" && a["turnId"].is_string())
-                    {
+                    if queued || attempts.last().is_some_and(cancellable) {
                         action!("cancel", &tr("missions.cancel"), "x");
                     }
                 } else {
@@ -700,6 +759,15 @@ impl Sheet for Missions {
         self.error = None;
         let index = || id.split_once(':')?.1.parse::<usize>().ok();
         match id {
+            "sheet:back" if self.page == Page::Board => return SheetFlow::Close,
+            "overview" => {
+                if !self.same_project(ops) {
+                    self.error = Some(tr("work.unavailable"));
+                    return SheetFlow::Stay;
+                }
+                self.resume_poll = self.origin != desk::Origin::Peer;
+                return self.origin.peer(ops, &self.target, "overview");
+            }
             "sheet:back" => match self.page {
                 Page::Models => self.page = Page::Providers,
                 Page::Prerequisites | Page::Providers => self.page = Page::Edit,
@@ -808,15 +876,12 @@ impl Sheet for Missions {
                     .filter(|t| {
                         t.workspace_id == self.target.workspace_id && t.cwd == self.target.cwd
                     });
-                if let Some(target) = target {
-                    inbox::open_destination(
-                        ops,
-                        UiEffect::OpenTab {
-                            target,
-                            placement: TabPlacement::Main,
-                        },
-                    );
-                    return SheetFlow::Close;
+                if let Some(target) = target
+                    && self.same_project(ops)
+                    && inbox::session_owner(&ops.state, &self.target).is_some()
+                {
+                    inbox::navigate(ops, target, false);
+                    return SheetFlow::Stay;
                 }
                 self.error = Some(tr("missions.workerUnavailable"));
             }
@@ -895,13 +960,17 @@ impl Sheet for Missions {
     fn after_event(&mut self, _cx: &mut Cx, ops: &mut SheetOps) -> SheetFlow {
         if std::mem::take(&mut self.refresh) && !self.pending {
             let tag = format!("poll:{}", self.generation);
-            desk::request(
-                ops,
-                &self.target,
-                "missions",
-                json!({"action":"get","revision":self.board["revision"]}),
-                &tag,
-            );
+            if !self.same_project(ops)
+                || !desk::request(
+                    ops,
+                    &self.target,
+                    "missions",
+                    json!({"action":"get","revision":self.board["revision"]}),
+                    &tag,
+                )
+            {
+                self.error = Some(tr("work.unavailable"));
+            }
         }
         SheetFlow::Stay
     }
@@ -920,6 +989,10 @@ impl Sheet for Missions {
             }
         } else {
             self.pending = false;
+        }
+        if !self.same_project(ops) {
+            self.error = Some(tr("work.unavailable"));
+            return SheetFlow::Stay;
         }
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
@@ -972,6 +1045,18 @@ impl Sheet for Missions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_is_available_during_startup_but_never_for_unbound_working_turns() {
+        let mut attempt = json!({"agentId":"worker","outcome":"starting","turnId":null});
+        assert!(cancellable(&attempt));
+        attempt["outcome"] = json!("working");
+        assert!(!cancellable(&attempt));
+        attempt["turnId"] = json!("turn");
+        assert!(cancellable(&attempt));
+        attempt["outcome"] = json!("replaced");
+        assert!(!cancellable(&attempt));
+    }
 
     #[test]
     fn approval_preview_does_not_promise_unrelated_or_still_blocked_cards() {

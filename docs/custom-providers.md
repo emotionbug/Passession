@@ -521,10 +521,16 @@ to import. It does not tell OMP where to write new sessions. Without the
 override, Passession follows the configured OMP `--session-dir` and
 `--profile` flags, including named profiles already migrated to
 `XDG_DATA_HOME/omp/profiles/<name>/sessions`. For a wrapper that chooses a
-directory itself, set `options.sessionDir` explicitly. Passession resumes saved
-agents by file, rather than asking OMP to pick a session by ID or create one.
-If you include OMP's `--session-id` in the configured command, it applies to
-the initial launch, not to catalog probes or reopenings of a saved agent.
+directory itself, set `options.sessionDir` explicitly. A configured `--session-id`
+applies to the initial launch, not to catalog probes or ordinary reopenings.
+
+Passession reopens saved conversations from the original file. OMP can defer
+writing that file until the first exchange. If the host can verify that the
+session was never used, it can reopen the empty session with its original ID
+and directory. It does not create an empty replacement for a conversation
+with recorded activity. If the journal is missing, keep the saved messages,
+restore the original file on the host, then retry or reconnect.
+
 Change approval mode when the session is idle. Passession reopens the same
 saved conversation in the new mode. If OMP rejects the change, Passession
 tries to reopen it in the previous mode. An unsaved conversation with messages

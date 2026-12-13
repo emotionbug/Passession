@@ -5,8 +5,8 @@ use super::*;
 use crate::providers::api::PromptDeliveryError;
 
 mod interruption;
-use interruption::Descendants;
 pub(super) use interruption::ManagedWork;
+use interruption::{Descendants, stop_turn};
 
 impl AgentManager {
     pub async fn send(&self, actor: &Value, id: &str, mut input: Value) -> Result<Value> {
@@ -39,10 +39,11 @@ impl AgentManager {
             && (recipient["labels"]["paseo.parent-server-id"].is_null()
                 || recipient["labels"]["paseo.parent-server-id"]
                     == self.app()?.transport.identity()["serverId"]);
-        if delegated {
-            input["delegatingAgentId"] = json!(caller);
-            input["delegationId"] = json!(self.notifications.delegation_id(&caller).await);
-        }
+        let delegation = if delegated {
+            Some(self.notifications.delegation_id(&caller).await)
+        } else {
+            None
+        };
         let prompt = build_prompt(&input)?;
         self.retain_prompt_uploads(id, &prompt).await?;
         let message_id = text(&input, "messageId")
@@ -68,25 +69,31 @@ impl AgentManager {
         if input.get("activeTurnBehavior").is_none() {
             input["activeTurnBehavior"] = json!("steer");
         }
-        let registration = if actor["kind"] == "agent" && input["notifyOnFinish"] != false {
-            Some(self.notifications.register(json!({
-                "callerAgentId":caller, "childAgentId":id,
-                "requireParentOwnership":delegated, "delegationId":input["delegationId"],
-            }), true).await?)
-        } else {
-            None
-        };
+        // A retry after Stop must match its original receipt. The local fence
+        // rotates on interruption and belongs to delivery, not request identity.
+        let request = receipt_request(&input, &prompt, Some(&source));
+        if let Some(delegation) = delegation {
+            input["delegatingAgentId"] = json!(caller);
+            input["delegationId"] = Value::String(delegation);
+        }
+        let notification =
+            (actor["kind"] == "agent" && input["notifyOnFinish"] != false).then(|| {
+                json!({
+                    "callerAgentId":caller, "childAgentId":id,
+                    "requireParentOwnership":delegated, "delegationId":input["delegationId"],
+                })
+            });
         let mut queue = input.clone();
         queue["recipientId"] = json!(id);
         queue["clearPendingPermissions"] = json!(true);
         queue["receipted"] = json!(true);
-        let request = receipt_request(&input, &prompt, Some(&source));
         let app = self.app.clone();
         let recipient = id.to_owned();
         let output_id = message_id.clone();
         let (admitted, admission) = oneshot::channel();
         tokio::spawn(async move {
             let id = recipient;
+            let mut registration = None;
             let result = async {
                 let state = app
                     .upgrade()
@@ -102,6 +109,12 @@ impl AgentManager {
                         || manager.message_delivery.try_reserve(),
                         |permit| async {
                             let _work = manager.update_admission.enter()?;
+                            // Only the receipt owner may install a watch. A retry
+                            // must not resurrect a withdrawn finish notification.
+                            if let Some(notification) = notification {
+                                registration =
+                                    Some(manager.notifications.register(notification, true).await?);
+                            }
                             manager
                                 .message_delivery
                                 .enqueue_reserved(queue, permit)
@@ -129,12 +142,9 @@ impl AgentManager {
                             }
                             result.map(|_| ())
                         }
-                        QueuedAdmission::Duplicate(receipt) => {
+                        QueuedAdmission::Duplicate(_receipt) => {
                             let _ = admitted.send(Ok(()));
-                            receipt
-                                .dispatched(CancellationToken::new())
-                                .await
-                                .map(|_| ())
+                            Ok(())
                         }
                         QueuedAdmission::Replay(receipt) => {
                             let phase = receipt["phase"].as_str().unwrap_or("");
@@ -440,16 +450,18 @@ impl AgentManager {
         self.drain_events(cell).await?;
         let before = cell.data.lock().await.snapshot.clone();
         validate_send_identity(&before, input)?;
-        if let Some(owner) = text(input, "delegatingAgentId")
-            && (before["labels"]["paseo.parent-agent-id"] != owner
+        if let Some(owner) = text(input, "delegatingAgentId") {
+            let local = self.app()?.transport.identity();
+            if interruption::parent(&before, text(&local, "serverId")) != Some(owner)
                 || !self
                     .notifications
-                    .owns_delegation(owner, required(input, "delegationId")?)
-                    .await)
-        {
-            return Err(PromptDeliveryError::not_delivered(
-                "Delegated work was interrupted",
-            ));
+                    .track_local(owner, id, required(input, "delegationId")?)
+                    .await
+            {
+                return Err(PromptDeliveryError::not_delivered(
+                    "Delegated work was interrupted",
+                ));
+            }
         }
         if input["requireIdle"] == true && is_busy(&before) {
             bail!("Agent {id} already has an active run");
@@ -512,8 +524,12 @@ impl AgentManager {
             }
             return Ok(json!({"disposition":"out_of_band"}));
         }
-        let interjection =
-            direct_input && (is_busy(&before) || input["activeTurnBehavior"] == "interrupt");
+        // The foreground may have finished while a steer was in flight.
+        // Its linked workers can still be running at this boundary.
+        let interjection = direct_input
+            && (is_busy(&before)
+                || input["activeTurnBehavior"] == "interrupt"
+                || (input["activeTurnBehavior"] == "steer" && before["lastTurnId"].is_string()));
         // Identify old work before the provider sees the new instructions,
         // but leave the delegation and its deliveries intact on a failed steer.
         let captured = if interjection {
@@ -558,7 +574,11 @@ impl AgentManager {
                         .checkpoint(gate, json!({"disposition":"steered"}))
                         .await;
                 }
-                cell.data.lock().await.work.accepted(input, direct_input);
+                cell.data
+                    .lock()
+                    .await
+                    .work
+                    .steered(input, direct_input, expected.as_deref());
                 withdraw.await;
                 // A provider that records the steer once the agent reads it shows it queued until
                 // then: recorded now, it would land inside the reply still streaming.
@@ -594,29 +614,28 @@ impl AgentManager {
             if let Some(gate) = gate {
                 gate.revoke_invocation();
             }
-            let current = cell.data.lock().await.snapshot.clone();
-            if is_busy(&current) && text(&current, "activeTurnId") != expected.as_deref() {
-                return Err(PromptDeliveryError::not_delivered(
-                    "Active turn changed before steering could be delivered",
-                ));
-            }
         }
         let busy = {
-            let data = cell.data.lock().await;
-            if is_busy(&data.snapshot) && data.snapshot["activeTurnId"] != before["activeTurnId"] {
+            let mut data = cell.data.lock().await;
+            if stop_turn(&data.snapshot) != stop_turn(&before) {
                 return Err(PromptDeliveryError::not_delivered(
                     "Active turn changed before interruption",
                 ));
             }
-            is_busy(&data.snapshot)
+            // Hold the agent busy while the interrupted turn settles, so
+            // clients never observe an idle frame between the two turns.
+            let busy = is_busy(&data.snapshot);
+            data.pending_replacement = busy;
+            busy
         };
-        withdraw.await;
         if busy {
-            // replaceAgentRun: the replacing prompt holds the agent busy while the
-            // interrupted turn settles, so clients never observe an idle frame.
-            cell.data.lock().await.pending_replacement = true;
             let replaced = async {
                 self.update_snapshot(cell, |snapshot| {
+                    if stop_turn(snapshot) != stop_turn(&before) {
+                        return Err(PromptDeliveryError::not_delivered(
+                            "Active turn changed before interruption",
+                        ));
+                    }
                     snapshot["lifecycle"] = json!("running");
                     Ok(())
                 })
@@ -632,6 +651,9 @@ impl AgentManager {
                     settled
                 };
                 if settled {
+                    // The provider can acknowledge the foreground abort but
+                    // then fail native child cleanup. Still stop managed work.
+                    withdraw.await;
                     self.update_snapshot(cell, |snapshot| {
                         if snapshot["activeTurnId"].is_null() {
                             snapshot["lifecycle"] = json!("idle");
@@ -645,11 +667,17 @@ impl AgentManager {
         } else if interjection {
             self.interrupt_work(id, cell, true).await?;
         }
+        withdraw.await;
         if let Err(error) = self.begin_event_stage(cell).await {
             cell.data.lock().await.pending_replacement = false;
             return Err(error);
         }
-        if cell.data.lock().await.snapshot["activeTurnId"].is_string() {
+        let changed = {
+            let data = cell.data.lock().await;
+            data.snapshot["activeTurnId"].is_string()
+                || stop_turn(&data.snapshot) != stop_turn(&before)
+        };
+        if changed {
             cell.data.lock().await.pending_replacement = false;
             self.release_event_stage(cell).await?;
             return Err(PromptDeliveryError::not_delivered(
@@ -693,9 +721,9 @@ impl AgentManager {
         cell.data.lock().await.pending_replacement = false;
         match accepted {
             Ok(accepted) => {
-                cell.data.lock().await.work.accepted(input, direct_input);
                 let admitted = async {
                     let turn_id = required(&accepted, "turnId")?.to_owned();
+                    cell.data.lock().await.work.started(input, direct_input, &turn_id);
                     self.update_snapshot(cell, |snapshot| {
                         snapshot["lifecycle"] = json!("running");
                         snapshot["activeForegroundTurnId"] = json!(turn_id);
@@ -1202,14 +1230,15 @@ impl AgentManager {
         if stop.is_some_and(CancellationToken::is_cancelled) {
             return Ok(json!({"canceled":true}));
         }
-        self.dispatch_prompt_gated(
-            id,
-            &cell,
-            &json!({"prompt":prompt,"requireIdle":true,"activeTurnBehavior":"interrupt"}),
-            false,
-            None,
-        )
-        .await?;
+        let started = self
+            .dispatch_prompt_gated(
+                id,
+                &cell,
+                &json!({"prompt":prompt,"requireIdle":true,"activeTurnBehavior":"interrupt"}),
+                false,
+                None,
+            )
+            .await?;
         let cancel = self.app()?.cancel.child_token();
         let mut result = if let Some(stop) = stop {
             tokio::select! {
@@ -1218,7 +1247,7 @@ impl AgentManager {
                 _ = stop.cancelled() => {
                     // Delivery settled before cancellation could run; stopping an
                     // initializing agent must never leave a later prompt dispatch.
-                    self.control(&actor, id, "cancel", json!({})).await?;
+                    self.control(&actor, id, "cancel", json!({"expectedTurnId":started["turnId"]})).await?;
                     self.wait(&actor, id, json!({"phase":"workflow-finish"}), self.app()?.cancel.child_token()).await?
                 }
             }
@@ -1792,6 +1821,12 @@ impl AgentManager {
         if !snapshot["archivedAt"].is_string() {
             return Ok(json!({"unarchived":false}));
         }
+        if updates
+            .get("workspaceId")
+            .is_some_and(|workspace| workspace != &snapshot["workspaceId"])
+        {
+            memory::bind_legacy_session(self, &snapshot).await?;
+        }
         if let Some(handle) = snapshot.get("persistence").filter(|v| v.is_object()) {
             let factory = self
                 .app()?
@@ -2075,7 +2110,7 @@ pub(super) mod tests {
         assert!(
             manager
                 .notifications
-                .owns_delegation("parent", &delegation)
+                .track_local("parent", "child", &delegation)
                 .await
         );
         assert_eq!(
@@ -2089,7 +2124,7 @@ pub(super) mod tests {
         assert!(
             !manager
                 .notifications
-                .owns_delegation("parent", &delegation)
+                .track_local("parent", "child", &delegation)
                 .await
         );
         assert_eq!(
@@ -2355,6 +2390,235 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn managed_interruption_refused_replacement_preserves_the_delegation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let parent = runtime::tests::staged_cell_with_config(
+            &app,
+            "parent",
+            json!({"featureValues":{"mockInterruptError":"Still running"}}),
+        )
+        .await;
+        manager.release_event_stage(&parent).await?;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        let delegation = manager.notifications.delegation_id("parent").await;
+        let error = manager
+            .send(
+                &json!({"kind":"owner"}),
+                "parent",
+                json!({"prompt":"replace","activeTurnBehavior":"interrupt"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Still running"));
+        assert_eq!(
+            manager.notifications.delegation_id("parent").await,
+            delegation
+        );
+        for cell in [parent, child] {
+            assert_eq!(cell.data.lock().await.snapshot["activeTurnId"], "live-turn");
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_catches_late_starts_without_finish_watches() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let system = json!({"kind":"system"});
+        let mut tree = Descendants::snapshot(manager, "parent").await?;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        let grandchild = managed_cell(&app, "grandchild", Some("child")).await;
+        let other = managed_cell(&app, "other", Some("parent")).await;
+        let delegation = manager.notifications.delegation_id("parent").await;
+        let prompt = |owner: &str, delegation: &str| {
+            json!({
+                "prompt":"withhold synthetic user message until interrupted",
+                "initialPrompt":true, "delegatingAgentId":owner, "delegationId":delegation
+            })
+        };
+        manager
+            .send_immediate(&system, "child", prompt("parent", &delegation))
+            .await?;
+        let nested = manager.notifications.delegation_id("child").await;
+        manager
+            .send_immediate(&system, "grandchild", prompt("child", &nested))
+            .await?;
+        tree.withdraw(manager, "parent").await;
+        let error = manager
+            .send_immediate(&system, "other", prompt("parent", &delegation))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Delegated work was interrupted"));
+        let next = manager.notifications.delegation_id("parent").await;
+        other.data.lock().await.snapshot["labels"]["paseo.parent-server-id"] = json!("foreign");
+        let error = manager
+            .send_immediate(&system, "other", prompt("parent", &next))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Delegated work was interrupted"));
+        assert_eq!(
+            other.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        other.data.lock().await.snapshot["labels"]["paseo.parent-server-id"] = Value::Null;
+        let started = manager
+            .send_immediate(&system, "other", prompt("parent", &next))
+            .await?;
+        tree.stop(manager).await?;
+        for cell in [&child, &grandchild] {
+            assert_eq!(
+                cell.data.lock().await.snapshot["lastTurnOutcome"],
+                "turn_canceled"
+            );
+        }
+        assert_eq!(
+            other.data.lock().await.snapshot["activeTurnId"],
+            started["turnId"]
+        );
+        for cell in [child, grandchild, other] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_idle_steer_does_not_reclaim_an_operators_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let parent = managed_cell(&app, "parent", None).await;
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        let independent = managed_cell(&app, "independent", Some("parent")).await;
+        let started = manager
+            .send(
+                &owner,
+                "independent",
+                json!({"prompt":"withhold synthetic user message until interrupted"}),
+            )
+            .await?;
+        let delegation = manager.notifications.delegation_id("parent").await;
+        let steered = manager
+            .send_immediate(
+                &json!({"kind":"system"}),
+                "independent",
+                json!({"prompt":"another detail", "activeTurnBehavior":"steer",
+                    "delegatingAgentId":"parent", "delegationId":delegation}),
+            )
+            .await?;
+        assert_eq!(steered["disposition"], "steered");
+        manager
+            .apply_event(
+                "parent",
+                &parent,
+                json!({"type":"turn_completed","provider":"mock","turnId":"live-turn"}),
+                false,
+            )
+            .await?;
+        let redirected = manager
+            .send(
+                &owner,
+                "parent",
+                json!({"prompt":"withhold synthetic user message until interrupted",
+                    "activeTurnBehavior":"steer"}),
+            )
+            .await?;
+        assert_eq!(redirected["disposition"], "turn_started");
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        assert_eq!(
+            independent.data.lock().await.snapshot["activeTurnId"],
+            started["turnId"]
+        );
+        for cell in [parent, child, independent] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_qualified_stop_cannot_follow_an_autonomous_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let child = managed_cell(&app, "child", Some("parent")).await;
+        child.data.lock().await.snapshot["labels"]["paseo.parent-server-id"] = json!("remote");
+        let started = manager
+            .send(
+                &owner,
+                "child",
+                json!({"prompt":"withhold synthetic user message until interrupted",
+                    "initialPrompt":true, "delegationId":"remote-run"}),
+            )
+            .await?;
+        let stop = json!({"expectedDelegation":{
+            "parentAgentId":"parent", "parentServerId":"remote", "id":"remote-run"
+        }});
+        assert_eq!(
+            manager
+                .control(&owner, "child", "cancel", stop.clone())
+                .await?["status"],
+            "settled"
+        );
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnId"],
+            started["turnId"]
+        );
+        manager
+            .apply_event(
+                "child",
+                &child,
+                json!({"type":"turn_started","turnId":"autonomous","provider":"mock"}),
+                false,
+            )
+            .await?;
+        let nested = managed_cell(&app, "nested", Some("child")).await;
+        assert_eq!(
+            manager.control(&owner, "child", "cancel", stop).await?["status"],
+            "superseded"
+        );
+        assert_eq!(
+            child.data.lock().await.snapshot["activeTurnId"],
+            "autonomous"
+        );
+        assert_eq!(
+            nested.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        for cell in [child, nested] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_interruption_does_not_cancel_replaced_or_detached_children() -> Result<()> {
         let root = tempfile::tempdir()?;
         let app = AppState::new(
@@ -2365,7 +2629,10 @@ pub(super) mod tests {
         let manager = &app.agents;
         let child = managed_cell(&app, "child", Some("parent")).await;
         let detached = managed_cell(&app, "detached", Some("parent")).await;
-        let captured = Descendants::capture(manager, "parent").await?;
+        let finished = managed_cell(&app, "finished", Some("parent")).await;
+        let newer = managed_cell(&app, "newer", Some("finished")).await;
+        let mut captured = Descendants::snapshot(manager, "parent").await?;
+        captured.withdraw(manager, "parent").await;
         manager
             .apply_event(
                 "child",
@@ -2387,7 +2654,25 @@ pub(super) mod tests {
             )
             .await?;
         detached.data.lock().await.snapshot["labels"] = json!({});
+        for (kind, turn) in [
+            ("turn_completed", "live-turn"),
+            ("turn_started", "later-turn"),
+            ("turn_completed", "later-turn"),
+        ] {
+            manager
+                .apply_event(
+                    "finished",
+                    &finished,
+                    json!({"type":kind,"turnId":turn,"provider":"mock"}),
+                    false,
+                )
+                .await?;
+        }
         captured.stop(manager).await?;
+        assert_eq!(
+            newer.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
         assert_eq!(
             child.data.lock().await.snapshot["activeTurnId"],
             "later-turn"
@@ -2396,7 +2681,7 @@ pub(super) mod tests {
             detached.data.lock().await.snapshot["activeTurnId"],
             "live-turn"
         );
-        for cell in [child, detached] {
+        for cell in [child, detached, finished, newer] {
             cell.cancel.cancel();
             cell.task.lock().await.take().unwrap().await?;
         }
@@ -2902,6 +3187,50 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn managed_interruption_receipt_replay_never_reinstalls_a_finish_watch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
+            .await?;
+        app.transport.prepare().await?;
+        let manager = &app.agents;
+        let id = "00000000-0000-4000-8000-000000000033";
+        let parent = managed_cell(&app, "parent", None).await;
+        let child = receipted_cell(&app, id).await;
+        child.data.lock().await.snapshot["labels"] = json!({"paseo.parent-agent-id":"parent"});
+        let actor = json!({"kind":"agent","agentId":"parent"});
+        let input = json!({
+            "prompt":"withhold synthetic user message until interrupted",
+            "messageId":"original","notifyOnFinish":true
+        });
+        manager.send(&actor, id, input.clone()).await?;
+        manager.message_delivery.shutdown().await?;
+        assert!(manager.notifications.watches_local_child(id).await);
+        manager
+            .control(&json!({"kind":"owner"}), "parent", "cancel", json!({}))
+            .await?;
+        assert!(!manager.notifications.watches_local_child(id).await);
+        let replay = manager.send(&actor, id, input).await?;
+        assert_eq!(replay["receipt"]["phase"], "submitted");
+        assert!(!manager.notifications.watches_local_child(id).await);
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        manager.notifications.shutdown().await?;
+        for cell in [parent, child] {
+            cell.cancel.cancel();
+            cell.task.lock().await.take().unwrap().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queued_send_and_retry_return_while_recipient_delivery_is_blocked() -> Result<()> {
         let root = tempfile::tempdir()?;
         let app = AppState::new(
@@ -2991,6 +3320,51 @@ pub(super) mod tests {
             data.snapshot["cwd"] = json!(app.home.parent().unwrap());
         }
         cell
+    }
+
+    #[tokio::test]
+    async fn managed_interruption_unloaded_parent_still_requires_its_last_turn() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let id = "00000000-0000-4000-8000-000000000034";
+        let parent = receipted_cell(&app, id).await;
+        manager
+            .apply_event(
+                id,
+                &parent,
+                json!({"type":"turn_completed","turnId":"live-turn","provider":"mock"}),
+                false,
+            )
+            .await?;
+        manager.teardown_cell(id, &parent).await?;
+        let child = managed_cell(&app, "child", Some(id)).await;
+        assert!(
+            manager
+                .control(&owner, id, "cancel", json!({"expectedTurnId":null}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            child.data.lock().await.snapshot["activeTurnId"],
+            "live-turn"
+        );
+        manager
+            .control(&owner, id, "cancel", json!({"expectedTurnId":"live-turn"}))
+            .await?;
+        assert_eq!(
+            child.data.lock().await.snapshot["lastTurnOutcome"],
+            "turn_canceled"
+        );
+        assert!(manager.session(id).await?.is_none());
+        child.cancel.cancel();
+        child.task.lock().await.take().unwrap().await?;
+        Ok(())
     }
 
     #[tokio::test]

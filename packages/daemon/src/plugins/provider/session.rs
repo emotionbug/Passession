@@ -1,5 +1,5 @@
 use super::{ProviderOperationError, StaleProviderSessionError, mapping, runtime::Connection};
-use crate::providers::api::{AgentSession, EventSink, RewindTarget};
+use crate::providers::api::{AgentSession, EventSink, PromptDeliveryError, RewindTarget};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -499,11 +499,13 @@ impl SessionCore {
         if self.stale() {
             return Err(self.stale_error());
         }
-        match self.connection.prompt(&self.id, prompt, &self.cancel).await {
-            Ok(result) => Ok((id, result)),
-            Err(_) if self.stale() => Err(self.stale_error()),
-            Err(error) => Err(error),
-        }
+        // Only the preflight stale check proves the prompt was not sent.
+        // Losing the worker while waiting for its result cannot authorize replay.
+        let result = self
+            .connection
+            .prompt(&self.id, prompt, &self.cancel)
+            .await?;
+        Ok((id, result))
     }
 }
 
@@ -528,6 +530,19 @@ pub(super) fn timeline_entry(event: &Value) -> Value {
     let mut entry = json!({"item":event["item"]});
     mapping::copy(event, "timestamp", &mut entry, "timestamp");
     entry
+}
+
+pub(super) fn steer_result(result: &Value, expected: &str) -> Result<Value> {
+    match result["type"].as_str() {
+        Some("steer") if result["turnId"] == expected => Ok(json!({"status":"accepted"})),
+        Some("failed") => {
+            let error = ProviderOperationError::from_value(&result["error"]);
+            Err(PromptDeliveryError::rejected(error.to_string()).context(error))
+        }
+        // The plugin may have consumed this prompt. "unavailable" would
+        // interrupt a possibly different turn and submit the same input twice.
+        _ => bail!("Plugin did not acknowledge steering the expected turn"),
+    }
 }
 
 #[async_trait]
@@ -601,10 +616,11 @@ impl AgentSession for PluginSession {
         {
             return Ok(json!({"status":"unavailable"}));
         }
+        let Some(expected) = options["expectedTurnId"].as_str() else {
+            return Ok(json!({"status":"unavailable"}));
+        };
         let (_, result) = self.core.prompt(prompt, &options, true).await?;
-        Ok(
-            json!({"status":if result["type"] == "steer" && result["turnId"] == options["expectedTurnId"] {"accepted"} else {"unavailable"}}),
-        )
+        steer_result(&result, expected)
     }
     async fn stream_history(
         &self,
