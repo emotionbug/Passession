@@ -36,7 +36,7 @@ struct Mark {
 impl Mark {
     fn update(&mut self, event: Ime) -> Option<CompositionUpdate> {
         match event {
-            Ime::Preedit(text, _) if text.is_empty() => {
+            Ime::Preedit(text, _) | Ime::Commit(text) if text.is_empty() => {
                 self.pending_clear = self.composing;
                 None
             }
@@ -65,14 +65,13 @@ impl Mark {
         if key.modifiers.control || key.modifiers.logo || key.modifiers.alt {
             return false;
         }
-        // Fcitx can forward the confirming key immediately *after* Commit.
-        // Only associate it with a marked edit from this dispatch batch.
-        (self.composing && !self.pending_clear)
-            || ((self.just_committed || self.pending_clear)
-                && matches!(
-                    key.key_code,
-                    KeyCode::ReturnKey | KeyCode::NumpadEnter | KeyCode::Escape
-                ))
+        // A forwarded Return after Commit belongs to the editor, even in the
+        // same batch. A clear without a commit must not submit a shorter draft.
+        match key.key_code {
+            KeyCode::ReturnKey | KeyCode::NumpadEnter => self.composing,
+            KeyCode::Escape => self.composing || self.just_committed,
+            _ => self.composing && !self.pending_clear,
+        }
     }
 
     fn flush(&mut self) -> Option<CompositionUpdate> {
@@ -372,18 +371,43 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_enter_confirms_hangul_without_stealing_the_next_enter_or_space() {
+    fn forwarded_return_reaches_the_editor_after_the_final_hangul_syllable() {
+        for key_code in [KeyCode::ReturnKey, KeyCode::NumpadEnter] {
+            for shift in [false, true] {
+                let key = KeyEvent {
+                    key_code,
+                    modifiers: KeyModifiers { shift, ..Default::default() },
+                    ..Default::default()
+                };
+                let mut editor = ImeComposer::default();
+                editor.publish(1u32, 7, "한", 3, 3);
+                let mut mark = Mark::default();
+                editor.compose(mark.update(Ime::Preedit("글".into(), None)).unwrap());
+                mark.update(Ime::Preedit(String::new(), None));
+                let edit = editor.compose(mark.update(Ime::Commit("글".into())).unwrap());
+                mark.update(Ime::Preedit(String::new(), None));
+                assert_eq!((edit[0].text.as_str(), edit[0].composing), ("한글", None));
+                assert!(!mark.owns_key(&key));
+                assert!(!mark.owns_key(&KeyEvent { key_code: KeyCode::Space, ..key }));
+                assert!(mark.owns_key(&KeyEvent { key_code: KeyCode::Escape, ..key }));
+                assert!(mark.flush().is_none());
+                assert!(!mark.owns_key(&key));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_preedit_or_cancellation_still_owns_return() {
         let enter = KeyEvent { key_code: KeyCode::ReturnKey, ..Default::default() };
         let mut mark = Mark::default();
-        mark.update(Ime::Preedit("글".into(), None));
-        mark.update(Ime::Preedit(String::new(), None));
-        mark.update(Ime::Commit("글".into()));
+        mark.update(Ime::Commit("한".into()));
+        mark.update(Ime::Preedit("ㄱ".into(), None));
+        assert!(mark.owns_key(&enter));
         mark.update(Ime::Preedit(String::new(), None));
         assert!(mark.owns_key(&enter));
-        assert!(!mark.owns_key(&KeyEvent { key_code: KeyCode::Space, ..enter }));
-        mark.flush();
-        assert!(!mark.owns_key(&enter));
-        mark.update(Ime::Commit("a".into()));
+        mark.update(Ime::Commit(String::new()));
+        assert!(mark.owns_key(&enter));
+        assert!(mark.flush().unwrap().ended);
         assert!(!mark.owns_key(&enter));
     }
 

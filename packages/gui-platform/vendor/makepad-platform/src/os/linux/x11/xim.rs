@@ -98,20 +98,25 @@ impl InputContext {
         preedit.set_filtered(event.keycode, true);
         // IBus can return a key *after* sending an empty draw, done and commit.
         // Remember the initiating press, not a blanket "drop the next Return".
-        preedit.pending_press = Some((event.keycode, event.time, was_composing || preedit.active));
+        preedit.pending_press = Some(FilteredPress {
+            keycode: event.keycode,
+            time: event.time,
+            composing: was_composing || preedit.active,
+            committed: false,
+        });
     }
 
     pub(super) fn owns_press(&self, event: &x::XKeyEvent, code: &KeyCode, shortcut: bool) -> bool {
         let Some(callbacks) = &self.callbacks else { return false };
         let mut preedit = callbacks.borrow_mut();
-        let forwarded = preedit.pending_press.is_some_and(|(key, time, active)| {
-            active && key == event.keycode && (event.time == time || event.time == 0)
+        let forwarded = preedit.pending_press.take_if(|press| {
+            press.keycode == event.keycode && (event.time == press.time || event.time == 0)
         });
-        if forwarded {
-            preedit.pending_press = None;
-        }
-        let confirming =
-            matches!(code, KeyCode::ReturnKey | KeyCode::NumpadEnter | KeyCode::Escape);
+        let enter = matches!(code, KeyCode::ReturnKey | KeyCode::NumpadEnter);
+        // XIM_COMMIT is delivered before a forwarded Return. DONE alone can
+        // also mean cancellation, which must not send the remaining draft.
+        let composing = preedit.active
+            || forwarded.is_some_and(|press| press.composing && !(enter && press.committed));
         let editing = matches!(
             code,
             KeyCode::Backspace
@@ -126,7 +131,7 @@ impl InputContext {
                 | KeyCode::PageUp
                 | KeyCode::PageDown
         );
-        let owned = !shortcut && (forwarded || preedit.active) && (confirming || editing);
+        let owned = !shortcut && composing && (enter || *code == KeyCode::Escape || editing);
         preedit.set_filtered(event.keycode, owned);
         owned
     }
@@ -134,9 +139,7 @@ impl InputContext {
     pub(super) fn owns_release(&self, event: &x::XKeyEvent) -> bool {
         let Some(callbacks) = &self.callbacks else { return false };
         let mut preedit = callbacks.borrow_mut();
-        if preedit.pending_press.is_some_and(|(key, _, _)| key == event.keycode) {
-            preedit.pending_press = None;
-        }
+        preedit.pending_press.take_if(|press| press.keycode == event.keycode);
         preedit.set_filtered(event.keycode, false)
     }
 }
@@ -370,6 +373,13 @@ unsafe fn create_ic(
     result
 }
 
+struct FilteredPress {
+    keycode: u32,
+    time: x::Time,
+    composing: bool,
+    committed: bool,
+}
+
 // XIM offsets count characters, not UTF-8 bytes or the editor's UTF-16 units.
 struct Preedit {
     owner: WindowId,
@@ -377,7 +387,7 @@ struct Preedit {
     text: String,
     cursor: usize,
     active: bool,
-    pending_press: Option<(u32, x::Time, bool)>,
+    pending_press: Option<FilteredPress>,
     filtered: [u64; 4],
 }
 
@@ -427,8 +437,9 @@ impl Preedit {
         self.text.replace_range(start..end, text);
         self.active = !self.text.is_empty();
         if self.active {
-            if let Some((_, _, active)) = &mut self.pending_press {
-                *active = true;
+            if let Some(press) = &mut self.pending_press {
+                press.composing = true;
+                press.committed = false;
             }
         }
         self.set_cursor(caret.max(0) as usize);
@@ -489,6 +500,9 @@ impl Preedit {
     }
 
     fn commit(&mut self, result: String) {
+        if let Some(press) = &mut self.pending_press {
+            press.committed = true;
+        }
         self.text.clear();
         self.cursor = 0;
         self.active = false;
@@ -631,22 +645,29 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_confirming_return_is_owned_but_the_next_return_is_not() {
-        let callbacks = Rc::new(RefCell::new(Preedit::new(WindowId(0, 2), Rc::default())));
-        let ime = InputContext { callbacks: Some(callbacks.clone()), focused: true, enabled: true };
-        let mut key: x::XKeyEvent = unsafe { std::mem::zeroed() };
-        key.keycode = 36;
-        key.time = 15;
-        callbacks.borrow_mut().draw(0, 0, "한", 1);
-        ime.filtered_press(&key, ime.composing());
-        callbacks.borrow_mut().done();
-        callbacks.borrow_mut().commit("한".into());
-        assert!(ime.owns_press(&key, &KeyCode::ReturnKey, false));
-        assert!(ime.owns_release(&key));
-        key.time = 18;
-        ime.filtered_press(&key, ime.composing());
-        assert!(!ime.owns_press(&key, &KeyCode::ReturnKey, false));
-        assert!(!ime.owns_release(&key));
+    fn forwarded_return_and_release_reach_the_editor_only_after_commit() {
+        for code in [KeyCode::ReturnKey, KeyCode::NumpadEnter] {
+            let callbacks = Rc::new(RefCell::new(Preedit::new(WindowId(0, 2), Rc::default())));
+            let ime =
+                InputContext { callbacks: Some(callbacks.clone()), focused: true, enabled: true };
+            let mut key: x::XKeyEvent = unsafe { std::mem::zeroed() };
+            key.keycode = 36;
+            for commit in [true, false] {
+                key.time += 1;
+                callbacks.borrow_mut().draw(0, 0, "한", 1);
+                ime.filtered_press(&key, ime.composing());
+                callbacks.borrow_mut().done();
+                if commit {
+                    callbacks.borrow_mut().commit("한".into());
+                }
+                assert_eq!(ime.owns_press(&key, &code, false), !commit);
+                assert_eq!(ime.owns_release(&key), !commit);
+            }
+            key.time += 1;
+            ime.filtered_press(&key, ime.composing());
+            assert!(!ime.owns_press(&key, &code, false));
+            assert!(!ime.owns_release(&key));
+        }
     }
 
     #[test]

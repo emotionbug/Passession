@@ -128,9 +128,12 @@ Both Wayland preedit and `x11/xim.rs` callbacks publish `TextImeEvent` to
 the focused editor. `ime_composer` mirrors UTF-8 editor offsets and emits
 UTF-16 snapshots. Wayland preedit cursor offsets count bytes; XIM draw
 ranges count characters. Winit's empty preedit immediately before Commit
-does not delete and reinsert a syllable. A change of focused editor retires
-the native composition. XIM servers without callback styles still support
-committed text through the regular input path.
+does not delete and reinsert a syllable. After a commit, a forwarded Return
+reaches the focused editor with its modifiers intact. A commit without a key
+does not trigger submission, and cancelling a composition cannot submit the
+remaining text. A change of focused editor retires the native composition.
+XIM servers without callback styles still support committed text through the
+regular input path.
 
 ## macOS input-method composition
 
