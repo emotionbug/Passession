@@ -15,7 +15,7 @@ pub(crate) fn download(url: &str, destination: &Path, digest: &str, github: bool
     }
     let client = Client::builder()
         .timeout(Duration::from_secs(600))
-        .user_agent("paseo-xtask")
+        .user_agent("psess-xtask")
         .build()?;
     let mut request = client.get(url);
     if github {
@@ -85,7 +85,7 @@ pub fn appimage_tools() -> Result<()> {
     };
     for (key, name, repository, asset, digest) in items {
         let output = cache()?
-            .join("paseo-packaging")
+            .join("psess-packaging")
             .join(arch()?)
             .join(format!("{name}-{asset}"));
         download(

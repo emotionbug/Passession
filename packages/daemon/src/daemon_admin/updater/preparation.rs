@@ -24,7 +24,7 @@ const MAX_ENTRIES: usize = 100_000;
 /// Free space kept beyond the candidate so staging never fills the volume.
 const SPACE_HEADROOM: u64 = 256 * 1024 * 1024;
 const DESKTOP_MANAGED: &str =
-    "This runtime is managed by Paseo Desktop. Update Paseo Desktop on the host.";
+    "This runtime is managed by PSESS Desktop. Update PSESS Desktop on the host.";
 const BARE_EXECUTABLE: &str = "A bare executable is not a complete runtime. Package the existing build with `cargo xtask stage-runtime DESTINATION --kind standalone-local --profile release` and pass DESTINATION";
 
 /// Fingerprint one local update input at admission, before anything is staged.
@@ -326,7 +326,7 @@ impl Stage {
             }
         }
         let directory = tempfile::Builder::new()
-            .prefix(".paseo-stage-")
+            .prefix(".psess-stage-")
             .tempdir_in(destination.parent().context("Missing parent")?)?;
         Ok(Self {
             runtime: directory.path().join("runtime"),
@@ -705,7 +705,9 @@ fn claimed_identity(root: &Path, expected: Option<&str>) -> Result<Claimed> {
         bail!("Runtime marker identity does not match this host or installation kind")
     }
     let executable = root.join(executable_name(platform));
-    let metadata = fs::symlink_metadata(&executable).context("Runtime executable is missing")?;
+    let metadata = fs::symlink_metadata(&executable).context(
+        "Runtime is missing the psess executable; install the complete Passession package",
+    )?;
     if !metadata.is_file() {
         bail!("Runtime executable is not a regular file")
     }
@@ -875,15 +877,15 @@ mod tests {
     fn local_runtime(root: &Path, version: &str, binary: &[u8]) {
         let (platform, arch) = platform().unwrap();
         let source = "a".repeat(40);
-        write(&root.join("paseo"), binary, 0o755);
-        write(&root.join("skills/paseo/SKILL.md"), b"skill", 0o644);
+        write(&root.join("psess"), binary, 0o755);
+        write(&root.join("skills/psess/SKILL.md"), b"skill", 0o644);
         write(&root.join("lib/licenses/system/notice"), b"notice", 0o644);
         for name in NOTICES {
             write(&root.join(name), b"notice", 0o644);
         }
         let marker = json!({"schemaVersion":1,"runtime":"rust","appId":"sh.paseo.daemon","installationKind":STANDALONE_LOCAL,"version":version,"sourceSha":source,"platform":platform,"arch":arch,"release":false});
         write(&root.join(MARKER), marker.to_string().as_bytes(), 0o644);
-        let executable = sha256_file(&root.join("paseo")).unwrap();
+        let executable = sha256_file(&root.join("psess")).unwrap();
         let provenance = json!({"schemaVersion":1,"runtime":"rust","installationKind":STANDALONE_LOCAL,"version":version,"sourceSha":source,"platform":platform,"arch":arch,"release":false,"channel":null,"repository":null,"profile":"release","sourceDirty":true,"executableSha256":executable,"sourceExecutableSha256":executable});
         write(
             &root.join(PROVENANCE),
@@ -906,7 +908,7 @@ mod tests {
         let runtimes = temp.join("runtimes");
         fs::create_dir(&runtimes).unwrap();
         fs::set_permissions(&runtimes, fs::Permissions::from_mode(0o700)).unwrap();
-        (root.join("paseo"), runtimes)
+        (root.join("psess"), runtimes)
     }
 
     /// Admission then staging, as the update operation performs them.
@@ -929,13 +931,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previous_standalone_marker_does_not_authorize_a_different_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("previous");
+        local_runtime(&root, "2.0.0", &elf(b"previous"));
+        fs::rename(root.join("psess"), root.join("paseo")).unwrap();
+        let error = inspect_runtime(&root).await.unwrap_err();
+        assert!(error.to_string().contains("missing the psess executable"));
+    }
+
+    #[tokio::test]
     async fn dual_use_component_descriptor_does_not_change_standalone_ownership() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("component");
         local_runtime(&root, "2.0.0", &elf(b"shared daemon component"));
         write(
             &root.join("desktop-runtime.json"),
-            br#"{"executable":"paseo","cliShimPath":"paseo","workingDirectory":"."}"#,
+            br#"{"executable":"psess","cliShimPath":"psess","workingDirectory":"."}"#,
             0o644,
         );
         let identity = inspect_runtime(&root).await.unwrap();
@@ -962,10 +974,10 @@ mod tests {
         assert_ne!(identity.executable_sha256, installed.executable_sha256);
         assert_ne!(identity.tree_digest, installed.tree_digest);
         // Source edits after staging never reach the frozen candidate.
-        fs::write(source.join("skills/paseo/SKILL.md"), b"later edit").unwrap();
+        fs::write(source.join("skills/psess/SKILL.md"), b"later edit").unwrap();
         verify_runtime(&identity).await.unwrap();
         assert_eq!(
-            fs::read(destination.join("skills/paseo/SKILL.md")).unwrap(),
+            fs::read(destination.join("skills/psess/SKILL.md")).unwrap(),
             b"skill"
         );
         let leftovers = fs::read_dir(&runtimes)
@@ -975,11 +987,11 @@ mod tests {
                     .unwrap()
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".paseo-stage-")
+                    .starts_with(".psess-stage-")
             })
             .count();
         assert_eq!(leftovers, 0);
-        fs::write(destination.join("skills/paseo/SKILL.md"), b"tampered").unwrap();
+        fs::write(destination.join("skills/psess/SKILL.md"), b"tampered").unwrap();
         assert!(verify_runtime(&identity).await.is_err());
     }
 
@@ -1007,7 +1019,7 @@ mod tests {
         local_runtime(&private, "0.13.1", &elf(b"private"));
         for entry in walkdir::WalkDir::new(&private) {
             let entry = entry.unwrap();
-            let executable = entry.file_type().is_dir() || entry.path().ends_with("paseo");
+            let executable = entry.file_type().is_dir() || entry.path().ends_with("psess");
             let mode = if executable { 0o700 } else { 0o600 };
             fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode)).unwrap();
         }
@@ -1022,7 +1034,7 @@ mod tests {
         let changed = temp.path().join("changed");
         local_runtime(&changed, "0.13.1", &elf(b"changed"));
         let pin = input_digest(&changed).await.unwrap();
-        fs::write(changed.join("skills/paseo/SKILL.md"), b"edited").unwrap();
+        fs::write(changed.join("skills/psess/SKILL.md"), b"edited").unwrap();
         let destination = runtimes.join("changed");
         let error = prepare_local_pinned(&changed, &destination, &executable, &pin)
             .await
@@ -1073,7 +1085,7 @@ mod tests {
             },
             InvalidRuntimeCase {
                 name: "executable changed after packaging",
-                edit: |root| write(&root.join("paseo"), &elf(b"swapped"), 0o755),
+                edit: |root| write(&root.join("psess"), &elf(b"swapped"), 0o755),
             },
             InvalidRuntimeCase {
                 name: "claims official release",
@@ -1101,7 +1113,7 @@ mod tests {
             );
             assert!(!destination.exists(), "{name}");
         }
-        let bare = temp.path().join("paseo-bare");
+        let bare = temp.path().join("psess-bare");
         write(&bare, &elf(b"bare"), 0o755);
         let error = prepare_local(&bare, &runtimes.join("bare"), &executable)
             .await

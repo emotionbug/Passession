@@ -1,7 +1,7 @@
 use super::{Context, flag, multiple, option, output::Output, positional, string, strings};
 use anyhow::{Result, anyhow};
 use clap::{ArgMatches, Command};
-use paseo_client::{ClientError, DaemonClient};
+use psess_client::{ClientError, DaemonClient};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 mod launch;
@@ -75,7 +75,7 @@ pub(super) async fn fetch(client: &DaemonClient, context: &Context, id: &str) ->
         .cloned()
         .ok_or_else(|| {
             ClientError::new("AGENT_NOT_FOUND", format!("No agent found matching: {id}"))
-                .details("Use `paseo ls` to list available agents")
+                .details("Use `psess ls` to list available agents")
                 .into()
         })
 }
@@ -289,7 +289,7 @@ fn common_commands() -> Vec<Command> {
             .about("List individually stoppable tasks in a live agent session")
             .arg(positional("id", true)),
         Command::new("stop-task")
-            .about("Stop one live task using its token from `paseo tasks`")
+            .about("Stop one live task using its token from `psess tasks`")
             .arg(positional("id", true))
             .arg(positional("task-token", true)),
         Command::new("stop")
@@ -510,11 +510,11 @@ async fn execute_connected(
                 "timeout" => {
                     if timeout.is_zero() {
                         format!(
-                            "Agent wait timed out. Run `paseo wait {id}` again to keep waiting."
+                            "Agent wait timed out. Run `psess wait {id}` again to keep waiting."
                         )
                     } else {
                         format!(
-                            "Agent did not finish within {} second{}. Run `paseo wait {id}` again to keep waiting.",
+                            "Agent did not finish within {} second{}. Run `psess wait {id}` again to keep waiting.",
                             timeout.as_secs(),
                             if timeout.as_secs() == 1 { "" } else { "s" }
                         )
@@ -716,14 +716,14 @@ async fn send(m: &ArgMatches, context: &Context, client: &DaemonClient) -> Resul
         value.into()
     };
     let id = required(m, "id")?;
-    let source = std::env::var("PASEO_AGENT_ID")
+    let source = std::env::var("PSESS_AGENT_ID")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut request = json!({"type":"send_agent_message_request","agentId":id,"text":prompt,"messageId":uuid::Uuid::new_v4().to_string(),"activeTurnBehavior":string(m,"behavior").unwrap_or(if source.is_some(){"steer"}else{"interrupt"})});
     if let Some(source) = source {
         client.require_feature(
             "agentMessageProvenance",
-            "Update the Paseo host to send messages with agent provenance.",
+            "Update the PSESS host to send messages with agent provenance.",
         )?;
         request["sourceAgentId"] = json!(source.trim());
     }
@@ -846,7 +846,7 @@ async fn stop_delete(
                     client,
                     context,
                     json!({"type":"cancel_agent_request","agentId":id,
-                        "expectedTurnId":paseo_protocol::helpers::stop_turn_id(&agent)}),
+                        "expectedTurnId":psess_protocol::helpers::stop_turn_id(&agent)}),
                     "cancel_agent_response",
                 )
                 .await;

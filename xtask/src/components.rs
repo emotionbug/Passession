@@ -3,7 +3,7 @@ mod build;
 pub(crate) mod plan;
 
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::components::{ComponentIdentity, validate_identity};
+use psess_protocol::components::{ComponentIdentity, validate_identity};
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let (command, args) = args
@@ -19,9 +19,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 
 /// All three stamps are either absent (developer build) or one validated identity.
 pub(crate) fn compiler_stamps() -> Result<Option<ComponentIdentity>> {
-    let version = std::env::var("PASEO_COMPONENT_VERSION").ok();
-    let source = std::env::var("PASEO_COMPONENT_SOURCE_SHA").ok();
-    let input = std::env::var("PASEO_COMPONENT_INPUT_HASH").ok();
+    let version = std::env::var("PSESS_COMPONENT_VERSION").ok();
+    let source = std::env::var("PSESS_COMPONENT_SOURCE_SHA").ok();
+    let input = std::env::var("PSESS_COMPONENT_INPUT_HASH").ok();
     if version.is_none() && source.is_none() && input.is_none() {
         return Ok(None);
     }
@@ -29,13 +29,13 @@ pub(crate) fn compiler_stamps() -> Result<Option<ComponentIdentity>> {
         version: version.context("Missing component version")?,
         source_sha: source.context("Missing component source SHA")?,
         input_hash: input.context("Missing component input hash")?,
-        abi_version: std::env::var("PASEO_COMPONENT_ABI")
+        abi_version: std::env::var("PSESS_COMPONENT_ABI")
             .context("Missing component ABI")?
             .parse()?,
     };
     validate_identity(&identity)?;
     ensure!(
-        identity.source_sha == std::env::var("PASEO_BUILD_SOURCE_SHA")?,
+        identity.source_sha == std::env::var("PSESS_BUILD_SOURCE_SHA")?,
         "Compiler source stamps disagree"
     );
     Ok(Some(identity))

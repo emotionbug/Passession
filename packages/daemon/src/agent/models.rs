@@ -9,7 +9,7 @@ use crate::{providers::api::UnloadReadiness, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
 use history::History;
 pub(super) use history::capture;
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

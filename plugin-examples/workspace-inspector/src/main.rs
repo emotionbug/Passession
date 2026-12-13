@@ -1,4 +1,4 @@
 #[tokio::main]
-async fn main() -> paseo_plugin::Result<()> {
-    paseo_workspace_inspector::plugin()?.run().await
+async fn main() -> psess_plugin::Result<()> {
+    psess_workspace_inspector::plugin()?.run().await
 }

@@ -5,7 +5,8 @@
 //! and node use; this module also serializes native store calls within the process.
 
 use anyhow::{Context, Result, ensure};
-use paseo_tailnet::KeyStore;
+use psess_client::migration::TAILNET_IMPORT_MARKER;
+use psess_tailnet::KeyStore;
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
@@ -32,14 +33,38 @@ impl KeyStore for NativeKeyStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Secure key store lock is poisoned"))?;
         let identity = namespace_identity(namespace)?;
-        // Keep this filename in sync with paseo-tailnet's authenticated state
+        // Keep this filename in sync with psess-tailnet's authenticated state
         // store. Missing keys must never silently replace an existing identity.
         let has_state = match std::fs::symlink_metadata(namespace.join("tailscaled.enc")) {
-            Ok(_) => true,
+            Ok(file) => {
+                ensure!(file.is_file(), "Invalid encrypted tailnet state file");
+                true
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error).context("Cannot inspect encrypted tailnet state"),
         };
-        backend::load_or_create(&identity, has_state)
+        let marker = namespace.join(TAILNET_IMPORT_MARKER);
+        match std::fs::symlink_metadata(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return backend::load_or_create(&identity, has_state);
+            }
+            Err(error) => return Err(error).context("Cannot inspect pending tailnet key import"),
+            Ok(file) => ensure!(
+                has_state && file.is_file() && file.len() == 0,
+                "Invalid pending tailnet key import"
+            ),
+        }
+
+        // The marker arrives atomically with the ciphertext. An unavailable
+        // credential must leave it in place for retry, never mint a new key.
+        let source = path_identity(&crate::paths::legacy_tailnet_dir(namespace)?);
+        ensure!(
+            identity != source,
+            "Tailnet key namespaces must be separate"
+        );
+        let key = Zeroizing::new(backend::import_key(&source, &identity)?);
+        std::fs::remove_file(marker).context("Cannot finalize tailnet key import")?;
+        Ok(*key)
     }
 
     fn delete(&self, namespace: &Path) -> Result<()> {
@@ -62,13 +87,17 @@ fn namespace_identity(namespace: &Path) -> Result<String> {
         canonical.is_dir(),
         "Tailnet key namespace is not a directory"
     );
+    Ok(path_identity(&canonical))
+}
+
+fn path_identity(canonical: &Path) -> String {
     // Do not put private filesystem paths into OS credential metadata. Use the
     // native path bytes, not lossy UTF-8, so distinct paths cannot share a key.
     let mut digest = Sha256::new();
     digest.update(SERVICE.as_bytes());
     digest.update([0]);
     digest.update(canonical.as_os_str().as_encoded_bytes());
-    Ok(hex::encode(digest.finalize()))
+    hex::encode(digest.finalize())
 }
 
 fn decode_key(bytes: Vec<u8>) -> Result<[u8; 32]> {
@@ -146,19 +175,41 @@ mod backend {
                 getrandom::fill(&mut key[..]).map_err(|_| {
                     anyhow::anyhow!("OS randomness is unavailable for the tailnet encryption key")
                 })?;
-                entry.set_secret(&key[..]).map_err(storage_error)?;
-                // Verify durability before allowing the runtime to write state.
-                let saved = Zeroizing::new(entry.get_secret().map_err(storage_error)?);
-                ensure!(
-                    saved.as_slice() == &key[..],
-                    "The OS key store did not retain the tailnet encryption key"
-                );
+                save_key(entry, &key)?;
                 Ok(*key)
             }
             // Only NoEntry permits creation. Denied, locked, unavailable,
             // ambiguous and malformed credentials are never overwritten.
             Err(error) => Err(storage_error(error)),
         }
+    }
+
+    fn save_key(entry: &Entry, key: &[u8; 32]) -> Result<()> {
+        entry.set_secret(key).map_err(storage_error)?;
+        let saved = Zeroizing::new(entry.get_secret().map_err(storage_error)?);
+        ensure!(
+            saved.as_slice() == key,
+            "The OS key store did not retain the tailnet encryption key"
+        );
+        Ok(())
+    }
+
+    pub(super) fn import_key(source: &str, destination: &str) -> Result<[u8; 32]> {
+        copy_credential(&credential(source)?, &credential(destination)?)
+    }
+
+    fn copy_credential(source: &Entry, destination: &Entry) -> Result<[u8; 32]> {
+        let key = Zeroizing::new(load_credential(source, true)?);
+        match destination.get_secret() {
+            Err(Error::NoEntry) => save_key(destination, &key)?,
+            // A previous launch may have committed the key but not removed the marker.
+            Ok(saved) => ensure!(
+                Zeroizing::new(saved).as_slice() == &key[..],
+                "A different tailnet credential already exists; it was not replaced"
+            ),
+            Err(error) => return Err(storage_error(error)),
+        }
+        Ok(*key)
     }
 
     pub(super) fn delete(identity: &str) -> Result<()> {
@@ -194,9 +245,7 @@ mod backend {
             Error::Ambiguous(_) => {
                 "Multiple OS credentials match this tailnet state; resolve duplicate credentials before retrying"
             }
-            Error::BadEncoding(_) => {
-                "The OS tailnet credential is malformed; it was not replaced"
-            }
+            Error::BadEncoding(_) => "The OS tailnet credential is malformed; it was not replaced",
             _ => {
                 "OS secure storage is unavailable or access failed; unlock the Keychain/Credential Manager/Secret Service and retry (Linux requires a running Secret Service and session bus)"
             }
@@ -231,6 +280,33 @@ mod backend {
             delete_credential(&entry).unwrap();
             delete_credential(&entry).unwrap();
             assert!(matches!(entry.get_secret(), Err(Error::NoEntry)));
+        }
+
+        #[test]
+        fn importing_twice_and_logging_out_never_changes_the_source_key() {
+            let source = mock_entry();
+            let destination = mock_entry();
+            source.set_secret(&[1; 32]).unwrap();
+            for _ in 0..2 {
+                assert!(copy_credential(&source, &destination).unwrap() == [1; 32]);
+            }
+            assert!(load_credential(&destination, true).unwrap() == [1; 32]);
+            delete_credential(&destination).unwrap();
+            assert!(load_credential(&source, true).unwrap() == [1; 32]);
+        }
+
+        #[test]
+        fn import_never_mints_a_missing_source_or_replaces_a_conflicting_key() {
+            let source = mock_entry();
+            let destination = mock_entry();
+            assert!(copy_credential(&source, &destination).is_err());
+            assert!(matches!(source.get_secret(), Err(Error::NoEntry)));
+            assert!(matches!(destination.get_secret(), Err(Error::NoEntry)));
+            source.set_secret(&[1; 32]).unwrap();
+            destination.set_secret(&[2; 32]).unwrap();
+            assert!(copy_credential(&source, &destination).is_err());
+            assert!(destination.get_secret().unwrap() == [2; 32]);
+            assert!(source.get_secret().unwrap() == [1; 32]);
         }
 
         #[test]
@@ -305,6 +381,9 @@ mod backend;
 mod backend {
     use super::*;
     pub(super) fn load_or_create(_: &str, _: bool) -> Result<[u8; 32]> {
+        anyhow::bail!("This platform has no supported secure tailnet key store")
+    }
+    pub(super) fn import_key(_: &str, _: &str) -> Result<[u8; 32]> {
         anyhow::bail!("This platform has no supported secure tailnet key store")
     }
     pub(super) fn delete(_: &str) -> Result<()> {

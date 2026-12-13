@@ -2,13 +2,13 @@
 
 [English](workspaces.md) · [环境配置](quickstart.zh-CN.md)
 
-在 daemon 主机上已有的本地目录中启动会话。Paseo 不创建或管理 Git worktree，也不自动运行初始化/清理钩子。已有目录、外部管理的 worktree、会话历史及归属记录均保留原位。
+在 daemon 主机上已有的本地目录中启动会话。PSESS 不创建或管理 Git worktree，也不自动运行初始化/清理钩子。已有目录、外部管理的 worktree、会话历史及归属记录均保留原位。
 
 ## 启动会话
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 
 async fn create_work(client: &DaemonClient, cwd: &str, model: &str) -> Result<Value> {
@@ -36,7 +36,7 @@ Rust SDK 和协议为兼容集成保留工作区方法与类型。`open_project(
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn run_log(client: &DaemonClient, agent_id: &str) -> Result<()> {

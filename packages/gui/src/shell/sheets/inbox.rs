@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
+use psess_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 
 use super::{Sheet, SheetFlow, SheetOps, action_label, desk, hint, separator};
@@ -14,13 +14,13 @@ use crate::common::widgets::{
 };
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::features::timeline::{permission, store};
-use crate::shell::{PaseoShell, ShellRegion, commands, hosts, overlays, sidebar, ui::Ui};
+use crate::shell::{PsessShell, ShellRegion, commands, hosts, overlays, sidebar, ui::Ui};
 
 pub(super) mod briefing;
 pub(super) mod overview;
 pub(crate) use briefing::checkpoint_on_leave;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx) {
     shell.data.overlays.open_sheet(Box::new(Inbox::default()));
     shell.invalidate_region(cx, ShellRegion::Overlays);
 }
@@ -206,7 +206,7 @@ impl Sheet for Inbox {
     fn max_width(&self) -> f64 {
         700.0
     }
-    fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &CoreState) {
         self.update(state);
     }
 
@@ -513,7 +513,7 @@ pub(super) fn tail(ops: &mut SheetOps, target: &PanelTarget, limit: usize, tag: 
 }
 
 pub(crate) fn tools(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     server: &str,
@@ -587,7 +587,7 @@ impl Sheet for SessionTools {
     fn title(&self) -> String {
         tr("work.tools")
     }
-    fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &CoreState) {
         let Some(host) = live_host(state, &self.target.server_id) else {
             self.context = None;
             self.revision = None;
@@ -893,7 +893,7 @@ fn provider_children(t: &PanelTarget, payload: &Value) -> Vec<PanelTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_gui_core::DirectorySnapshot;
+    use psess_gui_core::DirectorySnapshot;
 
     #[test]
     fn pending_beats_background_across_hosts_and_disconnected_rows_are_not_live() {

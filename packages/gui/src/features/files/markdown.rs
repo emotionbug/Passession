@@ -1,5 +1,5 @@
 //! Markdown preview of a file (Flutter `FilePanel._markdownPreview`: YAML front matter table
-//! over `PaseoMarkdown`, links through `_link`, images through `_markdownImage`). Native
+//! over `PsessMarkdown`, links through `_link`, images through `_markdownImage`). Native
 //! rendering on pulldown-cmark: headings, paragraphs with bold/italic/strike/code/link spans,
 //! lists with task markers, block quotes, fenced code, tables, rules, HTML as source text and
 //! images. Text is selectable and copyable; layout is cached per text/width/theme and only

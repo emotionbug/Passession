@@ -3,10 +3,10 @@
 use super::{Sheet, SheetFlow, SheetOps, apply_ops, desk, inbox, workflows::Body};
 use crate::{
     common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args},
-    shell::{PaseoShell, ui::Ui},
+    shell::{PsessShell, ui::Ui},
 };
 use makepad_widgets::{Cx, Cx2d, Scope};
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE: usize = 6;
@@ -152,7 +152,7 @@ struct Simulation {
     error: Option<String>,
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(project) =
         inbox::session_owner(&ui.state, &target).and_then(|(host, _)| desk::project(host, &target))
     else {

@@ -268,7 +268,7 @@ pub fn component_app(root: &Path) -> Result<()> {
     )
 }
 
-/// Libraries the desktop client opens with `dlopen` (paseo-gui-platform): native
+/// Libraries the desktop client opens with `dlopen` (psess-gui-platform): native
 /// window activation and idle time (`libX11`, `libXss`) and XSMP logout
 /// without a GNOME SessionManager (`libSM`, `libICE`), plus system-font discovery
 /// (`libfontconfig`). The Debian package declares the same set in `package.rs`. WebKitGTK
@@ -328,10 +328,10 @@ pub fn appimage(appdir: &Path) -> Result<()> {
         copy_tree(&source, &executables.join(name))?;
         chmod(&executables.join(name), 0o755)?;
     }
-    let notices = appdir.join("usr/share/doc/paseo-bundled-dependencies");
+    let notices = appdir.join("usr/share/doc/psess-bundled-dependencies");
     bundle(
         appdir,
-        &appdir.join("usr/lib/paseo-dependencies"),
+        &appdir.join("usr/lib/psess-dependencies"),
         &notices,
         &LINUX_DLOPENED,
     )?;

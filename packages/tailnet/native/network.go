@@ -8,7 +8,7 @@ import (
 	"net/netip"
 
 	"tailscale.com/net/netmon"
-	"tailscale.com/paseo-libtailscale/tsnet"
+	"tailscale.com/psess-libtailscale/tsnet"
 )
 
 // Android installs these hooks before any node starts. Other platforms retain

@@ -5,7 +5,7 @@ use crate::cli::{
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{ArgAction, ArgMatches, Command};
-use paseo_client::{ClientError, DaemonClient};
+use psess_client::{ClientError, DaemonClient};
 use serde_json::{Value, json};
 use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -159,7 +159,7 @@ async fn terminal(
         context,
     )
     .await?;
-    let id=resolve_terminal(selector,rows["terminals"].as_array().ok_or_else(||anyhow!("Invalid terminal list"))?).ok_or_else(||ClientError::new("TERMINAL_NOT_FOUND",format!("No terminal found matching: {selector}. Use `paseo terminal ls --all` to list available terminals.")))?;
+    let id=resolve_terminal(selector,rows["terminals"].as_array().ok_or_else(||anyhow!("Invalid terminal list"))?).ok_or_else(||ClientError::new("TERMINAL_NOT_FOUND",format!("No terminal found matching: {selector}. Use `psess terminal ls --all` to list available terminals.")))?;
     match action {
         "kill" => {
             let result = request(
@@ -398,7 +398,7 @@ async fn directory_owner(
     client: &DaemonClient,
     context: &Context,
 ) -> Result<(String, String)> {
-    let ambient = std::env::var("PASEO_AGENT_ID").ok();
+    let ambient = std::env::var("PSESS_AGENT_ID").ok();
     if let Some(id) = string(m, "agent").or_else(|| {
         string(m, "cwd")
             .is_none()

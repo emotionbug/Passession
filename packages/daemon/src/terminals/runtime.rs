@@ -89,11 +89,11 @@ impl Terminal {
         let id = uuid::Uuid::new_v4().to_string();
         options
             .env
-            .insert("PASEO_WORKSPACE_ID".into(), options.workspace_id.clone());
-        options.env.insert("PASEO_TERMINAL_ID".into(), id.clone());
+            .insert("PSESS_WORKSPACE_ID".into(), options.workspace_id.clone());
+        options.env.insert("PSESS_TERMINAL_ID".into(), id.clone());
         options
             .env
-            .insert("PASEO_ACTIVITY_TOKEN".into(), activity_token.clone());
+            .insert("PSESS_ACTIVITY_TOKEN".into(), activity_token.clone());
         options.env.insert("TERM".into(), "xterm-256color".into());
         options.env.insert("TERM_PROGRAM".into(), "kitty".into());
         let shell = options
@@ -104,7 +104,7 @@ impl Terminal {
         let assets = assets.map(Arc::new);
         // Like the daemon's other owned processes, the shell runs in its own scope.
         #[cfg(target_os = "linux")]
-        let scoped = paseo_client::process::scoped(&paseo_client::process::CommandSpec {
+        let scoped = psess_client::process::scoped(&psess_client::process::CommandSpec {
             program: shell.clone(),
             args: options.args.clone(),
             cwd: Some(options.cwd.clone()),
@@ -112,7 +112,7 @@ impl Terminal {
             clear_env: true,
         });
         #[cfg(not(target_os = "linux"))]
-        let scoped: Option<paseo_client::process::CommandSpec> = None;
+        let scoped: Option<psess_client::process::CommandSpec> = None;
         let (program, args, env) = match &scoped {
             Some(spec) => (&spec.program, &spec.args, &spec.env),
             None => (&shell, &options.args, &options.env),
@@ -168,7 +168,7 @@ impl Terminal {
         let weak = Arc::downgrade(&terminal);
         let (started_sender, started) = oneshot::channel();
         let runtime = tokio::runtime::Handle::current();
-        std::thread::Builder::new().name("paseo-pty-owner".into()).spawn(move || {
+        std::thread::Builder::new().name("psess-pty-owner".into()).spawn(move || {
             let _entered=runtime.enter();
             let result = Owner::spawn(command,rows,cols,receiver,assets);
             let mut owner = match result { Ok(owner)=>{ let _ = started_sender.send(Ok(())); owner }, Err(error)=>{let _=started_sender.send(Err(error)); return;} };

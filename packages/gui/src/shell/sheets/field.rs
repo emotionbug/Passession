@@ -12,10 +12,10 @@ use crate::common::{
     widgets::{STATUS_BUCKET_ORDER, agent_live_status_bucket},
 };
 use crate::features::composer;
-use crate::shell::{PaseoShell, activity, hosts, sidebar, ui::Ui};
+use crate::shell::{PsessShell, activity, hosts, sidebar, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
-use paseo_protocol::helpers::service_preview_url;
+use psess_gui_core::{CoreError, CoreState};
+use psess_protocol::helpers::service_preview_url;
 use serde_json::{Value, json};
 use std::{cmp::Reverse, collections::HashSet, sync::Arc};
 
@@ -56,7 +56,7 @@ fn supported(host: hosts::Host<'_>) -> bool {
 /// Mobile OS taps use the shell's existing deduplicated route queue. `None`
 /// keeps legacy navigation on older hosts; `Some(false)` waits for live rows.
 pub(crate) fn notification(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     server: &str,
@@ -190,7 +190,7 @@ impl Binding {
     }
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(session) = Binding::new(&ui.state, &target) else {
         ui.toast(unavailable(), true);
         return;
@@ -515,7 +515,7 @@ impl Sheet for Commands {
         self.pending.is_none() && self.page != Page::Home
     }
 
-    fn sync(&mut self, shell: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, shell: &PsessShell, state: &CoreState) {
         if self.ready && self.session.live(state).is_none() {
             self.ready = false;
             self.page = Page::Home;
@@ -902,7 +902,7 @@ mod tests {
         let mut state = CoreState::new(
             json!({"hosts":[{"serverId":"server","status":"connected","live":true,"directoryKey":1,"connectionGeneration":generation,"serverInfo":{"features":{"agentDesk":true,"agentStudio":true,"turnScopedStop":true}}}]}),
         );
-        let directory=Arc::new(paseo_gui_core::DirectorySnapshot {
+        let directory=Arc::new(psess_gui_core::DirectorySnapshot {
             workspaces: Arc::new(vec![Arc::new(json!({"id":"w","projectId":"p","workspaceDirectory":"/repo"})),Arc::new(json!({"id":"w2","projectId":"other"}))]),
             agents: vec![json!({"id":"a","workspaceId":"w","cwd":"/repo","createdAt":created,"provider":"omp","activeTurn":{"turnId":turn}}),json!({"id":"b","workspaceId":"w2"}),json!({"id":"c","workspaceId":"w","archivedAt":"old"}),json!({"id":"d","workspaceId":"w","internal":true})].into_iter().map(Arc::new).collect(),
             ..Default::default()

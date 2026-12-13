@@ -1,6 +1,6 @@
 # Compact native panels
 
-The Rust shell owns compact presentation in `packages/gui/src/shell/{layout,chrome,commands}.rs`. `common::is_compact_layout` uses a width below 600 logical pixels; `Layout::compact_destination` retains Sidebar, Agent or Explorer independently of transient geometry. Connections and persisted state belong to `paseo-gui-core`.
+The Rust shell owns compact presentation in `packages/gui/src/shell/{layout,chrome,commands}.rs`. `common::is_compact_layout` uses a width below 600 logical pixels; `Layout::compact_destination` retains Sidebar, Agent or Explorer independently of transient geometry. Connections and persisted state belong to `psess-gui-core`.
 
 The compact flow is sidebar → session → supporting file view. Back returns from the file explorer to the session, then to the sidebar. A detail tab (file, diff, subagent, log) replaces the header's sidebar button with a visible Back control that returns to the tab that opened it. Leaving the app does not stop remote sessions. Settings and focused modal workflows retain their own navigation behavior.
 

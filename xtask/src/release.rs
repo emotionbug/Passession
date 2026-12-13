@@ -313,7 +313,7 @@ impl Identity {
             sha: required("SOURCE_SHA")?,
             source_tag: required("SOURCE_TAG")?,
             version: required("RELEASE_VERSION")?,
-            channel: required("PASEO_RELEASE_CHANNEL")?,
+            channel: required("PSESS_RELEASE_CHANNEL")?,
             run_id: run.into(),
             target: id.into(),
         };
@@ -424,7 +424,7 @@ pub fn run(args: &[String]) -> Result<()> {
             p["finalize"] = finalize_matrix(&matrix);
             // One job builds the browser client bundle that every daemon component ships.
             p["web"] = json!(matrix.iter().any(|entry: &Value| {
-                let daemon = paseo_protocol::components::ComponentId::Daemon.as_str();
+                let daemon = psess_protocol::components::ComponentId::Daemon.as_str();
                 entry["components"]
                     .as_array()
                     .is_some_and(|ids| ids.iter().any(|id| id == daemon))

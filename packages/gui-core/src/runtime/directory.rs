@@ -138,7 +138,8 @@ impl IndexedRows {
             }
             Arc::make_mut(&mut self.rows)[slot] = Arc::new(row.clone());
         } else {
-            self.slots.insert(id.clone(), RowSlots::One(self.rows.len()));
+            self.slots
+                .insert(id.clone(), RowSlots::One(self.rows.len()));
             Arc::make_mut(&mut self.rows).push(Arc::new(row.clone()));
         }
         true
@@ -180,7 +181,8 @@ impl IndexedRows {
         let mut changed = false;
         for &slot in slots.as_slice() {
             if self.rows[slot]["scripts"] != *scripts {
-                Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[slot])["scripts"] = scripts.clone();
+                Arc::make_mut(&mut Arc::make_mut(&mut self.rows)[slot])["scripts"] =
+                    scripts.clone();
                 changed = true;
             }
         }
@@ -313,7 +315,9 @@ impl Directory {
     }
 
     pub fn has_rows(&self) -> bool {
-        !self.projects.rows.is_empty() || !self.workspaces.rows.is_empty() || !self.agents.is_empty()
+        !self.projects.rows.is_empty()
+            || !self.workspaces.rows.is_empty()
+            || !self.agents.is_empty()
     }
 
     fn changed(&mut self) {
@@ -1196,7 +1200,10 @@ mod tests {
                     for slot in 0..ROWS {
                         if slot < ROWS - CHANGES {
                             assert!(Arc::ptr_eq(&before.projects[slot], &after.projects[slot]));
-                            assert!(Arc::ptr_eq(&before.workspaces[slot], &after.workspaces[slot]));
+                            assert!(Arc::ptr_eq(
+                                &before.workspaces[slot],
+                                &after.workspaces[slot]
+                            ));
                         } else {
                             let id = format!("id-{slot}");
                             assert_eq!(
@@ -1276,7 +1283,10 @@ mod tests {
                 );
                 let replaced = snapshot();
                 assert_eq!(replaced.workspaces[0]["name"], "changed");
-                assert!(Arc::ptr_eq(&scripted.workspaces[2], &replaced.workspaces[2]));
+                assert!(Arc::ptr_eq(
+                    &scripted.workspaces[2],
+                    &replaced.workspaces[2]
+                ));
                 assert_eq!(replaced.projects[0]["name"], "changed");
                 assert_eq!(replaced.projects[2]["name"], "duplicate");
 
@@ -1469,7 +1479,10 @@ mod tests {
             "extra":{"otherRuntimeField":"keep","ompExtensionUi":{"statuses":{"x":"live only"}}}
         }},"project":{"p":1},"syncSeq":4});
         let row = agent_row(&update);
-        assert_eq!(row["runtimeInfo"]["extra"], json!({"otherRuntimeField":"keep"}));
+        assert_eq!(
+            row["runtimeInfo"]["extra"],
+            json!({"otherRuntimeField":"keep"})
+        );
         assert_eq!(row["syncSeq"], 4);
         assert!(update["agent"]["runtimeInfo"]["extra"]["ompExtensionUi"].is_object());
     }
@@ -1478,7 +1491,10 @@ mod tests {
     fn live_task_tokens_do_not_enter_the_directory_replica() {
         let entry = json!({"id":"a","liveProviderTasks":[{"token":"live"}]});
         assert_eq!(agent_row(&entry), json!({"id":"a"}));
-        assert_eq!(agent_row(&json!({"agent":entry})), json!({"id":"a","project":null}));
+        assert_eq!(
+            agent_row(&json!({"agent":entry})),
+            json!({"id":"a","project":null})
+        );
     }
 
     #[test]

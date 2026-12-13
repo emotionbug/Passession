@@ -49,7 +49,7 @@ impl Cx {
             .is_some_and(|window_id| self.keyboard_event_is_for_window(event, window_id))
     }
 
-    /// Paseo: a native drag has one target window and reports its position in that
+    /// PSESS: a native drag has one target window and reports its position in that
     /// window's coordinates. Desktop backends dispatch drag and drop events through
     /// `call_window_event_handler`; other windows must not
     /// hit-test them. A source-less drag event still reaches every window.
@@ -421,7 +421,7 @@ impl Cx {
 
         self.call_event_handler(&Event::Draw(draw_event));
         self.in_draw_event = false;
-        // Paseo: what the frame moved under a still pointer is hovered (`crate::pointer`).
+        // PSESS: what the frame moved under a still pointer is hovered (`crate::pointer`).
         self.rehover_after_draw(started);
     }
 

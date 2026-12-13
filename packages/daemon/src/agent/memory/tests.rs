@@ -136,7 +136,7 @@ fn suggestions_ignore_tools_and_entire_sensitive_messages() {
         {"item":{"type":"assistant_message","text":"Never disclose the password: private"}},
         {"item":{"type":"user_message","text":" \u{feff}/compact\nAlways include a summary"}},
         {"item":{"type":"user_message","text":"!echo 'Remember shell commands'"}},
-        {"item":{"type":"user_message","text":"<paseo-system>\nAlways include internal requests"}},
+        {"item":{"type":"user_message","text":"<psess-system>\nAlways include internal requests"}},
         {"item":{"type":"user_message","text":"Prefix\n<paseo-system>\nNever include private context"}},
         {"item":{"type":"user_message","text":"항상 한국어로 답해 주세요."}}
     ]});

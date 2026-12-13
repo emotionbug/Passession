@@ -2,7 +2,7 @@
 //! presented text (soft-wrapped rows joined into their logical line), opened with
 //! Ctrl/Cmd+click on desktop and a tap on touch screens.
 
-use paseo_terminal::Line;
+use psess_terminal::Line;
 use unicode_width::UnicodeWidthChar;
 
 use super::stream::Stream;
@@ -154,7 +154,7 @@ pub fn link_at(stream: &mut Stream, row: usize, col: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_terminal::{CellStyle, Run};
+    use psess_terminal::{CellStyle, Run};
 
     fn line(text: &str, wraps_next: bool) -> Line {
         Line {

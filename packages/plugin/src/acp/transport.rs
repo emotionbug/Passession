@@ -691,7 +691,7 @@ mod tests {
     #[test]
     #[ignore = "subprocess fixture invoked by termination tests"]
     fn termination_child_fixture() {
-        let Ok(mode) = std::env::var("PASEO_ACP_TERMINATION_FIXTURE") else {
+        let Ok(mode) = std::env::var("PSESS_ACP_TERMINATION_FIXTURE") else {
             return;
         };
         if mode == "ignore-term" {
@@ -714,7 +714,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("PASEO_ACP_TERMINATION_FIXTURE", mode)
+            .env("PSESS_ACP_TERMINATION_FIXTURE", mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

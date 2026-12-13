@@ -365,7 +365,8 @@ func scrubUpdateEnvironment(base []string, extra int) []string {
 		if runtime.GOOS == "windows" {
 			key = strings.ToUpper(key)
 		}
-		if strings.HasPrefix(key, "PASEO_UPDATE_") || key == "PASEO_COMPONENT_STORE" || key == "PASEO_COMPONENT_BASE_ROOT" ||
+		if strings.HasPrefix(key, "PASEO_UPDATE_") || strings.HasPrefix(key, "PSESS_UPDATE_") ||
+			key == "PASEO_COMPONENT_STORE" || key == "PASEO_COMPONENT_BASE_ROOT" || key == "PASEO_COMPONENT_REEXEC" ||
 			key == "APPDIR" || key == "APPIMAGE" || strings.HasPrefix(key, "APPIMAGE_") || strings.HasPrefix(key, "LD_") {
 			continue
 		}

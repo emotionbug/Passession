@@ -25,7 +25,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use context::SourceProvenance;
 use futures_util::{SinkExt, StreamExt};
-use paseo_protocol::crypto::KeyPair;
+use psess_protocol::crypto::KeyPair;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -838,7 +838,7 @@ impl TransportService {
                             match handled {
                                 Ok(true) => {},
                                 Ok(false) => { send_close(&outbound,1008,"Unowned binary frame").await; break; },
-                                Err(error) => { let code = if error.downcast_ref::<paseo_client::transport::HostError>().is_some_and(|e| matches!(e.code.as_str(),"permission_denied" | "host_unknown" | "invalid_message")) { 1008 } else { 1011 }; send_close(&outbound,code,&error.to_string()).await; break; }
+                                Err(error) => { let code = if error.downcast_ref::<psess_client::transport::HostError>().is_some_and(|e| matches!(e.code.as_str(),"permission_denied" | "host_unknown" | "invalid_message")) { 1008 } else { 1011 }; send_close(&outbound,code,&error.to_string()).await; break; }
                             }
                         }
                         OutboundFrame::Ping(bytes) => { context.queue(OutboundFrame::Pong(bytes)).await?; }
@@ -1307,14 +1307,14 @@ impl TransportService {
             .upgrade()
             .ok_or_else(|| anyhow!("Daemon is shutting down"))?;
         let providers = app.providers.catalogs.cached_availability();
-        let pid = match tokio::fs::read(app.home.join("paseo.pid")).await {
+        let pid = match tokio::fs::read(app.home.join("psess.pid")).await {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
             Err(_) => None,
         };
         let config = self.config_snapshot();
         let relay = relay_config(&config);
         Ok(
-            json!({"requestId":request_id(request),"serverId":self.identity()["serverId"],"version":crate::VERSION,"sourceSha":option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or(""),"componentIdentity":crate::component_identity(),"pid":std::process::id(),"nodePath":app.executable,"startedAt":pid.and_then(|p|p.get("startedAt").cloned()),"listen":self.listen_string(),"relay":relay,"providers":providers,"providersCached":true}),
+            json!({"requestId":request_id(request),"serverId":self.identity()["serverId"],"version":crate::VERSION,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),"componentIdentity":crate::component_identity(),"pid":std::process::id(),"nodePath":app.executable,"startedAt":pid.and_then(|p|p.get("startedAt").cloned()),"listen":self.listen_string(),"relay":relay,"providers":providers,"providersCached":true}),
         )
     }
     pub fn listen_string(&self) -> Option<String> {

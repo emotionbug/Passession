@@ -13,8 +13,8 @@ use crate::features::files::path::safe_local_name;
 use crate::features::files::transfer::remove_staging_later;
 use base64::Engine;
 use makepad_widgets::{Event, SignalToUI};
-use paseo_gui_core::{CoreHandle, RequestId};
-use paseo_gui_platform::{PlatformAction, PlatformError, PlatformRequestId, PlatformValue};
+use psess_gui_core::{CoreHandle, RequestId};
+use psess_gui_platform::{PlatformAction, PlatformError, PlatformRequestId, PlatformValue};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -297,7 +297,7 @@ impl Export {
                             &cwd,
                             &path,
                             IMAGE_MAX_BYTES,
-                            paseo_client::RequestOptions::default(),
+                            psess_client::RequestOptions::default(),
                         )
                         .await?;
                     if !queue(move || {
@@ -368,7 +368,7 @@ impl Export {
     }
 
     fn present(&mut self, mode: Mode, staged: Staged) {
-        let Some(platform) = paseo_gui_platform::platform() else {
+        let Some(platform) = psess_gui_platform::platform() else {
             self.pending = None;
             self.notice = Some(Notice::StageFailed);
             return;
@@ -464,7 +464,7 @@ type Job = Box<dyn FnOnce() + Send>;
 static WORKER: LazyLock<Option<SyncSender<Job>>> = LazyLock::new(|| {
     let (sender, receiver) = mpsc::sync_channel::<Job>(4);
     std::thread::Builder::new()
-        .name("paseo-lightbox-transfer".into())
+        .name("psess-lightbox-transfer".into())
         .spawn(move || {
             while let Ok(job) = receiver.recv() {
                 job();
@@ -483,7 +483,7 @@ fn queue(job: impl FnOnce() + Send + 'static) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 fn queue(job: impl FnOnce() + Send + 'static) -> bool {
-    crate::common::background::spawn("paseo-lightbox-transfer", job).is_ok()
+    crate::common::background::spawn("psess-lightbox-transfer", job).is_ok()
 }
 
 fn publish(sender: mpsc::Sender<Prepared>, prepared: Prepared) {
@@ -588,14 +588,14 @@ fn prepare(bytes: impl Into<ImageBytes>, name: Option<&str>, hint: Option<&str>)
     if bytes.len() > IMAGE_MAX_BYTES {
         return Err(Notice::ReadFailed);
     }
-    let mime = paseo_gui_platform::image::sniff_image_mime_with_hint(&bytes, hint)
+    let mime = psess_gui_platform::image::sniff_image_mime_with_hint(&bytes, hint)
         .ok_or(Notice::ReadFailed)?;
     let name = export_name(name, mime).ok_or(Notice::ReadFailed)?;
     #[cfg(target_arch = "wasm32")]
     return Ok(Staged { bytes, name, mime });
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let root = paseo_gui_platform::paths::app_paths().temp_dir.join("paseo-files/lightbox");
+        let root = psess_gui_platform::paths::app_paths().temp_dir.join("psess-files/lightbox");
         stage_original(&root, &bytes, name, mime).map_err(|_| Notice::StageFailed)
     }
 }
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn staging_preserves_encoded_bytes_and_normalizes_the_name() {
-        use paseo_gui_platform::image::{encode_rgba_png, sniff_image_mime_with_hint};
+        use psess_gui_platform::image::{encode_rgba_png, sniff_image_mime_with_hint};
         let original = encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&original);
         let uri = format!("data:image/png;base64,{encoded}");
@@ -727,7 +727,7 @@ mod tests {
         );
         assert_eq!(decode_inline("data:image/png,%89PNG%00").unwrap().0, b"\x89PNG\0");
         assert!(decode_inline("data:image/png,%X").is_err());
-        let root = std::env::temp_dir().join(format!("paseo-lightbox-test-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("psess-lightbox-test-{}", uuid::Uuid::new_v4()));
         let mut staged = stage_original(&root, &png, name, detected).unwrap();
         staged.retain = true;
         assert_eq!(std::fs::read(&staged.path).unwrap(), png);

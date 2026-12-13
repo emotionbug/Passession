@@ -1,4 +1,4 @@
-//! Paseo: pointer images toned to the app's light or dark theme.
+//! PSESS: pointer images toned to the app's light or dark theme.
 //!
 //! A system pointer set is drawn in one tone: Windows' stock arrow is white with a dark
 //! outline, Yaru's is dark with a light one. Over a background of the same tone the pointer

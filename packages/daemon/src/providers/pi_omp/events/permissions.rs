@@ -173,8 +173,8 @@ impl Permissions {
             None
         };
         let Some((form, request)) = form else {
-            // OMP waits for an answer to every dialog; one Paseo cannot show is cancelled.
-            tracing::warn!(family, "cancelling a form dialog Paseo cannot show");
+            // OMP waits for an answer to every dialog; one PSESS cannot show is cancelled.
+            tracing::warn!(family, "cancelling a form dialog PSESS cannot show");
             self.cancel_unshown(id);
             return None;
         };

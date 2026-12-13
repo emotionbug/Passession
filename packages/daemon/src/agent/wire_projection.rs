@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn omp_extension_ui_uses_an_optional_provider_extra() {
         use crate::providers::pi_omp::extension_ui::SNAPSHOT_KEY;
-        use paseo_protocol::wire::{Direction, validate_session};
+        use psess_protocol::wire::{Direction, validate_session};
 
         let mut live = json!({
             "id":"a","provider":"custom-omp","cwd":"/tmp","lifecycle":"idle",

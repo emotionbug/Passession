@@ -69,7 +69,7 @@ pub(super) struct PtyGate {
 unsafe impl Send for PtyGate {}
 impl PtyGate {
     fn new() -> Result<Self> {
-        let name = format!("Local\\PaseoPty-{}", uuid::Uuid::new_v4());
+        let name = format!("Local\\PsessPty-{}", uuid::Uuid::new_v4());
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
         if event.is_null() {
@@ -94,7 +94,7 @@ impl Drop for PtyGate {
 
 pub(super) fn prepare_gate(command: CommandBuilder) -> Result<(CommandBuilder, PtyGate)> {
     let executable = command
-        .get_env("PASEO_HOOK_CLI")
+        .get_env("PSESS_HOOK_CLI")
         .ok_or_else(|| anyhow!("Native PTY helper executable is missing"))?;
     let argv: Vec<String> = command
         .get_argv()
@@ -115,22 +115,22 @@ pub(super) fn prepare_gate(command: CommandBuilder) -> Result<(CommandBuilder, P
     which::which_in(program, command.get_env("PATH"), &cwd)?;
     let gate = PtyGate::new()?;
     let mut helper = CommandBuilder::new(executable);
-    helper.arg("__paseo_pty_child");
+    helper.arg("__psess_pty_child");
     helper.cwd(cwd);
     helper.env_clear();
     for (key, value) in command.iter_full_env_as_str() {
         helper.env(key, value);
     }
-    helper.env("PASEO_NATIVE_PTY_GATE", &gate.name);
-    helper.env("PASEO_NATIVE_PTY_COMMAND", serde_json::to_string(&argv)?);
+    helper.env("PSESS_NATIVE_PTY_GATE", &gate.name);
+    helper.env("PSESS_NATIVE_PTY_COMMAND", serde_json::to_string(&argv)?);
     Ok((helper, gate))
 }
 
 /// Earliest hidden CLI dispatch: this process owns no daemon configuration,
 /// credentials, sockets, or background services.
 pub fn run_child() -> Result<i32> {
-    let name = std::env::var("PASEO_NATIVE_PTY_GATE")?;
-    let argv: Vec<String> = serde_json::from_str(&std::env::var("PASEO_NATIVE_PTY_COMMAND")?)?;
+    let name = std::env::var("PSESS_NATIVE_PTY_GATE")?;
+    let argv: Vec<String> = serde_json::from_str(&std::env::var("PSESS_NATIVE_PTY_COMMAND")?)?;
     let program = argv
         .first()
         .ok_or_else(|| anyhow!("PTY command is empty"))?;
@@ -153,8 +153,8 @@ pub fn run_child() -> Result<i32> {
     }
     let status = std::process::Command::new(program)
         .args(&argv[1..])
-        .env_remove("PASEO_NATIVE_PTY_GATE")
-        .env_remove("PASEO_NATIVE_PTY_COMMAND")
+        .env_remove("PSESS_NATIVE_PTY_GATE")
+        .env_remove("PSESS_NATIVE_PTY_COMMAND")
         .status()?;
     status
         .code()
@@ -193,7 +193,7 @@ pub(super) fn observe_exit(
     let handle = unsafe { OwnedHandle::from_raw_handle(duplicate as RawHandle) };
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("paseo-conpty-exit".into())
+        .name("psess-conpty-exit".into())
         .spawn(move || {
             let result =
                 if unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, INFINITE) }

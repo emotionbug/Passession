@@ -52,13 +52,13 @@ fn invalid_origin() -> anyhow::Error {
 fn invalid_store() -> anyhow::Error {
     error(
         "HUB_CREDENTIALS_INVALID",
-        "Stored Hub login is invalid. Run paseo hub login <origin> to replace it.",
+        "Stored Hub login is invalid. Run psess hub login <origin> to replace it.",
     )
 }
 fn unavailable() -> anyhow::Error {
     error(
         "HUB_CREDENTIALS_UNAVAILABLE",
-        "Could not access the private Hub credential store under PASEO_HOME.",
+        "Could not access the private Hub credential store under PSESS_HOME.",
     )
 }
 async fn mode(path: &Path, mode: u32) -> Result<()> {
@@ -117,7 +117,7 @@ impl Store {
     pub fn resolve_origin(&self, input: Option<&str>) -> Result<String> {
         normalize(
             input
-                .or(std::env::var("PASEO_HUB_URL").ok().as_deref())
+                .or(std::env::var("PSESS_HUB_URL").ok().as_deref())
                 .or_else(|| self.active().map(|item| item.origin.as_str()))
                 .unwrap_or("https://hub.paseo.sh"),
         )
@@ -126,10 +126,10 @@ impl Store {
         if let Some(input) = input {
             return Ok(input.to_owned());
         }
-        if let Ok(key) = std::env::var("PASEO_HUB_API_KEY") {
+        if let Ok(key) = std::env::var("PSESS_HUB_API_KEY") {
             return Ok(key);
         }
-        self.credentials.iter().find(|item|item.origin==origin).map(|item|item.credential.clone()).ok_or_else(||error("HUB_API_KEY_REQUIRED",format!("No stored Hub login matches {origin}. Run paseo hub login {origin} or set PASEO_HUB_API_KEY.")))
+        self.credentials.iter().find(|item|item.origin==origin).map(|item|item.credential.clone()).ok_or_else(||error("HUB_API_KEY_REQUIRED",format!("No stored Hub login matches {origin}. Run psess hub login {origin} or set PSESS_HUB_API_KEY.")))
     }
     pub async fn save(&mut self, home: &Path, credential: Credential) -> Result<()> {
         let origin = normalize(&credential.origin)?;
@@ -183,7 +183,7 @@ impl Store {
     }
 }
 pub(super) fn home() -> Result<PathBuf> {
-    paseo_client::resolve_home(std::env::var("PASEO_HOME").ok().as_deref())
+    psess_client::resolve_home(std::env::var("PSESS_HOME").ok().as_deref())
 }
 #[cfg(test)]
 mod tests {

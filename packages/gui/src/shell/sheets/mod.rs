@@ -55,13 +55,13 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreHandle, RequestId};
+use psess_gui_core::{CoreError, CoreHandle, RequestId};
 use serde_json::Value;
 
 use crate::common::widgets::PTextFieldWidgetRefExt;
 use crate::common::{UiContext, UiEffect};
 use crate::shell::ui::Ui;
-use crate::shell::{Page, PaseoShell, Pending};
+use crate::shell::{Page, PsessShell, Pending};
 
 pub fn live_design(_cx: &mut Cx) {}
 
@@ -288,12 +288,12 @@ pub enum ShellOp {
 
 /// A deferred shell operation run with the shell, the frame context and the window's
 /// `UiContext` once the sheet call returns.
-pub type ShellAction = Box<dyn FnOnce(&mut PaseoShell, &mut Cx, &mut UiContext)>;
+pub type ShellAction = Box<dyn FnOnce(&mut PsessShell, &mut Cx, &mut UiContext)>;
 
 /// Side-effect collector handed to sheet calls (no borrow of the shell is held).
 pub struct SheetOps {
     pub core: CoreHandle,
-    pub state: Arc<paseo_gui_core::CoreState>,
+    pub state: Arc<psess_gui_core::CoreState>,
     pub compact: bool,
     /// The sheet this call runs for (target of answers from sheets it pushes).
     pub origin: Option<u64>,
@@ -340,7 +340,7 @@ impl SheetOps {
     }
 
     /// Runs `action` against the shell once this sheet call returns.
-    pub fn run(&mut self, action: impl FnOnce(&mut PaseoShell, &mut Cx, &mut UiContext) + 'static) {
+    pub fn run(&mut self, action: impl FnOnce(&mut PsessShell, &mut Cx, &mut UiContext) + 'static) {
         self.shell.push(ShellOp::Run(Box::new(action)));
     }
 
@@ -365,7 +365,7 @@ pub trait Sheet: std::any::Any {
     }
 
     /// Reads shell state (layout, titles) and the core state right before each draw.
-    fn sync(&mut self, _shell: &PaseoShell, _state: &paseo_gui_core::CoreState) {}
+    fn sync(&mut self, _shell: &PsessShell, _state: &psess_gui_core::CoreState) {}
 
     /// Centered card width on wide layouts (`maxWidth`, 520 default).
     fn max_width(&self) -> f64 {
@@ -454,7 +454,7 @@ pub trait Sheet: std::any::Any {
 
 /// Applies collected sheet operations; `sheet` is the issuing sheet (response routing).
 pub fn apply_ops(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     ops: SheetOps,
@@ -503,7 +503,7 @@ pub fn apply_ops(
 
 /// Routes a core response to the sheet that asked for it.
 pub fn route_response(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     sheet: u64,
@@ -524,7 +524,7 @@ pub fn route_response(
 }
 
 fn deliver(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     sheet: u64,

@@ -14,7 +14,7 @@ use super::model_picks::{MODEL_PICKS_KEY, ModelPicks, ModelRef, record_recent, t
 use super::ops::UploadFile;
 use super::service::{self, PanelNotice, SendJob, SendOrigin};
 use crate::common::{UiContext, UiEffect};
-use paseo_gui_core::{CoreError, CoreEvent};
+use psess_gui_core::{CoreError, CoreEvent};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -1328,7 +1328,7 @@ impl Controller {
     /// Flutter `_paste`: clipboard images become image pills; text pastes as text. `silent`
     /// is the Ctrl/Cmd+V path, where the platform already inserted any text natively.
     pub fn paste(&mut self, images_only: bool, silent: bool) {
-        if let Some(platform) = paseo_gui_platform::platform() {
+        if let Some(platform) = psess_gui_platform::platform() {
             let id = platform.read_clipboard(images_only && !silent);
             self.platform_requests.insert(
                 id,
@@ -1341,8 +1341,8 @@ impl Controller {
     }
 
     pub fn pick_files(&mut self, images: bool) {
-        if let Some(platform) = paseo_gui_platform::platform() {
-            let id = platform.pick_files(paseo_gui_platform::PickFilesOptions {
+        if let Some(platform) = psess_gui_platform::platform() {
+            let id = platform.pick_files(psess_gui_platform::PickFilesOptions {
                 multiple: true,
                 images_only: images,
                 title: None,
@@ -1358,7 +1358,7 @@ impl Controller {
             self.fail(t("composer.errors.attachmentUrl"));
             return;
         }
-        if let Some(platform) = paseo_gui_platform::platform() {
+        if let Some(platform) = psess_gui_platform::platform() {
             let id = platform.open_external(url);
             self.platform_requests.insert(id, PlatformTag::OpenUrl);
         }
@@ -2049,7 +2049,7 @@ impl Controller {
         let checked: Result<Value, String> = match result {
             Ok(payload) if matches!(tag, Tag::Upload) => Ok(payload),
             Ok(payload) if matches!(tag, Tag::CheckoutStatus | Tag::CheckoutForge) => Ok(payload),
-            Ok(payload) => match paseo_gui_core::response_error(&payload, request_type) {
+            Ok(payload) => match psess_gui_core::response_error(&payload, request_type) {
                 Some(error) => Err(error.message),
                 None => Ok(payload),
             },
@@ -2359,9 +2359,9 @@ impl Controller {
         &mut self,
         ui: &mut UiContext,
         request: u64,
-        result: Result<paseo_gui_platform::PlatformValue, paseo_gui_platform::PlatformError>,
+        result: Result<psess_gui_platform::PlatformValue, psess_gui_platform::PlatformError>,
     ) -> Outputs {
-        use paseo_gui_platform::PlatformValue;
+        use psess_gui_platform::PlatformValue;
         let mut out = Outputs {
             redraw: true,
             ..Default::default()
@@ -2445,10 +2445,10 @@ impl Controller {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use paseo_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_core::{CoreConfig, GuiCore};
 
     fn test_ui() -> (std::path::PathBuf, GuiCore, UiContext) {
-        let dir = std::env::temp_dir().join(format!("paseo-composer-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-composer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let core = GuiCore::start(
             CoreConfig {

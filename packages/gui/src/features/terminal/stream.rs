@@ -7,7 +7,7 @@
 //! opcode-4 JSON snapshots carry the authoritative PTY size, opcode-5 restores keep the
 //! last one, and output is written as it arrives (the owner coalesces publishing).
 
-use paseo_gui_core::{CoreEvent, CoreHandle};
+use psess_gui_core::{CoreEvent, CoreHandle};
 use serde_json::{Value, json};
 
 use super::screen::Screen;
@@ -399,7 +399,7 @@ impl Stream {
     }
 
     /// Reads presented rows `start..start+count` (scrollback first, then the screen).
-    pub fn read(&mut self, start: usize, count: usize) -> Vec<&paseo_terminal::Line> {
+    pub fn read(&mut self, start: usize, count: usize) -> Vec<&psess_terminal::Line> {
         self.screen.read(start, count)
     }
 
@@ -572,14 +572,14 @@ mod tests {
 
     #[test]
     fn batched_final_output_precedes_stream_exit() {
-        use paseo_gui_core::{CoreConfig, GuiCore};
+        use psess_gui_core::{CoreConfig, GuiCore};
         use std::sync::Arc;
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "paseo-terminal-order-{}-{unique}",
+            "psess-terminal-order-{}-{unique}",
             std::process::id()
         ));
         let core = GuiCore::start(

@@ -14,7 +14,7 @@ use crate::features::timeline::canvas::{floor_char_boundary, range_rects};
 use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
 use makepad_widgets::makepad_draw::text::shaper::TAB_STOP_IN_SPACES;
 use makepad_widgets::*;
-use paseo_highlight::{
+use psess_highlight::{
     ColorScheme, HighlightStyle, SyntaxThemeId, highlight_code, resolve_syntax_colors,
 };
 use serde_json::Value;
@@ -1607,7 +1607,7 @@ impl DiffDoc {
         body_height: f64,
         column_width: f64,
         clip: Rect,
-        syntax: &paseo_highlight::SyntaxColors,
+        syntax: &psess_highlight::SyntaxColors,
     ) {
         let colors = palette();
         let width = column_width * if input.split { 2.0 } else { 1.0 }
@@ -1927,7 +1927,7 @@ impl DiffDoc {
         cell: Rect,
         gutter: f64,
         clip: Rect,
-        syntax: &paseo_highlight::SyntaxColors,
+        syntax: &psess_highlight::SyntaxColors,
     ) {
         let colors = palette();
         let lh = line_height();

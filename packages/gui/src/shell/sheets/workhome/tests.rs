@@ -1,5 +1,5 @@
 use super::*;
-use paseo_gui_core::DirectorySnapshot;
+use psess_gui_core::DirectorySnapshot;
 use std::sync::Arc;
 
 fn state(generation: u64, created: &str, pending: usize) -> CoreState {

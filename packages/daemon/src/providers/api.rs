@@ -599,7 +599,7 @@ pub trait AgentProvider: Send + Sync {
     fn id(&self) -> &str;
     fn capabilities(&self) -> &Value;
     /// Whether the provider has paired native archive/restore operations.
-    /// Paseo's own archive metadata remains supported for every provider.
+    /// PSESS's own archive metadata remains supported for every provider.
     fn supports_native_archive(&self) -> bool {
         false
     }

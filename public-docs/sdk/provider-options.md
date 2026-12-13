@@ -8,7 +8,7 @@ Set defaults in `config.json` at `agents.providers.<id>.options`. Per-agent valu
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 
 async fn launch(client: &DaemonClient, provider: &str, model: &str,
@@ -94,7 +94,7 @@ Provider settings constrain an external CLI running as the daemon user. They are
 
 Actions are `ask`, `allow`, or `deny`. Target-aware tools (`read`, `edit`, `glob`, `grep`, `list`, `bash`, `task`, `external_directory`, `repo_clone`, `repo_overview`, `lsp`, `skill`) also accept pattern maps. Pattern order matters, including fallback entries. Tools without targets (`todowrite`, `question`, `webfetch`, `websearch`, `codesearch`, `doom_loop`) use a bare action. A bare `permission: "deny"` denies everything.
 
-An `ask` becomes a Paseo permission request. Handle it with an owned event observation and `respond_to_permission`; see [Events](events.md). A waiting run can report `permission`. Do not turn every request into an automatic allow merely to make a run unattended.
+An `ask` becomes a PSESS permission request. Handle it with an owned event observation and `respond_to_permission`; see [Events](events.md). A waiting run can report `permission`. Do not turn every request into an automatic allow merely to make a run unattended.
 
 ## Modes and options
 

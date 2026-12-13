@@ -379,10 +379,10 @@ func TestEncryptedIdentityRestartAndFailedLogout(t *testing.T) {
 // It never contacts a real account. Point daemon at an isolated local daemon;
 // the GUI connects ws://fixture.passession.test:6767 using the emitted control URL.
 func TestGuiFixture(t *testing.T) {
-	file := os.Getenv("PASEO_TAILNET_FIXTURE_FILE")
-	daemon := os.Getenv("PASEO_TAILNET_FIXTURE_DAEMON")
+	file := os.Getenv("PSESS_TAILNET_FIXTURE_FILE")
+	daemon := os.Getenv("PSESS_TAILNET_FIXTURE_DAEMON")
 	if file == "" || daemon == "" {
-		t.Skip("set PASEO_TAILNET_FIXTURE_FILE and PASEO_TAILNET_FIXTURE_DAEMON for GUI QA")
+		t.Skip("set PSESS_TAILNET_FIXTURE_FILE and PSESS_TAILNET_FIXTURE_DAEMON for GUI QA")
 	}
 	if !filepath.IsAbs(file) {
 		t.Fatal("fixture file must be absolute")

@@ -215,7 +215,7 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_protocol::wire::{Direction, validate_session};
+    use psess_protocol::wire::{Direction, validate_session};
 
     #[tokio::test]
     async fn moved_directory_cannot_reuse_a_session_or_redirect_a_nested_tool() {

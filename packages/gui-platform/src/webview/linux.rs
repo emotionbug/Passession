@@ -202,7 +202,7 @@ impl WebView {
         let top = top_level(window).ok_or("The window has no X11 window")?;
         let script = CString::new(bootstrap(
             &options,
-            "(message) => window.webkit.messageHandlers.paseo.postMessage(message)",
+            "(message) => window.webkit.messageHandlers.psess.postMessage(message)",
         ))
         .map_err(|_| "The form contains a NUL character")?;
         let page = CString::new(wrap_html(&options.html, &options.theme))
@@ -213,7 +213,7 @@ impl WebView {
             let content = (gtk.webkit_user_content_manager_new)();
             (gtk.webkit_user_content_manager_register_script_message_handler)(
                 content,
-                c"paseo".as_ptr(),
+                c"psess".as_ptr(),
             );
             let user_script = (gtk.webkit_user_script_new)(
                 script.as_ptr(),
@@ -254,7 +254,7 @@ impl WebView {
             };
             connect(
                 content,
-                c"script-message-received::paseo",
+                c"script-message-received::psess",
                 on_message as *const c_void,
             );
             connect(view, c"decide-policy", on_decide_policy as *const c_void);

@@ -1,3 +1,3 @@
-module sh.paseo/app-updater
+module sh.psess/app-updater
 
 go 1.27.5

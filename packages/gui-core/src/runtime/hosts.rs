@@ -1,4 +1,4 @@
-//! Saved hosts and their client lifecycle: Flutter `PaseoClient` connect/reconnect/liveness and
+//! Saved hosts and their client lifecycle: Flutter `PsessClient` connect/reconnect/liveness and
 //! `AppStore` add/update/remove, connected-host routes and local daemon discovery.
 use std::{
     cell::{Cell, RefCell},
@@ -38,7 +38,7 @@ impl Status {
     }
 }
 
-/// Flutter `PaseoClient` connection state for one host.
+/// Flutter `PsessClient` connection state for one host.
 struct Link {
     status: Status,
     conn: Option<Rc<Conn>>,
@@ -81,7 +81,7 @@ pub(crate) struct Host {
     pub server_info: RefCell<Value>,
 }
 
-/// Flutter `PaseoClient.reconnectDelay`: `min(1500ms * 2^attempt, 30s)`, no jitter.
+/// Flutter `PsessClient.reconnectDelay`: `min(1500ms * 2^attempt, 30s)`, no jitter.
 pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
     if attempt >= 15 {
         return Duration::from_millis(30_000);
@@ -591,7 +591,7 @@ async fn open_route(
 
 async fn admit(core: &Rc<Core>, host: &Rc<Host>, opened: Opened, generation: u64) {
     let config = host.config.borrow().clone();
-    if opened.security == Some(paseo_client::crypto::SecurityMode::Protected)
+    if opened.security == Some(psess_client::crypto::SecurityMode::Protected)
         && let Some(key) = relay_key(&config)
     {
         core.protected_keys.borrow_mut().insert(key.clone());
@@ -1528,11 +1528,17 @@ fn daemon_home(core: &Core) -> Option<std::path::PathBuf> {
         .daemon_home
         .clone()
         .or_else(|| {
-            std::env::var_os("PASEO_HOME")
+            std::env::var_os("PSESS_HOME")
                 .filter(|v| !v.is_empty())
                 .map(Into::into)
         })
-        .or_else(|| dirs::home_dir().map(|home| home.join(".paseo")))
+        .or_else(|| {
+            // An isolated UI must never discover an unrelated installed daemon.
+            if std::env::var_os("PSESS_GUI_STATE_DIR").is_some_and(|v| !v.is_empty()) {
+                return None;
+            }
+            dirs::home_dir().map(|home| home.join(".psess"))
+        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1573,7 +1579,7 @@ pub(crate) async fn discover_local_daemon(core: &Rc<Core>, explicit: bool) {
             .retain(|key| key != &route);
         save(core).await;
     }
-    let Ok(bytes) = tokio::fs::read(home.join("paseo.pid")).await else {
+    let Ok(bytes) = tokio::fs::read(home.join("psess.pid")).await else {
         return;
     };
     let lock: Value = match serde_json::from_slice(&bytes) {
@@ -1904,7 +1910,7 @@ pub(crate) async fn shutdown(core: &Rc<Core>) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) mod tests {
     use super::*;
-    use paseo_client::transport::HostFrame;
+    use psess_client::transport::HostFrame;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -1915,7 +1921,7 @@ pub(super) mod tests {
     }
 
     async fn test_transport(core: &Rc<Core>, host: &Rc<Host>) -> (Opened, Peer) {
-        use paseo_client::{DaemonClient, IncomingFrame};
+        use psess_client::{DaemonClient, IncomingFrame};
         let (outgoing, mut outbound) = mpsc::channel(16);
         let (inbound, incoming) = mpsc::channel(16);
         let info = json!({"type":"session","message":{"type":"status","payload":{
@@ -1978,7 +1984,7 @@ pub(super) mod tests {
         let frame = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
             .await
             .expect("request stalled");
-        let Some(paseo_client::transport::HostFrame::Text(text)) = frame else {
+        let Some(psess_client::transport::HostFrame::Text(text)) = frame else {
             panic!("expected a session request");
         };
         let mut wire: Value = serde_json::from_str(&text).unwrap();
@@ -2792,7 +2798,7 @@ pub(super) mod tests {
             .run_until(async {
                 let dir = tempfile::tempdir().unwrap();
                 let home = dir.path().join("daemon");
-                let pid_file = home.join("paseo.pid");
+                let pid_file = home.join("psess.pid");
                 let pid = json!({
                     "pid": std::process::id(),
                     "listen": "127.0.0.1:9",

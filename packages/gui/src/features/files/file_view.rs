@@ -188,11 +188,11 @@ pub struct FileView {
     location_applied: bool,
     observing: bool,
     /// Core-admitted web images, scoped to the selected host HTTP authority generation.
-    http_images: HashMap<String, Option<paseo_gui_core::RequestId>>,
+    http_images: HashMap<String, Option<psess_gui_core::RequestId>>,
     http_scope: String,
     http_host: String,
     http_generation: Option<u64>,
-    http_core: Option<paseo_gui_core::CoreHandle>,
+    http_core: Option<psess_gui_core::CoreHandle>,
     area: Area,
     /// What the last `sync` saw (session, revisions, visibility).
     sync_gate: Option<SyncGate>,
@@ -1290,7 +1290,7 @@ impl FileView {
         }
         let mut web_images_changed = false;
         for event in &ui.events {
-            let paseo_gui_core::CoreEvent::Response {
+            let psess_gui_core::CoreEvent::Response {
                 request_id, result, ..
             } = event
             else {

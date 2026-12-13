@@ -85,7 +85,7 @@ pub struct Button {
     pub expand: bool,
     pub danger_text: bool,
     pub act: Option<Handler>,
-    /// Flutter `PaseoButton(tooltip:)`, shown on hover after 500 ms.
+    /// Flutter `PsessButton(tooltip:)`, shown on hover after 500 ms.
     pub tip: Option<String>,
 }
 
@@ -1308,7 +1308,7 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
                     let hit = self.touch_rect(rect);
                     self.zone(&k, hit, act);
                 }
-                // Flutter `PaseoButton(tooltip:)`: a Material tooltip after the 500 ms theme wait.
+                // Flutter `PsessButton(tooltip:)`: a Material tooltip after the 500 ms theme wait.
                 if let Some(text) = tip {
                     self.set_last_tip(&k, text, true);
                 }
@@ -2107,7 +2107,7 @@ impl<'u, 'a, 'b> Ui<'u, 'a, 'b> {
         self.y += h;
     }
 
-    /// A full-width field with an optional label above (Flutter `PaseoFormField`).
+    /// A full-width field with an optional label above (Flutter `PsessFormField`).
     pub fn form_field(
         &mut self,
         label: Option<&str>,

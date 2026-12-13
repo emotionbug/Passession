@@ -327,7 +327,7 @@ fn curated_activity_preserves_messages_and_controls_external_input() {
     let items = vec![
         json!({"type":"assistant_message","text":"a"}),
         json!({"type":"assistant_message","text":"b"}),
-        json!({"type":"tool_call","callId":"external","name":"mcp__paseo__send_agent_prompt","status":"completed","detail":{"type":"unknown","input":{"prompt":"Hello peer","agentId":"peer"}}}),
+        json!({"type":"tool_call","callId":"external","name":"mcp__psess__send_agent_prompt","status":"completed","detail":{"type":"unknown","input":{"prompt":"Hello peer","agentId":"peer"}}}),
     ];
     let full = crate::activity::curate(&items, &json!({})).unwrap();
     assert_eq!(full[0]["text"], "ab");

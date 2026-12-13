@@ -146,8 +146,8 @@ fn object(value: &mut Value) -> &mut serde_json::Map<String, Value> {
     }
     value.as_object_mut().unwrap()
 }
-/// runtime-mcp-config.ts stripInternalPaseoMcpServer: the daemon-owned server lives in
-/// `config.mcpServers.paseo`; a map emptied by removing it is dropped.
+/// runtime-mcp-config.ts stripInternalPsessMcpServer: the daemon-owned server lives in
+/// `config.mcpServers.psess`; a map emptied by removing it is dropped.
 fn strip_config_internal_servers(config: &mut Value) {
     let Some(servers) = config
         .get_mut("mcpServers")
@@ -1624,11 +1624,11 @@ mod tests {
     #[test]
     fn internal_runtime_server_is_stripped_from_config_servers() {
         let internal = json!({"type":"http","url":"http://127.0.0.1:1/mcp/agents?callerAgentId=a","headers":{"Authorization":"Bearer t"}});
-        let mut only = json!({"provider":"codex","mcpServers":{"paseo":internal}});
+        let mut only = json!({"provider":"codex","mcpServers":{"psess":internal}});
         strip_config_internal_servers(&mut only);
         assert!(only.get("mcpServers").is_none());
         let mut mixed =
-            json!({"mcpServers":{"paseo":internal,"other":{"type":"stdio","command":"x"}}});
+            json!({"mcpServers":{"psess":internal,"other":{"type":"stdio","command":"x"}}});
         strip_config_internal_servers(&mut mixed);
         assert_eq!(
             mixed["mcpServers"],

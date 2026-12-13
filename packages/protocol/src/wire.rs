@@ -16,7 +16,7 @@ pub const SESSION_OUTBOUND_SCHEMA: &str = include_str!("../schema/session-outbou
 pub const WS_INBOUND_SCHEMA: &str = include_str!("../schema/ws-inbound.json");
 pub const WS_OUTBOUND_SCHEMA: &str = include_str!("../schema/ws-outbound.json");
 pub const TERMINAL_STATE_SCHEMA: &str = include_str!("../schema/terminal-state.json");
-pub const PASEO_CONFIG_SCHEMA: &str = include_str!("paseo.config.v1.json");
+pub const PSESS_CONFIG_SCHEMA: &str = include_str!("psess.config.v1.json");
 
 fn compile(schema: &Value) -> jsonschema::Validator {
     jsonschema::options()
@@ -65,7 +65,7 @@ fn session_catalog(direction: Direction) -> &'static [SchemaEntry] {
 static TERMINAL: LazyLock<jsonschema::Validator> =
     LazyLock::new(|| compile(&serde_json::from_str(TERMINAL_STATE_SCHEMA).unwrap()));
 static CONFIG: LazyLock<jsonschema::Validator> =
-    LazyLock::new(|| compile(&serde_json::from_str(PASEO_CONFIG_SCHEMA).unwrap()));
+    LazyLock::new(|| compile(&serde_json::from_str(PSESS_CONFIG_SCHEMA).unwrap()));
 
 fn validate_structure(catalog: &[SchemaEntry], value: &Value) -> Result<(), ProtocolError> {
     let kind = value

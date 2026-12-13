@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Paseo is an environment for running, monitoring and controlling your local AI coding agents from anywhere. A Rust daemon runs on your desktop or server next to your code; native Rust clients on Linux, macOS, Windows, Android and iOS connect to it directly or through the end-to-end encrypted relay. Your code stays on your machine.
+PSESS is an environment for running, monitoring and controlling your local AI coding agents from anywhere. A Rust daemon runs on your desktop or server next to your code; native Rust clients on Linux, macOS, Windows, Android and iOS connect to it directly or through the end-to-end encrypted relay. Your code stays on your machine.
 
 **Supported agents:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Antigravity, and Muse Code.
 
@@ -8,16 +8,16 @@ Paseo is an environment for running, monitoring and controlling your local AI co
 
 Rust owns the product: the daemon, the native client (Makepad widgets), SDKs, relay, native plugin runtime, and build/release tooling. The unused website is retired.
 
-- `packages/daemon` — Rust daemon and `paseo` CLI: agent lifecycle, WebSocket API, MCP server, providers, desktop host IPC
-- `packages/gui` — Native client (`paseo-gui`, executable `paseo-sessions`) for Linux, macOS, Windows, Android and iOS: Makepad shell and feature widgets
-- `packages/gui-core` — Client runtime (`paseo-gui-core`): host connections, directory synchronization, persisted client state
-- `packages/gui-platform` — OS integration (`paseo-gui-platform`): desktop host, updater, tray, notifications, pickers, mobile bridges and their Android/iOS sources
+- `packages/daemon` — Rust daemon and `psess` CLI: agent lifecycle, WebSocket API, MCP server, providers, desktop host IPC
+- `packages/gui` — Native client (`psess-gui`, executable `psess-sessions`) for Linux, macOS, Windows, Android and iOS: Makepad shell and feature widgets
+- `packages/gui-core` — Client runtime (`psess-gui-core`): host connections, directory synchronization, persisted client state
+- `packages/gui-platform` — OS integration (`psess-gui-platform`): desktop host, updater, tray, notifications, pickers, mobile bridges and their Android/iOS sources
 - `packaging/` — Installers, bundle templates, icons, Android Gradle project, vendored Makepad Android Java, notice supplements and font license records
-- `packages/protocol` — Shared Rust wire types, validation and relay cryptography (`paseo-protocol`)
-- `packages/client` — Rust client SDK (`paseo-client`)
-- `packages/plugin` — Native backend plugin SDK (`paseo-plugin`)
-- `packages/relay` — E2E encrypted relay for remote access (`paseo-relay`)
-- `packages/highlight` — Rust syntax highlighting library (`paseo-highlight`)
+- `packages/protocol` — Shared Rust wire types, validation and relay cryptography (`psess-protocol`)
+- `packages/client` — Rust client SDK (`psess-client`)
+- `packages/plugin` — Native backend plugin SDK (`psess-plugin`)
+- `packages/relay` — E2E encrypted relay for remote access (`psess-relay`)
+- `packages/highlight` — Rust syntax highlighting library (`psess-highlight`)
 - `xtask` — Cargo development, build, packaging and release commands
 - `plugins/` — First-party backend extensions (usage sources, providers); `plugin-examples/` — SDK examples
 
@@ -31,7 +31,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 
 | Doc                                                                  | What's in it                                                                                                      |
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| [docs/product.md](docs/product.md)                                   | What Paseo is, who it's for, where it's going                                                                     |
+| [docs/product.md](docs/product.md)                                   | What PSESS is, who it's for, where it's going                                                                     |
 | [docs/architecture.md](docs/architecture.md)                         | Rust daemon and native client design, package layering, WebSocket protocol, data flow                             |
 | [docs/agent-lifecycle.md](docs/agent-lifecycle.md)                   | Agent states, parent/child relationships, archive semantics, tabs vs archive, subagents track                     |
 | [docs/timeline-sync.md](docs/timeline-sync.md)                       | Live stream vs authoritative history, gap recovery, resume, projected pages vs live presentation                  |
@@ -56,7 +56,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/forge-providers.md](docs/forge-providers.md)                   | Adding a git forge: daemon boundary, shared wire facts and Rust client presentation                               |
 | [docs/custom-providers.md](docs/custom-providers.md)                 | Custom provider config: Z.AI, Alibaba/Qwen, ACP agents, profiles, custom binaries                                 |
 | [docs/plugins.md](docs/plugins.md)                                   | Backend extensions — Rust built-ins, native plugin executables, manifests and RPCs                               |
-| [docs/hub.md](docs/hub.md)                                           | Paseo Hub — opt-in connection, authority, session grants, revocation                                              |
+| [docs/hub.md](docs/hub.md)                                           | PSESS Hub — opt-in connection, authority, session grants, revocation                                              |
 | [docs/service-proxy.md](docs/service-proxy.md)                       | Service proxy: exposing workspace scripts at public URLs, DNS setup, reverse proxy config                         |
 | [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes |
 | [docs/development.md](docs/development.md)                           | Toolchains, dev commands, isolated state and endpoints, native builds, source ownership                           |
@@ -66,7 +66,7 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/connected-hosts.md](docs/connected-hosts.md)                   | Daemon-owned host registrations, routed SDK scopes, identity and authority boundaries                             |
 | [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                      |
 | [docs/terminal-activity.md](docs/terminal-activity.md)               | Interactive terminals and setup/service scripts as daemon-owned PTYs; terminal tabs and read-only logs            |
-| [docs/terminal-performance.md](docs/terminal-performance.md)         | Ghostty emulation via `paseo-terminal`, daemon screen threads, observation slots and visible-row rendering         |
+| [docs/terminal-performance.md](docs/terminal-performance.md)         | Ghostty emulation via `psess-terminal`, daemon screen threads, observation slots and visible-row rendering         |
 | [docs/agent-stream-performance.md](docs/agent-stream-performance.md) | Assistant text pipeline from the daemon through the Rust core to the virtualized Makepad timeline                 |
 | [docs/file-observation.md](docs/file-observation.md)                 | Daemon file and checkout observation, Linux constraints, teardown invariants                                      |
 | [docs/testing.md](docs/testing.md)                                   | Rust, GUI and SDK checks, required native smoke boundaries, Linux desktop regression                              |
@@ -113,10 +113,10 @@ cargo xtask dev app android --device <id>
 cargo xtask dev cli ls -a -g            # List agents in the dev home
 cargo xtask dev cli daemon status
 cargo check --locked --workspace --all-targets
-cargo clippy --locked -p paseo-gui-core -p paseo-gui-platform -p paseo-gui --all-targets
+cargo clippy --locked -p psess-gui-core -p psess-gui-platform -p psess-gui --all-targets
 ```
 
-Repo dev commands use checkout-local state. `PASEO_HOME` resolves to `.dev/paseo-home`, the dev daemon listens on `127.0.0.1:6768`, and `cargo xtask dev cli ...` targets that same dev home. The installed daemon and app keep using `~/.paseo` on port `6767`.
+Repo dev commands use checkout-local state. `PSESS_HOME` resolves to `.dev/psess-home`, the dev daemon listens on `127.0.0.1:6768`, and `cargo xtask dev cli ...` targets that same dev home. The installed daemon and app keep using `~/.psess` on port `6767`.
 
 When Mo requests an APK, use `cargo xtask build-gui android`: it defaults to arm64 and writes the APK to `artifacts/native/` (debug-signed without a release key) without starting a device. Use `--arch universal` for a universal APK; `--format aab` produces a universal Android App Bundle by default.
 
@@ -131,7 +131,7 @@ and updating `next`, integrating it after a release, and releasing a hotfix from
 
 ## Critical rules
 
-- **NEVER restart the main Paseo daemon on port 6767 without permission** — it manages all running agents. If you're an agent, restarting it kills your own process.
+- **NEVER restart the main PSESS daemon on port 6767 without permission** — it manages all running agents. If you're an agent, restarting it kills your own process.
 - **NEVER assume a timeout means the service needs restarting** — timeouts can be transient.
 - **NEVER add auth checks to tests** — agent providers handle their own auth.
 - **Before changing navigation, startup routing, remembered workspace restore, or active workspace selection, read [docs/expo-router.md](docs/expo-router.md).**
@@ -158,7 +158,7 @@ The native client targets Linux, macOS and Windows desktops and Android and iOS.
 | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | Switch layout between phone and tablet/desktop   | `common::is_compact_layout(cx)` in `packages/gui/src/common` (width below 600)                             |
 | Branch on the operating system                   | `cfg!(target_os = "…")` / `#[cfg(target_os = "…")]`                                                        |
-| Use a desktop or mobile platform service         | `paseo_gui_platform::PlatformHandle` (`packages/gui-platform`); see its `desktop` and mobile modules       |
+| Use a desktop or mobile platform service         | `psess_gui_platform::PlatformHandle` (`packages/gui-platform`); see its `desktop` and mobile modules       |
 | Show something on hover, always visible on touch | Hover on desktop targets; keep the control visible on Android and iOS (see [docs/hover.md](docs/hover.md)) |
 
 - **Keep the original's platform branches.** The original app's native (iOS/Android) behavior maps to Android and iOS; its web and Electron behavior maps to the desktop targets. A branch that differs from the original is a bug, not a simplification.
@@ -167,4 +167,4 @@ The native client targets Linux, macOS and Windows desktops and Android and iOS.
 
 ## Debugging
 
-Find the complete daemon logs and traces in `$PASEO_HOME/daemon.log`.
+Find the complete daemon logs and traces in `$PSESS_HOME/daemon.log`.

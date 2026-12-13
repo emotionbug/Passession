@@ -8,7 +8,7 @@ Provider 选项是由 Provider 解释的 JSON 对象（`serde_json::Value`）。
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 
 async fn launch(client: &DaemonClient, provider: &str, model: &str,
@@ -94,7 +94,7 @@ async fn launch(client: &DaemonClient, provider: &str, model: &str,
 
 动作是 `ask`、`allow`、`deny`。带目标的工具（`read`、`edit`、`glob`、`grep`、`list`、`bash`、`task`、`external_directory`、`repo_clone`、`repo_overview`、`lsp`、`skill`）也接受模式映射。模式顺序及回退条目很重要。不带目标的工具（`todowrite`、`question`、`webfetch`、`websearch`、`codesearch`、`doom_loop`）使用单一动作。单独设置 `permission: "deny"` 拒绝全部操作。
 
-`ask` 会变成 Paseo 权限请求。通过持有式事件观察和 `respond_to_permission` 处理，参见[事件](events.zh-CN.md)。等待结果可能为 `permission`。不要为了无人值守而自动允许所有请求。
+`ask` 会变成 PSESS 权限请求。通过持有式事件观察和 `respond_to_permission` 处理，参见[事件](events.zh-CN.md)。等待结果可能为 `permission`。不要为了无人值守而自动允许所有请求。
 
 ## 模式与选项
 

@@ -11,7 +11,7 @@ async fn native_provider_enforces_permission_and_serves_real_file_settings_and_h
     let (host, worker) = tokio::io::duplex(1024 * 1024);
     let (input, output) = tokio::io::split(worker);
     let worker = tokio::spawn(
-        paseo_workspace_inspector::plugin()
+        psess_workspace_inspector::plugin()
             .unwrap()
             .serve(input, output),
     );
@@ -105,7 +105,7 @@ async fn native_provider_enforces_permission_and_serves_real_file_settings_and_h
     let transformed = receive!(|m: &Value| m["requestId"] == "before");
     assert_eq!(
         transformed["output"]["env"],
-        json!({"KEEP":"yes","PASEO_INSPECT_MAX_BYTES":"120"})
+        json!({"KEEP":"yes","PSESS_INSPECT_MAX_BYTES":"120"})
     );
     send!(
         json!({"type":"invoke","requestId":"inspect","method":"file.inspect","input":{"cwd":directory.path(),"path":"notes.txt"}})
@@ -182,7 +182,7 @@ async fn native_provider_enforces_permission_and_serves_real_file_settings_and_h
 #[test]
 fn executable_validation_reports_registered_contract_and_rejects_incompatible_manifests() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_paseo-workspace-inspector"));
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_psess-workspace-inspector"));
     let filename = executable.file_name().unwrap().to_str().unwrap();
     let local = directory.path().join(filename);
     std::fs::copy(executable, &local).unwrap();

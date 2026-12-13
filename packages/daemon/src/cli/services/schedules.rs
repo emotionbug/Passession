@@ -5,7 +5,7 @@ use crate::cli::{
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{ArgMatches, Command};
-use paseo_client::{ClientError, DaemonClient, DaemonTarget};
+use psess_client::{ClientError, DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::time::Duration;
 const RPC: Duration = Duration::from_secs(30);
@@ -89,11 +89,11 @@ pub async fn execute(path: &[&str], m: &ArgMatches, context: &Context) -> Result
     let action = path[1];
     let caller = if heartbeat {
         Some(
-            std::env::var("PASEO_AGENT_ID")
+            std::env::var("PSESS_AGENT_ID")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("Heartbeat commands must run inside a Paseo agent"))?,
+                .ok_or_else(|| anyhow!("Heartbeat commands must run inside a PSESS agent"))?,
         )
     } else {
         None
@@ -284,11 +284,11 @@ fn create_input(m: &ArgMatches, context: &Context, heartbeat: Option<&str>) -> R
                 "--provider/--mode/--thinking can only be used with a new-agent target"
             );
             if target == "self" {
-                let agent = std::env::var("PASEO_AGENT_ID")
+                let agent = std::env::var("PSESS_AGENT_ID")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
-                        anyhow!("--target self requires running inside a Paseo agent")
+                        anyhow!("--target self requires running inside a PSESS agent")
                     })?;
                 json!({"type":"self","agentId":agent.trim()})
             } else {

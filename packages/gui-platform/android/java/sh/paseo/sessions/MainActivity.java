@@ -11,21 +11,21 @@ import dev.makepad.android.MakepadActivity;
 import dev.makepad.android.MakepadNative;
 
 /**
- * Launcher activity: the unmodified Makepad activity plus the Paseo platform
- * bridge (paseo-gui-platform `android` module). Rust calls the public
- * {@code paseo*} methods through JNI.
+ * Launcher activity: the unmodified Makepad activity plus the PSESS platform
+ * bridge (psess-gui-platform `android` module). Rust calls the public
+ * {@code psess*} methods through JNI.
  */
 public class MainActivity extends MakepadActivity {
-    private PaseoBridge bridge;
-    private final PaseoWebViews webViews = new PaseoWebViews(this);
+    private PsessBridge bridge;
+    private final PsessWebViews webViews = new PsessWebViews(this);
     private OnBackInvokedCallback backCallback;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        PaseoShareActivity.recoverCache(this);
+        PsessShareActivity.recoverCache(this);
         // Rust may call into the bridge from the Makepad startup that
         // super.onCreate triggers, so it exists first.
-        bridge = new PaseoBridge(this);
+        bridge = new PsessBridge(this);
         super.onCreate(savedInstanceState);
         bridge.attachViews();
         // A recreated activity (process killed behind the browser or another app) gets its
@@ -57,7 +57,7 @@ public class MainActivity extends MakepadActivity {
     @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        PaseoBridge.nativeEvent("appearanceChanged", "{}");
+        PsessBridge.nativeEvent("appearanceChanged", "{}");
     }
 
     @Override
@@ -74,7 +74,7 @@ public class MainActivity extends MakepadActivity {
         }
         // The live activity finishing ends the native app (MakepadActivity), so
         // its tailnet node closes and the foreground service must go with it.
-        if (isFinishing() && isLiveActivity()) PaseoTailnetService.close();
+        if (isFinishing() && isLiveActivity()) PsessTailnetService.close();
         webViews.close();
         bridge.onDestroy();
         super.onDestroy();
@@ -103,49 +103,50 @@ public class MainActivity extends MakepadActivity {
         bridge.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
-    public String paseoCall(String method, String args) {
+    public String psessCall(String method, String args) {
         return bridge.call(method, args);
     }
 
-    public void paseoCallAsync(long id, String method, String args) {
+    public void psessCallAsync(long id, String method, String args) {
         bridge.callAsync(id, method, args);
     }
 
     /** Blocking JNI entry point; the caller must be a native worker thread. */
-    public byte[] paseoTailnetKey(String identity, boolean delete, boolean hasState) throws Exception {
-        return PaseoTailnetKeys.access(getApplicationContext(), identity, delete, hasState);
+    public byte[] psessTailnetKey(String identity, boolean delete, boolean hasState,
+                                  String importFrom) throws Exception {
+        return PsessTailnetKeys.access(getApplicationContext(), identity, delete, hasState, importFrom);
     }
 
-    public void paseoAudioPlay(long request, byte[] pcm16, int channels, int sampleRate) {
+    public void psessAudioPlay(long request, byte[] pcm16, int channels, int sampleRate) {
         bridge.audio().play(request, pcm16, channels, sampleRate);
     }
 
-    public void paseoAudioCancel() {
+    public void psessAudioCancel() {
         bridge.audio().cancel();
     }
 
-    public boolean paseoWebViewSupported() {
+    public boolean psessWebViewSupported() {
         return webViews.supported();
     }
 
-    public void paseoWebViewCreate(long id, String html, String bootstrap, int background) {
+    public void psessWebViewCreate(long id, String html, String bootstrap, int background) {
         webViews.create(id, html, bootstrap, background);
     }
 
-    public void paseoWebViewPlace(long id, int x, int y, int width, int height,
+    public void psessWebViewPlace(long id, int x, int y, int width, int height,
                                   int left, int top, int clipWidth, int clipHeight, double dpi) {
         webViews.place(id, x, y, width, height, left, top, clipWidth, clipHeight, dpi);
     }
 
-    public void paseoWebViewEvaluate(long id, String script) {
+    public void psessWebViewEvaluate(long id, String script) {
         webViews.evaluate(id, script);
     }
 
-    public void paseoWebViewBlur(long id) {
+    public void psessWebViewBlur(long id) {
         webViews.blur(id);
     }
 
-    public void paseoWebViewDestroy(long id) {
+    public void psessWebViewDestroy(long id) {
         webViews.destroy(id);
     }
 }

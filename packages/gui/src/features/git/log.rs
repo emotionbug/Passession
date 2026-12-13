@@ -15,7 +15,7 @@ use super::model::parse_iso8601_ms;
 use super::store::GitStore;
 use super::wire;
 use crate::common::{PanelTarget, UiContext};
-use paseo_gui_core::{CoreEvent, RequestId};
+use psess_gui_core::{CoreEvent, RequestId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 

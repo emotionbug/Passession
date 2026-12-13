@@ -8,7 +8,7 @@ category: Orchestration
 
 # Orchestration
 
-Paseo lets your coding agents coordinate other agents, split work across providers and machines, and keep tasks moving automatically.
+PSESS lets your coding agents coordinate other agents, split work across providers and machines, and keep tasks moving automatically.
 
 You can also supervise tasks in the native app: [run parallel tasks in existing directories](/docs/parallel-development), inspect their diffs and read-only script logs, and test with your project's tools or an external browser/terminal before choosing what to merge.
 
@@ -22,17 +22,17 @@ You can also supervise tasks in the native app: [run parallel tasks in existing 
 ## Get started
 
 For local delegation, ask your agent to use its provider's native subagent tools. This does not
-require Paseo tool injection. If the provider does not support the requested workflow, you can
+require PSESS tool injection. If the provider does not support the requested workflow, you can
 start a separate local session in the app or CLI.
 
-### Built-in Paseo tools (MCP)
+### Built-in PSESS tools (MCP)
 
-Enable Paseo tools for work on connected daemons, managing configured scripts on the agent's host,
+Enable PSESS tools for work on connected daemons, managing configured scripts on the agent's host,
 and creating a heartbeat for the current conversation. Register a destination only for work on
 another daemon.
 
 1. [Register the destination daemon on the agent's daemon](/docs/cli#connected-hosts).
-2. Open **Settings → your host → Agents** on the agent's daemon and turn on **Enable Paseo tools**. Injection is off by default.
+2. Open **Settings → your host → Agents** on the agent's daemon and turn on **Enable PSESS tools**. Injection is off by default.
 3. Start a new agent or reload an existing one so it receives the tools.
 4. Ask:
 
@@ -47,13 +47,13 @@ See the [MCP reference](/docs/mcp) for tool configuration and the full catalog. 
 
 ### CLI
 
-Use the CLI from your own terminal to launch and manage full Paseo sessions independently of tool
-injection. With Paseo installed, a running host, and Codex configured:
+Use the CLI from your own terminal to launch and manage full PSESS sessions independently of tool
+injection. With PSESS installed, a running host, and Codex configured:
 
 ```bash
-paseo run --provider codex --no-wait \
+psess run --provider codex --no-wait \
   "Review this branch without changing files"
-paseo ls -a
+psess ls -a
 ```
 
 The first command starts a top-level session in the shell's current directory and returns immediately;

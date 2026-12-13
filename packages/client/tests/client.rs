@@ -1,11 +1,11 @@
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
-use paseo_client::{
+use psess_client::{
     ClientError, ConnectOptions, CursorPages, DaemonClient, DaemonTarget, ReconnectingClient,
     RequestOptions, SubscriptionEvent,
     crypto::{Frame, KeyPair, SecureChannel, SecurityMode},
 };
-use paseo_protocol::binary_frames::{
+use psess_protocol::binary_frames::{
     FileBeginMetadata, FileEncoding, FileTransferFrame, decode_file_transfer_frame,
     encode_file_transfer_frame,
 };

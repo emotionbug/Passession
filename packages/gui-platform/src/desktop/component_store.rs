@@ -1,7 +1,7 @@
 //! Per-install immutable desktop images. The helper alone mutates selection;
 //! readers never interpret a corrupt selection as permission to run the base.
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::components::{
+use psess_protocol::components::{
     self, ComponentId, ComponentIdentity, ComponentRef, PackageRef, TargetInventory,
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::{
     process::Command,
 };
 
-pub(super) const REPOSITORY: &str = match option_env!("PASEO_UPDATE_REPOSITORY") {
+pub(super) const REPOSITORY: &str = match option_env!("PSESS_UPDATE_REPOSITORY") {
     Some(v) => v,
     None => "emotionbug/Passession",
 };
@@ -98,7 +98,10 @@ pub(super) fn target() -> Result<String> {
     Ok(format!("{os}-{arch}"))
 }
 
-pub(super) fn validate_mac_tailnet_cohort(app: &ComponentRef, tailnet: &ComponentRef) -> Result<()> {
+pub(super) fn validate_mac_tailnet_cohort(
+    app: &ComponentRef,
+    tailnet: &ComponentRef,
+) -> Result<()> {
     ensure!(
         app.artifact == tailnet.artifact
             && app.executable == tailnet.executable
@@ -154,7 +157,7 @@ pub(super) fn private(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        use paseo_client::windows_security::{AllowedDirectoryUsers, verify_private_directory};
+        use psess_client::windows_security::{AllowedDirectoryUsers, verify_private_directory};
         verify_private_directory(path, AllowedDirectoryUsers::CurrentUserAndSystem)
             .context("Unsafe component store ACL")?;
     }
@@ -215,63 +218,106 @@ fn base_directory(executable: &Path) -> Result<PathBuf> {
             .to_owned())
     }
 }
+fn installation_key(base: &Path) -> Result<String> {
+    let raw = base.to_str().context("Installation path must be UTF-8")?;
+    let digest = if cfg!(windows) {
+        Sha256::digest(raw.to_lowercase().as_bytes())
+    } else {
+        Sha256::digest(raw.as_bytes())
+    };
+    Ok(hex::encode(digest))
+}
+
+// The installed launcher, helper leases and journals all bind this exact path.
+// An unrelated installation under the old profile does not own a new install.
+fn store_directory(
+    support: &Path,
+    legacy: Option<&Path>,
+    id: &str,
+    hint: Option<&Path>,
+) -> Result<PathBuf> {
+    let mut directory = support.join("desktop-components").join(id);
+    let mut exists = entry_exists(&directory)?;
+    if let Some(previous) = legacy {
+        let old = previous.join("desktop-components").join(id);
+        if entry_exists(&old)? {
+            ensure!(
+                !exists,
+                "Conflicting stores for this component installation"
+            );
+            directory = old;
+            exists = true;
+        }
+    }
+    if let Some(hint) = hint {
+        ensure!(
+            same_path(hint, &directory),
+            "Component store environment does not match original installation"
+        );
+    }
+    if exists {
+        private(directory.parent().context("Missing store parent")?)?;
+        private(&directory)?;
+        ensure!(directory.is_dir(), "Invalid component store directory");
+    }
+    Ok(directory)
+}
+
+fn previous_daemon(components: &Installed) -> bool {
+    components.get(&ComponentId::Daemon).is_some_and(|daemon| {
+        daemon.component.executable == if cfg!(windows) { "paseo.exe" } else { "paseo" }
+    })
+}
+
+pub(super) const DAEMON_IMAGE: &str = if cfg!(windows) { "psess.exe" } else { "psess" };
+const INSTALL_REQUIRED: &str = "This desktop update needs the new psess runtime. Install the complete Passession desktop package for this PC before using in-app updates.";
+
 impl Store {
     pub fn discover() -> Result<Option<Self>> {
         let executable = canonical_path(std::env::current_exe()?)?;
-        let base_root = match std::env::var_os("PASEO_COMPONENT_BASE_ROOT") {
+        let support = &crate::paths::app_paths().support_dir;
+        let legacy = crate::paths::legacy_support_dir();
+        let (base_root, mounted) = match std::env::var_os("PASEO_COMPONENT_BASE_ROOT") {
             Some(root) => {
                 let root = normalize_path(Path::new(&root));
                 canonical(&root)?;
-                root
+                (root, None)
             }
             None => match appimage_payload(&executable)? {
-                Some((image, _)) => image,
-                None => selected_object_base(&executable)?.unwrap_or(base_directory(&executable)?),
+                Some((image, payload)) => (image, Some(payload)),
+                None => {
+                    let base = selected_object_base(&executable, support, legacy.as_deref())?
+                        .unwrap_or(base_directory(&executable)?);
+                    (base, None)
+                }
             },
         };
-        let raw = base_root
-            .to_str()
-            .context("Installation path must be UTF-8")?;
-        let normalized = if cfg!(windows) {
-            raw.to_lowercase()
-        } else {
-            raw.to_owned()
-        };
-        let installation_id = hex::encode(Sha256::digest(normalized.as_bytes()));
-        let directory = crate::paths::app_paths()
-            .support_dir
-            .join("desktop-components")
-            .join(&installation_id);
-        if let Some(hint) = std::env::var_os("PASEO_COMPONENT_STORE") {
-            ensure!(
-                Path::new(&hint) == directory,
-                "Component store environment does not match original installation"
-            );
-        }
+        let installation_id = installation_key(&base_root)?;
+        let hint = std::env::var_os("PASEO_COMPONENT_STORE");
+        let directory = store_directory(
+            support,
+            legacy.as_deref(),
+            &installation_id,
+            hint.as_deref().map(Path::new),
+        )?;
         let store = Self {
             directory,
             base_root,
             installation_id,
             target: target()?,
         };
-        if entry_exists(&store.directory)? {
-            private(&store.directory)?;
-        }
-        if !entry_exists(&store.directory.join("selection.json"))?
-            && entry_exists(&store.directory.join("established"))?
-        {
+        let has_selection = entry_exists(&store.directory.join("selection.json"))?;
+        if !has_selection && entry_exists(&store.directory.join("established"))? {
             bail!(
                 "Established component installation has lost its selection; refusing stale bootstrap fallback"
             );
         }
-        if store.base_root.is_file() && !entry_exists(&store.directory.join("selection.json"))? {
-            let (_, payload) =
-                appimage_payload(&executable)?.context("AppImage bootstrap binding is missing")?;
-            store.import_appimage(&payload)?;
-        }
-        if !entry_exists(&store.directory.join("selection.json"))?
-            && !entry_exists(&store.base_root.join("components.json"))?
-        {
+        if let Some(payload) = &mounted {
+            let bootstrap = mounted_bootstrap(payload, &executable, &store.target)?;
+            if !has_selection || previous_daemon(&store.read_selection()?.active) {
+                store.import_appimage(payload, bootstrap)?;
+            }
+        } else if !has_selection && !entry_exists(&store.base_root.join("components.json"))? {
             ensure!(
                 std::env::var_os("PASEO_COMPONENT_BASE_ROOT").is_none(),
                 "Bound component installation is missing its selection"
@@ -281,12 +327,10 @@ impl Store {
         let selection = store.selection()?;
         let selected = store.runnable(&selection)?;
         let selected_app = store.image(&selected[&ComponentId::App])?;
-        if executable != selected_app {
-            let mounted = appimage_payload(&executable)?
-                .is_some_and(|(image, _)| image == store.base_root)
-                && sha256_file(&executable)? == selected[&ComponentId::App].component.executable_sha256;
+        if executable != selected_app && mounted.is_none() {
             ensure!(
-                mounted || store.bootstrap()
+                store
+                    .bootstrap()
                     .and_then(|s| store.image(&s[&ComponentId::App]))
                     .is_ok_and(|base_app| executable == base_app),
                 "Running GUI does not belong to this installation"
@@ -373,13 +417,23 @@ impl Store {
                 reference.root == "base" || reference.root.starts_with("base/")
             })
             .peekable();
-        if base.peek().is_none() {
+        if base.peek().is_none() && !previous_daemon(&selection.active) {
             return false;
         }
         let Ok(manifest) = read_json::<Bootstrap>(&self.base_root.join("components.json"), false)
         else {
             return false;
         };
+        // An older helper could have moved every component into the object store.
+        // The first complete psess install must still replace its bundled runtime.
+        if previous_daemon(&selection.active)
+            && manifest
+                .components
+                .get(&ComponentId::Daemon)
+                .is_some_and(|daemon| daemon.executable == DAEMON_IMAGE)
+        {
+            return true;
+        }
         base.any(|(id, reference)| {
             let listed = manifest.roots.get(id).map(|root| {
                 if root == "." {
@@ -407,6 +461,13 @@ impl Store {
         let current = self.read_selection()?;
         if !self.base_replaced(&current) {
             return Ok(Some(current));
+        }
+        if current
+            .active
+            .values()
+            .all(|item| item.root.starts_with("objects/"))
+        {
+            self.validate_map(&current.active)?;
         }
         let Ok(installed) = self.bootstrap() else {
             return Ok(None);
@@ -446,17 +507,20 @@ impl Store {
             return Ok(None);
         };
         let selection = self.read_selection()?;
-        if selection.trial.is_some() || selection.generation == 0
-            || !selection.active.values().all(|r| r.root == "base" || r.root.starts_with("base/"))
-        {
+        if selection.trial.is_some() || selection.generation == 0 {
             return Ok(None);
         }
         let raw = metadata_bytes(&directory.join("request.json"), true, 64 * 1024)?;
         let request = strict_json(&raw)?;
-        let generation = request["currentGeneration"].as_u64().context("Missing request generation")?;
-        let id = operation["operationId"].as_str().context("Missing failed operation ID")?;
+        let generation = request["currentGeneration"]
+            .as_u64()
+            .context("Missing request generation")?;
+        let id = operation["operationId"]
+            .as_str()
+            .context("Missing failed operation ID")?;
         ensure!(
-            request["schemaVersion"] == 2 && request["mode"] == "componentTransaction"
+            request["schemaVersion"] == 2
+                && request["mode"] == "componentTransaction"
                 && directory.file_name().and_then(|n| n.to_str()) == Some(id)
                 && request["operationId"] == id
                 && request["operationDirectory"] == json!(directory)
@@ -479,19 +543,40 @@ impl Store {
                 && status["schemaVersion"] == 2
                 && status["operationId"] == request["operationId"]
                 && status["restartGroup"] == request["restartGroup"]
-                && target.len() == 4 && target.iter().all(|(id, r)| *id == r.component.id)
+                && target.len() == 4
+                && target.iter().all(|(id, r)| *id == r.component.id)
                 && status["expectedComponents"] == json!(identities(&target))
                 && status["expectedComponents"] == operation["targetComponents"],
             "Failed helper journal does not match its request"
         );
-        if journal["launchPending"] != false || !process_exited(&status["helperProcess"])?
+        // AppImage installations have no base references. Only replacing the
+        // image can change the daemon; a helper transaction cannot do so.
+        let replaced_appimage = self.base_root.is_file()
+            && previous_daemon(&target)
+            && selection
+                .active
+                .get(&ComponentId::Daemon)
+                .is_some_and(|daemon| daemon.component.executable == DAEMON_IMAGE);
+        if !replaced_appimage
+            && !selection
+                .active
+                .values()
+                .all(|r| r.root == "base" || r.root.starts_with("base/"))
+        {
+            return Ok(None);
+        }
+        if journal["launchPending"] != false
+            || !process_exited(&status["helperProcess"])?
             || (journal["launched"] != json!({"pid":0,"birthToken":""})
                 && !process_exited(&journal["launched"])?)
         {
             return Ok(None);
         }
         self.validate_map(&selection.active)?;
-        if !same_path(executable, &self.image(&selection.active[&ComponentId::App])?) {
+        if !same_path(
+            executable,
+            &self.image(&selection.active[&ComponentId::App])?,
+        ) {
             return Ok(None);
         }
         Ok(Some(InstalledRepair {
@@ -541,6 +626,13 @@ impl Store {
                 .as_str()
                 .context("Missing trial operation directory")?,
         );
+        ensure!(
+            operation
+                .parent()
+                .is_some_and(|parent| same_path(parent, &self.operations_root()))
+                && operation.file_name().and_then(|id| id.to_str()) == Some(&trial.operation_id),
+            "Component trial belongs to another operation directory"
+        );
         private(&operation)?;
         let status: serde_json::Value = read_json(&operation.join("status.json"), true)?;
         ensure!(
@@ -560,6 +652,7 @@ impl Store {
             request["schemaVersion"] == 2
                 && request["mode"] == "componentTransaction"
                 && request["operationId"] == trial.operation_id
+                && request["operationDirectory"] == serde_json::to_value(&operation)?
                 && request["installationId"] == self.installation_id
                 && request["baseRoot"] == serde_json::to_value(&self.base_root)?
                 && request["storeDirectory"] == serde_json::to_value(&self.directory)?
@@ -720,7 +813,10 @@ impl Store {
             let app = &installed[&ComponentId::App];
             let tailnet = &installed[&ComponentId::Tailnet];
             validate_mac_tailnet_cohort(&app.component, &tailnet.component)?;
-            ensure!(app.root == tailnet.root, "macOS app and Tailnet roots differ");
+            ensure!(
+                app.root == tailnet.root,
+                "macOS app and Tailnet roots differ"
+            );
         }
         for (id, reference) in installed {
             ensure!(
@@ -731,8 +827,21 @@ impl Store {
         }
         Ok(())
     }
+    pub(super) fn support_dir(&self) -> &Path {
+        self.directory
+            .parent()
+            .and_then(Path::parent)
+            .expect("Installation store is under desktop-components/<installation-id>")
+    }
+
+    pub(super) fn operations_root(&self) -> PathBuf {
+        self.support_dir()
+            .join("desktop-app-update")
+            .join(&self.installation_id)
+    }
+
     pub async fn ensure_directories(&self) -> Result<()> {
-        let support = &crate::paths::app_paths().support_dir;
+        let support = self.support_dir();
         std::fs::create_dir_all(support)?;
         let parent = support.join("desktop-components");
         super::app_update::private_dir(&parent)
@@ -744,12 +853,7 @@ impl Store {
         Ok(())
     }
 
-    fn import_appimage(&self, payload: &Path) -> Result<()> {
-        let bootstrap: Bootstrap = read_json(&payload.join("components.json"), false)?;
-        ensure!(
-            bootstrap.schema_version == 1 && bootstrap.target == self.target,
-            "AppImage bootstrap identity mismatch"
-        );
+    fn import_appimage(&self, payload: &Path, bootstrap: Bootstrap) -> Result<()> {
         let inventory = TargetInventory {
             components: bootstrap.components.clone(),
             packages: bootstrap.packages.clone(),
@@ -761,14 +865,38 @@ impl Store {
         create_private(parent)?;
         create_private(&self.directory)?;
         let lease = open_private(&self.directory.join("lease"), false)?;
-        lease.lock()?;
-        if entry_exists(&self.directory.join("selection.json"))? {
-            return Ok(());
+        let selection_path = self.directory.join("selection.json");
+        if entry_exists(&selection_path)? {
+            lease
+                .try_lock()
+                .context("AppImage component store is busy")?;
+        } else {
+            lease.lock()?;
         }
-        ensure!(
-            !entry_exists(&self.directory.join("established"))?,
-            "Interrupted component bootstrap requires recovery"
-        );
+        let generation = if entry_exists(&selection_path)? {
+            let current = self.read_selection()?;
+            if !previous_daemon(&current.active) {
+                return Ok(());
+            }
+            ensure!(
+                bootstrap
+                    .components
+                    .get(&ComponentId::Daemon)
+                    .is_some_and(|daemon| daemon.executable == DAEMON_IMAGE),
+                "{INSTALL_REQUIRED}"
+            );
+            self.validate_map(&current.active)?;
+            current
+                .generation
+                .checked_add(1)
+                .context("Component selection generation overflow")?
+        } else {
+            ensure!(
+                !entry_exists(&self.directory.join("established"))?,
+                "Interrupted component bootstrap requires recovery"
+            );
+            0
+        };
         for name in ["archives", "receipts", "objects"] {
             create_private(&self.directory.join(name))?;
         }
@@ -839,7 +967,7 @@ impl Store {
             installation_id: self.installation_id.clone(),
             base_root: self.base_root.clone(),
             target: self.target.clone(),
-            generation: 0,
+            generation,
             active: installed,
             previous: None,
             trial: None,
@@ -848,7 +976,7 @@ impl Store {
             &self.directory.join("established"),
             &serde_json::json!({"schemaVersion":1,"installationId":self.installation_id}),
         )?;
-        atomic_sync(&self.directory.join("selection.json"), &selection)?;
+        atomic_sync(&selection_path, &selection)?;
         Ok(())
     }
 }
@@ -890,12 +1018,15 @@ fn try_existing_lease(directory: &Path) -> Result<Option<File>> {
 }
 
 pub(super) fn process_exited(process: &serde_json::Value) -> Result<bool> {
-    let pid = process["pid"].as_u64()
+    let pid = process["pid"]
+        .as_u64()
         .and_then(|p| u32::try_from(p).ok())
         .filter(|p| *p > 1 && *p <= i32::MAX as u32)
         .context("Invalid process PID")?;
     ensure!(
-        process["birthToken"].as_str().is_some_and(|s| !s.is_empty()),
+        process["birthToken"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
         "Missing process birth token"
     );
     Ok(live_identity(pid)?.is_none_or(|live| live["birthToken"] != process["birthToken"]))
@@ -961,10 +1092,27 @@ fn live_identity(pid: u32) -> Result<Option<serde_json::Value>> {
     Ok(Some(serde_json::json!({"pid":pid,"birthToken":birth})))
 }
 
+fn check_probe_runtime(root: &Path, daemon: Option<&str>) -> Result<()> {
+    // Installed helpers cannot change the daemon in an app transaction. Refuse
+    // the old updater's staged probe before it closes the running app.
+    let staged = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("validate-"))
+        .is_some_and(|digest| components::validate_sha256(digest).is_ok());
+    ensure!(
+        !staged || daemon == Some(DAEMON_IMAGE),
+        "{INSTALL_REQUIRED}"
+    );
+    Ok(())
+}
+
 /// Before application threads or dynamic library selection. The environment is
 /// only a binding hint; selection, root, image digest and lease are checked.
 pub fn bootstrap_process(argv: &[String]) -> Result<()> {
     if argv.get(1).map(String::as_str) == Some("--component-identity") {
+        let root = base_directory(&canonical_path(std::env::current_exe()?)?)?;
+        check_probe_runtime(&root, argv.get(2).map(String::as_str))?;
         println!(
             "{}",
             serde_json::json!({"schemaVersion":1,"id":"app","identity":app_identity()})
@@ -1008,10 +1156,10 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
         );
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         unsafe {
-            paseo_tailnet::select_validated_library(image)?;
+            psess_tailnet::select_validated_library(image)?;
         }
         ensure!(
-            paseo_tailnet::native_identity()? == serde_json::to_value(&probe.component.identity)?,
+            psess_tailnet::native_identity()? == serde_json::to_value(&probe.component.identity)?,
             "Native tailnet identity/ABI differs from descriptor"
         );
         std::process::exit(0);
@@ -1020,6 +1168,10 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
         return Ok(());
     };
     let selected = store.selected()?;
+    ensure!(
+        selected[&ComponentId::Daemon].component.executable == DAEMON_IMAGE,
+        "{INSTALL_REQUIRED}"
+    );
     let app = store.image(&selected[&ComponentId::App])?;
     let current = canonical_path(std::env::current_exe()?)?;
     if app != current {
@@ -1059,7 +1211,7 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
         // SAFETY: store binding, immutable image digest, ABI declaration and path
         // were checked above, before application threads/native initialization.
         unsafe {
-            paseo_tailnet::select_validated_library(library)?;
+            psess_tailnet::select_validated_library(library)?;
         }
     }
     ensure!(
@@ -1067,7 +1219,7 @@ pub fn bootstrap_process(argv: &[String]) -> Result<()> {
         "Running GUI compiled identity differs from selection"
     );
     ensure!(
-        paseo_tailnet::native_identity()? == serde_json::to_value(&tailnet.component.identity)?,
+        psess_tailnet::native_identity()? == serde_json::to_value(&tailnet.component.identity)?,
         "Loaded tailnet compiled identity/ABI differs from selection"
     );
     Ok(())
@@ -1204,7 +1356,10 @@ pub(super) fn extract(archive: &Path, format: &str, destination: &Path) -> Resul
         _ => bail!("Unsupported component archive format"),
     }
     #[cfg(windows)]
-    ensure!(links.is_empty(), "Windows component symlinks are not supported");
+    ensure!(
+        links.is_empty(),
+        "Windows component symlinks are not supported"
+    );
     #[cfg(unix)]
     for (path, target) in &links {
         ensure!(
@@ -1290,16 +1445,20 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("component.zip");
         let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
-        zip.start_file("image", SimpleFileOptions::default()).unwrap();
+        zip.start_file("image", SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(b"component").unwrap();
-        zip.add_symlink("alias", "image", SimpleFileOptions::default()).unwrap();
+        zip.add_symlink("alias", "image", SimpleFileOptions::default())
+            .unwrap();
         zip.finish().unwrap();
 
         let output = temp.path().join("unpacked");
         assert!(extract(&archive, "zip", &output).is_err());
         assert_eq!(std::fs::read(output.join("image")).unwrap(), b"component");
         assert_eq!(
-            std::fs::symlink_metadata(output.join("alias")).unwrap_err().kind(),
+            std::fs::symlink_metadata(output.join("alias"))
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::NotFound
         );
     }
@@ -1322,9 +1481,9 @@ mod tests {
 }
 
 pub(super) fn app_identity() -> serde_json::Value {
-    serde_json::json!({"version":option_env!("PASEO_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-        "sourceSha":option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or(""),
-        "inputHash":option_env!("PASEO_COMPONENT_INPUT_HASH").unwrap_or(""),"abiVersion":1})
+    serde_json::json!({"version":option_env!("PSESS_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        "sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),
+        "inputHash":option_env!("PSESS_COMPONENT_INPUT_HASH").unwrap_or(""),"abiVersion":1})
 }
 
 fn appimage_payload(executable: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
@@ -1342,9 +1501,10 @@ fn appimage_payload(executable: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
     let mount = std::fs::canonicalize(
         std::env::var_os("APPDIR").context("Missing AppImage mount binding")?,
     )?;
-    let payload = mount.join("usr/lib/paseo-sessions");
+    let payload = executable.parent().context("Missing AppImage payload")?;
     ensure!(
-        executable.parent() == Some(payload.as_path()),
+        payload == mount.join("usr/lib/psess-sessions")
+            || payload == mount.join("usr/lib/paseo-sessions"),
         "AppImage executable/mount binding differs"
     );
     let mut header = [0u8; 11];
@@ -1353,7 +1513,33 @@ fn appimage_payload(executable: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         &header[..4] == b"\x7fELF" && &header[8..11] == b"AI\x02",
         "Original installation is not a type-2 AppImage"
     );
-    Ok(Some((image, payload)))
+    Ok(Some((image, payload.to_owned())))
+}
+
+// An in-app update changes the selected object, not the read-only AppImage.
+// Authenticate the mounted launcher against its own manifest, never the new GUI.
+fn mounted_bootstrap(payload: &Path, executable: &Path, target: &str) -> Result<Bootstrap> {
+    let bootstrap: Bootstrap = read_json(&payload.join("components.json"), false)?;
+    ensure!(
+        bootstrap.schema_version == 1 && bootstrap.target == target,
+        "AppImage bootstrap identity mismatch"
+    );
+    let app = bootstrap
+        .components
+        .get(&ComponentId::App)
+        .context("Missing AppImage launcher")?;
+    components::validate_component(app, target, REPOSITORY)?;
+    ensure!(
+        app.id == ComponentId::App
+            && bootstrap
+                .roots
+                .get(&ComponentId::App)
+                .is_some_and(|root| root == ".")
+            && executable == payload.join(&app.executable)
+            && sha256_file(executable)? == app.executable_sha256,
+        "AppImage launcher differs from its installed inventory"
+    );
+    Ok(bootstrap)
 }
 
 fn open_private(path: &Path, create_new: bool) -> Result<File> {
@@ -1383,7 +1569,7 @@ fn create_private(path: &Path) -> Result<()> {
         #[cfg(windows)]
         {
             std::fs::create_dir(path)?;
-            paseo_client::windows_security::restrict_directory_to_current_user(path)
+            psess_client::windows_security::restrict_directory_to_current_user(path)
                 .context("Cannot protect component directory")?;
         }
     }
@@ -1394,7 +1580,7 @@ fn atomic_sync(path: &Path, value: &impl Serialize) -> Result<()> {
     // An elevated process would otherwise make Administrators the owner, and
     // the store then refuses its own file as not private to this user.
     #[cfg(windows)]
-    let mut file = paseo_client::windows_security::create_private_file(&temporary)?;
+    let mut file = psess_client::windows_security::create_private_file(&temporary)?;
     #[cfg(not(windows))]
     let mut file = open_private(&temporary, true)?;
     serde_json::to_writer(&mut file, value)?;
@@ -1483,11 +1669,16 @@ fn tree_digest(root: &Path) -> Result<String> {
     Ok(hex::encode(digest.finalize()))
 }
 
-fn selected_object_base(executable: &Path) -> Result<Option<PathBuf>> {
-    let root = crate::paths::app_paths()
-        .support_dir
-        .join("desktop-components");
-    let Ok(relative) = executable.strip_prefix(&root) else {
+fn selected_object_base(
+    executable: &Path,
+    support: &Path,
+    legacy: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some((root, relative)) = std::iter::once(support).chain(legacy).find_map(|support| {
+        let root = support.join("desktop-components");
+        let relative = executable.strip_prefix(&root).ok()?;
+        Some((root, relative))
+    }) else {
         return Ok(None);
     };
     let mut parts = relative.components();
@@ -1509,9 +1700,12 @@ fn selected_object_base(executable: &Path) -> Result<Option<PathBuf>> {
         .to_str()
         .context("Invalid object path")?;
     components::validate_sha256(digest)?;
-    let selection: Selection = read_json(&root.join(id).join("selection.json"), true)?;
+    let directory = root.join(id);
+    private(&directory)?;
+    let selection: Selection = read_json(&directory.join("selection.json"), true)?;
+    canonical(&selection.base_root)?;
     ensure!(
-        selection.installation_id == id,
+        selection.installation_id == id && installation_key(&selection.base_root)? == id,
         "Selected object installation binding differs"
     );
     Ok(Some(selection.base_root))
@@ -1520,7 +1714,7 @@ fn selected_object_base(executable: &Path) -> Result<Option<PathBuf>> {
 #[cfg(all(test, target_os = "linux"))]
 mod selection_tests {
     use super::*;
-    use paseo_protocol::components::ArtifactRef;
+    use psess_protocol::components::ArtifactRef;
 
     fn fixture() -> (tempfile::TempDir, Store) {
         let temp = tempfile::tempdir().unwrap();
@@ -1589,6 +1783,121 @@ mod selection_tests {
                 target,
             },
         )
+    }
+
+    #[test]
+    fn only_the_matching_installation_keeps_the_previous_store_and_journals() {
+        let (temp, mut store) = fixture();
+        let support = temp.path().join("new");
+        let previous = temp.path().join("previous");
+        let id = &store.installation_id;
+        let old = previous.join("desktop-components").join(id);
+        let new = support.join("desktop-components").join(id);
+        let resolve = |hint: Option<&Path>| store_directory(&support, Some(&previous), id, hint);
+        create_private(&previous).unwrap();
+        create_private(&previous.join("desktop-components")).unwrap();
+        create_private(&previous.join("desktop-components").join("b".repeat(64))).unwrap();
+        assert_eq!(resolve(None).unwrap(), new);
+        assert!(resolve(Some(&old)).is_err());
+        std::fs::rename(&store.directory, &old).unwrap();
+        store.directory = resolve(Some(&old)).unwrap();
+        assert_eq!(store.directory, old);
+        assert_eq!(
+            store.operations_root(),
+            previous.join("desktop-app-update").join(id)
+        );
+        assert_eq!(store_directory(&support, None, id, None).unwrap(), new);
+        assert!(resolve(Some(&new)).is_err());
+
+        let mut selection = store.selection().unwrap();
+        atomic_sync(&old.join("selection.json"), &selection).unwrap();
+        let executable = old
+            .join("objects")
+            .join("a".repeat(64))
+            .join("psess-sessions");
+        let direct = || selected_object_base(&executable, &support, Some(&previous));
+        assert_eq!(direct().unwrap().unwrap(), store.base_root);
+        selection.base_root = previous.clone();
+        atomic_sync(&old.join("selection.json"), &selection).unwrap();
+        assert!(direct().is_err());
+
+        create_private(&support).unwrap();
+        create_private(&support.join("desktop-components")).unwrap();
+        std::os::unix::fs::symlink(&old, &new).unwrap();
+        assert!(resolve(None).is_err());
+        assert!(store_directory(&support, None, id, None).is_err());
+    }
+
+    #[test]
+    fn staged_app_requires_a_psess_runtime_before_shutdown() {
+        let validation = PathBuf::from(format!("validate-{}", "a".repeat(64)));
+        assert!(check_probe_runtime(&validation, None).is_err());
+        assert!(check_probe_runtime(&validation, Some("paseo")).is_err());
+        check_probe_runtime(&validation, Some("psess")).unwrap();
+        check_probe_runtime(Path::new("installed"), None).unwrap();
+    }
+
+    #[test]
+    fn replacing_an_appimage_upgrades_the_previous_runtime_under_the_store_lease() {
+        use flate2::{Compression, write::GzEncoder};
+        let (temp, mut store) = fixture();
+        let payload = store.base_root.clone();
+        store.base_root = temp.path().join("Passession.AppImage");
+        std::fs::write(&store.base_root, b"image").unwrap();
+        store.installation_id = installation_key(&store.base_root).unwrap();
+        let manifest = payload.join("components.json");
+        let archives = payload.join("component-bootstrap");
+        create_private(&archives).unwrap();
+        let package = |app: &str, daemon: &str| {
+            let mut data: serde_json::Value = read_json(&manifest, false).unwrap();
+            for (id, entry) in data["components"].as_object_mut().unwrap() {
+                let name = match id.as_str() {
+                    "daemon" => daemon,
+                    "app" => app,
+                    other => other,
+                };
+                let file = payload.join(name);
+                std::fs::write(&file, name).unwrap();
+                let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+                tar.append_path_with_name(&file, name).unwrap();
+                let archive = tar.into_inner().unwrap().finish().unwrap();
+                let digest = hex::encode(Sha256::digest(&archive));
+                std::fs::write(archives.join(format!("{digest}.tar.gz")), &archive).unwrap();
+                entry["executable"] = serde_json::json!(name);
+                entry["executableSha256"] = serde_json::json!(sha256_file(&file).unwrap());
+                entry["artifact"]["sha256"] = serde_json::json!(digest);
+                entry["artifact"]["size"] = serde_json::json!(archive.len());
+            }
+            atomic_sync(&manifest, &data).unwrap();
+            mounted_bootstrap(&payload, &payload.join(app), &store.target).unwrap()
+        };
+        store
+            .import_appimage(&payload, package("paseo_sessions", "paseo"))
+            .unwrap();
+        let lease = try_existing_lease(&store.directory).unwrap().unwrap();
+        assert!(
+            store
+                .import_appimage(&payload, package("psess-sessions", "psess"))
+                .is_err()
+        );
+        assert!(previous_daemon(&store.selection().unwrap().active));
+        drop(lease);
+        store
+            .import_appimage(&payload, package("psess-sessions", "psess"))
+            .unwrap();
+        let selected = store.selection().unwrap();
+        assert_eq!(selected.generation, 1);
+        assert_eq!(
+            selected.active[&ComponentId::Daemon].component.executable,
+            "psess"
+        );
+        assert_eq!(
+            selected.active[&ComponentId::App].component.executable,
+            "psess-sessions"
+        );
+        let launcher = payload.join("psess-sessions");
+        std::fs::write(&launcher, b"changed").unwrap();
+        assert!(mounted_bootstrap(&payload, &launcher, &store.target).is_err());
     }
 
     #[test]
@@ -1705,7 +2014,10 @@ mod selection_tests {
             "operationDirectory":directory,"baseRoot":store.base_root,"currentGeneration":0,
             "targetComponents":selection.active
         })).unwrap();
-        let mut child = Command::new("/bin/cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
         let child_identity = process_identity(child.id()).unwrap();
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
@@ -1719,9 +2031,15 @@ mod selection_tests {
         let selection_path = store.directory.join("selection.json");
         let proof = || store.installed_repair(&directory, &operation, &image);
         atomic_sync(&selection_path, &selection).unwrap();
-        assert!(proof().unwrap().is_none(), "the old generation cannot clear its own failure");
+        assert!(
+            proof().unwrap().is_none(),
+            "the old generation cannot clear its own failure"
+        );
         selection.generation += 1;
-        selection.trial = Some(Trial { operation_id: id.clone(), components: selection.active.clone() });
+        selection.trial = Some(Trial {
+            operation_id: id.clone(),
+            components: selection.active.clone(),
+        });
         atomic_sync(&selection_path, &selection).unwrap();
         assert!(proof().unwrap().is_none());
         selection.trial = None;
@@ -1735,7 +2053,10 @@ mod selection_tests {
         journal["launched"] = child_identity;
         journal["launchPending"] = json!(true);
         atomic_sync(&journal_path, &journal).unwrap();
-        assert!(proof().unwrap().is_none(), "an unrecorded launch is ambiguous");
+        assert!(
+            proof().unwrap().is_none(),
+            "an unrecorded launch is ambiguous"
+        );
         journal["launchPending"] = json!(false);
         atomic_sync(&journal_path, &journal).unwrap();
         let repair = proof().unwrap().unwrap();

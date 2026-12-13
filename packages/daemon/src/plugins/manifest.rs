@@ -260,18 +260,18 @@ pub(super) fn check_version(manifest: &Value, version: &str) -> Result<()> {
     let range_text = requirement.unwrap_or("<0.8.0");
     let range = node_semver::Range::parse(range_text).context("Invalid requirements.paseo")?;
     let parsed = node_semver::Version::parse(version).context(
-        "Cannot check plugin requirements: Paseo daemon version is unknown. Update the daemon.",
+        "Cannot check plugin requirements: PSESS daemon version is unknown. Update the daemon.",
     )?;
     let stable = node_semver::Version::parse(version.split(['-', '+']).next().unwrap_or(version))?;
     if range.satisfies(&parsed) || range.satisfies(&stable) {
         return Ok(());
     }
     let action = if requirement.is_none() {
-        "This plugin has no requirements.paseo and targets Paseo before 0.8. Ask its author to migrate it: https://paseo.sh/docs/plugins/migration"
+        "This plugin has no requirements.paseo and targets PSESS before 0.8. Ask its author to migrate it: https://github.com/emotionbug/Passession/blob/main/public-docs/plugins/migration.md"
     } else {
         "Use a compatible plugin version or update the daemon."
     };
-    bail!("Plugin \"{id}\" requires Paseo {range_text}. Your daemon is {version}. {action}")
+    bail!("Plugin \"{id}\" requires PSESS {range_text}. Your daemon is {version}. {action}")
 }
 pub fn validate_asset(path: &str) -> Result<()> {
     if path.is_empty()

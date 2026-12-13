@@ -125,7 +125,7 @@ struct State {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PaseoAskFormDelegate"]
+    #[name = "PsessAskFormDelegate"]
     #[ivars = State]
     struct Delegate;
 
@@ -224,7 +224,7 @@ define_class!(
         }
 
         #[cfg(target_os = "ios")]
-        #[unsafe(method(paseoPan:))]
+        #[unsafe(method(psessPan:))]
         fn pan(&self, pan: &UIPanGestureRecognizer) {
             let state: UIGestureRecognizerState = unsafe { msg_send![pan, state] };
             if matches!(
@@ -341,7 +341,7 @@ impl WebView {
             let controller = WKUserContentController::new(mtm);
             let mut script = bootstrap(
                 &options,
-                "(message) => window.webkit.messageHandlers.paseo.postMessage(message)",
+                "(message) => window.webkit.messageHandlers.psess.postMessage(message)",
             );
             script.push_str(
                 "\ndocument.addEventListener('contextmenu', event => event.preventDefault(), true);",
@@ -357,7 +357,7 @@ impl WebView {
             controller.addScriptMessageHandler_contentWorld_name(
                 ProtocolObject::from_ref(&*delegate),
                 &world,
-                ns_string!("paseo"),
+                ns_string!("psess"),
             );
             configuration.setUserContentController(&controller);
 
@@ -464,7 +464,7 @@ impl Drop for WebView {
             self.view.setNavigationDelegate(None);
             self.view.setUIDelegate(None);
             self.controller
-                .removeScriptMessageHandlerForName_contentWorld(ns_string!("paseo"), &self.world);
+                .removeScriptMessageHandlerForName_contentWorld(ns_string!("psess"), &self.world);
             self.view.stopLoading();
         }
         self.view.removeFromSuperview();
@@ -537,7 +537,7 @@ fn configure_view(view: &WKWebView, container: &NativeView, delegate: &Delegate,
         UIPanGestureRecognizer::initWithTarget_action(
             UIPanGestureRecognizer::alloc(delegate.mtm()),
             Some(delegate),
-            Some(sel!(paseoPan:)),
+            Some(sel!(psessPan:)),
         )
     };
     pan.setMaximumNumberOfTouches(1);

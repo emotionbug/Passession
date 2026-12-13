@@ -4,10 +4,10 @@
 //! drafts and credentials are not part of this surface. Draft actions are local
 //! to the client and never call your executable.
 
-pub use paseo_protocol::plugin_ui::{
+pub use psess_protocol::plugin_ui::{
     Action, Badge, Bar, Content, Contribution, Metric, Setting, SettingKind, Text, Tone, Widget,
 };
-use paseo_protocol::plugin_ui::{
+use psess_protocol::plugin_ui::{
     Interaction, Scalar, SettingsReply, SettingsState, valid_revision,
 };
 use serde_json::{Value, json};

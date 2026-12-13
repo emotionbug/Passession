@@ -612,7 +612,7 @@ fn write_with_directory_sync(
             .parent()
             .ok_or_else(|| anyhow!("Requested path has no parent directory"))?;
         let mut temporary = tempfile::Builder::new()
-            .prefix(".paseo-")
+            .prefix(".psess-")
             .suffix(".tmp")
             .tempfile_in(parent)?;
         temporary.write_all(&bytes)?;
@@ -964,15 +964,15 @@ fn run_git(
     cwd: &Path,
     args: Vec<String>,
     cancel: &CancellationToken,
-) -> Result<paseo_client::process::CommandOutput> {
-    let spec = paseo_client::process::CommandSpec {
+) -> Result<psess_client::process::CommandOutput> {
+    let spec = psess_client::process::CommandSpec {
         program: "git".into(),
         args,
         cwd: Some(cwd.to_owned()),
         env: std::collections::BTreeMap::from([("GIT_LITERAL_PATHSPECS".into(), "0".into())]),
         clear_env: false,
     };
-    tokio::runtime::Handle::current().block_on(paseo_client::process::run(
+    tokio::runtime::Handle::current().block_on(psess_client::process::run(
         spec,
         20 * 1024 * 1024,
         std::time::Duration::from_secs(30),

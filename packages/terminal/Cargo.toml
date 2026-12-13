@@ -1,10 +1,10 @@
 [package]
-name = "paseo-terminal"
+name = "psess-terminal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Ghostty terminal emulation shared by the Paseo daemon and native client"
+description = "Ghostty terminal emulation shared by the PSESS daemon and native client"
 
 [dependencies]
 # The vendored libghostty-vt-sys patch (workspace `[patch.crates-io]`) builds the

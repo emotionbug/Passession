@@ -201,7 +201,7 @@ impl TerminalService {
         env.extend(workspace_env);
         env.append(&mut options.env);
         env.insert(
-            "PASEO_HOOK_CLI".into(),
+            "PSESS_HOOK_CLI".into(),
             app.executable.to_string_lossy().into_owned(),
         );
         if let Some(bin) = app.executable.parent() {
@@ -220,7 +220,7 @@ impl TerminalService {
         }
         if let Some(url) = app.transport.local_http_endpoint() {
             env.insert(
-                "PASEO_TERMINAL_ACTIVITY_URL".into(),
+                "PSESS_TERMINAL_ACTIVITY_URL".into(),
                 format!("{url}/api/terminal-activity"),
             );
         }

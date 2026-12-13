@@ -1,10 +1,10 @@
 //! A real local-file provider: every provider read requires a permission response.
 //! RPC reads are explicitly requested by the caller and use the same bounded reader.
-use paseo_plugin::provider::{Connection, Events, Metadata, Provider};
-use paseo_plugin::ui::{
+use psess_plugin::provider::{Connection, Events, Metadata, Provider};
+use psess_plugin::ui::{
     Action, Badge, Bar, Content, Contribution, Metric, Setting, SettingKind, Text, Tone, Widget,
 };
-use paseo_plugin::{
+use psess_plugin::{
     Context, Plugin, Result, Settings, SettingsDefinition, anyhow, async_trait, bail, ensure,
 };
 use serde_json::{Value, json};
@@ -69,7 +69,7 @@ pub fn plugin() -> Result<Plugin> {
             request["env"]
                 .as_object_mut()
                 .ok_or_else(|| anyhow!("Missing session environment"))?
-                .insert("PASEO_INSPECT_MAX_BYTES".into(), json!(maximum.to_string()));
+                .insert("PSESS_INSPECT_MAX_BYTES".into(), json!(maximum.to_string()));
             Ok(request)
         }
     })?;

@@ -4,7 +4,7 @@ The mobile client is the native Rust client (Makepad) on Android and iOS. It con
 
 ## Build and connect
 
-Use `cargo xtask dev app android --device <adb-serial>` or, on macOS/Xcode, `cargo xtask dev app ios --device <device-id-or-simulator-udid>`. Android installs a debug build of the device's own ABI with `adb install -r`, starts the launcher activity and follows its `logcat`. iOS runs a booted simulator with an ad-hoc signed build (`simctl`); a physical device needs `PASEO_IOS_PROVISIONING_PROFILE` and `PASEO_IOS_SIGNING_IDENTITY` (`devicectl`). With exactly one attached candidate `--device` may be omitted. Artifact builds use `cargo xtask build-gui android`, `cargo xtask build-gui android --arch arm64`, or `cargo xtask build-gui ios`; signing limitations are documented in [Android](android.md) and [release](release.md).
+Use `cargo xtask dev app android --device <adb-serial>` or, on macOS/Xcode, `cargo xtask dev app ios --device <device-id-or-simulator-udid>`. Android installs a debug build of the device's own ABI with `adb install -r`, starts the launcher activity and follows its `logcat`. iOS runs a booted simulator with an ad-hoc signed build (`simctl`); a physical device needs `PSESS_IOS_PROVISIONING_PROFILE` and `PSESS_IOS_SIGNING_IDENTITY` (`devicectl`). With exactly one attached candidate `--device` may be omitted. Artifact builds use `cargo xtask build-gui android`, `cargo xtask build-gui android --arch arm64`, or `cargo xtask build-gui ios`; signing limitations are documented in [Android](android.md) and [release](release.md).
 
 For sharing tests on a physical iPhone or iPad, include the [Share extension profile](release.md). Use the system Share sheet from a browser, Photos and Files, both with Passession closed and with a draft already open. On iOS choose **Save for review**, then open Passession. Check a link, a caption with images and multiple documents. Verify that switching hosts or canceling never changes another session’s text, that documents require confirmation naming the destination before upload, and that drafts remain unsent. Background and reopen the app after canceling or importing; the selection must not reappear.
 
@@ -51,7 +51,7 @@ The 2026-11-06 Android 15/API 35 x86_64 emulator run used the actual native APK,
 | Settings and schedules | Light/System theme and system-bar contrast, numeric fields, Korean profile save/cancel, future schedule list, action sheet, scrollable editor/cancel and empty run history |
 | Layout and lifecycle | Portrait/wide rotation, visible active tab after overflow, attachment menu bounds, settings/explorer Back, cold restoration, Home/resume, disconnect indication and automatic daemon reconnection |
 
-Local screenshots are under `/home/emotionbug/.cache/paseo-android-qa-xkwu3602/`; the corresponding tool transcript records individual REA evidence IDs. Directory labels alone are not assertions: use the rendered screenshot and accompanying observation. The initial uninstrumented v22 pass ends at `screen-239`, including `screen-233` (visible active tab), `screen-235` (foreground restoration), `screen-238` (scroll without session activation) and `screen-239` (real Korean input). `final-runtime-logcat.txt` and `software-render-timing.txt` retain that initial pass's health/performance observations.
+Local screenshots are under `/home/emotionbug/.cache/psess-android-qa-xkwu3602/`; the corresponding tool transcript records individual REA evidence IDs. Directory labels alone are not assertions: use the rendered screenshot and accompanying observation. The initial uninstrumented v22 pass ends at `screen-239`, including `screen-233` (visible active tab), `screen-235` (foreground restoration), `screen-238` (scroll without session activation) and `screen-239` (real Korean input). `final-runtime-logcat.txt` and `software-render-timing.txt` retain that initial pass's health/performance observations.
 
 The SwiftShader debug run sometimes spent roughly two seconds rendering a frame. The emulator process also exited during the run (exit 134, later 139); one test build exhausted host disk space. Only test-owned x86_64 incremental caches were removed, the existing AVD was recovered, and final tab/lifecycle verification used the supported `swangle` backend. These environment failures are retained, not counted as passing runs or evidence of hardware performance.
 
@@ -77,7 +77,7 @@ The final follow-up capture ends at `screen-319`. `empty-focus-probe-logcat.json
 
 The next isolated API 35 x86_64 pass used the clean internal v37 debug APK, not
 a new published release. Evidence remains under
-`/home/emotionbug/.cache/paseo-android-qa-xkwu3602/`:
+`/home/emotionbug/.cache/psess-android-qa-xkwu3602/`:
 
 - Shift-assisted OpenWnn composition produces `계속 있는데` in the composer,
   session search and rename prompt (`screen-360`, `367`, `373`). Hardware
@@ -125,7 +125,7 @@ device, hardware frame-rate or battery improvement is claimed.
 The next Android pass used the production Java/Rust classes on the API 35
 `emulator-5580`, with an isolated daemon and SDK-only instrumentation driver.
 Evidence is retained under
-`/home/emotionbug/.cache/paseo-android-qa-xkwu3602/`:
+`/home/emotionbug/.cache/psess-android-qa-xkwu3602/`:
 
 - `screen-402`–`403`: real Android floating Cut/Copy/Paste/Select All, followed
   by Paste-only on an empty input. Copy preserves the draft, Cut removes the
@@ -163,7 +163,7 @@ Windows UI result is inferred from this pass.
 The follow-up API 35 run used rebuilt production widgets with an isolated mock
 conversation containing 400 long ASCII code lines and 2,400 distinct Hangul
 syllables. No paid provider requests were sent in this pass. Evidence remains
-under `/home/emotionbug/.cache/paseo-android-qa-xkwu3602/`:
+under `/home/emotionbug/.cache/psess-android-qa-xkwu3602/`:
 
 - `screen-442` records widespread glyph corruption at 200% text size before the
   paged-atlas fix. This reproduced common atlas exhaustion, not the exact
@@ -249,7 +249,7 @@ owner-aligned overlay. A single latest-state UI runnable prevents magnifier
 update starvation; stationary source coordinates call `Magnifier.update()`
 so scrolling refreshes the native sample.
 
-`cargo test --locked -p paseo-gui -p makepad-platform -p makepad-widgets --lib`
+`cargo test --locked -p psess-gui -p makepad-platform -p makepad-widgets --lib`
 passed 207 tests. The Android debug APK was rebuilt, installed and exercised.
 This pass did not exercise physical-device handles, API 24–27 fallback, desktop
 touchscreens, log-view gestures or the standalone Markdown preview.
@@ -320,11 +320,11 @@ A disposable Android 15/API 35 x86_64 emulator (1080×2400, 420 dpi) ran the
 `4e1f5cc724daffe68c4a58a422ba1727bf4c5fd14a1fbb64cb990b5a22daaebd`). No daemon,
 account login or physical device was involved.
 
-- Launcher, explicit `FLAG_ACTIVITY_NEW_TASK`, a `paseo://` VIEW sent while
+- Launcher, explicit `FLAG_ACTIVITY_NEW_TASK`, a `psess://` VIEW sent while
   Settings was in front, and a second launcher start all kept exactly one
   `MainActivity` in one task with the package affinity.
 - Enabling Embedded Tailscale (the node reached `NeedsLogin`) started
-  `PaseoTailnetService` in the foreground (`specialUse`, channel `tailnet`)
+  `PsessTailnetService` in the foreground (`specialUse`, channel `tailnet`)
   with Pause and Stop actions. Pause showed Paused with Resume, and the app's
   Tailscale page showed the same state. Tapping the notification body returned
   to that same activity and process.
@@ -352,8 +352,8 @@ from a cleared app state.
   showed "Open settings", which opened the app's notification settings.
   Allowing there and returning showed Granted without restarting the app.
 - A test notification tap and the Embedded Tailscale notification tap returned
-  to the one `MainActivity` in its task. A `paseo://` VIEW sent while Settings
-  was in front went through `PaseoLinkActivity` (nothing left behind), reached
+  to the one `MainActivity` in its task. A `psess://` VIEW sent while Settings
+  was in front went through `PsessLinkActivity` (nothing left behind), reached
   the same instance and opened the pairing sheet with the link.
 - Turning on Embedded Tailscale showed the in-app explanation before the
   system prompt. Cancelling left the service running with its notification

@@ -28,7 +28,7 @@ use crate::{
 
 // This is where all binary conversion code goes between makepad DragItem and Windows HGLOBAL/DROPFILES structure
 
-// Paseo: convert an incoming CF_HDROP medium from an internal or external source to one
+// PSESS: convert an incoming CF_HDROP medium from an internal or external source to one
 // DragItem per file. Upstream decoded the DROPFILES block by hand, one UTF-16 unit per
 // character (names outside the BMP came out wrong), refused the ANSI form, and returned
 // nothing at all when the user dragged more than one file. The shell reads every form.

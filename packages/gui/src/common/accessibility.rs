@@ -419,7 +419,7 @@ mod tests {
                 node(
                     8,
                     AccessibilityRole::ListItem,
-                    "Paseo",
+                    "PSESS",
                     rect(0.0, 65.0, 100.0, 30.0),
                 ),
             );
@@ -451,7 +451,7 @@ mod tests {
             [(3, None), (4, Some(3)), (8, Some(3)),]
         );
         assert_eq!(nodes[1].role, AccessibilityRole::Header);
-        assert_eq!(nodes[2].label, "Paseo");
+        assert_eq!(nodes[2].label, "PSESS");
         assert_eq!(nodes[2].bounds.size.y, 25.0);
         let label = nodes[2].label.as_ptr();
         let revision = cx.accessibility_tree().revision();

@@ -23,7 +23,7 @@ pub fn spinner(cx: &mut Cx2d, d: &mut Draw, center: DVec2, size: f64, color: Vec
     );
 }
 
-/// PaseoButton secondary/sm hit-testing as `HitTarget::Chrome(id)`; returns its size.
+/// PsessButton secondary/sm hit-testing as `HitTarget::Chrome(id)`; returns its size.
 pub fn small_button(
     cx: &mut Cx2d,
     d: &mut Draw,
@@ -44,7 +44,7 @@ pub fn small_button(
     size
 }
 
-/// PaseoButton secondary/sm painted in `frame`: 6px radius, `border_accent`, surface3 on
+/// PsessButton secondary/sm painted in `frame`: 6px radius, `border_accent`, surface3 on
 /// hover, 0.5 alpha when disabled. The caller sizes the frame (32px, or a 44px compact touch
 /// row); a frame narrower than the label ellipsizes it. `target` registers the hit and drives
 /// hover through `chat_row::hover_key`; `None` paints the button disabled.

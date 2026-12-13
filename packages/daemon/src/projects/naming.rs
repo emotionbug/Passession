@@ -52,7 +52,7 @@ impl ProjectService {
         let config_root = worktrees::repo_root(cwd, cancel.clone())
             .await
             .unwrap_or_else(|_| cwd.to_path_buf());
-        let config = match tokio::fs::read(config_root.join("paseo.json")).await {
+        let config = match tokio::fs::read(config_root.join("psess.json")).await {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
             Err(_) => Value::Null,
         };

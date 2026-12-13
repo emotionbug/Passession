@@ -1,6 +1,6 @@
 # Protocol Validation
 
-The native `paseo-protocol` crate owns shared wire schemas, JSON validation, binary framing and encrypted-record codecs. Rust consumers compile the crate with Cargo; there is no executable-validator generation or package-install step. The GUI uses the `paseo-client` transport through `paseo-gui-core`; the core also owns response correlation, response-shape checks and domain rejection handling in `src/protocol.rs`. Schema acceptance alone does not establish that a feature handles delivery, cancellation or reconnect correctly.
+The native `psess-protocol` crate owns shared wire schemas, JSON validation, binary framing and encrypted-record codecs. Rust consumers compile the crate with Cargo; there is no executable-validator generation or package-install step. The GUI uses the `psess-client` transport through `psess-gui-core`; the core also owns response correlation, response-shape checks and domain rejection handling in `src/protocol.rs`. Schema acceptance alone does not establish that a feature handles delivery, cancellation or reconnect correctly.
 
 ## Runtime Path
 
@@ -26,7 +26,7 @@ Maintained, checked-in schemas are:
 - [`ws-inbound.json`](../packages/protocol/schema/ws-inbound.json)
 - [`ws-outbound.json`](../packages/protocol/schema/ws-outbound.json)
 - [`terminal-state.json`](../packages/protocol/schema/terminal-state.json)
-- [`paseo.config.v1.json`](../packages/protocol/src/paseo.config.v1.json)
+- [`psess.config.v1.json`](../packages/protocol/src/psess.config.v1.json)
 
 `wire` embeds these documents with `include_str!`; update the affected session and envelope definitions together when changing a message. They are runtime authority, not temporary generated build products. Preserve existing discriminator strings, record IDs, optionality, extension fields and binary compatibility. A new message also needs real daemon/client behavior, not just a schema entry.
 
@@ -36,14 +36,14 @@ Use Rust 1.100 or newer and edition 2024. In an application beside the checkout:
 
 ```toml
 [dependencies]
-paseo-protocol = { path = "../paseo/packages/protocol" }
+psess-protocol = { path = "../psess/packages/protocol" }
 serde_json = "1"
 ```
 
 This path dependency does not assume registry publication. The following synchronous program validates and round-trips a request without connecting to a daemon:
 
 ```rust
-use paseo_protocol::wire::{Direction, SessionMessage, encode_envelope, parse_envelope};
+use psess_protocol::wire::{Direction, SessionMessage, encode_envelope, parse_envelope};
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,7 +77,7 @@ The native regression suite lives in [`packages/protocol/tests/boundaries.rs`](.
 - encrypted record interoperability, replay/sequence handling and security-mode requirements;
 - existing daemon/client wire fixtures and native client request/response paths.
 
-Suggested integration command: `cargo test -p paseo-protocol`. Run it after the source cutover is integrated, together with the relevant daemon/client tests. This document does not claim those checks or the example have been executed.
+Suggested integration command: `cargo test -p psess-protocol`. Run it after the source cutover is integrated, together with the relevant daemon/client tests. This document does not claim those checks or the example have been executed.
 
 ## Schema Purity
 

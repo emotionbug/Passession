@@ -6,7 +6,7 @@ use super::drafts::*;
 use super::i18n::t;
 use super::json::*;
 use super::service::{ComposerService, PanelNotice, Pending, SendJob, SendOrigin};
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -295,7 +295,7 @@ impl ComposerService {
             "agent.message_receipt.get.request"
         };
         let outcome = match result {
-            Ok(payload) => match paseo_gui_core::response_error(&payload, request_type) {
+            Ok(payload) => match psess_gui_core::response_error(&payload, request_type) {
                 Some(error) => Err(error.message),
                 None => {
                     let receipt = get(&payload, "receipt").clone();
@@ -522,7 +522,7 @@ impl ComposerService {
         result: Result<Value, CoreError>,
     ) {
         let payload = match result {
-            Ok(payload) => match paseo_gui_core::response_error(&payload, "fetch_agent_request") {
+            Ok(payload) => match psess_gui_core::response_error(&payload, "fetch_agent_request") {
                 Some(error) => return self.block_queue(host, key, error.message),
                 None => payload,
             },
@@ -570,7 +570,7 @@ impl ComposerService {
             Err(error) => return self.block_queue(host, key, error.message),
         };
         if let Some(error) =
-            paseo_gui_core::response_error(&payload, "agent.provider_subagents.list.request")
+            psess_gui_core::response_error(&payload, "agent.provider_subagents.list.request")
         {
             return self.block_queue(host, key, error.message);
         }

@@ -9,9 +9,9 @@ Gdk.init([])
 
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
-proof = pathlib.Path(os.environ['PASEO_DESKTOP_SMOKE_PROOF'])
-APP_WINDOW_CLASS = 'paseo-native-smoke'
-logout = os.environ.get('PASEO_SMOKE_LOGOUT') == '1'
+proof = pathlib.Path(os.environ['PSESS_DESKTOP_SMOKE_PROOF'])
+APP_WINDOW_CLASS = 'psess-native-smoke'
+logout = os.environ.get('PSESS_SMOKE_LOGOUT') == '1'
 clients = []
 screenshots = {
     'label-only-wait-command-sheet': 1,
@@ -38,7 +38,7 @@ class Session(dbus.service.Object):
     def UnregisterClient(self, path): record('session-unregister', path=str(path))
 class Notifications(dbus.service.Object):
     @dbus.service.method('org.freedesktop.Notifications', in_signature='', out_signature='ssss')
-    def GetServerInformation(self): return ('Paseo smoke desktop', 'Paseo', '1', '1.2')
+    def GetServerInformation(self): return ('PSESS smoke desktop', 'PSESS', '1', '1.2')
     @dbus.service.method('org.freedesktop.Notifications', in_signature='', out_signature='as')
     def GetCapabilities(self): return ['actions', 'body']
 class LoginManager(dbus.service.Object):
@@ -110,7 +110,7 @@ def close_window(window):
 loop = GLib.MainLoop()
 # A bare Xvfb server cannot deliver an EWMH close request or report managed clients.
 wm_log = (proof / 'window-manager.log').open('w')
-wm = subprocess.Popen([os.environ['PASEO_SMOKE_OPENBOX'], '--sm-disable'], stdout=wm_log, stderr=subprocess.STDOUT)
+wm = subprocess.Popen([os.environ['PSESS_SMOKE_OPENBOX'], '--sm-disable'], stdout=wm_log, stderr=subprocess.STDOUT)
 root = Gdk.get_default_root_window()
 try:
     deadline = time.monotonic() + 10
@@ -120,7 +120,7 @@ try:
         while GLib.MainContext.default().pending():
             GLib.MainContext.default().iteration(False)
         time.sleep(0.05)
-    record('window-manager-ready', executable=os.environ['PASEO_SMOKE_OPENBOX'])
+    record('window-manager-ready', executable=os.environ['PSESS_SMOKE_OPENBOX'])
 except BaseException:
     if wm.poll() is None: wm.terminate()
     wm.wait(timeout=5); wm_log.close()

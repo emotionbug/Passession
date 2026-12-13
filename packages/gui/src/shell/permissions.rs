@@ -5,14 +5,14 @@
 //! it later; the Embedded Tailscale page explains its own notification.
 
 use makepad_widgets::*;
-use paseo_gui_platform::{
+use psess_gui_platform::{
     PermissionSettings, PermissionState, PlatformError, PlatformRequestId, PlatformValue,
 };
 use serde_json::Value;
 
 use crate::common::{UiContext, tr};
 use crate::shell::commands::{self, ShellOverlay};
-use crate::shell::{PaseoShell, overlays, platform};
+use crate::shell::{PsessShell, overlays, platform};
 
 /// Set once the explanation was answered, allowed or dismissed: it never shows again on this
 /// install.
@@ -57,7 +57,7 @@ fn permission(result: &Result<PlatformValue, PlatformError>) -> Option<Permissio
 
 /// A host connected: read the permission once per session unless the explanation was
 /// already answered on this install.
-pub fn host_connected(shell: &mut PaseoShell, ui: &UiContext) {
+pub fn host_connected(shell: &mut PsessShell, ui: &UiContext) {
     let state = &mut shell.data.notification_permission;
     if state.ask_checked || ui.preference(ASKED_PREFERENCE) == Some(&Value::Bool(true)) {
         return;
@@ -67,7 +67,7 @@ pub fn host_connected(shell: &mut PaseoShell, ui: &UiContext) {
 }
 
 /// A notification failed: read the permission to tell whether it was the cause.
-pub fn notify_failed(shell: &mut PaseoShell) {
+pub fn notify_failed(shell: &mut PsessShell) {
     let state = &mut shell.data.notification_permission;
     if state.failure_shown || state.failure_status.is_some() {
         return;
@@ -77,7 +77,7 @@ pub fn notify_failed(shell: &mut PaseoShell) {
 
 /// Routes a platform completion; `true` when it belonged to this flow.
 pub fn on_completed(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &UiContext,
     request: PlatformRequestId,
@@ -133,7 +133,7 @@ pub fn on_completed(
 }
 
 /// The explanation was answered: it never shows again; Allow shows the OS prompt.
-pub fn answered(shell: &mut PaseoShell, ui: &mut UiContext, allow: bool) {
+pub fn answered(shell: &mut PsessShell, ui: &mut UiContext, allow: bool) {
     commands::set_preference(shell, ui, ASKED_PREFERENCE, Value::Bool(true));
     if allow {
         platform::request_notification_permission();

@@ -10,14 +10,14 @@ category: Plugins
 
 Start with the [quickstart](index.md). This guide targets the unpublished **0.13.1 source checkout**. Providers run in native executables on the daemon host; the native client renders protocol data, never plugin React components. Existing first-party native providers remain built-in. Kiro remains disabled; developing a plugin does not enable it.
 
-The complete runnable example is [workspace-inspector](../../plugin-examples/workspace-inspector/src/lib.rs), crate `paseo-workspace-inspector`. It implements permission-gated local UTF-8 file statistics, not an AI/model service. The [quickstart commands](index.md#run-the-repository-example) build, validate and install it. It deliberately does not advertise persistence, steering, configuration changes, images or output schemas. Use its real registration/connection/session flow as a starting point, not a claim that it supports every optional protocol feature.
+The complete runnable example is [workspace-inspector](../../plugin-examples/workspace-inspector/src/lib.rs), crate `psess-workspace-inspector`. It implements permission-gated local UTF-8 file statistics, not an AI/model service. The [quickstart commands](index.md#run-the-repository-example) build, validate and install it. It deliberately does not advertise persistence, steering, configuration changes, images or output schemas. Use its real registration/connection/session flow as a starting point, not a claim that it supports every optional protocol feature.
 
 ## Register a direct provider
 
 Implement the public [provider traits](../../packages/plugin/src/provider.rs):
 
 - `Provider::metadata(&self) -> Metadata`: use `Metadata::new(id, label)` and set applicable description, `icon_path`, command and optional capability flags.
-- `Provider::connect(&self, request: Value, events: Events, context: Context) -> Result<Arc<dyn Connection>>`: use `#[paseo_plugin::async_trait]` on the implementation. Negotiate a version and capability subset from `request.versions`/`request.capabilities`.
+- `Provider::connect(&self, request: Value, events: Events, context: Context) -> Result<Arc<dyn Connection>>`: use `#[psess_plugin::async_trait]` on the implementation. Negotiate a version and capability subset from `request.versions`/`request.capabilities`.
 - `Connection::version() -> u64` and `capabilities() -> Vec<String>` report the negotiated result. The runtime rejects values not offered by the host.
 - `Connection::send(input: Value) -> Result<()>` accepts input. Results and session changes are emitted through `events.emit(event).await`, not returned from `send`.
 - `Connection::close() -> Result<()>` stops owned sessions, producer tasks and child processes and resolves pending permissions. `Events::cancellation()` signals connection closure and interrupts blocked publishers.
@@ -26,7 +26,7 @@ Register with `plugin.provider(implementation)?` before `plugin.run().await`. Op
 
 ## Launch the provider CLI
 
-An external agent CLI is a separate product. Use Rust process APIs such as `tokio::process::Command` with discrete arguments, working directory and the supplied `request.launch` command, argument prefix and environment. Pass the resolved environment explicitly; do not accidentally inherit unrelated credentials or assume launch overrides are the complete environment. Do not wrap your Paseo plugin in an interpreter script: `server.executable` must remain a native binary.
+An external agent CLI is a separate product. Use Rust process APIs such as `tokio::process::Command` with discrete arguments, working directory and the supplied `request.launch` command, argument prefix and environment. Pass the resolved environment explicitly; do not accidentally inherit unrelated credentials or assume launch overrides are the complete environment. Do not wrap your PSESS plugin in an interpreter script: `server.executable` must remain a native binary.
 
 For a direct `Provider`/`Connection` implementation, own platform-specific launch handling, process-tree cleanup and bounded waits; the old JavaScript `spawnProcess`/`execCommand`/`terminateProcess` functions are not Rust APIs. Close stdin for graceful shutdown, then terminate owned processes when necessary; do not kill unrelated processes. For an ACP agent, use the [native ACP adapter](#adapt-an-acp-agent), which owns its transport and session lifecycle. Disclose required external software and obtain user approval before downloading/installing it.
 
@@ -72,7 +72,7 @@ Advertise supported configuration behavior and emit `session.config` with standa
 
 ## Add persistence and replay
 
-Advertise `session.persistence` only when the underlying session can actually resume. Without `session.open.persistence`, open a new session; with it, restore that session. Return opaque persistence via `session.opened` or `session.persistence`; Paseo stores it without interpreting it.
+Advertise `session.persistence` only when the underlying session can actually resume. Without `session.open.persistence`, open a new session; with it, restore that session. Return opaque persistence via `session.opened` or `session.persistence`; PSESS stores it without interpreting it.
 
 For `history: "replay"`, publish prior complete timeline items before `session.ready`; `history: "skip"` avoids replay. Refresh closes and reopens with current configuration/persistence, so re-read credentials, environment and MCP servers on open. A normal restorable session uses `restoration: "core"`; provider-owned children use `restoration: "parent"` and `parentSessionId`, and must be recreated while restoring their parent. Do not advertise persistence for a transient in-memory map.
 
@@ -92,10 +92,10 @@ This illustrates a wire shape, not evidence that a file has actually been inspec
 
 ## Adapt an ACP agent
 
-Use [`paseo_plugin::acp`](../../packages/plugin/src/acp/mod.rs), the native replacement for the former `runAcpProvider` functionality. It implements `Provider`/`Connection` for you: register it before `plugin.run().await`. Existing first-party ACP integration remains native as well; plugins do not import daemon-private modules or retain a JavaScript worker.
+Use [`psess_plugin::acp`](../../packages/plugin/src/acp/mod.rs), the native replacement for the former `runAcpProvider` functionality. It implements `Provider`/`Connection` for you: register it before `plugin.run().await`. Existing first-party ACP integration remains native as well; plugins do not import daemon-private modules or retain a JavaScript worker.
 
 ```rust
-use paseo_plugin::{Plugin, Result, acp::{AcpOptions, AcpProvider}};
+use psess_plugin::{Plugin, Result, acp::{AcpOptions, AcpProvider}};
 
 fn register_acp(plugin: &mut Plugin, command: Vec<String>) -> Result<()> {
     let provider = AcpProvider::command("my-acp", "My ACP agent", command)?
@@ -124,7 +124,7 @@ The ACP client advertises `clientCapabilities: {}` and handles only `session/req
 
 ### Vendor transformers
 
-Attach ordered extensions with `.transformer(implementation)` and implement `AcpTransformer` using `#[paseo_plugin::async_trait]`:
+Attach ordered extensions with `.transformer(implementation)` and implement `AcpTransformer` using `#[psess_plugin::async_trait]`:
 
 - `discover(catalog, AcpContext) -> Result<Value>` transforms the discovered catalog.
 - `configure(&ConfigChange, AcpContext) -> Result<bool>` handles model/mode/thinking or `{id, value}` setting changes. Return `true` only after applying the change; `false` leaves it for another transformer or the adapter's normal mapping.

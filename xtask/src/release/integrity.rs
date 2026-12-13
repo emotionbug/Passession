@@ -99,7 +99,7 @@ pub(crate) fn validate_android(path: &Path, arch: &str, format: &str) -> Result<
                     && u16::from_le_bytes([header[18], header[19]]) == *machine,
                 "Android native library architecture mismatch: {name}"
             );
-            if matches!(library, "libmakepad.so" | "libpaseo_tailscale.so") {
+            if matches!(library, "libmakepad.so" | "libpsess_tailscale.so") {
                 libraries.insert((abi.to_owned(), library.to_owned()));
             }
         }
@@ -113,7 +113,7 @@ pub(crate) fn validate_android(path: &Path, arch: &str, format: &str) -> Result<
             == abis
                 .iter()
                 .flat_map(|(abi, _, _)| {
-                    ["libmakepad.so", "libpaseo_tailscale.so"]
+                    ["libmakepad.so", "libpsess_tailscale.so"]
                         .map(|name| ((*abi).to_owned(), name.to_owned()))
                 })
                 .collect(),
@@ -127,7 +127,7 @@ pub(crate) fn component_plan() -> Result<crate::components::plan::Plan> {
         &common::root()?.join(var("COMPONENT_PLAN", "artifacts/component-plan.json")),
     )
 }
-pub(crate) fn artifact_name(artifact: &paseo_protocol::components::ArtifactRef) -> Result<&str> {
+pub(crate) fn artifact_name(artifact: &psess_protocol::components::ArtifactRef) -> Result<&str> {
     let name = artifact
         .url
         .rsplit('/')
@@ -141,10 +141,10 @@ fn component_inventory(
     id: &Identity,
 ) -> Result<(
     crate::components::plan::TargetPlan,
-    paseo_protocol::components::TargetInventory,
+    psess_protocol::components::TargetInventory,
     BTreeSet<String>,
 )> {
-    use paseo_protocol::components::{self, TargetInventory};
+    use psess_protocol::components::{self, TargetInventory};
     let plan = component_plan()?;
     ensure!(
         plan.version == id.version && plan.source_sha == id.sha && plan.channel == id.channel,
@@ -254,7 +254,7 @@ fn component_inventory(
 }
 pub(crate) fn verify_artifact(
     dir: &Path,
-    artifact: &paseo_protocol::components::ArtifactRef,
+    artifact: &psess_protocol::components::ArtifactRef,
 ) -> Result<()> {
     let path = dir.join(artifact_name(artifact)?);
     let meta = fs::symlink_metadata(&path)?;
@@ -347,8 +347,8 @@ fn check_header(path: &Path, format: &str) -> Result<()> {
     ensure!(valid, "Not a real {format}: {}", path.display());
     Ok(())
 }
-pub(crate) fn assemble(dir: &Path) -> Result<paseo_protocol::components::ReleaseInventory> {
-    use paseo_protocol::components::{self, ReleaseInventory, TargetInventory};
+pub(crate) fn assemble(dir: &Path) -> Result<psess_protocol::components::ReleaseInventory> {
+    use psess_protocol::components::{self, ReleaseInventory, TargetInventory};
     let plan = component_plan()?;
     let mut targets = plan.retained_targets.clone();
     for decision in &plan.targets {
@@ -380,13 +380,13 @@ pub(crate) fn assemble(dir: &Path) -> Result<paseo_protocol::components::Release
 }
 pub(super) fn manifests(dir: &Path) -> Result<()> {
     let date = var(
-        "PASEO_RELEASE_DATE",
+        "PSESS_RELEASE_DATE",
         &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     );
     manifests_at(dir, &date)
 }
 pub(crate) fn manifests_at(dir: &Path, date: &str) -> Result<()> {
-    use paseo_protocol::components::ComponentId;
+    use psess_protocol::components::ComponentId;
     let plan = component_plan()?;
     if plan.no_changes {
         return Ok(());
@@ -433,11 +433,11 @@ pub(super) fn restamp(mut manifest: Value, amount: f64) -> Result<Value> {
         manifest["arch"].as_str().context("Missing arch")?
     );
     super::target(&target)?;
-    let component: paseo_protocol::components::ComponentRef =
+    let component: psess_protocol::components::ComponentRef =
         serde_json::from_value(manifest["component"].clone())?;
-    paseo_protocol::components::validate_component(&component, &target, REPOSITORY)?;
+    psess_protocol::components::validate_component(&component, &target, REPOSITORY)?;
     ensure!(
-        component.id == paseo_protocol::components::ComponentId::App
+        component.id == psess_protocol::components::ComponentId::App
             && manifest["runtime"] == CLIENT
             && manifest["version"] == component.identity.version
             && manifest["sourceSha"] == component.identity.source_sha,
@@ -517,8 +517,8 @@ mod tests {
                 continue;
             }
             let prefix = if t.format == "aab" { "base/" } else { "" };
-            for library in ["libmakepad.so", "libpaseo_tailscale.so"] {
-                if !tailnet && library == "libpaseo_tailscale.so" {
+            for library in ["libmakepad.so", "libpsess_tailscale.so"] {
+                if !tailnet && library == "libpsess_tailscale.so" {
                     continue;
                 }
                 archive
@@ -594,7 +594,7 @@ mod tests {
         let id = identity();
         let file = dir.path().join("component.tar.gz");
         fs::write(&file, b"component archive").unwrap();
-        let artifact = paseo_protocol::components::ArtifactRef {
+        let artifact = psess_protocol::components::ArtifactRef {
             url:"https://github.com/emotionbug/Passession/releases/download/v0.13.26/component.tar.gz".into(),
             sha256:common::sha256_file(&file).unwrap(),size:fs::metadata(&file).unwrap().len(),format:"tar.gz".into(),origin_tag:"v0.13.26".into(),
         };

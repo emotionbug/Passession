@@ -1,4 +1,4 @@
-//! `WaSelect`: the picker behind Flutter `showPaseoSelect` and `showPaseoMenu` (combobox
+//! `WaSelect`: the picker behind Flutter `showPsessSelect` and `showPsessMenu` (combobox
 //! sheet with optional search, option descriptions, disabled/pending rows, separators,
 //! destructive items and the selected check).
 //!

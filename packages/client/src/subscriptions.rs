@@ -1,7 +1,7 @@
 use crate::{ClientError, ClientEvents, ConnectOptions, DaemonClient, RequestOptions};
 use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
-use paseo_protocol::binary_frames::{
+use psess_protocol::binary_frames::{
     TerminalOpcode, TerminalResize, decode_terminal_frame, encode_terminal_frame,
     encode_terminal_resize,
 };

@@ -1,4 +1,4 @@
-//! Native Paseo plugins are standalone executables, not dynamically loaded libraries.
+//! Native PSESS plugins are standalone executables, not dynamically loaded libraries.
 //! Standard output belongs exclusively to the bounded newline-JSON protocol. Use
 //! [`Context::log`] or standard error for diagnostics. [`Plugin::run`] also implements
 //! the host's `--validate <directory> <daemon-version>` command without invoking handlers.

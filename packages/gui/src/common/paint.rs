@@ -30,15 +30,15 @@ live_design! {
         }
     }
 
-    pub PaseoPainter = {{Painter}} {
+    pub PsessPainter = {{Painter}} {
         draw_box: {}
         capture: {}
         draw_ring: {}
         loading_bar: <DrawLoadingBar> {}
-        text_regular: { text_style: <PASEO_FONT_REGULAR> { line_spacing: 1.2 } }
-        text_medium: { text_style: <PASEO_FONT_MEDIUM> { line_spacing: 1.2 } }
-        text_mono: { text_style: <PASEO_FONT_MONO> { line_spacing: 1.35 } }
-        text_icon: { text_style: <PASEO_FONT_ICON> {} }
+        text_regular: { text_style: <PSESS_FONT_REGULAR> { line_spacing: 1.2 } }
+        text_medium: { text_style: <PSESS_FONT_MEDIUM> { line_spacing: 1.2 } }
+        text_mono: { text_style: <PSESS_FONT_MONO> { line_spacing: 1.35 } }
+        text_icon: { text_style: <PSESS_FONT_ICON> {} }
     }
 }
 

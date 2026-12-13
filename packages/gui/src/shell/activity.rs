@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use makepad_widgets::*;
-use paseo_gui_core::CoreEvent;
-use paseo_gui_platform::{
+use psess_gui_core::CoreEvent;
+use psess_gui_platform::{
     AttentionView, NotificationRequest, PlatformAction, PlatformEvent, PlatformRequestId,
     PlatformRoute, PlatformValue,
 };
@@ -161,7 +161,7 @@ fn allowed_by_rules(rules: &Value, kind: Kind, host: &str, project: &str) -> boo
 }
 
 pub(crate) fn exact_host<'a>(
-    state: &'a paseo_gui_core::CoreState,
+    state: &'a psess_gui_core::CoreState,
     id: &str,
 ) -> Option<hosts::Host<'a>> {
     let row = j::array(state, "hosts")
@@ -231,7 +231,7 @@ fn fingerprint(server_id: &str, kind: Kind, id: &str, reason: &str, timestamp: &
     )
 }
 
-pub(crate) fn history(state: &paseo_gui_core::CoreState) -> VecDeque<Value> {
+pub(crate) fn history(state: &psess_gui_core::CoreState) -> VecDeque<Value> {
     let mut history: VecDeque<Value> = state
         .prefs
         .get(HISTORY)
@@ -446,11 +446,11 @@ impl Activity {
         let agents = hosts::hosts(&ui.state)
             .into_iter()
             .flat_map(|host| host.agents().collect::<Vec<_>>());
-        let count = paseo_gui_platform::notification_policy::attention_badge_count(agents);
+        let count = psess_gui_platform::notification_policy::attention_badge_count(agents);
         if self.badge == Some(count) {
             return;
         }
-        if let Some(platform) = paseo_gui_platform::platform() {
+        if let Some(platform) = psess_gui_platform::platform() {
             platform.set_badge_count(count);
             self.badge = Some(count);
         }
@@ -500,7 +500,7 @@ impl Activity {
             self.send_all(ui);
         }
         if self.idle_poll.is_event(event).is_some() && self.idle_request.is_none() {
-            self.idle_request = paseo_gui_platform::platform().map(|p| p.idle_milliseconds());
+            self.idle_request = psess_gui_platform::platform().map(|p| p.idle_milliseconds());
         }
         match event {
             Event::MouseDown(_)
@@ -560,7 +560,7 @@ impl Activity {
                         match result {
                             Ok(PlatformValue::Permission(permission)) if permission.allowed() => {
                                 let id =
-                                    paseo_gui_platform::notification_policy::notification_id(&key);
+                                    psess_gui_platform::notification_policy::notification_id(&key);
                                 self.submit(
                                     key,
                                     Kind::Test,
@@ -675,7 +675,7 @@ impl Activity {
     }
 
     fn submit(&mut self, key: String, kind: Kind, mut request: NotificationRequest) {
-        if let Some(platform) = paseo_gui_platform::platform()
+        if let Some(platform) = psess_gui_platform::platform()
             && self.notify_requests.len() < HISTORY_LIMIT
         {
             request
@@ -708,7 +708,7 @@ impl Activity {
             "",
             "",
         ));
-        if let Some(platform) = paseo_gui_platform::platform() {
+        if let Some(platform) = psess_gui_platform::platform() {
             self.test_permission = Some((platform.notification_permission_status(), key));
         } else {
             self.set_outcome(&key, Outcome::Unavailable);
@@ -797,7 +797,7 @@ impl Activity {
                     key.clone(),
                     kind,
                     NotificationRequest {
-                        id: paseo_gui_platform::notification_policy::notification_id(&key),
+                        id: psess_gui_platform::notification_policy::notification_id(&key),
                         title,
                         body: Some(format!(
                             "{} · {label} · {notice}",
@@ -883,12 +883,12 @@ impl Activity {
         if outcome != Outcome::Requested {
             return;
         }
-        let labels = paseo_gui_platform::notification_policy::NotificationLabels {
+        let labels = psess_gui_platform::notification_policy::NotificationLabels {
             approval_requested: tr("shell.notifications.approvalRequested"),
             session_finished: tr("shell.notifications.sessionFinished"),
             session_failed: tr("shell.notifications.sessionFailed"),
         };
-        if let Some(mut request) = paseo_gui_platform::notification_policy::attention_notification(
+        if let Some(mut request) = psess_gui_platform::notification_policy::attention_notification(
             server_id,
             event,
             &AttentionView::default(),
@@ -914,7 +914,7 @@ impl Activity {
             );
             request.data.insert("workspaceId".into(), workspace.into());
             request.data.insert("paseoLocal".into(), true.into());
-            request.id = paseo_gui_platform::notification_policy::notification_id(&delivery_key);
+            request.id = psess_gui_platform::notification_policy::notification_id(&delivery_key);
             request.event_key = Some(delivery_key.clone());
             self.submit(delivery_key, kind, request);
         } else {
@@ -953,7 +953,7 @@ mod tests {
         ));
         activity.set_outcome("key", Outcome::Opened);
         activity.set_outcome("key", Outcome::Accepted);
-        let mut state = paseo_gui_core::CoreState::default();
+        let mut state = psess_gui_core::CoreState::default();
         std::sync::Arc::make_mut(&mut state.prefs).insert(
             HISTORY.to_string(),
             json!(json!(activity.history).to_string()),

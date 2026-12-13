@@ -165,7 +165,7 @@ impl Cx {
                 // ok here we send out to all our childprocesses
                 
                 self.handle_repaint(opengl_windows);
-                // Paseo: upstream polls again after every paint, so an idle window spins the
+                // PSESS: upstream polls again after every paint, so an idle window spins the
                 // GUI thread at ~100% CPU. With no next frame, redraw, repaint or platform op
                 // pending, wait in `select` on the X connection and the timers instead.
                 if self.new_next_frames.is_empty()
@@ -221,7 +221,7 @@ impl Cx {
             XlibEvent::TextInput(window_id, e) => {
                 self.call_window_event_handler(window_id, &Event::TextInput(e))
             }
-            // Paseo: a drag has one target window and its position is in that window's
+            // PSESS: a drag has one target window and its position is in that window's
             // space; `drag_hits` state cycles after every drag event as on macOS/Windows.
             XlibEvent::Drag(window_id, e) => {
                 self.call_window_event_handler(window_id, &Event::Drag(e));
@@ -356,7 +356,7 @@ impl Cx {
                         window.xlib_window.minimize();
                     }
                 },
-                // Paseo: upstream `todo!()`; Deminiaturize maps a hidden or iconified window.
+                // PSESS: upstream `todo!()`; Deminiaturize maps a hidden or iconified window.
                 CxOsOp::Deminiaturize(window_id) => {
                     if let Some(window) = opengl_windows.iter_mut().find( | w | w.window_id == window_id) {
                         window.xlib_window.show();

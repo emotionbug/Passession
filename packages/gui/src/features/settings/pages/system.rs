@@ -718,8 +718,8 @@ pub fn draw_diagnostics(ui: &mut Ui, s: &Settings) {
 mod tests {
     use super::*;
     use makepad_widgets::{Cx, Event};
-    use paseo_gui_core::{CoreConfig, GuiCore};
-    use paseo_gui_platform::{PlatformAction, PlatformValue};
+    use psess_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_platform::{PlatformAction, PlatformValue};
     use std::{fs, sync::Arc};
 
     #[test]
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn local_daemon_toggle_only_persists_and_start_now_uses_ensure() {
-        let dir = std::env::temp_dir().join(format!("paseo-settings-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-settings-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.clone(),

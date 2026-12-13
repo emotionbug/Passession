@@ -1,7 +1,7 @@
 //! Save / share / open a downloaded copy (Flutter `native_file_actions.dart saveRemoteFile`).
 //!
 //! Desktop "save" asks for a destination first (cancel aborts). The file downloads into a unique
-//! staging file (`<temp>/paseo-files/transfer-*/<name>`) with a cancellable progress card; a
+//! staging file (`<temp>/psess-files/transfer-*/<name>`) with a cancellable progress card; a
 //! failed or cancelled transfer never replaces a saved file and its staging directory is removed.
 //! An unsaved modified buffer is written as the current bytes instead of downloading. Mobile
 //! always shares.
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreHandle, RequestId};
+use psess_gui_core::{CoreHandle, RequestId};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 use serde_json::json;
@@ -252,9 +252,9 @@ impl Transfer {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn staging_path(name: &str) -> PathBuf {
-    paseo_gui_platform::paths::app_paths()
+    psess_gui_platform::paths::app_paths()
         .temp_dir
-        .join("paseo-files")
+        .join("psess-files")
         .join(format!("transfer-{}", uuid::Uuid::new_v4().simple()))
         .join(safe_local_name(name))
 }
@@ -271,7 +271,7 @@ pub fn remove_staging(staging: &Path) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn remove_staging_later(staging: PathBuf) {
     std::thread::Builder::new()
-        .name("paseo-files-cleanup".into())
+        .name("psess-files-cleanup".into())
         .spawn(move || remove_staging(&staging))
         .ok();
 }

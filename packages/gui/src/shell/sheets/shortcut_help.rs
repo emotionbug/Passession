@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::common::paint::{Font, rect};
 use crate::common::tr;
-use crate::shell::PaseoShell;
+use crate::shell::PsessShell;
 use crate::shell::sheets::{Field, FieldEvent, Sheet, SheetFlow, SheetOps};
 use crate::shell::shortcuts::{format_step, help_rows};
 use crate::shell::ui::Ui;
@@ -35,7 +35,7 @@ impl Sheet for ShortcutHelpSheet {
         tr("settings.shortcuts.dialogTitle")
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         self.preferences = state.get("preferences").cloned().unwrap_or(Value::Null);
     }
 

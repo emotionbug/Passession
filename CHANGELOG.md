@@ -20,6 +20,7 @@
 
 ### Changed
 
+- Use `psess`, `psess-sessions` and `PSESS_HOME`. For the first PSESS upgrade, stop the old daemon and install the full package. First launch copies the previous default home to `~/.psess`, keeps the original and never merges into an existing profile. Saved hosts, drafts and layouts migrate separately.
 - Jump to the dashboard or mission board from the session menu and switch between them without losing your place. Compact layouts fit more controls, and search and the dashboard do less work on long session lists.
 - OMP missions use exact file lists or read-only access. Team assignments check the current model, effort and account quota before launch. Project profile defaults no longer override explicit choices.
 - Set a shared USD limit for a comparison, cross-review or goal. With a limit, missing estimates or exhausted funds stop new sessions, including retries. Work already in progress can still incur charges.

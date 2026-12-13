@@ -2,7 +2,7 @@
 //! `file-panels/resolve.ts` + `catalog.ts`) and how a text panel presents it (Flutter
 //! `fileTextPresentation`, original `SOURCE_PRESENTATION_BUDGETS`).
 //!
-//! The native client has only Paseo's built-in panels (executable plugin panels are not
+//! The native client has only PSESS's built-in panels (executable plugin panels are not
 //! supported), so every file has at most one candidate; an association
 //! (`ext:<extension>` / `name:<filename>` → panel id) applies only when it names a candidate.
 
@@ -42,7 +42,7 @@ pub const IMAGE_FILE_PANEL: FilePanelCandidate = FilePanelCandidate {
     extensions: Some(&["png", "jpg", "jpeg", "gif", "webp", "svg"]),
     filenames: &[],
 };
-/// Paseo's editor, the floor for text files no other built-in claims.
+/// PSESS's editor, the floor for text files no other built-in claims.
 pub const SOURCE_FILE_PANEL: FilePanelCandidate = FilePanelCandidate {
     id: "builtin:source",
     file_kind: "text",

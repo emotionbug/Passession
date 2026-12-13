@@ -1,4 +1,4 @@
-use paseo_client::{ClientError, crypto::ChannelError, transport::HostError};
+use psess_client::{ClientError, crypto::ChannelError, transport::HostError};
 use serde_json::{Value, json};
 
 /// A failure reported to the GUI. `outcome_unknown` is true when a submitted request may
@@ -79,7 +79,7 @@ impl CoreError {
         )
     }
 
-    /// Failures reconnecting cannot fix (Flutter `PaseoClient.isTerminalFailure`).
+    /// Failures reconnecting cannot fix (Flutter `PsessClient.isTerminalFailure`).
     pub(crate) fn is_terminal(&self) -> bool {
         self.is_auth_failure()
             || matches!(

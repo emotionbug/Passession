@@ -68,7 +68,7 @@ pub struct DevelopmentProvider {
     capabilities: Value,
 }
 impl DevelopmentProvider {
-    /// Registry must restrict these families to config.isDev (PASEO_NODE_ENV=development).
+    /// Registry must restrict these families to config.isDev (PSESS_NODE_ENV=development).
     pub fn new(family: &str) -> Result<Self> {
         if !matches!(family, "mock" | "mock-slow") {
             bail!("Unknown development provider {family}");
@@ -200,7 +200,7 @@ impl AgentProvider for DevelopmentProvider {
     }
     async fn is_available(&self, _: Value, _: CancellationToken) -> Result<bool> {
         Ok(self.family == "mock"
-            || std::env::var("PASEO_ENABLE_MOCK_SLOW").as_deref() == Ok("true"))
+            || std::env::var("PSESS_ENABLE_MOCK_SLOW").as_deref() == Ok("true"))
     }
     async fn diagnostic(&self) -> Result<String> {
         Ok(if self.family=="mock" {"Mock load-test provider is available in development builds."} else {"Mock slow provider: dev-only. fetchCatalog() never resolves so the snapshot manager will time out."}.into())

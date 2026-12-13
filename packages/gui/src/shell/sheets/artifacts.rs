@@ -14,16 +14,16 @@ use crate::features::{
         ui::file_size,
     },
 };
-use crate::shell::{PaseoShell, hosts, ui::Ui};
+use crate::shell::{PsessShell, hosts, ui::Ui};
 use crate::theme::{ControlSize, control_height};
 use chrono::{DateTime, Local, Utc};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE_SIZE: usize = 12;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut ops = SheetOps::new(ui);
     let mut shelf = Shelf {
         owner: format!("artifacts:{}", target.key()),

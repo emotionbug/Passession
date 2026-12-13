@@ -8,7 +8,7 @@
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 
 async fn start_issue(client: &DaemonClient, cwd: &str, model: &str,
@@ -29,7 +29,7 @@ async fn start_issue(client: &DaemonClient, cwd: &str, model: &str,
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ async fn reviewers(client: &DaemonClient, cwd: &str, model: &str) -> Result<()> 
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 
 async fn planner(client: &DaemonClient, cwd: &str, model: &str) -> Result<String> {

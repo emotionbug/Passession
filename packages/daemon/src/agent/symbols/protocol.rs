@@ -1,6 +1,6 @@
 use super::{LIMIT, project::Snapshot, tools::Language};
 use anyhow::{Context, Result, ensure};
-use paseo_client::process::ManagedProcess;
+use psess_client::process::ManagedProcess;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -126,7 +126,7 @@ impl Client {
             json!({})
         };
         let folders = json!([{"uri":root,"name":"sources"}]);
-        let params = json!({"processId":std::process::id(),"clientInfo":{"name":"Paseo"},
+        let params = json!({"processId":std::process::id(),"clientInfo":{"name":"PSESS"},
         "rootUri":root,"workspaceFolders":folders,"initializationOptions":options,
         "capabilities":{
             "general":{"positionEncodings":["utf-16"]},

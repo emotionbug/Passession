@@ -93,21 +93,21 @@ impl ProjectService {
         });
         let mut env = BTreeMap::from([
             (
-                "PASEO_SOURCE_CHECKOUT_PATH".into(),
+                "PSESS_SOURCE_CHECKOUT_PATH".into(),
                 repo.to_string_lossy().into_owned(),
             ),
             (
-                "PASEO_ROOT_PATH".into(),
+                "PSESS_ROOT_PATH".into(),
                 repo.to_string_lossy().into_owned(),
             ),
             (
-                "PASEO_WORKTREE_PATH".into(),
+                "PSESS_WORKTREE_PATH".into(),
                 root.to_string_lossy().into_owned(),
             ),
-            ("PASEO_BRANCH_NAME".into(), branch),
+            ("PSESS_BRANCH_NAME".into(), branch),
         ]);
         if let Some(port) = runtime::read_worktree_runtime_port(root).await? {
-            env.insert("PASEO_WORKTREE_PORT".into(), port.to_string());
+            env.insert("PSESS_WORKTREE_PORT".into(), port.to_string());
         }
         Ok(env)
     }
@@ -263,17 +263,17 @@ impl ProjectService {
         let root = workspace["worktreeRoot"].as_str().unwrap_or(cwd);
         let source = workspace["mainRepoRoot"].as_str().unwrap_or(cwd);
         let mut env = BTreeMap::new();
-        env.insert("PASEO_SOURCE_CHECKOUT_PATH".into(), source.into());
-        env.insert("PASEO_ROOT_PATH".into(), source.into());
-        env.insert("PASEO_WORKTREE_PATH".into(), root.into());
+        env.insert("PSESS_SOURCE_CHECKOUT_PATH".into(), source.into());
+        env.insert("PSESS_ROOT_PATH".into(), source.into());
+        env.insert("PSESS_WORKTREE_PATH".into(), root.into());
         if let Some(branch) = workspace["branch"].as_str() {
-            env.insert("PASEO_BRANCH_NAME".into(), branch.into());
+            env.insert("PSESS_BRANCH_NAME".into(), branch.into());
         }
         if workspace["kind"] == "worktree"
             && tokio::fs::try_exists(Path::new(root).join(".git")).await?
             && let Some(port) = runtime::read_worktree_runtime_port(Path::new(root)).await?
         {
-            env.insert("PASEO_WORKTREE_PORT".into(), port.to_string());
+            env.insert("PSESS_WORKTREE_PORT".into(), port.to_string());
         }
         Ok(env)
     }

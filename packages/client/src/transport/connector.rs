@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
-use paseo_protocol::crypto::SecurityMode;
+use psess_protocol::crypto::SecurityMode;
 use std::sync::{Arc, atomic::AtomicU64};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{sync::atomic::Ordering, time::Duration};
@@ -153,7 +153,7 @@ impl Connection {
         minimum: SecurityMode,
         global: Arc<Semaphore>,
         parent: CancellationToken,
-        proxy: Option<paseo_tailnet::Proxy>,
+        proxy: Option<psess_tailnet::Proxy>,
     ) -> Result<Self> {
         let cancel = parent.child_token();
         let mut child = None;
@@ -190,7 +190,7 @@ impl Connection {
             .as_ref()
             .map(|(key, floor)| {
                 SecureChannel::initiator(
-                    paseo_protocol::crypto::import_public_key(key)?,
+                    psess_protocol::crypto::import_public_key(key)?,
                     minimum.max(*floor),
                 )
             })
@@ -459,7 +459,7 @@ async fn open(
     target: &Target,
     cancel: &CancellationToken,
     child: &mut Option<Arc<ManagedProcess>>,
-    proxy: Option<&paseo_tailnet::Proxy>,
+    proxy: Option<&psess_tailnet::Proxy>,
 ) -> Result<Socket> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(if target.security.is_some() {
@@ -588,7 +588,7 @@ fn websocket_request(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn proxy_invalidated(proxy: Option<&paseo_tailnet::Proxy>) {
+async fn proxy_invalidated(proxy: Option<&psess_tailnet::Proxy>) {
     match proxy {
         Some(proxy) => proxy.invalidated().await,
         None => std::future::pending().await,

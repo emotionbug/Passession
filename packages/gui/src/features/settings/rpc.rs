@@ -12,7 +12,7 @@ use super::platform::Bridge;
 use super::state::Settings;
 use super::ui::field::FieldHost;
 use crate::common::{Route, UiContext, UiEffect};
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 
 /// A failed settings request (Flutter `SettingsRequestError` / `DaemonException`).
 #[derive(Clone, Debug)]

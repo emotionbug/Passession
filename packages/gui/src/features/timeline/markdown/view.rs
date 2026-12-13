@@ -1,4 +1,4 @@
-//! Native Markdown painter (chat_markdown.dart PaseoMarkdown + _BlockShaper +
+//! Native Markdown painter (chat_markdown.dart PsessMarkdown + _BlockShaper +
 //! MarkdownCodeBlock, components/markdown/styles.ts): paragraphs at 1.4 line
 //! height, bold headings scaled 1.6/1.4/1.2/1.1/1/1 at 1.3, muted list
 //! markers with 20px nesting, surface1 quotes with a 3px surface2 rule,
@@ -22,7 +22,7 @@ use makepad_widgets::makepad_draw::text::layouter::{LaidoutText, Span as FontSpa
 use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::makepad_draw::text::substr::Substr;
 use makepad_widgets::*;
-use paseo_gui_core::CoreHandle;
+use psess_gui_core::CoreHandle;
 use pulldown_cmark::Alignment;
 use regex::Regex;
 use std::cell::RefCell;
@@ -2461,7 +2461,7 @@ mod font_epoch_tests {
                 compact: false,
                 mobile: false,
                 list_inset: 16.0,
-                syntax: paseo_highlight::SyntaxThemeId::One,
+                syntax: psess_highlight::SyntaxThemeId::One,
             },
             now: 0.0,
             area: Area::Empty,
@@ -2604,7 +2604,7 @@ mod font_epoch_tests {
             compact: true,
             mobile: true,
             list_inset: 12.0,
-            syntax: paseo_highlight::SyntaxThemeId::One,
+            syntax: psess_highlight::SyntaxThemeId::One,
         };
         let opts = MdOpts {
             font_size: 14.0,
@@ -2656,7 +2656,7 @@ mod font_epoch_tests {
             compact: false,
             mobile: false,
             list_inset: 16.0,
-            syntax: paseo_highlight::SyntaxThemeId::One,
+            syntax: psess_highlight::SyntaxThemeId::One,
         };
         let opts = MdOpts {
             font_size: 14.0,

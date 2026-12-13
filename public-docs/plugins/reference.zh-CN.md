@@ -16,7 +16,7 @@ daemon 和内置功能由 Rust 实现。第三方插件是由 daemon 启动的�
 
 ## 项目文件 {#project-files}
 
-`paseo plugin init <directory> --sdk-path <checkout>/packages/plugin` 在空目录中生成 Rust 可执行项目、清单和作者文档，不自动构建。该选项写入绝对 SDK 路径依赖；未指定时使用 Git 依赖。激活前必须编译可执行文件。
+`psess plugin init <directory> --sdk-path <checkout>/packages/plugin` 在空目录中生成 Rust 可执行项目、清单和作者文档，不自动构建。该选项写入绝对 SDK 路径依赖；未指定时使用 Git 依赖。激活前必须编译可执行文件。
 
 ### 要求和运行时入口 {#runtime-entries}
 
@@ -27,14 +27,14 @@ daemon 和内置功能由 Rust 实现。第三方插件是由 daemon 启动的�
   "description": "Reviews local changes",
   "runtime": "native",
   "requirements": { "paseo": ">=0.13.1" },
-  "server": { "executable": "target/release/paseo-plugin-server", "args": [] },
+  "server": { "executable": "target/release/psess-plugin-server", "args": [] },
   "build": [["cargo", "build", "--release", "--target-dir", "target"]]
 }
 ```
 
 Windows 使用 `.exe`。插件 ID 以小写字母开头，只含小写字母、数字或连字符。`server.args` 必须存在，可以为空；参数直接传递，不拼接 shell 字符串。可执行文件必须是规范化相对路径，解析符号链接后仍在插件目录内，并为常规 ELF/Mach-O/PE 原生文件。绝对路径、路径穿越、脚本和解释器包装器被拒绝；Unix 文件必须有执行权限。有效文件头不保证架构与主机匹配。
 
-只声明实际支持的 Paseo semver 范围。省略 `requirements.paseo` 意味着历史默认值 `<0.8.0`，不是任意版本兼容。空/无效范围和未知要求键会失败。仅改变版本范围不能移植插件。
+只声明实际支持的 PSESS semver 范围。省略 `requirements.paseo` 意味着历史默认值 `<0.8.0`，不是任意版本兼容。空/无效范围和未知要求键会失败。仅改变版本范围不能移植插件。
 
 ### 校验和就绪 {#validation-and-readiness}
 
@@ -53,7 +53,7 @@ Windows 使用 `.exe`。插件 ID 以小写字母开头，只含小写字母、�
 以下完整 `src/main.rs` 使用脚手架依赖：
 
 ```rust
-use paseo_plugin::{Plugin, Result, ensure};
+use psess_plugin::{Plugin, Result, ensure};
 use serde_json::{Value, json};
 
 #[tokio::main]
@@ -87,9 +87,9 @@ async fn main() -> Result<()> {
 
 前置钩子：`agent.create` 可变更除 `cwd` 外的公开配置以及启动 `env`；`agent.session_open` 仅可变更 `env`；保留的 `workspace.create` 钩子变更显式内部目录归属创建请求。不支持 worktree 来源。保留无关字段与前序变更。`env` 是启动覆盖值，不是完整继承环境。会话打开包括创建、恢复、刷新、导入和历史读取。遵守取消；不要把每个权限请求都当成 shell 命令，也不要把权限解决当成轮次结束。
 
-## 已连接主机和 Paseo SDK {#connected-hosts}
+## 已连接主机和 PSESS SDK {#connected-hosts}
 
-`context.daemon.client().await?` 返回 `Arc<paseo_client::DaemonClient>`。惰性连接通过插件 IPC 桥接文本和二进制帧，不需要额外令牌或网络连接。宿主关闭使缓存会话失效，下次调用会重新打开逻辑会话。普通 Agent、目录、权限、Provider 和配置操作使用 [Rust 客户端 SDK](../sdk/reference.zh-CN.md)。需要历史时读取有界片段，不要默认记录私密对话。主机 ID、路径和内部 `workspaceId` 属于各 daemon 连接，不能跨主机混用。
+`context.daemon.client().await?` 返回 `Arc<psess_client::DaemonClient>`。惰性连接通过插件 IPC 桥接文本和二进制帧，不需要额外令牌或网络连接。宿主关闭使缓存会话失效，下次调用会重新打开逻辑会话。普通 Agent、目录、权限、Provider 和配置操作使用 [Rust 客户端 SDK](../sdk/reference.zh-CN.md)。需要历史时读取有界片段，不要默认记录私密对话。主机 ID、路径和内部 `workspaceId` 属于各 daemon 连接，不能跨主机混用。
 
 ## 持久化设置 {#settings-screens}
 
@@ -106,17 +106,17 @@ async fn main() -> Result<()> {
 
 ## Provider {#providers}
 
-实现 `paseo_plugin::provider::{Provider, Connection}` 并调用 `plugin.provider(...)`。`Provider::connect` 接收请求 JSON、`Events` 和 `Context`，返回 `Arc<dyn Connection>`。仅协商宿主提供的版本/能力。`Connection::send` 表示接受输入，不表示轮次完成。使用 `Events::emit` 发送符合协议的 JSON；`close` 必须停止任务/进程并解决待处理权限。可选状态/目录缓存能力必须与元数据一致。完整会话、权限、配置、持久化和时间线契约见 [Provider 指南](providers.zh-CN.md)。
+实现 `psess_plugin::provider::{Provider, Connection}` 并调用 `plugin.provider(...)`。`Provider::connect` 接收请求 JSON、`Events` 和 `Context`，返回 `Arc<dyn Connection>`。仅协商宿主提供的版本/能力。`Connection::send` 表示接受输入，不表示轮次完成。使用 `Events::emit` 发送符合协议的 JSON；`close` 必须停止任务/进程并解决待处理权限。可选状态/目录缓存能力必须与元数据一致。完整会话、权限、配置、持久化和时间线契约见 [Provider 指南](providers.zh-CN.md)。
 
 `Metadata::icon_path` 是插件目录内的 SVG 相对文件路径，不是内联 SVG 或 URL。`UsageSource::icon` 则是**内联 SVG 文本**，二者不同。宿主把 SVG 限制为 64 KiB，拒绝脚本、foreignObject、样式、事件处理属性和外部引用等主动内容。展示页 PNG 另见[分发契约](publishing.zh-CN.md#icons-and-screenshots)。
 
-ACP Agent 应注册 [`paseo_plugin::acp::AcpProvider`](../../packages/plugin/src/acp/mod.rs)，不必自行重建 Provider 协议。`AcpProvider::command(id, label, argv)` 与 `::connector(id, label, factory)` 返回 `Result<AcpProvider>`；`.options(AcpOptions)`、`.transformer(impl AcpTransformer)`、`.description(...)`、`.icon_path(...)` builder 返回 Provider。连接器异步返回全新、自有的 `AcpStream`，并接收取消 token。`AcpTransformer` 提供有序目录发现/配置，以及通知/工具快照变换；`AcpContext::config` 提供 `ConfigAccess::read`/`set`。生命周期和能力边界见 [ACP 指南](providers.zh-CN.md#adapt-an-acp-agent)。这是旧 ACP 辅助功能的原生实现，不是 JavaScript 源码兼容层。
+ACP Agent 应注册 [`psess_plugin::acp::AcpProvider`](../../packages/plugin/src/acp/mod.rs)，不必自行重建 Provider 协议。`AcpProvider::command(id, label, argv)` 与 `::connector(id, label, factory)` 返回 `Result<AcpProvider>`；`.options(AcpOptions)`、`.transformer(impl AcpTransformer)`、`.description(...)`、`.icon_path(...)` builder 返回 Provider。连接器异步返回全新、自有的 `AcpStream`，并接收取消 token。`AcpTransformer` 提供有序目录发现/配置，以及通知/工具快照变换；`AcpContext::config` 提供 `ConfigAccess::read`/`set`。生命周期和能力边界见 [ACP 指南](providers.zh-CN.md#adapt-an-acp-agent)。这是旧 ACP 辅助功能的原生实现，不是 JavaScript 源码兼容层。
 
 ## 用量来源 {#usage-sources}
 
 `UsageSource::new(id, label, discover, fetch)` 通过 `plugin.usage_source(...)` 注册。两个异步回调都接收 JSON 和 `Context`；访问文件或服务前自行校验 scope/input，没有自动 Zod/schema 解析器。
 
-公开 [`paseo_plugin::usage` 模块](../../packages/plugin/src/usage.rs) 提供 Serde 类型 `Scope`、`Account`、`Report`、`Problem`、`Window`、`Balance`、`Detail`、`Unit`、`Tone`。用 `serde_json::from_value` 解析输入，`serde_json::to_value` 序列化类型化输出。辅助函数包括 `hash_account_key`、`used_pct_of`、`tone_from_used_pct`、`balance_tone_from_remaining`、`window_from_used_pct`、`window_from_reported_duration`。时长函数依次接收报告秒数、可选稳定范围 ID/标签、明确的未知 ID/标签/短标签、已用百分比和重置时间；不能把重置倒计时当成周期时长。
+公开 [`psess_plugin::usage` 模块](../../packages/plugin/src/usage.rs) 提供 Serde 类型 `Scope`、`Account`、`Report`、`Problem`、`Window`、`Balance`、`Detail`、`Unit`、`Tone`。用 `serde_json::from_value` 解析输入，`serde_json::to_value` 序列化类型化输出。辅助函数包括 `hash_account_key`、`used_pct_of`、`tone_from_used_pct`、`balance_tone_from_remaining`、`window_from_used_pct`、`window_from_reported_duration`。时长函数依次接收报告秒数、可选稳定范围 ID/标签、明确的未知 ID/标签/短标签、已用百分比和重置时间；不能把重置倒计时当成周期时长。
 
 - 发现接收全局或会话范围，返回稳定 `key`、可选 `label`/`harness` 和标识凭据存储的 JSON `input`，**不能包含凭据**。会话范围含 `provider`、可选 `model` 和启动 `env`；只返回此会话账号，无关或未登录时返回 `[]`，不回退扫描其他 Agent 的存储。
 - 获取返回带窗口及可选余额/详情的 `available`、带类型化问题的 `unavailable`，或带消息的 `error`。重新读取凭据，不兑换刷新令牌，不改写其他 CLI 的存储。
@@ -130,9 +130,9 @@ ACP Agent 应注册 [`paseo_plugin::acp::AcpProvider`](../../packages/plugin/src
 
 | 来源 | 选择器 |
 | --- | --- |
-| 主机目录 | `/srv/paseo/plugins/review` 或 `./review` |
-| GitHub/Git | `github:acme/paseo-review`、`git:acme/paseo-review`、`git:https://git.example/acme/review.git` |
-| Cargo crate | `cargo:paseo-review@1.2.0`（精确 semver），或 `cargo:paseo-review`（最新稳定且未撤回版本） |
+| 主机目录 | `/srv/psess/plugins/review` 或 `./review` |
+| GitHub/Git | `github:acme/psess-review`、`git:acme/psess-review`、`git:https://git.example/acme/review.git` |
+| Cargo crate | `cargo:psess-review@1.2.0`（精确 semver），或 `cargo:psess-review`（最新稳定且未撤回版本） |
 | 发行归档 | `release:https://releases.example/review-1.2.0.zip` 加 `--version 1.2.0 --sha256 <digest> --format zip` |
 | 注册表 | `owner/slug` 或 `registry.example/owner/slug` |
 
@@ -140,7 +140,7 @@ ACP Agent 应注册 [`paseo_plugin::acp::AcpProvider`](../../packages/plugin/src
 
 发行 URL 要求无内嵌凭据的 HTTPS、明确版本和 64 位小写十六进制 SHA-256。`--format` 为 `tar.gz` 或 `zip`，可从已识别的 URL 后缀推断。下载有大小限制，校验和通过后才安全解包。来源获取不是沙箱：后续准备与校验仍执行受信任代码。
 
-默认注册表为 `https://plugins.paseo.sh`，`PASEO_PLUGIN_REGISTRY` 可替换默认值。私有授权配置为 `pluginRegistries: {"host":{"authorization":"Bearer token"}}`，凭据不转发到产物主机或重定向。已有安装保留来源/注册表身份。注册表必须提供原生 Git/Cargo/发行记录；本检出不能证明公共注册表已经迁移或发布原生插件。npm 来源和旧 JavaScript 记录不会执行，参见[迁移](migration.zh-CN.md)。
+默认注册表为 `https://plugins.paseo.sh`，`PSESS_PLUGIN_REGISTRY` 可替换默认值。私有授权配置为 `pluginRegistries: {"host":{"authorization":"Bearer token"}}`，凭据不转发到产物主机或重定向。已有安装保留来源/注册表身份。注册表必须提供原生 Git/Cargo/发行记录；本检出不能证明公共注册表已经迁移或发布原生插件。npm 来源和旧 JavaScript 记录不会执行，参见[迁移](migration.zh-CN.md)。
 
 `--id` 覆盖安装身份，重复 ID 会失败。移除目录安装保留用户源码；移除托管安装只删除其托管文件，不删除任意外部目录。
 
@@ -151,20 +151,20 @@ ACP Agent 应注册 [`paseo_plugin::acp::AcpProvider`](../../packages/plugin/src
 ## CLI 参考 {#cli-reference}
 
 ```sh
-paseo plugin init /absolute/path/to/plugin --sdk-path /absolute/path/to/paseo/packages/plugin
-paseo plugin install /absolute/path/to/plugin
-paseo plugin ls review
-paseo plugin logs review
-paseo plugin update review --check
-paseo plugin update review --yes
-paseo plugin update --all --check
-paseo plugin update --all --yes
-paseo plugin update review --version 1.2.0
-paseo plugin update review --ref v2
-paseo plugin reload review
-paseo plugin disable review
-paseo plugin enable review
-paseo plugin remove review
+psess plugin init /absolute/path/to/plugin --sdk-path /absolute/path/to/psess/packages/plugin
+psess plugin install /absolute/path/to/plugin
+psess plugin ls review
+psess plugin logs review
+psess plugin update review --check
+psess plugin update review --yes
+psess plugin update --all --check
+psess plugin update --all --yes
+psess plugin update review --version 1.2.0
+psess plugin update review --ref v2
+psess plugin reload review
+psess plugin disable review
+psess plugin enable review
+psess plugin remove review
 ```
 
 把 `review` 换成实际安装 ID。`install` 也可写作 `add`。普通更新先预览并要求 `--yes`；`--check` 永不应用。显式 `--version` 选择 Cargo 版本，`--ref` 选择 Git；显式选择授权单个目标，不能配合 `--all`。发行更新要求 `--url <HTTPS URL> --version <version> --sha256 <digest> [--format zip|tar.gz]`，且 URL origin 与已安装来源一致，没有隐式最新发行发现。
@@ -173,4 +173,4 @@ paseo plugin remove review
 
 ## 调试后端输出 {#debug-backend-output}
 
-`paseo plugin logs <id>` 返回近期快照，不是实时跟随。使用 stderr 或 `Context::log`；任意 stdout 文本会破坏 IPC。不要记录秘密。二进制缺失、架构不符、无执行权限、版本不兼容、元数据错误或运行失败都是实际加载错误：修复原因，必要时重新构建再加载。旧运行时需要原生移植，不是配置解释器。`running` 不证明 Provider 正确或 UI 兼容。
+`psess plugin logs <id>` 返回近期快照，不是实时跟随。使用 stderr 或 `Context::log`；任意 stdout 文本会破坏 IPC。不要记录秘密。二进制缺失、架构不符、无执行权限、版本不兼容、元数据错误或运行失败都是实际加载错误：修复原因，必要时重新构建再加载。旧运行时需要原生移植，不是配置解释器。`running` 不证明 Provider 正确或 UI 兼容。

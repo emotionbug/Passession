@@ -1,4 +1,4 @@
-//! External MCP client used by the native provider bridges, not Paseo's MCP server.
+//! External MCP client used by the native provider bridges, not PSESS's MCP server.
 //! Protocol/lifecycle authority: server/agent/providers/omp/mcp-bridge.ts and the
 //! MCP SDK client transports. Only GET event streams resume; tool POSTs never replay.
 
@@ -28,7 +28,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use self::http::HttpTransport;
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 
 const SERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -181,7 +181,7 @@ impl McpConnection {
                     "initialize",
                     json!({
                         "protocolVersion": VERSIONS[0], "capabilities": {},
-                        "clientInfo": {"name": "paseo-omp-mcp", "version": "1.0.0"}
+                        "clientInfo": {"name": "psess-omp-mcp", "version": "1.0.0"}
                     }),
                     state.stop.clone(),
                     deadline,

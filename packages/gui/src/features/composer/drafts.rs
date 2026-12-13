@@ -214,7 +214,6 @@ impl DraftStore {
         if self.loaded {
             return;
         }
-        self.loaded = true;
         let parsed;
         let saved = match saved {
             Value::String(text) => match serde_json::from_str::<Value>(text) {
@@ -229,6 +228,14 @@ impl DraftStore {
             },
             other => other,
         };
+        let invalid_root = !saved.is_null() && !saved.is_object();
+        let invalid_drafts = saved.get("drafts").is_some_and(|value| !value.is_object());
+        if invalid_root || invalid_drafts {
+            self.persistence_error = Some("Saved composer drafts have an invalid structure.".into());
+            return;
+        }
+        // Only a decoded snapshot can authorize saves and image garbage collection.
+        self.loaded = true;
         if let Some(drafts) = get(saved, "drafts").as_object() {
             for (key, value) in drafts {
                 if self.dirty_drafts.contains(key) {
@@ -829,6 +836,19 @@ mod image_tests {
         assert_eq!(draft["queue"], json!([{"messageId": "existing"}]));
         assert!(draft.get("pending").is_none());
         assert_eq!(store.draft(&other)["images"], json!([]));
+    }
+
+    #[test]
+    fn corrupt_drafts_never_authorize_image_collection_or_replacement() {
+        for saved in [json!("{partial"), json!("42"), json!({"drafts":[]})] {
+            let mut store = DraftStore::default();
+            store.load(&saved);
+            assert!(store.persistence_error.is_some());
+            assert!(!store.is_loaded());
+            store.update("key", json!({"text":"unsaved edit"}));
+            store.mark_dirty();
+            assert!(store.take_save().is_none());
+        }
     }
 
     #[test]

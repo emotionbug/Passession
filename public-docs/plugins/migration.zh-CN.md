@@ -6,9 +6,9 @@ nav: 迁移
 
 # 将插件迁移到原生后端运行时 {#migrate-a-plugin-to-the-native-backend-runtime}
 
-本文是 **0.13.1 源码迁移说明**，不是发布公告。旧 JavaScript/TypeScript 插件**不能在新运行时执行**。daemon 会拒绝旧运行时清单并给出原生迁移错误，同时保留安装记录和设置；不会启动 Node worker、安装解释器或静默删除/启用旧插件。`PASEO_PLUGIN_NODE`、`PASEO_PLUGIN_WORKER` 不是迁移机制。
+本文是 **0.13.1 源码迁移说明**，不是发布公告。旧 JavaScript/TypeScript 插件**不能在新运行时执行**。daemon 会拒绝旧运行时清单并给出原生迁移错误，同时保留安装记录和设置；不会启动 Node worker、安装解释器或静默删除/启用旧插件。`PSESS_PLUGIN_NODE`、`PSESS_PLUGIN_WORKER` 不是迁移机制。
 
-迁移需要真实移植，不是重命名入口或修改版本范围。已有 Rust 内置功能保持原生；Kiro 保持禁用，不属于本指南操作。外部 Agent CLI 是独立产品，不是 Paseo 插件运行时。
+迁移需要真实移植，不是重命名入口或修改版本范围。已有 Rust 内置功能保持原生；Kiro 保持禁用，不属于本指南操作。外部 Agent CLI 是独立产品，不是 PSESS 插件运行时。
 
 ## 1. 对插件分类 {#1-classify-the-plugin}
 
@@ -18,7 +18,7 @@ nav: 迁移
 | 生命周期事件/变换 | `Plugin::on`/`before`、取消和资源清理。 |
 | 设置 schema/迁移 | `SettingsDefinition`、`Plugin::settings`，兼容存储格式和 revision。 |
 | 直接 Provider | `Provider`/`Connection`、真实会话事件、权限和清理。 |
-| ACP 适配器 | `paseo_plugin::acp::AcpProvider` 接受命令或自有流，供应商扩展移植到 `AcpTransformer`。它替代 `runAcpProvider` 的功能，不兼容 JavaScript 源码 API。 |
+| ACP 适配器 | `psess_plugin::acp::AcpProvider` 接受命令或自有流，供应商扩展移植到 `AcpTransformer`。它替代 `runAcpProvider` 的功能，不兼容 JavaScript 源码 API。 |
 | 用量发现/获取 | `UsageSource`、显式输入校验及账号/凭据边界。 |
 | 界面、面板、侧边栏/标题组件、附件选择器、主题 | 没有可执行客户端插件对应项，移除旧 UI 注册。 |
 | React 时间线变换/渲染器 | 输出标准协议条目，重要输出不能依赖扩展代码。 |
@@ -28,14 +28,14 @@ nav: 迁移
 
 ## 2. 构建原生可执行文件 {#2-build-a-native-executable}
 
-以 `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` 为起点，随后移植实际行为。项目包括 `Cargo.toml`、`src/main.rs`、`paseo-plugin.json` 和作者文档。使用 Rust 1.100+、edition 2024 和真实 `paseo-plugin` crate，不要依赖未发布注册表版本。
+以 `psess plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` 为起点，随后移植实际行为。项目包括 `Cargo.toml`、`src/main.rs`、`paseo-plugin.json` 和作者文档。使用 Rust 1.100+、edition 2024 和真实 `psess-plugin` crate，不要依赖未发布注册表版本。
 
 ```json
 {
   "id": "review-tools",
   "runtime": "native",
   "requirements": { "paseo": ">=0.13.1" },
-  "server": { "executable": "target/release/paseo-plugin-server", "args": [] },
+  "server": { "executable": "target/release/psess-plugin-server", "args": [] },
   "build": [["cargo", "build", "--release", "--target-dir", "target"]]
 }
 ```
@@ -53,9 +53,9 @@ nav: 迁移
 | `on`/`before` | 异步 `(Value, Context) -> Result<Value>`；before 输入为 `{request: ...}`，null 保留请求。 |
 | 返回清理回调 | `Plugin::cleanup`，观察 `Context::cancellation`。 |
 | `defineSettings`/`registerSettings` | `SettingsDefinition::new(...).migrate(...)`、`Plugin::settings`。 |
-| 服务端 Paseo 客户端 | `context.daemon.client().await?` 返回 `Arc<paseo_client::DaemonClient>`。 |
-| Provider 注册 | `paseo_plugin::provider::{Provider, Connection, Events, Metadata}`。 |
-| 用量注册 | `UsageSource::new`、`Plugin::usage_source`、`paseo_plugin::usage` 类型/函数。 |
+| 服务端 PSESS 客户端 | `context.daemon.client().await?` 返回 `Arc<psess_client::DaemonClient>`。 |
+| Provider 注册 | `psess_plugin::provider::{Provider, Connection, Events, Metadata}`。 |
+| 用量注册 | `UsageSource::new`、`Plugin::usage_source`、`psess_plugin::usage` 类型/函数。 |
 | JavaScript 进程辅助函数 | 真实 Rust 进程所有权和平台清理，不是兼容包装。 |
 
 作者 SDK：[packages/plugin](../../packages/plugin/src/lib.rs)；宿主：[daemon 插件](../../packages/daemon/src/plugins.rs)；客户端：[Rust SDK 参考](../sdk/reference.zh-CN.md)。旧 SDK 导出不能证明支持 UI。
@@ -76,10 +76,10 @@ Provider 保留能力协商、提示回执、权限决定、取消、时间线�
 
 明确执行无损的**目录运行时迁移**：
 
-1. 用 `paseo plugin disable <id>` 禁用旧安装。
+1. 用 `psess plugin disable <id>` 禁用旧安装。
 2. 另行获取/构建可信原生移植，并执行 `--validate <directory> <daemon-version>`。
 3. 备份选定 daemon 配置/设置。只把既有 `plugins[<id>]` 配置条目改为 `{"source":"directory","path":"/absolute/path/to/native-plugin","enabled":false}`，保留安装 ID 和全部其他配置条目。
-4. 用 `paseo reload --json` 应用配置，再明确启用/重新加载同 ID，并查看状态/日志。
+4. 用 `psess reload --json` 应用配置，再明确启用/重新加载同 ID，并查看状态/日志。
 
 这样保留 `plugin-settings/<id>` 和旧托管收据/文件，但**不迁移旧托管来源记录**；来源管理命令可能继续报告旧来源迁移错误。托管收据/来源替换流程是单独缺少的能力，不能通过删除记录来掩盖。先在测试副本上操作，真实数据迁移前保留备份。
 
@@ -93,12 +93,12 @@ Git/Cargo 源码插件需要主机 Rust 工具链和声明构建依赖；预编�
 
 ```sh
 cargo build --release --target-dir target
-./target/release/paseo-plugin-server --validate . 0.13.1
-paseo plugin install /absolute/path/to/native-plugin
-paseo plugin ls <installed-id>
-paseo plugin logs <installed-id>
+./target/release/psess-plugin-server --validate . 0.13.1
+psess plugin install /absolute/path/to/native-plugin
+psess plugin ls <installed-id>
+psess plugin logs <installed-id>
 ```
 
-使用实际可执行文件名，Windows 加 `.exe`。修改后重新构建并执行 `paseo plugin reload <installed-id>`。根 `pluginsEnabled` 和安装启用状态都应允许执行。覆盖每个保留 RPC、钩子、设置/迁移、用量和真实 Provider 轮次/权限路径，包括活动时清理。`running` 和校验通过不代表行为覆盖。本文不声称已发布、部署或执行测试。
+使用实际可执行文件名，Windows 加 `.exe`。修改后重新构建并执行 `psess plugin reload <installed-id>`。根 `pluginsEnabled` 和安装启用状态都应允许执行。覆盖每个保留 RPC、钩子、设置/迁移、用量和真实 Provider 轮次/权限路径，包括活动时清理。`running` 和校验通过不代表行为覆盖。本文不声称已发布、部署或执行测试。
 
 仓库维护的可运行示例是 [workspace-inspector](index.zh-CN.md#run-the-repository-example)，不是旧 JavaScript 示例目录。纯客户端示例不能靠无操作后端变得有用，应明确说明不支持的功能。

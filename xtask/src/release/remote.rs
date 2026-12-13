@@ -147,7 +147,7 @@ fn trusted_asset_bytes(release: &Value, name: &str) -> Result<Vec<u8>> {
 }
 fn verify_remote_artifact(
     release: &Value,
-    reference: &paseo_protocol::components::ArtifactRef,
+    reference: &psess_protocol::components::ArtifactRef,
 ) -> Result<()> {
     let name = integrity::artifact_name(reference)?;
     let remote = asset(release, name)?;
@@ -193,10 +193,10 @@ fn verify_remote_artifact(
 }
 fn authenticate_inventory(
     tag: &str,
-    cache: &mut BTreeMap<String, paseo_protocol::components::ReleaseInventory>,
+    cache: &mut BTreeMap<String, psess_protocol::components::ReleaseInventory>,
     visiting: &mut BTreeSet<String>,
 ) -> Result<()> {
-    use paseo_protocol::components;
+    use psess_protocol::components;
     use sha2::Digest;
     if cache.contains_key(tag) {
         return Ok(());
@@ -368,7 +368,7 @@ pub(crate) fn authenticate_reuse(decision: &crate::components::plan::TargetPlan)
 pub(crate) fn prior_inventory(
     explicit_tag: Option<&str>,
 ) -> Result<(
-    Option<paseo_protocol::components::ReleaseInventory>,
+    Option<psess_protocol::components::ReleaseInventory>,
     BTreeMap<String, String>,
 )> {
     repository()?;
@@ -435,7 +435,7 @@ pub(crate) fn prior_inventory(
         let hash = provenance["plan"]["packageInputHash"]
             .as_str()
             .context("Missing package fingerprint")?;
-        paseo_protocol::components::validate_sha256(hash)?;
+        psess_protocol::components::validate_sha256(hash)?;
         hashes.insert(target.clone(), hash.into());
     }
     Ok((Some(inventory), hashes))
@@ -600,7 +600,7 @@ pub(super) fn publish() -> Result<()> {
             }
         }
     }
-    paseo_protocol::components::validate_inventory_provenance(&inventory, &origins, REPOSITORY)?;
+    psess_protocol::components::validate_inventory_provenance(&inventory, &origins, REPOSITORY)?;
     common::write_json(
         &dir.join(format!("components-{}.json", plan.channel)),
         &serde_json::to_value(&inventory)?,
@@ -819,7 +819,7 @@ pub(super) fn rollout() -> Result<()> {
             .get(&t.id())
             .and_then(|t| {
                 t.components
-                    .get(&paseo_protocol::components::ComponentId::App)
+                    .get(&psess_protocol::components::ComponentId::App)
             })
             .context("Missing app cohort")?;
         ensure!(
@@ -853,7 +853,7 @@ mod tests {
     use super::*;
     #[test]
     fn origin_assets_require_exact_url_hash_size_and_publisher() {
-        let reference = paseo_protocol::components::ArtifactRef {
+        let reference = psess_protocol::components::ArtifactRef {
             url:"https://github.com/emotionbug/Passession/releases/download/v0.13.26/component.tar.gz".into(),
             sha256:"a".repeat(64),size:42,format:"tar.gz".into(),origin_tag:"v0.13.26".into(),
         };

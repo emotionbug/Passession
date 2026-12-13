@@ -1,5 +1,5 @@
 //! Request correlation, owned observations and inbound message routing of one admitted
-//! connection (Flutter `PaseoClient._request`, `_receive`, `observe`, `_startObservation`,
+//! connection (Flutter `PsessClient._request`, `_receive`, `observe`, `_startObservation`,
 //! `_releaseObservation`), plus the GUI-facing request/operation/notify commands.
 use std::{
     cell::{Cell, RefCell},
@@ -10,10 +10,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_client::transport::decode_frame;
-use paseo_protocol::binary_frames::{
+use psess_client::transport::decode_frame;
+use psess_protocol::binary_frames::{
     TerminalOpcode, decode_terminal_frame, decode_terminal_resize, decode_terminal_snapshot,
 };
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ use crate::{
     },
 };
 
-/// Flutter `PaseoClient.request` default deadline.
+/// Flutter `PsessClient.request` default deadline.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Flutter `_sendQueueTimeout`: a request waits this long for a connection attempt.
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -835,7 +835,7 @@ pub(crate) fn terminal_input(
         return;
     };
     let frame =
-        paseo_protocol::binary_frames::encode_terminal_frame(TerminalOpcode::Input, slot, &data);
+        psess_protocol::binary_frames::encode_terminal_frame(TerminalOpcode::Input, slot, &data);
     if conn
         .control
         .send(Control::TerminalInput(frame.into()))

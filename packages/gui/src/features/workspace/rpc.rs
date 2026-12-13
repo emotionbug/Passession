@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use paseo_gui_core::{CoreError, CoreEvent, CoreHandle, RequestId};
+use psess_gui_core::{CoreError, CoreEvent, CoreHandle, RequestId};
 use serde_json::{Map, Value, json};
 
 /// A failed request as shown to the user.
@@ -214,7 +214,7 @@ pub fn send(core: &CoreHandle, host_id: &str, request_type: &str, fields: Value)
     core.request(host_id, message(request_type, fields), &response)
 }
 
-/// `PaseoClient._responseType`.
+/// `PsessClient._responseType`.
 pub fn response_type(request_type: &str) -> String {
     match request_type {
         "subscribe_terminals_request" => return "terminals_changed".into(),

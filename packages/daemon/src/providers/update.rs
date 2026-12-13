@@ -5,7 +5,7 @@ use super::{api::ProviderSpec, pi_omp::omp_update_command, registry::ProviderEnt
 use crate::{agent::admission::WorkGuard, state::AppState, transport::RequestContext};
 use chrono::{SecondsFormat, Utc};
 use output::{Output, Signals};
-use paseo_client::process::{self, CommandSpec, ManagedProcess};
+use psess_client::process::{self, CommandSpec, ManagedProcess};
 use semver::Version;
 use serde::Serialize;
 use serde_json::{Value, json};

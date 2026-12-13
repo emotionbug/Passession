@@ -3,7 +3,7 @@
 //! stay in its process group.
 
 use anyhow::{Context, Result, anyhow, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::{

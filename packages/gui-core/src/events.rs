@@ -123,7 +123,7 @@ impl EventQueue {
     pub(crate) fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             pending: Mutex::default(),
-            trace_ages: std::env::var_os("PASEO_FRAME_TRACE").as_deref()
+            trace_ages: std::env::var_os("PSESS_FRAME_TRACE").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
             wake,
         }
@@ -156,7 +156,7 @@ impl EventQueue {
                     (self.wake)();
                 }
                 eprintln!(
-                    "Paseo core event queue full for host {host_id:?}; skipped {} live updates and queued a refresh",
+                    "PSESS core event queue full for host {host_id:?}; skipped {} live updates and queued a refresh",
                     retired.len() + 1
                 );
                 return;

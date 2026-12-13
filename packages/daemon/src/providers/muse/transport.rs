@@ -18,7 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::{api::ProviderSpec, jsonl::LineReader};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 
 const FINGERPRINT: &str = "sha256:e0e163db6ccf00dbe68402ce55d6319b3edc33c421f31e9583b587b2de8a118f";
 const NOTIFICATION_COUNT: usize = 256;
@@ -424,7 +424,7 @@ impl Connection {
                 .unwrap_or(30_000),
         );
         let initialized = connection.request_with_timeout("initialize", json!({
-            "clientInfo": {"name": "paseo", "version": "1"},
+            "clientInfo": {"name": "psess", "version": "1"},
             "capabilities": {"experimentalApi": true, "requestedCapabilities": ["sessionMcp", "sessionListStream"]},
         }), startup_timeout).await;
         let initialized = match initialized {
@@ -699,7 +699,7 @@ impl Inner {
                 {
                     return Err(MuseError::new(
                         "notificationOverload",
-                        "Muse sent notifications faster than Paseo could process them; the session was closed to avoid losing updates.",
+                        "Muse sent notifications faster than PSESS could process them; the session was closed to avoid losing updates.",
                     ));
                 }
                 let notification = Notification {

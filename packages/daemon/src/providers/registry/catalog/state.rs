@@ -9,7 +9,7 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const GLOBAL: &str = "paseo:global";
+pub(super) const GLOBAL: &str = "psess:global";
 
 #[derive(Clone)]
 pub(crate) struct SnapshotRecord {

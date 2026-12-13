@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 /// Makepad sets WM_CLASS from argv[0]'s basename, the installed executable name.
 fn desktop_entry(command: &str) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Passession\nComment=Native client for local AI coding agents\nExec={command} %U\nIcon=sh.paseo.Paseo\nTerminal=false\nCategories=Development;\nMimeType=x-scheme-handler/paseo;\nStartupWMClass={}\n",
+        "[Desktop Entry]\nType=Application\nName=Passession\nComment=Native client for local AI coding agents\nExec={command} %U\nIcon=sh.psess.PSESS\nTerminal=false\nCategories=Development;\nMimeType=x-scheme-handler/psess;\nStartupWMClass={}\n",
         gui::desktop_executable("linux")
     )
 }
@@ -73,7 +73,7 @@ fn debian_depends(payload: &Path) -> Result<String> {
     let work = tempfile::tempdir()?;
     text(
         &work.path().join("debian/control"),
-        "Source: paseo-sessions\n\nPackage: paseo-sessions\nArchitecture: any\n",
+        "Source: psess-sessions\n\nPackage: psess-sessions\nArchitecture: any\n",
         0o644,
     )?;
     let mut elves = Vec::new();
@@ -94,13 +94,13 @@ fn debian_depends(payload: &Path) -> Result<String> {
     shlibdeps
         .current_dir(work.path())
         // Only "symbol not found": bundled distro libraries carry their own
-        // unused links, and libpaseo_tailscale keeps libpthread/libresolv for
+        // unused links, and libpsess_tailscale keeps libpthread/libresolv for
         // glibc before 2.34, which a newer build host reports as useless.
         .args(["-O", "--ignore-missing-info", "--warnings=1"])
         // Bundled daemon libraries resolve through their own RPATH.
         .arg(format!(
             "-l{}",
-            payload.join("opt/paseo-sessions/runtime/lib").display()
+            payload.join("opt/psess-sessions/runtime/lib").display()
         ));
     for elf in &elves {
         shlibdeps.arg(format!("-e{}", elf.display()));
@@ -198,29 +198,29 @@ pub(crate) fn desktop_input(
     );
     fs::create_dir_all(release()?)?;
     let stage = tempfile::Builder::new()
-        .prefix("paseo-gui-package-")
+        .prefix("psess-gui-package-")
         .tempdir()?;
     let mut artifacts = Vec::new();
     match platform()? {
         "linux" => {
             let appdir = stage.path().join("Passession.AppDir");
-            copy_tree(input, &appdir.join("usr/lib/paseo-sessions"))?;
+            copy_tree(input, &appdir.join("usr/lib/psess-sessions"))?;
             if let Some(archives) = bootstrap {
                 copy_tree(
                     archives,
-                    &appdir.join("usr/lib/paseo-sessions/component-bootstrap"),
+                    &appdir.join("usr/lib/psess-sessions/component-bootstrap"),
                 )?;
             }
             if !components {
                 libraries::appimage(&appdir)?;
-                build::refresh_runtime_hash(&appdir.join("usr/lib/paseo-sessions/runtime"))?;
+                build::refresh_runtime_hash(&appdir.join("usr/lib/psess-sessions/runtime"))?;
             }
             text(
                 &appdir.join("AppRun"),
-                "#!/bin/sh\nset -eu\nHERE=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexport PATH=\"$HERE/usr/bin:$PATH\"\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib/paseo-dependencies${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nif [ \"${1-}\" = \"--paseo-cli\" ]; then\n  shift\n  exec \"$HERE/usr/lib/paseo-sessions/runtime/paseo\" \"$@\"\nfi\nexec \"$HERE/usr/lib/paseo-sessions/paseo_sessions\" \"$@\"\n",
+                "#!/bin/sh\nset -eu\nHERE=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexport PATH=\"$HERE/usr/bin:$PATH\"\nexport LD_LIBRARY_PATH=\"$HERE/usr/lib/psess-dependencies${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nif [ \"${1-}\" = \"--psess-cli\" ]; then\n  shift\n  exec \"$HERE/usr/lib/psess-sessions/runtime/psess\" \"$@\"\nfi\nexec \"$HERE/usr/lib/psess-sessions/psess-sessions\" \"$@\"\n",
                 0o755,
             )?;
-            let entry = desktop_entry("paseo_sessions");
+            let entry = desktop_entry("psess-sessions");
             text(&appdir.join("sh.paseo.Paseo.desktop"), &entry, 0o644)?;
             // appimagetool validates the AppStream metadata against the
             // installed desktop file (`appstreamcli validate-tree`).
@@ -229,13 +229,13 @@ pub(crate) fn desktop_input(
                 &entry,
                 0o644,
             )?;
-            let metainfo = packaging()?.join("desktop/sh.paseo.Paseo.metainfo.xml");
+            let metainfo = packaging()?.join("desktop/sh.psess.PSESS.metainfo.xml");
             copy_tree(
                 &metainfo,
                 &appdir.join("usr/share/metainfo/sh.paseo.Paseo.appdata.xml"),
             )?;
             let icon = packaging()?.join("desktop/icon.png");
-            copy_tree(&icon, &appdir.join("sh.paseo.Paseo.png"))?;
+            copy_tree(&icon, &appdir.join("sh.psess.PSESS.png"))?;
             copy_tree(&icon, &appdir.join(".DirIcon"))?;
             let runtime = env::var_os("APPIMAGE_RUNTIME_FILE").context("Set APPIMAGE_RUNTIME_FILE to a pinned AppImage type-2 runtime; cargo xtask appimage-tools provisions it")?;
             let runtime = absolute(runtime)?;
@@ -260,20 +260,20 @@ pub(crate) fn desktop_input(
             )?;
             artifacts.push(image);
             let deb = stage.path().join("deb");
-            copy_tree(input, &deb.join("opt/paseo-sessions"))?;
+            copy_tree(input, &deb.join("opt/psess-sessions"))?;
             text(
-                &deb.join("usr/bin/paseo-sessions"),
-                "#!/bin/sh\nexec /opt/paseo-sessions/paseo_sessions \"$@\"\n",
+                &deb.join("usr/bin/psess-sessions"),
+                "#!/bin/sh\nexec /opt/psess-sessions/psess-sessions \"$@\"\n",
                 0o755,
             )?;
             text(
                 &deb.join("usr/share/applications/sh.paseo.Paseo.desktop"),
-                desktop_entry("/usr/bin/paseo-sessions"),
+                desktop_entry("/usr/bin/psess-sessions"),
                 0o644,
             )?;
             copy_tree(
                 &icon,
-                &deb.join("usr/share/icons/hicolor/512x512/apps/sh.paseo.Paseo.png"),
+                &deb.join("usr/share/icons/hicolor/512x512/apps/sh.psess.PSESS.png"),
             )?;
             copy_tree(
                 &metainfo,
@@ -286,7 +286,7 @@ pub(crate) fn desktop_input(
             text(
                 &deb.join("DEBIAN/control"),
                 format!(
-                    "Package: paseo-sessions\nVersion: {}\nArchitecture: {}\nMaintainer: Paseo contributors <hello@moboudra.com>\nSection: devel\nPriority: optional\nDepends: {depends}\nRecommends: {DEBIAN_RECOMMENDS}\nDescription: Passession native client\n",
+                    "Package: psess-sessions\nVersion: {}\nArchitecture: {}\nMaintainer: PSESS contributors <hello@moboudra.com>\nSection: devel\nPriority: optional\nConflicts: paseo-sessions\nReplaces: paseo-sessions\nDepends: {depends}\nRecommends: {DEBIAN_RECOMMENDS}\nDescription: Passession native client\n",
                     version()?,
                     if arch()? == "x64" { "amd64" } else { "arm64" }
                 ),
@@ -314,7 +314,7 @@ pub(crate) fn desktop_input(
                         payload.join(gui::desktop_executable("windows")),
                         payload.join(crate::tailnet::library_name("windows")?),
                         payload.join(crate::app_updater::executable_name("windows")),
-                        payload.join("runtime/paseo.exe"),
+                        payload.join("runtime/psess.exe"),
                     ],
                     stage.path(),
                 )?;
@@ -525,7 +525,7 @@ pub fn daemon(args: &[String]) -> Result<()> {
     );
     let identity = build::release_identity()?;
     let stage = tempfile::Builder::new()
-        .prefix("paseo-daemon-package-")
+        .prefix("psess-daemon-package-")
         .tempdir()?;
     let runtime = stage.path().join("runtime");
     build::bundle_raw_runtime(&runtime, "release", "standalone-archive")?;
@@ -537,7 +537,7 @@ pub fn daemon(args: &[String]) -> Result<()> {
         "tar.gz"
     };
     let name = format!(
-        "Paseo-Daemon-{}-{}-{}.{format}",
+        "PSESS-Daemon-{}-{}-{}.{format}",
         version()?,
         platform()?,
         arch()?
@@ -586,7 +586,7 @@ mod tests {
     fn archive_roundtrip_retains_payload_and_executable_mode() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = directory.path().join("runtime");
-        text(&runtime.join("paseo"), "native fixture", 0o755).unwrap();
+        text(&runtime.join("psess"), "native fixture", 0o755).unwrap();
         text(&runtime.join("skills/example.txt"), "asset", 0o644).unwrap();
         let output = directory.path().join("runtime.tar.gz");
         archive(&runtime, &output, false).unwrap();
@@ -604,7 +604,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::metadata(extracted.join("paseo"))
+                fs::metadata(extracted.join("psess"))
                     .unwrap()
                     .permissions()
                     .mode()

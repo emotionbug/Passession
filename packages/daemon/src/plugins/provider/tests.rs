@@ -47,7 +47,7 @@ fn exact_mcp_preapproval_is_required_even_for_an_empty_policy() {
     assert!(mapping::require_capabilities(&["permission.tool_policy".into()], &open).is_ok());
     let mut value = config();
     value["toolPolicy"] =
-        json!({"preapproved":[{"kind":"mcp","server":"paseo","tool":"agents_create"}]});
+        json!({"preapproved":[{"kind":"mcp","server":"psess","tool":"agents_create"}]});
     schema::session_config(&mut value).unwrap();
     assert_eq!(
         value["toolPolicy"]["preapproved"][0]["tool"],
@@ -284,11 +284,11 @@ fn session_configuration_keeps_exact_tool_policy_and_strips_parent_runtime() {
     let context = LaunchContext {
         agent_id: "agent".into(),
         home: "/fixture".into(),
-        executable: "/fixture/paseo".into(),
+        executable: "/fixture/psess".into(),
         env: [
             ("KEEP".into(), "value".into()),
             ("CLAUDECODE".into(), "1".into()),
-            ("PASEO_NODE_ENV".into(), "test".into()),
+            ("PSESS_NODE_ENV".into(), "test".into()),
             ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
         ]
         .into(),
@@ -298,7 +298,7 @@ fn session_configuration_keeps_exact_tool_policy_and_strips_parent_runtime() {
         tool_executor: None,
         cancel: CancellationToken::new(),
     };
-    let config = json!({"cwd":"/workspace","systemPrompt":"  ","daemonAppendSystemPrompt":"daemon text","modeId":"plan","thinkingOptionId":"high","featureValues":{"toggle":true},"toolPolicy":{"preapproved":[{"kind":"mcp","server":"paseo","tool":"agents_list"}]},"title":null});
+    let config = json!({"cwd":"/workspace","systemPrompt":"  ","daemonAppendSystemPrompt":"daemon text","modeId":"plan","thinkingOptionId":"high","featureValues":{"toggle":true},"toolPolicy":{"preapproved":[{"kind":"mcp","server":"psess","tool":"agents_list"}]},"title":null});
     let result = mapping::session_config(&config, &context, false).unwrap();
     assert_eq!(result["env"], json!({"KEEP":"value"}));
     assert_eq!(result["systemPrompt"], "daemon text");

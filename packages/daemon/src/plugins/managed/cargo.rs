@@ -75,7 +75,7 @@ fn validate_identity(name: &str, target: &Value) -> Result<()> {
 
 async fn fetch(url: &str, limit: usize) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
-        .user_agent(format!("paseo/{}", crate::VERSION))
+        .user_agent(format!("psess/{}", crate::VERSION))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;

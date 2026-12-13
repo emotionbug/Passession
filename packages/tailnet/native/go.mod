@@ -1,4 +1,4 @@
-module tailscale.com/paseo-libtailscale
+module tailscale.com/psess-libtailscale
 
 go 1.27.5
 

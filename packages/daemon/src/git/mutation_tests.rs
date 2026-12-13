@@ -195,7 +195,7 @@ fn selected_commit_cleaned_up(root: &Path) -> anyhow::Result<()> {
             !entry?
                 .file_name()
                 .to_string_lossy()
-                .starts_with("paseo-selected-")
+                .starts_with("psess-selected-")
         );
     }
     Ok(())

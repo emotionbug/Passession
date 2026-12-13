@@ -296,7 +296,7 @@ impl Session {
             self.request(
                 Method::PUT,
                 &format!(
-                    "/api/experimental/session/{}/instructions/entries/paseo",
+                    "/api/experimental/session/{}/instructions/entries/psess",
                     component(&self.id)
                 ),
                 &[],

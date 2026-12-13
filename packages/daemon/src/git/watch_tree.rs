@@ -1,6 +1,6 @@
 use super::{command, scheduler};
 use anyhow::{Result, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

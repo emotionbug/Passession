@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub(super) fn supported() -> bool {
-    let supported = paseo_browser::webview_supported();
+    let supported = psess_browser::webview_supported();
     if !supported {
         static REPORTED: std::sync::Once = std::sync::Once::new();
         REPORTED.call_once(|| makepad_widgets::log!("Web views unavailable in this browser"));
@@ -16,7 +16,7 @@ pub(super) fn supported() -> bool {
 }
 
 pub(super) struct WebView {
-    view: paseo_browser::WebView,
+    view: psess_browser::WebView,
     events: Rc<RefCell<Vec<WebViewEvent>>>,
 }
 
@@ -27,7 +27,7 @@ impl WebView {
         let events = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&events);
         let view =
-            paseo_browser::WebView::open(&page, &options.html, BRIDGE, &config, move |event| {
+            psess_browser::WebView::open(&page, &options.html, BRIDGE, &config, move |event| {
                 let event = match event {
                     Ok(message) => parse_message(message),
                     Err(error) => Some(WebViewEvent::Failed(error.to_owned())),

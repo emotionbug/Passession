@@ -75,7 +75,7 @@ impl ListRequest<'_> {
         let mut total = 0;
         let mut loading = false;
         let mut revision = Sha256::new();
-        revision.update(b"paseo:remote-model-catalog:v1");
+        revision.update(b"psess:remote-model-catalog:v1");
         serde_json::to_writer(
             crate::digest::DigestWriter(&mut revision),
             &(self.server_id, self.cwd, self.provider, query.as_deref()),

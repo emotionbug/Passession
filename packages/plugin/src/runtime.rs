@@ -109,12 +109,12 @@ async fn manifest(directory: &Path, version: &str) -> Result<Value> {
     if let Some(requirement) = manifest.pointer("/requirements/paseo") {
         let range: node_semver::Range = requirement
             .as_str()
-            .ok_or_else(|| anyhow!("Invalid Paseo requirement"))?
+            .ok_or_else(|| anyhow!("Invalid PSESS requirement"))?
             .parse()?;
         let version: node_semver::Version = version.parse()?;
         ensure!(
             range.satisfies(&version),
-            "Plugin requires Paseo {range}; daemon is {version}"
+            "Plugin requires PSESS {range}; daemon is {version}"
         );
     }
     Ok(manifest)
@@ -264,7 +264,7 @@ async fn run_loop<R: AsyncBufRead + Unpin>(
             match kind {
                 "shutdown"=>break,
                 "hook.cancel"=> {if let Some(cancel)=requests.get(string(&message,"requestId")?){cancel.cancel();}},
-                "paseo_frame"|"paseo_close"=>context.daemon.incoming(message)?,
+                "psess_frame"|"psess_close"=>context.daemon.incoming(message)?,
                 "provider.connect"=> {
                     let id=string(&message,"connectionId")?.to_owned();
                     let provider_id=string(&message,"providerId")?;

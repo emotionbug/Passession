@@ -17,7 +17,7 @@ pub(crate) async fn handover(
     cancel: &CancellationToken,
 ) -> Result<bool> {
     ensure!(instance.desktop_managed, "Not a legacy desktop supervisor");
-    let mut connect = crate::client::ConnectOptions::new(paseo_client::DaemonTarget::Instance {
+    let mut connect = crate::client::ConnectOptions::new(psess_client::DaemonTarget::Instance {
         home: home.to_owned(),
     });
     connect.timeout = Duration::from_secs(5);

@@ -2,7 +2,7 @@
 
 use super::{Checkout, number, required, version};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_client::process::{self, CommandSpec, ManagedProcess};
+use psess_client::process::{self, CommandSpec, ManagedProcess};
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

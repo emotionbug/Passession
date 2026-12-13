@@ -217,7 +217,7 @@ impl Router {
         }
     }
 
-    /// `PaseoShortcutRouter.handle`. Returns `Some` when the key was consumed.
+    /// `PsessShortcutRouter.handle`. Returns `Some` when the key was consumed.
     pub fn handle_key(
         &mut self,
         cx: &mut Cx,

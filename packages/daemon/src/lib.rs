@@ -1,14 +1,14 @@
 /// The independently released daemon component, not the collection or GUI version.
-pub const VERSION: &str = match option_env!("PASEO_DAEMON_VERSION") {
+pub const VERSION: &str = match option_env!("PSESS_DAEMON_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
 
-pub fn component_identity() -> paseo_protocol::components::ComponentIdentity {
-    paseo_protocol::components::ComponentIdentity {
+pub fn component_identity() -> psess_protocol::components::ComponentIdentity {
+    psess_protocol::components::ComponentIdentity {
         version: VERSION.into(),
-        source_sha: option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or("").into(),
-        input_hash: option_env!("PASEO_COMPONENT_INPUT_HASH")
+        source_sha: option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or("").into(),
+        input_hash: option_env!("PSESS_COMPONENT_INPUT_HASH")
             .unwrap_or("")
             .into(),
         abi_version: 1,

@@ -1,18 +1,18 @@
 //! Session-scoped comparisons, read-only debates, independent review and Goal Mode.
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 use super::handoff::{Destination, destinations};
 use super::workflows::Body;
 use super::{ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, desk, inbox};
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, response_message, ui::Ui};
+use crate::shell::{PsessShell, response_message, ui::Ui};
 
 const MODES: [&str; 5] = ["compare", "debate", "build", "review", "goal"];
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut ops = SheetOps::new(ui);
     let mut sheet = Decisions::new(desk::location(ui, &target), target);
     sheet.request(&mut ops, json!({"action":"get"}), false);

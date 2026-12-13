@@ -1,5 +1,5 @@
 // Starts the Passession web client: instantiates `app.wasm` (wasm32-wasip1) with Makepad's
-// `env` bridge, a browser WASI preview1 and the `paseo` imports of `packages/browser/src/lib.rs`
+// `env` bridge, a browser WASI preview1 and the `psess` imports of `packages/browser/src/lib.rs`
 // (both files change together), then hands the instance to Makepad's WebGL front end.
 import {WasmWebGL} from "./makepad_platform/web_gl.js";
 import {init_env} from "./makepad_wasm_bridge/wasm_bridge.js";
@@ -15,10 +15,10 @@ const view = () => new DataView(memory().buffer);
 const bytes = (ptr, len) => new Uint8Array(memory().buffer, ptr, len);
 const text = (ptr, len) => decoder.decode(bytes(ptr, len));
 
-// Copies `data` into a `paseo_alloc` buffer; the receiving export takes ownership.
+// Copies `data` into a `psess_alloc` buffer; the receiving export takes ownership.
 function give(data) {
     if (data.length === 0) return 0;
-    const ptr = instance.exports.paseo_alloc(data.length);
+    const ptr = instance.exports.psess_alloc(data.length);
     bytes(ptr, data.length).set(data);
     return ptr;
 }
@@ -140,7 +140,7 @@ function openWebView(id, page, html, bridge, config) {
     const frame = document.createElement("iframe");
     const view = {clip, frame, bridge: null};
     try {
-        initForm ??= new Function("window", `${bridge}\nreturn window.paseoInit;`)({});
+        initForm ??= new Function("window", `${bridge}\nreturn window.psessInit;`)({});
         // Parse elsewhere, inertly. A form may not install a refresh, a nested browsing
         // context or a base URL. Adopt the nodes after the trusted srcdoc's CSP is active;
         // do not serialize them back into HTML and reparse them in the live document.
@@ -158,7 +158,7 @@ function openWebView(id, page, html, bridge, config) {
         const send = (message, failed = 0) => queueMicrotask(() => {
             if (webViews.get(id) !== view) return;
             const data = encoder.encode(message);
-            instance.exports.paseo_webview_event(id, give(data), data.length, failed);
+            instance.exports.psess_webview_event(id, give(data), data.length, failed);
         });
         clip.style.cssText = "position:fixed;overflow:hidden;overflow:clip;visibility:hidden;z-index:1";
         frame.style.cssText = "position:absolute;border:0;display:block;transform-origin:0 0;visibility:hidden";
@@ -238,7 +238,7 @@ function placeWebView(id, x, y, width, height, clipX, clipY, clipWidth, clipHeig
 
 function socketEvent(id, kind, data = null, code = 0) {
     const ptr = data ? give(data) : 0;
-    instance.exports.paseo_ws_event(id, kind, ptr, data ? data.length : 0, code);
+    instance.exports.psess_ws_event(id, kind, ptr, data ? data.length : 0, code);
 }
 
 // 1 when the open socket `id` queued `frame()`, 0 when it is not open or the browser refused it.
@@ -253,7 +253,7 @@ function send(id, frame) {
     }
 }
 
-const paseo = {
+const psess = {
     ws_open(id, ptr, len) {
         let socket;
         try {
@@ -306,7 +306,7 @@ const paseo = {
         if (!view?.bridge) return;
         try {
             new Function("window", "document", text(ptr, len))(
-                {paseo: view.bridge}, view.frame.contentDocument,
+                {psess: view.bridge}, view.frame.contentDocument,
             );
         } catch (error) {
             console.warn("Could not run form bridge code", error);
@@ -371,7 +371,7 @@ const paseo = {
         const failed = (kind, message = "") => {
             if (!settle()) return;
             const data = encoder.encode(message);
-            instance.exports.paseo_fetch_failed(id, kind, give(data), data.length);
+            instance.exports.psess_fetch_failed(id, kind, give(data), data.length);
         };
         globalThis.fetch(url, {headers, credentials: "omit", redirect: "manual", signal: controller.signal})
             .then(async (response) => {
@@ -383,7 +383,7 @@ const paseo = {
                     response.body?.cancel().catch(() => {});
                     if (!settle()) return;
                     const kind = encoder.encode(response.headers.get("content-type") ?? "");
-                    return instance.exports.paseo_fetch_done(id, response.status, 0, 0, give(kind), kind.length);
+                    return instance.exports.psess_fetch_done(id, response.status, 0, 0, give(kind), kind.length);
                 }
                 const chunks = [];
                 let size = 0;
@@ -406,7 +406,7 @@ const paseo = {
                 }
                 if (!settle()) return;
                 const kind = encoder.encode(response.headers.get("content-type") ?? "");
-                instance.exports.paseo_fetch_done(id, response.status, give(body), body.length, give(kind), kind.length);
+                instance.exports.psess_fetch_done(id, response.status, give(body), body.length, give(kind), kind.length);
             })
             .catch((error) => failed(0, String(error?.message ?? error)));
     },
@@ -443,14 +443,14 @@ const paseo = {
                     const name = encoder.encode(file.name);
                     const mime = encoder.encode(file.type);
                     const data = new Uint8Array(await file.arrayBuffer());
-                    instance.exports.paseo_pick_file(id, give(name), name.length, give(mime), mime.length, give(data), data.length);
+                    instance.exports.psess_pick_file(id, give(name), name.length, give(mime), mime.length, give(data), data.length);
                 }
             } catch (error) {
                 const message = encoder.encode(String(error?.message ?? error));
-                instance.exports.paseo_pick_failed(id, give(message), message.length);
+                instance.exports.psess_pick_failed(id, give(message), message.length);
                 return;
             }
-            instance.exports.paseo_pick_done(id);
+            instance.exports.psess_pick_done(id);
         };
         input.onchange = finish;
         input.oncancel = finish;
@@ -466,7 +466,7 @@ const module = await WebAssembly.compileStreaming(fetch("./app.wasm"));
 // `log` is libghostty-vt's diagnostic output (freestanding Zig build).
 const env = {_post_signal: () => {}, log: (ptr, len) => console.warn(text(ptr, len))};
 const attach = init_env(env);
-instance = await WebAssembly.instantiate(module, {env, wasi_snapshot_preview1: wasi(), paseo});
+instance = await WebAssembly.instantiate(module, {env, wasi_snapshot_preview1: wasi(), psess});
 attach(instance);
 instance._has_thread_support = false;
 instance._memory = instance.exports.memory;

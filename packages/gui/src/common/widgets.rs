@@ -1,4 +1,4 @@
-//! Paseo primitives (Flutter `ui/controls.dart`, `ui/common.dart` building blocks). Each one
+//! PSESS primitives (Flutter `ui/controls.dart`, `ui/common.dart` building blocks). Each one
 //! repaints from the runtime [`Palette`] on every draw, so theme switches apply without
 //! reloading DSL. Use them in DSL with `use crate::common::widgets::*;`.
 
@@ -294,7 +294,7 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::theme::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub PointerShield = {{PointerShield}} {}
 
@@ -328,54 +328,54 @@ live_design! {
 
     pub PLabel = {{PLabel}} {
         width: Fit, height: Fit,
-        draw_regular: { text_style: <PASEO_FONT_REGULAR> {} }
-        draw_medium: { text_style: <PASEO_FONT_MEDIUM> {} }
-        draw_mono: { text_style: <PASEO_FONT_MONO> {} }
+        draw_regular: { text_style: <PSESS_FONT_REGULAR> {} }
+        draw_medium: { text_style: <PSESS_FONT_MEDIUM> {} }
+        draw_mono: { text_style: <PSESS_FONT_MONO> {} }
     }
 
     pub PButton = {{PButton}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PIconButton = {{PIconButton}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PIcon = {{PIcon}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PSwitch = {{PSwitch}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PCheckbox = {{PCheckbox}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PSegmented = {{PSegmented}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub Divider = {{Divider}} {
         width: Fill, height: 1,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub StatusMark = {{StatusMark}} {
         width: 14, height: 14,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub Spinner = {{Spinner}} {
         width: 16, height: 16,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     pub PTextFieldBase = {{PTextField}} {}
@@ -387,7 +387,7 @@ live_design! {
             padding: { left: 12, right: 12, top: 6, bottom: 6 }
             margin: 0,
             empty_text: "",
-            draw_text: { text_style: <PASEO_FONT_REGULAR> {} }
+            draw_text: { text_style: <PSESS_FONT_REGULAR> {} }
         }
     }
 }
@@ -2317,7 +2317,7 @@ pub struct PTextField {
     /// (muted while focused), 8px padding, 70% white hint on dark palettes.
     #[live(false)]
     bare: bool,
-    /// The select search row look (`showPaseoSelect`): no fill, no border, 12px vertical padding.
+    /// The select search row look (`showPsessSelect`): no fill, no border, 12px vertical padding.
     #[live(false)]
     plain: bool,
     /// `TextField(minLines/maxLines)` multi-line entry: Enter inserts a newline.

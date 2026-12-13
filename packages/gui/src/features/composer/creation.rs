@@ -9,7 +9,7 @@ use super::i18n::t;
 use super::json::*;
 use super::service::{AfterFlush, ComposerService, PanelNotice, Pending, offline_code};
 use crate::common::{PanelTarget, TabPlacement, UiEffect};
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,7 +372,7 @@ impl ComposerService {
             CreationStep::Recover(_) => match result {
                 Ok(payload) => {
                     if let Some(error) =
-                        paseo_gui_core::response_error(&payload, "creation.subscribe.request")
+                        psess_gui_core::response_error(&payload, "creation.subscribe.request")
                     {
                         return self
                             .run_finished(draft_key, Outcome::Failed(unknown(error.message)));

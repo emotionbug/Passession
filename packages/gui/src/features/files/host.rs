@@ -38,7 +38,7 @@ pub fn feature(ui: &UiContext, host_id: &str, key: &str) -> bool {
 
 /// The cwd of a workspace: its `workspaceDirectory` on that host.
 pub fn workspace_directory(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     host_id: &str,
     workspace_id: &str,
 ) -> Option<String> {
@@ -126,8 +126,8 @@ pub fn add_to_chat(host_id: &str, workspace_id: &str, attachments: Vec<Value>) {
     crate::features::composer::add_workspace_attachments(host_id, workspace_id, attachments, None);
 }
 
-pub fn platform() -> Option<paseo_gui_platform::PlatformHandle> {
-    paseo_gui_platform::platform()
+pub fn platform() -> Option<psess_gui_platform::PlatformHandle> {
+    psess_gui_platform::platform()
 }
 
 /// Desktop chooses a path before downloading; mobile exports the staged file.

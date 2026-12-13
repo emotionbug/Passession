@@ -1,7 +1,7 @@
 //! Model search shares the composer's in-flight snapshot and selection rules.
 //! A catalog belongs to one host/directory; activation belongs to one tab.
 
-use paseo_gui_core::CoreEvent;
+use psess_gui_core::CoreEvent;
 use serde_json::{Value, json};
 
 use super::results::{self, Icon, Kind, ResultRow, Run, Section};
@@ -72,7 +72,7 @@ impl Catalog {
                     self.request = None;
                     match result {
                         Ok(payload)
-                            if paseo_gui_core::response_error(
+                            if psess_gui_core::response_error(
                                 payload,
                                 "get_providers_snapshot_request",
                             )

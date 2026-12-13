@@ -95,9 +95,9 @@ async fn supervise_child(app: &AppState, listen: &str) -> Result<()> {
         .arg(&app.home)
         .arg("--listen")
         .arg(listen)
-        .env_remove("PASEO_NATIVE_OPTIONS")
-        .env_remove("PASEO_NATIVE_SUPERVISOR")
-        .env_remove("PASEO_NATIVE_TOKEN")
+        .env_remove("PSESS_NATIVE_OPTIONS")
+        .env_remove("PSESS_NATIVE_SUPERVISOR")
+        .env_remove("PSESS_NATIVE_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
@@ -168,7 +168,7 @@ pub fn run_child(args: impl Iterator<Item = OsString>) -> Result<i32> {
     // A dedicated thread keeps EOF detection independent of the toolkit's event
     // loop, including while it is blocked tracking an open native menu.
     std::thread::Builder::new()
-        .name("paseo-tray-parent".into())
+        .name("psess-tray-parent".into())
         .spawn(move || {
             watch_parent(stdin.lock(), &parent_lost);
             std::thread::sleep(CHILD_EXIT_TIMEOUT / 2);

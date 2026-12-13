@@ -101,7 +101,7 @@ impl<'a> Request<'a> {
         let mut total = 0;
         let mut hash = self.model_id.is_none().then(Sha256::new);
         if let Some(hash) = &mut hash {
-            hash.update(b"paseo:model-catalog:v1");
+            hash.update(b"psess:model-catalog:v1");
             serde_json::to_writer(
                 crate::digest::DigestWriter(hash),
                 &(self.provider, self.query),

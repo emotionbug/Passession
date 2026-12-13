@@ -6,11 +6,11 @@ nav: 脚本与服务
 
 # 项目脚本与服务
 
-会话使用所选主机上的现有目录。Paseo 不会创建或删除 Git worktree，不运行 worktree setup/teardown 钩子，也不为会话准备分支。请在正常的项目工作流中显式安装依赖和准备文件。
+会话使用所选主机上的现有目录。PSESS 不会创建或删除 Git worktree，不运行 worktree setup/teardown 钩子，也不为会话准备分支。请在正常的项目工作流中显式安装依赖和准备文件。
 
 ## 脚本与服务 {#scripts-and-services}
 
-在项目的 `paseo.json` 中定义具名命令：
+在项目的 `psess.json` 中定义具名命令：
 
 ```json
 {
@@ -19,7 +19,7 @@ nav: 脚本与服务
     "lint": { "command": "npm run lint" },
     "web": {
       "type": "service",
-      "command": "npm run dev -- --port $PASEO_PORT",
+      "command": "npm run dev -- --port $PSESS_PORT",
       "port": 3000
     }
   }
@@ -31,16 +31,16 @@ nav: 脚本与服务
 通过 [CLI](/docs/cli#scripts) 选择目录或会话：
 
 ```bash
-paseo script ls --cwd ~/dev/my-app
-paseo script start web --agent <agent-id>
-paseo script stop web --agent <agent-id>
+psess script ls --cwd ~/dev/my-app
+psess script start web --agent <agent-id>
+psess script stop web --agent <agent-id>
 ```
 
 ## 服务端口 {#service-ports}
 
-让服务绑定 `$PASEO_PORT`。脚本中显式设置的 `port` 优先；省略时动态分配，默认向操作系统请求可用的临时端口。
+让服务绑定 `$PSESS_PORT`。脚本中显式设置的 `port` 优先；省略时动态分配，默认向操作系统请求可用的临时端口。
 
-端口策略保留历史配置键。daemon 的 `config.json` 中，`worktrees.servicePorts` 提供默认值；项目 `paseo.json` 中的 `worktree.servicePorts` 覆盖它。这些设置只分配服务端口，不创建 worktree：
+端口策略保留历史配置键。daemon 的 `config.json` 中，`worktrees.servicePorts` 提供默认值；项目 `psess.json` 中的 `worktree.servicePorts` 覆盖它。这些设置只分配服务端口，不创建 worktree：
 
 ```json
 {
@@ -48,7 +48,7 @@ paseo script stop web --agent <agent-id>
     "servicePorts": { "range": "3000-4000" }
   },
   "scripts": {
-    "web": { "type": "service", "command": "npm run dev -- --port $PASEO_PORT" }
+    "web": { "type": "service", "command": "npm run dev -- --port $PSESS_PORT" }
   }
 }
 ```
@@ -57,7 +57,7 @@ paseo script stop web --agent <agent-id>
 
 ## 服务 URL 与环境 {#service-urls-and-environment}
 
-使用 Paseo 返回的服务 URL。daemon 的反向代理支持 WebSocket 升级。本地 URL 形如：
+使用 PSESS 返回的服务 URL。daemon 的反向代理支持 WebSocket 升级。本地 URL 形如：
 
 ```text
 http://<script>--<branch>--<project>.localhost:<daemon-port>
@@ -67,9 +67,9 @@ http://<script>--<branch>--<project>.localhost:<daemon-port>
 
 服务获得：
 
-- `$PASEO_PORT`：该服务的端口。
-- `$PASEO_URL`：该服务的代理 URL。
-- `$PASEO_SERVICE_<NAME>_PORT` 和 `$PASEO_SERVICE_<NAME>_URL`：同一内部目录归属下其他服务的信息。名称转为大写，非字母数字字符变为 `_`。
+- `$PSESS_PORT`：该服务的端口。
+- `$PSESS_URL`：该服务的代理 URL。
+- `$PSESS_SERVICE_<NAME>_PORT` 和 `$PSESS_SERVICE_<NAME>_URL`：同一内部目录归属下其他服务的信息。名称转为大写，非字母数字字符变为 `_`。
 - `$HOST`：daemon 本地或网络服务策略选择的绑定地址。
 
 停止脚本会释放其运行进程。关闭日志视图只停止观察。归档会话或定时运行不会删除目录或 Git worktree。

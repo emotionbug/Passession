@@ -16,13 +16,13 @@ A directory belongs to a host. Equal paths on different hosts stay separate. Emp
 
 Choose **New Session**, select a host and project or browse to an existing host-side directory, then choose your model and enter a task. Chat starts a session directly. Choose **Launch → Terminal** for an interactive shell instead.
 
-Several sessions can use the same directory. They share its files, so coordinate edits when running agents in parallel. Paseo does not create, switch, clean up or delete Git worktrees for sessions. An existing Git worktree is usable like any other local directory; manage its branches and directory with your own Git workflow.
+Several sessions can use the same directory. They share its files, so coordinate edits when running agents in parallel. PSESS does not create, switch, clean up or delete Git worktrees for sessions. An existing Git worktree is usable like any other local directory; manage its branches and directory with your own Git workflow.
 
 From a terminal:
 
 ```bash
-paseo run --cwd ~/dev/my-app "implement authentication"
-paseo run --cwd ~/dev/my-app "review the changes"
+psess run --cwd ~/dev/my-app "implement authentication"
+psess run --cwd ~/dev/my-app "review the changes"
 ```
 
 When an agent creates another agent, parentage is independent of directory selection. See [parallel tasks](/docs/parallel-development) and [MCP](/docs/mcp#mental-model).
@@ -42,12 +42,12 @@ A project is a registered root on a daemon host. It can be a Git repository or a
 Use [CLI project commands](/docs/cli#projects) to register, list or rename projects:
 
 ```bash
-paseo project create ~/dev/my-app
-paseo project ls
+psess project create ~/dev/my-app
+psess project ls
 ```
 
 ## History and files
 
 Closing a tab only closes the view. It does not archive the session, stop a service or delete files. History reopens the same conversation. Existing session IDs, drafts and stored histories remain available, including sessions whose directories are Git worktrees.
 
-Use **Git Log** to inspect commits and **Commit** to review and commit selected changes. Open source and Markdown files beside your session. Named commands and development services live in [`paseo.json`](/docs/worktrees#scripts-and-services), with read-only output logs. For a web project's UI, use an external browser; the native client has no embedded browser.
+Use **Git Log** to inspect commits and **Commit** to review and commit selected changes. Open source and Markdown files beside your session. Named commands and development services live in [`psess.json`](/docs/worktrees#scripts-and-services), with read-only output logs. For a web project's UI, use an external browser; the native client has no embedded browser.

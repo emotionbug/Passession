@@ -12,7 +12,7 @@ use super::kit::{
 use super::rpc::{Pending, array_of, payload, require_success, str_of};
 use super::scripts;
 use crate::common::UiContext;
-use paseo_gui_core::CoreEvent;
+use psess_gui_core::CoreEvent;
 
 live_design! {
     use link::theme::*;
@@ -28,7 +28,7 @@ live_design! {
         input = {
             padding: 12.
             is_read_only: true
-            draw_text: { text_style: <PASEO_FONT_MONO> { line_spacing: 1.6 } }
+            draw_text: { text_style: <PSESS_FONT_MONO> { line_spacing: 1.6 } }
         }
     }
 

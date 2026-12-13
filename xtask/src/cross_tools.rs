@@ -60,11 +60,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let directory = options
         .get("--root")
         .map(|path| PathBuf::from(*path))
-        .or_else(|| env::var_os("PASEO_CROSS_ROOT").map(PathBuf::from))
+        .or_else(|| env::var_os("PSESS_CROSS_ROOT").map(PathBuf::from))
         .unwrap_or(
             dirs::home_dir()
                 .context("Home directory unavailable")?
-                .join(".cache/paseo-cross"),
+                .join(".cache/psess-cross"),
         );
     fs::create_dir_all(&directory)?;
     let directory = directory.canonicalize()?;
@@ -112,7 +112,7 @@ pub fn run(args: &[String]) -> Result<()> {
             !value.contains(['\r', '\n']),
             "GitHub environment value contains a newline"
         );
-        writeln!(file, "PASEO_CROSS_ROOT={value}")?;
+        writeln!(file, "PSESS_CROSS_ROOT={value}")?;
     }
     println!(
         "Provisioned {id}: {}",
@@ -432,7 +432,7 @@ fn windows(
         ("RC_x86_64_pc_windows_msvc", rc),
         ("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", linker),
         ("ZIG", ghostty),
-        ("PASEO_CROSS_GO_CC", go_cc),
+        ("PSESS_CROSS_GO_CC", go_cc),
     ] {
         put(environment, key, &path)?;
     }
@@ -491,7 +491,7 @@ fn apple(
         ),
     )?;
     for (key, path) in [
-        ("PASEO_CROSS_GO_CC", cc.clone()),
+        ("PSESS_CROSS_GO_CC", cc.clone()),
         ("CC_aarch64_apple_darwin", cc.clone()),
         ("CXX_aarch64_apple_darwin", cc.clone()),
         ("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", cc),

@@ -1,11 +1,11 @@
 # Optional child image: agent CLIs and JavaScript extensions, NOT daemon needs.
-# Build: docker build -f docker/Dockerfile.agents.example -t paseo-with-agents .
-# Then set image: paseo-with-agents in docker/docker-compose.example.yml.
+# Build: docker build -f docker/Dockerfile.agents.example -t psess-with-agents .
+# Then set image: psess-with-agents in docker/docker-compose.example.yml.
 # Node 24 is installed explicitly because the selected npm-distributed provider
-# CLIs need it. The default Paseo image contains neither Node nor npm.
+# CLIs need it. The default PSESS image contains neither Node nor npm.
 ARG NODE_IMAGE=node:24-bookworm-slim
 FROM ${NODE_IMAGE} AS provider-node
-FROM ghcr.io/getpaseo/paseo:latest
+FROM ghcr.io/emotionbug/psess:latest
 
 USER root
 COPY --from=provider-node /usr/local/bin/node /usr/local/bin/node
@@ -17,7 +17,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # Optional JS backend extensions use the base image's worker/compiler assets.
 # For an extensions-only image, omit the npm install above, retain the Node COPY,
 # and set this executable path. React/UI extensions are not supported.
-ENV PASEO_PLUGIN_NODE=/usr/local/bin/node
+ENV PSESS_PLUGIN_NODE=/usr/local/bin/node
 
 # Keep root here: the base entrypoint prepares mounted directories without
-# recursive chown, then drops the daemon and launched agents to user paseo.
+# recursive chown, then drops the daemon and launched agents to user psess.

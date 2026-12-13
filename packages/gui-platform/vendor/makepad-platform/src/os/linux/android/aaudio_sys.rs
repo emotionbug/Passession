@@ -43,7 +43,7 @@ unsafe extern "C" fn(
 ),
 >;
 
-// Paseo: libaaudio exists from API 26; resolve it at runtime (see ndk_dynamic.rs).
+// PSESS: libaaudio exists from API 26; resolve it at runtime (see ndk_dynamic.rs).
 super::ndk_dynamic::dynamic_ndk_library! {
     "libaaudio.so", AAudioApi, aaudio_api;
     fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> aaudio_result_t = AAUDIO_ERROR_UNAVAILABLE;

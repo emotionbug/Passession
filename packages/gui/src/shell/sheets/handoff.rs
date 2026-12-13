@@ -1,7 +1,7 @@
 //! Review a portable copy of a session's context without sending or switching the source.
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 use super::desk::binding::Session;
@@ -11,7 +11,7 @@ use crate::common::paint::rect;
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::features::composer::{self, agent_form, controls_model};
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{PaseoShell, hosts, response_message};
+use crate::shell::{PsessShell, hosts, response_message};
 use crate::theme::{ControlSize, control_height};
 
 const PROMPT_BYTES: usize = 12 * 1024;
@@ -25,12 +25,12 @@ const SECTIONS: [(&str, &str); 6] = [
     ("unresolved", "handoff.sections.unresolved"),
 ];
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     open_at_cursor(shell, cx, ui, target, json!({}));
 }
 
 pub(crate) fn open_at_cursor(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     mut target: PanelTarget,

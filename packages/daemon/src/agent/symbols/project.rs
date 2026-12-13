@@ -33,7 +33,7 @@ impl Snapshot {
         let base = env::temp_dir().canonicalize().context(SNAPSHOT)?;
         ensure!(!base.starts_with(&plan.checkout), SNAPSHOT);
         let dir = tempfile::Builder::new()
-            .prefix("paseo-symbols-")
+            .prefix("psess-symbols-")
             .tempdir_in(base)
             .context(SNAPSHOT)?;
         #[cfg(unix)]

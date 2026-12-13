@@ -44,11 +44,11 @@ func signerSubject(t *testing.T, der []byte) authenticodeIdentity {
 }
 
 func TestAuthenticodePublisherContinuityUsesVerifiedSubjectDER(t *testing.T) {
-	paseo := pkix.Name{CommonName: "Paseo", Organization: []string{"Paseo"}, Country: []string{"US"}}
-	installed := signerSubject(t, codeSigningCertificate(t, paseo, 1))
+	psess := pkix.Name{CommonName: "PSESS", Organization: []string{"PSESS"}, Country: []string{"US"}}
+	installed := signerSubject(t, codeSigningCertificate(t, psess, 1))
 	// A renewed certificate keeps the publisher with a new key and serial.
-	renewed := signerSubject(t, codeSigningCertificate(t, paseo, 2))
-	other := signerSubject(t, codeSigningCertificate(t, pkix.Name{CommonName: "Paseo", Organization: []string{"Other"}, Country: []string{"US"}}, 3))
+	renewed := signerSubject(t, codeSigningCertificate(t, psess, 2))
+	other := signerSubject(t, codeSigningCertificate(t, pkix.Name{CommonName: "PSESS", Organization: []string{"Other"}, Country: []string{"US"}}, 3))
 	unsigned := authenticodeIdentity{}
 	for _, c := range []struct {
 		name                 string
@@ -68,7 +68,7 @@ func TestAuthenticodePublisherContinuityUsesVerifiedSubjectDER(t *testing.T) {
 }
 
 func TestCertificateSubjectRejectsMalformedDER(t *testing.T) {
-	der := codeSigningCertificate(t, pkix.Name{CommonName: "Paseo"}, 1)
+	der := codeSigningCertificate(t, pkix.Name{CommonName: "PSESS"}, 1)
 	for name, input := range map[string][]byte{
 		"truncated":     der[:len(der)-1],
 		"trailing data": append(bytes.Clone(der), 0),

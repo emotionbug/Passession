@@ -141,7 +141,7 @@ impl Session {
             }
         });
         *runtime.pump.lock().await = Some(pump);
-        let result=runtime.rpc.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"paseo","version":env!("CARGO_PKG_VERSION")}}),Some(runtime.provider.options.startup_timeout)).await;
+        let result=runtime.rpc.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"psess","version":env!("CARGO_PKG_VERSION")}}),Some(runtime.provider.options.startup_timeout)).await;
         match result {
             Ok(value) if value["protocolVersion"] == 1 => {
                 *runtime.agent.lock().unwrap() = value
@@ -324,10 +324,10 @@ impl Session {
         let config = &input["config"];
         let cwd = text(config, "cwd")?;
         let mut params =
-            json!({"cwd":cwd,"mcpServers":mapping::mcp_servers(config)?,"_meta":{"_paseo":{}}});
+            json!({"cwd":cwd,"mcpServers":mapping::mcp_servers(config)?,"_meta":{"_psess":{}}});
         for key in ["systemPrompt", "providerOptions", "toolPolicy", "persist"] {
             if let Some(value) = config.get(key) {
-                params["_meta"]["_paseo"][key] = value.clone();
+                params["_meta"]["_psess"][key] = value.clone();
             }
         }
         let native = input["persistence"]["data"]["sessionId"].as_str();

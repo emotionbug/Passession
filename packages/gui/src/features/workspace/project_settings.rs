@@ -1,5 +1,5 @@
 //! Project settings (Flutter `project_settings_panel.dart`, original
-//! `project-settings-screen.tsx`): `paseo.json` scripts, metadata generation
+//! `project-settings-screen.tsx`): `psess.json` scripts, metadata generation
 //! instructions, revision-checked saves, and the project name/icon editor.
 
 use super::kit::{WaModalWidgetExt, WaModalWidgetRefExt};
@@ -19,9 +19,9 @@ use super::rpc::{Pending, object_of, require_success, str_of};
 use super::select::{SelectOption, SelectRequest, WaSelectWidgetRefExt};
 use crate::common::widgets::PSwitchWidgetRefExt;
 use crate::common::{UiContext, UiEffect};
-use paseo_client::RequestOptions;
+use psess_client::RequestOptions;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_gui_platform::{PickFilesOptions, PlatformAction, PlatformValue, platform};
+use psess_gui_platform::{PickFilesOptions, PlatformAction, PlatformValue, platform};
 
 live_design! {
     use link::theme::*;
@@ -1400,7 +1400,7 @@ fn read_icon_file(path: &std::path::Path) -> Result<String, String> {
 /// `importProjectIconFromUrl`: an image URL uploads its bytes; a website offers its declared
 /// non-SVG `<link rel=icon>`s, then `/favicon.ico`, at most eight candidates.
 async fn import_icon_from_url(
-    core: &paseo_gui_core::CoreHandle,
+    core: &psess_gui_core::CoreHandle,
     host: &str,
     url: &str,
 ) -> Result<String, String> {

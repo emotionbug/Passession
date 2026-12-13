@@ -32,7 +32,7 @@ impl Drop for WorkerGuard {
 
 fn worker_identity(home: &Path) -> Result<DaemonInstance> {
     let expected: DaemonInstance = serde_json::from_str(
-        &std::env::var("PASEO_NATIVE_SUPERVISOR")
+        &std::env::var("PSESS_NATIVE_SUPERVISOR")
             .context("Worker must be launched by the native supervisor")?,
     )?;
     let actual = lock::read(home)?.context("Supervisor lock disappeared")?;
@@ -63,7 +63,7 @@ fn supervisor_is_parent(pid: u32) -> bool {
 fn heartbeat_line(token: &str) -> String {
     format!(
         "{}\n",
-        json!({"type":"paseo:supervisor-heartbeat","token":token})
+        json!({"type":"psess:supervisor-heartbeat","token":token})
     )
 }
 
@@ -77,7 +77,7 @@ fn supervisor_periodic_check_requires_the_actual_parent() {
 
 pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
     let owner = worker_identity(&app.home)?;
-    let token = std::env::var("PASEO_NATIVE_TOKEN").context("Missing supervisor channel token")?;
+    let token = std::env::var("PSESS_NATIVE_TOKEN").context("Missing supervisor channel token")?;
     let heartbeat = heartbeat_line(&token);
     let app = Arc::downgrade(app);
     let lost = CancellationToken::new();
@@ -89,7 +89,7 @@ pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
     // read at runtime shutdown. This dedicated OS thread is never joined: process
     // exit closes it, while the async ownership guard remains fully cancellable.
     std::thread::Builder::new()
-        .name("paseo-supervisor-control".into())
+        .name("psess-supervisor-control".into())
         .spawn(move || {
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
@@ -111,7 +111,7 @@ pub fn attach_worker(app: &Arc<crate::state::AppState>) -> Result<WorkerGuard> {
                         if value["token"].as_str() != Some(token.as_str()) {
                             continue;
                         }
-                        if value["type"] == "paseo:graceful-shutdown" {
+                        if value["type"] == "psess:graceful-shutdown" {
                             thread_shutdown.cancel();
                             return;
                         }
@@ -157,11 +157,11 @@ pub fn publish_worker_ready(listen: &str, server_id: &str) -> Result<()> {
     if listen.is_empty() || server_id.is_empty() {
         bail!("Worker readiness requires listen and server identity");
     }
-    let token = std::env::var("PASEO_NATIVE_TOKEN").context("Missing supervisor channel token")?;
+    let token = std::env::var("PSESS_NATIVE_TOKEN").context("Missing supervisor channel token")?;
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(
         &mut stdout,
-        &json!({"type":"paseo:ready","token":token,"listen":listen,"serverId":server_id,"version":crate::VERSION,"sourceSha":option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or("")}),
+        &json!({"type":"psess:ready","token":token,"listen":listen,"serverId":server_id,"version":crate::VERSION,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or("")}),
     )?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
@@ -200,12 +200,12 @@ impl WorkerExit {
 
 pub(super) fn stopping_message(token: &str, exit: WorkerExit) -> Value {
     // `restart` remains for supervisors that predate `reason`.
-    json!({"type":"paseo:stopping","token":token,"restart":exit == WorkerExit::Restart,"reason":exit.reason()})
+    json!({"type":"psess:stopping","token":token,"restart":exit == WorkerExit::Restart,"reason":exit.reason()})
 }
 
 /// The independent supervisor owns the teardown deadline, including restarts and failures.
 pub fn publish_worker_stopping(exit: WorkerExit) -> Result<()> {
-    let token = std::env::var("PASEO_NATIVE_TOKEN").context("Missing supervisor channel token")?;
+    let token = std::env::var("PSESS_NATIVE_TOKEN").context("Missing supervisor channel token")?;
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer(&mut stdout, &stopping_message(&token, exit))?;
     stdout.write_all(b"\n")?;
@@ -271,6 +271,10 @@ pub async fn run_internal(command: &str, args: &[String]) -> Result<i32> {
         bail!("Internal daemon home must be absolute")
     }
     let rest = &args[2..];
+    if matches!(command, "__launcher" | "__update-executor" | "__supervisor") {
+        // Never log into a predecessor's home on a rejected launch.
+        super::managed::check_profile(&home).await?;
+    }
     let managed = match (command, rest) {
         ("__launcher", []) => Some(super::managed::run_launcher(&home, false).await),
         ("__launcher", [flag]) if flag == "--standalone" => {
@@ -292,7 +296,7 @@ pub async fn run_internal(command: &str, args: &[String]) -> Result<i32> {
         bail!("Internal daemon entry requires --home PATH");
     }
     let options: Value = serde_json::from_str(
-        &std::env::var("PASEO_NATIVE_OPTIONS").unwrap_or_else(|_| "{}".into()),
+        &std::env::var("PSESS_NATIVE_OPTIONS").unwrap_or_else(|_| "{}".into()),
     )?;
     match command {
         "__worker" => {
@@ -324,7 +328,7 @@ impl DurableLog {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(Value::Null);
         // As for every other setting, a launch override wins over the stored value.
-        let env_size = std::env::var("PASEO_LOG_FILE_ROTATE_SIZE").ok();
+        let env_size = std::env::var("PSESS_LOG_FILE_ROTATE_SIZE").ok();
         let size = env_size
             .as_deref()
             .and_then(parse_size)
@@ -335,7 +339,7 @@ impl DurableLog {
                     .and_then(parse_size)
             })
             .unwrap_or(10 * 1024 * 1024);
-        let env_count = std::env::var("PASEO_LOG_FILE_ROTATE_COUNT")
+        let env_count = std::env::var("PSESS_LOG_FILE_ROTATE_COUNT")
             .ok()
             .and_then(|value| {
                 value
@@ -440,7 +444,7 @@ async fn drain<R: AsyncRead + Unpin>(
                 && let Ok(value) = serde_json::from_slice::<Value>(line)
                 && matches!(
                     value["type"].as_str(),
-                    Some("paseo:ready" | "paseo:stopping")
+                    Some("psess:ready" | "psess:stopping")
                 )
                 && value["token"].as_str() == Some(token.as_str())
             {
@@ -519,7 +523,7 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
             let token=uuid::Uuid::new_v4().to_string();
             let heartbeat_bytes = heartbeat_line(&token);
             let mut command=Command::new(&executable);
-            command.arg("__worker").arg("--home").arg(home).env("PASEO_NATIVE_OPTIONS",serde_json::to_string(&options)?).env("PASEO_NATIVE_SUPERVISOR",serde_json::to_string(&lock.instance)?).env("PASEO_NATIVE_TOKEN",&token).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            command.arg("__worker").arg("--home").arg(home).env("PSESS_NATIVE_OPTIONS",serde_json::to_string(&options)?).env("PSESS_NATIVE_SUPERVISOR",serde_json::to_string(&lock.instance)?).env("PSESS_NATIVE_TOKEN",&token).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
             // Updates may rename/remove the installation root; never inherit its
             // old directory handle into the replacement worker.
             command.current_dir(home);
@@ -541,7 +545,7 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
                     status=child.wait()=>break status?,
                     event=events.recv(),if events_open=>{
                         if let Some(event)=event{
-                            if event["type"] == "paseo:stopping" {
+                            if event["type"] == "psess:stopping" {
                                 // Any announcement, failures included, arms the 10s teardown deadline.
                                 worker_shutdown.get_or_insert(WorkerExit::from_stopping(&event));
                                 deadline.get_or_insert(tokio::time::Instant::now()+Duration::from_secs(10));
@@ -557,7 +561,7 @@ async fn run_supervisor(home: &Path, options: Value) -> Result<i32> {
                             ready=true;
                         }else{events_open=false;}
                     },
-                    _=stop.cancelled(),if !stopping=>{stopping=true;deadline=Some(tokio::time::Instant::now()+Duration::from_secs(10));let bytes=format!("{}\n",json!({"type":"paseo:graceful-shutdown","token":token}));let _=tokio::time::timeout(Duration::from_secs(1),input.write_all(bytes.as_bytes())).await;},
+                    _=stop.cancelled(),if !stopping=>{stopping=true;deadline=Some(tokio::time::Instant::now()+Duration::from_secs(10));let bytes=format!("{}\n",json!({"type":"psess:graceful-shutdown","token":token}));let _=tokio::time::timeout(Duration::from_secs(1),input.write_all(bytes.as_bytes())).await;},
                     _=heartbeat.tick()=>{
                         if deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline){force_worker(&mut child,&worker).await?;}
                         if last_refresh.elapsed()>=Duration::from_secs(30){if let Err(error)=lock.refresh(){tracing::error!(%error,"Supervisor PID lock ownership lost");stop.cancel();}last_refresh=tokio::time::Instant::now();}

@@ -10,7 +10,7 @@ category: Sessions
 
 Use the native client to give several coding agents independent tasks, review their changes, and run project scripts. Each task runs as a session in an existing directory, alongside conversations, source/Markdown views, diffs and read-only script logs.
 
-Start with the [desktop app](/docs#desktop-app-recommended), existing local directories for your tasks, and at least one [coding agent installed and authenticated](/docs/supported-providers). Prepare separate checkouts yourself if the tasks need independent files or branches. Existing Git worktrees are usable as local directories; Paseo does not create or manage them.
+Start with the [desktop app](/docs#desktop-app-recommended), existing local directories for your tasks, and at least one [coding agent installed and authenticated](/docs/supported-providers). Prepare separate checkouts yourself if the tasks need independent files or branches. Existing Git worktrees are usable as local directories; PSESS does not create or manage them.
 
 ## Start two tasks
 
@@ -31,13 +31,13 @@ Send corrections to that session's agent. To get another opinion, create a new s
 
 ## Run and test the app
 
-Run the project's test or development command through a configured project script or ask the agent to run it. Inspect the script's read-only output in Paseo. For manual interactive shell work, choose **New session → Launch → Terminal** to open a shell on the daemon host, or use your own external terminal.
+Run the project's test or development command through a configured project script or ask the agent to run it. Inspect the script's read-only output in PSESS. For manual interactive shell work, choose **New session → Launch → Terminal** to open a shell on the daemon host, or use your own external terminal.
 
 Separate directories have their own files, but processes still share the machine's network ports. Assign a different dev-server port to each running copy. Configure [project scripts and services](/docs/worktrees#scripts-and-services) for repeatable commands, and run any dependency setup explicitly.
 
 For a web project, open the service URL in an external browser. Ensure the URL is reachable from that browser's machine; `localhost` on another device is not the daemon host.
 
-Automated browser checks use your project's separately installed test tools or an explicitly configured external MCP service. Paseo does not embed a browser or inject its former browser-automation tools. Give any external tool concrete verification steps and review its actual results rather than treating an unexecuted test plan as success.
+Automated browser checks use your project's separately installed test tools or an explicitly configured external MCP service. PSESS does not embed a browser or inject its former browser-automation tools. Give any external tool concrete verification steps and review its actual results rather than treating an unexecuted test plan as success.
 
 ## Choose what to merge
 

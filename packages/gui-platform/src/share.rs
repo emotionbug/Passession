@@ -169,7 +169,7 @@ mod tests {
     fn inbound_share_accepts_links_as_text_and_cleans_invalid_or_abandoned_batches() {
         let dir = tempfile::tempdir().unwrap();
         let batch = dir.path().join("batch-share");
-        let text = "paseo://not-a-route";
+        let text = "psess://not-a-route";
         let share = parse(batch.clone(), &json!({"text":text,"files":[]})).unwrap();
         assert_eq!(share.text(), text);
         drop(share);

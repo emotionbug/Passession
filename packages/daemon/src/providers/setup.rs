@@ -4,7 +4,7 @@ use crate::{
     state::AppState,
     transport::{RequestContext, has_capability},
 };
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{

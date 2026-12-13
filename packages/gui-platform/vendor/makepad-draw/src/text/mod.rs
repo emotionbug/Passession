@@ -17,7 +17,7 @@ pub mod intern;
 pub mod layouter;
 pub mod loader;
 #[cfg(test)]
-mod paseo_font_tests;
+mod psess_font_tests;
 pub mod num;
 pub mod rasterizer;
 pub mod sdfer;

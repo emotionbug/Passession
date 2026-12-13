@@ -1,4 +1,4 @@
-// Executed by Pi's extension loader, never by a Paseo Node daemon.
+// Executed by Pi's extension loader, never by a PSESS Node daemon.
 import { readFileSync } from "node:fs";
 const config = JSON.parse(readFileSync(new URL("./runtime.json", import.meta.url), "utf8"));
 const decode = (value) => JSON.parse(Buffer.from(value.trim(), "base64url").toString("utf8"));
@@ -18,13 +18,13 @@ function capture(ctx, reason, requestId) {
   const manager = ctx.sessionManager;
   const call = (name) => (typeof manager[name] === "function" ? manager[name]() : undefined);
   ctx.ui.notify(
-    "PASEO_ENTRY_CAPTURE " +
+    "PSESS_ENTRY_CAPTURE " +
       JSON.stringify({
         reason,
         requestId,
         treeEntries: entries(manager.getEntries()),
         contextEntries: entries(manager.buildContextEntries()),
-        // Paseo trusts the native session file only when it ends at this live leaf.
+        // PSESS trusts the native session file only when it ends at this live leaf.
         persisted: call("isPersisted"),
         sessionFile: call("getSessionFile"),
         leafId: call("getLeafId"),
@@ -32,7 +32,7 @@ function capture(ctx, reason, requestId) {
     "info",
   );
 }
-export default function paseoIntegration(pi) {
+export default function psessIntegration(pi) {
   for (const [name, server] of Object.entries(config.mcpServers ?? {}))
     pi.registerMcpServer(name, server);
   const submitted = [];
@@ -50,7 +50,7 @@ export default function paseoIntegration(pi) {
         .find((agent) => agent.outputFile?.includes(event.sessionId));
       if (record)
         parent.ctx.ui.notify(
-          "PASEO_GOTGENES_CHILD_SESSION " +
+          "PSESS_GOTGENES_CHILD_SESSION " +
             JSON.stringify({ agentId: record.id, file: record.outputFile }),
           "info",
         );
@@ -65,7 +65,7 @@ export default function paseoIntegration(pi) {
       if (!found) continue;
       submitted.splice(i--, 1);
       ctx.ui.notify(
-        "PASEO_SUBMITTED_USER_ENTRY " + JSON.stringify({ entry: entry(found) }),
+        "PSESS_SUBMITTED_USER_ENTRY " + JSON.stringify({ entry: entry(found) }),
         "info",
       );
     }
@@ -84,26 +84,26 @@ export default function paseoIntegration(pi) {
     reportSubmitted(ctx);
     capture(ctx, "turn_end");
   });
-  pi.registerCommand("paseo_capture_entries", {
-    description: "Internal Paseo entry capture bridge",
+  pi.registerCommand("psess_capture_entries", {
+    description: "Internal PSESS entry capture bridge",
     handler: async (args, ctx) => capture(ctx, "command", decode(args).requestId),
   });
-  pi.registerCommand("paseo_tree", {
-    description: "Internal Paseo tree navigation bridge",
+  pi.registerCommand("psess_tree", {
+    description: "Internal PSESS tree navigation bridge",
     handler: async (args, ctx) => {
       const payload = decode(args);
       try {
         const result = await ctx.navigateTree(payload.targetId, { summarize: false });
-        pi.appendEntry("paseo_rewind", { targetId: payload.targetId });
+        pi.appendEntry("psess_rewind", { targetId: payload.targetId });
         capture(ctx, "tree_navigation");
         ctx.ui.notify(
-          "PASEO_COMMAND_RESULT " +
+          "PSESS_COMMAND_RESULT " +
             JSON.stringify({ requestId: payload.requestId, ok: true, result }),
           "info",
         );
       } catch (error) {
         ctx.ui.notify(
-          "PASEO_COMMAND_RESULT " +
+          "PSESS_COMMAND_RESULT " +
             JSON.stringify({
               requestId: payload.requestId,
               ok: false,

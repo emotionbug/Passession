@@ -19,6 +19,24 @@ use crate::{CoreError, ids::encode_component};
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 
+/// Mobile installations and explicit state directories keep their support root
+/// (including shared_preferences.json); only the native subtree changes names.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_native_profile(support: &Path) -> anyhow::Result<()> {
+    use psess_client::migration::{LEGACY_NATIVE_DIR, NATIVE_DIR, Profile, import_once};
+
+    anyhow::ensure!(
+        support.is_absolute(),
+        "Cannot resolve the application support directory"
+    );
+    import_once(
+        &support.join(LEGACY_NATIVE_DIR),
+        &support.join(NATIVE_DIR),
+        Profile::Native,
+    )?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Paths {
     pub app: PathBuf,
@@ -29,7 +47,11 @@ impl Paths {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             app: state_dir.to_path_buf(),
-            dir: state_dir.join("paseo-native"),
+            #[cfg(not(target_arch = "wasm32"))]
+            dir: state_dir.join(psess_client::migration::NATIVE_DIR),
+            // Browser storage uses file names under the existing origin-local prefix.
+            #[cfg(target_arch = "wasm32")]
+            dir: PathBuf::new(),
         }
     }
     fn state(&self) -> PathBuf {
@@ -79,7 +101,7 @@ pub(crate) fn read_file(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
     #[cfg(not(target_arch = "wasm32"))]
     return read_optional(path, |path| fs::read(path));
     #[cfg(target_arch = "wasm32")]
-    Ok(paseo_browser::storage_get(storage_key(path)).map(String::into_bytes))
+    Ok(psess_browser::storage_get(storage_key(path)).map(String::into_bytes))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -215,7 +237,7 @@ pub(crate) fn read_replica(
     #[cfg(not(target_arch = "wasm32"))]
     let contents = read_optional(&path, |path| fs::read_to_string(path))?;
     #[cfg(target_arch = "wasm32")]
-    let contents = paseo_browser::storage_get(storage_key(&path));
+    let contents = psess_browser::storage_get(storage_key(&path));
     let Some(contents) = contents else {
         return Ok(None);
     };
@@ -265,7 +287,7 @@ fn load_layouts(paths: &Paths, loaded: &mut Loaded) {
 
 #[cfg(target_arch = "wasm32")]
 fn load_layouts(paths: &Paths, loaded: &mut Loaded) {
-    for name in paseo_browser::storage_keys() {
+    for name in psess_browser::storage_keys() {
         load_layout(paths.dir.join(&name), &name, loaded);
     }
 }
@@ -283,7 +305,7 @@ fn load_layout(path: PathBuf, name: &str, loaded: &mut Loaded) {
     #[cfg(not(target_arch = "wasm32"))]
     let contents = fs::read_to_string(&path).ok();
     #[cfg(target_arch = "wasm32")]
-    let contents = paseo_browser::storage_get(name);
+    let contents = psess_browser::storage_get(name);
     let Some(contents) = contents else { return };
     if let Ok(layout @ Value::Object(_)) = serde_json::from_str::<Value>(&contents) {
         loaded.written_files.insert(path, contents);
@@ -308,7 +330,7 @@ pub(crate) fn load(paths: &Paths) -> Loaded {
         if version(&retained) > 1 {
             return Err(CoreError::new(
                 "STORAGE_NEWER",
-                "App state belongs to a newer Paseo version; it will not be overwritten.",
+                "App state belongs to a newer PSESS version; it will not be overwritten.",
                 false,
             ));
         }
@@ -432,7 +454,7 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), CoreError>
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), CoreError> {
     let key = storage_key(path);
-    if !paseo_browser::storage_set(key, contents) {
+    if !psess_browser::storage_set(key, contents) {
         return Err(CoreError::new(
             "STORAGE_IO",
             format!("Browser storage refused to save {key}"),
@@ -518,7 +540,11 @@ pub(crate) fn save(paths: &Paths, job: SaveJob) -> Result<SaveOutcome, CoreError
     let file_errors = job
         .files
         .into_iter()
-        .filter_map(|(path, contents)| atomic_write(&path, &contents).err().map(|error| (path, error)))
+        .filter_map(|(path, contents)| {
+            atomic_write(&path, &contents)
+                .err()
+                .map(|error| (path, error))
+        })
         .collect();
     Ok(SaveOutcome { state, file_errors })
 }
@@ -577,6 +603,48 @@ fn merge_state(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_import_restores_saved_hosts_layout_and_draft_images_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let old = dir.path().join("paseo-native");
+        fs::create_dir_all(old.join("composer-blobs")).unwrap();
+        fs::write(old.join("composer-blobs/image"), b"draft image").unwrap();
+        let state = br#"{"version":1,"preferences":{"theme":"dark"},"hosts":[{"serverId":"box","config":{"id":"c","label":"Box","endpoint":"example.test:6767"}}]}"#;
+        fs::write(old.join("state.json"), state).unwrap();
+        fs::write(old.join("layout-main.json"), br#"{"tabs":["chat"]}"#).unwrap();
+        let prefs = br#"{"flutter.paseo.chat.drafts.v1":"{\"blobId\":\"image\"}","flutter.paseo.relayProtected.key":true}"#;
+        fs::write(paths.prefs(), prefs).unwrap();
+
+        import_native_profile(dir.path()).unwrap();
+        let loaded = load(&paths);
+        assert!(loaded.writable);
+        assert_eq!(loaded.hosts[0].server_id, "box");
+        assert_eq!(loaded.preferences["theme"], "dark");
+        assert_eq!(loaded.layouts[MAIN_WINDOW]["tabs"], json!(["chat"]));
+        let values = prefs::load(&paths).values;
+        assert_eq!(values["paseo.relayProtected.key"], true);
+        assert_eq!(values["paseo.chat.drafts.v1"], r#"{"blobId":"image"}"#);
+        assert_eq!(
+            fs::read(paths.dir.join("composer-blobs/image")).unwrap(),
+            b"draft image"
+        );
+
+        fs::write(paths.state(), b"{}").unwrap();
+        import_native_profile(dir.path()).unwrap();
+        assert!(load(&paths).hosts.is_empty());
+        assert_eq!(fs::read(old.join("state.json")).unwrap(), state);
+        assert_eq!(fs::read(paths.prefs()).unwrap(), prefs);
+    }
+
+    #[test]
+    fn native_import_failure_does_not_initialize_empty_state() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("paseo-native"), b"not a directory").unwrap();
+        assert!(import_native_profile(dir.path()).is_err());
+        assert!(!Paths::new(dir.path()).dir.exists());
+    }
 
     #[cfg(unix)]
     fn try_lock_exclusive(file: &File) -> std::io::Result<()> {

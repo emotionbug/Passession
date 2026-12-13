@@ -1,6 +1,6 @@
 use super::mapping::{array, text};
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},

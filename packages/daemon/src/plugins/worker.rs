@@ -1,7 +1,7 @@
 use crate::{state::AppState, transport::OutboundFrame};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -89,13 +89,13 @@ impl PluginWorker {
                             if !["stdout","stderr"].contains(&stream) { bail!("Invalid plugin log stream"); }
                             if let Some(state) = app.upgrade() { logs.write(stream,&bytes,|stream,text| state.plugins.append_log(&worker.id,stream,text)); }
                         }
-                        "paseo_frame" => {
+                        "psess_frame" => {
                             let frame = if message["isBinary"] == true {
                                 OutboundFrame::Binary(STANDARD.decode(message["data"]["$bytes"].as_str().context("Invalid plugin binary frame")?)?.into())
                             } else { OutboundFrame::Text(message["data"].as_str().context("Invalid plugin text frame")?.to_owned()) };
                             tokio::select! { _ = stop.cancelled() => return Ok(()), result = incoming_tx.send(frame) => { result.context("Plugin internal session closed")?; } }
                         }
-                        "paseo_close" => { let _ = incoming_tx.send(OutboundFrame::Close { code:1000, reason:"Plugin closed".into() }).await; }
+                        "psess_close" => { let _ = incoming_tx.send(OutboundFrame::Close { code:1000, reason:"Plugin closed".into() }).await; }
                         "ready" => { validate_ready(&message)?; *worker.metadata.write().unwrap() = message.clone(); worker.reply("@ready", Ok(message)); }
                         "result" => worker.reply(message["requestId"].as_str().unwrap_or(""), Ok(message.get("output").cloned().unwrap_or(Value::Null))),
                         "error" => worker.reply(message["requestId"].as_str().unwrap_or(""), Err(anyhow!(message["error"].as_str().unwrap_or("Plugin request failed").to_owned()))),
@@ -275,7 +275,7 @@ pub async fn validate(
         directory.to_string_lossy().into_owned(),
         crate::VERSION.into(),
     ]);
-    let result = paseo_client::process::run(
+    let result = psess_client::process::run(
         CommandSpec {
             program: entry.executable.to_string_lossy().into_owned(),
             args,
@@ -446,8 +446,8 @@ fn run_session_bridge(
                         let Some(frame) = frame else { break; };
                         let Some(worker) = weak.upgrade() else { source_cancel.cancel(); if !joined { let _ = task.await; } return; };
                         let message = match frame {
-                            OutboundFrame::Text(data) => json!({"type":"paseo_frame","data":data,"isBinary":false}),
-                            OutboundFrame::Binary(data) => json!({"type":"paseo_frame","data":{"$bytes":STANDARD.encode(data)},"isBinary":true}),
+                            OutboundFrame::Text(data) => json!({"type":"psess_frame","data":data,"isBinary":false}),
+                            OutboundFrame::Binary(data) => json!({"type":"psess_frame","data":{"$bytes":STANDARD.encode(data)},"isBinary":true}),
                             OutboundFrame::Flush(ack) => { let _ = ack.send(Ok(())); continue; }
                             OutboundFrame::Close { .. } => break,
                             OutboundFrame::Ping(_) | OutboundFrame::Pong(_) => continue,
@@ -469,7 +469,7 @@ fn run_session_bridge(
             let Some(worker) = weak.upgrade() else {
                 return;
             };
-            if let Err(error) = worker.send(json!({"type":"paseo_close"})).await {
+            if let Err(error) = worker.send(json!({"type":"psess_close"})).await {
                 worker.fail(error.to_string());
                 return;
             }

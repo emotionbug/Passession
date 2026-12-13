@@ -101,7 +101,7 @@ impl AppState {
         // Under memory pressure systemd-oomd then kills the scope of the process
         // that caused it, not the daemon with every agent.
         #[cfg(target_os = "linux")]
-        match paseo_client::process::enable_service_scopes().await {
+        match psess_client::process::enable_service_scopes().await {
             Ok(Some(unit)) => {
                 tracing::info!(%unit, "Owned processes run in their own systemd scopes");
             }
@@ -369,7 +369,7 @@ pub async fn run_daemon(home: PathBuf, options: Value) -> Result<i32> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Cannot retire the migration credential"),
         }
-        tracing::info!(%listen,%server_id,version=crate::VERSION,"Paseo native daemon ready");
+        tracing::info!(%listen,%server_id,version=crate::VERSION,"PSESS native daemon ready");
         app.automation.start_background_maintenance();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if app.config.tray_enabled() {

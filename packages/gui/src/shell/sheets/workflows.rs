@@ -1,8 +1,8 @@
 //! Workspace-scoped workflow templates and daemon-owned run checkpoints.
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
-use paseo_protocol::workflows::{
+use psess_gui_core::{CoreError, CoreState};
+use psess_protocol::workflows::{
     FEATURE, MAX_MODEL_BYTES, MAX_NAME_BYTES, MAX_PROMPT_BYTES, MAX_PROVIDER_BYTES, MAX_STEPS,
     MAX_WORKFLOWS, Workflow, WorkflowAction as Action, WorkflowDefinition, WorkflowPhase as Phase,
     WorkflowRun, WorkflowStep,
@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ShellRegion, overlays, response_message};
+use crate::shell::{PsessShell, ShellRegion, overlays, response_message};
 
 use super::{
     ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, action_label, hint, separator,
 };
 use crate::shell::ui::Ui;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut ops = SheetOps::new(ui);
     let mut sheet = WorkflowsSheet::new(target);
     sheet.load(&mut ops, Refresh::List);
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn workflow_editor_uses_published_workspace_not_session_subdirectory_and_rejects_moves() {
-        use paseo_gui_core::DirectorySnapshot;
+        use psess_gui_core::DirectorySnapshot;
         use std::sync::Arc;
         let published = |directory: Option<&str>| {
             let mut state = CoreState::new(json!({"hosts":[{"serverId":"host","directoryKey":1,

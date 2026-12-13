@@ -5,9 +5,9 @@ use super::{
 use crate::common::{
     PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
 };
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -31,7 +31,7 @@ fn plain(s: &str) -> String {
     s.chars().map(|c|if c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {' '} else {c}).collect()
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut ops = SheetOps::new(ui);
     let mut sheet = Constellation {
         location: desk::location(ui, &target),

@@ -6,7 +6,7 @@ nav: 配置
 
 # Hub 配置 {#hub-configuration}
 
-每个组织触发器都是一个自包含的 YAML 文件。把触发器保存在你的仓库中，并用 `paseo hub deploy` 部署：
+每个组织触发器都是一个自包含的 YAML 文件。把触发器保存在你的仓库中，并用 `psess hub deploy` 部署：
 
 ```text
 .paseo/
@@ -16,7 +16,7 @@ nav: 配置
 
 ## 生成的起步触发器 {#generated-starter-trigger}
 
-在 Agent 要工作的仓库中运行 `paseo hub init`。设置流程会选择一个应用连接和一个可用的 Agent 运行时，询问哪个用户可以触发它，校验结果并写入一个文件，然后询问是否部署。交互式的 `paseo hub login` 会连接 daemon 并提示你运行这条命令；它不会写入触发器文件。
+在 Agent 要工作的仓库中运行 `psess hub init`。设置流程会选择一个应用连接和一个可用的 Agent 运行时，询问哪个用户可以触发它，校验结果并写入一个文件，然后询问是否部署。交互式的 `psess hub login` 会连接 daemon 并提示你运行这条命令；它不会写入触发器文件。
 
 对于名为 `my-team` 的 Slack 连接，生成的文档如下：
 
@@ -58,7 +58,7 @@ run:
 
 `continuation.mode: conversation` 让后续请求在同一个 Agent 的同一段 Provider 对话中进行。提示词要求 Agent 先回复，再调用 `hub.finish_execution`；只回复并不会结束执行。
 
-Discord 起步配置使用 `discord.mention`、你的 Discord 用户 ID 和 `discord.reply`。GitHub 起步配置使用 `github.issue_comment`，把仓库限制为当前的 GitHub 远程仓库，并同时要求 `@paseo` 和你的 GitHub 用户名。GitHub 起步配置没有显式的回复输出声明。
+Discord 起步配置使用 `discord.mention`、你的 Discord 用户 ID 和 `discord.reply`。GitHub 起步配置使用 `github.issue_comment`，把仓库限制为当前的 GitHub 远程仓库，并同时要求 `@psess` 和你的 GitHub 用户名。GitHub 起步配置没有显式的回复输出声明。
 
 设置流程在替换所选的触发器文件之前会先询问。它会保留其他触发器以及任何已有的旧配置包。在扩大 `from_users` 或 Agent 的权限之前，请阅读 [Hub 安全](/docs/hub/security)。
 
@@ -84,9 +84,9 @@ run:
 在仓库根目录运行：
 
 ```sh
-paseo hub login https://hub.example.com
-paseo hub deploy --dry-run
-paseo hub deploy
+psess hub login https://hub.example.com
+psess hub deploy --dry-run
+psess hub deploy
 ```
 
 两条部署命令都会按确定的路径顺序发现直接位于 `.paseo/triggers/*.yml` 的文件。CLI 会拒绝嵌套的文件、`.yaml` 扩展名、符号链接的触发器路径以及无法读取的文件。它不会搜索上级目录。
@@ -96,14 +96,14 @@ dry-run 会让 Hub 校验每个文档，但不保存版本。部署会先校验�
 地址的优先级：
 
 1. `--hub`
-2. `PASEO_HUB_URL`
+2. `PSESS_HUB_URL`
 3. 当前保存的登录
 4. `https://hub.paseo.sh`
 
 凭据的优先级：
 
 1. `--api-key`
-2. `PASEO_HUB_API_KEY`
+2. `PSESS_HUB_API_KEY`
 3. 与最终解析出的地址完全一致的已保存登录
 
 参数和环境变量中的密钥不会被保存。端点和凭据的行为在 deploy 和 dry-run 之间完全一致。
@@ -115,11 +115,11 @@ dry-run 会让 Hub 校验每个文档，但不保存版本。部署会先校验�
 显式选择旧版部署方式：
 
 ```sh
-paseo hub deploy --project my-project --dry-run
-paseo hub deploy --project my-project
+psess hub deploy --project my-project --dry-run
+psess hub deploy --project my-project
 ```
 
-这些命令会通过项目配置 API 发送完整的配置包。dry-run 只做校验，不会记录或激活版本。`paseo hub init` 不会创建或迁移这些配置包。
+这些命令会通过项目配置 API 发送完整的配置包。dry-run 只做校验，不会记录或激活版本。`psess hub init` 不会创建或迁移这些配置包。
 
 以下关于来源和版本的行为适用于旧版项目配置包。
 

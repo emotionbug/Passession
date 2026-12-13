@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use paseo_gui_core::CoreHandle;
+use psess_gui_core::CoreHandle;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn provider_setup_visibility_requires_an_enabled_opted_in_provider_and_owner_connection() {
         use crate::features::settings::host;
-        use paseo_gui_core::CoreState;
+        use psess_gui_core::CoreState;
 
         let admission =
             json!({"permissions":["daemon.manage"], "capabilities":{"provider_setup":true}});

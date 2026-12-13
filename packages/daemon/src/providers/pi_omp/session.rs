@@ -1221,7 +1221,7 @@ impl Inner {
             && frame["method"] == "notify"
             && let Some(message) = frame["message"].as_str()
         {
-            if let Some(payload) = message.strip_prefix("PASEO_SUBMITTED_USER_ENTRY ") {
+            if let Some(payload) = message.strip_prefix("PSESS_SUBMITTED_USER_ENTRY ") {
                 let value: Value = serde_json::from_str(payload)?;
                 let events = {
                     let mut state = self.state.lock().unwrap();
@@ -1231,11 +1231,11 @@ impl Inner {
                 self.accept_events(events).await?;
                 return Ok(());
             }
-            for marker in ["PASEO_ENTRY_CAPTURE ", "PASEO_COMMAND_RESULT "] {
+            for marker in ["PSESS_ENTRY_CAPTURE ", "PSESS_COMMAND_RESULT "] {
                 if let Some(payload) = message.strip_prefix(marker) {
                     let value: Value = serde_json::from_str(payload)?;
                     let mut state = self.state.lock().unwrap();
-                    if marker == "PASEO_ENTRY_CAPTURE " {
+                    if marker == "PSESS_ENTRY_CAPTURE " {
                         state.tree_entries =
                             value["treeEntries"].as_array().cloned().unwrap_or_default();
                         state.context_entries = value["contextEntries"]
@@ -1827,7 +1827,7 @@ impl Inner {
     /// Captures live Pi entries, then returns the native session file's history
     /// only when it provably reconstructs the live conversation.
     async fn pi_file_history(&self) -> Result<Option<history::History>> {
-        self.extension("paseo_capture_entries", json!({})).await?;
+        self.extension("psess_capture_entries", json!({})).await?;
         let (persistent, captured) = {
             let state = self.state.lock().unwrap();
             (
@@ -2625,7 +2625,7 @@ impl Session {
         let usage_env = json!(usage_env);
         let catalog_command =
             (!history_only && omp && spec.options["catalogDiscovery"] == "manual")
-                .then(|| format!("paseo-catalog-{}", uuid::Uuid::new_v4().simple()));
+                .then(|| format!("psess-catalog-{}", uuid::Uuid::new_v4().simple()));
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 config: config.clone(),
@@ -3881,7 +3881,7 @@ impl AgentSession for Session {
                 bail!("Pi rewind target {id} was not found in captured tree entries");
             }
             self.inner
-                .extension("paseo_tree", json!({"targetId":id}))
+                .extension("psess_tree", json!({"targetId":id}))
                 .await?;
         }
         self.inner.refresh().await?;
@@ -4194,7 +4194,7 @@ mod message_update_tests {
 #[cfg(all(test, unix))]
 mod resume_tests {
     use super::*;
-    use paseo_client::process::CommandSpec;
+    use psess_client::process::CommandSpec;
 
     async fn fixture(before: &Value, after: &Value) -> (Arc<Transport>, mpsc::Receiver<Value>) {
         let script = format!(

@@ -27,7 +27,7 @@ pub(super) fn supported() -> bool {
         return available;
     }
     match with_activity(|env, activity| {
-        env.call_method(activity, "paseoWebViewSupported", "()Z", &[])?
+        env.call_method(activity, "psessWebViewSupported", "()Z", &[])?
             .z()
     }) {
         Ok(available) => *AVAILABLE.get_or_init(|| available),
@@ -66,7 +66,7 @@ impl WebView {
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let html = wrap_html(&options.html, &options.theme);
-        let mut script = bootstrap(&options, "(message) => PaseoBridge.postMessage(message)");
+        let mut script = bootstrap(&options, "(message) => PsessBridge.postMessage(message)");
         // Android's navigation callbacks do not cover same-document fragments.
         script.push_str(
             r#"document.addEventListener("click", (event) => {
@@ -91,7 +91,7 @@ impl WebView {
                 let script = env.new_string(script)?;
                 env.call_method(
                     activity,
-                    "paseoWebViewCreate",
+                    "psessWebViewCreate",
                     "(JLjava/lang/String;Ljava/lang/String;I)V",
                     &[
                         JValue::Long(id),
@@ -120,7 +120,7 @@ impl WebView {
         let [x, y, width, height] = placement.frame;
         let [left, top, clip_width, clip_height] = placement.visible;
         self.call(
-            "paseoWebViewPlace",
+            "psessWebViewPlace",
             "(JIIIIIIIID)V",
             &[
                 JValue::Long(self.id),
@@ -143,7 +143,7 @@ impl WebView {
                 let script = env.new_string(script)?;
                 env.call_method(
                     activity,
-                    "paseoWebViewEvaluate",
+                    "psessWebViewEvaluate",
                     "(JLjava/lang/String;)V",
                     &[JValue::Long(self.id), JValue::Object(&script)],
                 )?
@@ -156,7 +156,7 @@ impl WebView {
     }
 
     pub(super) fn blur(&mut self) {
-        self.call("paseoWebViewBlur", "(J)V", &[JValue::Long(self.id)]);
+        self.call("psessWebViewBlur", "(J)V", &[JValue::Long(self.id)]);
     }
 
     pub(super) fn pump(&mut self, _: &mut Cx) -> Vec<WebViewEvent> {
@@ -175,7 +175,7 @@ impl WebView {
 impl Drop for WebView {
     fn drop(&mut self) {
         EVENTS.lock().unwrap().remove(&self.id);
-        self.call("paseoWebViewDestroy", "(J)V", &[JValue::Long(self.id)]);
+        self.call("psessWebViewDestroy", "(J)V", &[JValue::Long(self.id)]);
     }
 }
 
@@ -188,7 +188,7 @@ fn queue(id: jlong, event: WebViewEvent) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoWebViews_onMessage(
+pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onMessage(
     mut env: JNIEnv,
     _: JClass,
     id: jlong,
@@ -203,7 +203,7 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoWebViews_onMessage(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoWebViews_onScroll(
+pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onScroll(
     _: JNIEnv,
     _: JClass,
     id: jlong,
@@ -213,7 +213,7 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoWebViews_onScroll(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoWebViews_onFailed(
+pub extern "system" fn Java_sh_paseo_sessions_PsessWebViews_onFailed(
     mut env: JNIEnv,
     _: JClass,
     id: jlong,

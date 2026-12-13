@@ -75,7 +75,7 @@ pub(super) fn request(
                         _ = cancel.cancelled() => Err(cancelled()),
                         _ = host_cancel.cancelled() => Err(cancelled()),
                         _ = network_cancel.cancelled() => Err(cancelled()),
-                        result = paseo_client::transport::http::get(
+                        result = psess_client::transport::http::get(
                             &current,
                             #[cfg(not(target_arch = "wasm32"))]
                             proxy,
@@ -93,8 +93,8 @@ pub(super) fn request(
                         return Err(cancelled());
                     }
                     match result {
-                        paseo_client::transport::http::HttpOutcome::Body(body) => return Ok(body),
-                        paseo_client::transport::http::HttpOutcome::Redirect(next) => {
+                        psess_client::transport::http::HttpOutcome::Body(body) => return Ok(body),
+                        psess_client::transport::http::HttpOutcome::Redirect(next) => {
                             current = next
                         }
                     }

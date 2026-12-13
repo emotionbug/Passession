@@ -1,6 +1,6 @@
 # Markdown rendering
 
-Markdown is parsed with `pulldown-cmark` and painted by Rust/Makepad code. Chat owns `packages/gui/src/features/timeline/markdown/{model,worker,view,html}.rs` and `chat_row.rs`; file preview owns `features/files/markdown.rs`. Syntax highlighting is shared through `paseo-highlight`, with feature-owned workers and layout.
+Markdown is parsed with `pulldown-cmark` and painted by Rust/Makepad code. Chat owns `packages/gui/src/features/timeline/markdown/{model,worker,view,html}.rs` and `chat_row.rs`; file preview owns `features/files/markdown.rs`. Syntax highlighting is shared through `psess-highlight`, with feature-owned workers and layout.
 
 Keep source text separate from its rendering. Streaming a message must not rewrite durable history or lose the association between a displayed block and its source message. Markdown file preview and source editing use the same host-side file identity, not a second local copy with independent save behavior.
 

@@ -129,7 +129,7 @@ pub(super) fn render(bytes: &[u8], marks: &[Mark]) -> Result<Vec<u8>, &'static s
         mark.paint(&mut image, frame);
     }
     let png =
-        paseo_gui_platform::image::encode_rgba_png(w, h, image.as_raw()).map_err(|_| failed)?;
+        psess_gui_platform::image::encode_rgba_png(w, h, image.as_raw()).map_err(|_| failed)?;
     if png.len() as u64 > super::attachments::FILE_UPLOAD_MAX_BYTES {
         return Err("imageMarkup.tooLarge");
     }
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn reverse_region_and_edge_to_edge_path_keep_alpha_outside_marks() {
         let pixels = RgbaImage::from_pixel(80, 40, Rgba([12, 34, 56, 0]));
-        let bytes = paseo_gui_platform::image::encode_rgba_png(80, 40, &pixels).unwrap();
+        let bytes = psess_gui_platform::image::encode_rgba_png(80, 40, &pixels).unwrap();
         let marks = [
             Mark::Region {
                 start: dvec2(0.75, 0.75),

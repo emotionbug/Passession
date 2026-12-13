@@ -25,11 +25,11 @@ use crate::theme;
 
 live_design! {
     use link::theme::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub FileDropZoneBase = {{FileDropZone}} {}
     pub FileDropZone = <FileDropZoneBase> {
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 }
 
@@ -64,7 +64,7 @@ impl ZoneState {
             Event::Drop(drop) => {
                 self.dragging = false;
                 self.claim(drop.abs, &drop.items, &drop.handled, accepts)
-                    .then(|| paseo_gui_platform::dropped_file_paths(drop))
+                    .then(|| psess_gui_platform::dropped_file_paths(drop))
                     .filter(|_| accepts)
             }
             Event::DragEnd => {

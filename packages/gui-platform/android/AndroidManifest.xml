@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
-    <!-- PaseoTailnetService: keeps the process out of the cached state while
+    <!-- PsessTailnetService: keeps the process out of the cached state while
          Embedded Tailscale is enabled. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
@@ -16,7 +16,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
 
-    <!-- Launcher badges (PaseoLauncherBadge; the permissions app_badge_plus merged into the Flutter app). -->
+    <!-- Launcher badges (PsessLauncherBadge; the permissions app_badge_plus merged into the Flutter app). -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN"/>
@@ -52,12 +52,12 @@
              task forward unchanged, so a document picker, chooser, camera or
              permission dialog on top survives. Notification taps add
              NEW_TASK|SINGLE_TOP|CLEAR_TOP and reach this instance through
-             onNewIntent; links arrive through PaseoLinkActivity. -->
+             onNewIntent; links arrive through PsessLinkActivity. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:theme="@style/PaseoTheme"
+            android:theme="@style/PsessTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:enableOnBackInvokedCallback="true"
@@ -68,13 +68,13 @@
             </intent-filter>
         </activity>
 
-        <!-- paseo:// trampoline: forwards a link into MainActivity's task with
+        <!-- psess:// trampoline: forwards a link into MainActivity's task with
              NEW_TASK|SINGLE_TOP|CLEAR_TOP, so a link from another app never
              creates MainActivity in that app's task. The empty affinity keeps a
              NEW_TASK start in its own throwaway task: as the root of the package
              task, excludeFromRecents would hide the app from Recents. -->
         <activity
-            android:name=".PaseoLinkActivity"
+            android:name=".PsessLinkActivity"
             android:exported="true"
             android:taskAffinity=""
             android:excludeFromRecents="true"
@@ -84,13 +84,13 @@
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="paseo"/>
+                <data android:scheme="psess"/>
             </intent-filter>
         </activity>
 
         <!-- Incoming shares copy under a task-scoped read grant, then open MainActivity. -->
         <activity
-            android:name=".PaseoShareActivity"
+            android:name=".PsessShareActivity"
             android:exported="true"
             android:taskAffinity=""
             android:excludeFromRecents="true"
@@ -109,11 +109,11 @@
         <provider
             android:name="com.google.firebase.provider.FirebaseInitProvider"
             android:authorities="${applicationId}.firebaseinitprovider"
-            android:enabled="${paseoFirebaseConfigured}"
+            android:enabled="${psessFirebaseConfigured}"
             android:exported="false"/>
         <service
-            android:name=".PaseoMessagingService"
-            android:enabled="${paseoFirebaseConfigured}"
+            android:name=".PsessMessagingService"
+            android:enabled="${psessFirebaseConfigured}"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT"/>
@@ -123,12 +123,12 @@
         <!-- Advertises the embedded Tailscale connection while it is enabled; the
              app starts and stops it (never exported, never restarted alone). -->
         <service
-            android:name=".PaseoTailnetService"
+            android:name=".PsessTailnetService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps the app's private, app-only Tailscale connection to the user's own Paseo hosts alive while the app is in the background, so remote sessions on those hosts stay reachable. Shown with Pause and Stop controls; no VPN is created."/>
+                android:value="Keeps the app's private, app-only Tailscale connection to the user's own PSESS hosts alive while the app is in the background, so remote sessions on those hosts stay reachable. Shown with Pause and Stop controls; no VPN is created."/>
         </service>
 
         <!-- Shares, opens and copies private cache files without exposing paths. -->
@@ -139,10 +139,10 @@
             android:grantUriPermissions="true">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/paseo_file_paths"/>
+                android:resource="@xml/psess_file_paths"/>
         </provider>
 
         <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="default"/>
-        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@drawable/paseo_notification_icon"/>
+        <meta-data android:name="com.google.firebase.messaging.default_notification_icon" android:resource="@drawable/psess_notification_icon"/>
     </application>
 </manifest>

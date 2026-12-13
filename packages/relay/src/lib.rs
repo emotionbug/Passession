@@ -5,7 +5,7 @@
 //! the encrypted endpoints. Never put credentials into routing IDs or logs.
 //! TLS terminates at the deployment ingress; [`router`] also supports embedding.
 
-pub use paseo_protocol::crypto;
+pub use psess_protocol::crypto;
 
 use axum::{
     Json, Router,

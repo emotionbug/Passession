@@ -98,7 +98,7 @@ pub(super) fn safe(text: &str) -> bool {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)-----BEGIN .*PRIVATE KEY|\b(?:authorization|cookie|password|passwd|api[_-]?key|secret|token|_auth(?:token)?|accesskey|clientsecret|authtoken|access[_-]?token|\w+[_-](?:token|secret|password))['"]?\s*[:=]|"#,
-            r"\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{8,}|://[^/\s@]+@|<[/!]?(?:passession-memory|paseo-system)|\$\$SEC\d+\$\$"
+            r"\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{8,}|://[^/\s@]+@|<[/!]?(?:passession-memory|psess-system|paseo-system)|\$\$SEC\d+\$\$"
         )).expect("credential pattern")
     });
     !text.chars().any(|c| {

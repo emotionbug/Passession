@@ -3,12 +3,12 @@ name: Docker
 on:
   workflow_dispatch:
     inputs:
-      paseo_version:
+      psess_version:
         description: "Expected source version to build. Required when publish is true."
         required: false
         default: ""
       publish:
-        description: "Publish the image to GHCR. Manual publishes require paseo_version."
+        description: "Publish the image to GHCR. Manual publishes require psess_version."
         required: false
         default: "false"
         type: choice
@@ -16,7 +16,7 @@ on:
           - "false"
           - "true"
       publish_latest:
-        description: "Also publish ghcr.io/emotionbug/paseo:latest. Ignored for prereleases."
+        description: "Also publish ghcr.io/emotionbug/psess:latest. Ignored for prereleases."
         required: false
         default: "false"
         type: choice
@@ -55,7 +55,7 @@ jobs:
 
       - id: values
         env:
-          INPUT_PASEO_VERSION: ${{ inputs.paseo_version }}
+          INPUT_PSESS_VERSION: ${{ inputs.psess_version }}
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_PUBLISH_LATEST: ${{ inputs.publish_latest }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -63,16 +63,16 @@ jobs:
           set -euo pipefail
 
           owner="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/${owner}/paseo"
+          image="ghcr.io/${owner}/psess"
           package_version="$(cargo xtask release version --print)"
-          install_version="${INPUT_PASEO_VERSION:-${package_version}}"
+          install_version="${INPUT_PSESS_VERSION:-${package_version}}"
           publish=false
           publish_latest=false
           prerelease=false
 
           if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
-            if [[ -z "${INPUT_PASEO_VERSION}" || "${INPUT_PASEO_VERSION}" == "latest" ]]; then
-              echo "::error::paseo_version is required for manual Docker publishes."
+            if [[ -z "${INPUT_PSESS_VERSION}" || "${INPUT_PSESS_VERSION}" == "latest" ]]; then
+              echo "::error::psess_version is required for manual Docker publishes."
               exit 1
             fi
             publish=true
@@ -143,21 +143,21 @@ jobs:
           file: docker/base/Dockerfile
           platforms: ${{ matrix.platform }}
           build-args: |
-            PASEO_VERSION=${{ needs.setup.outputs.install_version }}
-            PASEO_BUILD_SOURCE_SHA=${{ github.sha }}
-            PASEO_NATIVE_RELEASE=${{ needs.setup.outputs.native_release }}
-            PASEO_UPDATE_REPOSITORY=emotionbug/Passession
-            PASEO_RELEASE_CHANNEL=${{ needs.setup.outputs.release_channel }}
+            PSESS_VERSION=${{ needs.setup.outputs.install_version }}
+            PSESS_BUILD_SOURCE_SHA=${{ github.sha }}
+            PSESS_NATIVE_RELEASE=${{ needs.setup.outputs.native_release }}
+            PSESS_UPDATE_REPOSITORY=emotionbug/Passession
+            PSESS_RELEASE_CHANNEL=${{ needs.setup.outputs.release_channel }}
           tags: ${{ needs.setup.outputs.check_tag }}
           push: false
           load: true
           provenance: false
-          cache-from: type=gha,scope=paseo-${{ matrix.arch }}
-          cache-to: type=gha,scope=paseo-${{ matrix.arch }},mode=max
+          cache-from: type=gha,scope=psess-${{ matrix.arch }}
+          cache-to: type=gha,scope=psess-${{ matrix.arch }},mode=max
 
       - name: Check isolated native runtime
         env:
-          PASEO_TEST_IMAGE: ${{ needs.setup.outputs.check_tag }}
+          PSESS_TEST_IMAGE: ${{ needs.setup.outputs.check_tag }}
         run: bash docker/base/test-runtime.sh
 
   publish:
@@ -186,16 +186,16 @@ jobs:
           file: docker/base/Dockerfile
           platforms: ${{ env.PLATFORMS }}
           build-args: |
-            PASEO_VERSION=${{ needs.setup.outputs.install_version }}
-            PASEO_BUILD_SOURCE_SHA=${{ github.sha }}
-            PASEO_NATIVE_RELEASE=${{ needs.setup.outputs.native_release }}
-            PASEO_UPDATE_REPOSITORY=emotionbug/Passession
-            PASEO_RELEASE_CHANNEL=${{ needs.setup.outputs.release_channel }}
+            PSESS_VERSION=${{ needs.setup.outputs.install_version }}
+            PSESS_BUILD_SOURCE_SHA=${{ github.sha }}
+            PSESS_NATIVE_RELEASE=${{ needs.setup.outputs.native_release }}
+            PSESS_UPDATE_REPOSITORY=emotionbug/Passession
+            PSESS_RELEASE_CHANNEL=${{ needs.setup.outputs.release_channel }}
           tags: ${{ needs.setup.outputs.publish_tags }}
           push: true
           provenance: false
           cache-from: |
-            type=gha,scope=paseo-amd64
-            type=gha,scope=paseo-arm64
-            type=gha,scope=paseo
-          cache-to: type=gha,scope=paseo,mode=max
+            type=gha,scope=psess-amd64
+            type=gha,scope=psess-arm64
+            type=gha,scope=psess
+          cache-to: type=gha,scope=psess,mode=max

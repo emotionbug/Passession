@@ -46,7 +46,7 @@ pub(super) fn payload(
     generated_at: String,
 ) -> Value {
     let mut payload = json!({});
-    if snapshot.cwd != "paseo:global" {
+    if snapshot.cwd != "psess:global" {
         payload["cwd"] = json!(snapshot.cwd);
     }
     payload["generatedAt"] = json!(generated_at);

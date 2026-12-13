@@ -21,11 +21,11 @@ use crate::theme;
 live_design! {
     use link::theme::*;
     use link::shaders::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub ProviderIcon = {{ProviderIcon}} {
         width: 16, height: 16,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         draw_icon: {
             fn get_color(self) -> vec4 {
                 return self.color;

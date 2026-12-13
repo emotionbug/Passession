@@ -718,7 +718,7 @@ async fn failed_legacy_attention_lookup_keeps_authorized_subscribers() {
     tokio::fs::write(projects.join("projects.json"), b"not valid JSON")
         .await
         .unwrap();
-    let app = AppState::new(home, root.path().into(), root.path().join("paseo"));
+    let app = AppState::new(home, root.path().into(), root.path().join("psess"));
 
     let (legacy, mut legacy_output) = make_source("legacy", false);
     let (modern, mut modern_output) = make_source("modern", true);
@@ -816,7 +816,7 @@ async fn notification_subscription_deduplicates_per_physical_source() {
 async fn invalid_relay_endpoint_keeps_direct_listener_available() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    let app = AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    let app = AppState::new(home.clone(), root.path().into(), root.path().join("psess"));
     tokio::fs::create_dir(&home).await.unwrap();
     tokio::fs::write(
         home.join("config.json"),
@@ -877,7 +877,7 @@ async fn web_ui_serves_assets_after_a_live_config_patch_without_changing_daemon_
     std::fs::write(root.path().join("outside.txt"), b"outside the bundle").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.path().join("outside.txt"), web.join("escape.txt")).unwrap();
-    let app = AppState::new(home, root.path().into(), root.path().join("paseo"));
+    let app = AppState::new(home, root.path().into(), root.path().join("psess"));
     app.config
         .initialize_with_overrides(&json!({"listen": "127.0.0.1:0", "relayEnabled": false}))
         .await
@@ -1073,7 +1073,7 @@ async fn web_ui_serves_assets_after_a_live_config_patch_without_changing_daemon_
     assert!(
         std::str::from_utf8(&explanation)
             .unwrap()
-            .contains("PASEO_WEB_DIR")
+            .contains("PSESS_WEB_DIR")
     );
 
     let config = app
@@ -1254,7 +1254,7 @@ async fn loopback_websocket_rejects_wrong_protocol_and_reserved_plugin_identity(
 
 #[tokio::test]
 async fn upload_registration_drains_rejected_frames_without_blocking_other_messages() {
-    use paseo_protocol::binary_frames::{
+    use psess_protocol::binary_frames::{
         FileBeginMetadata, FileEncoding, FileTransferFrame, encode_file_transfer_frame,
     };
 

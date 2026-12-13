@@ -15,7 +15,7 @@ A schema change must not break parsing in either direction. An old app still par
 - New fields remain optional for older peers. Any presentation default is explicit consumer policy, not a validator mutation.
 - Never flip optional to required, remove a field, or narrow a type. `string` to `enum` and nullable to non-null are both narrowing.
 - A field you stop sending stays accepted. You stop writing it, you don't stop reading it.
-- Wire schemas are structural JSON Schema documents embedded by `paseo-protocol`. Validation never injects defaults, coerces types or transforms data; normalization is an explicitly named consumer pass. See [protocol validation](protocol-validation.md).
+- Wire schemas are structural JSON Schema documents embedded by `psess-protocol`. Validation never injects defaults, coerces types or transforms data; normalization is an explicitly named consumer pass. See [protocol validation](protocol-validation.md).
 - Preserve literal message discriminators and lossless extension fields. A Rust enum or schema edit must still accept unknown optional data from a newer peer.
 
 Two questions to ask before you commit a schema change:

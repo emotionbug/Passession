@@ -1,4 +1,4 @@
-use paseo_highlight::{
+use psess_highlight::{
     ColorScheme, HighlightStep, HighlightStepsOptions, HighlightStyle as Style, HighlightToken,
     Highlighter, Language, OwnedHighlightToken, SYNTAX_THEME_IDS, SyntaxThemeId, byte_to_utf16,
     create_highlight_style, get_language_for_file, get_parser_for_file, get_supported_extensions,

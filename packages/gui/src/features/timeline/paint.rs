@@ -28,7 +28,7 @@ pub struct Look {
     /// MediaQuery width < 720 → 12, else 16 (listContentContainer).
     pub list_inset: f64,
     /// `preferences.syntaxTheme` (default "one").
-    pub syntax: paseo_highlight::SyntaxThemeId,
+    pub syntax: psess_highlight::SyntaxThemeId,
 }
 
 impl Look {

@@ -22,7 +22,7 @@ fn fixture(home: &Path) -> Operation {
             boot_id: None,
             process_start_identity: Some("birth".into()),
         },
-        executable: home.join("outside-runtime/paseo"),
+        executable: home.join("outside-runtime/psess"),
         executable_sha256: "b".repeat(64),
         service: None,
         launch: Some(StandaloneLaunch {
@@ -90,7 +90,7 @@ async fn missing_operation_is_explicitly_retryable_without_mutation() -> Result<
     let error = status(home.path(), &id).await.unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<paseo_client::ClientError>()
+            .downcast_ref::<psess_client::ClientError>()
             .unwrap()
             .code,
         "UPDATE_OPERATION_NOT_FOUND"
@@ -361,7 +361,7 @@ async fn committed_update_keeps_no_backup_runtime_while_rollback_keeps_known_goo
         root.join("installation.json"),
         serde_json::to_vec(&json!({
             "schemaVersion":1,"home":home,"serverId":"server-one",
-            "control":{"path":root.join("bin/paseo"),"sha256":"control","protocol":1},
+            "control":{"path":root.join("bin").join(format!("psess{}", std::env::consts::EXE_SUFFIX)),"sha256":"control","protocol":1},
             "active":old,"previous":runtime(&runtimes.join("older"), "0.9.0"),
             "updatedAt":""
         }))?,
@@ -455,7 +455,7 @@ async fn daemon_start_clears_what_a_failed_update_left_and_ignores_unmanaged_hom
         root.join("installation.json"),
         serde_json::to_vec(&json!({
             "schemaVersion":1,"home":home,"serverId":"server-one",
-            "control":{"path":root.join("bin/paseo"),"sha256":"control","protocol":1},
+            "control":{"path":root.join("bin").join(format!("psess{}", std::env::consts::EXE_SUFFIX)),"sha256":"control","protocol":1},
             "active":active,"updatedAt":""
         }))?,
     )?;

@@ -78,7 +78,7 @@ pub fn offset_time_zone() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn device_time_zone() -> String {
     let cell = PROBED.get_or_init(|| {
-        crate::common::background::spawn("paseo-timezone", || {
+        crate::common::background::spawn("psess-timezone", || {
             let zone = probe().unwrap_or_else(offset_time_zone);
             if let Some(cell) = PROBED.get() {
                 *cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(zone);
@@ -96,7 +96,7 @@ pub fn device_time_zone() -> String {
 
 #[cfg(target_arch = "wasm32")]
 pub fn device_time_zone() -> String {
-    paseo_gui_platform::appearance::system_timezone()
+    psess_gui_platform::appearance::system_timezone()
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use crate::{ClientError, DaemonClient, Pending, PendingGuard, RequestOptions};
 use anyhow::{Result, bail, ensure};
 use base64::Engine;
 use bytes::Bytes;
-use paseo_protocol::binary_frames::{
+use psess_protocol::binary_frames::{
     FileBeginMetadata, FileEncoding, FileTransferFrame, decode_file_transfer_frame,
     encode_file_transfer_frame,
 };

@@ -1,7 +1,7 @@
 use super::storage;
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use paseo_protocol::crypto::KeyPair;
+use psess_protocol::crypto::KeyPair;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -35,7 +35,7 @@ pub(super) async fn load(
     environment: &BTreeMap<String, String>,
 ) -> Result<(Value, Arc<KeyPair>)> {
     let server_id =
-        ensure_server_id(home, environment.get("PASEO_SERVER_ID").map(String::as_str)).await?;
+        ensure_server_id(home, environment.get("PSESS_SERVER_ID").map(String::as_str)).await?;
     let key_path = home.join("daemon-keypair.json");
     let key = match storage::read_private(&key_path).await? {
         Some(bytes) => {

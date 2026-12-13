@@ -12,19 +12,19 @@ Managed instances load their configuration from the home’s `config.json` and d
 
 ## Where config lives
 
-By default, Paseo uses `~/.paseo` as its home directory. The configuration file is:
+By default, PSESS uses `~/.psess` as its home directory. The configuration file is:
 
 ```bash
-~/.paseo/config.json
+~/.psess/config.json
 ```
 
-You can change the home directory by setting `PASEO_HOME` or selecting `--home` on a CLI command.
+You can change the home directory by setting `PSESS_HOME` or selecting `--home` on a CLI command.
 
 ## Precedence
 
 Managed `start` and Desktop use defaults, then `config.json`. Inherited daemon-setting environment variables are removed from their launches.
 
-Foreground `paseo daemon run`, Docker, and direct supervisor launches apply environment variables after the file. Existing legacy supervisor flags retain their precedence across worker restart. Changing deployment overrides requires stopping and relaunching that deployment. Lists append across sources, including hostnames and CORS origins.
+Foreground `psess daemon run`, Docker, and direct supervisor launches apply environment variables after the file. Existing legacy supervisor flags retain their precedence across worker restart. Changing deployment overrides requires stopping and relaunching that deployment. Lists append across sources, including hostnames and CORS origins.
 
 ## Example
 
@@ -32,7 +32,7 @@ Minimal example that configures listening address, hostnames, and MCP:
 
 ```json
 {
-  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "$schema": "https://paseo.sh/schemas/psess.config.v1.json",
   "version": 1,
   "daemon": {
     "listen": "127.0.0.1:6767",
@@ -49,9 +49,9 @@ Minimal example that configures listening address, hostnames, and MCP:
 Edit the selected file through the CLI:
 
 ```bash
-paseo daemon config get daemon.listen --home ~/paseo-test
-paseo daemon config set daemon.listen 127.0.0.1:6800 --home ~/paseo-test
-paseo daemon config unset daemon.hostnames --home ~/paseo-test
+psess daemon config get daemon.listen --home ~/psess-test
+psess daemon config set daemon.listen 127.0.0.1:6800 --home ~/psess-test
+psess daemon config unset daemon.hostnames --home ~/psess-test
 ```
 
 `get [path]` reports configured values and labels missing fields unset. It does not create a home. `set` parses JSON, otherwise treats the input as a string; `--string` forces a literal string. `--json` selects output format. Use whole-object JSON for dynamic keys containing dots. Unknown paths and invalid values are rejected without writing. Passwords use `set-password`.
@@ -61,13 +61,13 @@ A successful edit saves the validated file, then reloads once if the instance is
 After editing `config.json` directly, reload it:
 
 ```bash
-paseo reload
+psess reload
 ```
 
 The daemon applies runtime-safe changes and lists any settings that still need a restart. If it reports restart-required paths, run:
 
 ```bash
-paseo daemon restart
+psess daemon restart
 ```
 
 Runtime-safe settings include relay enablement, MCP settings, hostnames, CORS origins, trusted proxies, Git process limits, agent and script terminal profiles, provider definitions, metadata generation, the app base URL, provider catalog timeout, and the global plugin switch. Removing one of these settings applies its omitted-field behavior; removing a provider removes it from future launches.
@@ -80,7 +80,7 @@ Deployment environment variables remain authoritative. Reload reports a changed 
 
 ## Settings the daemon cannot use
 
-One setting the daemon does not recognize or cannot accept does not stop it from starting or reloading. The daemon runs without that setting and names it, with the reason, in `daemon.log`, in `ignoredSettings` of `paseo reload`, and under **Ignored** when you reload from the app:
+One setting the daemon does not recognize or cannot accept does not stop it from starting or reloading. The daemon runs without that setting and names it, with the reason, in `daemon.log`, in `ignoredSettings` of `psess reload`, and under **Ignored** when you reload from the app:
 
 - A standalone setting, such as `log.level` or `daemon.git.maxProcessConcurrency`, falls back to its default.
 - An entry of `daemon.agentProfiles`, `daemon.terminalProfiles`, or `agents.metadataGeneration.providers` is dropped from its list.
@@ -92,9 +92,9 @@ Settings that decide who can reach the daemon or what code it loads are never re
 
 ## Agent providers
 
-Agent providers, both the first-class ones Paseo ships with and custom entries you add under `agents.providers`, are documented on their own page.
+Agent providers, both the first-class ones PSESS ships with and custom entries you add under `agents.providers`, are documented on their own page.
 
-See [Providers](/docs/providers) for the mental model and [Supported providers](/docs/supported-providers) for the full list of agents Paseo can launch. For pointing Claude at Anthropic-compatible endpoints (Z.AI, Alibaba/Qwen), multiple profiles, custom binaries, ACP agents, and the `additionalModels` merge behavior, see [Custom providers](/docs/custom-providers). The full field reference lives on GitHub at [docs/custom-providers.md](https://github.com/getpaseo/paseo/blob/main/docs/custom-providers.md).
+See [Providers](/docs/providers) for the mental model and [Supported providers](/docs/supported-providers) for the full list of agents PSESS can launch. For pointing Claude at Anthropic-compatible endpoints (Z.AI, Alibaba/Qwen), multiple profiles, custom binaries, ACP agents, and the `additionalModels` merge behavior, see [Custom providers](/docs/custom-providers). The full field reference lives on GitHub at [docs/custom-providers.md](https://github.com/emotionbug/Passession/blob/main/docs/custom-providers.md).
 
 ## Removed speech settings
 
@@ -111,7 +111,7 @@ Retired `features.webUi` and `daemon.browserTools` settings are discarded during
 The daemon writes one log to a file. A foreground daemon also prints it to the console:
 
 - Level: `info` and above
-- File: `$PASEO_HOME/daemon.log`
+- File: `$PSESS_HOME/daemon.log`
 - File rotation: `10m` max file size, `3` rotated files kept alongside the active file
 
 ```json
@@ -143,17 +143,17 @@ On the daemon computer, open **Settings → local host → Daemon server → Dir
 On a headless host, set the password from an interactive terminal:
 
 ```bash
-paseo daemon set-password
+psess daemon set-password
 ```
 
-`set-password` prompts without echoing your input and writes the bcrypt hash to `config.json`. Authentication is a startup setting; `paseo reload` reports that a restart is required.
+`set-password` prompts without echoing your input and writes the bcrypt hash to `config.json`. Authentication is a startup setting; `psess reload` reports that a restart is required.
 
-For direct access from another device, also select a reachable listen address before restarting. For example, `paseo daemon config set daemon.listen 192.168.1.10:6767` binds only to that LAN address; substitute the daemon computer’s own address. Use `0.0.0.0:6767` only if you intend to listen on every IPv4 interface.
+For direct access from another device, also select a reachable listen address before restarting. For example, `psess daemon config set daemon.listen 192.168.1.10:6767` binds only to that LAN address; substitute the daemon computer’s own address. Use `0.0.0.0:6767` only if you intend to listen on every IPv4 interface.
 
-Alternatively, set the `PASEO_PASSWORD` environment variable (plaintext, hashed automatically at startup):
+Alternatively, set the `PSESS_PASSWORD` environment variable (plaintext, hashed automatically at startup):
 
 ```bash
-PASEO_PASSWORD=my-secret paseo daemon run
+PSESS_PASSWORD=my-secret psess daemon run
 ```
 
 Or write the hash directly in `config.json`:
@@ -177,23 +177,23 @@ The CLI picks up a password from, in order:
 1. The `password` query parameter on a `tcp://` host URI:
 
    ```bash
-   paseo --host "tcp://192.168.1.10:6767?password=my-secret" ls
+   psess --host "tcp://192.168.1.10:6767?password=my-secret" ls
    ```
 
-2. The `PASEO_PASSWORD` environment variable, used as a fallback when the host carries no embedded password (works for `localhost:6767`, bare `host:port`, or `tcp://` hosts without a `password=` query):
+2. The `PSESS_PASSWORD` environment variable, used as a fallback when the host carries no embedded password (works for `localhost:6767`, bare `host:port`, or `tcp://` hosts without a `password=` query):
 
    ```bash
-   PASEO_PASSWORD=my-secret paseo ls
-   PASEO_PASSWORD=my-secret paseo --host 192.168.1.10:6767 ls
+   PSESS_PASSWORD=my-secret psess ls
+   PSESS_PASSWORD=my-secret psess --host 192.168.1.10:6767 ls
    ```
 
-A `password=` in the URI always wins over the env var, so you can keep `PASEO_PASSWORD` set globally and still target a different daemon by spelling its password into the URI.
+A `password=` in the URI always wins over the env var, so you can keep `PSESS_PASSWORD` set globally and still target a different daemon by spelling its password into the URI.
 
 In the mobile app, enter the password in the direct connection setup screen.
 
 ## Relay
 
-New homes write `daemon.relay.enabled: false`. Paseo asks before enabling relay when you pair a device; existing homes keep their saved value. See [Connectivity](/docs/connectivity) to choose and configure a connection method, and [Security](/docs/security) for the relay encryption model.
+New homes write `daemon.relay.enabled: false`. PSESS asks before enabling relay when you pair a device; existing homes keep their saved value. See [Connectivity](/docs/connectivity) to choose and configure a connection method, and [Security](/docs/security) for the relay encryption model.
 
 Set the persisted value in `config.json`:
 
@@ -207,21 +207,21 @@ Set the persisted value in `config.json`:
 }
 ```
 
-`PASEO_RELAY_ENABLED=true|false` overrides the file for a foreground deployment. Managed `start` uses the file. End and relaunch a deployment to remove its override before changing relay from the app or `paseo daemon pair --relay`.
+`PSESS_RELAY_ENABLED=true|false` overrides the file for a foreground deployment. Managed `start` uses the file. End and relaunch a deployment to remove its override before changing relay from the app or `psess daemon pair --relay`.
 
 ## Common env vars
 
-- `PASEO_HOME`, set Paseo home directory
-- `PASEO_HOST`, set the daemon target for CLI commands
-- `PASEO_PASSWORD`, on the daemon, the password to require (plaintext, hashed at startup); on the CLI, the password used to connect when the host URI doesn't include one
-- `PASEO_LISTEN`, override `daemon.listen`
-- `PASEO_RELAY_ENABLED`, enable or disable the outbound relay for this daemon launch
-- `PASEO_HOSTNAMES`, override/extend `daemon.hostnames`
-- `PASEO_TRUSTED_PROXIES`, configure trusted reverse proxy ranges for `X-Forwarded-*` headers
-- `PASEO_LOG_LEVEL`, `PASEO_LOG_FORMAT`, override `log.level` and `log.format`
-- `PASEO_LOG_CONSOLE_LEVEL`, `PASEO_LOG_CONSOLE_FORMAT`, override `log.console.level` and `log.console.format`
-- `PASEO_LOG_FILE_ROTATE_SIZE`, override `log.file.rotate.maxSize`
-- `PASEO_LOG_FILE_ROTATE_COUNT`, override `log.file.rotate.maxFiles`
+- `PSESS_HOME`, set PSESS home directory
+- `PSESS_HOST`, set the daemon target for CLI commands
+- `PSESS_PASSWORD`, on the daemon, the password to require (plaintext, hashed at startup); on the CLI, the password used to connect when the host URI doesn't include one
+- `PSESS_LISTEN`, override `daemon.listen`
+- `PSESS_RELAY_ENABLED`, enable or disable the outbound relay for this daemon launch
+- `PSESS_HOSTNAMES`, override/extend `daemon.hostnames`
+- `PSESS_TRUSTED_PROXIES`, configure trusted reverse proxy ranges for `X-Forwarded-*` headers
+- `PSESS_LOG_LEVEL`, `PSESS_LOG_FORMAT`, override `log.level` and `log.format`
+- `PSESS_LOG_CONSOLE_LEVEL`, `PSESS_LOG_CONSOLE_FORMAT`, override `log.console.level` and `log.console.format`
+- `PSESS_LOG_FILE_ROTATE_SIZE`, override `log.file.rotate.maxSize`
+- `PSESS_LOG_FILE_ROTATE_COUNT`, override `log.file.rotate.maxFiles`
 - Provider credentials such as `OPENAI_API_KEY` are inherited by external agent CLIs; configure them according to the provider's documentation.
 
 ## Schema
@@ -229,5 +229,5 @@ Set the persisted value in `config.json`:
 For editor autocomplete/validation, set `$schema` to:
 
 ```
-https://paseo.sh/schemas/paseo.config.v1.json
+https://paseo.sh/schemas/psess.config.v1.json
 ```

@@ -20,10 +20,10 @@ attention and activity timestamps; it does not resume work or create new user ac
 ## Runtime residency
 
 An unarchived agent may be `closed` without being deleted or archived. Closing releases its provider
-processes and subscriptions while retaining its Paseo identity, persistence handle, timeline,
+processes and subscriptions while retaining its PSESS identity, persistence handle, timeline,
 directory ownership, labels, title, usage, attention, timestamps, and parent relationship. Opening or prompting
 the agent runs through `ensureAgentLoaded()`, which resumes the durable provider session under the
-same Paseo agent ID. Provider history is not appended again when the canonical timeline is already
+same PSESS agent ID. Provider history is not appended again when the canonical timeline is already
 primed.
 
 Reload releases the old runtime before resuming its durable session: an idle provider process can
@@ -105,7 +105,7 @@ Parent archive detaches a subagent instead of archiving it when either condition
 - The child is currently open in an agent tab.
 
 All other children archive with the parent. After the window layout hydrates, the client marks
-every managed subagent present in its tabs with `paseo.open-agent-tab.<client-id>=true` through the
+every managed subagent present in its tabs with `psess.open-agent-tab.<client-id>=true` through the
 generic agent metadata update. This includes background and restored tabs; navigation does not own
 the marker. A successful tab close sets that client's label to `false`; a cancelled close keeps
 the tab and its label. Any `true` client label keeps the child open. Detach clears the parent and
@@ -113,7 +113,7 @@ every open-tab label. The surviving child becomes a root agent; closing its tab 
 
 Sessions select an existing directory. The daemon retains `workspaceId` as internal durable ownership for agent, terminal and script state; it is not a user-selectable workspace. Existing records, including external Git worktrees, remain readable without rekeying or moving files.
 
-Paseo does not create or remove worktrees, run worktree setup/teardown hooks, or restore missing checkouts. Legacy wire creation shapes still parse, but worktree creation requests fail explicitly. Projects can expose ordinary named scripts; their output is a read-only log, not agent timeline content.
+PSESS does not create or remove worktrees, run worktree setup/teardown hooks, or restore missing checkouts. Legacy wire creation shapes still parse, but worktree creation requests fail explicitly. Projects can expose ordinary named scripts; their output is a read-only log, not agent timeline content.
 
 Users can detach an existing subagent from the subagents track. Detach is a manual lifecycle gesture, not an agent-facing MCP tool. It removes parent and open-tab lifecycle labels without stopping, archiving, moving or restarting the agent. Its `cwd`, internal `workspaceId` and history remain unchanged; it then behaves like a root agent for tab close and future parent archive.
 
@@ -150,7 +150,7 @@ See the [MCP detail and pagination contract](../public-docs/mcp.md#reading-activ
 
 Finish notification intent has a separate daemon-owned lifetime. The finish-subscriptions module
 persists caller, child, host, and ownership policy through an injectable store; its JSON adapter uses
-`$PASEO_HOME/finish-subscriptions.json`. Registration must commit before creation or queued-prompt
+`$PSESS_HOME/finish-subscriptions.json`. Registration must commit before creation or queued-prompt
 acknowledgment promises a notification. A pending replacement retains its predecessor until dispatch
 accepts; rejected dispatch removes only the candidate. Recovery coalesces registrations for the same
 caller, child, and host into one watch.
@@ -184,9 +184,9 @@ permission pending if that prerequisite fails, so the user can retry or deny the
 
 ## Provider-owned child agents
 
-Provider-owned children are separate from managed Paseo agents, including those created through
+Provider-owned children are separate from managed PSESS agents, including those created through
 `create_remote_agent`.
-OMP reports them through `subagent_lifecycle`, `subagent_progress`, and `subagent_event`; Paseo stores
+OMP reports them through `subagent_lifecycle`, `subagent_progress`, and `subagent_event`; PSESS stores
 their descriptors and timelines under the managed parent rather than creating another managed agent.
 Opening a child reads its transcript. It does not grant independent prompt, archive, or detach control.
 See [the subagents track](#the-subagents-track) for the shared presentation and ownership boundary.
@@ -198,7 +198,7 @@ Printed result text, nonterminal jobs, and background shell jobs are not child
 completion evidence.
 
 If the owning OMP process exits or is replaced, its remaining running children
-are canceled. While the process is alive, Paseo uses OMP's session-scoped
+are canceled. While the process is alive, PSESS uses OMP's session-scoped
 `get_subagents` roster, not an age or inactivity threshold, to reconcile missing
 children. It also uses that roster on resume to repair cached launch receipts
 without overwriting previously recorded terminal outcomes. A child still on the
@@ -258,7 +258,7 @@ finishes. Codex reads the persisted thread and child histories on a temporary ap
 loads, resumes, or unarchives a native thread, including legacy records whose native archive failed.
 ACP providers spawn the CLI, replay the session through `session/load`, and terminate the process
 before returning. Interactive resume remains responsible for repairing a provider session archived
-outside Paseo while its Paseo agent is active.
+outside PSESS while its PSESS agent is active.
 
 Provider session connection owns every process it spawns until the session is registered with
 `AgentManager`. If initialization, persisted-session resume, or initial history hydration fails,
@@ -313,7 +313,7 @@ Native subagent presentation belongs to `packages/gui/src/features/timeline/{tra
 
 The rows combine two kinds of children:
 
-- **Paseo subagents** are full managed agents. Their membership rule is:
+- **PSESS subagents** are full managed agents. Their membership rule is:
 
 ```
 parentAgentId === thisAgent.id  AND  !archivedAt
@@ -323,19 +323,19 @@ parentAgentId === thisAgent.id  AND  !archivedAt
 
 Opening either kind selects its host and actual child identity in the native client. Managed agents retain their normal interactive capabilities; provider-owned child timelines are read-only observations, not independent managed agents with archive/detach/rewind authority. Closing a view changes presentation only.
 
-Provider timelines use the same structural timeline item format but deliberately have a separate lifecycle and transport. A provider thread/session identifier is not a Paseo agent identifier, and closing its tab is always layout-only.
+Provider timelines use the same structural timeline item format but deliberately have a separate lifecycle and transport. A provider thread/session identifier is not a PSESS agent identifier, and closing its tab is always layout-only.
 
 Provider descriptors may include one compact subtitle. The provider owns its contents and formatting; clients display and truncate it without interpreting provider-specific model, thinking, or usage fields.
 
 ### Claude provider subagents: the task protocol
 
-Claude Code announces subagent lifecycle on its stream (`task_started` / `task_updated` / `task_notification` / `task_progress`), and Paseo reads those announcements rather than reconstructing them from sidechain frames. Live and replay handling must agree on the same observation semantics; Rust provider ownership is under `packages/daemon/src/providers/claude`. Gotchas that are not obvious from the provider message types:
+Claude Code announces subagent lifecycle on its stream (`task_started` / `task_updated` / `task_notification` / `task_progress`), and PSESS reads those announcements rather than reconstructing them from sidechain frames. Live and replay handling must agree on the same observation semantics; Rust provider ownership is under `packages/daemon/src/providers/claude`. Gotchas that are not obvious from the provider message types:
 
 - **Not every announced task belongs in the track.** Task subagents announce as `local_agent` and workflows as `local_workflow`; a backgrounded shell announces as `local_bash` with the same `tool_use_id` shape, and ambient housekeeping sets `skip_transcript`. The Claude provider normalizes a workflow to a generic provider-subagent descriptor titled `Workflow`, using Claude's summary as its description and timeline opener. Shared storage, protocol, and UI do not distinguish it from another provider subagent.
 - **A task that was never declared gets no descriptor, by any route.** Filtered tasks still emit `task_notification`s carrying a `tool_use_id`, and still emit frames carrying `parent_tool_use_id`. Attributing either produces a descriptor with no identity and a defaulted `running` status — a nameless row that never finishes. Status, presentation updates, and sidechain frames all route through the declaration table.
 - **Task ids are session-scoped, not turn-scoped.** Cancelling a turn must not clear the routing table: a backgrounded child settles after the interrupt and needs its descriptor to still exist. Cancellation instead terminalizes the declared children that were running in the foreground, and a later `task_notification` is free to correct that guess. Backgrounded children are identified by `is_backgrounded` on `task_started` (set at spawn; a resumed subagent is always background) or, when moved there later, on `task_updated.patch`.
 - **A resumed task can be announced again with a new `tool_use_id`.** The first Task tool id remains the canonical descriptor and later ids are routing aliases for the same session-scoped task. The resumed prompt is added to that child timeline.
-- **Effort is only reachable through hooks.** It appears nowhere on the message stream at any depth, and the level Paseo requests is not necessarily the level that runs — a model that does not support it is silently downgraded. A hook firing inside a subagent reports the active post-downgrade level next to its `agent_id`, which is the same id `task_started` calls `task_id`.
+- **Effort is only reachable through hooks.** It appears nowhere on the message stream at any depth, and the level PSESS requests is not necessarily the level that runs — a model that does not support it is silently downgraded. A hook firing inside a subagent reports the active post-downgrade level next to its `agent_id`, which is the same id `task_started` calls `task_id`.
 - **Backgrounded subagents emit no frames carrying `parent_tool_use_id` at all.** Everything keyed off that field sees nothing for one; they are visible only because the task protocol announces them.
 - **Only `system/init` and `result` bracket a main-session turn.** Background subagents emit neither on the main stream, while their task frames, their own background jobs' `task_notification`, and `rate_limit_event` arrive with no `parent_tool_use_id`, the same shape as main-session work. `session_state_changed` stays `running` for as long as any background subagent lives (Claude Code 2.1.280), so it cannot open a turn; its `idle` can close one.
 - **Nested ownership comes from the launching sidechain, not `spawn_depth` alone.** A sidechain's Agent or Bash tool call records the direct owner of that `tool_use_id`; the following `task_started` inherits it. This routes a grandchild descriptor and child-owned background notifications without relying on labels or flattening them into the managed parent.
@@ -349,9 +349,9 @@ Claude Code announces subagent lifecycle on its stream (`task_started` / `task_u
 
 A running job needs a live `providerTaskStop` offer. A `providerJobHistory` host can also offer to run a completed OMP shell command again. Check the full command and working directory before confirming: this starts new work. The work inbox shows counts, not commands or output.
 
-Archived Paseo subagents disappear from the track, by design. To remove one from the track without closing its tab, use the **archive button** on the row — it opens a confirm dialog and archives the subagent on confirm. Provider-owned rows have no individual Paseo lifecycle controls.
+Archived PSESS subagents disappear from the track, by design. To remove one from the track without closing its tab, use the **archive button** on the row — it opens a confirm dialog and archives the subagent on confirm. Provider-owned rows have no individual PSESS lifecycle controls.
 
-The **Delete finished subagents** row at the foot of the panel covers every finished row, after a confirm dialog that states the count. It deletes idle or errored managed Paseo subagents one at a time (`delete_agent_request` on the child's host) and sends the completed, failed, or canceled provider-owned rows to the parent's daemon in one `agent.provider_subagents.delete.request {parentAgentId, subagentIds}`. That daemon (feature `providerSubagentDelete`) removes each child's stored descriptor and timeline under `agent-subagents/{parentId}`, records a per-parent tombstone, answers `agent.provider_subagents.delete.response {parentAgentId, deleted, skipped: [{id, reason}], error}`, and publishes one `agent.provider_subagents.update` `remove` per deleted child so every client drops the row. A child that is running (`running`), not stored (`unknown`) or has unreadable storage (`unavailable`) is skipped and kept. The provider's own native session files are untouched. Running and initializing children remain in the track. Against a daemon without `providerSubagentDelete`, finished provider rows are only hidden for the current app session; a hidden child that starts running again returns to the track.
+The **Delete finished subagents** row at the foot of the panel covers every finished row, after a confirm dialog that states the count. It deletes idle or errored managed PSESS subagents one at a time (`delete_agent_request` on the child's host) and sends the completed, failed, or canceled provider-owned rows to the parent's daemon in one `agent.provider_subagents.delete.request {parentAgentId, subagentIds}`. That daemon (feature `providerSubagentDelete`) removes each child's stored descriptor and timeline under `agent-subagents/{parentId}`, records a per-parent tombstone, answers `agent.provider_subagents.delete.response {parentAgentId, deleted, skipped: [{id, reason}], error}`, and publishes one `agent.provider_subagents.update` `remove` per deleted child so every client drops the row. A child that is running (`running`), not stored (`unknown`) or has unreadable storage (`unavailable`) is skipped and kept. The provider's own native session files are untouched. Running and initializing children remain in the track. Against a daemon without `providerSubagentDelete`, finished provider rows are only hidden for the current app session; a hidden child that starts running again returns to the track.
 
 The tombstone keeps a deleted child deleted: replayed provider history on daemon restart or agent resume, an in-flight child-body read, and later provider events for that child are dropped. Only a live `running` upsert of the same child id — the child genuinely runs again — lifts the tombstone and starts a fresh, empty child.
 
@@ -370,7 +370,7 @@ Closing a view must not destroy or hide its underlying conversation:
 
 ### Subagent accumulation under long-lived parents
 
-A parent that spawns many subagents will see the panel's list grow; the pill only counts them. Managed Paseo subagents can be archived individually; finished subagents of both kinds can be deleted with **Delete finished subagents**.
+A parent that spawns many subagents will see the panel's list grow; the pill only counts them. Managed PSESS subagents can be archived individually; finished subagents of both kinds can be deleted with **Delete finished subagents**.
 
 ### Cross-client tab dismissal
 
@@ -379,7 +379,7 @@ Closing an agent tab on one client does not affect other clients' layouts. Archi
 ## Storage
 
 ```
-$PASEO_HOME/agents/{cwd-with-dashes}/{agent-id}.json
+$PSESS_HOME/agents/{cwd-with-dashes}/{agent-id}.json
 ```
 
 `{cwd-with-dashes}` is derived from the agent's filesystem `cwd`. It is not the workspace id; agent storage stays cwd-keyed while workspace identity is the opaque workspace id.
@@ -401,7 +401,7 @@ Each agent is a single JSON file. Fields relevant to this doc:
 | `id`                                         | `string`      | Stable identifier                                                                  |
 | `archivedAt`                                 | `string?`     | Soft-delete timestamp (ISO 8601)                                                   |
 | `labels["paseo.parent-agent-id"]`            | `string?`     | Parent agent ID, set automatically for agent-scoped creation and removed by detach |
-| `labels["paseo.open-agent-tab.<client-id>"]` | `string?`     | `"true"` protects an open tab on that client; detach clears every matching label   |
+| `labels["psess.open-agent-tab.<client-id>"]` | `string?`     | `"true"` protects an open tab on that client; detach clears every matching label   |
 | `lastStatus`                                 | `AgentStatus` | `initializing` / `idle` / `running` / `error` / `closed`                           |
 
 See [`docs/data-model.md`](./data-model.md) for the full agent record.

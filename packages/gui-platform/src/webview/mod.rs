@@ -30,7 +30,7 @@ mod backend;
 #[path = "android.rs"]
 mod backend;
 
-/// `bridge.js`: defines `window.paseoInit(doc, post, config)`.
+/// `bridge.js`: defines `window.psessInit(doc, post, config)`.
 pub const BRIDGE: &str = include_str!("bridge.js");
 
 /// The colors and text size the page takes from the card.
@@ -185,7 +185,7 @@ impl WebView {
     /// Validates and collects the form: [`WebViewEvent::Submitted`] or [`WebViewEvent::Invalid`].
     pub fn submit(&mut self) {
         self.view
-            .run_script("window.paseo && window.paseo.submit()");
+            .run_script("window.psess && window.psess.submit()");
     }
 
     /// Restyles the page after the app's theme or text size changed. The form keeps what
@@ -193,7 +193,7 @@ impl WebView {
     pub fn set_theme(&mut self, theme: &WebTheme) {
         let theme = theme_config(theme);
         self.view
-            .run_script(&format!("window.paseo && window.paseo.setTheme({theme})"));
+            .run_script(&format!("window.psess && window.psess.setTheme({theme})"));
     }
 
     /// The app took the keyboard back (a press outside the view).
@@ -230,51 +230,51 @@ pub fn wrap_html(html: &str, theme: &WebTheme) -> String {
 /// buttons and checkboxes are drawn here rather than by the engine: WebKitGTK paints its own
 /// white boxes on a dark card whatever `color-scheme` says, and each engine's differ.
 const STYLE: &str = "\
-html,body{margin:0;padding:0;overflow:hidden;color:var(--paseo-fg);\
-font:var(--paseo-size) system-ui,-apple-system,'Segoe UI',Roboto,'Noto Sans KR','Apple SD Gothic Neo','Malgun Gothic',sans-serif;\
-line-height:1.5;accent-color:var(--paseo-accent);-webkit-text-size-adjust:100%}\
+html,body{margin:0;padding:0;overflow:hidden;color:var(--psess-fg);\
+font:var(--psess-size) system-ui,-apple-system,'Segoe UI',Roboto,'Noto Sans KR','Apple SD Gothic Neo','Malgun Gothic',sans-serif;\
+line-height:1.5;accent-color:var(--psess-accent);-webkit-text-size-adjust:100%}\
 body{padding:0 0 1px}form{margin:0}p{margin:0 0 10px}\
 h1,h2,h3,h4{margin:4px 0 10px;line-height:1.3}h1{font-size:1.3em}h2{font-size:1.15em}h3,h4{font-size:1em}\
-fieldset{border:1px solid var(--paseo-border);border-radius:8px;margin:0 0 12px;padding:6px 12px 8px}\
-legend{color:var(--paseo-muted);padding:0 4px}label{display:block;margin:6px 0}\
+fieldset{border:1px solid var(--psess-border);border-radius:8px;margin:0 0 12px;padding:6px 12px 8px}\
+legend{color:var(--psess-muted);padding:0 4px}label{display:block;margin:6px 0}\
 input,select,textarea,button{font:inherit;color:inherit}\
 input[type=text],input[type=number],input[type=email],input[type=url],input[type=date],input[type=search],\
 input[type=password],input[type=tel],input[type=time],input[type=datetime-local],select,textarea{\
-box-sizing:border-box;max-width:100%;background:var(--paseo-surface);border:1px solid var(--paseo-border);\
+box-sizing:border-box;max-width:100%;background:var(--psess-surface);border:1px solid var(--psess-border);\
 border-radius:6px;padding:5px 8px}textarea{width:100%;min-height:4.5em}\
-input:focus,select:focus,textarea:focus{outline:2px solid var(--paseo-accent);outline-offset:-1px}\
-input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--paseo-danger)}\
+input:focus,select:focus,textarea:focus{outline:2px solid var(--psess-accent);outline-offset:-1px}\
+input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--psess-danger)}\
 input[type=radio],input[type=checkbox]{-webkit-appearance:none;appearance:none;box-sizing:border-box;\
 display:inline-block;width:16px;height:16px;margin:0 8px 0 0;vertical-align:-3px;\
-border:1.5px solid var(--paseo-muted);background:transparent center/12px no-repeat}\
+border:1.5px solid var(--psess-muted);background:transparent center/12px no-repeat}\
 input[type=radio]{border-radius:50%}input[type=checkbox]{border-radius:4px}\
-input[type=radio]:hover,input[type=checkbox]:hover{border-color:var(--paseo-fg)}\
-input[type=radio]:checked{border-color:var(--paseo-accent);\
-background-image:radial-gradient(circle,var(--paseo-accent) 0 3.5px,transparent 4px);background-size:auto}\
-input[type=checkbox]:checked{border-color:var(--paseo-accent);background-color:var(--paseo-accent);\
+input[type=radio]:hover,input[type=checkbox]:hover{border-color:var(--psess-fg)}\
+input[type=radio]:checked{border-color:var(--psess-accent);\
+background-image:radial-gradient(circle,var(--psess-accent) 0 3.5px,transparent 4px);background-size:auto}\
+input[type=checkbox]:checked{border-color:var(--psess-accent);background-color:var(--psess-accent);\
 background-image:url(data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%2012%2012%27%3E\
 %3Cpath%20d=%27M2.5%206.2l2.4%202.4%204.6-5%27%20fill=%27none%27%20stroke=%27%23fff%27%20stroke-width=%271.8%27%20\
 stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3C/svg%3E)}\
-input[type=radio]:focus-visible,input[type=checkbox]:focus-visible{outline:2px solid var(--paseo-accent);outline-offset:2px}\
+input[type=radio]:focus-visible,input[type=checkbox]:focus-visible{outline:2px solid var(--psess-accent);outline-offset:2px}\
 input:disabled{opacity:.5}\
-a{color:var(--paseo-accent)}code,pre,kbd{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.92em}\
-code{background:var(--paseo-surface);border-radius:4px;padding:1px 4px}\
-pre{background:var(--paseo-surface);border-radius:6px;padding:8px 10px;overflow:auto;white-space:pre-wrap}\
+a{color:var(--psess-accent)}code,pre,kbd{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.92em}\
+code{background:var(--psess-surface);border-radius:4px;padding:1px 4px}\
+pre{background:var(--psess-surface);border-radius:6px;padding:8px 10px;overflow:auto;white-space:pre-wrap}\
 pre code{background:none;padding:0}img,svg,video{max-width:100%;height:auto}\
-table{border-collapse:collapse;margin:0 0 10px}th,td{border:1px solid var(--paseo-border);padding:4px 8px;text-align:left}\
-ul,ol{margin:0 0 10px;padding-left:22px}hr{border:0;border-top:1px solid var(--paseo-border)}\
-.paseo-other input[type=text]{width:min(100%,320px)}";
+table{border-collapse:collapse;margin:0 0 10px}th,td{border:1px solid var(--psess-border);padding:4px 8px;text-align:left}\
+ul,ol{margin:0 0 10px;padding-left:22px}hr{border:0;border-top:1px solid var(--psess-border)}\
+.psess-other input[type=text]{width:min(100%,320px)}";
 
-/// The script a native engine injects at document end: `bridge.js`, then `window.paseo`
+/// The script a native engine injects at document end: `bridge.js`, then `window.psess`
 /// bound to the page with `post` as the transport (a JS expression taking one string).
 pub fn bootstrap(options: &WebViewOptions, post: &str) -> String {
     let config = config(options);
     format!(
-        "{BRIDGE}\nwindow.paseo = window.paseoInit(document, (message) => ({post})(JSON.stringify(message)), {config});"
+        "{BRIDGE}\nwindow.psess = window.psessInit(document, (message) => ({post})(JSON.stringify(message)), {config});"
     )
 }
 
-/// The `config` argument of `paseoInit`.
+/// The `config` argument of `psessInit`.
 pub fn config(options: &WebViewOptions) -> Value {
     let mut config = theme_config(&options.theme);
     config["other"] = json!(options.other);
@@ -289,13 +289,13 @@ fn theme_config(theme: &WebTheme) -> Value {
         "dark": theme.dark,
         "background": css_color(theme.background),
         "theme": {
-            "--paseo-fg": css_color(theme.foreground),
-            "--paseo-muted": css_color(theme.muted),
-            "--paseo-border": css_color(theme.border),
-            "--paseo-accent": css_color(theme.accent),
-            "--paseo-surface": css_color(theme.surface),
-            "--paseo-danger": css_color(theme.danger),
-            "--paseo-size": format!("{}px", theme.font_size),
+            "--psess-fg": css_color(theme.foreground),
+            "--psess-muted": css_color(theme.muted),
+            "--psess-border": css_color(theme.border),
+            "--psess-accent": css_color(theme.accent),
+            "--psess-surface": css_color(theme.surface),
+            "--psess-danger": css_color(theme.danger),
+            "--psess-size": format!("{}px", theme.font_size),
         },
     })
 }

@@ -8,7 +8,7 @@ nav: 运行并行任务
 
 使用原生客户端为多个编程 Agent 分配独立任务、审查改动并运行项目脚本。每个任务作为会话在现有目录中运行，同时查看对话、源码/Markdown、diff 和只读脚本日志。
 
-开始之前，请准备好[桌面应用](/docs#desktop-app-recommended)、任务所需的现有本地目录，以及至少一个[已安装并完成认证的编程 Agent](/docs/supported-providers)。如果任务需要独立文件或分支，请自行准备不同的检出。现有 Git worktree 可以作为本地目录使用；Paseo 不创建或管理它们。
+开始之前，请准备好[桌面应用](/docs#desktop-app-recommended)、任务所需的现有本地目录，以及至少一个[已安装并完成认证的编程 Agent](/docs/supported-providers)。如果任务需要独立文件或分支，请自行准备不同的检出。现有 Git worktree 可以作为本地目录使用；PSESS 不创建或管理它们。
 
 ## 启动两个任务 {#start-two-tasks}
 
@@ -29,13 +29,13 @@ nav: 运行并行任务
 
 ## 运行并测试应用 {#run-and-test-the-app}
 
-通过配置好的项目脚本运行项目测试/开发命令，或让 Agent 执行，再在 Paseo 查看只读输出。手动交互式 shell 操作可选择 **New session → Launch → Terminal**，在 daemon 主机上打开 shell，也可以使用自己的外部终端。
+通过配置好的项目脚本运行项目测试/开发命令，或让 Agent 执行，再在 PSESS 查看只读输出。手动交互式 shell 操作可选择 **New session → Launch → Terminal**，在 daemon 主机上打开 shell，也可以使用自己的外部终端。
 
 不同目录拥有各自的文件，但进程仍然共享机器的网络端口。请为每个正在运行的副本分配不同的开发服务器端口。通过[项目脚本和服务](/docs/worktrees#scripts-and-services)配置可重复运行的命令，并显式运行依赖安装等准备工作。
 
 网页项目请在外部浏览器打开服务 URL，并确保浏览器所在机器能够访问；其他设备上的 localhost 不是 daemon 主机。
 
-自动化浏览器检查使用项目另外安装的测试工具，或显式配置的外部 MCP 服务。Paseo 不内嵌浏览器，也不注入旧浏览器自动化工具。向外部工具提供具体步骤并审查真实结果，不要把未执行的测试计划当作成功。
+自动化浏览器检查使用项目另外安装的测试工具，或显式配置的外部 MCP 服务。PSESS 不内嵌浏览器，也不注入旧浏览器自动化工具。向外部工具提供具体步骤并审查真实结果，不要把未执行的测试计划当作成功。
 
 ## 选择要合并的内容 {#choose-what-to-merge}
 

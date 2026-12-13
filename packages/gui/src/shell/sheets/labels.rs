@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 use crate::common::paint::{Font, rect};
@@ -668,7 +668,7 @@ impl Sheet for LabelsSheet {
 }
 
 /// The core state as seen by sheets during draw (the dispatch scope carries `UiContext`).
-fn ui_state(scope: &mut Scope) -> std::sync::Arc<paseo_gui_core::CoreState> {
+fn ui_state(scope: &mut Scope) -> std::sync::Arc<psess_gui_core::CoreState> {
     scope
         .data
         .get::<crate::common::UiContext>()

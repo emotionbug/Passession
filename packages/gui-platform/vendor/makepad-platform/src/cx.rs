@@ -92,7 +92,7 @@ pub struct Cx {
     pub(crate) keyboard_event_window: Option<crate::window::WindowId>,
     pub fingers: CxFingers,
     pub(crate) accessibility: crate::accessibility::AccessibilityTree,
-    /// Paseo: pointer shape resolution and hover re-tests (`crate::pointer`).
+    /// PSESS: pointer shape resolution and hover re-tests (`crate::pointer`).
     pub (crate) pointer: crate::pointer::CxPointer,
     pub (crate) ime_area: Area,
     /// Height of the caret in `ime_area`, for platforms that size the input method's

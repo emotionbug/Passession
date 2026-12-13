@@ -1,7 +1,7 @@
 use super::{Continuation, ContinuationState, Operation, ResumeRequest, journal, now};
 use crate::agent::storage::AgentStorage;
 use anyhow::{Context, Result, ensure};
-use paseo_client::{DaemonClient, DaemonTarget};
+use psess_client::{DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;

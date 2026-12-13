@@ -213,7 +213,7 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_initChoreographe
     device_refresh_rate: jni_sys::jfloat,
     sdk_version: jni_sys::jint,
 ) {
-    // Paseo: a later activity instance attaching to the running app calls this
+    // PSESS: a later activity instance attaching to the running app calls this
     // again; one frame source already drives the loop, a second would double it.
     if RENDER_LOOP_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_initChoreographe
     {
         // Otherwise use the actual Choreographer
         CHOREOGRAPHER = ndk_sys::AChoreographer_getInstance();
-        // Paseo: both newer entry points are resolved at runtime so the library
+        // PSESS: both newer entry points are resolved at runtime so the library
         // links against the API 24 sysroot; API 24-28 keep the paced loop.
         let symbol = if sdk_version >= 33 {
             Some("AChoreographer_postVsyncCallback")

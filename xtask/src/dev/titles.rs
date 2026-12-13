@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -17,29 +17,29 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Titles {
-    paseo: String,
+    psess: String,
     codex: String,
 }
 #[derive(Debug, PartialEq)]
 enum Target {
-    Paseo,
+    Psess,
     Codex,
 }
 fn resolve<'a>(
-    paseo: &'a str,
+    psess: &'a str,
     codex: &'a str,
     previous: Option<&Titles>,
 ) -> Option<(Target, &'a str)> {
-    if paseo == codex {
+    if psess == codex {
         return None;
     }
     let Some(previous) = previous else {
-        return (!codex.is_empty()).then_some((Target::Paseo, codex));
+        return (!codex.is_empty()).then_some((Target::Psess, codex));
     };
     if !codex.is_empty() && codex != previous.codex {
-        Some((Target::Paseo, codex))
-    } else if !paseo.is_empty() && paseo != previous.paseo {
-        Some((Target::Codex, paseo))
+        Some((Target::Psess, codex))
+    } else if !psess.is_empty() && psess != previous.psess {
+        Some((Target::Codex, psess))
     } else {
         None
     }
@@ -76,15 +76,15 @@ fn optional(path: &Path, fallback: &str) -> Result<String> {
 fn homes() -> Result<(PathBuf, PathBuf)> {
     let home = super::user_home()?;
     Ok((
-        std::env::var_os("PASEO_HOME")
+        std::env::var_os("PSESS_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".paseo")),
+            .unwrap_or_else(|| home.join(".psess")),
         std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex")),
     ))
 }
-fn fingerprint(paseo: &Path, codex: &Path) -> Result<String> {
+fn fingerprint(psess: &Path, codex: &Path) -> Result<String> {
     fn visit(path: &Path, titles: &mut Vec<(String, String, String)>) -> Result<()> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
@@ -113,7 +113,7 @@ fn fingerprint(paseo: &Path, codex: &Path) -> Result<String> {
         Ok(())
     }
     let mut titles = Vec::new();
-    visit(&paseo.join("agents"), &mut titles)?;
+    visit(&psess.join("agents"), &mut titles)?;
     titles.sort();
     Ok(serde_json::to_string(
         &json!({"titles": titles,"codex":index(&optional(&codex.join("session_index.jsonl"), "")?)?}),
@@ -142,7 +142,7 @@ async fn set_codex_names(
     let work = async {
         let mut requests = vec![(
             "initialize",
-            json!({"clientInfo":{"name":"paseo_sessions_titles","version":"1.0.0"}}),
+            json!({"clientInfo":{"name":"psess_sessions_titles","version":"1.0.0"}}),
         )];
         requests.extend(
             updates
@@ -192,28 +192,28 @@ async fn set_codex_names(
     let cleanup = super::stop_child(&mut child).await;
     result.and(cleanup)
 }
-async fn sync(paseo: &Path, codex: &Path, cancel: &CancellationToken) -> Result<()> {
+async fn sync(psess: &Path, codex: &Path, cancel: &CancellationToken) -> Result<()> {
     let names = index(&optional(&codex.join("session_index.jsonl"), "")?)?;
-    let state_path = paseo.join("session-title-sync.json");
+    let state_path = psess.join("session-title-sync.json");
     let previous: BTreeMap<String, Titles> = serde_json::from_str(&optional(&state_path, "{}")?)?;
-    let target = if let Ok(url) = std::env::var("PASEO_TITLE_SYNC_URL") {
+    let target = if let Ok(url) = std::env::var("PSESS_TITLE_SYNC_URL") {
         DaemonTarget::Endpoint { host: url }
     } else {
         DaemonTarget::Instance {
-            home: paseo.to_owned(),
+            home: psess.to_owned(),
         }
     };
     let mut options = ConnectOptions::new(target);
-    options.home = Some(paseo.to_owned());
-    options.password = if let Ok(password) = std::env::var("PASEO_PASSWORD") {
+    options.home = Some(psess.to_owned());
+    options.password = if let Ok(password) = std::env::var("PSESS_PASSWORD") {
         Some(password)
     } else {
-        let password = optional(&paseo.join("connection-password.txt"), "")?
+        let password = optional(&psess.join("connection-password.txt"), "")?
             .trim()
             .to_owned();
         (!password.is_empty()).then_some(password)
     };
-    options.client_id = Some("paseo-session-title-sync".into());
+    options.client_id = Some("psess-session-title-sync".into());
     options.timeout = Duration::from_secs(10);
     let client = DaemonClient::connect(options, cancel.child_token()).await?;
     let work = async {
@@ -243,22 +243,22 @@ async fn sync(paseo: &Path, codex: &Path, cancel: &CancellationToken) -> Result<
                 };
                 let id = agent["id"].as_str().context("Agent response missing id")?;
                 let key = format!("{id}:{thread}");
-                let paseo_title = agent["title"].as_str().unwrap_or("").trim();
+                let psess_title = agent["title"].as_str().unwrap_or("").trim();
                 let codex_title = names.get(thread).map(String::as_str).unwrap_or("");
                 let mut titles = Titles {
-                    paseo: paseo_title.into(),
+                    psess: psess_title.into(),
                     codex: codex_title.into(),
                 };
-                if let Some((target, title)) = resolve(paseo_title, codex_title, previous.get(&key))
+                if let Some((target, title)) = resolve(psess_title, codex_title, previous.get(&key))
                 {
                     match target {
-                        Target::Paseo => {
+                        Target::Psess => {
                             client.update_agent(id, json!({"name":title})).await?;
                         }
                         Target::Codex => updates.push((thread.to_owned(), title.to_owned())),
                     }
                     titles = Titles {
-                        paseo: title.into(),
+                        psess: title.into(),
                         codex: title.into(),
                     };
                     updated += 1;
@@ -297,9 +297,9 @@ pub(super) async fn run(args: &[String], cancel: &CancellationToken) -> Result<(
         args.is_empty() || args == ["--watch"],
         "Usage: cargo xtask maintenance codex-titles [--watch]"
     );
-    let (paseo, codex) = homes()?;
+    let (psess, codex) = homes()?;
     if args.is_empty() {
-        return sync(&paseo, &codex, cancel).await;
+        return sync(&psess, &codex, cancel).await;
     }
     let mut previous = None;
     loop {
@@ -309,9 +309,9 @@ pub(super) async fn run(args: &[String], cancel: &CancellationToken) -> Result<(
         // Title-only polling coalesces edits and works on every supported filesystem.
         // Retain the pre-sync snapshot: a rename during an RPC is checked again.
         let result = async {
-            let snapshot = fingerprint(&paseo, &codex)?;
+            let snapshot = fingerprint(&psess, &codex)?;
             if previous.as_ref() != Some(&snapshot) {
-                sync(&paseo, &codex, cancel).await?;
+                sync(&psess, &codex, cancel).await?;
                 previous = Some(snapshot);
             }
             Ok::<(), anyhow::Error>(())
@@ -342,21 +342,21 @@ mod tests {
     #[test]
     fn title_conflicts_favor_explicit_codex_edit_not_activity() {
         let previous = Titles {
-            paseo: "old".into(),
+            psess: "old".into(),
             codex: "old".into(),
         };
         assert_eq!(
-            resolve("new paseo", "new codex", Some(&previous)),
-            Some((Target::Paseo, "new codex"))
+            resolve("new psess", "new codex", Some(&previous)),
+            Some((Target::Psess, "new codex"))
         );
         assert_eq!(
-            resolve("new paseo", "old", Some(&previous)),
-            Some((Target::Codex, "new paseo"))
+            resolve("new psess", "old", Some(&previous)),
+            Some((Target::Codex, "new psess"))
         );
         assert_eq!(resolve("local", "", None), None);
         assert_eq!(
             resolve("local", "codex", None),
-            Some((Target::Paseo, "codex"))
+            Some((Target::Psess, "codex"))
         );
         assert_eq!(resolve("old", "", Some(&previous)), None);
     }

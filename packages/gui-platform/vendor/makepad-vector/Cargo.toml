@@ -38,7 +38,7 @@ version = "0.25"
 features = ["opentype-layout"]
 default-features = false
 
-# Paseo: shares the GUI's resvg 0.45 instead of a duplicate 0.42 stack; see VENDORED.md.
+# PSESS: shares the GUI's resvg 0.45 instead of a duplicate 0.42 stack; see VENDORED.md.
 [dependencies.resvg]
 version = "0.45.1"
 default-features = false

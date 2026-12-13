@@ -14,7 +14,7 @@ on: github.issue_comment
 max_runtime: 2h
 filters:
   repo: example/project
-  contains: "@paseo"
+  contains: "@psess"
   from_users: [maintainer]
 steps:
   - id: implement

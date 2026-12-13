@@ -234,7 +234,7 @@ pub struct TransportKeys {
 
 /// Generic NK payload primitive, with explicit deterministic ephemeral injection
 /// for the repository's external Noise vectors. SecureChannel applies the exact
-/// Paseo prologue and authenticated two-byte parameter payload above this layer.
+/// PSESS prologue and authenticated two-byte parameter payload above this layer.
 pub struct NoiseHandshake {
     initiator: bool,
     local_static: Option<Arc<KeyPair>>,

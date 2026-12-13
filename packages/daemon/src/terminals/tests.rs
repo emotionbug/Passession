@@ -68,7 +68,7 @@ async fn real_pty_has_terminal_descriptors_and_drains_final_capture() {
         &home,
         vec![
             "-c".into(),
-            r"test -t 0 && test -t 1 && printf '\033[31mPASEO_PTY_FINAL\033[0m\r\n'; exit 7".into(),
+            r"test -t 0 && test -t 1 && printf '\033[31mPSESS_PTY_FINAL\033[0m\r\n'; exit 7".into(),
         ],
     )
     .await;
@@ -81,7 +81,7 @@ async fn real_pty_has_terminal_descriptors_and_drains_final_capture() {
     );
     let (lines, total) = terminal.capture(None, None, true).await.unwrap();
     assert!(total >= 24);
-    assert!(lines.iter().any(|line| line.contains("PASEO_PTY_FINAL")));
+    assert!(lines.iter().any(|line| line.contains("PSESS_PTY_FINAL")));
     assert!(!lines.iter().any(|line| line.contains('\x1b')));
     assert_eq!(terminal.info()["workspaceId"], "wks_isolated");
     terminal.terminate().await.unwrap();
@@ -388,7 +388,7 @@ async fn script_workspace(config: Value) -> (tempfile::TempDir, Arc<AppState>, S
     let cwd = root.path().join("workspace");
     let home = root.path().join("home");
     tokio::fs::create_dir(&cwd).await.unwrap();
-    tokio::fs::write(cwd.join("paseo.json"), config.to_string())
+    tokio::fs::write(cwd.join("psess.json"), config.to_string())
         .await
         .unwrap();
     let workspace_id = "wks_scripts".to_owned();
@@ -539,7 +539,7 @@ async fn configured_script_exit_tracks_process_and_retains_logs() {
             if expected_code == 0 { "true" } else { "exit 7" },
         );
         tokio::fs::write(
-            cwd.join("paseo.json"),
+            cwd.join("psess.json"),
             json!({"scripts":{"build":{"command":command,"type":"script"}}}).to_string(),
         )
         .await

@@ -1,4 +1,4 @@
-//! Native Rust GUI (`paseo-gui`, Makepad) builds for desktop, Android and iOS.
+//! Native Rust GUI (`psess-gui`, Makepad) builds for desktop, Android and iOS.
 //! Mobile packages are remote-only clients and never contain the daemon.
 use crate::{assets, build, common::*, notices, tailnet};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,13 +17,13 @@ pub const DESKTOP_APP_ID: &str = "sh.paseo.sessions.desktop";
 pub const MOBILE_APP_ID: &str = "sh.paseo.sessions";
 pub const MACOS_BUNDLE: &str = "Passession.app";
 const IOS_BUNDLE: &str = "Passession.app";
-const IOS_EXECUTABLE: &str = "paseo-sessions";
+const IOS_EXECUTABLE: &str = "psess-sessions";
 const IOS_SHARE: &str = "PlugIns/PassessionShare.appex";
 const IOS_SHARE_ID: &str = "sh.paseo.sessions.share";
 const IOS_SHARE_GROUP: &str = "group.sh.paseo.sessions";
-const CARGO_BIN: &str = "paseo-sessions";
+const CARGO_BIN: &str = "psess-sessions";
 /// The browser client's crate and Rust target; the daemon component ships its bundle.
-pub(crate) const WEB_PACKAGE: &str = "paseo-gui-web";
+pub(crate) const WEB_PACKAGE: &str = "psess-gui-web";
 pub(crate) const WEB_TARGET: &str = "wasm32-wasip1";
 /// Supported Android floor (Android 7.0), the same as the Flutter client.
 /// The NDK linker for this API level has no stubs for newer system libraries.
@@ -46,12 +46,12 @@ const UPDATE_REPOSITORY: &str = "emotionbug/Passession";
 pub(crate) const MACOS_MINIMUM: &str = "13.0";
 
 /// Installed client executable relative to the desktop bundle root. The daemon
-/// CLI (`paseo open`), shortcuts and the updater locate the client by these names.
+/// CLI (`psess open`), shortcuts and the updater locate the client by these names.
 pub fn desktop_executable(platform: &str) -> &'static str {
     match platform {
         "macos" => "Contents/MacOS/Passession",
-        "windows" => "paseo_sessions.exe",
-        _ => "paseo_sessions",
+        "windows" => "psess-sessions.exe",
+        _ => "psess-sessions",
     }
 }
 pub fn desktop_runtime(platform: &str) -> &'static str {
@@ -129,7 +129,7 @@ struct Identity {
 }
 impl Identity {
     fn resolve(target: &str) -> Result<Self> {
-        let release = env::var("PASEO_NATIVE_RELEASE").as_deref() == Ok("1");
+        let release = env::var("PSESS_NATIVE_RELEASE").as_deref() == Ok("1");
         let version = version()?;
         let (channel, source) = if release {
             let identity = build::release_identity()?;
@@ -144,7 +144,7 @@ impl Identity {
                     .to_owned(),
             )
         } else {
-            let channel = env::var("PASEO_RELEASE_CHANNEL").unwrap_or_else(|_| {
+            let channel = env::var("PSESS_RELEASE_CHANNEL").unwrap_or_else(|_| {
                 if version.contains('-') {
                     "beta"
                 } else {
@@ -159,7 +159,7 @@ impl Identity {
         };
         ensure!(
             matches!(channel.as_str(), "stable" | "beta"),
-            "PASEO_RELEASE_CHANNEL must be stable or beta"
+            "PSESS_RELEASE_CHANNEL must be stable or beta"
         );
         Ok(Self {
             version,
@@ -171,15 +171,15 @@ impl Identity {
     }
     fn apply(&self, cargo: &mut Command) {
         cargo
-            .env("PASEO_VERSION", &self.version)
-            .env("PASEO_RELEASE_CHANNEL", &self.channel)
-            .env("PASEO_UPDATE_REPOSITORY", UPDATE_REPOSITORY)
-            .env("PASEO_BUILD_NUMBER", self.build_number.to_string())
-            .env("PASEO_BUILD_SOURCE_SHA", &self.source);
+            .env("PSESS_VERSION", &self.version)
+            .env("PSESS_RELEASE_CHANNEL", &self.channel)
+            .env("PSESS_UPDATE_REPOSITORY", UPDATE_REPOSITORY)
+            .env("PSESS_BUILD_NUMBER", self.build_number.to_string())
+            .env("PSESS_BUILD_SOURCE_SHA", &self.source);
         if self.release {
-            cargo.env("PASEO_NATIVE_RELEASE", "1");
+            cargo.env("PSESS_NATIVE_RELEASE", "1");
         } else {
-            cargo.env_remove("PASEO_NATIVE_RELEASE");
+            cargo.env_remove("PSESS_NATIVE_RELEASE");
         }
     }
 }
@@ -278,7 +278,7 @@ fn stage_notices(
     let package = if platform == "web" {
         WEB_PACKAGE
     } else {
-        "paseo-gui"
+        "psess-gui"
     };
     text(
         &root.join("THIRD-PARTY-NOTICES.txt"),
@@ -336,7 +336,7 @@ pub fn build_web(args: &[String]) -> Result<()> {
     copy_tree(
         &target_root()?
             .join(WEB_TARGET)
-            .join("release/paseo_gui_web.wasm"),
+            .join("release/psess_gui_web.wasm"),
         &stage.join("app.wasm"),
     )?;
     chmod(&stage.join("app.wasm"), 0o644)?;
@@ -485,7 +485,7 @@ fn write_icns(iconset: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Cargo feature of `paseo-gui` that compiles the in-process desktop lifecycle
+/// Cargo feature of `psess-gui` that compiles the in-process desktop lifecycle
 /// driver used by `tools/native-desktop-smoke`. Never part of a package.
 pub const SMOKE_FEATURE: &str = "desktop-smoke";
 
@@ -540,7 +540,7 @@ fn build_desktop_app(
     );
     let mut cargo = command(cargo())?;
     cargo
-        .args(["build", "--locked", "-p", "paseo-gui", "--bin", CARGO_BIN])
+        .args(["build", "--locked", "-p", "psess-gui", "--bin", CARGO_BIN])
         .env_remove("CARGO_BUILD_TARGET")
         .env("MAKEPAD_PACKAGE_DIR", "makepad");
     if selected.is_cross()? {
@@ -549,7 +549,7 @@ fn build_desktop_app(
     if smoke {
         cargo
             .arg("--features")
-            .arg(format!("paseo-gui/{SMOKE_FEATURE}"));
+            .arg(format!("psess-gui/{SMOKE_FEATURE}"));
     }
     cargo_profile(&mut cargo, mode);
     identity.apply(&mut cargo);
@@ -558,7 +558,7 @@ fn build_desktop_app(
             .env("MAKEPAD", "apple_bundle")
             .env("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM)
             .env(
-                "PASEO_TAILSCALE_STATIC_DIR",
+                "PSESS_TAILSCALE_STATIC_DIR",
                 selected_tailnet.context("macOS requires the selected static Tailnet archive")?,
             );
     }
@@ -596,8 +596,8 @@ fn build_desktop_app(
         let plist = substitute(
             &template,
             &[
-                ("PASEO_VERSION", identity.version.as_str()),
-                ("PASEO_BUILD_NUMBER", build_number.as_str()),
+                ("PSESS_VERSION", identity.version.as_str()),
+                ("PSESS_BUILD_NUMBER", build_number.as_str()),
                 ("MACOS_MINIMUM", MACOS_MINIMUM),
             ],
         )?;
@@ -614,7 +614,7 @@ fn build_desktop_app(
         )?;
     }
     let metadata = notices::cargo_metadata(selected.triple)?;
-    let packaged = stage_resources(&metadata, "paseo-gui", &resources.join("makepad"))?;
+    let packaged = stage_resources(&metadata, "psess-gui", &resources.join("makepad"))?;
     stage_notices(&metadata, &packaged, target, &resources, "")?;
     // A smoke bundle carries a test driver: it gets no build descriptor, so
     // package-desktop can never pick it up.
@@ -840,7 +840,7 @@ fn ensure_android_floor(library: &Path) -> Result<()> {
 
 /// Pinned Gradle distribution, verified and unpacked once into the user cache.
 fn gradle() -> Result<PathBuf> {
-    let directory = cache()?.join("paseo-packaging");
+    let directory = cache()?.join("psess-packaging");
     let home = directory.join(format!("gradle-{GRADLE_VERSION}"));
     let launcher = home.join("bin").join(if cfg!(windows) {
         "gradle.bat"
@@ -970,7 +970,7 @@ fn build_android_native(
                     "rustc",
                     "--locked",
                     "-p",
-                    "paseo-gui",
+                    "psess-gui",
                     "--lib",
                     "--crate-type",
                     "cdylib",
@@ -991,7 +991,7 @@ fn build_android_native(
             let library = target_root()?
                 .join(abi.triple)
                 .join(mode)
-                .join("libpaseo_gui.so");
+                .join("libpsess_gui.so");
             ensure!(
                 elf_identity(&library)? == (abi.class, abi.machine),
                 "{} is not an {} library",
@@ -1008,7 +1008,7 @@ fn build_android_native(
     }
     if app {
         let metadata = notices::cargo_metadata(abis[0].triple)?;
-        let packaged = stage_resources(&metadata, "paseo-gui", &work.join("assets/makepad"))?;
+        let packaged = stage_resources(&metadata, "psess-gui", &work.join("assets/makepad"))?;
         let native_notices = native_notices.into_iter().collect::<Vec<_>>().join("\n");
         stage_notices(
             &metadata,
@@ -1074,14 +1074,14 @@ fn package_android_native(
             .args(["--no-daemon", "--console=plain", task])
             .arg("--project-cache-dir")
             .arg(work.join("gradle-cache"))
-            .arg(format!("-PpaseoBuildDir={}", gradle_build.display()))
-            .arg(format!("-PpaseoVersionName={}", identity.version))
-            .arg(format!("-PpaseoVersionCode={}", identity.build_number))
-            .arg(format!("-PpaseoJniLibs={}", work.join("jniLibs").display()))
-            .arg(format!("-PpaseoAssets={}", work.join("assets").display()))
-            .arg(format!("-PpaseoNdkPath={}", ndk.display()))
+            .arg(format!("-PpsessBuildDir={}", gradle_build.display()))
+            .arg(format!("-PpsessVersionName={}", identity.version))
+            .arg(format!("-PpsessVersionCode={}", identity.build_number))
+            .arg(format!("-PpsessJniLibs={}", work.join("jniLibs").display()))
+            .arg(format!("-PpsessAssets={}", work.join("assets").display()))
+            .arg(format!("-PpsessNdkPath={}", ndk.display()))
             .arg(format!(
-                "-PpaseoAbis={}",
+                "-PpsessAbis={}",
                 abis.iter().map(|abi| abi.abi).collect::<Vec<_>>().join(",")
             ))
             .env("ANDROID_HOME", &sdk)
@@ -1179,8 +1179,8 @@ fn build_ios_native(
         substitute(
             &fs::read_to_string(ios_template()?.join("Info.plist"))?,
             &[
-                ("PASEO_VERSION", identity.version.as_str()),
-                ("PASEO_BUILD_NUMBER", build_number.as_str()),
+                ("PSESS_VERSION", identity.version.as_str()),
+                ("PSESS_BUILD_NUMBER", build_number.as_str()),
                 ("EXECUTABLE_NAME", IOS_EXECUTABLE),
             ],
         )?,
@@ -1205,7 +1205,7 @@ fn build_ios_native(
             "build",
             "--locked",
             "-p",
-            "paseo-gui",
+            "psess-gui",
             "--bin",
             CARGO_BIN,
             "--target",
@@ -1213,7 +1213,7 @@ fn build_ios_native(
         ])
         .env("IPHONEOS_DEPLOYMENT_TARGET", &minimum)
         .env(
-            "PASEO_TAILSCALE_STATIC_DIR",
+            "PSESS_TAILSCALE_STATIC_DIR",
             tailnet
                 .library
                 .parent()
@@ -1262,7 +1262,7 @@ fn build_ios_native(
         .arg(format!("Merge {}", partial.display()))
         .arg(app.join("Info.plist")))?;
     let metadata = notices::cargo_metadata(triple)?;
-    let packaged = stage_resources(&metadata, "paseo-gui", &app.join("makepad"))?;
+    let packaged = stage_resources(&metadata, "psess-gui", &app.join("makepad"))?;
     stage_notices(&metadata, &packaged, "ios", &app, &tailnet.notices)?;
     build_ios_share(&app, identity, simulator, &minimum)?;
     Ok(app)
@@ -1277,8 +1277,8 @@ fn build_ios_share(app: &Path, identity: &Identity, simulator: bool, minimum: &s
         substitute(
             &fs::read_to_string(source.join("Info.plist"))?,
             &[
-                ("PASEO_VERSION", &identity.version),
-                ("PASEO_BUILD_NUMBER", &identity.build_number.to_string()),
+                ("PSESS_VERSION", &identity.version),
+                ("PSESS_BUILD_NUMBER", &identity.build_number.to_string()),
                 ("MINIMUM_OS_VERSION", minimum),
             ],
         )?,
@@ -1344,19 +1344,19 @@ fn sign_ios(app: &Path, simulator: bool) -> Result<bool> {
         return Ok(true);
     }
     let share_profile =
-        env::var_os("PASEO_IOS_SHARE_PROVISIONING_PROFILE").filter(|value| !value.is_empty());
-    let Some(profile) = env::var_os("PASEO_IOS_PROVISIONING_PROFILE").filter(|v| !v.is_empty())
+        env::var_os("PSESS_IOS_SHARE_PROVISIONING_PROFILE").filter(|value| !value.is_empty());
+    let Some(profile) = env::var_os("PSESS_IOS_PROVISIONING_PROFILE").filter(|v| !v.is_empty())
     else {
         ensure!(
             share_profile.is_none(),
-            "The Share extension requires PASEO_IOS_PROVISIONING_PROFILE"
+            "The Share extension requires PSESS_IOS_PROVISIONING_PROFILE"
         );
         return Ok(false);
     };
-    let identity = env::var("PASEO_IOS_SIGNING_IDENTITY")
+    let identity = env::var("PSESS_IOS_SIGNING_IDENTITY")
         .ok()
         .filter(|value| !value.is_empty())
-        .context("PASEO_IOS_PROVISIONING_PROFILE requires PASEO_IOS_SIGNING_IDENTITY")?;
+        .context("PSESS_IOS_PROVISIONING_PROFILE requires PSESS_IOS_SIGNING_IDENTITY")?;
     let team = if let Some(profile) = share_profile {
         Some(sign_ios_bundle(
             &extension,
@@ -1368,11 +1368,11 @@ fn sign_ios(app: &Path, simulator: bool) -> Result<bool> {
         )?)
     } else {
         // Existing device profiles without an App Group must still install.
-        eprintln!("No PASEO_IOS_SHARE_PROVISIONING_PROFILE: signing without the Share extension");
+        eprintln!("No PSESS_IOS_SHARE_PROVISIONING_PROFILE: signing without the Share extension");
         fs::remove_dir_all(extension)?;
         plist_set(
             &app.join("Info.plist"),
-            "PaseoShareEnabled",
+            "PsessShareEnabled",
             "bool",
             "false",
         )?;
@@ -1382,7 +1382,7 @@ fn sign_ios(app: &Path, simulator: bool) -> Result<bool> {
         app,
         MOBILE_APP_ID,
         &absolute(profile)?,
-        &ios_template()?.join("Paseo.entitlements"),
+        &ios_template()?.join("Psess.entitlements"),
         &identity,
         team.as_deref(),
     )?;
@@ -1481,7 +1481,7 @@ fn package_ios(app: &Path, signed: bool) -> Result<PathBuf> {
         return Ok(output);
     }
     eprintln!(
-        "No PASEO_IOS_PROVISIONING_PROFILE: building an explicitly unsigned device .app, not an installable IPA"
+        "No PSESS_IOS_PROVISIONING_PROFILE: building an explicitly unsigned device .app, not an installable IPA"
     );
     let output = release()?.join(format!(
         "{}-unsigned.app.zip",
@@ -1497,18 +1497,18 @@ fn package_ios(app: &Path, signed: bool) -> Result<PathBuf> {
 /// Environment of a launched development client: the checkout's dev home,
 /// the dev daemon endpoint and a private client state directory.
 fn development_launch(process: &mut Command) -> Result<()> {
-    let home = root()?.join(".dev/paseo-home");
+    let home = root()?.join(".dev/psess-home");
     let state = root()?.join(".dev/gui-state");
     fs::create_dir_all(&home)?;
     fs::create_dir_all(&state)?;
     process
-        .env("PASEO_HOME", home)
+        .env("PSESS_HOME", home)
         .env(
-            "PASEO_LISTEN",
-            env::var("PASEO_LISTEN").unwrap_or_else(|_| "127.0.0.1:6768".into()),
+            "PSESS_LISTEN",
+            env::var("PSESS_LISTEN").unwrap_or_else(|_| "127.0.0.1:6768".into()),
         )
-        .env("PASEO_NODE_ENV", "development")
-        .env("PASEO_GUI_STATE_DIR", state);
+        .env("PSESS_NODE_ENV", "development")
+        .env("PSESS_GUI_STATE_DIR", state);
     Ok(())
 }
 
@@ -1799,9 +1799,9 @@ pub fn build_gui(args: &[String]) -> Result<()> {
         let mut child = command(env::current_exe()?)?;
         child.arg("build-gui").args(args);
         if desktop {
-            child.env("PASEO_BUILD_TARGET", build_target.id());
+            child.env("PSESS_BUILD_TARGET", build_target.id());
         } else {
-            child.env_remove("PASEO_BUILD_TARGET");
+            child.env_remove("PSESS_BUILD_TARGET");
         }
         return run(&mut child);
     }
@@ -1836,12 +1836,12 @@ pub fn build_gui(args: &[String]) -> Result<()> {
         "--device requires --run on Android or iOS"
     );
     ensure!(
-        !smoke || desktop && !launch && env::var("PASEO_NATIVE_RELEASE").as_deref() != Ok("1"),
+        !smoke || desktop && !launch && env::var("PSESS_NATIVE_RELEASE").as_deref() != Ok("1"),
         "--smoke builds an unpackaged desktop bundle with the lifecycle test driver for tools/native-desktop-smoke; it cannot be combined with --run or a release identity"
     );
     ensure!(
-        mode == "release" || env::var("PASEO_NATIVE_RELEASE").as_deref() != Ok("1"),
-        "PASEO_NATIVE_RELEASE=1 requires a release GUI build"
+        mode == "release" || env::var("PSESS_NATIVE_RELEASE").as_deref() != Ok("1"),
+        "PSESS_NATIVE_RELEASE=1 requires a release GUI build"
     );
     let mut lease = crate::build_cache::acquire()?;
     require_zig()?;
@@ -1872,7 +1872,7 @@ pub fn build_gui(args: &[String]) -> Result<()> {
                 Some(selected) => {
                     ensure!(
                         signed,
-                        "Running on an iOS device requires PASEO_IOS_PROVISIONING_PROFILE and PASEO_IOS_SIGNING_IDENTITY"
+                        "Running on an iOS device requires PSESS_IOS_PROVISIONING_PROFILE and PSESS_IOS_SIGNING_IDENTITY"
                     );
                     lease.release_target();
                     run_ios(&app, simulator, &selected)?;
@@ -1923,11 +1923,11 @@ pub fn build_gui(args: &[String]) -> Result<()> {
 pub(crate) fn component_compile(
     target: &str,
     cpu: &str,
-    id: paseo_protocol::components::ComponentId,
+    id: psess_protocol::components::ComponentId,
     output: &Path,
     selected_tailnet: Option<&Path>,
 ) -> Result<()> {
-    use paseo_protocol::components::ComponentId;
+    use psess_protocol::components::ComponentId;
     let identity = Identity::resolve(target)?;
     if id == ComponentId::App {
         require_zig()?;
@@ -2124,16 +2124,16 @@ mod tests {
     fn plist_templates_reject_unresolved_placeholders() {
         assert_eq!(
             substitute(
-                "<string>$(PASEO_VERSION)</string>",
-                &[("PASEO_VERSION", "1.2.3")]
+                "<string>$(PSESS_VERSION)</string>",
+                &[("PSESS_VERSION", "1.2.3")]
             )
             .unwrap(),
             "<string>1.2.3</string>"
         );
         assert!(
             substitute(
-                "$(PASEO_VERSION) $(PRODUCT_NAME)",
-                &[("PASEO_VERSION", "1")]
+                "$(PSESS_VERSION) $(PRODUCT_NAME)",
+                &[("PSESS_VERSION", "1")]
             )
             .is_err()
         );
@@ -2222,7 +2222,7 @@ mod tests {
             ["libandroid.so", "liblog.so"]
         );
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("libpaseo_gui.so");
+        let path = directory.path().join("libpsess_gui.so");
         fs::write(&path, library(&["libandroid.so", "libEGL.so"])).unwrap();
         ensure_android_floor(&path).unwrap();
         fs::write(&path, library(&["libandroid.so", "libamidi.so"])).unwrap();

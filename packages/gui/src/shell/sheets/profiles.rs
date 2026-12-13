@@ -2,9 +2,9 @@
 //! activation changes launches. The clipboard never includes host configuration.
 use super::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, workflows::Body};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const ROLES: &[&str] = &[
@@ -44,7 +44,7 @@ fn number(text: &str) -> Result<u32, String> {
     }
 }
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, _)) = super::inbox::session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

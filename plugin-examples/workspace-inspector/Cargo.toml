@@ -1,5 +1,5 @@
 [package]
-name = "paseo-workspace-inspector"
+name = "psess-workspace-inspector"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-paseo-plugin = { path = "../../packages/plugin" }
+psess-plugin = { path = "../../packages/plugin" }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }

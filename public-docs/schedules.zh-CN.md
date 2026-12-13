@@ -8,7 +8,7 @@ nav: 概览
 
 定时任务按 cron 节奏为你启动一个新的 Agent：在这个时间，在这个仓库里，用这些 Agent 设置运行这段提示词。
 
-Paseo 还有 **heartbeat**。heartbeat 会定期向一个已有的 Agent 发送提示词，让它重新评估并继续同一段对话。
+PSESS 还有 **heartbeat**。heartbeat 会定期向一个已有的 Agent 发送提示词，让它重新评估并继续同一段对话。
 
 两者使用同一个 cron 引擎，但在产品中是分开的：
 
@@ -30,7 +30,7 @@ cron 是标准的节奏表示。CLI 接受 `5m` 或 `1h` 这样的简单预设�
 ## 创建方式 {#ways-to-create-one}
 
 - **在应用中**：打开定时任务视图，设置 Agent、cron 节奏、仓库和提示词。
-- **[通过 CLI](/docs/schedules-cli)**：用 `paseo schedule create` 在无界面的机器上或脚本中创建。
+- **[通过 CLI](/docs/schedules-cli)**：用 `psess schedule create` 在无界面的机器上或脚本中创建。
 - **[通过所有者 MCP](/docs/mcp#schedules-and-heartbeats)**：以编程方式创建和管理会启动新 Agent 的定时任务。
 
 在 Agent 聊天中，可以[让 Agent 创建 heartbeat](/docs/schedules-chat)来继续当前对话。绑定 Agent 的 MCP 工具不能管理会启动新 Agent 的定时任务。
@@ -39,6 +39,6 @@ cron 是标准的节奏表示。CLI 接受 `5m` 或 `1h` 这样的简单预设�
 
 新建 Agent 的定时任务每次运行都会在配置的现有目录中启动会话。运行共享该目录的文件，因此请协调重叠的编辑，或为独立任务选择不同的目录。
 
-**Archive on finish** 默认开启：运行结束时，Paseo 会归档会话并停止其终端。要让之后的运行会话保持活跃，在应用的定时任务视图中打开该定时任务，关闭 **Archive on finish** 并保存。归档不会删除目录或其中的文件。
+**Archive on finish** 默认开启：运行结束时，PSESS 会归档会话并停止其终端。要让之后的运行会话保持活跃，在应用的定时任务视图中打开该定时任务，关闭 **Archive on finish** 并保存。归档不会删除目录或其中的文件。
 
 存储的选项是 `target.config.archiveOnFinish`，一个布尔值，省略时默认为 `true`。CLI 和 MCP 的定时任务工具不提供这个选项；请在应用中修改。heartbeat 使用已有的 Agent，没有这个选项。

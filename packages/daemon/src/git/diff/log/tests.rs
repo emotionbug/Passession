@@ -1,6 +1,6 @@
 use super::super::tests::Repo;
 use super::*;
-use paseo_protocol::wire::{Direction, validate_session};
+use psess_protocol::wire::{Direction, validate_session};
 
 const EPOCH: i64 = 1_700_000_000;
 

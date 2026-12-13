@@ -121,12 +121,12 @@ pub(crate) fn key(identity: &Value) -> String {
     hex::encode(Sha256::digest(identity.to_string().as_bytes()))
 }
 
-/// The environment that can change what a provider discovers. Paseo names the
-/// agent in `PASEO_AGENT_ID`; providers cannot observe it during discovery,
+/// The environment that can change what a provider discovers. PSESS names the
+/// agent in `PSESS_AGENT_ID`; providers cannot observe it during discovery,
 /// and keeping it would give every agent a private entry.
 pub(crate) fn shared_env(env: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
     env.iter()
-        .filter(|(name, _)| name.as_str() != "PASEO_AGENT_ID")
+        .filter(|(name, _)| name.as_str() != "PSESS_AGENT_ID")
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect()
 }
@@ -420,11 +420,11 @@ mod tests {
     #[test]
     fn agent_identity_is_not_part_of_the_shared_environment() {
         let first = BTreeMap::from([
-            ("PASEO_AGENT_ID".to_owned(), "agent-a".to_owned()),
+            ("PSESS_AGENT_ID".to_owned(), "agent-a".to_owned()),
             ("OPENAI_API_KEY".to_owned(), "key-a".to_owned()),
         ]);
         let mut second = first.clone();
-        second.insert("PASEO_AGENT_ID".into(), "agent-b".into());
+        second.insert("PSESS_AGENT_ID".into(), "agent-b".into());
         assert_eq!(
             key(&json!(shared_env(&first))),
             key(&json!(shared_env(&second)))

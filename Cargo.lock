@@ -3696,398 +3696,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paseo-browser"
-version = "0.13.68"
-
-[[package]]
-name = "paseo-client"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "dirs",
- "futures-util",
- "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "paseo-browser",
- "paseo-protocol",
- "paseo-tailnet",
- "percent-encoding",
- "rcgen",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "paseo-daemon"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "axum-core",
- "base64 0.23.1",
- "bcrypt",
- "bytes",
- "chrono",
- "chrono-tz",
- "clap",
- "dirs",
- "ego-tree",
- "flate2",
- "futures-util",
- "getrandom 0.4.4",
- "hex",
- "hostname",
- "html5ever",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "icu_casemap",
- "icu_collator",
- "icu_locale_core",
- "jiff",
- "jsonschema",
- "ksni",
- "libc",
- "memchr",
- "mime_guess",
- "nix",
- "node-semver",
- "notify",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "paseo-client",
- "paseo-protocol",
- "paseo-terminal",
- "percent-encoding",
- "png 0.18.1",
- "portable-pty",
- "pulldown-cmark",
- "qrcode",
- "rand 0.10.5",
- "regex",
- "reqwest",
- "rusqlite",
- "ryu-js",
- "semver",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1 0.11.0",
- "sha2",
- "subtle",
- "sysinfo",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "unicode-normalization",
- "url",
- "uuid",
- "vte",
- "walkdir 3.1.1",
- "which",
- "windows-sys 0.61.2",
- "zbus 5.19.0",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "paseo-gui"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "chrono",
- "embed-resource",
- "fancy-regex",
- "hex",
- "image",
- "makepad-widgets",
- "mermaid-rs-renderer",
- "paseo-browser",
- "paseo-client",
- "paseo-gui-core",
- "paseo-gui-platform",
- "paseo-highlight",
- "paseo-protocol",
- "paseo-terminal",
- "percent-encoding",
- "pulldown-cmark",
- "regex",
- "resvg 0.47.0",
- "serde_json",
- "serde_yaml",
- "sha2",
- "sys-locale",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "paseo-gui-core"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "dirs",
- "libc",
- "paseo-browser",
- "paseo-client",
- "paseo-protocol",
- "paseo-tailnet",
- "percent-encoding",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "paseo-gui-platform"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "apple-native-keyring-store",
- "arboard",
- "base64 0.23.1",
- "block2",
- "chrono",
- "dirs",
- "flate2",
- "futures-util",
- "getrandom 0.4.4",
- "hex",
- "jni",
- "keyring-core",
- "libc",
- "libloading 0.9.1",
- "makepad-android-state",
- "makepad-widgets",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "objc2-ui-kit",
- "objc2-web-kit",
- "paseo-browser",
- "paseo-client",
- "paseo-gui-core",
- "paseo-protocol",
- "paseo-tailnet",
- "percent-encoding",
- "png 0.18.1",
- "reqwest",
- "rfd",
- "rqrr",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "url",
- "uuid",
- "webview2-com",
- "windows 0.62.2",
- "windows-collections 0.3.2",
- "windows-core 0.62.2",
- "windows-future 0.3.2",
- "windows-native-keyring-store",
- "zbus 6.6.0",
- "zbus-secret-service-keyring-store",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "paseo-gui-web"
-version = "0.13.68"
-dependencies = [
- "paseo-gui",
-]
-
-[[package]]
-name = "paseo-highlight"
-version = "0.13.68"
-dependencies = [
- "arborium",
- "tree-sitter-astro-next",
- "tree-sitter-md",
-]
-
-[[package]]
-name = "paseo-plugin"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "hex",
- "libc",
- "node-semver",
- "paseo-client",
- "paseo-protocol",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
-name = "paseo-protocol"
-version = "0.13.68"
-dependencies = [
- "base64 0.23.1",
- "chacha20poly1305",
- "crypto_secretbox",
- "curve25519-dalek",
- "getrandom 0.4.4",
- "hex",
- "hmac",
- "jsonschema",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "paseo-relay"
-version = "0.13.68"
-dependencies = [
- "axum",
- "clap",
- "futures-util",
- "paseo-protocol",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "paseo-relay-cloudflare"
-version = "0.13.68"
-dependencies = [
- "js-sys",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "paseo-tailnet"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "libc",
- "libloading 0.9.1",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "paseo-terminal"
-version = "0.13.68"
-dependencies = [
- "libghostty-vt",
-]
-
-[[package]]
-name = "paseo-workspace-inspector"
-version = "0.13.68"
-dependencies = [
- "paseo-plugin",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "paseo-xtask"
-version = "0.13.68"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "chrono",
- "ctrlc",
- "dirs",
- "flate2",
- "futures-util",
- "hex",
- "libc",
- "lzma-rust2",
- "paseo-client",
- "paseo-protocol",
- "rand 0.10.5",
- "regex",
- "reqwest",
- "roxmltree 0.21.3",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "tokio",
- "tokio-util",
- "toml",
- "walkdir 3.1.1",
- "which",
- "zip",
-]
-
-[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4339,6 +3947,398 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "psess-browser"
+version = "0.13.68"
+
+[[package]]
+name = "psess-client"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "dirs",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "percent-encoding",
+ "psess-browser",
+ "psess-protocol",
+ "psess-tailnet",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "psess-daemon"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "axum-core",
+ "base64 0.23.1",
+ "bcrypt",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "dirs",
+ "ego-tree",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "hostname",
+ "html5ever",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "icu_casemap",
+ "icu_collator",
+ "icu_locale_core",
+ "jiff",
+ "jsonschema",
+ "ksni",
+ "libc",
+ "memchr",
+ "mime_guess",
+ "nix",
+ "node-semver",
+ "notify",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "percent-encoding",
+ "png 0.18.1",
+ "portable-pty",
+ "psess-client",
+ "psess-protocol",
+ "psess-terminal",
+ "pulldown-cmark",
+ "qrcode",
+ "rand 0.10.5",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "ryu-js",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1 0.11.0",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "vte",
+ "walkdir 3.1.1",
+ "which",
+ "windows-sys 0.61.2",
+ "zbus 5.19.0",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "psess-gui"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "embed-resource",
+ "fancy-regex",
+ "hex",
+ "image",
+ "makepad-widgets",
+ "mermaid-rs-renderer",
+ "percent-encoding",
+ "psess-browser",
+ "psess-client",
+ "psess-gui-core",
+ "psess-gui-platform",
+ "psess-highlight",
+ "psess-protocol",
+ "psess-terminal",
+ "pulldown-cmark",
+ "regex",
+ "resvg 0.47.0",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "sys-locale",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "psess-gui-core"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "dirs",
+ "libc",
+ "percent-encoding",
+ "psess-browser",
+ "psess-client",
+ "psess-protocol",
+ "psess-tailnet",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "psess-gui-platform"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "apple-native-keyring-store",
+ "arboard",
+ "base64 0.23.1",
+ "block2",
+ "chrono",
+ "dirs",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "jni",
+ "keyring-core",
+ "libc",
+ "libloading 0.9.1",
+ "makepad-android-state",
+ "makepad-widgets",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-ui-kit",
+ "objc2-web-kit",
+ "percent-encoding",
+ "png 0.18.1",
+ "psess-browser",
+ "psess-client",
+ "psess-gui-core",
+ "psess-protocol",
+ "psess-tailnet",
+ "reqwest",
+ "rfd",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "webview2-com",
+ "windows 0.62.2",
+ "windows-collections 0.3.2",
+ "windows-core 0.62.2",
+ "windows-future 0.3.2",
+ "windows-native-keyring-store",
+ "zbus 6.6.0",
+ "zbus-secret-service-keyring-store",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "psess-gui-web"
+version = "0.13.68"
+dependencies = [
+ "psess-gui",
+]
+
+[[package]]
+name = "psess-highlight"
+version = "0.13.68"
+dependencies = [
+ "arborium",
+ "tree-sitter-astro-next",
+ "tree-sitter-md",
+]
+
+[[package]]
+name = "psess-plugin"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "libc",
+ "node-semver",
+ "psess-client",
+ "psess-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "psess-protocol"
+version = "0.13.68"
+dependencies = [
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "crypto_secretbox",
+ "curve25519-dalek",
+ "getrandom 0.4.4",
+ "hex",
+ "hmac",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "psess-relay"
+version = "0.13.68"
+dependencies = [
+ "axum",
+ "clap",
+ "futures-util",
+ "psess-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "psess-relay-cloudflare"
+version = "0.13.68"
+dependencies = [
+ "js-sys",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "psess-tailnet"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "libc",
+ "libloading 0.9.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "psess-terminal"
+version = "0.13.68"
+dependencies = [
+ "libghostty-vt",
+]
+
+[[package]]
+name = "psess-workspace-inspector"
+version = "0.13.68"
+dependencies = [
+ "psess-plugin",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "psess-xtask"
+version = "0.13.68"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "ctrlc",
+ "dirs",
+ "flate2",
+ "futures-util",
+ "hex",
+ "libc",
+ "lzma-rust2",
+ "psess-client",
+ "psess-protocol",
+ "rand 0.10.5",
+ "regex",
+ "reqwest",
+ "roxmltree 0.21.3",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "walkdir 3.1.1",
+ "which",
+ "zip",
 ]
 
 [[package]]

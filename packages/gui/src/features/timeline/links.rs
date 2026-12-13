@@ -274,7 +274,7 @@ pub fn classify_assistant_file_link(
     Some(FileLinkClassification::Direct(target))
 }
 
-/// Dart `Uri.parse('http://paseo.invalid').resolve(href)` for absolute paths:
+/// Dart `Uri.parse('http://psess.invalid').resolve(href)` for absolute paths:
 /// dot segments removed, fragment split.
 fn resolve_href_path(href: &str) -> (String, String) {
     let (before_hash, hash) = match href.find('#') {

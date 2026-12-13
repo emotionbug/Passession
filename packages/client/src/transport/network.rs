@@ -1,6 +1,6 @@
 //! Shared HTTP/WebSocket streams. Only normal routes may use operating-system DNS.
 use anyhow::{Result, anyhow, ensure};
-use paseo_tailnet::Proxy;
+use psess_tailnet::Proxy;
 use std::sync::{Arc, LazyLock};
 use tokio::{
     io::{AsyncRead, AsyncWrite},

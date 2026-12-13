@@ -1,12 +1,12 @@
 ---
-title: 为什么选择 Paseo？
+title: 为什么选择 PSESS？
 description: 一个完整的 Agent 开发环境，用于运行编程 Agent、编辑文件、审查改动和测试你的工作。
-nav: 为什么选择 Paseo？
+nav: 为什么选择 PSESS？
 ---
 
-# 为什么选择 Paseo？ {#why-paseo}
+# 为什么选择 PSESS？ {#why-psess}
 
-Paseo 是面向 Agent 开发的原生环境：运行编程 Agent、编辑源码、阅读 Markdown、审查 diff 和 PR，并查看脚本输出。原生 Rust 客户端连接 Rust daemon，由 daemon 管理工作并跨设备保留状态。
+PSESS 是面向 Agent 开发的原生环境：运行编程 Agent、编辑源码、阅读 Markdown、审查 diff 和 PR，并查看脚本输出。原生 Rust 客户端连接 Rust daemon，由 daemon 管理工作并跨设备保留状态。
 
 ## 在会话中开发 {#develop-in-a-session}
 
@@ -22,7 +22,7 @@ Paseo 是面向 Agent 开发的原生环境：运行编程 Agent、编辑源码�
 
 ## 使用你的 Agent 和工具 {#use-your-agents-and-tools}
 
-Paseo 运行你已经在用的编程 Agent，沿用你的订阅、凭据、配置、技能和 MCP 服务器。你的 Agent 使用你机器上的文件和工具。参见[支持的 Provider](/docs/supported-providers)。
+PSESS 运行你已经在用的编程 Agent，沿用你的订阅、凭据、配置、技能和 MCP 服务器。你的 Agent 使用你机器上的文件和工具。参见[支持的 Provider](/docs/supported-providers)。
 
 ## 在另一台设备上继续 {#continue-from-another-device}
 
@@ -32,8 +32,8 @@ daemon 持有正在运行的会话。原生桌面/移动客户端与 Rust CLI �
 
 ## 自动化并扩展你的工作流 {#automate-and-extend-your-workflow}
 
-本地委派使用 Provider 原生子 Agent。[Paseo 工具](orchestration.zh-CN.md)让 Agent 在已连接的 daemon 上复用会话或启动新的子 Agent。使用 [CLI](cli.zh-CN.md) 或 [Rust SDK](sdk/index.zh-CN.md) 自动化会话和脚本操作。
+本地委派使用 Provider 原生子 Agent。[PSESS 工具](orchestration.zh-CN.md)让 Agent 在已连接的 daemon 上复用会话或启动新的子 Agent。使用 [CLI](cli.zh-CN.md) 或 [Rust SDK](sdk/index.zh-CN.md) 自动化会话和脚本操作。
 
-[后端插件](plugins/index.zh-CN.md)通过原生可执行文件与 Rust SDK 添加 Provider、RPC、生命周期行为和用量集成。内置集成使用 Rust，不支持可执行 React UI 插件。Paseo 运行时与构建工具不需要 Node、Electron 或 Chromium。[Hub](hub/index.zh-CN.md)将外部事件连接到你机器上的 Agent。
+[后端插件](plugins/index.zh-CN.md)通过原生可执行文件与 Rust SDK 添加 Provider、RPC、生命周期行为和用量集成。内置集成使用 Rust，不支持可执行 React UI 插件。PSESS 运行时与构建工具不需要 Node、Electron 或 Chromium。[Hub](hub/index.zh-CN.md)将外部事件连接到你机器上的 Agent。
 
-Paseo 源码采用 Apache-2.0，没有遥测和跟踪，也不要求 Paseo 账号。依赖项遵循各自许可证。请保留生成的第三方声明，分发二进制文件前阅读仓库 `docs/release.md`。
+PSESS 源码采用 Apache-2.0，没有遥测和跟踪，也不要求 PSESS 账号。依赖项遵循各自许可证。请保留生成的第三方声明，分发二进制文件前阅读仓库 `docs/release.md`。

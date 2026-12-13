@@ -487,7 +487,7 @@ pub(crate) fn pick_files(_shared: &Arc<Shared>, options: PickFilesOptions, done:
             done
         };
         let class = apple::define_class(
-            c"PaseoDocumentPickerDelegate",
+            c"PsessDocumentPickerDelegate",
             class!(NSObject),
             &[
                 (
@@ -548,7 +548,7 @@ unsafe fn present_photo_picker(
         let picker: Id = msg_send![picker, initWithConfiguration: config];
         let _: () = msg_send![config, release];
         let class = apple::define_class(
-            c"PaseoPhotoPickerDelegate",
+            c"PsessPhotoPickerDelegate",
             class!(NSObject),
             &[
                 (c"picker:didFinishPicking:", imp!(photos_picked), "v@:@@"),
@@ -829,7 +829,7 @@ pub(crate) fn save_file(
             return;
         }
         let class = apple::define_class(
-            c"PaseoSaveDocumentPickerDelegate",
+            c"PsessSaveDocumentPickerDelegate",
             class!(NSObject),
             &[
                 (
@@ -1277,7 +1277,7 @@ pub(crate) async fn device_push_token() -> Result<String, PlatformError> {
     }
 }
 
-/// Original PaseoPushEnvironmentPlugin: the signing profile's `aps-environment`;
+/// Original PsessPushEnvironmentPlugin: the signing profile's `aps-environment`;
 /// App Store distribution has no embedded profile and uses production.
 pub(crate) fn push_environment() -> Result<String, PlatformError> {
     let path = unsafe {

@@ -1,8 +1,8 @@
 # Providers
 
-The product daemon and built-in provider integrations are **Rust**. Provider executables remain external tools installed and authenticated on the daemon machine. Their own runtime requirements do not imply that Paseo bundles Node.
+The product daemon and built-in provider integrations are **Rust**. Provider executables remain external tools installed and authenticated on the daemon machine. Their own runtime requirements do not imply that PSESS bundles Node.
 
-Optional backend provider extensions use native executables and the Rust `paseo-plugin` SDK. See [plugins](plugins.md). Existing JavaScript extensions require porting; there is no external-Node worker fallback.
+Optional backend provider extensions use native executables and the Rust `psess-plugin` SDK. See [plugins](plugins.md). Existing JavaScript extensions require porting; there is no external-Node worker fallback.
 
 ## Native ownership
 
@@ -43,7 +43,7 @@ does not fetch preview assets from the provider.
 
 Keep provider models, modes and configuration scoped to the effective environment and working directory. Native catalogs may be discovered asynchronously; distinguish pending discovery, unsupported discovery, and a real provider error. Configuration changes must not return a snapshot from a different identity/environment.
 
-Discovery a provider repeats while opening sessions or answering draft model/command reads goes through the provider instance's `Memo` (`packages/daemon/src/providers/registry/catalog/memo.rs`), not a process-wide cache. Key it on the launch identity the discovery actually talks to: command and arguments, environment without `PASEO_AGENT_ID`, working directory, and a fingerprint of the config, credential and skill/extension paths the native CLI reads. Return failed or degraded lookups as `Err` or `Loaded::Partial` so the next open retries, and clear the memo when `is_available` receives a forced refresh (`force: true`), because that call runs before any catalog reuse. Replacing a provider's configuration replaces its instance and therefore its memo.
+Discovery a provider repeats while opening sessions or answering draft model/command reads goes through the provider instance's `Memo` (`packages/daemon/src/providers/registry/catalog/memo.rs`), not a process-wide cache. Key it on the launch identity the discovery actually talks to: command and arguments, environment without `PSESS_AGENT_ID`, working directory, and a fingerprint of the config, credential and skill/extension paths the native CLI reads. Return failed or degraded lookups as `Err` or `Loaded::Partial` so the next open retries, and clear the memo when `is_available` receives a forced refresh (`force: true`), because that call runs before any catalog reuse. Replacing a provider's configuration replaces its instance and therefore its memo.
 
 CLI-default profiles are host-owned. Explicit command-line provider/model arguments override the saved default; conflicting provider/model values are rejected before connection. Selecting a different provider must not carry over incompatible saved options.
 
@@ -108,7 +108,7 @@ Bootstrap reads the daemon home's `agent-timelines/*.sqlite3` and retained legac
 `PI_CODING_AGENT_DIR/sessions`, and `HOME/.omp/agent/sessions`. Only records that
 can hold a tool call (`"toolCall"` session blocks, `"tool_call"` timeline rows) are
 parsed. Source progress is checkpointed per source in
-`$PASEO_HOME/omp-host-tool-history.sqlite3`, together with whether the last scan
+`$PSESS_HOME/omp-host-tool-history.sqlite3`, together with whether the last scan
 covered every source. The cache stores tool identities/names and source cursors, not
 invocation arguments or conversation bodies. Existing history is read-only; new cache
 files are private on Unix.
@@ -122,7 +122,7 @@ essential. A session with no host tool to register does not read the history.
 Successful and failed host calls extend a durable union before dispatch, through their
 own database connection, so a running scan never delays a call. Load modes stay fixed
 for the current provider runtime. A tool called through the host becomes essential on
-the next launch/restart; one used only in OMP sessions outside Paseo does once a scan
+the next launch/restart; one used only in OMP sessions outside PSESS does once a scan
 has read it. Unused tools remain available through OMP discovery. This is
 prompt-loading policy, not a permission boundary.
 
@@ -152,7 +152,7 @@ In a credential-free Linux smoke test on 2026-11-22, the native GUI canceled
 an MCP form and declined the following URL request without opening the URL.
 The Claude fixture received `cancel` and `decline`, respectively. With two
 background shells listed, stopping one in the GUI left the other available in
-`paseo tasks`; reusing the spent token failed, and `paseo stop-task` stopped
+`psess tasks`; reusing the spent token failed, and `psess stop-task` stopped
 the remaining shell. The OMP fixture's widget and status appeared above and
 below the composer. These checks cover the GUI, CLI, daemon and native protocol
 frames, not a live provider account.

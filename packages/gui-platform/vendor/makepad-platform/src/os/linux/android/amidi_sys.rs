@@ -26,7 +26,7 @@ pub type media_status_t = std::os::raw::c_int;
 /// NdkMediaError.h `AMEDIA_ERROR_UNSUPPORTED`, returned when libamidi is absent.
 pub const AMEDIA_ERROR_UNSUPPORTED: media_status_t = -10002;
 
-// Paseo: libamidi exists from API 29; resolve it at runtime (see ndk_dynamic.rs).
+// PSESS: libamidi exists from API 29; resolve it at runtime (see ndk_dynamic.rs).
 super::ndk_dynamic::dynamic_ndk_library! {
     "libamidi.so", AMidiApi, amidi_api;
     fn AMidiDevice_fromJava(env: *mut JNIEnv, midiDeviceObj: jobject, outDevicePtrPtr: *mut *mut AMidiDevice) -> media_status_t = AMEDIA_ERROR_UNSUPPORTED;

@@ -5,10 +5,10 @@ mod tests;
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Result, anyhow, ensure};
 use bytes::Bytes;
-use paseo_client::transport::{
+use psess_client::transport::{
     HostError, HostFrame, connector, decode_frame, encode_frame, target,
 };
-use paseo_protocol::crypto::SecurityMode;
+use psess_protocol::crypto::SecurityMode;
 pub use routes::HostClient;
 use serde_json::{Value, json};
 use std::{

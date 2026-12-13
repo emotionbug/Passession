@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- psess_gui_platform::paths transfer staging (getCacheDir()/psess-files). -->
+    <cache-path name="psess_files" path="psess-files/"/>
+</paths>

@@ -1,7 +1,7 @@
 //! Content-based release and CI planning. No build or publication occurs here.
 use crate::{common, release};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::components::{self, ComponentId, ComponentRef, PackageRef, ReleaseInventory};
+use psess_protocol::components::{self, ComponentId, ComponentRef, PackageRef, ReleaseInventory};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ pub(crate) struct Plan {
     pub targets: Vec<TargetPlan>,
     pub no_changes: bool,
     #[serde(default)]
-    pub retained_targets: BTreeMap<String, paseo_protocol::components::TargetInventory>,
+    pub retained_targets: BTreeMap<String, psess_protocol::components::TargetInventory>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,7 +192,7 @@ fn input_bytes(root: &Path, path: &str) -> Result<Vec<u8>> {
 }
 fn fingerprint(root: &Path, paths: &BTreeSet<String>, context: &Value) -> Result<String> {
     let mut hash = Sha256::new();
-    hash.update(b"paseo-component-input-v1\0");
+    hash.update(b"psess-component-input-v1\0");
     hash.update(serde_json::to_vec(context)?);
     for path in paths {
         let bytes = input_bytes(root, path)?;
@@ -211,7 +211,7 @@ fn bind_mac_cohort(target: &str, inputs: &mut BTreeMap<ComponentId, String>) {
     // The two identities describe separate code, but the same linked image.
     // Either compiler input closure changes that image, so reuse requires both.
     let mut cohort = Sha256::new();
-    cohort.update(b"paseo-macos-static-tailnet-v1\0");
+    cohort.update(b"psess-macos-static-tailnet-v1\0");
     cohort.update(inputs[&ComponentId::App].as_bytes());
     cohort.update(inputs[&ComponentId::Tailnet].as_bytes());
     for id in [ComponentId::App, ComponentId::Tailnet] {
@@ -332,8 +332,8 @@ fn compilation_features(
     id: ComponentId,
 ) -> Result<Option<BTreeMap<String, Value>>> {
     let package = match id {
-        ComponentId::App => "paseo-gui",
-        ComponentId::Daemon => "paseo-daemon",
+        ComponentId::App => "psess-gui",
+        ComponentId::Daemon => "psess-daemon",
         _ => return Ok(None),
     };
     cargo_features(root, metadata, package).map(Some)
@@ -519,9 +519,9 @@ fn component_inputs(
     let rust_component = matches!(id, ComponentId::App | ComponentId::Daemon);
     if rust_component {
         let root_name = if id == ComponentId::App {
-            "paseo-gui"
+            "psess-gui"
         } else {
-            "paseo-daemon"
+            "psess-daemon"
         };
         let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
         dependencies = crate_inputs(
@@ -721,7 +721,7 @@ pub(crate) fn decide(
     target: &str,
     inputs: BTreeMap<ComponentId, String>,
     package_input_hash: String,
-    prior: Option<&paseo_protocol::components::TargetInventory>,
+    prior: Option<&psess_protocol::components::TargetInventory>,
     prior_package_hash: Option<&str>,
 ) -> Result<TargetPlan> {
     let atomic_groups = components::required_atomic_groups(target)?;
@@ -1034,7 +1034,7 @@ fn ci_decisions_for_inputs(
             p.starts_with("packages/tailnet/src/")
                 || p.starts_with("packages/protocol/src/components")
         });
-    let gui = packages.iter().any(|p| p.starts_with("paseo-gui"));
+    let gui = packages.iter().any(|p| p.starts_with("psess-gui"));
     let native = affects(ComponentId::App)?
         || affects(ComponentId::Daemon)?
         || affects(ComponentId::Tailnet)?
@@ -1047,7 +1047,7 @@ fn ci_decisions_for_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_protocol::components::{ArtifactRef, ComponentIdentity, TargetInventory};
+    use psess_protocol::components::{ArtifactRef, ComponentIdentity, TargetInventory};
     fn fixture() -> (BTreeMap<ComponentId, String>, TargetInventory) {
         let inputs: BTreeMap<_, _> = supported("linux-x64")
             .into_iter()
@@ -1290,11 +1290,11 @@ mod tests {
         }
         fs::write(root.join("Cargo.lock"), "version=4\npackage=[]\n").unwrap();
         let graph = json!({"packages":[
-            {"id":"gui","name":"paseo-gui","source":null,"manifest_path":root.join("packages/gui/Cargo.toml")},
-            {"id":"daemon","name":"paseo-daemon","source":null,"manifest_path":root.join("packages/daemon/Cargo.toml")},
-            {"id":"client","name":"paseo-client","source":null,"manifest_path":root.join("packages/client/Cargo.toml")},
-            {"id":"tailnet","name":"paseo-tailnet","source":null,"manifest_path":root.join("packages/tailnet/Cargo.toml")},
-            {"id":"platform","name":"paseo-gui-platform","source":null,"manifest_path":root.join("packages/gui-platform/Cargo.toml")}
+            {"id":"gui","name":"psess-gui","source":null,"manifest_path":root.join("packages/gui/Cargo.toml")},
+            {"id":"daemon","name":"psess-daemon","source":null,"manifest_path":root.join("packages/daemon/Cargo.toml")},
+            {"id":"client","name":"psess-client","source":null,"manifest_path":root.join("packages/client/Cargo.toml")},
+            {"id":"tailnet","name":"psess-tailnet","source":null,"manifest_path":root.join("packages/tailnet/Cargo.toml")},
+            {"id":"platform","name":"psess-gui-platform","source":null,"manifest_path":root.join("packages/gui-platform/Cargo.toml")}
         ],"workspace_members":["gui","daemon","client","tailnet","platform"],"resolve":{"nodes":[
             {"id":"gui","features":[],"deps":[{"pkg":"client","dep_kinds":[{"kind":null}]},{"pkg":"platform","dep_kinds":[{"kind":null}]}]},
             {"id":"daemon","features":[],"deps":[{"pkg":"client","dep_kinds":[{"kind":"build"}]}]},
@@ -1302,9 +1302,9 @@ mod tests {
             {"id":"tailnet","features":[],"deps":[]},
             {"id":"platform","features":[],"deps":[]}
         ]}});
-        // The browser client's own graph: `paseo-gui-web` links the GUI only on wasm32.
+        // The browser client's own graph: `psess-gui-web` links the GUI only on wasm32.
         let mut web = graph.clone();
-        web["packages"].as_array_mut().unwrap().push(json!({"id":"web","name":"paseo-gui-web","source":null,"manifest_path":root.join("packages/gui-web/Cargo.toml")}));
+        web["packages"].as_array_mut().unwrap().push(json!({"id":"web","name":"psess-gui-web","source":null,"manifest_path":root.join("packages/gui-web/Cargo.toml")}));
         web["resolve"]["nodes"].as_array_mut().unwrap().push(
             json!({"id":"web","features":[],"deps":[{"pkg":"gui","dep_kinds":[{"kind":null}]}]}),
         );
@@ -1408,7 +1408,7 @@ mod tests {
         let plan = ci_decisions_for_inputs(root, &changed, &graph, &web, &all).unwrap();
         assert_eq!(
             plan["packages"],
-            json!(["paseo-client", "paseo-daemon", "paseo-gui", "paseo-tailnet"])
+            json!(["psess-client", "psess-daemon", "psess-gui", "psess-tailnet"])
         );
         assert_eq!(plan["rust"], true);
         assert_eq!(plan["gui"], true);

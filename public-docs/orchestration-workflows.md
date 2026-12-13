@@ -1,6 +1,6 @@
 ---
 title: Common orchestration workflows
-description: Prompts for delegating, parallelizing, reviewing, and continuing agent work with Paseo.
+description: Prompts for delegating, parallelizing, reviewing, and continuing agent work with PSESS.
 nav: Common workflows
 order: 31
 category: Orchestration
@@ -9,7 +9,7 @@ category: Orchestration
 # Common orchestration workflows
 
 Ask your main agent for one of these workflows. For work on the same daemon, use the provider's
-native subagent tools when available; no Paseo tool injection is needed. For cross-daemon work,
+native subagent tools when available; no PSESS tool injection is needed. For cross-daemon work,
 see [Work on another machine](#work-on-another-machine).
 
 Open **Session tools → Set up an OMP team** to choose lead, exploration, implementation, review and verification roles for this project. Native team settings apply to new OMP launches. Use a linked assignment for a role that needs a different provider.
@@ -23,7 +23,7 @@ Keep planning in your main chat and delegate implementation:
 > Use your native subagent tools to delegate the parser change in this checkout. Use a different model if your provider supports it. Have the worker run the focused tests and report back.
 
 The provider decides which models and directories its native workers can use. For a different
-provider, start a separate Paseo session yourself or delegate to a connected daemon that offers it.
+provider, start a separate PSESS session yourself or delegate to a connected daemon that offers it.
 
 ## Fan out research
 
@@ -31,7 +31,7 @@ Split independent questions between workers:
 
 > Use your native subagent tools to split this research three ways. Have one trace the request path, one inspect the tests, and one look for related regressions. Do not edit files. Synthesize their findings when all three report back.
 
-Your main agent collects the findings. Where Paseo can observe the provider's workers, they appear in the Subagents track.
+Your main agent collects the findings. Where PSESS can observe the provider's workers, they appear in the Subagents track.
 
 ## Parallelize edits without collisions
 
@@ -39,7 +39,7 @@ Prepare separate local checkouts first. If your provider supports selecting a di
 
 > Run two native subagents in the existing directories /projects/parser-fix and /projects/ui-fix, one per issue. Have each run the focused checks for its change. Summarize both diffs when done.
 
-Otherwise, [start separate Paseo sessions yourself](/docs/parallel-development). Paseo does not create or manage worktrees; use existing checkouts.
+Otherwise, [start separate PSESS sessions yourself](/docs/parallel-development). PSESS does not create or manage worktrees; use existing checkouts.
 
 ## Implement, then review
 
@@ -51,8 +51,8 @@ Use **Session tools → Review and verify changes** to inspect local changes, re
 
 ## Send a prompt to another agent
 
-To send a prompt to an existing full Paseo session yourself, copy its **agent ID** from the receiving
-tab's context menu. Open that conversation in the app or use [`paseo send <id>`](/docs/cli#sending-messages)
+To send a prompt to an existing full PSESS session yourself, copy its **agent ID** from the receiving
+tab's context menu. Open that conversation in the app or use [`psess send <id>`](/docs/cli#sending-messages)
 against the daemon that owns it.
 
 For agent-to-agent follow-ups on the same daemon, use the provider's native subagent control if it
@@ -72,14 +72,14 @@ The worker continues in its existing conversation.
 
 > Cancel the UI worker's current turn, but keep the agent so I can redirect it.
 
-This works when the provider offers a native cancellation control. For a full remote Paseo
+This works when the provider offers a native cancellation control. For a full remote PSESS
 session, stop the turn through an authorized app or CLI connection to the destination.
 
 ## Work on another machine
 
 Register the destination on the daemon running the main agent using
-[`paseo --host A host add …`](/docs/cli#connected-hosts), then
-[enable Paseo tool injection](/docs/orchestration#get-started). A saved host in the app is a
+[`psess --host A host add …`](/docs/cli#connected-hosts), then
+[enable PSESS tool injection](/docs/orchestration#get-started). A saved host in the app is a
 client connection, not a daemon peer. [Hub](/docs/hub) is separate and is not required.
 The checkout and, for a new session, the provider and model must be available on the destination.
 
@@ -111,7 +111,7 @@ If you only need the result of a shell command on the other daemon, use
 
 A heartbeat prompts the same agent periodically, preserving its conversation:
 
-> Use Paseo to create a heartbeat every 10 minutes. Continue this migration in small steps, run the focused checks after each step, and delete the heartbeat when the migration is complete. Set it to expire after two hours.
+> Use PSESS to create a heartbeat every 10 minutes. Continue this migration in small steps, run the focused checks after each step, and delete the heartbeat when the migration is complete. Set it to expire after two hours.
 
 The agent resumes the task on that cadence. For a fresh agent on each run, [set up a schedule in the app or CLI](/docs/schedules#ways-to-create-one).
 
@@ -123,10 +123,10 @@ Open the **Subagents track** near the composer to inspect delegated work.
 | ------------ | ----------------------------------- | ------------------------ |
 | Provider     | Explicit provider/model available on the destination | Managed by the parent provider |
 | Directory    | Explicit existing destination directory | Managed by the provider |
-| Conversation | Full session you can open and prompt | A transcript where supported, not a separate Paseo session |
-| Controls     | Standard Paseo session controls on the destination | Managed by the provider |
+| Conversation | Full session you can open and prompt | A transcript where supported, not a separate PSESS session |
+| Controls     | Standard PSESS session controls on the destination | Managed by the provider |
 
 A new managed child appears in the parent's track. Reusing an existing session leaves its parentage
 unchanged. To make a managed child a top-level agent, detach it in the app or with
-[`paseo agent detach`](/docs/cli#agent-modes) on its destination. See the [MCP reference](/docs/mcp#mental-model)
+[`psess agent detach`](/docs/cli#agent-modes) on its destination. See the [MCP reference](/docs/mcp#mental-model)
 for directory and parentage rules.

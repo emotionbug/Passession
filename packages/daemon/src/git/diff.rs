@@ -373,7 +373,7 @@ async fn private_index(
     }
     let directory = tokio::task::spawn_blocking(|| {
         tempfile::Builder::new()
-            .prefix("paseo-all-changes-")
+            .prefix("psess-all-changes-")
             .tempdir()
     })
     .await??;

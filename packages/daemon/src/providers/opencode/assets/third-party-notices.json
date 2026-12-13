@@ -4,7 +4,7 @@
   "assets": [
     {
       "path": "legacy-plugin.mjs",
-      "sha256": "833f3e8cadda9fd7c39941cf2ee29636358ea9ef76e5634b904a630672cab5c2",
+      "sha256": "09d3de7f9dd78d4b9137e68488bb740cd1871e2c29fcd6391ec9ac550c0d015f",
       "modules": [
         {
           "source": "../../node_modules/zod/v4/classic/external.js",
@@ -386,7 +386,7 @@
     },
     {
       "path": "v2-plugin.mjs",
-      "sha256": "f69b7d297ebb1a54b84958a03a573fb77f2197d5bc69908f279fd610bed53dd6",
+      "sha256": "d0bf2280116584a221bc4acb9eecdac590aa82af52c626346e608c2413b8dada",
       "modules": [
         {
           "source": "node_modules/ajv/dist/compile/codegen/code.js",

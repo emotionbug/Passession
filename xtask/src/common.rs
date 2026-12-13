@@ -151,11 +151,11 @@ impl BuildTarget {
     }
 
     pub fn current() -> Result<Self> {
-        let value = env::var("PASEO_BUILD_TARGET");
+        let value = env::var("PSESS_BUILD_TARGET");
         match value {
             Ok(value) => Self::select(Some(&value)),
             Err(env::VarError::NotPresent) => Self::select(None),
-            Err(error) => Err(error).context("Invalid PASEO_BUILD_TARGET"),
+            Err(error) => Err(error).context("Invalid PSESS_BUILD_TARGET"),
         }
     }
 
@@ -194,9 +194,9 @@ pub fn host_arch() -> Result<&'static str> {
 }
 
 pub fn executable() -> &'static str {
-    match platform().expect("Invalid PASEO_BUILD_TARGET") {
-        "windows" => "paseo.exe",
-        _ => "paseo",
+    match platform().expect("Invalid PSESS_BUILD_TARGET") {
+        "windows" => "psess.exe",
+        _ => "psess",
     }
 }
 /// Cargo's managed shared cache, or the caller's explicit CARGO_TARGET_DIR.
@@ -242,7 +242,7 @@ pub fn command(program: impl AsRef<OsStr>) -> Result<Command> {
     command.current_dir(root()?);
     if program == cargo().as_os_str() {
         crate::build_cache::configure(&mut command)?;
-        // PASEO_BUILD_TARGET is the sole target selector. Do not let Cargo's
+        // PSESS_BUILD_TARGET is the sole target selector. Do not let Cargo's
         // ambient default silently change native output paths or identities.
         command.env_remove("CARGO_BUILD_TARGET");
         let target = BuildTarget::current()?;
@@ -303,7 +303,7 @@ pub fn supervise_subprocesses() -> Result<()> {
 
 fn cancelled() -> bool {
     CANCELLED.load(Ordering::Relaxed)
-        || env::var_os("PASEO_XTASK_CANCEL_FILE").is_some_and(|path| Path::new(&path).exists())
+        || env::var_os("PSESS_XTASK_CANCEL_FILE").is_some_and(|path| Path::new(&path).exists())
 }
 
 fn spawn_supervised(command: &mut Command) -> Result<Child> {
@@ -474,17 +474,17 @@ pub fn recorded_build_number() -> Result<u64> {
     Ok(values[0].parse()?)
 }
 
-/// `PASEO_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then the recorded
+/// `PSESS_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then the recorded
 /// versionCode. Empty variables (unset CI repository variables) are absent.
 pub fn build_number(target: &str) -> Result<u64> {
-    let configured = ["PASEO_BUILD_NUMBER", "ANDROID_VERSION_CODE"]
+    let configured = ["PSESS_BUILD_NUMBER", "ANDROID_VERSION_CODE"]
         .into_iter()
         .find_map(|key| env::var(key).ok().filter(|value| !value.is_empty()));
     let number = match configured {
         Some(value) => {
             ensure!(
                 value.bytes().all(|b| b.is_ascii_digit()),
-                "PASEO_BUILD_NUMBER must be numeric"
+                "PSESS_BUILD_NUMBER must be numeric"
             );
             value.parse::<u64>()?
         }
@@ -623,7 +623,7 @@ mod target_tests {
 
     #[test]
     fn build_target_environment_selection() -> Result<()> {
-        // Exercise the exact selector used by PASEO_BUILD_TARGET without
+        // Exercise the exact selector used by PSESS_BUILD_TARGET without
         // mutating process-global environment underneath parallel tests.
         assert_eq!(BuildTarget::select(None)?, BuildTarget::host()?);
         let target = BuildTarget::select(Some("windows-arm64"))?;

@@ -1,5 +1,5 @@
 [package]
-name = "paseo-gui-platform"
+name = "psess-gui-platform"
 description = "Desktop, mobile and browser integration for the Passession client"
 version.workspace = true
 edition.workspace = true
@@ -8,12 +8,12 @@ license.workspace = true
 publish = false
 
 [lib]
-name = "paseo_gui_platform"
+name = "psess_gui_platform"
 path = "src/lib.rs"
 
 [dependencies]
 makepad-widgets = "=1.0.0"
-paseo-gui-core = { path = "../gui-core" }
+psess-gui-core = { path = "../gui-core" }
 anyhow = "1"
 percent-encoding = "2"
 png = "0.18"
@@ -24,10 +24,11 @@ sha2 = "0.11"
 url = "2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-paseo-browser = { path = "../browser" }
+psess-browser = { path = "../browser" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-paseo-tailnet = { path = "../tailnet" }
+psess-client = { path = "../client" }
+psess-tailnet = { path = "../tailnet" }
 getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "io-util", "process", "net"] }
 # Desktop updates and mobile push-token registration (`mobile/expo.rs`).
@@ -44,8 +45,7 @@ futures-util = "0.3"
 # The portal backend stays; `wayland` only resolves `set_parent` Wayland handles,
 # and no dialog sets a parent window.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
-paseo-client = { path = "../client" }
-paseo-protocol = { path = "../protocol" }
+psess-protocol = { path = "../protocol" }
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

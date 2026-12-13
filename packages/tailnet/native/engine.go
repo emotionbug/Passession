@@ -28,7 +28,7 @@ import (
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/paseo-libtailscale/tsnet"
+	"tailscale.com/psess-libtailscale/tsnet"
 	"tailscale.com/types/logger"
 )
 

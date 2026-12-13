@@ -29,7 +29,7 @@ use crate::features::workspace::select::{
     Leading, SelectOption, SelectRequest, WaSelectWidgetExt, WaSelectWidgetRefExt,
 };
 
-pub const SCHEDULES_DOCS_URL: &str = "https://paseo.sh/docs/schedules";
+pub const SCHEDULES_DOCS_URL: &str = "https://github.com/emotionbug/Passession/blob/main/public-docs/schedules.md";
 
 /// In-flight row actions by `serverId:scheduleId`.
 type RowPending = HashMap<String, HashSet<String>>;

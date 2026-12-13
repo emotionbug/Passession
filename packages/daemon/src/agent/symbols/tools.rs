@@ -1,6 +1,6 @@
 use super::CHANGED;
 use anyhow::{Context, Result, ensure};
-use paseo_client::process::CommandSpec;
+use psess_client::process::CommandSpec;
 use std::{
     env, fs,
     path::{Path, PathBuf},

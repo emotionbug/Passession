@@ -5,15 +5,15 @@ use super::{
     inbox::session_owner, separator,
 };
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE_SIZE: usize = 16;
 const MAX_BYTES: usize = 64 * 1024;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

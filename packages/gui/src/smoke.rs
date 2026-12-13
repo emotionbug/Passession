@@ -1,6 +1,6 @@
 //! In-process desktop lifecycle smoke driver (`desktop-smoke-driver.md`, run by
 //! `tools/native-desktop-smoke/run.py`). Compiled only with the `desktop-smoke` feature and
-//! active only when `PASEO_DESKTOP_SMOKE_PROOF` is set. It replaces the Flutter
+//! active only when `PSESS_DESKTOP_SMOKE_PROOF` is set. It replaces the Flutter
 //! `integration_test/desktop_lifecycle.dart` target and drives this process's real windows,
 //! close guards and quit flows; the harness screenshots the phases it records.
 
@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use makepad_widgets::*;
-use paseo_gui_platform::{
+use psess_gui_platform::{
     PlatformAction, PlatformEvent, PlatformRequestId, PlatformValue, QuitReason,
 };
 use serde_json::{Value, json};
 
 use crate::common::MAIN_WINDOW_ID;
 use crate::features::timeline;
-use crate::shell::{self, PaseoShellRef, WindowState, hosts};
+use crate::shell::{self, PsessShellRef, WindowState, hosts};
 
 /// Every wait fails after this long (the harness's own budget per phase).
 const WAIT: Duration = Duration::from_secs(35);
@@ -35,19 +35,19 @@ pub(crate) fn close_guard_refuses() -> bool {
 
 /// What the driver reads from the app on each event.
 pub struct Ctx<'a> {
-    pub state: &'a paseo_gui_core::CoreState,
-    pub shell: &'a dyn Fn(&str) -> Option<PaseoShellRef>,
+    pub state: &'a psess_gui_core::CoreState,
+    pub shell: &'a dyn Fn(&str) -> Option<PsessShellRef>,
 }
 
 /// App startup: arms the driver when the harness provided a proof directory.
 pub fn start(cx: &mut Cx) {
-    let Some(proof) = std::env::var_os("PASEO_DESKTOP_SMOKE_PROOF").filter(|v| !v.is_empty())
+    let Some(proof) = std::env::var_os("PSESS_DESKTOP_SMOKE_PROOF").filter(|v| !v.is_empty())
     else {
         return;
     };
     let driver = Driver {
         proof: PathBuf::from(proof),
-        logout: std::env::var("PASEO_SMOKE_LOGOUT").is_ok_and(|v| v == "1"),
+        logout: std::env::var("PSESS_SMOKE_LOGOUT").is_ok_and(|v| v == "1"),
         step: Step::Startup,
         deadline: Instant::now() + WAIT,
         settle: None,
@@ -374,7 +374,7 @@ impl Driver {
                 )?;
                 self.quit_cancelled = false;
                 let platform =
-                    paseo_gui_platform::platform().ok_or("The platform is not running")?;
+                    psess_gui_platform::platform().ok_or("The platform is not running")?;
                 platform.request_quit(QuitReason::Quit, false);
                 self.go(Step::GuardQuit)
             }
@@ -584,7 +584,7 @@ impl Driver {
 
     fn query_daemon(&mut self) {
         self.daemon = None;
-        if let Some(platform) = paseo_gui_platform::platform() {
+        if let Some(platform) = psess_gui_platform::platform() {
             self.daemon_request = Some(platform.desktop_invoke("desktop_daemon_status", json!({})));
         }
     }

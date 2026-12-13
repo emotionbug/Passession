@@ -16,7 +16,7 @@ pub mod appearance {
     };
 
     #[cfg(target_arch = "wasm32")]
-    pub use paseo_browser::{
+    pub use psess_browser::{
         language as system_language, prefers_dark as system_prefers_dark,
         timezone as system_timezone, timezone_offset_minutes as system_timezone_offset_minutes,
     };

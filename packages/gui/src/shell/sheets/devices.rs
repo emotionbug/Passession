@@ -4,9 +4,9 @@ use super::{
     ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, inbox, workflows::Body,
 };
 use crate::common::{PanelTarget, UiContext, json as j, tr};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -74,7 +74,7 @@ fn index(value: &str, prefix: &str) -> Option<usize> {
     value.strip_prefix(prefix)?.parse().ok()
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, _)) = inbox::session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

@@ -1,29 +1,29 @@
 ---
 title: MCP 参考
-description: 绑定 Agent 和所有者 MCP 客户端可使用的 Paseo 工具参考。
+description: 绑定 Agent 和所有者 MCP 客户端可使用的 PSESS 工具参考。
 nav: MCP 参考
 ---
 
 # MCP 参考 {#mcp-reference}
 
-[启用 Paseo 工具](/docs/orchestration#get-started)，让启动的会话获得**绑定 Agent 的工具目录**。以 daemon 所有者身份操作的用户或集成使用**所有者 MCP** 的未绑定目录。绑定 Agent 可以在已连接的 daemon 上查找模型和委派工作，也可以为自己的对话创建 heartbeat。所有者 MCP 保留本地 Provider 和配置查询，以及新建 Agent 的定时任务管理工具。
+[启用 PSESS 工具](/docs/orchestration#get-started)，让启动的会话获得**绑定 Agent 的工具目录**。以 daemon 所有者身份操作的用户或集成使用**所有者 MCP** 的未绑定目录。绑定 Agent 可以在已连接的 daemon 上查找模型和委派工作，也可以为自己的对话创建 heartbeat。所有者 MCP 保留本地 Provider 和配置查询，以及新建 Agent 的定时任务管理工具。
 
 ## 配置 {#configuration}
 
 | 设置                          | 默认值  | 用途                                     |
 | ----------------------------- | ------- | ---------------------------------------- |
 | `daemon.mcp.enabled`          | `true`  | 运行 MCP 服务器。                        |
-| `daemon.mcp.injectIntoAgents` | `false` | 让 Paseo 启动的 Agent 可以使用它的工具。 |
+| `daemon.mcp.injectIntoAgents` | `false` | 让 PSESS 启动的 Agent 可以使用它的工具。 |
 
-根据 Provider 的不同，Paseo 通过其原生工具接口或 MCP 提供工具，能力是相同的。修改注入设置后，请启动新的 Agent 或重新加载已有的 Agent。
+根据 Provider 的不同，PSESS 通过其原生工具接口或 MCP 提供工具，能力是相同的。修改注入设置后，请启动新的 Agent 或重新加载已有的 Agent。
 
-## 按 Provider 限制 Paseo 工具 {#limit-paseo-tools-by-provider}
+## 按 Provider 限制 PSESS 工具 {#limit-psess-tools-by-provider}
 
-当不同的 Agent 配置应获得不同的 Paseo 工具时，请使用 Provider 策略。先全局启用工具注入，然后在你启动所用的确切 Provider ID 上添加 `paseoTools`：
+当不同的 Agent 配置应获得不同的 PSESS 工具时，请使用 Provider 策略。先全局启用工具注入，然后在你启动所用的确切 Provider ID 上添加 `paseoTools`：
 
 ```json
 {
-  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "$schema": "https://paseo.sh/schemas/psess.config.v1.json",
   "version": 1,
   "daemon": {
     "mcp": {
@@ -56,7 +56,7 @@ nav: MCP 参考
 }
 ```
 
-编辑 `~/.paseo/config.json` 后运行 `paseo reload`，然后启动新的 Agent 或重新加载已有的 Agent。正在运行的会话保留它启动时得到的工具目录。
+编辑 `~/.psess/config.json` 后运行 `psess reload`，然后启动新的 Agent 或重新加载已有的 Agent。正在运行的会话保留它启动时得到的工具目录。
 
 省略 `paseoTools` 会启用完整的绑定 Agent 工具目录。把 `enabled` 设为 `false` 会移除整个目录，在 `disabledTools` 中列出确切的工具 ID 则只移除所选的工具。自定义配置不会从 `extends` 继承这一策略；请为每个自定义 Provider ID 分别配置。
 更名后的 daemon 发现与远程会话工具仍遵循已有的禁用规则：旧工具 ID 的禁用项也会禁用对应的新工具。新策略请使用新的 ID。
@@ -67,7 +67,7 @@ nav: MCP 参考
 
 ## 心智模型 {#mental-model}
 
-在当前 daemon 上委派工作时，使用当前 Provider 的原生子 Agent 工具（如果支持）。为 Agent 注入的 Paseo 工具提供跨 daemon 委派，不提供这些工具的本地版本。远程创建必须指定目标主机上已有的目录。目录选择不会改变父子关系，Paseo 也不会为会话创建 Git worktree 或准备分支。
+在当前 daemon 上委派工作时，使用当前 Provider 的原生子 Agent 工具（如果支持）。为 Agent 注入的 PSESS 工具提供跨 daemon 委派，不提供这些工具的本地版本。远程创建必须指定目标主机上已有的目录。目录选择不会改变父子关系，PSESS 也不会为会话创建 Git worktree 或准备分支。
 
 MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用或 CLI 中手动执行的操作。
 
@@ -84,7 +84,7 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 | 工具                        | 功能 |
 | --------------------------- | ---- |
 | `list_remote_models`        | 查找 `serverId` 对应的 daemon 上可选的模型。将结果中的 `models[].providerModel` 原样填入 `create_remote_agent` 的 `provider`。 |
-| `create_remote_agent`       | 创建受 Paseo 管理的子 Agent，必须提供 `serverId`、目标端已有的 `cwd`、显式的 `provider`（格式为 `provider/model`）、`title` 和 `initialPrompt`。 |
+| `create_remote_agent`       | 创建受 PSESS 管理的子 Agent，必须提供 `serverId`、目标端已有的 `cwd`、显式的 `provider`（格式为 `provider/model`）、`title` 和 `initialPrompt`。 |
 | `send_remote_agent_prompt`  | 用 `serverId`、`agentId` 和 `prompt` 继续现有会话；不会改变父子关系。 |
 | `get_remote_agent_status`   | 用 `serverId` 和 `agentId` 查看精简的运行状态、错误和权限请求；用 `detail` 读取原始快照字段。 |
 | `get_remote_agent_activity` | 用 `serverId` 和 `agentId` 读取最近的有限时间线条目，以及读取原始保留条目的引用。 |
@@ -118,7 +118,7 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 
 ### 脚本 {#scripts}
 
-在应用中或通过 [`paseo script`](/docs/cli#scripts) 管理 `paseo.json` 中配置的脚本。MCP 不提供项目脚本管理工具。在已连接的 daemon 上运行单次命令或多行脚本时，请使用 `run_remote_command`。
+在应用中或通过 [`psess script`](/docs/cli#scripts) 管理 `psess.json` 中配置的脚本。MCP 不提供项目脚本管理工具。在已连接的 daemon 上运行单次命令或多行脚本时，请使用 `run_remote_command`。
 
 ### 终端 {#terminals}
 
@@ -186,7 +186,7 @@ daemon 连接具备 `workspace.write` 时，创建终端、发送输入、终止
 
 ### Agent 配置 {#agent-profiles}
 
-仅限所有者 MCP。绑定 Agent 的工具目录无法查询已保存的 Paseo 配置。
+仅限所有者 MCP。绑定 Agent 的工具目录无法查询已保存的 PSESS 配置。
 
 | 工具            | 功能                                                                          |
 | --------------- | ----------------------------------------------------------------------------- |

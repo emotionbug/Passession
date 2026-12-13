@@ -13,14 +13,14 @@ const BINDGEN_VERSION: &str = "0.2.130";
 const OUTPUT: &str = "artifacts/relay-cloudflare";
 const MODULES: [(&str, &str); 3] = [
     ("worker.mjs", "application/javascript+module"),
-    ("paseo_relay_cloudflare.js", "application/javascript+module"),
-    ("paseo_relay_cloudflare_bg.wasm", "application/wasm"),
+    ("psess_relay_cloudflare.js", "application/javascript+module"),
+    ("psess_relay_cloudflare_bg.wasm", "application/wasm"),
 ];
 // Generated platform ABI glue only. Request routing and environment handling are
 // implemented in the Rust WASM module; the JS file never inspects traffic.
-const LOADER: &str = r#"import wasm from './paseo_relay_cloudflare_bg.wasm';
-import { initSync, proxy_fetch } from './paseo_relay_cloudflare.js';
-export { RelayDurableObject } from './paseo_relay_cloudflare.js';
+const LOADER: &str = r#"import wasm from './psess_relay_cloudflare_bg.wasm';
+import { initSync, proxy_fetch } from './psess_relay_cloudflare.js';
+export { RelayDurableObject } from './psess_relay_cloudflare.js';
 initSync({ module: wasm });
 export default { fetch(request, env) { return proxy_fetch(request, env); } };
 "#;
@@ -69,7 +69,7 @@ fn build() -> Result<()> {
             "--target",
             "wasm32-unknown-unknown",
             "--package",
-            "paseo-relay-cloudflare",
+            "psess-relay-cloudflare",
         ])
         .env("CARGO_TARGET_DIR", &target)
         .status()?;
@@ -79,13 +79,13 @@ fn build() -> Result<()> {
     );
     let staging = tempfile::tempdir()?;
     let status = Command::new("wasm-bindgen")
-        .arg(target.join("wasm32-unknown-unknown/release/paseo_relay_cloudflare.wasm"))
+        .arg(target.join("wasm32-unknown-unknown/release/psess_relay_cloudflare.wasm"))
         .args([
             "--target",
             "web",
             "--no-typescript",
             "--out-name",
-            "paseo_relay_cloudflare",
+            "psess_relay_cloudflare",
             "--out-dir",
         ])
         .arg(staging.path())
@@ -119,7 +119,7 @@ fn metadata(settings: &Value, config: &Deployment) -> Result<Value> {
         .context("Worker settings missing bindings")?;
     let upstream = bindings
         .iter()
-        .find(|binding| binding["name"] == "PASEO_RELAY_UPSTREAM")
+        .find(|binding| binding["name"] == "PSESS_RELAY_UPSTREAM")
         .context(
             "existing Worker has no upstream binding; refusing an unreviewed architecture change",
         )?;
@@ -197,7 +197,7 @@ fn deploy() -> Result<()> {
     );
     for (name, expected) in [
         ("CLOUDFLARE_ACCOUNT_ID", &config.account_id),
-        ("PASEO_RELAY_UPSTREAM", &config.upstream),
+        ("PSESS_RELAY_UPSTREAM", &config.upstream),
     ] {
         if let Ok(value) = std::env::var(name) {
             ensure!(
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn upload_preserves_namespace_secrets_and_runtime_settings() {
         let settings = json!({"bindings": [
-            {"name":"PASEO_RELAY_UPSTREAM", "type":"plain_text", "text":"https://paseo-relay-next.fly.dev"},
+            {"name":"PSESS_RELAY_UPSTREAM", "type":"plain_text", "text":"https://paseo-relay-next.fly.dev"},
             {"name":"RELAY", "type":"durable_object_namespace", "class_name":"RelayDurableObject", "namespace_id":"existing"},
             {"name":"OTHER_SECRET", "type":"secret_text"}
         ], "compatibility_flags":["streams_enable_constructors"], "observability":{"enabled":true}});
@@ -312,6 +312,6 @@ mod tests {
     #[test]
     fn refuses_missing_or_changed_upstream_before_upload() {
         assert!(metadata(&json!({"bindings":[]}), &config()).is_err());
-        assert!(metadata(&json!({"bindings":[{"name":"PASEO_RELAY_UPSTREAM","type":"plain_text","text":"https://elsewhere.example"}]}), &config()).is_err());
+        assert!(metadata(&json!({"bindings":[{"name":"PSESS_RELAY_UPSTREAM","type":"plain_text","text":"https://elsewhere.example"}]}), &config()).is_err());
     }
 }

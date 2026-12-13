@@ -288,7 +288,7 @@ pub(super) fn target(cwd: Option<&Path>) -> Result<String> {
 pub(super) fn deadline(configured: Option<&Value>) -> u64 {
     deadline_with_env(
         configured,
-        std::env::var("PASEO_PROVIDER_REFRESH_TIMEOUT_MS")
+        std::env::var("PSESS_PROVIDER_REFRESH_TIMEOUT_MS")
             .ok()
             .as_deref(),
     )

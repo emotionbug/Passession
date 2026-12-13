@@ -9,7 +9,7 @@ use crate::common::overlay::{
 };
 use crate::common::transition::{Intent, Pattern, Transition, Visual};
 use crate::shell::layout::{CompactDestination, Layout};
-use crate::shell::{PaseoShell, chrome, panels::Panel};
+use crate::shell::{PsessShell, chrome, panels::Panel};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
@@ -274,7 +274,7 @@ fn edge_rect(rect: Rect) -> Rect {
     crate::common::paint::rect(rect.pos.x - 6.0, rect.pos.y, 6.0, rect.size.y)
 }
 
-fn draw_scrim(shell: &mut PaseoShell, cx: &mut Cx2d, rect: Rect, opacity: f64) -> Area {
+fn draw_scrim(shell: &mut PsessShell, cx: &mut Cx2d, rect: Rect, opacity: f64) -> Area {
     let scrim = &mut shell.motion_scrim;
     scrim.new_draw_call(cx);
     scrim.color = vec4(0.0, 0.0, 0.0, opacity as f32);
@@ -291,7 +291,7 @@ fn update_scrim(cx: &mut Cx, area: Area, rect: Rect, opacity: f64) {
     crate::common::overlay::update_scrim(cx, area, opacity as f32);
 }
 
-pub(super) fn animate(shell: &mut PaseoShell, cx: &mut Cx, event: &Event) {
+pub(super) fn animate(shell: &mut PsessShell, cx: &mut Cx, event: &Event) {
     if !shell.data.compact || shell.data.page.is_some() {
         shell.data.compact_navigation.clear(cx);
         return;
@@ -312,7 +312,7 @@ pub(super) fn animate(shell: &mut PaseoShell, cx: &mut Cx, event: &Event) {
 }
 
 fn paint_scene(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     bounds: Rect,
@@ -328,7 +328,7 @@ fn paint_scene(
     scene.chrome.finish_frame(cx);
 }
 
-pub(super) fn draw(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
+pub(super) fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
     let mut nav = std::mem::take(&mut shell.data.compact_navigation);
     if nav.bounds != r {
         nav.settle(cx);

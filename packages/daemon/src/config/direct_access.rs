@@ -2,7 +2,7 @@
 use super::{resolve, storage, transactions::set};
 use anyhow::{Result, ensure};
 use base64::Engine as _;
-use paseo_client::ClientError;
+use psess_client::ClientError;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;

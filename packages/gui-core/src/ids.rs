@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-/// Flutter `PaseoClient.newRequestId`: 18 random bytes, base64url without padding. Also the
+/// Flutter `PsessClient.newRequestId`: 18 random bytes, base64url without padding. Also the
 /// format of a newly created persistent client identity.
 pub(crate) fn new_id() -> String {
     let mut bytes = [0u8; 18];

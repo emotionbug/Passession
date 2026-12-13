@@ -244,7 +244,7 @@ mod tests {
             writer.push(node(3, AccessibilityRole::Header, "Projects"));
             writer.push(AccessibilityNode {
                 parent: Some(3),
-                ..node(8, AccessibilityRole::ListItem, "Paseo")
+                ..node(8, AccessibilityRole::ListItem, "PSESS")
             });
         };
         tree.update(build);

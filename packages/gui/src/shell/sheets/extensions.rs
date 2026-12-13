@@ -2,8 +2,8 @@
 //! a draft action stays local and is pinned to the session that opened the sheet.
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
-use paseo_protocol::plugin_ui::{
+use psess_gui_core::{CoreError, CoreState};
+use psess_protocol::plugin_ui::{
     Action, Catalog, Content, Entry, Interaction, Scalar, SettingKind, SettingsReply,
     SettingsState, Text, Tone, Widget,
 };
@@ -15,10 +15,10 @@ use crate::features::composer;
 use crate::shell::hosts;
 use crate::shell::sheets::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops};
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{PaseoShell, response_message};
+use crate::shell::{PsessShell, response_message};
 use crate::theme::ControlSize;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let mut sheet = Extensions {
         target,
         host_label: String::new(),
@@ -190,7 +190,7 @@ impl Sheet for Extensions {
         self.panel.as_ref().is_some_and(|panel| !panel.pending())
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &CoreState) {
         let host = hosts::host(state, &self.target.server_id);
         self.unavailable = match host {
             Some(host) if host.connected() && host.supports("pluginDeclarativeUi") => None,

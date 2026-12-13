@@ -136,12 +136,12 @@ impl McpService {
                 grants.insert(token.clone(), grant);
             }
             catalog = self.agent_catalog(agent_id, policy.as_ref()).await?;
-            if !servers.as_object().is_some_and(|s| s.contains_key("paseo")) {
+            if !servers.as_object().is_some_and(|s| s.contains_key("psess")) {
                 if let Some(endpoint) = app.transport.local_http_endpoint() {
                     let mut url =
                         url::Url::parse(&format!("{}/mcp/agents", endpoint.trim_end_matches('/')))?;
                     url.query_pairs_mut().append_pair("callerAgentId", agent_id);
-                    servers["paseo"] = json!({"type":"http","url":url.as_str(),"headers":{"Authorization":format!("Bearer {token}")}});
+                    servers["psess"] = json!({"type":"http","url":url.as_str(),"headers":{"Authorization":format!("Bearer {token}")}});
                 } else {
                     tracing::warn!(%agent_id, "Agent MCP HTTP endpoint is not bound; skipping HTTP tool injection");
                 }
@@ -301,7 +301,7 @@ impl McpService {
             .await?
             .into_iter()
             .find(|d| d["name"] == name)
-            .ok_or_else(|| input_error(format!("Paseo tool not found: {name}")))?;
+            .ok_or_else(|| input_error(format!("PSESS tool not found: {name}")))?;
         if input.get("serverId").is_some()
             && definition["inputSchema"]["properties"]
                 .get("serverId")
@@ -405,7 +405,7 @@ fn injection_enabled(daemon: &Value, config: &Value) -> bool {
         && daemon["mcpEnabled"] != false
         && daemon["mcpInjectIntoAgents"] != false
 }
-/// `providers[provider].paseoTools`, the source `resolvePaseoToolPolicy` lookup.
+/// `providers[provider].paseoTools`, the source `resolvePsessToolPolicy` lookup.
 fn provider_tool_policy(daemon: &Value, config: &Value) -> Option<Value> {
     let provider = config.get("provider").and_then(Value::as_str)?;
     daemon
@@ -425,20 +425,22 @@ fn tool_enabled(policy: Option<&Value>, name: &str) -> bool {
                 .is_some_and(|list| list.iter().any(|n| n == name)))
 }
 /// Drop only the daemon-owned runtime server, preserving an explicitly configured
-/// third-party server also named paseo. Tokens never flow into stored config.
+/// third-party server also named psess. Tokens never flow into stored config.
 pub fn strip_internal_servers(mut servers: Value) -> Value {
-    if !servers.is_object() {
+    let Some(entries) = servers.as_object_mut() else {
         return json!({});
-    }
-    let internal = servers.get("paseo").is_some_and(|s| {
-        matches!(s["type"].as_str(), Some("http" | "sse"))
-            && s["url"]
-                .as_str()
-                .and_then(|u| url::Url::parse(u).ok())
-                .is_some_and(|u| u.path() == "/mcp/agents")
-    });
-    if internal {
-        servers.as_object_mut().unwrap().remove("paseo");
+    };
+    // Old snapshots may still contain a per-run token under the former name.
+    for key in ["psess", "paseo"] {
+        if entries.get(key).is_some_and(|s| {
+            matches!(s["type"].as_str(), Some("http" | "sse"))
+                && s["url"]
+                    .as_str()
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .is_some_and(|u| u.path() == "/mcp/agents")
+        }) {
+            entries.remove(key);
+        }
     }
     servers
 }
@@ -561,12 +563,20 @@ mod tests {
     #[test]
     fn runtime_server_is_removed_without_losing_custom_servers() {
         let s = strip_internal_servers(
-            json!({"paseo":{"type":"http","url":"http://localhost:123/mcp/agents?callerAgentId=x","headers":{"Authorization":"Bearer secret"}},"other":{"type":"stdio","command":"example"}}),
+            json!({"psess":{"type":"http","url":"http://localhost:123/mcp/agents?callerAgentId=x","headers":{"Authorization":"Bearer secret"}},"other":{"type":"stdio","command":"example"}}),
         );
-        assert!(s.get("paseo").is_none());
+        assert!(s.get("psess").is_none());
         assert_eq!(s["other"]["command"], "example");
-        let custom = json!({"paseo":{"type":"http","url":"https://example.org/mcp"}});
+        let custom = json!({"psess":{"type":"http","url":"https://example.org/mcp"}});
         assert_eq!(strip_internal_servers(custom.clone()), custom);
+        let restored = strip_internal_servers(json!({
+            "paseo":{"type":"http","url":"http://localhost:123/mcp/agents?callerAgentId=x","headers":{"Authorization":"Bearer old"}},
+            "psess":{"type":"stdio","command":"custom"}
+        }));
+        assert_eq!(
+            restored,
+            json!({"psess":{"type":"stdio","command":"custom"}})
+        );
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -576,7 +586,7 @@ mod tests {
         let app = AppState::new(
             root.path().join("home"),
             root.path().into(),
-            root.path().join("paseo"),
+            root.path().join("psess"),
         );
         app.config
             .initialize_with_overrides(&json!({
@@ -598,7 +608,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(launch.mcp_servers["custom"]["command"], "example");
-        assert!(launch.mcp_servers.get("paseo").is_none());
+        assert!(launch.mcp_servers.get("psess").is_none());
         let tools = launch.tool_executor.unwrap();
         let directory = tools
             .execute(

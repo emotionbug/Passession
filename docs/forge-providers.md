@@ -22,4 +22,4 @@ Client presentation owns labels, links, status and action availability. Open ext
 
 Exercise real read and mutation boundaries with authorized test repositories/credentials. Retain errors and service-native evidence; a fixture validates decoding, not authentication or remote effects. Use isolated daemon state and bounded queries so a large repository does not cause one process/request per visible row.
 
-Use scoped Rust checks from [testing](testing.md). `cargo xtask build-daemon` stages native runtime assets; `cargo check --locked -p paseo-client` checks the Rust SDK. Exercise affected Git/forge calls against an isolated daemon rather than treating compilation as interoperability evidence.
+Use scoped Rust checks from [testing](testing.md). `cargo xtask build-daemon` stages native runtime assets; `cargo check --locked -p psess-client` checks the Rust SDK. Exercise affected Git/forge calls against an isolated daemon rather than treating compilation as interoperability evidence.

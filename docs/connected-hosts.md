@@ -1,7 +1,7 @@
 # Connected hosts
 
 A connected host is a daemon-to-daemon registration owned by the daemon that stores it. To let
-agents on A delegate to B, register B on A with `paseo --host A host add`, `paseo.hosts`, or in the
+agents on A delegate to B, register B on A with `psess --host A host add`, `psess.hosts`, or in the
 app under **Settings → host A → Connected daemons**.
 Management uses the stable `registrationId` created before B is reachable; delegation uses
 B's learned `serverId`.
@@ -39,7 +39,7 @@ Trusted server plugins retain the authority of their runtime; they are not sandb
 ## Delegating agents
 
 For work on the calling daemon, use the current provider's native subagent tools, if available.
-The injected MCP catalog and native tool manifest do not offer local Paseo agent creation,
+The injected MCP catalog and native tool manifest do not offer local PSESS agent creation,
 prompting, listing, or observation through these delegation tools. Human/unbound MCP clients
 retain `list_hosts`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`,
 and `list_agents`. The five session tools still accept an optional `serverId`; omission selects

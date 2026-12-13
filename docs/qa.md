@@ -1,6 +1,6 @@
 # QA
 
-QA is the main bottleneck of Paseo's product development.
+QA is the main bottleneck of PSESS's product development.
 
 The bar is four questions:
 
@@ -39,7 +39,7 @@ The two things that go wrong most often:
 
 ## Does it regress anything else
 
-Paseo is composable by design, which means your change sits next to features you didn't touch. Open the surfaces around it. A change to the agent list affects archive, subagents, and tabs; a change to git actions affects worktrees and the checkout flow.
+PSESS is composable by design, which means your change sits next to features you didn't touch. Open the surfaces around it. A change to the agent list affects archive, subagents, and tabs; a change to git actions affects worktrees and the checkout flow.
 
 Performance is part of this. The client is native Rust (Makepad) on five platforms, not a browser shell. Measure native layout/frame behavior rather than React, CSS or Chromium behavior. A desktop result does not establish phone performance.
 

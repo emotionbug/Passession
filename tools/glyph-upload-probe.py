@@ -50,7 +50,7 @@ def run(binary, emoji, profile, reference):
     with tempfile.TemporaryDirectory(prefix="glyph-probe-", dir="target") as temporary:
         state = Path(temporary).resolve()
         env = os.environ.copy()
-        for variable in ("PASEO_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        for variable in ("PSESS_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             directory = state / variable.lower()
             directory.mkdir()
             env[variable] = str(directory)
@@ -58,7 +58,7 @@ def run(binary, emoji, profile, reference):
         desktop_data.mkdir()
         (desktop_data / "desktop-settings.json").write_text('{"daemon":{"startDaemonIfNotRunning":false}}')
         env.pop("SESSION_MANAGER", None)
-        env["PASEO_FRAME_TRACE"] = "1"
+        env["PSESS_FRAME_TRACE"] = "1"
         env["GLYPH_PROBE_EMOJI"] = str(emoji)
         env.pop("GLYPH_PROBE_FULL", None)
         if reference:

@@ -81,7 +81,7 @@ class MakepadSurface
     private float latestTouchY;
     private int latestTouchPointerId;
 
-    // Paseo: native widgets share one SurfaceView but not one editing session.
+    // PSESS: native widgets share one SurfaceView but not one editing session.
     private long inputSession;
     private MakepadInputConnection inputConnection;
     private boolean inputPassword, inputNumeric, inputTerminal;
@@ -501,7 +501,7 @@ class MakepadSurface
         Log.i("SAPP", "surfaceCreated");
         textActionsSurfaceReady = true;
         cancelTextActions();
-        // Paseo: a stale activity's surface must not replace or destroy the live one.
+        // PSESS: a stale activity's surface must not replace or destroy the live one.
         if (!MakepadActivity.isLive(getContext())) return;
         Surface surface = holder.getSurface();
         //surface.setFrameRate(120f,0);
@@ -544,7 +544,7 @@ class MakepadSurface
         // Save the details of the latest touch-down event,
         // such that we can use them in the `onLongClick` method.
         if (actionMasked == MotionEvent.ACTION_DOWN) {
-            // Paseo: send accepted batch text before the touch can switch fields.
+            // PSESS: send accepted batch text before the touch can switch fields.
             if (inputConnection != null) inputConnection.flushBeforeNativeAction();
             latestDownTouchX = event.getX(index);
             latestDownTouchY = event.getY(index);
@@ -623,7 +623,7 @@ class MakepadSurface
         int visibleHeight = r.height();
         int keyboardHeight = screenHeight - visibleHeight;
 
-        // Paseo: WindowInsets.Type (API 30) does not exist on the supported
+        // PSESS: WindowInsets.Type (API 30) does not exist on the supported
         // API 24 floor; there, a visible-frame shrink beyond 15% of the root
         // height is the IME.
         boolean keyboardVisible = Build.VERSION.SDK_INT >= 30
@@ -718,7 +718,7 @@ class ResizingLayout
     @Override
     @SuppressWarnings("deprecation")
     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-        // Paseo: getInsets(Type) is API 30. Before it, the IME is the part of
+        // PSESS: getInsets(Type) is API 30. Before it, the IME is the part of
         // the system window inset that exceeds the stable (navigation) inset.
         int imeBottom = Build.VERSION.SDK_INT >= 30
             ? insets.getInsets(WindowInsets.Type.ime()).bottom
@@ -737,7 +737,7 @@ public class MakepadActivity
     private MakepadSurface view;
     Handler mHandler;
 
-    // Paseo: one native app serves every activity instance of the process and
+    // PSESS: one native app serves every activity instance of the process and
     // only the most recently created instance drives it. A stale instance
     // (destroyed or stopped after its replacement was created) must not pause,
     // stop, resize or quit it. Main-thread owned.
@@ -747,7 +747,7 @@ public class MakepadActivity
 
     protected final boolean isLiveActivity() { return sLive == this; }
 
-    // Paseo: platform insets are relative to the actual resized render surface.
+    // PSESS: platform insets are relative to the actual resized render surface.
     public View getRenderView() { return view; }
 
     // video playback
@@ -861,7 +861,7 @@ public class MakepadActivity
         view.stopAccessibility();
         view.cancelTextActions();
         super.onDestroy();
-        // Paseo: only the live instance finishing quits the native app; the
+        // PSESS: only the live instance finishing quits the native app; the
         // native side then ends the process (android.rs), so a later launch
         // starts fresh. A configuration or system destroy keeps the app running
         // for the next instance, which attaches through SwitchedActivity.
@@ -898,7 +898,7 @@ public class MakepadActivity
 
                     if (fullscreen) {
                         getWindow().setFlags(LayoutParams.FLAG_LAYOUT_NO_LIMITS, LayoutParams.FLAG_LAYOUT_NO_LIMITS);
-                        // Paseo: display cutout modes exist from API 28.
+                        // PSESS: display cutout modes exist from API 28.
                         if (Build.VERSION.SDK_INT >= 28) {
                             getWindow().getAttributes().layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
                         }
@@ -927,7 +927,7 @@ public class MakepadActivity
         finish();
     }
     
-    // Paseo: JNI runs on Makepad's render thread; Editable and IMM stay on UI.
+    // PSESS: JNI runs on Makepad's render thread; Editable and IMM stay on UI.
     public void updateTextInput(long session, long revision, String text, int start, int end,
                                 boolean password, boolean numeric, boolean terminal, boolean singleLine, boolean restart) {
         runOnUiThread(() -> view.updateTextInput(session, revision, text, start, end, password, numeric, terminal, singleLine, restart));
@@ -939,7 +939,7 @@ public class MakepadActivity
         });
     }
 
-    // Paseo: these calls originate on the render thread. The Surface fences
+    // PSESS: these calls originate on the render thread. The Surface fences
     // requests before posting so queued hides/shows cannot retarget callbacks.
     public void showTextActions(long token, int flags, int left, int top, int right, int bottom) {
         view.requestTextActions(token, flags, left, top, right, bottom);

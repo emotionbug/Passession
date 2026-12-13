@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use paseo_protocol::workflows::{
+use psess_protocol::workflows::{
     MAX_MODEL_BYTES, MAX_NAME_BYTES, MAX_PROMPT_BYTES, MAX_PROVIDER_BYTES, MAX_STEPS,
     MAX_WORKFLOWS, Workflow, WorkflowAction as Action, WorkflowAttempt, WorkflowDefinition,
     WorkflowPhase as Phase, WorkflowRun, WorkflowStep,

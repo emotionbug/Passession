@@ -1,17 +1,17 @@
-# paseo-protocol
+# psess-protocol
 
-Native Rust wire contracts, JSON validation, provider metadata, routing/timeline helpers, binary codecs and transport crypto shared by Paseo components. Rust 1.100, edition 2024. Use the source checkout; this README does not assert that the crate has been published.
+Native Rust wire contracts, JSON validation, provider metadata, routing/timeline helpers, binary codecs and transport crypto shared by PSESS components. Rust 1.100, edition 2024. Use the source checkout; this README does not assert that the crate has been published.
 
 ```toml
 [dependencies]
-paseo-protocol = { path = "../paseo/packages/protocol" }
+psess-protocol = { path = "../psess/packages/protocol" }
 serde_json = "1"
 ```
 
 Adjust the path relative to your application's manifest. The crate does not require a running daemon to validate or encode messages.
 
 ```rust
-use paseo_protocol::wire::{Direction, SessionMessage, encode_envelope, parse_envelope};
+use psess_protocol::wire::{Direction, SessionMessage, encode_envelope, parse_envelope};
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

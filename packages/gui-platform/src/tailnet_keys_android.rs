@@ -6,14 +6,18 @@ use jni::{
 };
 
 pub(super) fn load_or_create(identity: &str, has_state: bool) -> Result<[u8; 32]> {
-    decode_key(call(identity, false, has_state)?)
+    decode_key(call(identity, false, has_state, None)?)
+}
+
+pub(super) fn import_key(source: &str, destination: &str) -> Result<[u8; 32]> {
+    decode_key(call(destination, false, true, Some(source))?)
 }
 
 pub(super) fn delete(identity: &str) -> Result<()> {
-    call(identity, true, false).map(|_| ())
+    call(identity, true, false, None).map(|_| ())
 }
 
-fn call(identity: &str, delete: bool, has_state: bool) -> Result<Vec<u8>> {
+fn call(identity: &str, delete: bool, has_state: bool, source: Option<&str>) -> Result<Vec<u8>> {
     let raw_vm = makepad_android_state::get_java_vm();
     ensure!(
         !raw_vm.is_null(),
@@ -35,15 +39,20 @@ fn call(identity: &str, delete: bool, has_state: bool) -> Result<Vec<u8>> {
         // GlobalRef/AutoLocal, so dropping it never deletes the activity ref.
         let activity = unsafe { JObject::from_raw(raw_activity as jni::sys::jobject) };
         let namespace = env.new_string(identity)?;
+        let source = match source {
+            Some(source) => JObject::from(env.new_string(source)?),
+            None => JObject::null(),
+        };
         let value = env
             .call_method(
                 &activity,
-                "paseoTailnetKey",
-                "(Ljava/lang/String;ZZ)[B",
+                "psessTailnetKey",
+                "(Ljava/lang/String;ZZLjava/lang/String;)[B",
                 &[
                     JValue::Object(&namespace),
                     JValue::Bool(u8::from(delete)),
                     JValue::Bool(u8::from(has_state)),
+                    JValue::Object(&source),
                 ],
             )?
             .l()?;

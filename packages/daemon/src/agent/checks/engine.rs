@@ -1,6 +1,6 @@
 use super::discovery::{Filter, Focus, Suite, Test};
 use anyhow::Result;
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{

@@ -16,7 +16,7 @@ pub use crate::common::paint::Font;
 // that defines its Rust type.
 live_design! {
     use link::shaders::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
     use crate::features::files::kit::DrawFilesImage;
 
     // An anti-aliased line from `a` to `b` (local to its rect) with round caps;
@@ -34,7 +34,7 @@ live_design! {
     }
 
     pub GitPaint = {{GitPaint}} {
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         file_icon: <DrawFilesImage> {}
         segment: <DrawSegment> {}
         // Original `_manualGearPath` (pull_request_panel.dart, 15-unit viewBox at -0.5).

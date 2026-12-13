@@ -113,7 +113,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "gitSelectedCommit",
         "readOnlyAgentTimeline",
         "providerUpdates",
-        paseo_protocol::workflows::FEATURE,
+        psess_protocol::workflows::FEATURE,
     ] {
         result.insert(name.to_owned(), Value::Bool(true));
     }

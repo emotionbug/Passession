@@ -64,7 +64,7 @@ use windows::{
 };
 
 const AUMID: &str = crate::paths::DESKTOP_APP_ID;
-const ACTIVATION_CLASS: PCWSTR = w!("PaseoSessionsActivation");
+const ACTIVATION_CLASS: PCWSTR = w!("PsessSessionsActivation");
 const COPYDATA_ACTIVATION: usize = 0x5053_4143; // 'PSAC'
 
 fn native_error(context: &str, error: windows::core::Error) -> PlatformError {
@@ -86,11 +86,11 @@ static HANDLES: Mutex<Option<Handles>> = Mutex::new(None);
 static LIFECYCLE: AtomicBool = AtomicBool::new(false);
 static ACTIVATION_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-/// main.cpp `ReadActivation`: a single `paseo:` argument is a link; otherwise the
+/// main.cpp `ReadActivation`: a single `psess:` argument is a link; otherwise the
 /// first existing directory (or the one after --open-project), made absolute.
 fn read_activation(argv: &[String]) -> Activation {
     let args = &argv[1.min(argv.len())..];
-    if args.len() == 1 && args[0].to_ascii_lowercase().starts_with("paseo:") {
+    if args.len() == 1 && args[0].to_ascii_lowercase().starts_with("psess:") {
         return Activation {
             url: Some(args[0].clone()),
             project_path: None,
@@ -99,7 +99,7 @@ fn read_activation(argv: &[String]) -> Activation {
     }
     let mut index = 0;
     while index < args.len() {
-        let candidate = if args[index] == "--open-project" || args[index] == "--paseo-project" {
+        let candidate = if args[index] == "--open-project" || args[index] == "--psess-project" {
             index += 1;
             match args.get(index) {
                 Some(value) => value.clone(),
@@ -196,7 +196,7 @@ pub(crate) fn bootstrap(argv: &[String]) -> Bootstrap {
 fn start_activation_window(ready: HANDLE) {
     let ready = ready.0 as isize;
     std::thread::Builder::new()
-        .name("paseo-activation".into())
+        .name("psess-activation".into())
         .spawn(move || unsafe {
             let instance = GetModuleHandleW(None).unwrap_or_default();
             let class = WNDCLASSEXW {
@@ -463,7 +463,7 @@ pub(crate) fn init_notifications(_shared: &Arc<Shared>) -> Result<(), PlatformEr
     // dedicated thread, so activations do not depend on the GUI message loop.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("paseo-toast-activator".into())
+        .name("psess-toast-activator".into())
         .spawn(move || unsafe {
             use windows::Win32::System::Com::{
                 CLSCTX_LOCAL_SERVER, CoRegisterClassObject, IClassFactory, REGCLS_MULTIPLEUSE,
@@ -817,7 +817,7 @@ pub(crate) fn reveal(workspace: &Path, file: Option<&Path>) -> Result<(), Platfo
 }
 
 /// cmd.exe receives its exact grammar; each argument is expanded once from the
-/// private environment block (`PASEO_EDITOR_ARG_<n>`), delayed expansion off.
+/// private environment block (`PSESS_EDITOR_ARG_<n>`), delayed expansion off.
 pub(crate) fn launch_command_script(
     environment: &HashMap<OsString, OsString>,
     count: usize,
@@ -831,7 +831,7 @@ pub(crate) fn launch_command_script(
         if index > 0 {
             command.push(' ');
         }
-        command.push_str(&format!("\"%PASEO_EDITOR_ARG_{index}%\""));
+        command.push_str(&format!("\"%PSESS_EDITOR_ARG_{index}%\""));
     }
     command.push('"');
     let mut entries: Vec<String> = environment

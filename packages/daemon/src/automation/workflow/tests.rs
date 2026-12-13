@@ -1,5 +1,5 @@
 use super::*;
-use paseo_protocol::wire::{Direction, validate_session};
+use psess_protocol::wire::{Direction, validate_session};
 
 fn workflow() -> Workflow {
     Workflow {

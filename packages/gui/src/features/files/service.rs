@@ -1,12 +1,12 @@
 //! Daemon IO for files (Flutter `remote_file_service.dart` + `DaemonFileHost`). Everything runs
 //! through the core: JSON RPCs with `CoreHandle::request`, observations with
 //! `CoreHandle::observe`, binary transfers inside `CoreHandle::operation` closures using the SDK
-//! (`paseo_client::DaemonClient::read_file` / `upload_file`). Results return as core `Response`
+//! (`psess_client::DaemonClient::read_file` / `upload_file`). Results return as core `Response`
 //! events; bytes never travel through JSON — an operation parks them in the [`Stash`] under a
 //! ticket and returns only `{"ticket": n}`.
 
 use crate::features::files::handle::FileContents;
-use paseo_gui_core::{CoreHandle, RequestId};
+use psess_gui_core::{CoreHandle, RequestId};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -48,11 +48,11 @@ impl Stash {
     }
 }
 
-fn contents_from_download(file: paseo_client::DownloadedFile) -> FileContents {
+fn contents_from_download(file: psess_client::DownloadedFile) -> FileContents {
     let mime = file.metadata.mime.clone();
     let text = matches!(
         file.metadata.encoding,
-        paseo_protocol::binary_frames::FileEncoding::Utf8
+        psess_protocol::binary_frames::FileEncoding::Utf8
     );
     let kind = if mime.starts_with("image/") {
         "image"
@@ -86,7 +86,7 @@ pub fn read(
     let cwd = cwd.to_owned();
     let path = path.to_owned();
     let request = core.operation(host_id, move |client| async move {
-        let options = paseo_client::RequestOptions {
+        let options = psess_client::RequestOptions {
             timeout: Duration::from_secs(300),
             ..Default::default()
         };
@@ -163,7 +163,7 @@ pub fn observe_file(core: &CoreHandle, host_id: &str, cwd: &str, path: &str) -> 
 
 /// The domain error of a JSON response payload (`error`, `success:false`), or `None`.
 pub fn payload_error(payload: &Value, request_type: &str) -> Option<String> {
-    paseo_gui_core::response_error(payload, request_type).map(|error| error.message)
+    psess_gui_core::response_error(payload, request_type).map(|error| error.message)
 }
 
 /// Downloads `path` into `destination` through the framed transfer (legacy JSON answers
@@ -172,7 +172,7 @@ pub fn payload_error(payload: &Value, request_type: &str) -> Option<String> {
 /// cancelled one (future dropped) leaves it for the caller's staging cleanup.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn download_into(
-    client: &paseo_client::DaemonClient,
+    client: &psess_client::DaemonClient,
     cwd: &str,
     path: &str,
     destination: &std::path::Path,
@@ -213,17 +213,17 @@ fn reviewed_download_rejects_missing_or_replaced_host_file() {
 
 /// Streams file bytes and metadata into a filesystem or memory writer.
 pub(super) async fn download_to(
-    client: &paseo_client::DaemonClient,
+    client: &psess_client::DaemonClient,
     cwd: &str,
     path: &str,
     writer: &mut (impl Write + Send),
     expected_revision: Option<&str>,
     mut progress: impl FnMut(u64, u64),
 ) -> anyhow::Result<Value> {
-    use paseo_protocol::binary_frames::{FileTransferFrame, decode_file_transfer_frame};
+    use psess_protocol::binary_frames::{FileTransferFrame, decode_file_transfer_frame};
     let id = uuid::Uuid::new_v4().to_string();
     let mut frames = client.file_transfer_frames(&id);
-    let cancel = paseo_client::RequestOptions::default().cancel;
+    let cancel = psess_client::RequestOptions::default().cancel;
     let request = client.request_cancellable(
         json!({
             "type": "file_explorer_request",
@@ -318,7 +318,7 @@ pub fn upload_bytes(
     let mime_type = mime_type.to_owned();
     let modified_at = modified_at.map(str::to_owned).unwrap_or_else(now_iso8601);
     core.operation(host_id, move |client| async move {
-        let options = paseo_client::RequestOptions {
+        let options = psess_client::RequestOptions {
             timeout: Duration::from_secs(600),
             ..Default::default()
         };

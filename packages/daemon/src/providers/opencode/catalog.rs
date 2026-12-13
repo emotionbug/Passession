@@ -87,12 +87,12 @@ pub(super) async fn wait_ready(
                     return Ok(());
                 }
                 if require_bridge
-                    && let Some(bridge) = plugins.iter().find(|plugin| plugin["id"] == "paseo")
+                    && let Some(bridge) = plugins.iter().find(|plugin| plugin["id"] == "psess")
                 {
                     match bridge.pointer("/state/status").and_then(Value::as_str) {
                         Some("active") => return Ok(()),
                         Some("failed") => bail!(
-                            "OpenCode Paseo tool bridge plugin failed: {}",
+                            "OpenCode PSESS tool bridge plugin failed: {}",
                             bridge["state"]["error"]
                         ),
                         _ => {}
@@ -596,12 +596,12 @@ mod tests {
     fn maps_permission_generations_without_widening_exact_grants() {
         let config = json!({
             "providerOptions":{"permission":{"bash":{"pwd":"allow"},"task":"ask"}},
-            "toolPolicy":{"preapproved":[{"server":"paseo.host","tool":"read/info"}]}
+            "toolPolicy":{"preapproved":[{"server":"psess.host","tool":"read/info"}]}
         });
         assert_eq!(
             permission_rules(&config, Generation::V2).unwrap(),
             vec![
-                json!({"action":"paseo_host_read_info","resource":"*","effect":"allow"}),
+                json!({"action":"psess_host_read_info","resource":"*","effect":"allow"}),
                 json!({"action":"shell","resource":"pwd","effect":"allow"}),
                 json!({"action":"subagent","resource":"*","effect":"ask"}),
             ]
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(
             permission_rules(&config, Generation::Legacy).unwrap(),
             vec![
-                json!({"permission":"paseo.host_read/info","pattern":"*","action":"allow"}),
+                json!({"permission":"psess.host_read/info","pattern":"*","action":"allow"}),
                 json!({"permission":"bash","pattern":"pwd","action":"allow"}),
                 json!({"permission":"task","pattern":"*","action":"ask"}),
             ]

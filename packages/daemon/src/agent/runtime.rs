@@ -93,8 +93,8 @@ impl AgentManager {
         if let Some(workspace) = workspace.and_then(Value::as_str) {
             env.extend(app.projects.teardown_environment(workspace).await?);
         }
-        env.insert("PASEO_AGENT_ID".into(), id.into());
-        env.insert("PASEO_AGENT_CWD".into(), required(config, "cwd")?.into());
+        env.insert("PSESS_AGENT_ID".into(), id.into());
+        env.insert("PSESS_AGENT_CWD".into(), required(config, "cwd")?.into());
         let env = self
             .session_environment(id, config, workspace, "resume", "history", env)
             .await?;
@@ -204,8 +204,8 @@ impl AgentManager {
                     }
                 }
             }
-            env.insert("PASEO_AGENT_ID".into(), id.clone());
-            env.insert("PASEO_AGENT_CWD".into(), required(&config, "cwd")?.into());
+            env.insert("PSESS_AGENT_ID".into(), id.clone());
+            env.insert("PSESS_AGENT_CWD".into(), required(&config, "cwd")?.into());
             let context = self
                 .open_context(
                     &id,
@@ -446,8 +446,8 @@ impl AgentManager {
         if let Some(workspace) = text(&record, "workspaceId") {
             env.extend(app.projects.teardown_environment(workspace).await?);
         }
-        env.insert("PASEO_AGENT_ID".into(), id.into());
-        env.insert("PASEO_AGENT_CWD".into(), required(&config, "cwd")?.into());
+        env.insert("PSESS_AGENT_ID".into(), id.into());
+        env.insert("PSESS_AGENT_CWD".into(), required(&config, "cwd")?.into());
         let workspace = record.get("workspaceId").cloned();
         let record_labels = record.get("labels").cloned().unwrap_or(json!({}));
         let record_owner = record
@@ -553,8 +553,8 @@ impl AgentManager {
             if let Some(workspace) = text(&input, "workspaceId") {
                 env.extend(app.projects.teardown_environment(workspace).await?);
             }
-            env.insert("PASEO_AGENT_ID".into(), id.clone());
-            env.insert("PASEO_AGENT_CWD".into(), required(&config, "cwd")?.into());
+            env.insert("PSESS_AGENT_ID".into(), id.clone());
+            env.insert("PSESS_AGENT_CWD".into(), required(&config, "cwd")?.into());
             let context = self
                 .open_context(
                     &id,
@@ -2939,7 +2939,7 @@ pub(super) mod tests {
             .apply_config(
                 &json!({"providerOverrides":{"pi":{"env":{
                     "HOME":private_home.to_str().unwrap(),
-                    "PASEO_AGENT_ID":"configured-id"
+                    "PSESS_AGENT_ID":"configured-id"
                 }}}}),
                 &json!({}),
             )
@@ -2962,8 +2962,8 @@ pub(super) mod tests {
                 std::fs::read_to_string(Path::new(&env["HOME"]).join("selection")).unwrap(),
                 "provider configuration"
             );
-            assert_eq!(env["PASEO_AGENT_ID"], id);
-            assert_eq!(Path::new(&env["PASEO_AGENT_CWD"]), root.path());
+            assert_eq!(env["PSESS_AGENT_ID"], id);
+            assert_eq!(Path::new(&env["PSESS_AGENT_CWD"]), root.path());
         }
     }
 
@@ -3911,7 +3911,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn omp_history_recovers_partial_checkpoint_before_public_timeline_and_live_events() {
         let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("paseo");
+        let home = root.path().join("psess");
         let original = root.path().join("original.jsonl");
         let records = [
             json!({"type":"title","title":"History fixture","v":1,"updatedAt":"2026-10-24T00:00:00.000Z","pad":""}),

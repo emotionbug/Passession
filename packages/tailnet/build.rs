@@ -4,20 +4,20 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_NODE").is_none() {
         return;
     }
-    println!("cargo:rerun-if-env-changed=PASEO_TAILSCALE_STATIC_DIR");
+    println!("cargo:rerun-if-env-changed=PSESS_TAILSCALE_STATIC_DIR");
     let target = std::env::var("CARGO_CFG_TARGET_OS");
     if !matches!(target.as_deref(), Ok("macos" | "ios")) {
         return;
     }
     let dir = PathBuf::from(
-        std::env::var_os("PASEO_TAILSCALE_STATIC_DIR")
-            .expect("Set PASEO_TAILSCALE_STATIC_DIR via cargo xtask build-gui"),
+        std::env::var_os("PSESS_TAILSCALE_STATIC_DIR")
+            .expect("Set PSESS_TAILSCALE_STATIC_DIR via cargo xtask build-gui"),
     );
-    let archive = dir.join("libpaseo_tailscale.a");
+    let archive = dir.join("libpsess_tailscale.a");
     assert!(archive.is_file(), "missing {}", archive.display());
     println!("cargo:rerun-if-changed={}", archive.display());
     println!("cargo:rustc-link-search=native={}", dir.display());
-    println!("cargo:rustc-link-lib=static=paseo_tailscale");
+    println!("cargo:rustc-link-lib=static=psess_tailscale");
     // The macOS Go graph's certstore and crypto/x509 use these frameworks;
     // internal/syscall/unix needs libresolv in addition to libSystem.
     for framework in ["CoreFoundation", "Security"] {

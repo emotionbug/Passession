@@ -6565,7 +6565,7 @@ var require_ajv = __commonJS({
 
 // src/server/agent/providers/opencode/v2/structured-output-plugin.mjs
 var import_ajv = __toESM(require_ajv(), 1);
-var STRUCTURED_OUTPUT_TOOL = "paseo_structured_output";
+var STRUCTURED_OUTPUT_TOOL = "psess_structured_output";
 async function registerStructuredOutput(context) {
   const ajv = new import_ajv.default({ strict: false, allErrors: true });
   async function schemaFor(sessionID) {
@@ -6624,7 +6624,7 @@ async function registerStructuredOutput(context) {
 
 // src/server/agent/providers/opencode/v2/bridge-plugin.mjs
 var bridge_plugin_default = {
-  id: "paseo",
+  id: "psess",
   async setup(context) {
     const disposeStructuredOutput = await registerStructuredOutput(context);
     const { baseUrl, token } = context.options;
@@ -6639,7 +6639,7 @@ var bridge_plugin_default = {
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
         const detail = formatErrorDetail(payload?.issues ?? payload?.details);
-        const message = typeof payload?.error === "string" && payload.error ? payload.error : `Paseo tool bridge returned HTTP ${response.status}`;
+        const message = typeof payload?.error === "string" && payload.error ? payload.error : `PSESS tool bridge returned HTTP ${response.status}`;
         const error = new Error(detail ? `${message}: ${detail}` : message);
         error.status = response.status;
         if (detail) error.details = detail;
@@ -6660,13 +6660,13 @@ var bridge_plugin_default = {
         const session = await context.session.get({ sessionID });
         sessionID = session.parentID;
       }
-      throw new Error("OpenCode session is not bound to a Paseo agent");
+      throw new Error("OpenCode session is not bound to a PSESS agent");
     }
     const manifest = await request("/tools");
     const registration = await context.tool.transform((editor) => {
       for (const definition of manifest.tools) {
         editor.add({
-          name: `paseo_${definition.name}`,
+          name: `psess_${definition.name}`,
           description: definition.description,
           input: definition.inputSchema,
           options: { codemode: false },
@@ -6678,7 +6678,7 @@ var bridge_plugin_default = {
             );
             return {
               content: result.content.map(toOpenCodeContent),
-              metadata: { paseoTool: definition.name }
+              metadata: { psessTool: definition.name }
             };
           }
         });
@@ -6686,9 +6686,9 @@ var bridge_plugin_default = {
     });
     const filtering = await context.session.hook("context", async (input) => {
       const binding = await scope(input.sessionID);
-      const allowed = new Set(binding.tools.map((name) => `paseo_${name}`));
+      const allowed = new Set(binding.tools.map((name) => `psess_${name}`));
       for (const name of Object.keys(input.tools)) {
-        if (name !== STRUCTURED_OUTPUT_TOOL && name.startsWith("paseo_") && !allowed.has(name))
+        if (name !== STRUCTURED_OUTPUT_TOOL && name.startsWith("psess_") && !allowed.has(name))
           delete input.tools[name];
       }
     });

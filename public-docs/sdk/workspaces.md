@@ -2,13 +2,13 @@
 
 [中文](workspaces.zh-CN.md) · [Setup](quickstart.md)
 
-Start sessions in an existing local directory on the daemon host. Paseo does not create or manage Git worktrees or run automatic setup/teardown hooks. Existing directories, externally managed worktrees, session history, and ownership records stay in place.
+Start sessions in an existing local directory on the daemon host. PSESS does not create or manage Git worktrees or run automatic setup/teardown hooks. Existing directories, externally managed worktrees, session history, and ownership records stay in place.
 
 ## Start a session
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 
 async fn create_work(client: &DaemonClient, cwd: &str, model: &str) -> Result<Value> {
@@ -36,7 +36,7 @@ An explicit SDK `workspaceId` must match `config.cwd`. Preserve IDs and history 
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn run_log(client: &DaemonClient, agent_id: &str) -> Result<()> {

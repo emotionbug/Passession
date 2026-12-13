@@ -1,6 +1,6 @@
 use crate::providers::jsonl::{LineError, LineReader};
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -200,7 +200,7 @@ impl Transport {
             return None;
         }
         failure.reported = true;
-        Some(json!({"method":"paseo/transportClosed","params":{
+        Some(json!({"method":"psess/transportClosed","params":{
             "message":failure.message,"framingFailure":failure.framing,
         }}))
     }

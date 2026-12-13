@@ -453,7 +453,7 @@ impl Cx {
     }
 
     pub fn set_cursor(&mut self, cursor: MouseCursor) {
-        // Paseo: a request during a mouse move keeps the default arrow away (`crate::pointer`).
+        // PSESS: a request during a mouse move keeps the default arrow away (`crate::pointer`).
         self.pointer.requested = true;
         // down cursor overrides the hover cursor
         if let Some(p) = self.platform_ops.iter_mut().find(|p| match p {
@@ -550,7 +550,7 @@ impl Cx {
         }
     }
 
-    /// Paseo: native window chrome follows the app's own light/dark theme rather than only
+    /// PSESS: native window chrome follows the app's own light/dark theme rather than only
     /// the system setting: the Windows caption, the macOS title bar, menus and panels, and
     /// the X11 frame hint read by GTK-based window managers. Windows created later follow.
     pub fn set_window_dark_appearance(&mut self, dark: bool) {

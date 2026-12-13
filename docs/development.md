@@ -3,13 +3,13 @@
 ## Toolchains
 
 - Rust and Cargo **1.100.1** for the daemon/CLI, native client (`packages/gui*`, Makepad 1.0.0), client/protocol/plugin/highlighting SDKs, relay and `xtask` tooling. `Cargo.toml` specifies the minimum Rust version.
-- Zig **0.15.2** on every target. `paseo-terminal` links Ghostty's VT library, which the vendored `libghostty-vt-sys` build script compiles with `zig build` (`packages/terminal/vendor/VENDORED.md`). Put `zig` on `PATH` or set `ZIG` to the executable; `xtask` build commands stop before compiling when it is missing or outside Ghostty's accepted range (0.15.x, patch 2 or newer). A cold build `git clone`s Ghostty at the pinned commit into Cargo's `OUT_DIR` and lets Zig fetch Ghostty's package dependencies, so it needs network access. Offline, set `GHOSTTY_SOURCE_DIR` to a checkout of that commit and `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-populated Zig package directory (passed to `zig build --system`).
+- Zig **0.15.2** on every target. `psess-terminal` links Ghostty's VT library, which the vendored `libghostty-vt-sys` build script compiles with `zig build` (`packages/terminal/vendor/VENDORED.md`). Put `zig` on `PATH` or set `ZIG` to the executable; `xtask` build commands stop before compiling when it is missing or outside Ghostty's accepted range (0.15.x, patch 2 or newer). A cold build `git clone`s Ghostty at the pinned commit into Cargo's `OUT_DIR` and lets Zig fetch Ghostty's package dependencies, so it needs network access. Offline, set `GHOSTTY_SOURCE_DIR` to a checkout of that commit and `GHOSTTY_ZIG_SYSTEM_DIR` to a pre-populated Zig package directory (passed to `zig build --system`).
 - Go **1.27.5** for native GUI bundles' embedded libtailscale engine; daemon-only builds do not require Go. Put it on `PATH` or set `GO` to its executable. `packages/tailnet/native/go.mod`, `go.sum` and `UPSTREAM.json` pin the toolchain, dependency graph and maintained upstream source; builds reject another Go version and never rewrite the module graph.
-- Node, npm, Flutter/Dart and a TypeScript compiler are not Paseo build prerequisites. Separately installed agent CLIs retain their own runtime requirements.
+- Node, npm, Flutter/Dart and a TypeScript compiler are not PSESS build prerequisites. Separately installed agent CLIs retain their own runtime requirements.
 - Linux desktop: `pkg-config` and the X11, Xcursor, GLX/EGL, ALSA and PulseAudio development packages Makepad links (Ubuntu: `libx11-dev libxcursor-dev libglx-dev libgl-dev libegl-dev libasound2-dev libpulse-dev`), and `patchelf`: `build-gui` rewrites the RPATHs of the bundled daemon runtime. Native file dialogs use the XDG portal over D-Bus and link no Wayland library. Packaging adds `dpkg-dev`, `xdg-utils` and the runtime-loaded `libxss1 libsm6 libice6 libfontconfig1`.
 - macOS: Xcode command-line tools (`clang`, `codesign`, `iconutil`). iOS also needs full Xcode (`actool`, `devicectl`, `simctl`) and `rustup target add aarch64-apple-ios` (plus `aarch64-apple-ios-sim` for simulators). Simulator builds need an Apple-silicon Mac: Ghostty ships no x86_64 simulator library.
 - Windows: Visual Studio C++ tools (MSVC linker, `rc.exe`, CRT redistributable); NSIS for installers.
-- Android: JDK 17+, the Android SDK (`ANDROID_HOME`), NDK 28.2.13676358 and `rustup target add aarch64-linux-android x86_64-linux-android` (64-bit only; see [Android](android.md#build-and-launch)). `ANDROID_NDK_HOME` overrides SDK discovery and must point to that exact NDK; installing it with SDK Manager does not replace an inherited runner path. `xtask` downloads a pinned Gradle 9.9.0 into `$XDG_CACHE_HOME/paseo-packaging`; there is no Gradle wrapper in the repository.
+- Android: JDK 17+, the Android SDK (`ANDROID_HOME`), NDK 28.2.13676358 and `rustup target add aarch64-linux-android x86_64-linux-android` (64-bit only; see [Android](android.md#build-and-launch)). `ANDROID_NDK_HOME` overrides SDK discovery and must point to that exact NDK; installing it with SDK Manager does not replace an inherited runner path. `xtask` downloads a pinned Gradle 9.9.0 into `$XDG_CACHE_HOME/psess-packaging`; there is no Gradle wrapper in the repository.
 
 Fetch Rust dependencies with `cargo fetch --locked`. Desktop builds require their target host; `xtask` chooses the GUI target itself and rejects `CARGO_BUILD_TARGET`.
 
@@ -19,7 +19,7 @@ Default CI runs Rust workspace tests (including GUI crates) and isolated native 
 
 On a Unix build host, install the `wasm32-wasip1` standard library (`rustup target add wasm32-wasip1 --toolchain 1.100.1`) and Zig 0.15.2 for Ghostty and the C grammars. `cargo xtask build-web` sets `CC_wasm32_wasip1` and `AR_wasm32_wasip1` to Zig wrappers in `.dev/build/web-tools/bin/`; use the same wrappers for direct Cargo builds of the WASI target.
 
-`cargo xtask build-web` always builds release: debug wasm functions exceed browser engines' local-variable limits (V8 rejects the tree-sitter lexers). The bundle in `.dev/build/web` holds `index.html`, `boot.js` (the page's WASI shim and browser bridge), `app.wasm`, Makepad resources and notices. Compressible files of 16 KiB or more, except license and notice texts, are stored only as `<file>.gz`; the daemon serves them to browsers that accept gzip and decodes them for clients that do not. `.dev/build/web-build.json` records the bundle's version, source commit and digest; with `PASEO_NATIVE_RELEASE=1` and the release variables (`PASEO_BUILD_SOURCE_SHA`, `PASEO_RELEASE_CHANNEL`, `PASEO_UPDATE_REPOSITORY`) it carries the release identity that release daemon runtimes require. To try it, run a daemon with `PASEO_WEB_ENABLED=true PASEO_WEB_DIR=$PWD/.dev/build/web` and open its address. Panics appear in the browser console.
+`cargo xtask build-web` always builds release: debug wasm functions exceed browser engines' local-variable limits (V8 rejects the tree-sitter lexers). The bundle in `.dev/build/web` holds `index.html`, `boot.js` (the page's WASI shim and browser bridge), `app.wasm`, Makepad resources and notices. Compressible files of 16 KiB or more, except license and notice texts, are stored only as `<file>.gz`; the daemon serves them to browsers that accept gzip and decodes them for clients that do not. `.dev/build/web-build.json` records the bundle's version, source commit and digest; with `PSESS_NATIVE_RELEASE=1` and the release variables (`PSESS_BUILD_SOURCE_SHA`, `PSESS_RELEASE_CHANNEL`, `PSESS_UPDATE_REPOSITORY`) it carries the release identity that release daemon runtimes require. To try it, run a daemon with `PSESS_WEB_ENABLED=true PSESS_WEB_DIR=$PWD/.dev/build/web` and open its address. Panics appear in the browser console.
 
 ## Development commands
 
@@ -38,13 +38,13 @@ cargo xtask build-web                   # browser client bundle in .dev/build/we
 
 `cargo xtask dev daemon` starts the development daemon. There is no website build, Metro server, Expo prebuild, Electron renderer or Chromium debugging port.
 
-For direct Rust iteration, `cargo build --locked -p paseo-daemon --bin paseo` compiles the executable. Use `cargo xtask build-daemon` when the run also needs staged skills, native runtime assets or packaging provenance. Cargo-only compilation is not a complete distributable runtime.
+For direct Rust iteration, `cargo build --locked -p psess-daemon --bin psess` compiles the executable. Use `cargo xtask build-daemon` when the run also needs staged skills, native runtime assets or packaging provenance. Cargo-only compilation is not a complete distributable runtime.
 
-`cargo run -p paseo-gui --bin paseo-sessions` runs the client from the source tree: Makepad then loads fonts and icons from each crate's `resources/` directory through absolute build paths. `cargo xtask dev app` instead runs the staged bundle exactly as it is packaged (resources under `makepad/`, bundled daemon runtime), so packaging mistakes show up in development.
+`cargo run -p psess-gui --bin psess-sessions` runs the client from the source tree: Makepad then loads fonts and icons from each crate's `resources/` directory through absolute build paths. `cargo xtask dev app` instead runs the staged bundle exactly as it is packaged (resources under `makepad/`, bundled daemon runtime), so packaging mistakes show up in development.
 
-`cargo xtask build-daemon` and `cargo xtask dev app` default to `dev-fast`: optimization level 1, incremental compilation, 256 codegen units and no LTO. Use `build-daemon --profile debug` or `dev app --profile debug` for unoptimized debugging. `build-gui` still defaults to `release`; `--profile dev-fast` selects the iterative profile explicitly. Dev and test builds retain line information for workspace code but omit dependency debug information, except for Ghostty to preserve Zig safety checks. Release keeps thin LTO with one codegen unit per crate, except four for the daemon and GUI crates. None of these profiles grants publication identity: `PASEO_NATIVE_RELEASE=1` remains a separate validated choice; see [release](release.md).
+`cargo xtask build-daemon` and `cargo xtask dev app` default to `dev-fast`: optimization level 1, incremental compilation, 256 codegen units and no LTO. Use `build-daemon --profile debug` or `dev app --profile debug` for unoptimized debugging. `build-gui` still defaults to `release`; `--profile dev-fast` selects the iterative profile explicitly. Dev and test builds retain line information for workspace code but omit dependency debug information, except for Ghostty to preserve Zig safety checks. Release keeps thin LTO with one codegen unit per crate, except four for the daemon and GUI crates. None of these profiles grants publication identity: `PSESS_NATIVE_RELEASE=1` remains a separate validated choice; see [release](release.md).
 
-`paseo daemon status` reports daemon liveness without running external provider/model discovery.
+`psess daemon status` reports daemon liveness without running external provider/model discovery.
 Its `providers` list is a cached observation (`providersCached: true`); `available` is `null`
 until availability is known, with catalog `status` and `fetchedAt` retaining context.
 The CLI's 1500ms status RPC deadline is unchanged. Use the existing
@@ -53,7 +53,7 @@ fresh provider diagnostics instead of treating basic status as a fresh provider 
 
 ## Build cache and retention
 
-Commands launched by `xtask` share Cargo outputs across worktrees of the same Git common directory. They use `$XDG_CACHE_HOME/paseo-build/v1/<repository-hash>/generation-<epoch>/target` (or `~/.cache` without `XDG_CACHE_HOME`), rotating generations every 30 days. A source archive without Git uses its canonical source directory as its cache identity. Cargo still fingerprints compiler, target, profile, features and source paths; switching worktrees does not promise reuse of workspace crates whose absolute resource paths changed.
+Commands launched by `xtask` share Cargo outputs across worktrees of the same Git common directory. They use `$XDG_CACHE_HOME/psess-build/v1/<repository-hash>/generation-<epoch>/target` (or `~/.cache` without `XDG_CACHE_HOME`), rotating generations every 30 days. A source archive without Git uses its canonical source directory as its cache identity. Cargo still fingerprints compiler, target, profile, features and source paths; switching worktrees does not promise reuse of workspace crates whose absolute resource paths changed.
 
 An explicit `CARGO_TARGET_DIR` wins and is never adopted or pruned by housekeeping. It must be outside the internal managed cache tree; leave it unset to use that tree. The initial `cargo xtask` bootstrap and direct `cargo build` retain Cargo's own target-directory configuration; the shared directory applies to the product builds launched inside `xtask`. CI sets an explicit checkout target to retain its existing Rust-cache integration.
 
@@ -61,29 +61,29 @@ Mutable output stays source-bound: `.dev/build/native/<profile>` contains the st
 
 Optional accelerators require existing tools and never install them:
 
-- `PASEO_SCCACHE=1` selects `sccache` from `PATH` unless `RUSTC_WRAPPER` is already set. It sets child `CARGO_INCREMENTAL=0` unless explicitly supplied: sccache does not cache incremental Rust compilations. Choose this mode for compiler-cache reuse rather than local incremental rebuilds; its external cache is not managed here.
-- `PASEO_FAST_LINKER=1` selects `clang` with `mold`, or `ld.lld` when mold is absent, for native Linux GNU targets only. Explicit linker/target environment variables, `RUSTFLAGS`, or `CARGO_ENCODED_RUSTFLAGS` take precedence. The target-scoped flags do not replace Android NDK or Apple linkers. Missing requested tools fail with a prerequisite error.
+- `PSESS_SCCACHE=1` selects `sccache` from `PATH` unless `RUSTC_WRAPPER` is already set. It sets child `CARGO_INCREMENTAL=0` unless explicitly supplied: sccache does not cache incremental Rust compilations. Choose this mode for compiler-cache reuse rather than local incremental rebuilds; its external cache is not managed here.
+- `PSESS_FAST_LINKER=1` selects `clang` with `mold`, or `ld.lld` when mold is absent, for native Linux GNU targets only. Explicit linker/target environment variables, `RUSTFLAGS`, or `CARGO_ENCODED_RUSTFLAGS` take precedence. The target-scoped flags do not replace Android NDK or Apple linkers. Missing requested tools fail with a prerequisite error.
 
 `cargo xtask housekeeping` previews removal of old, marked cache generations, oldest first, toward a **20 GiB soft budget**. `--max-bytes N` changes that budget; `--apply` performs the listed removals. Current generations, active leases, and anything used within seven days are retained even above budget. No automatic deletion occurs during builds, and legacy checkout targets, explicit targets, downloads, artifacts, and external compiler caches are outside this command's ownership.
 
-Add `--staging` to include this checkout's marked `.dev/build` tree only when unused for seven days and no build/development lease is held. It never removes `.dev/paseo-home`, `.dev/gui-state`, or `artifacts/`. Review the dry run first; recreating deleted generations requires compilation. CI upload retention is documented in [release](release.md).
+Add `--staging` to include this checkout's marked `.dev/build` tree only when unused for seven days and no build/development lease is held. It never removes `.dev/psess-home`, `.dev/gui-state`, or `artifacts/`. Review the dry run first; recreating deleted generations requires compilation. CI upload retention is documented in [release](release.md).
 
 ## Isolated state and endpoints
 
-The ordinary native runtime defaults to `~/.paseo` and port `6767`. Development launchers use `<checkout>/.dev/paseo-home` and `127.0.0.1:6768`; they must not disturb an installed daemon or application.
+The ordinary native runtime defaults to `~/.psess` and port `6767`. Development launchers use `<checkout>/.dev/psess-home` and `127.0.0.1:6768`; they must not disturb an installed daemon or application.
 
 The daemon development wrapper honors:
 
-- `PASEO_HOME`: explicit isolated home.
-- `PASEO_DEV_ROOT`: root for its default `.dev/paseo-home`.
-- `PASEO_LISTEN`: listening endpoint.
-- `PASEO_SERVICE_DAEMON_PORT`: service port, defaulting the listen address to `0.0.0.0:<port>` when supplied.
-- `PASEO_DEV_SEED_HOME`: copy durable agent/project JSON and configuration into an empty development home, not process IDs, sockets, or logs.
-- `PASEO_DEV_RESET_HOME=1`: destructive reset of that development destination before seeding; use only with an explicitly disposable target.
+- `PSESS_HOME`: explicit isolated home.
+- `PSESS_DEV_ROOT`: root for its default `.dev/psess-home`.
+- `PSESS_LISTEN`: listening endpoint.
+- `PSESS_SERVICE_DAEMON_PORT`: service port, defaulting the listen address to `0.0.0.0:<port>` when supplied.
+- `PSESS_DEV_SEED_HOME`: copy durable agent/project JSON and configuration into an empty development home, not process IDs, sockets, or logs.
+- `PSESS_DEV_RESET_HOME=1`: destructive reset of that development destination before seeding; use only with an explicitly disposable target.
 
-The desktop `--run` launcher fixes its development home to this checkout's `.dev/paseo-home`, defaults its listen endpoint to `127.0.0.1:6768`, and points the client's own state at `.dev/gui-state` (`PASEO_GUI_STATE_DIR`), so a development client never reads or rewrites the installed app's hosts, drafts or layout. Do not assume a custom daemon `PASEO_HOME` automatically changes the app launcher's managed home. To use another host instance, add it as an explicit client connection.
+The desktop `--run` launcher fixes its development home to this checkout's `.dev/psess-home`, defaults its listen endpoint to `127.0.0.1:6768`, and points the client's own state at `.dev/gui-state` (`PSESS_GUI_STATE_DIR`), so a development client never reads or rewrites the installed app's hosts, drafts or layout. Do not assume a custom daemon `PSESS_HOME` automatically changes the app launcher's managed home. To use another host instance, add it as an explicit client connection.
 
-`PASEO_NODE_ENV=development` is a retained configuration name used for development-only provider behavior; it does not switch the daemon implementation to Node.
+`PSESS_NODE_ENV=development` is a retained configuration name used for development-only provider behavior; it does not switch the daemon implementation to Node.
 
 A mobile emulator's `localhost` is not the development machine. On an Android AVD use `10.0.2.2:6768` and a reachable daemon listen address, or an explicitly configured ADB reverse tunnel. Physical devices need a reachable LAN/VPN/relay endpoint and the matching password. See [Android](android.md).
 
@@ -99,9 +99,9 @@ cargo xtask build-gui ios
 cargo xtask package-desktop
 ```
 
-Only run the desktop target matching the host OS. iOS requires macOS. `cargo xtask build-gui ios` without `PASEO_IOS_PROVISIONING_PROFILE`/`PASEO_IOS_SIGNING_IDENTITY` emits an explicitly unsigned device app archive, not an installable IPA. Android output without a release key is marked debug-signed. Build descriptors and client artifacts live under `artifacts/native/`; staged bundles, Android work directories and Gradle state live under `.dev/build/gui/`. See [release](release.md) before producing distribution artifacts.
+Only run the desktop target matching the host OS. iOS requires macOS. `cargo xtask build-gui ios` without `PSESS_IOS_PROVISIONING_PROFILE`/`PSESS_IOS_SIGNING_IDENTITY` emits an explicitly unsigned device app archive, not an installable IPA. Android output without a release key is marked debug-signed. Build descriptors and client artifacts live under `artifacts/native/`; staged bundles, Android work directories and Gradle state live under `.dev/build/gui/`. See [release](release.md) before producing distribution artifacts.
 
-Every build passes the client's identity at compile time (`PASEO_VERSION`, `PASEO_RELEASE_CHANNEL`, `PASEO_UPDATE_REPOSITORY`, `PASEO_BUILD_NUMBER`, `PASEO_BUILD_SOURCE_SHA`). Staged desktop builds (`build-gui`, `dev app`) also set `MAKEPAD_PACKAGE_DIR=makepad`: Makepad then opens resources at `makepad/<crate>/resources/…` relative to the working directory on Linux and Windows (the client switches to its executable directory at startup) and relative to `Contents/Resources` on macOS (`MAKEPAD=apple_bundle`). Android and iOS always use `makepad/` inside the APK assets or app bundle.
+Every build passes the client's identity at compile time (`PSESS_VERSION`, `PSESS_RELEASE_CHANNEL`, `PSESS_UPDATE_REPOSITORY`, `PSESS_BUILD_NUMBER`, `PSESS_BUILD_SOURCE_SHA`). Staged desktop builds (`build-gui`, `dev app`) also set `MAKEPAD_PACKAGE_DIR=makepad`: Makepad then opens resources at `makepad/<crate>/resources/…` relative to the working directory on Linux and Windows (the client switches to its executable directory at startup) and relative to `Contents/Resources` on macOS (`MAKEPAD=apple_bundle`). Android and iOS always use `makepad/` inside the APK assets or app bundle.
 
 On Windows, the GUI uses the Windows subsystem and launches the bundled `daemon ensure` command with `CREATE_NO_WINDOW`; redirected standard streams alone do not prevent a console window. Managed executable probes and background restart launchers use the same flag, while foreground CLI launches keep their console. The daemon runs independently after the desktop exits.
 
@@ -113,15 +113,15 @@ Makepad platform, draw, widgets, vector and shader compiler are patched through 
 
 Additional narrow patches share existing dependencies: `packages/terminal/vendor/portable-pty` uses the workspace's nix/winreg versions and `packages/daemon/vendor/node-semver` omits miette diagnostics without replacing its Node-compatible range parser. Each retains its license, upstream manifest and `VENDORED.md` provenance; remove a patch when upstream supports the same dependency graph.
 
-Packages copy the `resources/` directory of every Makepad-aware crate in the `paseo-gui` dependency closure, minus the reviewed `excluded` files in `packaging/resource-notices.json`. A font without a digest-bound, revision-pinned license entry fails the build; so does a Cargo dependency without license text (add a revision-pinned entry to `packaging/cargo-notice-supplements.json`, never an SPDX template) and a natively built library whose pinned source changed without a reviewed `packaging/native-notices.json` entry (see [release](release.md#distribution-requirements)).
+Packages copy the `resources/` directory of every Makepad-aware crate in the `psess-gui` dependency closure, minus the reviewed `excluded` files in `packaging/resource-notices.json`. A font without a digest-bound, revision-pinned license entry fails the build; so does a Cargo dependency without license text (add a revision-pinned entry to `packaging/cargo-notice-supplements.json`, never an SPDX template) and a natively built library whose pinned source changed without a reviewed `packaging/native-notices.json` entry (see [release](release.md#distribution-requirements)).
 
-Embedded Tailscale builds use `<target>/paseo-tailnet/` for verified module downloads, Go cache and target-specific libraries. `xtask` packages a DLL or shared object beside the Windows or Linux desktop executable and an Android shared object in each ABI's JNI directory. The macOS and iOS GUI builders set `PASEO_TAILSCALE_STATIC_DIR` to link the selected archive into the app; this is not a runtime search path. The SDK and standalone daemon consume the proxy handle without building or linking an embedded node. Go dependency licenses and the Go runtime license join the app's notices. Use `build-gui` for a complete bundle.
+Embedded Tailscale builds use `<target>/psess-tailnet/` for verified module downloads, Go cache and target-specific libraries. `xtask` packages a DLL or shared object beside the Windows or Linux desktop executable and an Android shared object in each ABI's JNI directory. The macOS and iOS GUI builders set `PSESS_TAILSCALE_STATIC_DIR` to link the selected archive into the app; this is not a runtime search path. The SDK and standalone daemon consume the proxy handle without building or linking an embedded node. Go dependency licenses and the Go runtime license join the app's notices. Use `build-gui` for a complete bundle.
 
 Run native engine regressions from `packages/tailnet/native` with `GOTOOLCHAIN=local GOMAXPROCS=2 go test -mod=readonly -p=2 . ./tsnet`. They use isolated local control/DERP servers, not a real account. Linux runtime key storage requires an unlocked Secret Service and a session bus; missing secure storage is an explicit feature error, never a plaintext fallback.
 
 ### Fonts
 
-The theme's five text families (`THEME_FONT_REGULAR`, `_BOLD`, `_ITALIC`, `_BOLD_ITALIC`, `_CODE` in `packages/gui/src/theme_makepad.rs`) retain their bundled fonts. Startup and appearance/preference changes resolve the UI/mono preferences on a worker through `paseo_gui_platform::appearance::system_fonts`:
+The theme's five text families (`THEME_FONT_REGULAR`, `_BOLD`, `_ITALIC`, `_BOLD_ITALIC`, `_CODE` in `packages/gui/src/theme_makepad.rs`) retain their bundled fonts. Startup and appearance/preference changes resolve the UI/mono preferences on a worker through `psess_gui_platform::appearance::system_fonts`:
 
 - Proportional roles prefer the OS UI face and an eager Hangul face, then the bundled chain. The eager lookup is a startup optimization, not a list of supported scripts.
 - Code keeps the requested mono face or Jetendard first, preserving existing Latin and Hangul metrics; bundled emoji remains available.
@@ -137,7 +137,7 @@ Completed discovery invalidates synchronous and asynchronous layouts, typography
 - Rust daemon: `packages/daemon/src`; CLI commands in `cli/`, providers in `providers/`, installation and process ownership in `daemon_control/`.
 - Native client: `packages/gui` (Makepad shell, theme, common widgets, `src/features/*`), `packages/gui-core` (host connections, directory synchronization, persisted client state), `packages/gui-platform` (desktop activation, updater, notifications, pickers, audio, Android/iOS sources).
 - Embedded Tailscale: `packages/tailnet` (Rust lifecycle, portable Go/C engine, maintained tsnet source and encrypted state), OS credential providers in `packages/gui-platform`, transport and host policy in `packages/client` and `packages/gui-core`.
-- Terminal emulation: `packages/terminal` (`paseo-terminal`, Ghostty VT for daemon screens, terminal tabs and logs) and its vendored `libghostty-vt-sys` build-script patch under `vendor/`.
+- Terminal emulation: `packages/terminal` (`psess-terminal`, Ghostty VT for daemon screens, terminal tabs and logs) and its vendored `libghostty-vt-sys` build-script patch under `vendor/`.
 - Native build, packaging and release: `xtask/src`; packaging resources, the Android Gradle project and vendored Makepad Android Java: `packaging/`.
 - Rust SDKs: `packages/client`, `packages/protocol`, `packages/plugin`, `packages/highlight`; relay: `packages/relay`.
 
@@ -154,7 +154,7 @@ Workspace setup and services remain daemon-side shell/PTY operations. The client
 
 Inspect the selected home's `daemon.log` and native CLI status. Keep diagnostic captures free of credentials and unrelated user state. A script or provider process is owned by the host daemon, never the mobile client.
 
-Set `PASEO_FRAME_TRACE=1` in the native client's environment to write a one-second
+Set `PSESS_FRAME_TRACE=1` in the native client's environment to write a one-second
 frame summary to stderr, including when the window is idle. `event_ms` excludes
 Makepad `Draw` dispatch (`draw_ms`); on X11, `render_ms` separately measures native
 rendering and presentation. Timer totals use the caller that started each timer.
@@ -184,7 +184,7 @@ glyphs against full atlas updates and report bytes per glyph. It uses a private
 D-Bus session and no daemon. Run it from the repository root:
 
 ```sh
-cargo build -p paseo-gui-platform --example glyph_upload_probe
+cargo build -p psess-gui-platform --example glyph_upload_probe
 xvfb-run -a python3 tools/glyph-upload-probe.py target/debug/examples/glyph_upload_probe
 ```
 
@@ -194,7 +194,7 @@ check the active X11 display; two short-lived probe windows appear in sequence.
 
 ### Window damage verification
 
-Set `PASEO_FULL_REDRAW=1` before launching the app to bypass retained window
+Set `PSESS_FULL_REDRAW=1` before launching the app to bypass retained window
 damage on EGL and Windows or force full repair on macOS and iOS. On X11
 `render_frames` counts repaint iterations with work; a frame can include
 several `render_passes` during a transition.
@@ -203,28 +203,28 @@ not be interpreted as GPU execution time.
 
 Android uses EGL partial presentation when the buffer age and damage history
 permit it. No system property is needed. To compare logical damage with a
-full render, set `adb shell setprop debug.paseo.verify_damage 1`, restart the
-app and read `paseo_damage` in logcat. The oracle bypasses EGL damage hints;
+full render, set `adb shell setprop debug.psess.verify_damage 1`, restart the
+app and read `psess_damage` in logcat. The oracle bypasses EGL damage hints;
 set the property to `0` and restart to test actual presentation again.
 
 On Linux, build a debug client and daemon. The pixel oracle requires Python
 with Pillow, X11, and a private `dbus-run-session`:
 
 ```sh
-cargo build --locked -p paseo-gui --bin paseo-sessions -p paseo-daemon --bin paseo
+cargo build --locked -p psess-gui --bin psess-sessions -p psess-daemon --bin psess
 xvfb-run -a -s '-screen 0 1280x1000x24 -nolisten tcp' \
-  dbus-run-session -- env PASEO_ORACLE_PRIVATE_BUS=1 \
-  python3 scripts/damage-oracle.py --app target/debug/paseo-sessions \
-    --cli target/debug/paseo --log target/damage-oracle.log
+  dbus-run-session -- env PSESS_ORACLE_PRIVATE_BUS=1 \
+  python3 scripts/damage-oracle.py --app target/debug/psess-sessions \
+    --cli target/debug/psess --log target/damage-oracle.log
 ```
 
-The harness uses an ephemeral loopback daemon and temporary HOME, Paseo,
+The harness uses an ephemeral loopback daemon and temporary HOME, PSESS,
 and XDG state. Omit `xvfb-run` to exercise the actual X11 driver; the test
 briefly focuses and operates only its own window. `--screenshots DIR` saves
 the scripted UI stages. Use `--compact` for a 420×760 logical-pixel window
 with a live mock stream, touch flings, navigation, and sheets; set `--dpr`
 to match the X11 display's `Xft.dpi / 96` when testing display scaling.
-The app's `PASEO_VERIFY_DAMAGE=1` oracle copies the previous full frame from
+The app's `PSESS_VERIFY_DAMAGE=1` oracle copies the previous full frame from
 an FBO and applies this frame's logical damage. It compares that candidate
 with a full render of the same scene, independent of EGL buffer age. It
 always presents the full reference and continues after a mismatch. The
@@ -242,13 +242,13 @@ dev daemon` on port 6768) and a disposable test session.
 
 ```sh
 # Same-frame pixel check (not a performance run)
-env -u PASEO_FULL_REDRAW PASEO_DAMAGE_ORACLE=1 PASEO_FRAME_TRACE=1 \
-  cargo xtask dev app 2>&1 | tee /tmp/paseo-metal-oracle.log
+env -u PSESS_FULL_REDRAW PSESS_DAMAGE_ORACLE=1 PSESS_FRAME_TRACE=1 \
+  cargo xtask dev app 2>&1 | tee /tmp/psess-metal-oracle.log
 # Time the default and forced-full repair modes without oracle readback.
-env -u PASEO_FULL_REDRAW -u PASEO_DAMAGE_ORACLE PASEO_FRAME_TRACE=1 \
-  cargo xtask dev app 2>&1 | tee /tmp/paseo-metal-partial.log
-env -u PASEO_DAMAGE_ORACLE PASEO_FULL_REDRAW=1 PASEO_FRAME_TRACE=1 \
-  cargo xtask dev app 2>&1 | tee /tmp/paseo-metal-full.log
+env -u PSESS_FULL_REDRAW -u PSESS_DAMAGE_ORACLE PSESS_FRAME_TRACE=1 \
+  cargo xtask dev app 2>&1 | tee /tmp/psess-metal-partial.log
+env -u PSESS_DAMAGE_ORACLE PSESS_FULL_REDRAW=1 PSESS_FRAME_TRACE=1 \
+  cargo xtask dev app 2>&1 | tee /tmp/psess-metal-full.log
 ```
 
 In the oracle run, exercise an idle window and a running spinner; type, scroll,
@@ -262,7 +262,7 @@ the same color. Also check occlusion/minimize/restore and sleep/wake. Repeat at
 
 Report the Mac/GPU, macOS, display size/scale/refresh and profile, `result=equal`
 counts by age (including age >1), `result=mismatch` counts and the first
-mismatch line, and any `paseo_metal_surface retry` or `full repair` diagnostics.
+mismatch line, and any `psess_metal_surface retry` or `full repair` diagnostics.
 A run with only `result=full` does not exercise partial repair. Live resize
 renders and publishes full frames synchronously; verify the oracle returns to
 `result=equal` on later partial frames after resize, fullscreen, and display
@@ -285,19 +285,19 @@ path has no intentional extra display tick after completion.
 
 IOSurface is the iOS presenter (minimum iOS 15). Build and install a development
 app as described under [development commands](#development-commands). Then quit
-and relaunch it with `PASEO_DAMAGE_ORACLE=1` and `PASEO_FRAME_TRACE=1`; leave
-`PASEO_FULL_REDRAW` unset. In an Xcode Run scheme, set these under **Arguments →
+and relaunch it with `PSESS_DAMAGE_ORACLE=1` and `PSESS_FRAME_TRACE=1`; leave
+`PSESS_FULL_REDRAW` unset. In an Xcode Run scheme, set these under **Arguments →
 Environment Variables**. For an already-installed build:
 
 ```sh
 # Booted simulator; SIMCTL_CHILD_ passes environment values to the app.
-SIMCTL_CHILD_PASEO_DAMAGE_ORACLE=1 SIMCTL_CHILD_PASEO_FRAME_TRACE=1 \
+SIMCTL_CHILD_PSESS_DAMAGE_ORACLE=1 SIMCTL_CHILD_PSESS_FRAME_TRACE=1 \
   xcrun simctl launch --terminate-running-process --console-pty \
   booted sh.paseo.sessions
 
 # Physical device, using its devicectl identifier.
 xcrun devicectl device process launch --device <device-id> --terminate-existing --console \
-  --environment-variables '{"PASEO_DAMAGE_ORACLE":"1","PASEO_FRAME_TRACE":"1"}' \
+  --environment-variables '{"PSESS_DAMAGE_ORACLE":"1","PSESS_FRAME_TRACE":"1"}' \
   sh.paseo.sessions
 ```
 
@@ -319,7 +319,7 @@ xcrun devicectl device process launch --device <device-id> --terminate-existing 
 Report device/OS, scale and refresh rate, `result=equal` counts by age, mismatch
 and retry diagnostics, deferred frames, and results after each lifecycle change.
 For performance, relaunch twice with the oracle unset and trace enabled: first
-with default retained repair, then with `PASEO_FULL_REDRAW=1`. Compare
+with default retained repair, then with `PSESS_FULL_REDRAW=1`. Compare
 `surface_presents / interval`, `surface_repair_pct`, `surface_reuse_waits`,
 `surface_publish_ms / surface_presents`, upload bytes, and GPU time/energy in
 Instruments. `surface_presents` counts submissions, not scanout. The display link

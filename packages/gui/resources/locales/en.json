@@ -131,7 +131,7 @@
     "privacy": "Send the event type only to each selected channel. No names, paths, URLs, comments or session content. Anyone with the ntfy topic can read its messages. The host limits each channel to one alert per event type per minute. Failed deliveries are not retried.",
     "off": "External delivery off",
     "destinations": "Choose host destinations. Select both events and channels, or clear both to stop sending.",
-    "setup": "Host setup: create a private JSON object in $PASEO_HOME/signals-destinations.json (Unix mode 600). Optional keys: ntfyTopic (random 20–64 letters, digits, - or _), discordWebhook (discord.com webhook URL), telegramToken and telegramChat (numeric chat ID). Add githubToken for private repositories or higher API limits. Reload after changes.",
+    "setup": "Host setup: create a private JSON object in $PSESS_HOME/signals-destinations.json (Unix mode 600). Optional keys: ntfyTopic (random 20–64 letters, digits, - or _), discordWebhook (discord.com webhook URL), telegramToken and telegramChat (numeric chat ID). Add githubToken for private repositories or higher API limits. Reload after changes.",
     "admin": "External alerts require host administrator access.",
     "missing": "{{channel}} · not configured or invalid",
     "changed": "Delivery paused. Deselect any unavailable channel. Select it again to approve the new destination.",
@@ -353,7 +353,7 @@
       "subagent": "Subagent"
     },
     "chrome": {
-      "connecting": "Connecting to the Paseo daemon…",
+      "connecting": "Connecting to the PSESS daemon…",
       "hostConnecting": "{{host}} · reconnecting…",
       "hostDisconnected": "{{host}} · disconnected",
       "othersNeedInput": "Another session needs your input",
@@ -384,7 +384,7 @@
     "hostPicker": { "title": "Hosts", "settings": "Host settings" },
     "sidebar": {
       "authConnection": "Authentication / connection",
-      "connectHost": "Connect to a Paseo host to see your sessions.",
+      "connectHost": "Connect to a PSESS host to see your sessions.",
       "noMatches": "No matching sessions.",
       "searchHistory": "Search all history for “{{query}}”"
     },
@@ -1521,7 +1521,7 @@
         "chooseUrl": "Choose URL for {{scriptName}}",
         "script": "{{scriptName}} script"
       },
-      "routes": { "public": "Reverse proxy", "paseo": "Memorable", "direct": "Direct" },
+      "routes": { "public": "Reverse proxy", "psess": "Memorable", "direct": "Direct" },
       "states": {
         "exitCode": "exit {{code}}",
         "startFailed": "Failed to start {{scriptName}}",
@@ -1694,7 +1694,7 @@
           "updateDirty": "Update isn't available while you have local changes so commit or stash them first",
           "updateCurrent": "Update isn't available because this branch is already up to date with {{baseRef}}",
           "mergePrNoGithub": "Merge PR isn't available right now because GitHub isn't connected",
-          "archiveNotWorktree": "Archive isn't available here because this workspace was not created as a Paseo worktree",
+          "archiveNotWorktree": "Archive isn't available here because this workspace was not created as a PSESS worktree",
           "mergePrNoForge": "Merge {{noun}} isn't available right now because {{brand}} isn't connected",
           "mergePrMissing": "Merge PR isn't available because there isn't a pull request yet",
           "mergePrDraft": "Merge PR isn't available because the pull request is still a draft",
@@ -2166,8 +2166,8 @@
     "previous": "Newer results",
     "next": "Older results",
     "builds": "Select a Passession build",
-    "apkHint": "Choose a published APK below or enter a session-relative APK path. Only sh.paseo.sessions is accepted.",
-    "ipaHint": "Choose a signed device IPA below or enter its session-relative path. Only sh.paseo.sessions is accepted.",
+    "apkHint": "Choose a published APK below or enter a session-relative APK path. Only Passession builds are accepted.",
+    "ipaHint": "Choose a signed device IPA below or enter its session-relative path. Only Passession builds are accepted.",
     "relative": "Path relative to the session directory",
     "inspect": "Inspect build",
     "lab": "Build QA",
@@ -2208,7 +2208,7 @@
     "mismatch": "Installed build not verified. Check connectivity and the installed package, or install this exact build here before launching.",
     "changed": "Device or session changed. Refresh and select it again.",
     "invalidPath": "Choose an existing regular file under the session directory, without links, hidden directories or traversal. Builds must be at most 512 MiB and PNGs at most 16 MiB.",
-    "wrongPackage": "Invalid Passession build. Check the sh.paseo.sessions package ID, version and build number.",
+    "wrongPackage": "Invalid Passession build. Check the package ID, version and build number.",
     "invalidIpa": "Use a signed device IPA containing Payload/Passession.app and a provisioning profile.",
     "unsigned": "The host could not verify the iOS app signature.",
     "invalidImage": "Choose a valid, non-animated PNG up to 16 MiB, 24 megapixels and 8192 pixels per side.",
@@ -3330,7 +3330,7 @@
     "integrations": {
       "cli": {
         "statusFailed": "Unable to check CLI install status.",
-        "installFailed": "Unable to install the Paseo CLI."
+        "installFailed": "Unable to install the PSESS CLI."
       }
     }
   },
@@ -3437,7 +3437,7 @@
     }
   },
   "onboarding": {
-    "daemonDocs": "Paseo daemon docs",
+    "daemonDocs": "PSESS daemon docs",
     "daemon": {
       "starting": "Starting the local daemon…",
       "running": "The local daemon is running. Connect it here, or connect to another host below.",
@@ -3547,7 +3547,7 @@
     },
     "direct": {
       "title": "Direct connection",
-      "helper": "Enter the address of a Paseo server.",
+      "helper": "Enter the address of a PSESS server.",
       "fields": {
         "host": "Host",
         "port": "Port",
@@ -3577,7 +3577,7 @@
     },
     "remoteSsh": {
       "title": "Remote SSH",
-      "helper": "Connect to a Paseo daemon running on the remote host.",
+      "helper": "Connect to a PSESS daemon running on the remote host.",
       "fields": { "target": "SSH host", "password": "Daemon password", "optional": "Optional" },
       "passwordVisibility": { "show": "Show password", "hide": "Hide password" },
       "actions": { "cancel": "Cancel", "connect": "Connect", "connecting": "Connecting..." },
@@ -3635,7 +3635,7 @@
       "enableTitle": "Enable relay?",
       "enableDescription": "Relay lets this device connect from anywhere. Pairing traffic is end-to-end encrypted.",
       "relayDocs": "How relay works",
-      "relayDocsAccessibility": "Read how Paseo relay works",
+      "relayDocsAccessibility": "Read how PSESS relay works",
       "enableRelay": "Enable relay",
       "enablingRelay": "Enabling...",
       "notNow": "Not now",
@@ -4334,7 +4334,7 @@
   "serviceUrl": {
     "title": "Open service URL",
     "message": "Open {{url}}?",
-    "inPaseo": "In Passession",
+    "inPsess": "In Passession",
     "externalBrowser": "External browser",
     "dontAskAgain": "Don't ask again"
   },
@@ -4886,7 +4886,7 @@
     "readFiles": { "one": "read {{count}} file", "other": "read {{count}} files" },
     "searches": { "one": "searched {{count}} time", "other": "searched {{count}} times" },
     "otherTools": { "one": "used {{count}} other tool", "other": "used {{count}} other tools" },
-    "paseoCalls": { "one": "called Paseo {{count}} time", "other": "called Paseo {{count}} times" },
+    "psessCalls": { "one": "called PSESS {{count}} time", "other": "called PSESS {{count}} times" },
     "and": "and"
   },
   "renameModal": { "rename": "Rename", "saving": "Saving..." },
@@ -5322,14 +5322,14 @@
     },
     "metadataGeneration": {
       "title": "Metadata generation",
-      "description": "Choose the model Paseo uses for workspace titles, branch names, commit messages, and pull request drafts",
+      "description": "Choose the model PSESS uses for workspace titles, branch names, commit messages, and pull request drafts",
       "selection": "Model selection",
       "automatic": "Automatic",
       "preferred": "Manual",
-      "automaticHint": "Paseo picks a fast available model",
-      "preferredHint": "Choose the model Paseo uses",
+      "automaticHint": "PSESS picks a fast available model",
+      "preferredHint": "Choose the model PSESS uses",
       "model": "Model",
-      "modelHint": "Only this model is used. If it fails, Paseo does not try another model",
+      "modelHint": "Only this model is used. If it fails, PSESS does not try another model",
       "docs": "Docs",
       "saveError": "Unable to update metadata generation"
     },
@@ -5664,10 +5664,10 @@
         "uninstallFailed": "Unable to uninstall orchestration skills.",
         "saveSelectionFailed": "Unable to save the orchestration skills selection.",
         "updateAvailable": "Update available",
-        "updateTitle": "Update Paseo skills?",
+        "updateTitle": "Update PSESS skills?",
         "updateFallback": "Sync bundled skills to this host.",
-        "uninstallTitle": "Uninstall Paseo skills?",
-        "uninstallMessage": "Removes all Paseo orchestration skills from ~/.agents, ~/.claude, ~/.codex on this host.",
+        "uninstallTitle": "Uninstall PSESS skills?",
+        "uninstallMessage": "Removes all PSESS orchestration skills from ~/.agents, ~/.claude, ~/.codex on this host.",
         "choose": "Choose skills",
         "chooseAll": "All skills",
         "chooseAllHint": "Keep every bundled skill installed, including ones added later.",
@@ -5694,9 +5694,9 @@
         "title": "Orchestration",
         "unavailable": "Connect to this host to manage orchestration",
         "enableTools": {
-          "title": "Enable Paseo tools",
+          "title": "Enable PSESS tools",
           "hint": "Agents will be able to manage sessions and schedules",
-          "accessibilityLabel": "Inject Paseo tools"
+          "accessibilityLabel": "Inject PSESS tools"
         },
         "systemPrompt": {
           "title": "System prompt",
@@ -6082,13 +6082,13 @@
         "savedToast": "Project updated"
       },
       "readFailures": {
-        "invalidTitle": "paseo.json couldn't be parsed",
+        "invalidTitle": "psess.json couldn't be parsed",
         "invalidDescription": "Fix the file on disk, then reload.",
         "missingTitle": "This host doesn't have this project",
         "missingSingleHost": "The selected host has no record of this project.",
-        "transportTitle": "Couldn't load paseo.json",
+        "transportTitle": "Couldn't load psess.json",
         "transportFallback": "The host didn't respond.",
-        "failedTitle": "Couldn't load paseo.json",
+        "failedTitle": "Couldn't load psess.json",
         "failedDescription": "Reload to try again."
       },
       "worktree": {
@@ -6098,7 +6098,7 @@
         "docsTooltip": "See docs for more details and the environment variables available to these commands",
         "setup": "Setup",
         "setupAccessibility": "Worktree setup commands",
-        "uncommittedTitle": "Commit paseo.json changes",
+        "uncommittedTitle": "Commit psess.json changes",
         "uncommittedDescription": "New worktrees use the setup script from the base branch you select.",
         "teardown": "Teardown",
         "teardownAccessibility": "Worktree teardown commands"
@@ -6122,12 +6122,12 @@
         "newScript": "New script",
         "editScript": "Edit {{name}}",
         "runAsService": "Run as a service",
-        "serviceHint": "Paseo supervises the process and assigns a port via $PASEO_PORT",
+        "serviceHint": "PSESS supervises the process and assigns a port via $PSESS_PORT",
         "actions": { "add": "Add script", "edit": "Edit", "remove": "Remove" }
       },
       "metadata": {
         "title": "Metadata generation",
-        "info": "Project-specific instructions injected into the AI prompts Paseo uses to generate metadata - use them to enforce your team's conventions like branch naming, commit style, or PR format",
+        "info": "Project-specific instructions injected into the AI prompts PSESS uses to generate metadata - use them to enforce your team's conventions like branch naming, commit style, or PR format",
         "branchName": "Branch names",
         "branchNamePlaceholder": "Prefix branches with feat/ or fix/, mb/ for personal branches",
         "commitMessage": "Commit messages",
@@ -6137,8 +6137,8 @@
       },
       "writeFailures": {
         "staleTitle": "Config changed on disk",
-        "staleDescription": "Reload to fetch the latest paseo.json before saving.",
-        "failedTitle": "Couldn't save paseo.json",
+        "staleDescription": "Reload to fetch the latest psess.json before saving.",
+        "failedTitle": "Couldn't save psess.json",
         "failedDescription": "Try again, or reload the latest version from disk."
       },
       "actions": {

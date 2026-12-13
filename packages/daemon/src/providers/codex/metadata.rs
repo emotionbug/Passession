@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn agent(id: &str) -> BTreeMap<String, String> {
-        BTreeMap::from([("PASEO_AGENT_ID".to_owned(), id.to_owned())])
+        BTreeMap::from([("PSESS_AGENT_ID".to_owned(), id.to_owned())])
     }
 
     fn discovered(model: &str) -> Arc<Discovery> {

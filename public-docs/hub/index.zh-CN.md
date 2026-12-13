@@ -6,7 +6,7 @@ nav: 概览
 
 # Hub {#hub}
 
-daemon 在一台机器上为你运行 Agent。Paseo Hub 是位于 daemon 之上的一层。你把 daemon 注册到 Hub，它就为这些 daemon 提供它们自身不具备的能力。
+daemon 在一台机器上为你运行 Agent。PSESS Hub 是位于 daemon 之上的一层。你把 daemon 注册到 Hub，它就为这些 daemon 提供它们自身不具备的能力。
 
 ```text
              Hub
@@ -26,7 +26,7 @@ daemon 在一台机器上为你运行 Agent。Paseo Hub 是位于 daemon 之上�
 
 ## 仓库中有什么 {#what-lives-in-your-repository}
 
-`paseo hub init` 会创建一个自包含的起步触发器：
+`psess hub init` 会创建一个自包含的起步触发器：
 
 ```text
 .paseo/

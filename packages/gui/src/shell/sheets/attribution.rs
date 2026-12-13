@@ -1,18 +1,18 @@
 //! Review patch evidence without changing the Commit tab's selection or draft.
 use super::{Sheet, SheetFlow, SheetOps, apply_ops, desk, hint, inbox, separator};
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, commands, hosts, ui::Ui};
+use crate::shell::{PsessShell, commands, hosts, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE: usize = 10;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     show(shell, cx, ui, target, Value::Null);
 }
 
-pub(crate) fn open_git(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, args: &Value) {
+pub(crate) fn open_git(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, args: &Value) {
     let server = j::text(args, "serverId");
     let Some(host) = hosts::host(&ui.state, server).filter(|host| host.connected()) else {
         ui.toast(tr("work.unavailable"), true);
@@ -35,7 +35,7 @@ pub(crate) fn open_git(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, 
 }
 
 fn show(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,

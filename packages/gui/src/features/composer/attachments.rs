@@ -2,12 +2,12 @@
 //! helpers of `attachment_pill.dart`.
 
 use super::json::*;
-use paseo_gui_platform::ClipboardImage;
+use psess_gui_platform::ClipboardImage;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use paseo_gui_platform::PickedFile as SelectedFile;
+pub(crate) use psess_gui_platform::PickedFile as SelectedFile;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use paseo_gui_platform::PickedFileBytes as SelectedFile;
-use paseo_gui_platform::image::sniff_image_mime_with_hint;
+pub(crate) use psess_gui_platform::PickedFileBytes as SelectedFile;
+use psess_gui_platform::image::sniff_image_mime_with_hint;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type ImageBytes = Vec<u8>;
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn clipboard_image_import_uses_bytes_instead_of_the_declared_mime() {
-        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        let png = psess_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
         let mut clipboard = ClipboardImage {
             bytes: Arc::new(png),
             mime_type: "text/plain".into(),

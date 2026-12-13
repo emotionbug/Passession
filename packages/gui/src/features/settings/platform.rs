@@ -1,10 +1,10 @@
-//! The only place settings code touches `paseo-gui-platform` (platform-api.md).
+//! The only place settings code touches `psess-gui-platform` (platform-api.md).
 //! Calls are non-blocking `PlatformHandle` requests; their results arrive as
 //! `PlatformAction::Completed` in `Event::Actions` and are delivered only to
 //! the settings instance with a pending continuation for that request id.
 
 use makepad_widgets::*;
-use paseo_gui_platform::{
+use psess_gui_platform::{
     PermissionSettings, PermissionState, PlatformAction, PlatformError,
     PlatformRequestId, PlatformValue, platform,
 };
@@ -22,10 +22,10 @@ pub const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 pub const ANDROID: bool = cfg!(target_os = "android");
 pub const APPLE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
-/// Build-time client version (Flutter `--dart-define=PASEO_VERSION`), falling
+/// Build-time client version (Flutter `--dart-define=PSESS_VERSION`), falling
 /// back to the GUI crate version like the shell's `PlatformConfig.app_version`.
 pub fn app_version() -> Option<String> {
-    let raw = option_env!("PASEO_VERSION")
+    let raw = option_env!("PSESS_VERSION")
         .unwrap_or(env!("CARGO_PKG_VERSION"))
         .trim();
     if raw.is_empty() {
@@ -195,8 +195,8 @@ impl Bridge {
             Some(handle) => {
                 handle.cancel_audio();
                 handle.play_audio(
-                    paseo_gui_platform::audio::THINKING_TONE_PCM16_16K.to_vec(),
-                    paseo_gui_platform::audio::THINKING_TONE_MIME,
+                    psess_gui_platform::audio::THINKING_TONE_PCM16_16K.to_vec(),
+                    psess_gui_platform::audio::THINKING_TONE_MIME,
                 )
             }
             None => self.local_failure(unavailable()),

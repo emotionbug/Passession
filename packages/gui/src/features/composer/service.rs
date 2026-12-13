@@ -17,8 +17,8 @@ use crate::common::{UiContext, UiEffect};
 use makepad_widgets::Cx;
 #[cfg(not(target_arch = "wasm32"))]
 use makepad_widgets::SignalToUI;
-use paseo_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState};
-use paseo_gui_platform::ClipboardImage;
+use psess_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState};
+use psess_gui_platform::ClipboardImage;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -582,6 +582,7 @@ impl ComposerService {
                 }
             }
             if !self.drafts.is_loaded()
+                && self.drafts.persistence_error.is_none()
                 && let Some(payload) = state_keys::drafts_payload(&ui.state)
             {
                 self.drafts.load(payload);
@@ -756,7 +757,7 @@ impl ComposerService {
             Pending::DrainChildren { host, key } => self.drain_children_result(&host, &key, result),
             Pending::Stop { .. } => {
                 let error = match result {
-                    Ok(payload) => paseo_gui_core::response_error(&payload, "cancel_agent_request"),
+                    Ok(payload) => psess_gui_core::response_error(&payload, "cancel_agent_request"),
                     Err(error) => Some(error),
                 };
                 if let Some(error) = error {
@@ -824,7 +825,7 @@ impl ComposerService {
     fn stop_request(&self, host: &str, agent_id: &str, agent: &Value) -> Value {
         let mut request = json!({
             "type":"cancel_agent_request", "agentId":agent_id,
-            "expectedTurnId":paseo_protocol::helpers::stop_turn_id(agent)
+            "expectedTurnId":psess_protocol::helpers::stop_turn_id(agent)
         });
         // A flush can still be withdrawn locally. Only a dispatched, current
         // send may qualify a turn that hasn't reached the screen yet.
@@ -1180,7 +1181,7 @@ impl ComposerService {
 #[cfg(test)]
 mod queue_recovery_tests {
     use super::*;
-    use paseo_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_core::{CoreConfig, GuiCore};
 
     #[test]
     fn recovered_draft_keeps_local_uncertainty_but_not_other_devices_history() {
@@ -1214,7 +1215,7 @@ mod queue_recovery_tests {
             origin: SendOrigin::Queue { drain: false },
             panel: None,
         };
-        let error = paseo_client::ClientError::new("DAEMON_RPC_ERROR", "lost outcome")
+        let error = psess_client::ClientError::new("DAEMON_RPC_ERROR", "lost outcome")
             .details(json!({"receipt":receipt("second",4,"outcome_unknown")}));
         let result = super::super::ops::envelope_error(error.into());
         service.send_result(job, Ok(result));
@@ -1365,7 +1366,7 @@ mod queue_recovery_tests {
     fn interjection_burst_preserves_behavior_and_admission_order_ahead_of_future_prompts() {
         use crate::features::composer::controller::Controller;
 
-        let dir = std::env::temp_dir().join(format!("paseo-steer-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-steer-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.join("state"),
@@ -1465,7 +1466,7 @@ mod queue_recovery_tests {
 
     #[test]
     fn overflow_wakes_pending_delivery_on_the_same_connection() {
-        let dir = std::env::temp_dir().join(format!("paseo-delivery-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-delivery-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.join("state"),

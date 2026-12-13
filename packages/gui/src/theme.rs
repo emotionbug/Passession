@@ -1,7 +1,7 @@
-//! Port of `lib/ui/theme.dart`: the built-in Paseo palettes, typography axes and control
+//! Port of `lib/ui/theme.dart`: the built-in PSESS palettes, typography axes and control
 //! geometry, resolved at runtime from `preferences.theme` and the OS appearance.
 //!
-//! Makepad DSL colours are fixed at load time, so every Paseo primitive copies the current
+//! Makepad DSL colours are fixed at load time, so every PSESS primitive copies the current
 //! [`Palette`] into its instance fields on each draw. [`epoch`] changes whenever the palette or
 //! typography changes; widgets that push values into stock DSL widgets with `apply_over` use
 //! [`apply_if_changed`] to do that only once per change.
@@ -19,13 +19,13 @@ live_design! {
 
     // Latin IBM Plex (bundled by makepad-widgets), Hangul Noto Sans KR (packages/gui/resources),
     // CJK LXGW and colour emoji (bundled by makepad-widgets). Order is the fallback order.
-    pub PASEO_FONT_REGULAR = <THEME_FONT_REGULAR> {}
-    pub PASEO_FONT_MEDIUM = <THEME_FONT_BOLD> {}
-    pub PASEO_FONT_SEMIBOLD = <THEME_FONT_BOLD> {}
-    pub PASEO_FONT_BOLD = <THEME_FONT_BOLD> {}
-    pub PASEO_FONT_MONO = <THEME_FONT_CODE> {}
+    pub PSESS_FONT_REGULAR = <THEME_FONT_REGULAR> {}
+    pub PSESS_FONT_MEDIUM = <THEME_FONT_BOLD> {}
+    pub PSESS_FONT_SEMIBOLD = <THEME_FONT_BOLD> {}
+    pub PSESS_FONT_BOLD = <THEME_FONT_BOLD> {}
+    pub PSESS_FONT_MONO = <THEME_FONT_CODE> {}
     // Lucide 300 weight, the glyph set of the original lucide_icons_flutter `*300` icons.
-    pub PASEO_FONT_ICON = {
+    pub PSESS_FONT_ICON = {
         font_family: {
             lucide = font("crate://self/resources/fonts/Lucide-w300.ttf", 0.0, 0.0)
         },
@@ -33,12 +33,12 @@ live_design! {
     }
 
     // First-paint defaults (dark palette); runtime colours come from `Palette`.
-    pub PASEO_DARK_SURFACE0 = #x181b1a
-    pub PASEO_DARK_SURFACE1 = #x1e2120
-    pub PASEO_DARK_SURFACE2 = #x272a29
-    pub PASEO_DARK_SIDEBAR = #x141716
-    pub PASEO_DARK_FOREGROUND = #fafafa
-    pub PASEO_DARK_MUTED = #a1a5a4
+    pub PSESS_DARK_SURFACE0 = #x181b1a
+    pub PSESS_DARK_SURFACE1 = #x1e2120
+    pub PSESS_DARK_SURFACE2 = #x272a29
+    pub PSESS_DARK_SIDEBAR = #x141716
+    pub PSESS_DARK_FOREGROUND = #fafafa
+    pub PSESS_DARK_MUTED = #a1a5a4
 
     // Rounded rectangle with optional inside border; all colours are per-instance so one draw
     // call serves every surface regardless of palette. Uses an exact signed distance:
@@ -142,7 +142,7 @@ pub struct DrawRing {
     pub rotation: f32,
 }
 
-/// Flutter `PaseoColors` plus the `ColorScheme` entries widgets read.
+/// Flutter `PsessColors` plus the `ColorScheme` entries widgets read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub is_dark: bool,
@@ -152,7 +152,7 @@ pub struct Palette {
     pub surface3: Vec4,
     pub surface4: Vec4,
     pub sidebar: Vec4,
-    /// Original `paseoSidebarHover`: the row hover fill in the sidebar.
+    /// Original `psessSidebarHover`: the row hover fill in the sidebar.
     pub sidebar_hover: Vec4,
     pub selected: Vec4,
     pub muted: Vec4,
@@ -188,7 +188,7 @@ pub struct Palette {
     pub dialog: Vec4,
 }
 
-/// Flutter `PaseoTypography`: independent UI/content/code size axes.
+/// Flutter `PsessTypography`: independent UI/content/code size axes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typography {
     pub ui_base_font_size: f64,
@@ -197,7 +197,7 @@ pub struct Typography {
     pub content_max_width: f64,
     pub mobile: bool,
     authored_ui_base_font_size: f64,
-    system_text_scale: paseo_gui_platform::appearance::TextScale,
+    system_text_scale: psess_gui_platform::appearance::TextScale,
 }
 
 impl Typography {
@@ -493,7 +493,7 @@ pub fn contrast(a: Vec4, b: Vec4) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// `paseoTheme(brightness:, preferences:)` colours.
+/// `psessTheme(brightness:, preferences:)` colours.
 pub fn palette_for(preferences: &Value, dark: bool) -> Palette {
     let name = preferences
         .get("theme")
@@ -563,19 +563,19 @@ fn clamp_pref(preferences: &Value, key: &str, fallback: f64, min: f64, max: f64)
     }
 }
 
-/// `paseoTheme` typography (mobile defaults 15/16).
+/// `psessTheme` typography (mobile defaults 15/16).
 pub fn typography_for(preferences: &Value, mobile: bool) -> Typography {
     typography_with_text_scale(
         preferences,
         mobile,
-        paseo_gui_platform::appearance::TextScale::default(),
+        psess_gui_platform::appearance::TextScale::default(),
     )
 }
 
 fn typography_with_text_scale(
     preferences: &Value,
     mobile: bool,
-    system_text_scale: paseo_gui_platform::appearance::TextScale,
+    system_text_scale: psess_gui_platform::appearance::TextScale,
 ) -> Typography {
     let ui_base = clamp_pref(
         preferences,
@@ -629,14 +629,14 @@ pub fn update(preferences: &Value, system_dark: bool) -> bool {
     update_with_text_scale(
         preferences,
         system_dark,
-        paseo_gui_platform::appearance::system_text_scale(),
+        psess_gui_platform::appearance::system_text_scale(),
     )
 }
 
 fn update_with_text_scale(
     preferences: &Value,
     system_dark: bool,
-    text_scale: paseo_gui_platform::appearance::TextScale,
+    text_scale: psess_gui_platform::appearance::TextScale,
 ) -> bool {
     let dark = theme_mode(preferences).unwrap_or(system_dark);
     let palette = palette_for(preferences, dark);
@@ -695,7 +695,7 @@ pub fn apply_if_changed(seen_epoch: &mut u64, apply: impl FnOnce(&Palette, &Typo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_gui_platform::appearance::TextScale;
+    use psess_gui_platform::appearance::TextScale;
     use serde_json::json;
 
     fn enlarged_text() -> TextScale {

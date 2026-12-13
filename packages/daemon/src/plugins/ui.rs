@@ -2,7 +2,7 @@
 //! loaded worker generation. No session context is sent across this boundary.
 
 use super::*;
-use paseo_protocol::plugin_ui::{
+use psess_protocol::plugin_ui::{
     Action, Content, Contribution, Interaction, PAGE_SIZE, SettingsReply, valid_id, valid_revision,
 };
 use serde::Deserialize;
@@ -155,7 +155,7 @@ impl PluginService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_protocol::plugin_ui::{Scalar, Setting, SettingKind};
+    use psess_protocol::plugin_ui::{Scalar, Setting, SettingKind};
 
     #[test]
     fn plugin_ui_only_dispatches_declared_same_worker_operations() {

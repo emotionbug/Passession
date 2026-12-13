@@ -4,20 +4,21 @@
 //! One `GuiCore` serves every window (Flutter ran one engine and store per window; host
 //! connections are now shared, identity and routes stay per window).
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreConfig, CoreEvent, GuiCore};
+use psess_gui_core::{CoreConfig, CoreEvent, GuiCore};
 #[cfg(target_os = "android")]
-use paseo_gui_platform::{TailnetPresence, TailnetPresenceState};
+use psess_gui_platform::{TailnetPresence, TailnetPresenceState};
 use serde_json::Value;
 
 use crate::common::state_delta::StateDelta;
 use crate::common::{self, UiContext, i18n};
 use crate::fonts::{self, FontRoles, SystemFontState};
-use crate::shell::{self, PaseoShellWidgetRefExt, platform as shell_platform};
+use crate::shell::{self, PsessShellWidgetRefExt, platform as shell_platform};
 use crate::theme;
 
 live_design! {
@@ -26,15 +27,15 @@ live_design! {
     use link::widgets::*;
     // Manual editors construct handles lazily; wildcard imports prune unused Live types.
     use makepad_widgets::text_selection_handles::DrawTextSelectionHandle;
-    use crate::shell::PaseoWindow;
-    use crate::fonts::PaseoFontRoles;
+    use crate::shell::PsessWindow;
+    use crate::fonts::PsessFontRoles;
 
     App = {{App}} {
         ui: <Root> {
-            main_window = <PaseoWindow> {}
+            main_window = <PsessWindow> {}
         }
-        window_template: <PaseoWindow> {}
-        font_roles: <PaseoFontRoles> {}
+        window_template: <PsessWindow> {}
+        font_roles: <PsessFontRoles> {}
     }
 }
 
@@ -54,23 +55,19 @@ fn launch_args() -> Vec<String> {
         .unwrap_or_else(|| std::env::args().collect())
 }
 
-/// `PASEO_VERSION` from the build (xtask always sets it), else the crate version for plain
+/// `PSESS_VERSION` from the build (xtask always sets it), else the crate version for plain
 /// `cargo run`.
 pub fn app_version() -> &'static str {
-    option_env!("PASEO_VERSION")
+    option_env!("PSESS_VERSION")
         .filter(|v| !v.is_empty())
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn core_config() -> CoreConfig {
-    // `cargo xtask dev app` isolates development state from the installed app.
-    let state_dir = std::env::var_os("PASEO_GUI_STATE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paseo_gui_platform::paths::app_paths().support_dir.clone());
+    let state_dir = psess_gui_platform::paths::app_paths().support_dir.clone();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let daemon_home = std::env::var_os("PASEO_HOME")
+    let daemon_home = std::env::var_os("PSESS_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -79,7 +76,7 @@ fn core_config() -> CoreConfig {
         state_dir,
         daemon_home,
         default_endpoint: None,
-        tailnet_key_store: Some(paseo_gui_platform::tailnet_key_store()),
+        tailnet_key_store: Some(psess_gui_platform::tailnet_key_store()),
     }
 }
 
@@ -108,7 +105,7 @@ const BROWSER_WORK_BUDGET: Duration = Duration::from_millis(8);
 struct Runtime {
     core: GuiCore,
     ui: UiContext,
-    platform: Option<paseo_gui_platform::Platform>,
+    platform: Option<psess_gui_platform::Platform>,
     /// Secondary windows (`desktop_multi_window` engines in Flutter), by window id.
     windows: Vec<(String, WidgetRef)>,
     next_window: u32,
@@ -122,7 +119,7 @@ struct Runtime {
     tailnet_presence: Option<TailnetPresence>,
     /// The core's last `State` publication: batch deltas compare publications, so a local
     /// optimistic write (`write_preference`) still reaches every window with its echo.
-    published: Arc<paseo_gui_core::CoreState>,
+    published: Arc<psess_gui_core::CoreState>,
 }
 
 #[derive(Live, LiveHook)]
@@ -150,10 +147,10 @@ impl LiveRegister for App {
     fn live_register(cx: &mut Cx) {
         common::widgets::configure_touch_motion();
         makepad_widgets::live_design(cx);
-        // Re-link `link::theme` to the Paseo copy (Hangul font fallback in every stock widget).
+        // Re-link `link::theme` to the PSESS copy (Hangul font fallback in every stock widget).
         crate::theme_makepad::live_design(cx);
-        cx.link(live_id!(theme), live_id!(paseo_makepad_theme));
-        paseo_gui_platform::live_design(cx);
+        cx.link(live_id!(theme), live_id!(psess_makepad_theme));
+        psess_gui_platform::live_design(cx);
         theme::live_design(cx);
         fonts::live_design(cx);
         common::live_design(cx);
@@ -170,7 +167,7 @@ impl App {
         {
             // Browser callbacks (socket data, fetches, picked files) queue work for the
             // core; the signal brings it to the next event turn.
-            paseo_browser::set_wake(SignalToUI::set_ui_signal);
+            psess_browser::set_wake(SignalToUI::set_ui_signal);
             self.browser_tick = cx.start_interval(BROWSER_TICK_SECONDS);
         }
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(SignalToUI::set_ui_signal);
@@ -183,9 +180,9 @@ impl App {
             }
         };
         let handle = core.handle();
-        let platform = match paseo_gui_platform::Platform::start(
+        let platform = match psess_gui_platform::Platform::start(
             cx,
-            paseo_gui_platform::PlatformConfig {
+            psess_gui_platform::PlatformConfig {
                 app_version: app_version().to_string(),
                 argv: launch_args(),
                 core: handle.clone(),
@@ -211,11 +208,11 @@ impl App {
             menu_locale: "",
             #[cfg(target_os = "android")]
             tailnet_presence: None,
-            published: Arc::new(paseo_gui_core::CoreState::default()),
+            published: Arc::new(psess_gui_core::CoreState::default()),
         });
         self.ui
             .widget(id!(main_window.shell))
-            .as_paseo_shell()
+            .as_psess_shell()
             .set_window(cx, common::MAIN_WINDOW_ID);
         shell::register_window(common::MAIN_WINDOW_ID);
         #[cfg(feature = "desktop-smoke")]
@@ -262,7 +259,7 @@ impl App {
                 | (((color.x * 255.0).round() as u32) << 16)
                 | (((color.y * 255.0).round() as u32) << 8)
                 | (color.z * 255.0).round() as u32;
-            paseo_gui_platform::appearance::set_system_bars(palette.is_dark, background);
+            psess_gui_platform::appearance::set_system_bars(palette.is_dark, background);
         }
         // Desktop title bars (Windows caption, macOS title bar, X11 frame) match the palette.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -290,6 +287,9 @@ impl App {
                 platform.observe_core_event(event);
             }
             match event {
+                CoreEvent::Error { error, .. } if error.code == "STORAGE_MIGRATION" => {
+                    shell::set_startup_error(Some(error.message.clone()));
+                }
                 CoreEvent::Response {
                     request_id, result, ..
                 } => ui.terminal_terminations.settle(request_id, result),
@@ -319,7 +319,7 @@ impl App {
         };
         // Original `openNew`: a dormant first window is shown again instead of a new one.
         if shell::window_state(common::MAIN_WINDOW_ID) == Some(shell::WindowState::Dormant) {
-            let main = self.ui.widget(id!(main_window.shell)).as_paseo_shell();
+            let main = self.ui.widget(id!(main_window.shell)).as_psess_shell();
             if let Some(window) = main.os_window() {
                 shell_platform::show_window(cx, window);
             }
@@ -330,7 +330,7 @@ impl App {
         let id = runtime.next_window.to_string();
         runtime.next_window += 1;
         let window = WidgetRef::new_from_ptr(cx, self.window_template);
-        let shell = window.widget(id!(shell)).as_paseo_shell();
+        let shell = window.widget(id!(shell)).as_psess_shell();
         shell.set_window(cx, &id);
         shell.route(cx, request.route);
         shell::register_window(&id);
@@ -341,16 +341,16 @@ impl App {
 
     /// The shell of window `id` (`main` or a secondary window).
     #[cfg_attr(not(feature = "desktop-smoke"), allow(dead_code))]
-    fn shell_of(&self, id: &str) -> Option<shell::PaseoShellRef> {
+    fn shell_of(&self, id: &str) -> Option<shell::PsessShellRef> {
         if id == common::MAIN_WINDOW_ID {
-            return Some(self.ui.widget(id!(main_window.shell)).as_paseo_shell());
+            return Some(self.ui.widget(id!(main_window.shell)).as_psess_shell());
         }
         let runtime = self.runtime.as_ref()?;
         runtime
             .windows
             .iter()
             .find(|(w, _)| w == id)
-            .map(|(_, window)| window.widget(id!(shell)).as_paseo_shell())
+            .map(|(_, window)| window.widget(id!(shell)).as_psess_shell())
     }
 
     /// Hands the event to the lifecycle smoke driver after it was dispatched and drawn.
@@ -371,7 +371,7 @@ impl App {
     }
 }
 
-/// The macOS application menu (`PaseoWindow`'s `window_menu`: app ▸ Quit, File ▸ New Window)
+/// The macOS application menu (`PsessWindow`'s `window_menu`: app ▸ Quit, File ▸ New Window)
 /// in the active language, with the same commands and keys.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn native_menu() -> MacosMenu {
@@ -388,7 +388,7 @@ fn native_menu() -> MacosMenu {
                 name: "Passession".into(),
                 items: vec![item(
                     common::tr("shell.menu.quitApp"),
-                    live_id!(paseo_quit),
+                    live_id!(psess_quit),
                     false,
                     KeyCode::KeyQ,
                 )],
@@ -451,7 +451,7 @@ fn sync_tailnet_presence(runtime: &mut Runtime) {
     if presence == runtime.tailnet_presence {
         return;
     }
-    if let Some(platform) = paseo_gui_platform::platform() {
+    if let Some(platform) = psess_gui_platform::platform() {
         platform.set_tailnet_presence(presence.clone());
     }
     runtime.tailnet_presence = presence;
@@ -610,8 +610,8 @@ impl App {
         }
         let appearance_changed = matches!(event, Event::Actions(actions) if actions.iter().any(|action| {
             matches!(
-                action.downcast_ref::<paseo_gui_platform::PlatformAction>(),
-                Some(paseo_gui_platform::PlatformAction::Event(paseo_gui_platform::PlatformEvent::AppearanceChanged))
+                action.downcast_ref::<psess_gui_platform::PlatformAction>(),
+                Some(psess_gui_platform::PlatformAction::Event(psess_gui_platform::PlatformEvent::AppearanceChanged))
             )
         }));
         let refresh_appearance = appearance_changed
@@ -656,8 +656,8 @@ impl App {
             crate::features::composer::poll_background(cx);
         }
         let platform_completion = matches!(event, Event::Actions(actions) if actions.iter().any(|action| {
-            matches!(action.downcast_ref::<paseo_gui_platform::PlatformAction>(),
-                Some(paseo_gui_platform::PlatformAction::Completed { .. }))
+            matches!(action.downcast_ref::<psess_gui_platform::PlatformAction>(),
+                Some(psess_gui_platform::PlatformAction::Completed { .. }))
         }));
         let group = timer.map(|owner| owner.group);
         if batch
@@ -687,12 +687,12 @@ impl App {
         dispatch_window(cx, event, &self.ui, timer, &mut runtime.ui, || {
             self.ui
                 .widget(id!(main_window.shell))
-                .as_paseo_shell()
+                .as_psess_shell()
                 .os_window()
         });
         for (_, window) in &runtime.windows {
             dispatch_window(cx, event, window, timer, &mut runtime.ui, || {
-                window.widget(id!(shell)).as_paseo_shell().os_window()
+                window.widget(id!(shell)).as_psess_shell().os_window()
             });
         }
         runtime.ui.timer_target = None;

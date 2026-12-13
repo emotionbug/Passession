@@ -1,11 +1,11 @@
 //! Windows executable resources (icon, VERSIONINFO, PerMonitorV2 DPI manifest) from
-//! `packaging/windows/paseo-sessions.rc`; nothing on other targets.
+//! `packaging/windows/psess-sessions.rc`; nothing on other targets.
 
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=PASEO_VERSION");
-    println!("cargo:rerun-if-env-changed=PASEO_BUILD_NUMBER");
+    println!("cargo:rerun-if-env-changed=PSESS_VERSION");
+    println!("cargo:rerun-if-env-changed=PSESS_BUILD_NUMBER");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -14,16 +14,16 @@ fn main() {
     let root = manifest_dir.join("../..");
     let windows = root.join("packaging/windows");
     let desktop = root.join("packaging/desktop");
-    let rc = windows.join("paseo-sessions.rc");
+    let rc = windows.join("psess-sessions.rc");
     for file in [
         &rc,
-        &windows.join("paseo-sessions.exe.manifest"),
+        &windows.join("psess-sessions.exe.manifest"),
         &desktop.join("icon.ico"),
     ] {
         println!("cargo:rerun-if-changed={}", file.display());
     }
 
-    let version = std::env::var("PASEO_VERSION")
+    let version = std::env::var("PSESS_VERSION")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| {
@@ -35,17 +35,17 @@ fn main() {
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
-    let build = std::env::var("PASEO_BUILD_NUMBER")
+    let build = std::env::var("PSESS_BUILD_NUMBER")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(0, |v| v.min(65535));
 
     let macros = [
-        format!("PASEO_VERSION={version}"),
-        format!("PASEO_VERSION_MAJOR={major}"),
-        format!("PASEO_VERSION_MINOR={minor}"),
-        format!("PASEO_VERSION_PATCH={patch}"),
-        format!("PASEO_VERSION_BUILD={build}"),
+        format!("PSESS_VERSION={version}"),
+        format!("PSESS_VERSION_MAJOR={major}"),
+        format!("PSESS_VERSION_MINOR={minor}"),
+        format!("PSESS_VERSION_PATCH={patch}"),
+        format!("PSESS_VERSION_BUILD={build}"),
     ];
     let includes = [desktop, windows];
     embed_resource::compile(
@@ -53,5 +53,5 @@ fn main() {
         embed_resource::ParamsMacrosAndIncludeDirs(&macros, &includes),
     )
     .manifest_required()
-    .expect("compile packaging/windows/paseo-sessions.rc");
+    .expect("compile packaging/windows/psess-sessions.rc");
 }

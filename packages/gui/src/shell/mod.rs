@@ -1,4 +1,4 @@
-//! Port of `lib/ui/shell.dart` (`PaseoShell`): one shell per window owns that window's layout
+//! Port of `lib/ui/shell.dart` (`PsessShell`): one shell per window owns that window's layout
 //! (tabs, panes, Explorer, sidebar), mounts feature roots per tab, routes commands and
 //! shortcuts, and draws the chrome (header, tab strips, sidebar, overlays).
 
@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use makepad_widgets::event::TouchState;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreEvent, RequestId};
+use psess_gui_core::{CoreError, CoreEvent, RequestId};
 use serde_json::Value;
 
 use crate::common::layer::Layer;
@@ -54,15 +54,15 @@ live_design! {
     use crate::theme::*;
     use crate::common::overlay::DrawLayerScrim;
     use crate::common::overlay::DrawLayerTexture;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
     use crate::common::widgets::*;
     use crate::shell::panels::*;
-    use paseo_gui_platform::qr::QrScanView;
+    use psess_gui_platform::qr::QrScanView;
 
-    pub PaseoShell = {{PaseoShell}} {
+    pub PsessShell = {{PsessShell}} {
         width: Fill, height: Fill,
-        painter: <PaseoPainter> {}
-        overlay_painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
+        overlay_painter: <PsessPainter> {}
         overlay_composite: <DrawLayerTexture> {}
         motion_scrim: <DrawLayerScrim> {}
         draw_icon: { fn get_color(self) -> vec4 { return self.color; } }
@@ -73,14 +73,14 @@ live_design! {
         qr_scan: <QrScanView> {}
     }
 
-    pub PaseoWindow = <Window> {
-        pass: { clear_color: (PASEO_DARK_SURFACE1) }
+    pub PsessWindow = <Window> {
+        pass: { clear_color: (PSESS_DARK_SURFACE1) }
         window: { title: "Passession", inner_size: vec2(1280, 820) }
         caption_bar = { caption_label = { label = { text: "Passession" } } }
         window_menu = {
             main = Main { items: [app, file] }
-            app = Sub { name: "Passession", items: [paseo_quit] }
-            paseo_quit = Item { name: "Quit Passession", shift: false, key: KeyQ, enabled: true }
+            app = Sub { name: "Passession", items: [psess_quit] }
+            psess_quit = Item { name: "Quit Passession", shift: false, key: KeyQ, enabled: true }
             file = Sub { name: "File", items: [new_window] }
             new_window = Item { name: "New Window", shift: true, key: KeyN, enabled: true }
         }
@@ -88,7 +88,7 @@ live_design! {
         // Window's default KeyboardView would pan the already-adjusted UI again.
         body = <View> {
             width: Fill, height: Fill,
-            shell = <PaseoShell> {}
+            shell = <PsessShell> {}
         }
     }
 }
@@ -99,7 +99,7 @@ live_design! {
 /// A new desktop window (`DesktopHost.openNew`), optionally opening a route in it.
 #[derive(Clone, Debug, Default)]
 pub struct WindowRequest {
-    pub route: Option<paseo_gui_platform::PlatformRoute>,
+    pub route: Option<psess_gui_platform::PlatformRoute>,
 }
 
 /// Lifetime of one desktop window (Flutter `_logicalOpen` + visibility).
@@ -328,14 +328,14 @@ pub struct Data {
     pub geometry_applied: bool,
     pub closing: Option<commands::Closing>,
     pub quit_token: Option<u64>,
-    pub file_links: HashMap<paseo_gui_platform::PlatformRequestId, commands::PendingFileLink>,
-    pub file_reveals: HashSet<paseo_gui_platform::PlatformRequestId>,
+    pub file_links: HashMap<psess_gui_platform::PlatformRequestId, commands::PendingFileLink>,
+    pub file_reveals: HashSet<psess_gui_platform::PlatformRequestId>,
     /// Host removals waiting for their push revocation (request, host, 2.5 s bound).
-    pub revoking: Vec<(paseo_gui_platform::PlatformRequestId, String, Timer)>,
+    pub revoking: Vec<(psess_gui_platform::PlatformRequestId, String, Timer)>,
     /// A route this window opens once its host is known (New Window with a route).
-    pub pending_route: Option<paseo_gui_platform::PlatformRoute>,
+    pub pending_route: Option<psess_gui_platform::PlatformRoute>,
     #[cfg(not(target_arch = "wasm32"))]
-    pending_image_share: Option<std::sync::Arc<paseo_gui_platform::SharedImages>>,
+    pending_image_share: Option<std::sync::Arc<psess_gui_platform::SharedImages>>,
     /// A close of this window was requested programmatically; runs the same guarded flow as
     /// the OS close button on the next event.
     pub close_requested: bool,
@@ -348,7 +348,7 @@ pub struct Data {
     pub label_catalog: Vec<(String, String, String)>,
     /// The open display menu, rebuilt when preferences change.
     pub display_menu: Option<u64>,
-    /// Child agent tabs this window marked open (`paseo.open-agent-tab.<clientId>`).
+    /// Child agent tabs this window marked open (`psess.open-agent-tab.<clientId>`).
     pub marked_child_tabs: HashSet<String>,
     /// Close allowed for the OS window after guards ran (next close request passes).
     pub close_approved: bool,
@@ -416,7 +416,7 @@ impl ShellLayers {
 }
 
 #[derive(Live, LiveHook, Widget)]
-pub struct PaseoShell {
+pub struct PsessShell {
     #[live]
     painter: Painter,
     #[redraw]
@@ -448,7 +448,7 @@ pub struct PaseoShell {
     data: Data,
 }
 
-impl PaseoShell {
+impl PsessShell {
     fn ui<'a>(scope: &'a mut Scope) -> Option<&'a mut UiContext> {
         scope.data.get_mut::<UiContext>()
     }
@@ -757,7 +757,7 @@ impl PaseoShell {
         self.queue_command(owner.to_string(), OVERLAY_ACTION.to_string(), args);
     }
 
-    /// Commands go to one tab root on the next signal (Flutter `PaseoCommands.invoke`).
+    /// Commands go to one tab root on the next signal (Flutter `PsessCommands.invoke`).
     pub(crate) fn queue_command(&mut self, tab_key: String, action: String, args: Value) {
         self.data.commands.push(UiCommand {
             tab_key,
@@ -1023,7 +1023,7 @@ impl PaseoShell {
     }
 }
 
-impl Widget for PaseoShell {
+impl Widget for PsessShell {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         // A dismissing key still belongs to the modal that was open when it arrived.
         let shell_modal = self.data.overlays.is_modal();
@@ -1032,7 +1032,7 @@ impl Widget for PaseoShell {
         // Native web views paint above the app: they step aside for menus, dialogs and sheets,
         // the shell's own and those holding the window's modal slot.
         if let Some(window) = self.data.os_window {
-            paseo_gui_platform::webview::set_covered(
+            psess_gui_platform::webview::set_covered(
                 window,
                 !self.data.overlays.stack.is_empty()
                     || command_center
@@ -1279,7 +1279,7 @@ impl Widget for PaseoShell {
     }
 }
 
-impl PaseoShellRef {
+impl PsessShellRef {
     /// App: names the window (layout file and geometry key).
     pub fn set_window(&self, cx: &mut Cx, id: &str) {
         if let Some(mut shell) = self.borrow_mut() {
@@ -1290,7 +1290,7 @@ impl PaseoShellRef {
     }
 
     /// App: a routed new window opens this route once its host is known.
-    pub fn route(&self, cx: &mut Cx, route: Option<paseo_gui_platform::PlatformRoute>) {
+    pub fn route(&self, cx: &mut Cx, route: Option<psess_gui_platform::PlatformRoute>) {
         if let Some(mut shell) = self.borrow_mut() {
             shell.data.pending_route = route;
             shell.invalidate_layout(cx);
@@ -1418,9 +1418,9 @@ mod dispatch_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn back_closes_command_center_above_compact_sidebar() {
-        let dir = std::env::temp_dir().join(format!("paseo-search-{}", uuid::Uuid::new_v4()));
-        let core = paseo_gui_core::GuiCore::start(
-            paseo_gui_core::CoreConfig {
+        let dir = std::env::temp_dir().join(format!("psess-search-{}", uuid::Uuid::new_v4()));
+        let core = psess_gui_core::GuiCore::start(
+            psess_gui_core::CoreConfig {
                 state_dir: dir.join("state"),
                 daemon_home: Some(dir.join("daemon")),
                 default_endpoint: None,
@@ -1431,12 +1431,12 @@ mod dispatch_tests {
         .unwrap();
         let mut ui = UiContext::new(core.handle());
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        PaseoShell::register_main_module(&mut cx);
+        PsessShell::register_main_module(&mut cx);
         crate::app::live_design(&mut cx);
         cx.live_expand();
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
-        let mut shell = PaseoShell::new_local(&mut cx);
+        let mut shell = PsessShell::new_local(&mut cx);
         shell.data.compact = true;
         shell.data.layout.show_sidebar(true, true);
         let palette = panels::command_center(&mut cx, &shell.templates);
@@ -1463,12 +1463,12 @@ mod dispatch_tests {
         use crate::features::timeline::ChatPanelWidgetRefExt;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        PaseoShell::register_main_module(&mut cx);
+        PsessShell::register_main_module(&mut cx);
         crate::app::live_design(&mut cx);
         cx.live_expand();
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
-        let mut shell = PaseoShell::new_local(&mut cx);
+        let mut shell = PsessShell::new_local(&mut cx);
         shell.data.compact = true;
         let target = PanelTarget::agent("srv", "ws", "/w", "streaming", "");
         let panel = panels::mount(&mut cx, &shell.templates, &target).unwrap();

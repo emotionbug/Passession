@@ -870,7 +870,7 @@ pub fn config_reload_body(ui: &mut Ui, p: &ConfigReloadSheet) {
     }
 }
 
-/// Flutter `providerForm`: label, command lines, env, Paseo tools.
+/// Flutter `providerForm`: label, command lines, env, PSESS tools.
 pub fn edit_provider_config(s: &mut Settings, _env: &mut Env, host: &str, entry: &Value) {
     let id = str_of(entry, "provider").to_string();
     let existing = data(s, host)
@@ -1688,7 +1688,7 @@ pub struct SkillsState {
     pub requested: bool,
 }
 
-const SKILLS_DOCS: &str = "https://paseo.sh/docs/skills";
+const SKILLS_DOCS: &str = "https://github.com/emotionbug/Passession/blob/main/public-docs/skills.md";
 
 fn sk(key: &str) -> String {
     t(&format!("settings.host.skills.{key}"))

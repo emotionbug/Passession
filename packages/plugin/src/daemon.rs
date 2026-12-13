@@ -2,8 +2,8 @@
 //! close invalidates the cached client; the next call opens a fresh logical session.
 use crate::{Result, anyhow, runtime::Output};
 use base64::{Engine, engine::general_purpose::STANDARD};
-pub use paseo_client;
-use paseo_client::{DaemonClient, transport::HostFrame};
+pub use psess_client;
+use psess_client::{DaemonClient, transport::HostFrame};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
@@ -54,9 +54,9 @@ impl Daemon {
             loop {
                 let frame = tokio::select! {_=done.cancelled()=>break,frame=outgoing_rx.recv()=>match frame {Some(frame)=>frame,None=>break}};
                 let result=match frame {
-                    HostFrame::Text(text)=>output.send(json!({"type":"paseo_frame","data":text,"isBinary":false})).await,
-                    HostFrame::Binary(bytes)=>output.send(json!({"type":"paseo_frame","data":{"$bytes":STANDARD.encode(bytes)},"isBinary":true})).await,
-                    HostFrame::Close{..}=>output.send(json!({"type":"paseo_close"})).await,
+                    HostFrame::Text(text)=>output.send(json!({"type":"psess_frame","data":text,"isBinary":false})).await,
+                    HostFrame::Binary(bytes)=>output.send(json!({"type":"psess_frame","data":{"$bytes":STANDARD.encode(bytes)},"isBinary":true})).await,
+                    HostFrame::Close{..}=>output.send(json!({"type":"psess_close"})).await,
                     HostFrame::Flush(reply)=> {let result=output.flush().await; let failed=result.is_err(); let _=reply.send(result); if failed {break;} continue;},
                 };
                 if result.is_err() {
@@ -85,7 +85,7 @@ impl Daemon {
         let Some(session) = guard.as_ref() else {
             return Ok(());
         };
-        if message["type"] == "paseo_close" {
+        if message["type"] == "psess_close" {
             session.cancel.cancel();
             return Ok(());
         }
@@ -117,6 +117,6 @@ impl Daemon {
         self.0.stop.cancel();
         self.0.client.lock().await.take();
         self.0.session.lock().unwrap().take();
-        self.0.output.send(json!({"type":"paseo_close"})).await
+        self.0.output.send(json!({"type":"psess_close"})).await
     }
 }

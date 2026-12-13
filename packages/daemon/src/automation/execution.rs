@@ -120,7 +120,7 @@ impl AutomationService {
                     format!("Schedule fired (id={}, run={run_id}).", schedule.id)
                 };
                 let prompt = format!(
-                    "<paseo-system>\n{heading}\n{}\n</paseo-system>",
+                    "<psess-system>\n{heading}\n{}\n</psess-system>",
                     schedule.prompt
                 );
                 let result = app.agents.schedule_run(agent_id, json!(prompt)).await?;

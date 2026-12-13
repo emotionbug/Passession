@@ -1,10 +1,10 @@
 [package]
-name = "paseo-highlight"
+name = "psess-highlight"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native multi-language syntax highlighting and Paseo syntax themes"
+description = "Native multi-language syntax highlighting and PSESS syntax themes"
 
 [dependencies]
 arborium = { version = "=2.18.2", default-features = false, features = [

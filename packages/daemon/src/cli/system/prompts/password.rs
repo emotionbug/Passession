@@ -178,7 +178,7 @@ pub(crate) async fn read(cancel: &CancellationToken) -> Result<Zeroizing<String>
     let mut reader = PasswordReader::new(mode.file.try_clone()?);
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("paseo-password-prompt".into())
+        .name("psess-password-prompt".into())
         .spawn(move || {
             let result = (|| -> Result<Zeroizing<String>> {
                 let first = reader.read("New daemon password: ")?;

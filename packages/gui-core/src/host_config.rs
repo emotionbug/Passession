@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_client::crypto::SecurityMode;
-use paseo_client::transport::target::{Endpoint, Target};
+use psess_client::crypto::SecurityMode;
+use psess_client::transport::target::{Endpoint, Target};
 use serde_json::{Value, json};
 
 use crate::CoreError;
@@ -188,7 +188,7 @@ fn websocket_endpoint(page: &str) -> Result<String, CoreError> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn browser_endpoint() -> Result<&'static str, CoreError> {
     static ENDPOINT: std::sync::LazyLock<Result<String, CoreError>> =
-        std::sync::LazyLock::new(|| websocket_endpoint(&paseo_browser::page_url()));
+        std::sync::LazyLock::new(|| websocket_endpoint(&psess_browser::page_url()));
     ENDPOINT.as_deref().map_err(Clone::clone)
 }
 
@@ -284,8 +284,8 @@ pub(crate) fn valid_credential(token: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Flutter `PaseoClient._authentication`: a credential file is used only while the daemon that
-/// owns it (its sibling `paseo.pid`) listens on the selected socket.
+/// Flutter `PsessClient._authentication`: a credential file is used only while the daemon that
+/// owns it (its sibling `psess.pid`) listens on the selected socket.
 pub(crate) async fn authentication(config: &Value, resolved: &ResolvedHost) -> Option<Value> {
     // Desktop discovery credentials never leave this device through an embedded node.
     if uses_tailnet(config) {
@@ -321,7 +321,7 @@ pub(crate) async fn authentication(_config: &Value, resolved: &ResolvedHost) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn credential_for(path: &Path, config: &Value) -> Option<String> {
-    let lock_path: PathBuf = path.parent()?.join("paseo.pid");
+    let lock_path: PathBuf = path.parent()?.join("psess.pid");
     let lock: Value = serde_json::from_slice(&tokio::fs::read(lock_path).await.ok()?).ok()?;
     let listening = socket_identity(lock["listen"].as_str()?)?;
     let selected = socket_identity(text(config, "endpoint")?)?;
@@ -422,8 +422,8 @@ mod tests {
         );
         assert_eq!(socket_identity("ssh://box?daemonPort=6767"), None);
         assert_eq!(
-            socket_identity("unix:///tmp/paseo.sock").as_deref(),
-            Some("unix:/tmp/paseo.sock")
+            socket_identity("unix:///tmp/psess.sock").as_deref(),
+            Some("unix:/tmp/psess.sock")
         );
     }
 

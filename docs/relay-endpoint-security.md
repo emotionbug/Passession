@@ -1,6 +1,6 @@
 # Relay endpoint security
 
-The relay carries daemon sessions between a client and a daemon that cannot reach each other directly. The relay is untrusted, so the two endpoints secure the session themselves. This doc owns the protected construction, its mapping onto Paseo's handshake and record flow, the negotiation rules, and the enforcement flag. The threat model lives in [SECURITY.md](../SECURITY.md); shared Rust cryptography lives in `packages/protocol/src/crypto`.
+The relay carries daemon sessions between a client and a daemon that cannot reach each other directly. The relay is untrusted, so the two endpoints secure the session themselves. This doc owns the protected construction, its mapping onto PSESS's handshake and record flow, the negotiation rules, and the enforcement flag. The threat model lives in [SECURITY.md](../SECURITY.md); shared Rust cryptography lives in `packages/protocol/src/crypto`.
 
 Fixes [#359](https://github.com/getpaseo/paseo/issues/359): the legacy construction has no replay protection. A recorded legacy hello plus records replays onto a fresh daemon channel, and duplicated records are delivered twice.
 
@@ -17,7 +17,7 @@ The shared Rust entry points are `SecureChannel::initiator` and `SecureChannel::
 
 ## Noise mapping
 
-- **Pattern:** NK. The daemon's static key is the existing `$PASEO_HOME/daemon-keypair.json` X25519 key that pairing already distributes. There is no second daemon identity.
+- **Pattern:** NK. The daemon's static key is the existing `$PSESS_HOME/daemon-keypair.json` X25519 key that pairing already distributes. There is no second daemon identity.
 - **Prologue:** the ASCII bytes `paseo-relay-e2ee/1`.
 - **Primitives:** Rust `curve25519-dalek` Montgomery operations, `chacha20poly1305`, `sha2` and `hmac`. The Noise state machine lives in `packages/protocol/src/crypto/noise.rs`; native protocol vectors and regression cases live in `crypto/tests.rs`.
 - **Message 1** (`-> e, es`) travels inside the legacy hello: `{ type: "e2ee_hello", key, capabilities, protected: { v: 1, message: <base64> } }`. `key` is a separate legacy ephemeral so an old daemon still completes a legacy handshake. The Noise payload is the offered parameters.

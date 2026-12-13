@@ -1,9 +1,10 @@
 //! Ports of `stream/tool_call_display.dart` (protocol tool-call-display.ts,
-//! paseo-tool-presentation/*, tool-call icon/file-path utils,
+//! psess-tool-presentation/*, tool-call icon/file-path utils,
 //! tool-calls/presentation.ts) and the data side of `tool_call_details.dart`.
 
 use super::i18n::{t, ta};
 use super::json::*;
+use psess_protocol::helpers::psess_tool_leaf_name;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -35,53 +36,14 @@ pub fn to_summary_text(value: &str) -> Option<String> {
 // ---- path-utils.ts ----
 
 pub fn strip_cwd_prefix(file_path: &str, cwd: Option<&str>) -> String {
-    paseo_protocol::helpers::strip_cwd_prefix(file_path, cwd)
+    psess_protocol::helpers::strip_cwd_prefix(file_path, cwd)
 }
 
-// ---- tool-name-normalization.ts ----
-
-fn normalize_tool_name(name: &str) -> String {
-    name.trim().to_lowercase()
+pub fn is_psess_tool_name(name: &str) -> bool {
+    psess_tool_leaf_name(name).is_some()
 }
 
-fn is_speak_tool_name(name: &str) -> bool {
-    let normalized = normalize_tool_name(name);
-    let tokens: Vec<&str> = normalized
-        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
-        .filter(|t| !t.is_empty())
-        .collect();
-    tokens.last() == Some(&"speak")
-}
-
-pub fn is_paseo_tool_name(name: &str) -> bool {
-    paseo_tool_leaf_name(name).is_some()
-}
-
-pub fn paseo_tool_leaf_name(name: &str) -> Option<String> {
-    let normalized = normalize_tool_name(name);
-    if is_speak_tool_name(&normalized) {
-        return None;
-    }
-    if normalized.contains("__") {
-        let segments: Vec<&str> = normalized.split("__").filter(|s| !s.is_empty()).collect();
-        if segments.len() >= 3
-            && segments[0] == "mcp"
-            && (segments[1] == "paseo" || segments[1].starts_with("paseo_"))
-        {
-            return Some(segments[2..].join("__"));
-        }
-        return None;
-    }
-    if normalized.contains('.') {
-        let parts: Vec<&str> = normalized.split('.').collect();
-        if parts[0] == "paseo" || parts[0].starts_with("paseo_") {
-            return Some(parts[1..].join("."));
-        }
-    }
-    None
-}
-
-// ---- paseo-tool-presentation/catalog.ts ----
+// ---- psess-tool-presentation/catalog.ts ----
 
 #[derive(Clone, Copy)]
 enum Context {
@@ -93,7 +55,7 @@ enum Context {
     Viewport,
 }
 
-struct PaseoEntry {
+struct PsessEntry {
     context: Context,
     prompt_field: Option<&'static str>,
     input_order: &'static [&'static str],
@@ -165,14 +127,14 @@ const BROWSER_FIELDS: &[&str] = &[
 ];
 const AUTOMATION_OUTPUT: &[&str] = &["id", "status", "nextRunAt", "expiresAt"];
 
-/// A catalogued Paseo tool; its title is `agentStream.paseoTools.<leaf>`.
+/// A catalogued PSESS tool; its title is `agentStream.paseoTools.<leaf>`.
 const fn entry(
     context: Context,
     prompt_field: Option<&'static str>,
     input_order: &'static [&'static str],
     output_fields: Option<&'static [&'static str]>,
-) -> PaseoEntry {
-    PaseoEntry {
+) -> PsessEntry {
+    PsessEntry {
         context,
         prompt_field,
         input_order,
@@ -180,11 +142,11 @@ const fn entry(
     }
 }
 
-const fn browser(context: Context) -> PaseoEntry {
+const fn browser(context: Context) -> PsessEntry {
     entry(context, None, BROWSER_FIELDS, None)
 }
 
-fn paseo_catalog(leaf: &str) -> Option<PaseoEntry> {
+fn psess_catalog(leaf: &str) -> Option<PsessEntry> {
     use Context::*;
     Some(match leaf {
         "create_agent" | "create_remote_agent" => entry(
@@ -215,7 +177,12 @@ fn paseo_catalog(leaf: &str) -> Option<PaseoEntry> {
             None,
             Option::None,
             &[
-                "serverId", "cwd", "statuses", "sinceHours", "limit", "includeArchived",
+                "serverId",
+                "cwd",
+                "statuses",
+                "sinceHours",
+                "limit",
+                "includeArchived",
             ],
             Option::None,
         ),
@@ -487,19 +454,19 @@ fn humanize_leaf_name(leaf: &str) -> String {
     capitalize(split_separators(leaf).trim().to_lowercase().as_str())
 }
 
-/// The agent a Paseo call acts on, so callers can resolve its title.
-pub fn paseo_tool_target_agent_id(tool_name: &str, detail: &Value) -> Option<String> {
-    paseo_tool_leaf_name(tool_name)?;
+/// The agent a PSESS call acts on, so callers can resolve its title.
+pub fn psess_tool_target_agent_id(tool_name: &str, detail: &Value) -> Option<String> {
+    psess_tool_leaf_name(tool_name)?;
     read_string(get(read_tool_input(detail), "agentId"))
 }
 
-fn paseo_tool_display(
+fn psess_tool_display(
     tool_name: &str,
     detail: &Value,
     target_agent_title: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    let leaf = paseo_tool_leaf_name(tool_name)?;
-    let Some(entry) = paseo_catalog(&leaf) else {
+    let leaf = psess_tool_leaf_name(tool_name)?;
+    let Some(entry) = psess_catalog(&leaf) else {
         return Some((humanize_leaf_name(&leaf), None));
     };
     let input = read_tool_input(detail);
@@ -508,7 +475,7 @@ fn paseo_tool_display(
     Some((t(&format!("agentStream.paseoTools.{leaf}")), summary))
 }
 
-// ---- paseo-tool-presentation/agent-message.ts ----
+// ---- psess-tool-presentation/agent-message.ts ----
 
 pub fn build_agent_message_display(message: &Value) -> (String, Option<String>, Value) {
     let sender = get(message, "sender");
@@ -532,10 +499,10 @@ pub fn build_agent_message_display(message: &Value) -> (String, Option<String>, 
     )
 }
 
-// ---- paseo-tool-presentation/detail-sections.ts ----
+// ---- psess-tool-presentation/detail-sections.ts ----
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PaseoDetailSection {
+pub struct PsessDetailSection {
     pub title: String,
     pub text: Option<String>,
     pub fields: Vec<(String, String)>,
@@ -716,20 +683,20 @@ fn unwrap_mcp_result(output: &Value) -> Value {
     output.clone()
 }
 
-/// Prompt/Details/Result sections for Paseo MCP tools; None for other tools.
-pub fn build_paseo_tool_detail_sections(
+/// Prompt/Details/Result sections for PSESS MCP tools; None for other tools.
+pub fn build_psess_tool_detail_sections(
     tool_name: &str,
     input: &Value,
     output: &Value,
-) -> Option<Vec<PaseoDetailSection>> {
-    let leaf = paseo_tool_leaf_name(tool_name)?;
-    let spec = paseo_catalog(&leaf);
+) -> Option<Vec<PsessDetailSection>> {
+    let leaf = psess_tool_leaf_name(tool_name)?;
+    let spec = psess_catalog(&leaf);
     let mut sections = Vec::new();
     let prompt_field = spec.as_ref().and_then(|s| s.prompt_field);
     if let (Some(field), true) = (prompt_field, input.is_object())
         && let Some(prompt) = non_empty_str(get(input, field))
     {
-        sections.push(PaseoDetailSection {
+        sections.push(PsessDetailSection {
             title: t("agentStream.toolSections.prompt"),
             text: Some(prompt.to_owned()),
             fields: Vec::new(),
@@ -742,7 +709,7 @@ pub fn build_paseo_tool_detail_sections(
         None,
     );
     if !input_fields.is_empty() {
-        sections.push(PaseoDetailSection {
+        sections.push(PsessDetailSection {
             title: t("agentStream.toolSections.details"),
             text: None,
             fields: input_fields,
@@ -756,7 +723,7 @@ pub fn build_paseo_tool_detail_sections(
         outputs,
     );
     if !output_fields.is_empty() {
-        sections.push(PaseoDetailSection {
+        sections.push(PsessDetailSection {
             title: t("agentStream.toolSections.result"),
             text: None,
             fields: output_fields,
@@ -779,7 +746,9 @@ pub fn humanize_tool_name(name: &str) -> String {
 }
 
 fn additional_edit_paths(metadata: &Value) -> impl Iterator<Item = &str> {
-    list(get(metadata, "additionalEditPaths")).iter().filter_map(non_empty_str)
+    list(get(metadata, "additionalEditPaths"))
+        .iter()
+        .filter_map(non_empty_str)
 }
 
 fn canonical_display(
@@ -834,7 +803,7 @@ pub enum ToolGlyph {
     Sparkles,
     Brain,
     MicVocal,
-    Paseo,
+    Psess,
     Wrench,
     Plus,
     CircleDot,
@@ -854,7 +823,7 @@ fn icon_by_name(name: &str) -> ToolGlyph {
         "sparkles" => ToolGlyph::Sparkles,
         "brain" => ToolGlyph::Brain,
         "mic_vocal" => ToolGlyph::MicVocal,
-        "paseo" => ToolGlyph::Paseo,
+        "psess" => ToolGlyph::Psess,
         _ => ToolGlyph::Wrench,
     }
 }
@@ -865,7 +834,7 @@ pub fn resolve_tool_call_icon(
     agent_message: bool,
 ) -> ToolGlyph {
     if agent_message {
-        return ToolGlyph::Paseo;
+        return ToolGlyph::Psess;
     }
     let lower = tool_name.trim().to_lowercase();
     if let Some(detail) = detail
@@ -880,8 +849,8 @@ pub fn resolve_tool_call_icon(
     if lower == "speak" {
         return ToolGlyph::MicVocal;
     }
-    if is_paseo_tool_name(&lower) {
-        return ToolGlyph::Paseo;
+    if is_psess_tool_name(&lower) {
+        return ToolGlyph::Psess;
     }
     if lower == "task" {
         return ToolGlyph::Bot;
@@ -1113,14 +1082,14 @@ pub fn build_tool_call_presentation<'a>(
     };
     let agent_message = get(item, "agentMessage");
     let error_text = tool_call_error_text(&status, error);
-    let (paseo, detail) = if agent_message.is_object() {
+    let (psess, detail) = if agent_message.is_object() {
         let (display, summary, detail) = build_agent_message_display(agent_message);
         (Some((display, summary)), Cow::Owned(detail))
     } else {
-        let display = paseo_tool_display(&name, &raw_detail, target_agent_title);
+        let display = psess_tool_display(&name, &raw_detail, target_agent_title);
         (display, raw_detail)
     };
-    let (display_name, mut summary) = match paseo {
+    let (display_name, mut summary) = match psess {
         Some(p) => p,
         None => {
             let (canonical_name, canonical_summary) = canonical_display(&detail, metadata, cwd);
@@ -1220,7 +1189,7 @@ pub struct OverviewSummary {
     pub read_file_count: usize,
     pub search_count: usize,
     pub other_tool_count: usize,
-    pub paseo_call_count: usize,
+    pub psess_call_count: usize,
 }
 
 fn is_search_tool_name(normalized: &str) -> bool {
@@ -1247,8 +1216,8 @@ pub fn build_overview_summary(calls: &[std::rc::Rc<Value>]) -> (OverviewSummary,
         let status = str_of(get(item, "status"));
         loading = loading || status == "running" || status == "executing";
         let kind = str_of(get(detail, "type"));
-        if is_paseo_tool_name(name) || normalized.starts_with("paseo_") {
-            summary.paseo_call_count += 1;
+        if is_psess_tool_name(name) || normalized.starts_with("psess_") {
+            summary.psess_call_count += 1;
         } else if kind == "edit" || kind == "write" {
             edited.insert(str_of(get(detail, "filePath")));
             if kind == "edit" {
@@ -1390,7 +1359,7 @@ pub enum DetailBlock {
     PlainText(String),
     GroupHeader(String),
     JsonBox(String),
-    Paseo(PaseoDetailSection),
+    Psess(PsessDetailSection),
     Error(String),
 }
 
@@ -1563,9 +1532,9 @@ pub fn detail_blocks(
             let input = d("input");
             let output = d("output");
             if let Some(sections) =
-                tool_name.and_then(|name| build_paseo_tool_detail_sections(name, input, output))
+                tool_name.and_then(|name| build_psess_tool_detail_sections(name, input, output))
             {
-                blocks.extend(sections.into_iter().map(DetailBlock::Paseo));
+                blocks.extend(sections.into_iter().map(DetailBlock::Psess));
             } else if input.is_string() && output.is_null() {
                 blocks.push(DetailBlock::PlainText(str_of(input).to_owned()));
             } else {
@@ -1640,7 +1609,7 @@ pub fn detail_copy_text(blocks: &[DetailBlock]) -> Option<String> {
             | DetailBlock::GroupHeader(text)
             | DetailBlock::JsonBox(text)
             | DetailBlock::Error(text) => text.clone(),
-            DetailBlock::Paseo(section) => {
+            DetailBlock::Psess(section) => {
                 let mut lines = vec![section.title.clone()];
                 lines.extend(section.text.clone());
                 lines.extend(
@@ -1823,9 +1792,7 @@ mod read_image_tests {
 
     #[test]
     fn completed_reads_of_image_files_show_the_image() {
-        let item = |kind: &str, file: &str, status: &str, metadata: Value| {
-            json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata})
-        };
+        let item = |kind: &str, file: &str, status: &str, metadata: Value| json!({"name":kind,"status":status,"detail":{"type":kind,"filePath":file},"metadata":metadata});
         let path = |file: &str, status: &str| {
             build_tool_call_presentation(&item("read", file, status, Value::Null), None, None)
                 .read_image_path()
@@ -1873,7 +1840,7 @@ mod catalog_tests {
     }
 
     #[test]
-    fn every_labelled_field_and_paseo_tool_has_both_translations() {
+    fn every_labelled_field_and_psess_tool_has_both_translations() {
         for catalog in catalogs() {
             let stream = &catalog["agentStream"];
             for field in LABELLED_FIELDS {
@@ -1885,7 +1852,7 @@ mod catalog_tests {
             let tools = stream["paseoTools"].as_object().unwrap();
             for leaf in tools.keys() {
                 assert!(
-                    paseo_catalog(leaf).is_some(),
+                    psess_catalog(leaf).is_some(),
                     "agentStream.paseoTools.{leaf} has no catalog entry"
                 );
             }
@@ -1928,26 +1895,32 @@ mod catalog_tests {
             "kill_terminal",
         ] {
             let (title, summary) =
-                paseo_tool_display(&format!("mcp__paseo__{leaf}"), &detail, None).unwrap();
+                psess_tool_display(&format!("mcp__psess__{leaf}"), &detail, None).unwrap();
             assert_eq!(title, t(&format!("agentStream.paseoTools.{leaf}")));
             assert_eq!(summary.as_deref(), Some("srv_build"), "{leaf}");
         }
 
-        let sections = build_paseo_tool_detail_sections(
-            "mcp__paseo__run_remote_command",
+        let sections = build_psess_tool_detail_sections(
+            "mcp__psess__run_remote_command",
             &input,
             &json!({"structuredContent": {"exitCode": 0, "stdout": "done\n"}}),
         )
         .unwrap();
         assert_eq!(sections[0].fields[0].1, "srv_build");
         assert!(sections[0].fields.iter().any(|(_, value)| value == command));
-        assert!(sections[1].fields.iter().any(|(_, value)| value == "done\n"));
+        assert!(
+            sections[1]
+                .fields
+                .iter()
+                .any(|(_, value)| value == "done\n")
+        );
     }
 
     #[test]
     fn local_terminal_rows_keep_their_local_context() {
         let detail = json!({"type": "unknown", "input": {"terminalId": "terminal-1"}});
-        let (_, summary) = paseo_tool_display("mcp__paseo__capture_terminal", &detail, None).unwrap();
+        let (_, summary) =
+            psess_tool_display("mcp__psess__capture_terminal", &detail, None).unwrap();
         assert_eq!(summary.as_deref(), Some("terminal-1"));
     }
 }

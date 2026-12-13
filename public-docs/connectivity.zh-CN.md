@@ -1,6 +1,6 @@
 ---
 title: 连接
-description: 通过 SSH、中继或 Tailscale 把 Paseo 客户端连接到你的 daemon。
+description: 通过 SSH、中继或 Tailscale 把 PSESS 客户端连接到你的 daemon。
 nav: 连接
 ---
 
@@ -8,68 +8,68 @@ nav: 连接
 
 原生客户端连接桌面电脑或服务器上的 Rust daemon。Linux、macOS、Windows 客户端可使用本地 daemon 或远程主机；Android、iOS 仅作为远程客户端。桌面端和 Rust CLI 可通过 SSH 隧道连接；移动端可使用加密中继或 Tailscale 直连。daemon 不提供 Web 产品客户端。
 
-在 daemon 主机使用 `paseo onboard` 显式设置，然后运行 `paseo daemon start` 和 `paseo daemon status`。直接运行 `paseo` 打开聊天。普通运行端口为 `6767`；仓库开发默认使用 `.dev/paseo-home` 和 `6768`。此次原生迁移尚未发布，本地构建说明见[更新](/docs/updates)。
+在 daemon 主机使用 `psess onboard` 显式设置，然后运行 `psess daemon start` 和 `psess daemon status`。直接运行 `psess` 打开聊天。普通运行端口为 `6767`；仓库开发默认使用 `.dev/psess-home` 和 `6768`。此次原生迁移尚未发布，本地构建说明见[更新](/docs/updates)。
 
 应用保存的连接用于让客户端访问 daemon，不会为[跨 daemon 委派](/docs/cli#connected-hosts)注册对等连接。通过 GitHub、Slack 和 Discord 事件启动 Agent 的 [Hub](/docs/hub) 是另一项独立的服务。
 
 - [SSH](#ssh)
-- [Paseo 中继](#paseo-relay)
+- [PSESS 中继](#psess-relay)
 - [Tailscale](#tailscale)
 
 ## SSH {#ssh}
 
-SSH 传输通过你本地的 OpenSSH 客户端连接到一个已有的 daemon。它不会在远程主机上安装、启动或配置 Paseo。
+SSH 传输通过你本地的 OpenSSH 客户端连接到一个已有的 daemon。它不会在远程主机上安装、启动或配置 PSESS。
 
 连接之前：
 
-1. 在远程主机上启动 Paseo daemon。
-2. 确认 `ssh user@host` 可以通过密钥或 SSH agent 登录。Paseo 使用非交互式 SSH，并遵循你的 OpenSSH 配置。
+1. 在远程主机上启动 PSESS daemon。
+2. 确认 `ssh user@host` 可以通过密钥或 SSH agent 登录。PSESS 使用非交互式 SSH，并遵循你的 OpenSSH 配置。
 
 CLI 接受 SSH URI 作为主机：
 
 ```bash
-paseo --host ssh://user@host ls -a
+psess --host ssh://user@host ls -a
 ```
 
 daemon 应位于远程主机的 `127.0.0.1:6767`。SSH URL 中的端口是 SSH 服务器的端口：
 
 ```bash
-paseo --host ssh://user@host:2222 ls -a
+psess --host ssh://user@host:2222 ls -a
 ```
 
 用 `daemonPort` 设置不同的远程 daemon 端口：
 
 ```bash
-paseo --host 'ssh://user@host?daemonPort=7777' ls -a
+psess --host 'ssh://user@host?daemonPort=7777' ls -a
 ```
 
-请把 `--host` 放在命令之前。`paseo daemon status` 查看的是默认的本地 home；要查询远程 daemon，请使用 `paseo --host ssh://user@host daemon status`。`paseo --host ssh://user@host run --cwd /path/on/remote ...` 需要一个在远程主机上存在的工作目录。
+请把 `--host` 放在命令之前。`psess daemon status` 查看的是默认的本地 home；要查询远程 daemon，请使用 `psess --host ssh://user@host daemon status`。`psess --host ssh://user@host run --cwd /path/on/remote ...` 需要一个在远程主机上存在的工作目录。
 
-在 Paseo 桌面端中，打开 **设置 → 添加主机 → 远程 SSH**，输入同样的 `ssh://` 目标地址；如果端口与默认值不同，请带上 `:port` 或 `?daemonPort=`。
+在 PSESS 桌面端中，打开 **设置 → 添加主机 → 远程 SSH**，输入同样的 `ssh://` 目标地址；如果端口与默认值不同，请带上 `:port` 或 `?daemonPort=`。
 
-如果远程 daemon 设置了密码，请在 **守护进程密码** 中输入；它会随主机一起保存，并在每次连接时发送，与直连的密码一样。SSH 登录本身仍然基于密钥，Paseo 从不提示输入 SSH 密码。
+如果远程 daemon 设置了密码，请在 **守护进程密码** 中输入；它会随主机一起保存，并在每次连接时发送，与直连的密码一样。SSH 登录本身仍然基于密钥，PSESS 从不提示输入 SSH 密码。
 
-## Paseo 中继 {#paseo-relay}
+## PSESS 中继 {#psess-relay}
 
 中继无需 Tailscale、端口转发或网络配置即可工作。流量是端到端加密的。
 
 在你启用之前，中继是关闭的。
 
-### 在 Paseo 桌面端启用中继 {#enable-relay-from-paseo-desktop}
+### 在 PSESS 桌面端启用中继 {#enable-relay-from-psess-desktop}
 
 1. 打开 **设置 → 你的主机 → Daemon 服务器**，在 **配对与中继** 下选择 **显示二维码**。
 2. 选择 **启用中继**。
-3. 用手机上的 Paseo 扫描二维码，或者复制配对链接并粘贴到手机应用中。
+3. 用手机上的 PSESS 扫描二维码，或者复制配对链接并粘贴到手机应用中。
 
 ### 在 CLI 中启用中继 {#enable-relay-from-the-cli}
 
 运行：
 
 ```bash
-paseo daemon pair
+psess daemon pair
 ```
 
-在提示时确认。Paseo 会打印二维码和配对链接。用手机上的 Paseo 扫描二维码，或在手机应用中选择 **粘贴配对链接**。
+在提示时确认。PSESS 会打印二维码和配对链接。用手机上的 PSESS 扫描二维码，或在手机应用中选择 **粘贴配对链接**。
 
 ## Tailscale {#tailscale}
 
@@ -87,11 +87,11 @@ tailscale ip -4
 
 ### 2. 配置 daemon {#2-configure-the-daemon}
 
-打开 `~/.paseo/config.json`，把 `daemon.listen` 设置为 Tailscale IP：
+打开 `~/.psess/config.json`，把 `daemon.listen` 设置为 Tailscale IP：
 
 ```json
 {
-  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "$schema": "https://paseo.sh/schemas/psess.config.v1.json",
   "version": 1,
   "daemon": {
     "listen": "100.101.102.103:6767"
@@ -106,26 +106,26 @@ tailscale ip -4
 重启 daemon：
 
 ```bash
-paseo daemon restart
+psess daemon restart
 ```
 
-如果 daemon 由 Paseo 桌面端管理，请使用 **设置 → 你的主机 → Daemon 服务器 → 重启 Daemon**。
+如果 daemon 由 PSESS 桌面端管理，请使用 **设置 → 你的主机 → Daemon 服务器 → 重启 Daemon**。
 
 ### 3. 连接手机应用 {#3-connect-the-phone-app}
 
 1. 在手机上连接 Tailscale。
-2. 打开 Paseo，进入 **设置 → 添加主机 → 直接连接**。
+2. 打开 PSESS，进入 **设置 → 添加主机 → 直接连接**。
 3. 在 **Host** 中输入 Tailscale IP。
 4. 在 **端口** 中输入 `6767`。
 5. 保持 **使用 SSL** 关闭，然后选择 **连接**。
 
-如果该主机已经通过中继配对过，Paseo 会把直连添加到同一个主机上。
+如果该主机已经通过中继配对过，PSESS 会把直连添加到同一个主机上。
 
 ## 故障排查 {#troubleshooting}
 
-- **SSH 认证失败**：在终端中运行 `ssh user@host`，在那里修复密钥、agent、主机密钥或 `~/.ssh/config` 条目。Paseo 不会提示输入 SSH 密码。
-- **SSH 能连上但 Paseo 被拒绝**：在远程主机上运行 `paseo daemon status`。SSH 传输不会启动 daemon。
-- **SSH 能连上但 Paseo 报告 “Password required”**：远程 daemon 受密码保护。从主机中移除这个 SSH 连接并重新添加，这次在 **守护进程密码** 中输入 daemon 密码。
+- **SSH 认证失败**：在终端中运行 `ssh user@host`，在那里修复密钥、agent、主机密钥或 `~/.ssh/config` 条目。PSESS 不会提示输入 SSH 密码。
+- **SSH 能连上但 PSESS 被拒绝**：在远程主机上运行 `psess daemon status`。SSH 传输不会启动 daemon。
+- **SSH 能连上但 PSESS 报告 “Password required”**：远程 daemon 受密码保护。从主机中移除这个 SSH 连接并重新添加，这次在 **守护进程密码** 中输入 daemon 密码。
 - **连接超时**：检查两台设备上的 Tailscale 是否都已连接，以及你使用的是否是 daemon 机器的 Tailscale IP。
-- **连接被拒绝**：运行 `paseo daemon status`，确认 daemon 正在配置的 IP 和端口上运行。
-- **配置修改没有生效**：运行 `paseo reload`。`daemon.listen` 是启动时生效的设置，所以当命令提示时请重启。
+- **连接被拒绝**：运行 `psess daemon status`，确认 daemon 正在配置的 IP 和端口上运行。
+- **配置修改没有生效**：运行 `psess reload`。`daemon.listen` 是启动时生效的设置，所以当命令提示时请重启。

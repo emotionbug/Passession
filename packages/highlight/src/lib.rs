@@ -1,4 +1,4 @@
-//! Native, parser-backed syntax highlighting with Paseo's twenty semantic roles.
+//! Native, parser-backed syntax highlighting with PSESS's twenty semantic roles.
 //!
 //! [`highlight_code`] returns borrowed per-line tokens, preserving every source byte
 //! except the separating LF. CRLF, trailing empty lines, and non-ASCII text are

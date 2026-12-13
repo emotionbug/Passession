@@ -8,7 +8,7 @@
 !packages/**/Cargo.toml
 !packages/**/*.rs
 !packages/protocol/schema/**
-!packages/protocol/src/paseo.config.v1.json
+!packages/protocol/src/psess.config.v1.json
 !packages/protocol/src/provider-definitions.json
 !xtask/
 !xtask/**/

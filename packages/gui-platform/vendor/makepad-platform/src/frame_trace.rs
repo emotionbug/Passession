@@ -1,4 +1,4 @@
-//! Paseo's opt-in main-loop diagnostic. The reporter sleeps off the UI thread so
+//! PSESS's opt-in main-loop diagnostic. The reporter sleeps off the UI thread so
 //! even a completely idle event loop produces samples without being woken.
 
 use std::{
@@ -61,12 +61,12 @@ pub(crate) struct FrameTrace {
 
 impl FrameTrace {
     pub(crate) fn new() -> Option<Box<Self>> {
-        if std::env::var_os("PASEO_FRAME_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if std::env::var_os("PSESS_FRAME_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
         }
         let sample = Arc::new(Mutex::new(Sample::default()));
         let reporter = Arc::downgrade(&sample);
-        if let Err(error) = std::thread::Builder::new().name("paseo-frame-trace".into()).spawn(move || {
+        if let Err(error) = std::thread::Builder::new().name("psess-frame-trace".into()).spawn(move || {
             let started = Instant::now();
             let mut previous = started;
             loop {
@@ -78,7 +78,7 @@ impl FrameTrace {
                 previous = now;
             }
         }) {
-            eprintln!("PASEO_FRAME_TRACE: could not start reporter: {error}");
+            eprintln!("PSESS_FRAME_TRACE: could not start reporter: {error}");
             return None;
         }
         Some(Box::new(Self { sample, timers: HashMap::new() }))
@@ -201,7 +201,7 @@ impl Sample {
         let draw_time = self.events.get("Draw").map_or(Duration::ZERO, |cost| cost.time);
         let all_event_time: Duration = self.events.values().map(|cost| cost.time).sum();
         eprintln!(
-            "PASEO_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} event_ms={:.3} draw_ms={:.3} render_ms={:.3} texture_uploads={} texture_upload_bytes={} surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]",
+            "PSESS_FRAME_TRACE t={:.3}s interval={:.3}s draw={} render_passes={} render_frames={} next_frame={} timer={} signal={} actions={}/{} event_ms={:.3} draw_ms={:.3} render_ms={:.3} texture_uploads={} texture_upload_bytes={} surface_presents={} surface_repair_pct={:.2} surface_reuse_waits={} surface_deferred={} surface_publish_ms={:.3} core_queue_peak={} core_queue_oldest_ms={:.3} events=[{}] timers=[{}] next_frame_requests=[{}] layers=[{}] redraw=[{}]",
             since_start.as_secs_f64(), interval.as_secs_f64(), event("Draw"), self.render_passes, self.render_frames,
             event("NextFrame"), event("Timer"), event("Signal"), event("Actions"), self.actions,
             ms(all_event_time - draw_time), ms(draw_time), ms(self.render_time),

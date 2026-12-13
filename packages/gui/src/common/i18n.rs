@@ -22,7 +22,7 @@ thread_local! {
     static LANG: Cell<Lang> = Cell::new(system_lang());
 }
 
-/// Canonical language setting for a stored `language` value (`paseoLanguagePreference`):
+/// Canonical language setting for a stored `language` value (`psessLanguagePreference`):
 /// `system`, `en` or `ko`; region/script variants keep their language, anything else is
 /// English. The stored value is never rewritten.
 pub fn language_preference(stored: Option<&Value>) -> &'static str {

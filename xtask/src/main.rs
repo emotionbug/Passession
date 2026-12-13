@@ -47,7 +47,7 @@ fn dispatch() -> Result<()> {
             }
             let mut process = common::command(common::cargo())?;
             process
-                .args(["build", "--locked", "-p", "paseo-relay"])
+                .args(["build", "--locked", "-p", "psess-relay"])
                 .args(args);
             let target = common::BuildTarget::current()?;
             if target.is_cross()? {
@@ -79,7 +79,7 @@ fn dispatch() -> Result<()> {
 
 fn help() -> Result<()> {
     println!(
-        "Paseo native build and release tooling\n\n  build-daemon [--release | --profile dev-fast|debug|release]\n  build-relay [--release]\n  build-gui [linux|macos|windows|android|ios] [--profile dev-fast|debug|release] [--debug] [--run [--device ID]] [--arch arm64|x64|universal] [--format apk|aab]\n  build-gui [linux|macos|windows] --smoke [--profile dev-fast|debug|release]\n  package-desktop [linux|macos|windows]\n  package-daemon\n  stage-runtime DESTINATION [--profile dev-fast|debug|release] [--kind desktop-bundled|standalone-archive|standalone-local|container]\n      standalone-local packages the existing local build without recompiling\n  container-runtime DESTINATION\n  appimage-tools\n  housekeeping [--apply] [--staging] [--max-bytes N]\n      dry-run by default; never deletes current, running or recently used build generations\n  release <plan|record|verify|stamp|publish|notes|version|fdroid|...>\n  dev <daemon|app|cli|home> …\n  maintenance <acp-catalog|codex-titles|...>"
+        "PSESS native build and release tooling\n\n  build-daemon [--release | --profile dev-fast|debug|release]\n  build-relay [--release]\n  build-gui [linux|macos|windows|android|ios] [--profile dev-fast|debug|release] [--debug] [--run [--device ID]] [--arch arm64|x64|universal] [--format apk|aab]\n  build-gui [linux|macos|windows] --smoke [--profile dev-fast|debug|release]\n  package-desktop [linux|macos|windows]\n  package-daemon\n  stage-runtime DESTINATION [--profile dev-fast|debug|release] [--kind desktop-bundled|standalone-archive|standalone-local|container]\n      standalone-local packages the existing local build without recompiling\n  container-runtime DESTINATION\n  appimage-tools\n  housekeeping [--apply] [--staging] [--max-bytes N]\n      dry-run by default; never deletes current, running or recently used build generations\n  release <plan|record|verify|stamp|publish|notes|version|fdroid|...>\n  dev <daemon|app|cli|home> …\n  maintenance <acp-catalog|codex-titles|...>"
     );
     println!("  relay-cloudflare <build|deploy>");
     println!("  components <plan|build|ci-plan> [options]");

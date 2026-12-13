@@ -8,7 +8,7 @@ use super::json::*;
 use super::session::{ChatSession, Io, Pending, RequestRoute, SessionKey};
 use crate::common::{UiContext, UiEffect};
 use makepad_widgets::{Cx, Event};
-use paseo_gui_core::{CoreEvent, CoreHandle, RequestId, response_error};
+use psess_gui_core::{CoreEvent, CoreHandle, RequestId, response_error};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -698,13 +698,13 @@ mod hidden_subagent_tests {
 #[cfg(test)]
 mod queue_recovery_tests {
     use super::*;
-    use paseo_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_core::{CoreConfig, GuiCore};
     use serde_json::json;
     use std::sync::Arc;
 
     #[test]
     fn overflow_recovers_missing_rows_once_across_repeated_markers() {
-        let dir = std::env::temp_dir().join(format!("paseo-timeline-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-timeline-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.join("state"),

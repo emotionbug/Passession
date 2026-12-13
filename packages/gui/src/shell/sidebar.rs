@@ -17,7 +17,7 @@ use crate::common::widgets::{
 };
 use crate::common::{PanelTarget, UiContext, UiEffect, json as j, tr, tr_args};
 use crate::features::workspace::observe::{ObsEvent, Observation};
-use crate::shell::PaseoShell;
+use crate::shell::PsessShell;
 use crate::shell::chrome::make_ui;
 use crate::shell::hosts::{self, Host, Status, parent_agent_id};
 use crate::shell::ui::{Ui, Variant};
@@ -141,7 +141,7 @@ impl SidebarState {
 }
 
 /// `preferences.navigation`.
-pub fn nav_prefs(state: &paseo_gui_core::CoreState) -> Value {
+pub fn nav_prefs(state: &psess_gui_core::CoreState) -> Value {
     j::object(j::object(state, "preferences"), "navigation").clone()
 }
 
@@ -223,7 +223,7 @@ pub fn workspace_matches_labels(workspace: &Value, filters: &[String]) -> bool {
     })
 }
 
-pub fn host_filters(state: &paseo_gui_core::CoreState, prefs: &Value) -> Vec<String> {
+pub fn host_filters(state: &psess_gui_core::CoreState, prefs: &Value) -> Vec<String> {
     let stored = strings(prefs, "hostFilters");
     hosts::hosts(state)
         .iter()
@@ -232,7 +232,7 @@ pub fn host_filters(state: &paseo_gui_core::CoreState, prefs: &Value) -> Vec<Str
         .collect()
 }
 
-pub fn project_filters(state: &paseo_gui_core::CoreState, prefs: &Value) -> Vec<String> {
+pub fn project_filters(state: &psess_gui_core::CoreState, prefs: &Value) -> Vec<String> {
     let stored = strings(prefs, "projectFilters");
     if stored.is_empty() {
         return Vec::new();
@@ -402,7 +402,7 @@ struct HostKey {
 }
 
 impl HostKey {
-    fn matches(&self, state: &paseo_gui_core::CoreState, host: &Value) -> bool {
+    fn matches(&self, state: &psess_gui_core::CoreState, host: &Value) -> bool {
         self.server_id == j::text(host, "serverId")
             && self.directory_key == host.get("directoryKey").and_then(Value::as_u64)
             && self.revision == state.directory(host).map(|directory| directory.revision)
@@ -422,7 +422,7 @@ struct PresentationKey {
 impl PresentationKey {
     fn matches(
         &self,
-        state: &paseo_gui_core::CoreState,
+        state: &psess_gui_core::CoreState,
         query: &str,
         held: Option<&HashMap<String, Vec<String>>>,
     ) -> bool {
@@ -439,7 +439,7 @@ impl PresentationKey {
     }
 
     fn new(
-        state: &paseo_gui_core::CoreState,
+        state: &psess_gui_core::CoreState,
         query: &str,
         held: Option<&HashMap<String, Vec<String>>>,
     ) -> Self {
@@ -472,7 +472,7 @@ struct PresentationCache {
 impl PresentationCache {
     fn tree(
         &mut self,
-        state: &paseo_gui_core::CoreState,
+        state: &psess_gui_core::CoreState,
         query: &str,
         held: Option<&HashMap<String, Vec<String>>>,
     ) -> Arc<SessionTree> {
@@ -501,7 +501,7 @@ pub fn touches_visible_activity(
 /// host/project/label filters and the (lowercased) search applied. `held` keeps each project's
 /// drawn order. Search ignores collapse; terminal rows are the caller's.
 fn session_tree(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     query: &str,
     held: Option<&HashMap<String, Vec<String>>>,
 ) -> SessionTree {
@@ -653,7 +653,7 @@ fn session_tree(
 /// Sessions in the order the sidebar shows them (session switching, Ctrl+1–9): rows inside a
 /// collapsed host or project are skipped unless `include_collapsed`.
 pub fn navigation_sessions(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     query: &str,
     held: Option<&HashMap<String, Vec<String>>>,
     include_collapsed: bool,
@@ -698,7 +698,7 @@ pub fn pointer_on_tree(hover: Option<&str>) -> bool {
 }
 
 /// Whether a top-level session other than `focused` waits on the user (the header's ☰ dot).
-pub fn others_need_input(state: &paseo_gui_core::CoreState, focused: Option<&PanelTarget>) -> bool {
+pub fn others_need_input(state: &psess_gui_core::CoreState, focused: Option<&PanelTarget>) -> bool {
     hosts::hosts(state).iter().any(|host| {
         host.agents().any(|agent| {
             top_level(agent)
@@ -770,7 +770,7 @@ fn retire_terminal_rows(rows: &mut Vec<Value>, retired: &HashSet<String>) -> boo
 /// Workspaces whose terminals the sidebar lists, as (host, workspace, directory): every
 /// non-archived workspace of a project the host/project/label/background filters keep, on a
 /// connected host. Collapse and search only hide rows; their streams stay.
-fn terminal_directories(state: &paseo_gui_core::CoreState) -> Vec<(String, String, String)> {
+fn terminal_directories(state: &psess_gui_core::CoreState) -> Vec<(String, String, String)> {
     let prefs = nav_prefs(state);
     let hf = host_filters(state, &prefs);
     let pf = project_filters(state, &prefs);
@@ -948,7 +948,7 @@ fn terminal_rows<'a>(
 /// The row behind a `sideterm:<host>:<terminal>` hit.
 pub fn find_terminal(
     terminals: &TerminalDirectories,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     rest: &str,
 ) -> Option<TerminalRow> {
     let (sid, terminal_id) = rest.rsplit_once(':')?;
@@ -1094,10 +1094,10 @@ fn nav_item(id: &str) -> (&'static str, String) {
 
 /// Sidebar column: nav rows, section header + search, session tree, footer.
 fn draw_header(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     r: Rect,
 ) -> f64 {
     let p = theme::current_palette();
@@ -1286,7 +1286,7 @@ fn draw_header(
 }
 
 /// Shows or hides the session filter. Hiding it clears the filter; showing it focuses it.
-pub fn toggle_search(shell: &mut PaseoShell, cx: &mut Cx) {
+pub fn toggle_search(shell: &mut PsessShell, cx: &mut Cx) {
     let sidebar = &mut shell.data.sidebar;
     let open = !sidebar.search_open && sidebar.query.is_empty();
     sidebar.search_open = open;
@@ -1308,10 +1308,10 @@ pub fn toggle_search(shell: &mut PaseoShell, cx: &mut Cx) {
 }
 
 pub fn draw(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     r: Rect,
 ) {
     let compact = shell.data.compact;
@@ -1453,9 +1453,9 @@ fn index_hint(ui: &mut Ui, cx: &mut Cx2d, slot: Rect, index: usize) {
 }
 
 fn draw_tree(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     list: Rect,
     band: Rect,
 ) {
@@ -2079,7 +2079,7 @@ fn draw_tree(
     sidebar.scroll = reveal_offset.unwrap_or(sidebar.scroll).min(max);
 }
 
-fn draw_footer(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
+fn draw_footer(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect) {
     let compact = shell.data.compact;
     let mut ui = make_ui(shell);
     let p = ui.p;
@@ -2154,7 +2154,7 @@ fn draw_footer(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
     );
 }
 
-pub fn scroll(shell: &mut PaseoShell, cx: &mut Cx, delta: f64) {
+pub fn scroll(shell: &mut PsessShell, cx: &mut Cx, delta: f64) {
     let s = &mut shell.data.sidebar;
     s.stop_motion();
     if s.scroll_by(delta) {
@@ -2162,19 +2162,19 @@ pub fn scroll(shell: &mut PaseoShell, cx: &mut Cx, delta: f64) {
     }
 }
 
-pub fn touch_up(shell: &mut PaseoShell, cx: &mut Cx, time: f64) -> bool {
+pub fn touch_up(shell: &mut PsessShell, cx: &mut Cx, time: f64) -> bool {
     let motion = &mut shell.data.sidebar.motion;
     let panned = motion.release(time);
     motion.schedule(cx);
     panned
 }
 
-pub fn animate(shell: &mut PaseoShell, cx: &mut Cx, event: &Event) {
+pub fn animate(shell: &mut PsessShell, cx: &mut Cx, event: &Event) {
     shell.data.sidebar.advance(cx, event);
 }
 
 /// Search field changes (Event::Actions).
-pub fn handle_actions(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, _ui: &mut UiContext) {
+pub fn handle_actions(shell: &mut PsessShell, cx: &mut Cx, event: &Event, _ui: &mut UiContext) {
     let Event::Actions(actions) = event else {
         return;
     };
@@ -2359,8 +2359,8 @@ mod tests {
         assert!(hits.rect_of(&row).is_none());
     }
 
-    fn published(mut value: Value) -> paseo_gui_core::CoreState {
-        use paseo_gui_core::{CoreState, DirectorySnapshot};
+    fn published(mut value: Value) -> psess_gui_core::CoreState {
+        use psess_gui_core::{CoreState, DirectorySnapshot};
         use std::sync::Arc;
         let mut directories = HashMap::new();
         for (index, host) in value["hosts"]
@@ -2586,7 +2586,7 @@ mod tests {
         );
     }
 
-    fn tree_state(navigation: Value) -> paseo_gui_core::CoreState {
+    fn tree_state(navigation: Value) -> psess_gui_core::CoreState {
         // Every session last produced output at the same time, so only the prompt orders them.
         let agent = |id: &str, ws: &str, prompted: &str, extra: Value| {
             let mut a = json!({"id": id, "workspaceId": ws, "lastUserMessageAt": prompted,

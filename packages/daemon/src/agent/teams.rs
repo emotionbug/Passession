@@ -2,7 +2,7 @@
 use super::{AgentManager, is_busy, missions, profiles, required, routing, rules, storage, text};
 use crate::{providers::api::ProviderSpec, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
-use paseo_protocol::agent_team::{Effort, MAX_DOCUMENT_BYTES, Role, Team};
+use psess_protocol::agent_team::{Effort, MAX_DOCUMENT_BYTES, Role, Team};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ pub const GET: &str = "agent.team.get_config.request";
 pub const SAVE: &str = "agent.team.save_config.request";
 pub const ASSIGN: &str = "agent.team.assign_role.request";
 // Carried inside the launch context, stripped before starting the provider process.
-pub const PROJECT_CONTEXT: &str = "PASEO_INTERNAL_OMP_TEAM_PROJECT";
+pub const PROJECT_CONTEXT: &str = "PSESS_INTERNAL_OMP_TEAM_PROJECT";
 pub(super) const PROJECT_LABEL: &str = "passession.team-project";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -724,7 +724,7 @@ pub(crate) fn prepare_omp(
 fn role_markdown(
     name: &str,
     role: Role,
-    assignment: &paseo_protocol::agent_team::Assignment,
+    assignment: &psess_protocol::agent_team::Assignment,
 ) -> Result<String> {
     let description = serde_json::to_string(role.brief())?;
     let mut body = format!("---\nname: {name}\ndescription: {description}\n");
@@ -753,7 +753,7 @@ fn role_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_protocol::agent_team::{Assignment, Effort};
+    use psess_protocol::agent_team::{Assignment, Effort};
 
     #[tokio::test]
     async fn native_package_uses_only_the_selected_project_and_preserves_the_command() -> Result<()>

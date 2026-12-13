@@ -16,11 +16,11 @@ pub(crate) fn client_capabilities() -> Value {
     json!({})
 }
 pub(crate) fn session_meta(config: &Value) -> Value {
-    let mut paseo =
+    let mut psess =
         json!({"persist":config.get("persist").and_then(Value::as_bool).unwrap_or(true)});
     for key in ["providerOptions", "toolPolicy"] {
         if let Some(value) = config.get(key) {
-            paseo[key] = value.clone();
+            psess[key] = value.clone();
         }
     }
     let prompts: Vec<&str> = ["systemPrompt", "daemonAppendSystemPrompt"]
@@ -29,9 +29,9 @@ pub(crate) fn session_meta(config: &Value) -> Value {
         .filter(|s| !s.trim().is_empty())
         .collect();
     if !prompts.is_empty() {
-        paseo["systemPrompt"] = json!(prompts.join("\n\n"));
+        psess["systemPrompt"] = json!(prompts.join("\n\n"));
     }
-    json!({"_paseo":paseo})
+    json!({"_psess":psess})
 }
 
 pub(crate) fn options(option: &Value) -> Vec<Value> {

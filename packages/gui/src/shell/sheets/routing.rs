@@ -6,16 +6,16 @@ use super::{
 };
 use crate::{
     common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args},
-    shell::{PaseoShell, ui::Ui},
+    shell::{PsessShell, ui::Ui},
 };
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
-use paseo_protocol::agent_team::{Effort, Role, Team};
+use psess_gui_core::CoreError;
+use psess_protocol::agent_team::{Effort, Role, Team};
 use serde_json::{Value, json};
 
 const PAGE: usize = 12;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, agent)) = session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

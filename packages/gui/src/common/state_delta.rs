@@ -1,6 +1,6 @@
 //! Section-keyed changes between immutable core publications.
 use super::json as j;
-use paseo_gui_core::{CoreState, DirectorySnapshot};
+use psess_gui_core::{CoreState, DirectorySnapshot};
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},

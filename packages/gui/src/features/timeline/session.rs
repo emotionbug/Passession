@@ -11,7 +11,7 @@ use super::fold::TimelineFold;
 use super::json::*;
 use crate::common::{FileLinkIntent, UiEffect};
 use makepad_widgets::{Cx, Timer};
-use paseo_gui_core::{CoreError, CoreHandle, RequestId};
+use psess_gui_core::{CoreError, CoreHandle, RequestId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -720,7 +720,7 @@ impl ChatSession {
     // ── membership ──────────────────────────────────────────────────────
 
     /// viewed-timeline-sync.ts reconcileMembership through the core's owned
-    /// observation (`CoreHandle::observe`, Flutter `PaseoClient.observe`):
+    /// observation (`CoreHandle::observe`, Flutter `PsessClient.observe`):
     /// owned hosts get this chat's own subscription, legacy selective hosts
     /// the connection-wide member set, legacy broadcast hosts no RPC. The
     /// core restores it after every reconnect (`subscription.restored`).
@@ -2081,7 +2081,7 @@ impl ChatSession {
             let turn_id = get(event, "turnId");
             let active_id = get(get(&self.agent, "activeTurn"), "turnId");
             if turn_id.is_string()
-                && paseo_protocol::helpers::stop_turn_id(&self.agent)
+                && psess_protocol::helpers::stop_turn_id(&self.agent)
                     .is_some_and(|current| turn_id != current)
                 && (active_id.is_string() || !self.running(false))
             {
@@ -2402,11 +2402,11 @@ mod provider_subagent_removal_tests {
 #[cfg(test)]
 mod replica_tests {
     use super::*;
-    use paseo_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_core::{CoreConfig, GuiCore};
     use std::sync::Arc;
 
     fn with_io(test: impl FnOnce(&mut Io)) {
-        let dir = std::env::temp_dir().join(format!("paseo-replicas-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-replicas-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.join("state"),
@@ -2503,7 +2503,7 @@ mod replica_tests {
                 ]}),
             );
             let fail = |session: &mut ChatSession, io: &mut Io, message: &str| {
-                let error = paseo_gui_core::response_error(
+                let error = psess_gui_core::response_error(
                     &json!({"error":message}),
                     "fetch_agent_timeline_request",
                 )
@@ -3045,7 +3045,7 @@ mod history_retention_tests {
         );
         assert_eq!(session.agent["status"], "idle");
         assert_eq!(
-            paseo_protocol::helpers::stop_turn_id(&session.agent),
+            psess_protocol::helpers::stop_turn_id(&session.agent),
             Some("parent")
         );
         session.set_agent(json!({

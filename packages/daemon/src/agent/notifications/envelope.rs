@@ -82,14 +82,23 @@ fn format(message: &Message) -> String {
         }
     }
     format!(
-        "<paseo-system version=\"1\" {attributes}>\n{}\n</paseo-system>",
+        "<psess-system version=\"1\" {attributes}>\n{}\n</psess-system>",
         escape(&message.text)
     )
 }
+fn envelope(text: &str) -> Option<(&str, &'static str)> {
+    if let Some(rest) = text.strip_prefix("<psess-system") {
+        Some((rest, "</psess-system>"))
+    } else {
+        // Imported histories must still distinguish private messages from human text.
+        text.strip_prefix("<paseo-system")
+            .map(|rest| (rest, "</paseo-system>"))
+    }
+}
 fn parse(text: &str) -> Option<Message> {
-    let text = text.strip_prefix("<paseo-system")?;
+    let (text, close) = envelope(text)?;
     let (mut attrs, text) = text.split_once(">\n")?;
-    let body = unescape(text.strip_suffix("\n</paseo-system>")?)?;
+    let body = unescape(text.strip_suffix(close)?.strip_suffix('\n')?)?;
     let mut values = BTreeMap::new();
     while !attrs.is_empty() {
         if !attrs.starts_with(char::is_whitespace) {
@@ -147,7 +156,8 @@ fn parse(text: &str) -> Option<Message> {
 fn parse_many(mut text: &str) -> Option<Vec<Message>> {
     let mut messages = Vec::new();
     loop {
-        let end = text.find("</paseo-system>")? + "</paseo-system>".len();
+        let (_, close) = envelope(text)?;
+        let end = text.find(close)? + close.len();
         messages.push(parse(&text[..end])?);
         text = &text[end..];
         if text.is_empty() {
@@ -157,13 +167,15 @@ fn parse_many(mut text: &str) -> Option<Vec<Message>> {
             return None;
         }
         text = text.trim_start_matches('\n');
-        if !text.starts_with("<paseo-system ") {
-            return None;
-        }
     }
 }
 fn legacy(text: &str) -> bool {
-    text.starts_with("<paseo-system>\n") && text.ends_with("\n</paseo-system>")
+    envelope(text).is_some_and(|(body, close)| {
+        body.starts_with(">\n")
+            && body
+                .strip_suffix(close)
+                .is_some_and(|text| text.ends_with('\n'))
+    })
 }
 
 pub fn prepare_agent_message(
@@ -251,7 +263,7 @@ pub fn project_agent_messages(item: &Value) -> Vec<Value> {
         Some(source) => {
             let mut sender = json!({"id":source["agentId"]});
             for key in ["serverId", "title"] { if let Some(value) = source.get(key) { sender[key] = value.clone(); } }
-            json!({"type":"tool_call","callId":format!("paseo-agent-message:{}", message.id),
+            json!({"type":"tool_call","callId":format!("psess-agent-message:{}", message.id),
                 "agentMessage":{"event":if source["kind"] == "agent-message" { json!("message") } else { source["event"].clone() },"sender":sender,"text":message.text},
                 "name":"agent_message","status":"completed","error":null,"detail":{"type":"plain_text","text":message.text,"icon":"bot"}})
         }
@@ -281,7 +293,18 @@ mod tests {
         let human = project_agent_messages(&json!({"type":"user_message","text":quoted}));
         assert_eq!(human[0]["text"], prompt);
         assert_eq!(human[0]["clientMessageId"], "human");
-        assert!(parse("<paseo-system version=\"1\" version=\"1\" kind=\"user-message\" message-id=\"x\">\nx\n</paseo-system>").is_none());
+        assert!(parse("<psess-system version=\"1\" version=\"1\" kind=\"user-message\" message-id=\"x\">\nx\n</psess-system>").is_none());
+    }
+    #[test]
+    fn imported_envelopes_keep_sender_and_do_not_consume_human_text() {
+        let old = "<paseo-system version=\"1\" kind=\"agent-message\" source-agent-id=\"a\" message-id=\"legacy\">\nresult\n</paseo-system>";
+        assert_eq!(
+            single_agent_message_text(&json!(old)).as_deref(),
+            Some("result")
+        );
+        assert!(parse_many(&old.replace("</paseo-system>", "</psess-system>")).is_none());
+        let (quoted, _) = prepare_agent_message(json!(old), None, Some("literal")).unwrap();
+        assert!(single_agent_message_text(&quoted).is_none());
     }
     #[test]
     fn complete_sequences_only_and_image_order() {

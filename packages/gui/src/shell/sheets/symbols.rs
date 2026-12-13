@@ -5,9 +5,9 @@ use super::{
     review_center::Observation, workflows::Body,
 };
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
+use psess_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 
 const PAGE: usize = 8;
@@ -17,12 +17,12 @@ pub(super) fn available(state: &CoreState, target: &PanelTarget) -> bool {
     desk::tools(state, target).any(|(area, _)| area == "symbols")
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     open_at(shell, cx, ui, target, "", "", "");
 }
 
 pub(super) fn open_at(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     _cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,

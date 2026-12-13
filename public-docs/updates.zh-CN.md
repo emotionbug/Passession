@@ -10,7 +10,7 @@ nav: 更新
 
 ## 原生构建身份 {#native-build-identity}
 
-产品客户端为原生 Rust 应用，目标为 Linux、macOS、Windows、Android 和 iOS。桌面/服务器运行 Rust daemon 与 Rust `paseo` CLI；移动客户端只连接远程 daemon。
+产品客户端为原生 Rust 应用，目标为 Linux、macOS、Windows、Android 和 iOS。桌面/服务器运行 Rust daemon 与 Rust `psess` CLI；移动客户端只连接远程 daemon。
 
 本地源码构建需要 Rust/Cargo 及目标平台的原生工具：
 
@@ -22,13 +22,13 @@ cargo xtask build-daemon --release
 cargo xtask build-gui linux
 ```
 
-在匹配的桌面宿主系统选择 `linux`、`macos` 或 `windows`。客户端产物位于 `artifacts/native/`。daemon 位于 `target/debug/paseo` 或 `target/release/paseo`（Windows 为 `paseo.exe`），设置 `CARGO_TARGET_DIR` 时以其为根目录。请保留可执行文件旁生成的全部资源。
+在匹配的桌面宿主系统选择 `linux`、`macos` 或 `windows`。客户端产物位于 `artifacts/native/`。daemon 位于 `target/debug/psess` 或 `target/release/psess`（Windows 为 `psess.exe`），设置 `CARGO_TARGET_DIR` 时以其为根目录。请保留可执行文件旁生成的全部资源。
 
 ## 更新本地安装 {#updating-a-local-installation}
 
-替换运行时前先备份 Paseo 主目录。默认仍为 `~/.paseo`，保留原有配置和历史。使用 `paseo daemon stop` 停止托管 daemon，用目标修订构建的完整运行时替换，然后运行 `paseo daemon start` 和 `paseo daemon status`。重启 worker 不会替换 supervisor 可执行文件。
+替换运行时前先备份 PSESS 主目录。默认仍为 `~/.psess`，保留原有配置和历史。使用 `psess daemon stop` 停止托管 daemon，用目标修订构建的完整运行时替换，然后运行 `psess daemon start` 和 `psess daemon status`。重启 worker 不会替换 supervisor 可执行文件。
 
-直接运行 `paseo` 打开 CLI 聊天；显式设置请用 `paseo onboard`，它不是更新命令。
+直接运行 `psess` 打开 CLI 聊天；显式设置请用 `psess onboard`，它不是更新命令。
 
 ## 通道与发布 {#channels-and-publication}
 

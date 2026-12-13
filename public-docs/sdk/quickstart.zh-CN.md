@@ -2,18 +2,18 @@
 
 [English](quickstart.md) · [SDK 概览](index.zh-CN.md)
 
-使用 Rust 1.100 或更新版本。在 Paseo 仓库旁建立应用，使用以下路径依赖；请根据实际位置调整路径。这些说明不假定 crate 或新版本已经发布。
+使用 Rust 1.100 或更新版本。在 PSESS 仓库旁建立应用，使用以下路径依赖；请根据实际位置调整路径。这些说明不假定 crate 或新版本已经发布。
 
 ```toml
 [package]
-name = "paseo-integration"
+name = "psess-integration"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
-paseo-client = { path = "../paseo/packages/client" }
-paseo-protocol = { path = "../paseo/packages/protocol" }
+psess-client = { path = "../psess/packages/client" }
+psess-protocol = { path = "../psess/packages/protocol" }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
@@ -22,15 +22,15 @@ tokio-util = "0.7"
 
 ## 连接
 
-按照[仓库说明](../../README.zh-CN.md)启动或选择自己的开发 daemon。SDK 连接不会启动 daemon。`DaemonTarget::select(None, None, false)` 读取 `PASEO_HOST` 或 `PASEO_HOME`，否则使用默认本地主目录。同时设置这两个环境变量会产生歧义，请显式选择一个。自动发现读取本地 daemon 公布的端点，并仅使用与该端点匹配的本地凭据。远程连接设置 `PASEO_HOST`，按需提供 daemon 密码。
+按照[仓库说明](../../README.zh-CN.md)启动或选择自己的开发 daemon。SDK 连接不会启动 daemon。`DaemonTarget::select(None, None, false)` 读取 `PSESS_HOST` 或 `PSESS_HOME`，否则使用默认本地主目录。同时设置这两个环境变量会产生歧义，请显式选择一个。自动发现读取本地 daemon 公布的端点，并仅使用与该端点匹配的本地凭据。远程连接设置 `PSESS_HOST`，按需提供 daemon 密码。
 
 ## 创建 Agent
 
-将下列代码保存为 `src/main.rs`。先在 daemon 所在主机安装并认证外部 Provider，按 [Provider](providers.zh-CN.md) 发现 Codex 模型，再将模型 ID 写入 `PASEO_MODEL`。工作目录属于 daemon 所在主机；远程使用时替换 `current_dir()`。
+将下列代码保存为 `src/main.rs`。先在 daemon 所在主机安装并认证外部 Provider，按 [Provider](providers.zh-CN.md) 发现 Codex 模型，再将模型 ID 写入 `PSESS_MODEL`。工作目录属于 daemon 所在主机；远程使用时替换 `current_dir()`。
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget, RequestOptions};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget, RequestOptions};
 use serde_json::json;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -39,13 +39,13 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<()> {
     let target = DaemonTarget::select(None, None, false)?;
     let mut options = ConnectOptions::new(target);
-    options.password = std::env::var("PASEO_PASSWORD").ok();
+    options.password = std::env::var("PSESS_PASSWORD").ok();
     let client = DaemonClient::connect(options, CancellationToken::new()).await?;
 
     let result: Result<()> = async {
         let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-        let model = std::env::var("PASEO_MODEL")
-            .context("set PASEO_MODEL to a model ID discovered for codex")?;
+        let model = std::env::var("PSESS_MODEL")
+            .context("set PSESS_MODEL to a model ID discovered for codex")?;
         let created = client.create_agent(json!({
             "config": {"provider": "codex", "model": model, "cwd": cwd},
             "initialPrompt": "Review the current diff and identify its greatest risk."

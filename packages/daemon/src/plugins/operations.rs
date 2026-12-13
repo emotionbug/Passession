@@ -151,7 +151,7 @@ impl PluginService {
         manifest::validate_id(id)?;
         if id == "omp-kiro" {
             bail!(
-                "Kiro usage is built in; the external omp-kiro usage plugin is no longer installed in Paseo. The OMP model extension and managed login remain separate."
+                "Kiro usage is built in; the external omp-kiro usage plugin is no longer installed in PSESS. The OMP model extension and managed login remain separate."
             );
         }
         if is_builtin(id) {

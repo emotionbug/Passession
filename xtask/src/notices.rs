@@ -734,10 +734,10 @@ fn supplements(root: &Path) -> Result<Vec<Value>> {
 pub fn collect(directory: &Path) -> Result<()> {
     let root = root()?;
     let metadata = cargo_metadata(BuildTarget::current()?.triple)?;
-    let mut document = collect_document(&metadata, "paseo-daemon", BOUNDARY, &supplements(&root)?)?;
+    let mut document = collect_document(&metadata, "psess-daemon", BOUNDARY, &supplements(&root)?)?;
     document["nativeBuilds"] = native_document(
         &metadata,
-        "paseo-daemon",
+        "psess-daemon",
         &read_json(&root.join(NATIVE_NOTICES))?,
     )?;
     document["embeddedAbi"] = embedded_inventory(&root)?;
@@ -956,9 +956,9 @@ pub fn is_excluded(
 
 /// Client source roots and the Cargo package `crate://self` means inside them.
 const CLIENT_SOURCES: [(&str, &str); 3] = [
-    ("packages/gui/src", "paseo-gui"),
-    ("packages/gui-core/src", "paseo-gui-core"),
-    ("packages/gui-platform/src", "paseo-gui-platform"),
+    ("packages/gui/src", "psess-gui"),
+    ("packages/gui-core/src", "psess-gui-core"),
+    ("packages/gui-platform/src", "psess-gui-platform"),
 ];
 
 /// `crate://<crate>/resources/<file>` references in one source text that name
@@ -1069,7 +1069,7 @@ pub fn render_go(
         goroot,
         toolchain,
         "Embedded Tailscale native runtime",
-        "Paseo libtailscale integration",
+        "PSESS libtailscale integration",
     )
 }
 
@@ -1244,13 +1244,13 @@ mod tests {
     #[test]
     fn closure_keeps_transitive_build_and_normal_edges_not_dev_only() {
         let metadata = json!({"packages": [
-            {"id":"root", "name":"paseo-daemon"}, {"id":"normal"}, {"id":"build"}, {"id":"nested"}, {"id":"dev"}
+            {"id":"root", "name":"psess-daemon"}, {"id":"normal"}, {"id":"build"}, {"id":"nested"}, {"id":"dev"}
         ], "resolve":{"nodes":[
             {"id":"root", "deps":[{"pkg":"normal","dep_kinds":[{"kind":null}]},{"pkg":"build","dep_kinds":[{"kind":"build"}]},{"pkg":"dev","dep_kinds":[{"kind":"dev"}]}]},
             {"id":"normal","deps":[]}, {"id":"build","deps":[{"pkg":"nested","dep_kinds":[{"kind":null}]}]},
             {"id":"nested","deps":[{"pkg":"root","dep_kinds":[{"kind":null}]}]}, {"id":"dev","deps":[]}
         ]}});
-        let ids: Vec<_> = dependency_closure(&metadata, "paseo-daemon")
+        let ids: Vec<_> = dependency_closure(&metadata, "psess-daemon")
             .unwrap()
             .iter()
             .map(|p| p["id"].as_str().unwrap())
@@ -1261,7 +1261,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .remove(3);
-        assert!(dependency_closure(&incomplete, "paseo-daemon").is_err());
+        assert!(dependency_closure(&incomplete, "psess-daemon").is_err());
     }
 
     #[test]
@@ -1367,7 +1367,7 @@ mod tests {
         let mut metadata = json!({
             "workspace_root": dir.path(), "workspace_members": ["root", "member"],
             "packages": [
-                {"id":"root", "name":"paseo-daemon"},
+                {"id":"root", "name":"psess-daemon"},
                 {"id":"member", "name":"member", "version":"1", "manifest_path":member.join("Cargo.toml"), "source":null, "license":"Apache-2.0"}
             ],
             "resolve":{"nodes":[
@@ -1375,17 +1375,17 @@ mod tests {
                 {"id":"member", "deps":[]}
             ]}
         });
-        let document = collect_document(&metadata, "paseo-daemon", BOUNDARY, &[]).unwrap();
+        let document = collect_document(&metadata, "psess-daemon", BOUNDARY, &[]).unwrap();
         assert!(
             render(&document)
                 .unwrap()
                 .contains("workspace-root/LICENSE (inherited workspace.package.license)")
         );
         metadata["packages"][1]["source"] = json!("registry+https://example.com");
-        assert!(collect_document(&metadata, "paseo-daemon", BOUNDARY, &[]).is_err());
+        assert!(collect_document(&metadata, "psess-daemon", BOUNDARY, &[]).is_err());
         metadata["packages"][1]["source"] = Value::Null;
         metadata["workspace_members"] = json!(["root"]);
-        assert!(collect_document(&metadata, "paseo-daemon", BOUNDARY, &[]).is_err());
+        assert!(collect_document(&metadata, "psess-daemon", BOUNDARY, &[]).is_err());
     }
 
     #[test]
@@ -1535,7 +1535,7 @@ mod tests {
             "texts":{(digest(license)):license}});
         let mut metadata = json!({
             "packages": [
-                {"id":"root", "name":"paseo-daemon"},
+                {"id":"root", "name":"psess-daemon"},
                 {"id":"sys", "name":"native-sys", "version":"1", "manifest_path":dir.path().join("Cargo.toml"), "source":null}
             ],
             "resolve":{"nodes":[
@@ -1543,19 +1543,19 @@ mod tests {
                 {"id":"sys", "deps":[]}
             ]}
         });
-        let document = native_document(&metadata, "paseo-daemon", &manifest).unwrap();
+        let document = native_document(&metadata, "psess-daemon", &manifest).unwrap();
         assert!(render(&document).unwrap().contains(&format!(
             "native@{commit} (MIT): https://example.com/{commit}/LICENSE"
         )));
         let mut unpinned = manifest.clone();
         unpinned["builds"][0]["works"][0]["notices"][0]["source"] =
             json!("https://example.com/main/LICENSE");
-        assert!(native_document(&metadata, "paseo-daemon", &unpinned).is_err());
+        assert!(native_document(&metadata, "psess-daemon", &unpinned).is_err());
         let mut moved = manifest.clone();
         moved["builds"][0]["pin"]["value"] = json!("b".repeat(40));
-        assert!(native_document(&metadata, "paseo-daemon", &moved).is_err());
+        assert!(native_document(&metadata, "psess-daemon", &moved).is_err());
         metadata["packages"][1]["version"] = json!("2");
-        assert!(native_document(&metadata, "paseo-daemon", &manifest).is_err());
+        assert!(native_document(&metadata, "psess-daemon", &manifest).is_err());
     }
 
     #[test]
@@ -1566,7 +1566,7 @@ mod tests {
             let crate_name = string(build, "crate").unwrap();
             let metadata = json!({
                 "packages": [
-                    {"id":"root", "name":"paseo-daemon"},
+                    {"id":"root", "name":"psess-daemon"},
                     {"id":"sys", "name":crate_name, "version":build["version"],
                         "manifest_path":root.join("packages/terminal/vendor").join(crate_name).join("Cargo.toml"), "source":null}
                 ],
@@ -1575,7 +1575,7 @@ mod tests {
                     {"id":"sys", "deps":[]}
                 ]}
             });
-            let document = native_document(&metadata, "paseo-daemon", &manifest).unwrap();
+            let document = native_document(&metadata, "psess-daemon", &manifest).unwrap();
             assert!(!array(&document, "packages").unwrap().is_empty());
             render(&document).unwrap();
         }
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(
             !is_excluded(
                 &excluded,
-                "paseo-gui",
+                "psess-gui",
                 "1.0.0",
                 "LiberationMono-Regular.ttf",
                 "aa"
@@ -1643,7 +1643,7 @@ mod tests {
             sha256: "a".repeat(64),
         };
         let packaged = [
-            staged("paseo-gui", "fonts/NotoSansKR-Regular.otf"),
+            staged("psess-gui", "fonts/NotoSansKR-Regular.otf"),
             staged("makepad-widgets", "IBMPlexSans-Text.ttf"),
         ];
         let source = r#"
@@ -1652,12 +1652,12 @@ mod tests {
             chinese = font("crate://makepad_fonts_chinese_regular/resources/LXGWWenKaiRegular.ttf",
         "#;
         assert_eq!(
-            missing_references(source, "paseo-gui", &packaged).unwrap(),
+            missing_references(source, "psess-gui", &packaged).unwrap(),
             ["4: crate://makepad_fonts_chinese_regular/resources/LXGWWenKaiRegular.ttf"]
         );
         // `self` resolves to the crate whose sources reference it.
         assert_eq!(
-            missing_references(source, "paseo-gui-platform", &packaged)
+            missing_references(source, "psess-gui-platform", &packaged)
                 .unwrap()
                 .len(),
             2

@@ -1,5 +1,5 @@
 //! Palette values ported from `packages/flutter_app/lib/ui/theme.dart`
-//! (`_darkPalettes`, `_lightPalette`, `_borderAccents`, PaseoColors status
+//! (`_darkPalettes`, `_lightPalette`, `_borderAccents`, PsessColors status
 //! tones). Selected by the `theme` preference, `auto` following the system.
 
 use makepad_widgets::*;

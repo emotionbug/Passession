@@ -175,7 +175,7 @@ pub(super) fn entries(
     let settings = &config["agentProviderSettings"];
     let environment = app.config.environment();
     let development = environment
-        .get("PASEO_NODE_ENV")
+        .get("PSESS_NODE_ENV")
         .is_some_and(|value| value == "development");
     let mut resolved = Vec::<Resolved>::new();
     for definition in manifest::builtins().iter().chain(if development {
@@ -547,7 +547,7 @@ mod tests {
         let app = AppState::new(
             home.clone(),
             temporary.path().join("user"),
-            temporary.path().join("bin/paseo"),
+            temporary.path().join("bin/psess"),
         );
         tokio::fs::create_dir_all(&home).await?;
         tokio::fs::write(
@@ -579,7 +579,7 @@ mod tests {
         let app = AppState::new(
             temporary.path().join("daemon"),
             temporary.path().join("user"),
-            temporary.path().join("bin/paseo"),
+            temporary.path().join("bin/psess"),
         );
         app.config.initialize_with_overrides(&json!({})).await?;
         let config = app.config.snapshot();
@@ -601,7 +601,7 @@ mod tests {
         let app = AppState::new(
             temporary.path().join("daemon"),
             temporary.path().join("user"),
-            temporary.path().join("bin/paseo"),
+            temporary.path().join("bin/psess"),
         );
         app.config.initialize_with_overrides(&json!({})).await?;
         let config = app.config.snapshot();

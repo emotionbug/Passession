@@ -3,13 +3,13 @@ use super::inbox::session_owner;
 use super::workflows::{self, Body, Editor};
 use super::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, desk};
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ShellRegion, response_message, ui::Ui};
+use crate::shell::{PsessShell, ShellRegion, response_message, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
-use paseo_protocol::agent_team::{
+use psess_gui_core::{CoreError, CoreState};
+use psess_protocol::agent_team::{
     Effort, InvalidTeam, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team,
 };
-use paseo_protocol::workflows::{
+use psess_protocol::workflows::{
     FEATURE, MAX_STEPS, MAX_WORKFLOWS, WorkflowDefinition, WorkflowStep,
 };
 use serde_json::{Value, json};
@@ -512,7 +512,7 @@ fn unavailable() -> String {
     tr("work.unavailable")
 }
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, agent)) = session_owner(&ui.state, &target) else {
         ui.toast(unavailable(), true);
         return;

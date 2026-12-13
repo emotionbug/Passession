@@ -35,7 +35,7 @@ impl SelectTimers {
         let mut fds = mem::MaybeUninit::uninit();
         unsafe {
             libc_sys::FD_ZERO(fds.as_mut_ptr());
-            // Paseo: upstream also selected fd 0. A GUI launched with stdin at EOF or
+            // PSESS: upstream also selected fd 0. A GUI launched with stdin at EOF or
             // /dev/null (desktop launchers, systemd, xvfb-run) finds it readable forever, so
             // `select` never blocks and the GUI thread spins. Only explicit sources wake us.
             for &fd in read_fds {
@@ -150,7 +150,7 @@ impl SelectTimers {
         let Some(index) = self.timers.iter().position(|timer| timer.id == id) else {
             return;
         };
-        // Paseo: upstream assumed only the head is ever stopped and dropped the timer. A
+        // PSESS: upstream assumed only the head is ever stopped and dropped the timer. A
         // pending timer stopped anywhere else took its delay with it, so every later timer
         // fired early (a replaced toast vanished at once). Its successor inherits the delay.
         let removed = self.timers.remove(index).unwrap();

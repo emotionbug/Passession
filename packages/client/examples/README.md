@@ -1,14 +1,14 @@
-# Paseo Rust SDK examples
+# PSESS Rust SDK examples
 
 [`inspect.rs`](inspect.rs) is a runnable, read-only native example. It connects to an existing daemon, prints server metadata, measures ping latency, and walks agent cursor pages without creating agents or launching a daemon.
 
 ```sh
-cargo run -p paseo-client --example inspect -- ws://127.0.0.1:6767/ws
+cargo run -p psess-client --example inspect -- ws://127.0.0.1:6767/ws
 ```
 
-Run from the repository root. Omit the endpoint argument to use `PASEO_HOST` or local discovery under `PASEO_HOME`; do not set both environment variables ambiguously. `PASEO_PASSWORD` or the matching local credential supplies daemon authentication. Output contains daemon/agent metadata: treat it as private. This command is suggested usage, not a claim that it has been run.
+Run from the repository root. Omit the endpoint argument to use `PSESS_HOST` or local discovery under `PSESS_HOME`; do not set both environment variables ambiguously. `PSESS_PASSWORD` or the matching local credential supplies daemon authentication. Output contains daemon/agent metadata: treat it as private. This command is suggested usage, not a claim that it has been run.
 
-Further examples are embedded in the repository SDK guides, with checkout path dependencies and a Tokio entry point in the quickstart. They use `paseo_client::{DaemonClient, ConnectOptions, DaemonTarget, RequestOptions}` and protocol-shaped `serde_json::Value` arguments. No registry publication is assumed.
+Further examples are embedded in the repository SDK guides, with checkout path dependencies and a Tokio entry point in the quickstart. They use `psess_client::{DaemonClient, ConnectOptions, DaemonTarget, RequestOptions}` and protocol-shaped `serde_json::Value` arguments. No registry publication is assumed.
 
 - [Quickstart](../../../public-docs/sdk/quickstart.md): connect, create an agent, wait for the turn, close on success/error.
 - [Agents](../../../public-docs/sdk/agents.md): follow-up turns, labels, parentage, structured output and archival.

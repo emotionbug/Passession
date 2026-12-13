@@ -4,7 +4,7 @@ use crate::agent::{
     teams,
 };
 use anyhow::{Context, Result, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde_json::json;
 use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf};
 
@@ -225,21 +225,21 @@ impl Policy {
             .join(format!("guard-{}.mjs", uuid::Uuid::new_v4()));
         let code = include_str!("../omp-integration.mjs")
             .replace(
-                "__PASEO_ACCOUNT_COMMAND__",
+                "__PSESS_ACCOUNT_COMMAND__",
                 assets
                     .account_command
                     .as_deref()
                     .context("OMP extension missing")?,
             )
             .replace(
-                "/*__PASEO_PROJECT__*/ false",
+                "/*__PSESS_PROJECT__*/ false",
                 if self.project_approvals() {
                     "true"
                 } else {
                     "false"
                 },
             )
-            .replace("/*__PASEO_POLICY__*/ null", &serde_json::to_string(&gate)?);
+            .replace("/*__PSESS_POLICY__*/ null", &serde_json::to_string(&gate)?);
         private_write(&path, code.as_bytes())?;
         Ok(path)
     }

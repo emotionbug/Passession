@@ -2,7 +2,7 @@
 //! checkout cwd, prompt on the command line, or provider command overrides.
 use super::{AppState, Plan, ProviderEntry, Report, Status, evidence};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_client::process::{self, CommandSpec, ManagedProcess};
+use psess_client::process::{self, CommandSpec, ManagedProcess};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 use tokio::io::AsyncReadExt;

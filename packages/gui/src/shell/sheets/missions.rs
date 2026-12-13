@@ -4,9 +4,9 @@ use super::{
     hint, inbox, separator,
 };
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 mod planning;
@@ -16,7 +16,7 @@ const LANES: [&str; 5] = ["backlog", "running", "review", "done", "blocked"];
 const MODEL_PAGE: usize = 20;
 
 pub(super) fn open(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -524,7 +524,7 @@ impl Sheet for Missions {
         })
     }
 
-    fn sync(&mut self, _: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &psess_gui_core::CoreState) {
         if let Some((host, agent)) = inbox::session_owner(state, &self.target) {
             self.control = self.studio && host.supports("missionControl");
             self.new_request = self.control

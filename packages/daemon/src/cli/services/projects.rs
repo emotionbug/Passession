@@ -1,7 +1,7 @@
 use crate::cli::{Context, flag, option, output::Output, positional, required, string, switch};
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{ArgMatches, Command};
-use paseo_client::{ClientError, DaemonClient, DaemonTarget};
+use psess_client::{ClientError, DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 const RPC: Duration = Duration::from_secs(30);
@@ -200,7 +200,7 @@ async fn clone_repo(m: &ArgMatches, client: &DaemonClient) -> Result<Output> {
         complete || string(m, "protocol").is_some(),
         "--protocol is required for owner/repo repository names"
     );
-    client.require_feature("projectGithubClone","This daemon does not support cloning GitHub repos. Update the host to a newer Paseo version.")?;
+    client.require_feature("projectGithubClone","This daemon does not support cloning GitHub repos. Update the host to a newer PSESS version.")?;
     let mut request =
         json!({"type":"project.github.clone.request","repo":repo,"targetDirectory":dir});
     if !complete {

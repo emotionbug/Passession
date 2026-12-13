@@ -42,7 +42,7 @@ use {
     },
 };
 
-// Paseo: upstream carried exactly one file (a multi-file drop was discarded in DragEnter,
+// PSESS: upstream carried exactly one file (a multi-file drop was discarded in DragEnter,
 // so nothing was ever delivered for it) and never wrote the drop effect back: the source
 // kept showing "allowed" wherever the pointer was, and received its own allowed effects
 // (possibly "move") as the result of the drop. Every message now carries all files, and

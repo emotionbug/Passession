@@ -195,7 +195,7 @@ impl Cx {
     }
     
     pub fn start_disk_live_file_watcher(&mut self, milis:u64){
-        // Paseo: staged/packaged builds (`MAKEPAD_PACKAGE_DIR` set at compile time) ship no
+        // PSESS: staged/packaged builds (`MAKEPAD_PACKAGE_DIR` set at compile time) ship no
         // sources to reload, so polling every live file from a background thread only burns
         // CPU and wakeups. Input, redraws and studio live edits are unaffected.
         if option_env!("MAKEPAD_PACKAGE_DIR").is_some() {

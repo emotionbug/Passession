@@ -1,10 +1,10 @@
 # Native design
 
-Paseo is minimal, spacious and quiet. The agent workflow is primary; supporting tools help users understand, direct and review work. The native client uses Makepad Rust widgets in `packages/gui`. `src/theme.rs` owns palettes and typography; `src/theme_makepad.rs` supplies the stock-widget theme and font chains; `src/common` owns shared controls and painting. Feature presentation stays under `src/features`.
+PSESS is minimal, spacious and quiet. The agent workflow is primary; supporting tools help users understand, direct and review work. The native client uses Makepad Rust widgets in `packages/gui`. `src/theme.rs` owns palettes and typography; `src/theme_makepad.rs` supplies the stock-widget theme and font chains; `src/common` owns shared controls and painting. Feature presentation stays under `src/features`.
 
 ## Reuse and hierarchy
 
-Read the existing native widget before adding another primitive. Reuse semantic colors, typography, spacing and interaction states. Paseo primitives read the runtime palette; stock DSL widgets need the theme's change-driven application path rather than fixed light/dark literals. See [native styling](unistyles.md). Hierarchy should be legible through weight, contrast and grouping, not a different arbitrary font size for every row.
+Read the existing native widget before adding another primitive. Reuse semantic colors, typography, spacing and interaction states. PSESS primitives read the runtime palette; stock DSL widgets need the theme's change-driven application path rather than fixed light/dark literals. See [native styling](unistyles.md). Hierarchy should be legible through weight, contrast and grouping, not a different arbitrary font size for every row.
 
 Custom-painted lists share `common::widgets::RowMetrics` and `RowLayout` for leading, title, subtitle and trailing slots. Measure scaled font styles before laying out a list; use the resulting extent for painting, hit regions, scroll content and row advancement. Keep virtualized lists uniform within a draw rather than shaping off-screen labels, and reserve badge/icon height as well as text height. Wrapped bodies and editable fields keep content-driven `Fit` layout and their existing text/selection owners.
 

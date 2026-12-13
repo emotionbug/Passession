@@ -1,5 +1,5 @@
 //! Objective-C helpers shared by macOS and iOS. Makepad 1.0.0 registers its own
-//! `NSAppDelegate` class; Paseo adds the delegate methods it needs to that class
+//! `NSAppDelegate` class; PSESS adds the delegate methods it needs to that class
 //! at `Platform::start`, before `finishLaunching` delivers launch URLs.
 
 #![allow(clippy::missing_safety_doc)]

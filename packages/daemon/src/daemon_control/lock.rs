@@ -65,7 +65,7 @@ fn decode(bytes: &[u8]) -> Result<DaemonInstance> {
 }
 
 pub fn read(home: &Path) -> Result<Option<DaemonInstance>> {
-    let path = home.join("paseo.pid");
+    let path = home.join("psess.pid");
     let mut last_error = None;
     let mut empty = false;
     for attempt in 0..10 {
@@ -141,7 +141,7 @@ pub fn release(home: &Path, expected: &DaemonInstance) -> Result<bool> {
     {
         return Ok(false);
     }
-    let path = home.join("paseo.pid");
+    let path = home.join("psess.pid");
     let file = open_private(&path, false)?;
     if !same_file(&file, &path)? {
         return Ok(false);
@@ -166,14 +166,14 @@ pub struct PidLock {
 impl PidLock {
     pub fn acquire(home: &Path) -> Result<Self> {
         private_directory(home)?;
-        let path = home.join("paseo.pid");
+        let path = home.join("psess.pid");
         if let Some(existing) = read(home)? {
             if existing.hostname != hostname::get()?.to_string_lossy() {
                 bail!("Another host owns this daemon home: {}", existing.hostname);
             }
             if identity::owner_running(&existing)? {
                 bail!(
-                    "Another Paseo daemon is already running (PID {}, started {})",
+                    "Another PSESS daemon is already running (PID {}, started {})",
                     existing.pid,
                     existing.started_at
                 );
@@ -210,7 +210,7 @@ impl PidLock {
             ),
         };
         let mut file = open_private(&path, true)
-            .context("Failed to acquire exclusive paseo.pid; another daemon may have started")?;
+            .context("Failed to acquire exclusive psess.pid; another daemon may have started")?;
         file.write_all(&serde_json::to_vec(&instance)?)?;
         file.sync_all()?;
         Ok(Self {
@@ -220,7 +220,7 @@ impl PidLock {
         })
     }
     fn assert_owner(&self) -> Result<()> {
-        if !same_file(&self.file, &self.home.join("paseo.pid"))? {
+        if !same_file(&self.file, &self.home.join("psess.pid"))? {
             bail!("PID lock ownership lost");
         }
         let current = read(&self.home)?.context("PID lock missing")?;

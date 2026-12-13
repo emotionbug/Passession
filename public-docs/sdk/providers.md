@@ -10,7 +10,7 @@ Use separate fields in creation: `"config": {"provider": "codex", "model": model
 
 ```rust
 use anyhow::Result;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn discover(client: &DaemonClient, cwd: &str) -> Result<()> {
@@ -36,7 +36,7 @@ Choose a model ID from the selected provider's returned `models`, then pass it u
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_protocol::providers::{CompactProviderSnapshot, expand_provider_snapshot};
+use psess_protocol::providers::{CompactProviderSnapshot, expand_provider_snapshot};
 use serde_json::Value;
 
 fn entries(payload: &Value) -> Result<Vec<Value>> {
@@ -48,7 +48,7 @@ fn entries(payload: &Value) -> Result<Vec<Value>> {
 }
 ```
 
-If you send `ifNoneMatch` and receive `notModified`, keep your matching cached snapshot rather than replacing it with empty entries. Cache by daemon, directory and snapshot hash; never interpret a hash-only notification as a full catalog. The static `paseo_protocol::providers::definitions()` catalog is metadata, not a probe of installed/authenticated providers.
+If you send `ifNoneMatch` and receive `notModified`, keep your matching cached snapshot rather than replacing it with empty entries. Cache by daemon, directory and snapshot hash; never interpret a hash-only notification as a full catalog. The static `psess_protocol::providers::definitions()` catalog is metadata, not a probe of installed/authenticated providers.
 
 ## Discover modes, thinking levels, and features
 

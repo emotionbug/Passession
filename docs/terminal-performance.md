@@ -6,11 +6,11 @@ Daemon ownership is `packages/daemon/src/terminals.rs` and `terminals/`, includi
 
 ## Terminal emulation
 
-Daemon screens and client views interpret VT output with Ghostty (`libghostty-vt`) through the shared `paseo-terminal` crate (`packages/terminal`), which exposes rows, cursor, modes and key/paste encoding as plain Rust data. Building it needs Zig; see [development](development.md#toolchains).
+Daemon screens and client views interpret VT output with Ghostty (`libghostty-vt`) through the shared `psess-terminal` crate (`packages/terminal`), which exposes rows, cursor, modes and key/paste encoding as plain Rust data. Building it needs Zig; see [development](development.md#toolchains).
 
-Ghostty objects are `!Send`. The daemon keeps each terminal's screen on its own thread (`paseo_terminal::ThreadBound`) and calls into it from the PTY reader, snapshot/restore and capture paths; the client keeps its emulators on the UI thread. Only the daemon screen answers terminal queries (device attributes, cursor position, colors, mode reports) back into the PTY, so client emulators never reply.
+Ghostty objects are `!Send`. The daemon keeps each terminal's screen on its own thread (`psess_terminal::ThreadBound`) and calls into it from the PTY reader, snapshot/restore and capture paths; the client keeps its emulators on the UI thread. Only the daemon screen answers terminal queries (device attributes, cursor position, colors, mode reports) back into the PTY, so client emulators never reply.
 
-Ghostty bounds scrollback in bytes and prunes whole pages. `paseo_terminal::Options::scrollback` is a row count: the emulator budgets bytes from it and presents exactly the newest rows, so daemon snapshots (1000 rows), log and terminal scrollback preferences keep row semantics. Development profiles build Ghostty `ReleaseSafe`: its `Debug` mode scans page-list integrity on every mutation and could not keep up with a PTY printing a few thousand lines.
+Ghostty bounds scrollback in bytes and prunes whole pages. `psess_terminal::Options::scrollback` is a row count: the emulator budgets bytes from it and presents exactly the newest rows, so daemon snapshots (1000 rows), log and terminal scrollback preferences keep row semantics. Development profiles build Ghostty `ReleaseSafe`: its `Debug` mode scans page-list integrity on every mutation and could not keep up with a PTY printing a few thousand lines.
 
 An interactive terminal sends input and its claimed size. A log observer sends neither and drops emulator replies; its local viewport size is not a PTY resize request. Restore authoritative dimensions and remap the observation slot before consuming binary frames after reconnect.
 

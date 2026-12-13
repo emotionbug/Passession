@@ -1,12 +1,12 @@
 [package]
-name = "paseo-client"
+name = "psess-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-paseo-protocol = { path = "../protocol" }
+psess-protocol = { path = "../protocol" }
 anyhow = "1"
 base64 = "0.23"
 bytes = "1"
@@ -18,11 +18,12 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-paseo-browser = { path = "../browser" }
+psess-browser = { path = "../browser" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-paseo-tailnet = { path = "../tailnet", default-features = false }
+psess-tailnet = { path = "../tailnet", default-features = false }
 dirs = "7"
+tempfile = "3"
 futures-util = { version = "0.3", features = ["sink"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -35,7 +36,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 webpki-roots = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tempfile = "3"
 rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 

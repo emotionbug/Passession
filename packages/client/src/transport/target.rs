@@ -2,7 +2,7 @@ use super::HostError;
 use anyhow::{Result, ensure};
 #[cfg(not(target_arch = "wasm32"))]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use paseo_protocol::crypto::SecurityMode;
+use psess_protocol::crypto::SecurityMode;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 use url::Url;

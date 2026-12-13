@@ -19,8 +19,8 @@ dockerfile = "packages/relay/Dockerfile"
 strategy = "immediate"
 
 [env]
-PASEO_RELAY_LISTEN = "0.0.0.0:8080"
-RUST_LOG = "paseo_relay=info"
+PSESS_RELAY_LISTEN = "0.0.0.0:8080"
+RUST_LOG = "psess_relay=info"
 
 [http_service]
 internal_port = 8080

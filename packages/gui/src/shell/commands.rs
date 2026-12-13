@@ -1,4 +1,4 @@
-//! Shell behaviour (Flutter `PaseoShell` methods, `navigation_actions.dart`,
+//! Shell behaviour (Flutter `PsessShell` methods, `navigation_actions.dart`,
 //! `session_sidebar.dart` actions, `AppStore.open*`): commands and shortcuts, tab/pane/window
 //! closing with guards, effects from feature roots, platform routes and lifecycle, and every
 //! shell-owned menu and dialog answer.
@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
-use paseo_gui_platform::{
+use psess_gui_core::CoreError;
+use psess_gui_platform::{
     PlatformAction, PlatformEvent, PlatformRoute, PlatformValue, QuitReason, TailnetControl,
     WindowGeometry,
 };
@@ -26,7 +26,7 @@ use crate::shell::layout::{Axis, CompactDestination, Direction};
 use crate::shell::sheets::{self, history, host_connections, host_dialog, labels, shortcut_help};
 use crate::shell::ui::Press;
 use crate::shell::{
-    Page, PaseoShell, Pending, WindowRequest, WindowState, chrome, overlays, panels, permissions,
+    Page, PsessShell, Pending, WindowRequest, WindowState, chrome, overlays, panels, permissions,
     platform, response_message, sidebar,
 };
 
@@ -271,12 +271,12 @@ thread_local! {
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 
-pub(crate) fn toast(shell: &mut PaseoShell, cx: &mut Cx, message: impl Into<String>, error: bool) {
+pub(crate) fn toast(shell: &mut PsessShell, cx: &mut Cx, message: impl Into<String>, error: bool) {
     overlays::toast(&mut shell.data.overlays, cx, message.into(), error);
 }
 
 pub(crate) fn request(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     ui: &UiContext,
     host_id: &str,
     message: Value,
@@ -288,7 +288,7 @@ pub(crate) fn request(
 }
 
 fn open_shell_overlay(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     kind: OverlayKind,
     overlay: ShellOverlay,
@@ -308,10 +308,10 @@ fn open_shell_overlay(
     id
 }
 
-/// `showPaseoSelect` owned by the shell; the answer reaches [`shell_overlay_result`] as
+/// `showPsessSelect` owned by the shell; the answer reaches [`shell_overlay_result`] as
 /// `{value}` or `{cancelled}`, like a menu.
 pub(crate) fn shell_select(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     anchor: Rect,
     request: overlay_api::SelectRequest,
@@ -340,7 +340,7 @@ pub(crate) fn shell_select(
 }
 
 fn menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     anchor: Rect,
     title: Option<String>,
@@ -357,7 +357,7 @@ fn menu(
 }
 
 pub(crate) fn confirm(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     title: &str,
     message: &str,
@@ -374,7 +374,7 @@ pub(crate) fn confirm(
     open_shell_overlay(shell, cx, kind, overlay);
 }
 
-fn prompt(shell: &mut PaseoShell, cx: &mut Cx, title: &str, initial: &str, overlay: ShellOverlay) {
+fn prompt(shell: &mut PsessShell, cx: &mut Cx, title: &str, initial: &str, overlay: ShellOverlay) {
     let kind = OverlayKind::Prompt {
         title: title.to_string(),
         message: None,
@@ -390,7 +390,7 @@ fn item(value: &str, label: impl Into<String>, icon: &str) -> MenuEntry {
     MenuItem::new(value, label).icon(icon).entry()
 }
 
-fn anchor_of(shell: &PaseoShell, id: &str) -> Rect {
+fn anchor_of(shell: &PsessShell, id: &str) -> Rect {
     shell.data.hits.rect_of(&id.to_string()).unwrap_or_default()
 }
 
@@ -401,7 +401,7 @@ fn point(abs: DVec2) -> Rect {
     }
 }
 
-pub(crate) fn selected(shell: &PaseoShell) -> Option<PanelTarget> {
+pub(crate) fn selected(shell: &PsessShell) -> Option<PanelTarget> {
     shell.data.layout.selected().cloned()
 }
 
@@ -413,7 +413,7 @@ fn in_workspace(tab: Option<&PanelTarget>, workspace: &PanelTarget) -> bool {
     })
 }
 
-fn copy(shell: &mut PaseoShell, cx: &mut Cx, text: &str, label_key: &str) {
+fn copy(shell: &mut PsessShell, cx: &mut Cx, text: &str, label_key: &str) {
     if platform::copy_text(text.to_string()).is_none() {
         cx.copy_to_clipboard(text);
     }
@@ -432,7 +432,7 @@ fn new_id() -> String {
 /// Applies one preference immediately (readers in this batch see it) and persists the whole
 /// object; the shell is the only `preferences` writer. Flutter `AppPreferenceSettings.save`:
 /// when the durable write fails the previous value comes back and the error toasts.
-pub fn set_preference(shell: &mut PaseoShell, ui: &mut UiContext, key: &str, value: Value) {
+pub fn set_preference(shell: &mut PsessShell, ui: &mut UiContext, key: &str, value: Value) {
     let previous = ui.preference(key).cloned();
     let whole = write_preference(ui, key, value);
     let request = ui.core.save_state_flushed("preferences", whole);
@@ -489,7 +489,7 @@ pub fn navigation_agent_target(
 }
 
 pub fn open_tab(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &UiContext,
     target: PanelTarget,
@@ -524,7 +524,7 @@ pub fn open_tab(
 
 /// `openAgent`: `fetch_agent_request`, then open (or select) its tab.
 pub fn open_agent(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     ui: &UiContext,
     host_id: &str,
     agent_id: &str,
@@ -547,7 +547,7 @@ pub fn open_agent(
 
 /// `openNavigationAgent`.
 pub fn open_navigation_agent(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &UiContext,
     server_id: &str,
@@ -563,8 +563,8 @@ pub fn open_navigation_agent(
     );
 }
 
-/// `_markChildTabOpen`: child agents carry `paseo.open-agent-tab.<clientId>` while open.
-fn mark_child_tab_open(shell: &mut PaseoShell, ui: &UiContext, target: &PanelTarget) {
+/// `_markChildTabOpen`: child agents carry `psess.open-agent-tab.<clientId>` while open.
+fn mark_child_tab_open(shell: &mut PsessShell, ui: &UiContext, target: &PanelTarget) {
     if target.kind != "agent" || shell.data.marked_child_tabs.contains(&target.key()) {
         return;
     }
@@ -585,7 +585,7 @@ fn mark_child_tab_open(shell: &mut PaseoShell, ui: &UiContext, target: &PanelTar
     if client.is_empty() {
         return;
     }
-    let label = format!("paseo.open-agent-tab.{client}");
+    let label = format!("psess.open-agent-tab.{client}");
     shell.data.marked_child_tabs.insert(target.key());
     if j::text(j::object(agent, "labels"), &label) == "true" {
         return;
@@ -603,7 +603,7 @@ fn mark_child_tab_open(shell: &mut PaseoShell, ui: &UiContext, target: &PanelTar
 }
 
 /// `_chooseHost`: the selected tab's host, else none (opens add-host) / the only host / a chooser.
-fn choose_host(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, purpose: HostPurpose) {
+fn choose_host(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, purpose: HostPurpose) {
     if let Some(target) = selected(shell)
         && hosts::host(&ui.state, &target.server_id).is_some()
     {
@@ -615,7 +615,7 @@ fn choose_host(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, purpose:
 
 /// `showHostChooser`: local hosts first; one candidate is chosen without asking.
 fn choose_any_host(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     purpose: HostPurpose,
@@ -661,7 +661,7 @@ fn choose_any_host(
 }
 
 pub fn host_chosen(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     purpose: HostPurpose,
@@ -708,7 +708,7 @@ pub fn host_chosen(
 /// into, attached to or started from. Sessions of one directory can sit in different
 /// workspaces; the form opens in the same place for all of them.
 fn untouched_new_tab(
-    shell: &PaseoShell,
+    shell: &PsessShell,
     cx: &mut Cx,
     host_id: &str,
     cwd: &str,
@@ -733,7 +733,7 @@ fn untouched_new_tab(
 }
 
 /// `openProjectPath`: `project.add` on a capable connected host; the sidebar shows it.
-fn open_project_path(shell: &mut PaseoShell, ui: &UiContext, host_id: &str, path: &str) {
+fn open_project_path(shell: &mut PsessShell, ui: &UiContext, host_id: &str, path: &str) {
     let trimmed = path.trim();
     let Some(host) = hosts::host(&ui.state, host_id) else {
         return;
@@ -757,13 +757,13 @@ fn open_project_path(shell: &mut PaseoShell, ui: &UiContext, host_id: &str, path
     );
 }
 
-pub(crate) fn new_session(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+pub(crate) fn new_session(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     choose_host(shell, cx, ui, HostPurpose::NewSession);
 }
 
 /// `_openWorkspacePanel`.
 fn open_workspace_panel(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &UiContext,
     kind: &str,
@@ -788,7 +788,7 @@ fn open_workspace_panel(
 }
 
 /// Default supporting views follow the selected session's host and directory.
-fn open_default_explorer(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) {
+fn open_default_explorer(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext) {
     let Some(target) = selected(shell).filter(|t| !t.cwd.is_empty()) else {
         toast(shell, cx, tr("shell.commands.openSessionFirst"), true);
         return;
@@ -804,7 +804,7 @@ fn open_default_explorer(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) {
 }
 
 /// `_toggleCompactExplorer`.
-fn toggle_compact_explorer(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) {
+fn toggle_compact_explorer(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext) {
     let layout = &shell.data.layout;
     if layout.compact_destination == CompactDestination::Explorer {
         shell.data.layout.show_compact_explorer(false);
@@ -816,7 +816,7 @@ fn toggle_compact_explorer(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) 
 }
 
 /// `_splitWithLauncher`.
-fn split_with_launcher(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, axis: Axis) {
+fn split_with_launcher(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, axis: Axis) {
     let source = selected(shell);
     let focused = shell.data.layout.focused().id.clone();
     shell.data.layout.split_pane(&focused, axis);
@@ -838,7 +838,7 @@ fn split_with_launcher(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, axis
 
 /// Starts closing `keys` (tabs) or asking their guards, then `after`.
 pub fn close_tabs(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     keys: Vec<String>,
@@ -872,7 +872,7 @@ pub fn close_tabs(
 
 /// `_closeWorkspaceTabs`: the bulk confirmation, then each tab's guard.
 fn close_bulk(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     keys: Vec<String>,
     title_key: &str,
@@ -897,7 +897,7 @@ fn close_bulk(
     );
 }
 
-fn advance_closing(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+fn advance_closing(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     loop {
         let Some(closing) = shell.data.closing.as_mut() else {
             return;
@@ -966,7 +966,7 @@ fn advance_closing(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
     finish_closing(shell, cx, ui, closing.after);
 }
 
-fn abort_closing(shell: &mut PaseoShell) {
+fn abort_closing(shell: &mut PsessShell) {
     if let Some(closing) = shell.data.closing.take()
         && let AfterClose::Quit(token) = closing.after
     {
@@ -978,7 +978,7 @@ fn abort_closing(shell: &mut PaseoShell) {
 /// daemon's live list) closes directly. A host without a connection cannot answer, so the
 /// terminal counts as live.
 fn check_terminal_close(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     key: String,
@@ -1012,7 +1012,7 @@ fn check_terminal_close(
 }
 
 fn confirm_terminal_close(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     key: String,
     host_id: String,
@@ -1033,7 +1033,7 @@ fn confirm_terminal_close(
     );
 }
 
-fn confirm_terminal_termination(shell: &mut PaseoShell, cx: &mut Cx, target: PanelTarget) {
+fn confirm_terminal_termination(shell: &mut PsessShell, cx: &mut Cx, target: PanelTarget) {
     let Some(terminal_id) = target
         .id
         .filter(|id| !id.is_empty() && target.kind == "terminal")
@@ -1056,7 +1056,7 @@ fn confirm_terminal_termination(shell: &mut PaseoShell, cx: &mut Cx, target: Pan
 
 /// A confirmed kill belongs to the app until the daemon answers. The explicit
 /// Terminate action does not change any view before then.
-fn kill_terminal(shell: &PaseoShell, ui: &mut UiContext, host: String, terminal: String) {
+fn kill_terminal(shell: &PsessShell, ui: &mut UiContext, host: String, terminal: String) {
     let terminations = &mut ui.terminal_terminations;
     if terminations.is_retired(&host, &terminal)
         || terminations
@@ -1081,7 +1081,7 @@ fn kill_terminal(shell: &PaseoShell, ui: &mut UiContext, host: String, terminal:
     );
 }
 
-pub(crate) fn apply_terminal_terminations(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+pub(crate) fn apply_terminal_terminations(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     if ui.terminal_terminations.removed_this_batch {
         for key in ui.terminal_terminations.tab_keys(&shell.data.layout) {
             remove_tab(shell, cx, ui, &key);
@@ -1099,7 +1099,7 @@ pub(crate) fn apply_terminal_terminations(shell: &mut PaseoShell, cx: &mut Cx, u
 }
 
 /// `_removeTab` plus the shell's release work and the child-tab label (`_closeWorkspaceTab`).
-fn remove_tab(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, key: &str) {
+fn remove_tab(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, key: &str) {
     let target = shell.data.layout.target(key).cloned();
     if let Some(panel) = shell.data.panels.remove(key) {
         shell.data.dispatch_layout = None;
@@ -1116,7 +1116,7 @@ fn remove_tab(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, key: &str) {
         let client = j::text(&ui.state, "clientId").to_string();
         if !client.is_empty() {
             let mut labels = Map::new();
-            labels.insert(format!("paseo.open-agent-tab.{client}"), json!("false"));
+            labels.insert(format!("psess.open-agent-tab.{client}"), json!("false"));
             request(
                 shell,
                 ui,
@@ -1130,7 +1130,7 @@ fn remove_tab(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, key: &str) {
     shell.invalidate_layout(cx);
 }
 
-fn finish_closing(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, after: AfterClose) {
+fn finish_closing(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, after: AfterClose) {
     match after {
         AfterClose::Nothing => {}
         AfterClose::ClosePane(pane) => {
@@ -1168,7 +1168,7 @@ fn finish_closing(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, after
     shell.invalidate_layout(cx);
 }
 
-fn close_os_window(shell: &mut PaseoShell, cx: &mut Cx) {
+fn close_os_window(shell: &mut PsessShell, cx: &mut Cx) {
     if let Some(window) = shell.data.os_window {
         shell.data.close_approved = true;
         cx.push_unique_platform_op(CxOsOp::CloseWindow(window));
@@ -1177,7 +1177,7 @@ fn close_os_window(shell: &mut PaseoShell, cx: &mut Cx) {
 
 /// Other windows are destroyed; the first handles application events and is
 /// kept for the next New Window.
-fn retire_window(shell: &mut PaseoShell, cx: &mut Cx) {
+fn retire_window(shell: &mut PsessShell, cx: &mut Cx) {
     if !shell.is_main() || !platform::desktop_host() {
         // Retire logically now so two close requests in the same event batch
         // cannot both conclude another window will remain open.
@@ -1216,7 +1216,7 @@ fn vote_quit(token: u64, allowed: bool) {
 }
 
 /// Close-guard keys of this window (`canCloseWindow`).
-fn guarded_keys(shell: &PaseoShell) -> Vec<String> {
+fn guarded_keys(shell: &PsessShell) -> Vec<String> {
     shell
         .data
         .dirty
@@ -1227,7 +1227,7 @@ fn guarded_keys(shell: &PaseoShell) -> Vec<String> {
 }
 
 /// `_closePane`: the last pane stays; otherwise its tabs close in bulk, then the pane.
-fn close_pane(shell: &mut PaseoShell, cx: &mut Cx, pane_id: &str) {
+fn close_pane(shell: &mut PsessShell, cx: &mut Cx, pane_id: &str) {
     if shell.data.layout.panes().len() <= 1 {
         return;
     }
@@ -1251,7 +1251,7 @@ fn close_pane(shell: &mut PaseoShell, cx: &mut Cx, pane_id: &str) {
 
 /// Archived/removed workspaces leave the layout.
 pub fn close_workspace_tabs(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     host_id: &str,
@@ -1269,7 +1269,7 @@ pub fn close_workspace_tabs(
 }
 
 fn workspace_value(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     host_id: &str,
     workspace_id: &str,
 ) -> Option<Value> {
@@ -1296,7 +1296,7 @@ pub fn page_route(page: &Page) -> Route {
     }
 }
 
-pub fn show_page(shell: &mut PaseoShell, cx: &mut Cx, page: Page) {
+pub fn show_page(shell: &mut PsessShell, cx: &mut Cx, page: Page) {
     if let Some(mut history) = shell.data.history.take() {
         history.close(cx);
     }
@@ -1327,7 +1327,7 @@ pub fn show_page(shell: &mut PaseoShell, cx: &mut Cx, page: Page) {
 }
 
 pub(crate) fn show_sessions(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     host_id: &str,
     all_hosts: bool,
@@ -1346,7 +1346,7 @@ pub(crate) fn show_sessions(
     );
 }
 
-pub fn close_page(shell: &mut PaseoShell, cx: &mut Cx) {
+pub fn close_page(shell: &mut PsessShell, cx: &mut Cx) {
     shell.data.page = None;
     shell.data.page_root = None;
     if let Some(mut history) = shell.data.history.take() {
@@ -1356,7 +1356,7 @@ pub fn close_page(shell: &mut PaseoShell, cx: &mut Cx) {
 }
 
 pub(crate) fn open_settings(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     host_id: Option<String>,
     page: &str,
@@ -1371,7 +1371,7 @@ pub(crate) fn open_settings(
     );
 }
 
-fn open_command_center(shell: &mut PaseoShell, cx: &mut Cx, files: bool) {
+fn open_command_center(shell: &mut PsessShell, cx: &mut Cx, files: bool) {
     if shell.data.command_center.is_none() {
         shell.data.command_center = Some(panels::command_center(cx, &shell.templates));
     }
@@ -1386,10 +1386,10 @@ fn open_command_center(shell: &mut PaseoShell, cx: &mut Cx, files: bool) {
 // ---------------------------------------------------------------------------------------------
 // Commands (`_execute`)
 
-/// Offers `action` to the focused tab first (Flutter `PaseoCommands.invoke`); the tab returns
+/// Offers `action` to the focused tab first (Flutter `PsessCommands.invoke`); the tab returns
 /// it unhandled to [`execute`] otherwise.
 pub fn run_command(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     action: &str,
@@ -1438,7 +1438,7 @@ fn direction(action: &str) -> Direction {
 }
 
 pub fn execute(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     action: &str,
@@ -1737,7 +1737,7 @@ fn request_new_window() {
 /// `_navigateSession`, in the order the sidebar lists sessions (host order, project order,
 /// filters, collapse and search), so Ctrl+1 is the first row shown.
 fn navigate_session(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     action: &str,
@@ -1779,7 +1779,7 @@ fn navigate_session(
 
 /// `session.next-attention`: the next session (sidebar order, collapsed groups included) that
 /// waits on the user, after the one shown.
-fn next_attention(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+fn next_attention(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     let state = ui.state.clone();
     let sessions = sidebar::navigation_sessions(&state, "", None, true);
     let current = selected(shell);
@@ -1811,7 +1811,7 @@ fn next_attention(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
 
 /// Returns true when the key was consumed by a shortcut.
 pub fn handle_shortcut(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     key: &KeyEvent,
@@ -1855,7 +1855,7 @@ pub fn handle_shortcut(
 
 /// `_back`: compact detail tabs close (back to the tab they were opened from), then explorer →
 /// agent → sidebar; false lets the platform background the app (mobile) — the session never stops.
-pub fn back(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) -> bool {
+pub fn back(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) -> bool {
     if shell.data.page.is_some() {
         close_page(shell, cx);
         return true;
@@ -1875,7 +1875,7 @@ pub fn back(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Effects from feature roots
 
-pub fn apply_effect(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, effect: UiEffect) {
+pub fn apply_effect(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, effect: UiEffect) {
     match effect {
         UiEffect::Navigate(route) => navigate(shell, cx, ui, route),
         UiEffect::OpenSession { host_id, agent_id } => {
@@ -1927,7 +1927,7 @@ pub fn apply_effect(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, eff
             if intent == FileLinkIntent::Reveal
                 && let Some(server_id) = file_link_host(&ui.state, &target.server_id)
             {
-                if let Some(handle) = paseo_gui_platform::platform() {
+                if let Some(handle) = psess_gui_platform::platform() {
                     let request = handle.desktop_invoke("desktop_daemon_status", json!({}));
                     shell.data.file_links.insert(
                         request,
@@ -2038,7 +2038,7 @@ pub fn apply_effect(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, eff
     }
 }
 
-fn file_link_host<'a>(state: &'a paseo_gui_core::CoreState, host_id: &str) -> Option<&'a str> {
+fn file_link_host<'a>(state: &'a psess_gui_core::CoreState, host_id: &str) -> Option<&'a str> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return None;
     }
@@ -2047,7 +2047,7 @@ fn file_link_host<'a>(state: &'a paseo_gui_core::CoreState, host_id: &str) -> Op
 }
 
 fn verified_file_link_path(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     target: &PanelTarget,
     expected_server: &str,
     status: &Value,
@@ -2068,7 +2068,7 @@ fn verified_file_link_path(
 
 /// `Route::Files { path }`: `None` explorer, a trailing `/` reveals that folder, else a file.
 fn open_file(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &UiContext,
     host_id: &str,
@@ -2117,7 +2117,7 @@ fn open_file(
     );
 }
 
-fn navigate(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, route: Route) {
+fn navigate(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, route: Route) {
     let state = ui.state.clone();
     let cwd_of = |host: &str, ws: &str| {
         workspace_value(&state, host, ws)
@@ -2262,7 +2262,7 @@ fn navigate(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, route: Rout
 /// `openExecutionLog`: the workspace must be known (refresh when it is not yet). A terminal
 /// already open as an interactive tab (attention notifications) is shown there instead.
 fn open_execution_log(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     host_id: &str,
@@ -2304,7 +2304,7 @@ fn open_execution_log(
 // Responses
 
 pub fn on_response(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     _request_id: &str,
@@ -2479,7 +2479,7 @@ pub fn on_response(
 // Pointer: clicks on chrome/sidebar/welcome/page ids
 
 pub fn click(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     id: &str,
@@ -2596,10 +2596,10 @@ pub fn click(
 }
 
 fn click_prefixed(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     id: &str,
 ) {
     if let Some(rest) = id.strip_prefix("tab:") {
@@ -2687,7 +2687,7 @@ fn click_prefixed(
 }
 
 /// Right click / long press.
-pub fn secondary(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &str, abs: DVec2) {
+pub fn secondary(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, id: &str, abs: DVec2) {
     let state = ui.state.clone();
     if let Some(rest) = id.strip_prefix("tab:") {
         if let Some((pane, key)) = rest.split_once(':')
@@ -2734,7 +2734,7 @@ pub fn secondary(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &s
     }
 }
 
-fn find_project(state: &paseo_gui_core::CoreState, key: &str) -> Option<(String, Value)> {
+fn find_project(state: &psess_gui_core::CoreState, key: &str) -> Option<(String, Value)> {
     hosts::hosts(state).into_iter().find_map(|host| {
         sidebar::projects(&host)
             .into_iter()
@@ -2743,7 +2743,7 @@ fn find_project(state: &paseo_gui_core::CoreState, key: &str) -> Option<(String,
     })
 }
 
-fn find_session(state: &paseo_gui_core::CoreState, rest: &str) -> Option<(String, Value)> {
+fn find_session(state: &psess_gui_core::CoreState, rest: &str) -> Option<(String, Value)> {
     let (sid, agent_id) = rest.rsplit_once(':')?;
     let host = hosts::host(state, sid)?;
     host.agent(agent_id)
@@ -2760,7 +2760,7 @@ fn terminate_terminal_item() -> MenuEntry {
         .entry()
 }
 
-fn terminal_menu(shell: &mut PaseoShell, cx: &mut Cx, target: PanelTarget, anchor: Rect) {
+fn terminal_menu(shell: &mut PsessShell, cx: &mut Cx, target: PanelTarget, anchor: Rect) {
     if target.kind != "terminal" || target.id.as_ref().is_none_or(String::is_empty) {
         return;
     }
@@ -2777,7 +2777,7 @@ fn terminal_menu(shell: &mut PaseoShell, cx: &mut Cx, target: PanelTarget, ancho
 
 /// Original desktop tab menu (`buildWorkspaceTabMenuEntries`).
 fn tab_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     target: PanelTarget,
     pane_id: &str,
@@ -2934,9 +2934,9 @@ fn tab_menu(
 
 /// Tabs a narrow strip could not show, listed in strip order.
 fn tab_overflow_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     pane_id: &str,
     anchor: Rect,
 ) {
@@ -2980,7 +2980,7 @@ fn tab_overflow_menu(
 }
 
 fn tab_menu_result(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -3093,7 +3093,7 @@ fn resume_template(provider: &str) -> Option<&'static str> {
     })
 }
 
-fn copy_resume_command(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, target: &PanelTarget) {
+fn copy_resume_command(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, target: &PanelTarget) {
     let agent = hosts::host(&ui.state, &target.server_id)
         .and_then(|h| h.agent(target.id.as_deref().unwrap_or("")).cloned());
     let session = agent
@@ -3153,7 +3153,7 @@ fn conversation_icon(action: &str) -> &'static str {
 }
 
 /// `_reloadAgent`.
-fn reload_agent(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, target: &PanelTarget) {
+fn reload_agent(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, target: &PanelTarget) {
     toast(shell, cx, tr("workspace.tabs.toasts.reloadingAgent"), false);
     request(
         shell,
@@ -3168,7 +3168,7 @@ fn reload_agent(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, target: &Pa
 }
 
 /// `_renameTab`.
-fn rename_tab(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, target: PanelTarget) {
+fn rename_tab(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, target: PanelTarget) {
     let title = tr(if target.kind == "agent" {
         "workspace.tabs.menu.renameAgent"
     } else {
@@ -3185,7 +3185,7 @@ fn rename_tab(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, target: Panel
 }
 
 /// Supporting views available from the explorer "+".
-fn explorer_new_tab(shell: &mut PaseoShell, cx: &mut Cx, anchor: Rect) {
+fn explorer_new_tab(shell: &mut PsessShell, cx: &mut Cx, anchor: Rect) {
     let (keys, _) = chrome::explorer_keys(shell);
     let kinds: Vec<String> = keys
         .iter()
@@ -3227,7 +3227,7 @@ fn explorer_new_tab(shell: &mut PaseoShell, cx: &mut Cx, anchor: Rect) {
     );
 }
 
-fn explorer_new_tab_result(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, value: &str) {
+fn explorer_new_tab_result(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, value: &str) {
     match value {
         "terminal" => new_terminal(shell, cx, ui, TabPlacement::Explorer),
         "files" | "git_log" | "git_commit" | "pull_request" => {
@@ -3239,7 +3239,7 @@ fn explorer_new_tab_result(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, 
 
 /// `workspace.terminal.new` (`createTerminal` of `useWorkspaceTerminals`): a default shell in
 /// the selected session's directory, opened once the daemon created it.
-fn new_terminal(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, placement: TabPlacement) {
+fn new_terminal(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, placement: TabPlacement) {
     let Some(target) = selected(shell).filter(|t| !t.workspace_id.is_empty()) else {
         return toast(shell, cx, tr("shell.commands.openSessionFirst"), true);
     };
@@ -3269,9 +3269,9 @@ fn new_terminal(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, placement: 
 
 /// Session actions and directory tools, with scripts first on compact layouts.
 fn header_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     anchor: Rect,
 ) {
     let target = selected(shell);
@@ -3383,7 +3383,7 @@ fn header_menu(
 }
 
 fn header_menu_result(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: Option<PanelTarget>,
@@ -3496,7 +3496,7 @@ fn script_url(script: &Value) -> String {
 
 /// Original desktop `WorkspaceScriptsButton` menu.
 fn scripts_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     target: PanelTarget,
     workspace: Value,
@@ -3567,7 +3567,7 @@ fn scripts_menu(
 }
 
 fn scripts_menu_result(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -3634,7 +3634,7 @@ fn scripts_menu_result(
 }
 
 /// Original `SidebarHelpMenu`.
-fn help_menu(shell: &mut PaseoShell, cx: &mut Cx, anchor: Rect) {
+fn help_menu(shell: &mut PsessShell, cx: &mut Cx, anchor: Rect) {
     let mut entries = vec![MenuEntry::Label(tr("sidebar.help.sectionHelp"))];
     if platform::desktop_host() {
         entries.push(item("shortcuts", tr("sidebar.help.shortcuts"), "keyboard"));
@@ -3674,7 +3674,7 @@ fn help_menu(shell: &mut PaseoShell, cx: &mut Cx, anchor: Rect) {
     );
 }
 
-fn help_menu_result(shell: &mut PaseoShell, cx: &mut Cx, value: &str) {
+fn help_menu_result(shell: &mut PsessShell, cx: &mut Cx, value: &str) {
     match value {
         "shortcuts" => {
             shell
@@ -3689,7 +3689,7 @@ fn help_menu_result(shell: &mut PaseoShell, cx: &mut Cx, value: &str) {
             platform::open_external("https://discord.gg/jz8T2uahpH");
         }
         "github" => {
-            platform::open_external("https://github.com/getpaseo/paseo/issues/new");
+            platform::open_external("https://github.com/emotionbug/Passession/issues/new");
         }
         _ => {}
     }
@@ -3698,9 +3698,9 @@ fn help_menu_result(shell: &mut PaseoShell, cx: &mut Cx, value: &str) {
 /// Original sidebar `HostPicker`: hosts in sidebar order (status dot, active connection), then
 /// "Add host" and the host settings. Picking a host shows it in the sidebar.
 fn host_picker(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     anchor: Rect,
 ) {
     let order = sidebar_host_order(state);
@@ -3750,7 +3750,7 @@ fn host_picker(
 
 /// `_openHost`: add host, a host's settings (`settings:<id>`), or reveal the host in the
 /// sidebar (expanded and scrolled to).
-pub fn open_host(shell: &mut PaseoShell, cx: &mut Cx, value: &str) {
+pub fn open_host(shell: &mut PsessShell, cx: &mut Cx, value: &str) {
     if value == "add" {
         host_dialog::open_flow(shell, cx, None, None, None);
         return;
@@ -3776,9 +3776,9 @@ pub fn open_host(shell: &mut PaseoShell, cx: &mut Cx, value: &str) {
 }
 
 fn host_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     host_id: &str,
     anchor: Rect,
 ) {
@@ -3815,7 +3815,7 @@ fn host_menu(
     );
 }
 
-fn sidebar_host_order(state: &paseo_gui_core::CoreState) -> Vec<String> {
+fn sidebar_host_order(state: &psess_gui_core::CoreState) -> Vec<String> {
     let prefs = sidebar::nav_prefs(state);
     let stored: Vec<String> = j::array(&prefs, "hostOrder")
         .iter()
@@ -3831,7 +3831,7 @@ fn sidebar_host_order(state: &paseo_gui_core::CoreState) -> Vec<String> {
 }
 
 fn host_action(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     host_id: &str,
@@ -3897,9 +3897,9 @@ fn host_action(
 }
 
 fn project_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     host_id: &str,
     project: Value,
     anchor: Rect,
@@ -3949,7 +3949,7 @@ fn project_menu(
 }
 
 fn project_history_key(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     host_id: &str,
     project: &Value,
 ) -> String {
@@ -3971,7 +3971,7 @@ fn project_history_key(
 }
 
 fn project_action(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     host_id: &str,
@@ -4089,9 +4089,9 @@ fn project_action(
 
 /// The sidebar session row's menu; History rows (`with_open`) lead with "Open".
 pub(crate) fn session_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
-    _state: &paseo_gui_core::CoreState,
+    _state: &psess_gui_core::CoreState,
     host_id: &str,
     agent: Value,
     anchor: Rect,
@@ -4122,7 +4122,7 @@ pub(crate) fn session_menu(
 }
 
 fn session_action(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     host_id: &str,
@@ -4176,7 +4176,7 @@ fn session_action(
 // ---------------------------------------------------------------------------------------------
 // Sidebar display preferences (`SidebarDisplayPreferencesMenu`)
 
-fn display_entries(shell: &PaseoShell, state: &paseo_gui_core::CoreState) -> Vec<MenuEntry> {
+fn display_entries(shell: &PsessShell, state: &psess_gui_core::CoreState) -> Vec<MenuEntry> {
     let prefs = sidebar::nav_prefs(state);
     let all = hosts::hosts(state);
     let p = crate::theme::current_palette();
@@ -4311,7 +4311,7 @@ fn display_entries(shell: &PaseoShell, state: &paseo_gui_core::CoreState) -> Vec
     entries
 }
 
-fn display_menu(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, anchor: Rect) {
+fn display_menu(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, anchor: Rect) {
     shell.data.label_catalog.clear();
     for host in hosts::hosts(&ui.state) {
         if host.connected() {
@@ -4341,7 +4341,7 @@ fn display_menu(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext, anchor: Rec
     shell.data.display_menu = Some(id);
 }
 
-fn refresh_display_menu(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) {
+fn refresh_display_menu(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext) {
     if let Some(id) = shell.data.display_menu {
         let entries = display_entries(shell, &ui.state);
         shell.data.overlays.update_menu(id, entries);
@@ -4349,7 +4349,7 @@ fn refresh_display_menu(shell: &mut PaseoShell, cx: &mut Cx, ui: &UiContext) {
     }
 }
 
-fn display_result(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, value: &str) {
+fn display_result(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, value: &str) {
     let mut prefs = sidebar::nav_prefs(&ui.state);
     let toggle = |prefs: &Value, field: &str, item: &str| -> Value {
         let mut values: Vec<String> = j::array(prefs, field)
@@ -4408,7 +4408,7 @@ fn display_result(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, value
 // Overlay answers
 
 pub fn shell_overlay_result(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     id: u64,
@@ -4629,7 +4629,7 @@ pub fn shell_overlay_result(
 // Platform, window and lifecycle
 
 pub fn handle_platform_actions(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     event: &Event,
     ui: &mut UiContext,
@@ -4670,7 +4670,7 @@ pub fn handle_platform_actions(
                         _ => None,
                     };
                     if let Some(path) = path
-                        && let Some(handle) = paseo_gui_platform::platform()
+                        && let Some(handle) = psess_gui_platform::platform()
                     {
                         shell.data.file_reveals.insert(handle.reveal_path(&path));
                     } else {
@@ -4830,12 +4830,12 @@ thread_local! {
     static ROUTES: RefCell<VecDeque<PlatformRoute>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn queue_route(_shell: &mut PaseoShell, route: PlatformRoute) {
+fn queue_route(_shell: &mut PsessShell, route: PlatformRoute) {
     ROUTES.with(|routes| routes.borrow_mut().push_back(route));
 }
 
 /// `_drainRoutes`: routes wait for their host to be known (and connected for projects).
-fn process_routes(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+fn process_routes(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     if let Some(route) = shell.data.pending_route.clone()
         && open_route(shell, cx, ui, &route)
     {
@@ -4872,7 +4872,7 @@ fn process_routes(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
 /// Opens `route` in this window; `false` while its host is not known (or not connected for
 /// projects) yet.
 pub(crate) fn open_route(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     route: &PlatformRoute,
@@ -4940,7 +4940,7 @@ pub(crate) fn open_route(
 }
 
 pub fn handle_window_events(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     event: &Event,
     ui: &mut UiContext,
@@ -4962,8 +4962,8 @@ pub fn handle_window_events(
         Event::MacosMenuCommand(command) if shell.is_main() => {
             if *command == live_id!(new_window) {
                 request_new_window();
-            } else if *command == live_id!(paseo_quit) {
-                if let Some(handle) = paseo_gui_platform::platform() {
+            } else if *command == live_id!(psess_quit) {
+                if let Some(handle) = psess_gui_platform::platform() {
                     handle.request_quit(QuitReason::Quit, false);
                 } else {
                     crate::shell::request_quit_now();
@@ -5003,7 +5003,7 @@ pub fn handle_window_events(
     sheets::welcome::handle_event(shell, cx, event, &state);
 }
 
-fn geometry_key(shell: &PaseoShell) -> String {
+fn geometry_key(shell: &PsessShell) -> String {
     if shell.is_main() {
         MAIN_WINDOW_ID.to_string()
     } else {
@@ -5012,7 +5012,7 @@ fn geometry_key(shell: &PaseoShell) -> String {
 }
 
 pub fn record_geometry(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     geom: &makepad_widgets::makepad_platform::event::WindowGeom,
 ) {
     if !shell.data.geometry_applied {
@@ -5041,7 +5041,7 @@ pub fn record_geometry(
 }
 
 /// Restores this window's saved geometry once its OS window exists.
-pub fn apply_initial_geometry(shell: &mut PaseoShell, cx: &mut Cx) {
+pub fn apply_initial_geometry(shell: &mut PsessShell, cx: &mut Cx) {
     if shell.data.geometry_applied {
         return;
     }
@@ -5074,7 +5074,7 @@ pub fn apply_initial_geometry(shell: &mut PaseoShell, cx: &mut Cx) {
 }
 
 /// Overlay pointer results that land on shell chrome ids (compact explorer overlay rail).
-pub fn overlay_press(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, press: Press) {
+pub fn overlay_press(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, press: Press) {
     match press {
         Press::Click(id, modifiers) => click(shell, cx, ui, &id, modifiers),
         Press::Secondary(id, abs) => secondary(shell, cx, ui, &id, abs),
@@ -5111,7 +5111,7 @@ mod file_link_tests {
 
     #[test]
     fn native_file_link_accepts_manual_local_daemon_but_rejects_remote_identity() {
-        let state = paseo_gui_core::CoreState::new(json!({"hosts": [
+        let state = psess_gui_core::CoreState::new(json!({"hosts": [
             {"serverId": "local", "isLocal": false, "config": {"id": "saved"}},
             {"serverId": "remote", "isLocal": false},
             {"serverId": "tunnel", "isLocal": true},
@@ -5136,7 +5136,7 @@ mod file_link_tests {
             );
         }
         // A saved connection is retargeted while its status request is in flight.
-        let changed = paseo_gui_core::CoreState::new(json!({"hosts": [
+        let changed = psess_gui_core::CoreState::new(json!({"hosts": [
             {"serverId": "replacement", "isLocal": true, "config": {"id": "saved"}},
         ]}));
         assert_eq!(
@@ -5161,7 +5161,7 @@ mod file_link_tests {
         } else {
             "/work"
         };
-        let state = paseo_gui_core::CoreState::new(
+        let state = psess_gui_core::CoreState::new(
             json!({"hosts": [{"serverId": "local", "isLocal": true}]}),
         );
         let source = AssistantFileLinkSource {

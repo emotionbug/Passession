@@ -242,7 +242,7 @@ pub const XK_Down: u32 = 65364;
 pub const XK_Up: u32 = 65362;
     
 
-/// Paseo: one frame of an Xcursor theme image; `pixels` are premultiplied ARGB.
+/// PSESS: one frame of an Xcursor theme image; `pixels` are premultiplied ARGB.
 #[repr(C)]
 pub struct XcursorImage {
     pub version: c_uint,
@@ -255,7 +255,7 @@ pub struct XcursorImage {
     pub pixels: *mut c_uint,
 }
 
-/// Paseo: the frames of one (possibly animated) Xcursor theme cursor.
+/// PSESS: the frames of one (possibly animated) Xcursor theme cursor.
 #[repr(C)]
 pub struct XcursorImages {
     pub nimage: c_int,

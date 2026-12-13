@@ -50,9 +50,9 @@ signatures. When a library is missing the wrapper returns the library's own
 callers follow their existing error paths. On API 24–28 the render loop uses
 the existing paced loop instead of the Choreographer.
 
-Paseo's own audio output on Android uses `android.media.AudioTrack` through
-`paseo-gui-platform` on every Android version, so app audio does not depend on
-AAudio being present. MIDI is unused by Paseo.
+PSESS's own audio output on Android uses `android.media.AudioTrack` through
+`psess-gui-platform` on every Android version, so app audio does not depend on
+AAudio being present. MIDI is unused by PSESS.
 
 ## Window-scoped desktop input
 
@@ -288,7 +288,7 @@ must still represent the previous scene outside the repair; a changed depth
 resource forces full repair. The optional Metal pixel oracle uses independent
 scratch attachments, the same encoder inputs, and fenced readback; it rejects
 the candidate and disables partial repair for that window on mismatch.
-`PASEO_FULL_REDRAW=1` also disables partial repair without changing presenters.
+`PSESS_FULL_REDRAW=1` also disables partial repair without changing presenters.
 See development's [macOS](../../../../docs/development.md#macos-iosurface-verification)
 and [iOS](../../../../docs/development.md#ios-iosurface-verification) verification
 procedures for switches, native regression scenarios and timing/trace fields.
@@ -305,7 +305,7 @@ idle app does not need a timer to show its keyboard, start a request or repaint.
 
 Makepad's optional executor has no task-ready callback. Its 250 ms fallback
 starts only if a caller obtains `Cx::spawner()` and stops on suspension.
-Paseo does not use that spawner; it has no periodic iOS signal poll.
+PSESS does not use that spawner; it has no periodic iOS signal poll.
 
 ## Android Surface lifetime
 
@@ -537,7 +537,7 @@ Passession declares them in one place: features register popovers with
 `common::overlay::float` and full-window sheets with `modal_float`, and the shell
 installs the drawn ones of its window around the dispatch of panels and chrome
 (`docs/floating-panels.md`). The
-`paseo_touch_tests` shield cases cover press, capture overload, release, a
+`psess_touch_tests` shield cases cover press, capture overload, release, a
 nested list, mouse, wheel, hover hand-over, a gesture begun outside, stale
 shields and stacked shields.
 
@@ -852,8 +852,8 @@ owner starts with no draw items, viewport, transform, or attachment. A stale
 viewport affects both painting and touch bounds; partial and full rendering
 of the same incorrect list can therefore agree pixel-for-pixel.
 
-On Android, `adb shell setprop debug.paseo.verify_damage 1` and an app restart
-enable the same-frame pixel comparison (`paseo_damage` in logcat). The oracle
+On Android, `adb shell setprop debug.psess.verify_damage 1` and an app restart
+enable the same-frame pixel comparison (`psess_damage` in logcat). The oracle
 bypasses driver damage hints; disable it to exercise actual EGL presentation.
 
 Windows uses flip-sequential `Present1` dirty rectangles with D3D11.1

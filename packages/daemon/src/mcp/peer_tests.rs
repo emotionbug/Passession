@@ -3,7 +3,7 @@ use crate::{
     state::AppState,
 };
 use anyhow::{Context, Result, ensure};
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -13,7 +13,7 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const MODEL: &str = "mock/five-minute-stream";
 const INITIAL_PROMPT: &str = "emit 1 agent stream updates for this new session";
 const REMOTE_PROMPT: &str = "emit 2 agent stream updates for this existing session";
-const FIXTURE_ENV: &str = "PASEO_MCP_PEER_FIXTURE";
+const FIXTURE_ENV: &str = "PSESS_MCP_PEER_FIXTURE";
 const TOOL_NAMES: [(&str, &str); 5] = [
     ("create_agent", "create_remote_agent"),
     ("send_agent_prompt", "send_remote_agent_prompt"),
@@ -40,7 +40,7 @@ async fn registered_peer_mcp_preserves_owner_tools_and_routes_bound_tools() -> R
         .env("HOME", root.path())
         .env("USERPROFILE", root.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("PASEO_NODE_ENV", "development")
+        .env("PSESS_NODE_ENV", "development")
         .env(FIXTURE_ENV, "1")
         .kill_on_drop(true);
     for key in ["PATH", "SystemRoot"] {
@@ -308,9 +308,9 @@ async fn peer_fixture() -> Result<()> {
         .await?;
     let bound = Mcp {
         http: &http,
-        url: launch.mcp_servers["paseo"]["url"].as_str().unwrap().into(),
+        url: launch.mcp_servers["psess"]["url"].as_str().unwrap().into(),
         authorization: Some(
-            launch.mcp_servers["paseo"]["headers"]["Authorization"]
+            launch.mcp_servers["psess"]["headers"]["Authorization"]
                 .as_str()
                 .unwrap()
                 .into(),

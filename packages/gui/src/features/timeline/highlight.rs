@@ -3,7 +3,7 @@
 //! fonts and UI draw state.
 
 use makepad_widgets::{Cx, DrawListId, ToUIReceiver, Vec4};
-use paseo_highlight::{
+use psess_highlight::{
     ColorScheme, Highlighter, Language, StyledRange, SyntaxThemeId, get_language_for_file,
     resolve_syntax_colors,
 };
@@ -114,7 +114,7 @@ impl FenceWorker {
             let done = receiver.sender();
             let (sender, work) = sync_channel::<FenceWork>(IN_FLIGHT);
             let spawned = std::thread::Builder::new()
-                .name("paseo-chat-highlight".into())
+                .name("psess-chat-highlight".into())
                 .spawn(move || {
                     let mut highlighter = Highlighter::new().ok();
                     while let Ok(job) = work.recv() {
@@ -149,7 +149,7 @@ impl FenceWorker {
                     RefCell::new(Highlighter::new().ok());
             }
             let done = self.receiver.sender();
-            crate::common::background::spawn("paseo-chat-highlight", move || {
+            crate::common::background::spawn("psess-chat-highlight", move || {
                 let result = HIGHLIGHTER.with(|h| highlight(&mut h.borrow_mut(), work));
                 let _ = done.send(result);
             })

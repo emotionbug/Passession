@@ -1,6 +1,6 @@
 //! Android bridge: Rust calls methods on `sh.paseo.sessions.MainActivity`
 //! (the Makepad activity subclass) through JNI; Java reports asynchronous
-//! results and OS events back through `sh.paseo.sessions.PaseoBridge`'s native
+//! results and OS events back through `sh.paseo.sessions.PsessBridge`'s native
 //! methods. Payloads are small JSON documents; bulk data (picked files,
 //! clipboard images) travels as private cache files.
 
@@ -88,7 +88,7 @@ fn parse_reply(text: &str) -> Result<Value, PlatformError> {
     Ok(reply.get("ok").cloned().unwrap_or(Value::Null))
 }
 
-/// `MainActivity.paseoCall(method, argsJson) -> replyJson` (runs synchronously
+/// `MainActivity.psessCall(method, argsJson) -> replyJson` (runs synchronously
 /// on the calling thread; Java posts UI work to its main thread itself).
 pub(crate) fn call(method: &str, args: Value) -> Result<Value, PlatformError> {
     let reply = with_activity(|env, activity| {
@@ -97,7 +97,7 @@ pub(crate) fn call(method: &str, args: Value) -> Result<Value, PlatformError> {
         let value = env
             .call_method(
                 activity,
-                "paseoCall",
+                "psessCall",
                 "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                 &[JValue::Object(&method), JValue::Object(&args)],
             )?
@@ -114,7 +114,7 @@ fn call_async_raw(id: i64, method: &str, args: Value) -> Result<(), PlatformErro
         let args = env.new_string(args.to_string())?;
         env.call_method(
             activity,
-            "paseoCallAsync",
+            "psessCallAsync",
             "(JLjava/lang/String;Ljava/lang/String;)V",
             &[
                 JValue::Long(id),
@@ -153,7 +153,7 @@ pub(crate) async fn call_await(method: &str, args: Value) -> Result<Value, Platf
         .unwrap_or_else(|_| Err(PlatformError::native("The Android operation was dropped.")))
 }
 
-/// `MainActivity.paseoAudioPlay(request, pcm16, channels, rate)`: queued on the
+/// `MainActivity.psessAudioPlay(request, pcm16, channels, rate)`: queued on the
 /// Java AudioTrack player, completed through `nativeResult(request, …)`.
 pub(crate) fn audio_play(
     request: PlatformRequestId,
@@ -165,7 +165,7 @@ pub(crate) fn audio_play(
         let bytes = env.byte_array_from_slice(pcm16)?;
         env.call_method(
             activity,
-            "paseoAudioPlay",
+            "psessAudioPlay",
             "(J[BII)V",
             &[
                 JValue::Long(request as i64),
@@ -180,7 +180,7 @@ pub(crate) fn audio_play(
 
 pub(crate) fn audio_cancel() {
     let _ = with_activity(|env, activity| {
-        env.call_method(activity, "paseoAudioCancel", "()V", &[])?;
+        env.call_method(activity, "psessAudioCancel", "()V", &[])?;
         Ok(())
     });
 }
@@ -206,7 +206,7 @@ fn jstring(env: &mut JNIEnv, value: &JString) -> String {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeResult(
+pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeResult(
     mut env: JNIEnv,
     _class: JClass,
     id: jlong,
@@ -228,7 +228,7 @@ fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> 
             _ => Invalid,
         });
     }
-    // Only PaseoShareActivity's one-time, in-process hand-off constructs this
+    // Only PsessShareActivity's one-time, in-process hand-off constructs this
     // payload; extras from exported activities cannot supply cache paths.
     let directory = PathBuf::from(payload["directory"].as_str().ok_or(Invalid)?);
     if !directory.is_absolute()
@@ -236,7 +236,7 @@ fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> 
             .parent()
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
-            != Some("paseo-inbound-share")
+            != Some("psess-inbound-share")
         || !directory
             .file_name()
             .and_then(|name| name.to_str())
@@ -248,7 +248,7 @@ fn shared_images(payload: &Value) -> Result<Arc<SharedImages>, ImageShareError> 
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeEvent(
+pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeEvent(
     mut env: JNIEnv,
     _class: JClass,
     kind: JString,
@@ -290,7 +290,7 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeEvent(
                 platform.network_changed();
             }
         }
-        // PaseoTailnetService notification actions.
+        // PsessTailnetService notification actions.
         "tailnetControl" => {
             let control = match text("action").as_str() {
                 "pause" => TailnetControl::Pause,

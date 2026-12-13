@@ -6,7 +6,7 @@
 
 use super::blobs::read_blob;
 use base64::Engine;
-use paseo_client::{ClientError, DaemonClient, RequestOptions};
+use psess_client::{ClientError, DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -322,9 +322,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn markup_sends_only_the_edited_pixels_not_the_local_original() {
-        let dir = std::env::temp_dir().join(format!("paseo-markup-wire-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-markup-wire-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let bytes = paseo_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let bytes = psess_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
         let id = "1".repeat(64);
         std::fs::write(dir.join(&id), &bytes).unwrap();
         let image = json!({

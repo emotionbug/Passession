@@ -7,7 +7,7 @@
 //! debounce and keeps the active match nearby. Navigation reuses the current matches.
 
 use makepad_widgets::*;
-use paseo_terminal::HistoryStart;
+use psess_terminal::HistoryStart;
 
 use super::stream::Stream;
 use crate::features::workspace::i18n::{t, ta};

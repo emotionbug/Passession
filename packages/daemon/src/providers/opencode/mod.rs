@@ -20,7 +20,7 @@ use super::api::{
     AgentProvider, AgentSession, EventSink, ImportedSession, LaunchContext, ProviderSpec,
     SubagentHistory, SubagentHistoryRequest,
 };
-use paseo_client::process::{self, CommandSpec};
+use psess_client::process::{self, CommandSpec};
 use runtime::{Generation, Runtime, RuntimeManager};
 
 pub struct OpenCodeProvider {
@@ -442,7 +442,7 @@ impl AgentProvider for OpenCodeProvider {
                 .ok_or_else(|| anyhow!("Workspace OpenCode catalog requires cwd"))?
                 .to_owned()
         } else {
-            let directory = paseo_home(&self.spec).join("opencode-home");
+            let directory = psess_home(&self.spec).join("opencode-home");
             tokio::select! {
                 biased;
                 _=cancel.cancelled()=>bail!("OpenCode server acquisition canceled"),
@@ -895,18 +895,18 @@ fn merge_config(persistence: &Value, overrides: Value) -> Value {
     }
     Value::Object(config)
 }
-fn paseo_home(spec: &ProviderSpec) -> PathBuf {
+fn psess_home(spec: &ProviderSpec) -> PathBuf {
     let raw = spec
         .env
-        .get("PASEO_HOME")
+        .get("PSESS_HOME")
         .cloned()
-        .or_else(|| std::env::var("PASEO_HOME").ok());
+        .or_else(|| std::env::var("PSESS_HOME").ok());
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     match raw.as_deref() {
         Some("~") => home,
         Some(path) if path.starts_with("~/") => home.join(&path[2..]),
         Some(path) => PathBuf::from(path),
-        None => home.join(".paseo"),
+        None => home.join(".psess"),
     }
 }
 fn canonical_or_original(path: &str) -> PathBuf {

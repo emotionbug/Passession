@@ -19723,7 +19723,7 @@ function date4(params) {
 
 // src/server/agent/providers/opencode/bridge-plugin.mjs
 var INTERNAL_PREFIX = "/_internal/opencode";
-async function paseoPlugin(input2, options) {
+async function psessPlugin(input2, options) {
   const request = async (pathname, init) => {
     const response = await fetch(new URL(pathname, options.baseUrl), {
       ...init,
@@ -19735,7 +19735,7 @@ async function paseoPlugin(input2, options) {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = formatErrorDetail(payload.issues ?? payload.details);
-      const message = payload.error ?? `Paseo OpenCode bridge failed: ${response.status}`;
+      const message = payload.error ?? `PSESS OpenCode bridge failed: ${response.status}`;
       const error62 = new Error(detail ? `${message}: ${detail}` : message);
       error62.status = response.status;
       if (detail) error62.details = detail;
@@ -19752,12 +19752,12 @@ async function paseoPlugin(input2, options) {
   }
   const tools = {};
   for (const definition of manifest.tools ?? []) {
-    tools[`paseo_${definition.name}`] = {
+    tools[`psess_${definition.name}`] = {
       description: definition.description,
       args: jsonSchemaObjectToZodShape(definition.inputSchema),
       execute: async (args, context) => {
         await context.ask({
-          permission: `paseo_${definition.name}`,
+          permission: `psess_${definition.name}`,
           patterns: ["*"],
           always: ["*"],
           metadata: {}
@@ -19779,7 +19779,7 @@ async function paseoPlugin(input2, options) {
         return {
           title: definition.title,
           output: formatToolResult(result),
-          metadata: { paseoTool: definition.name }
+          metadata: { psessTool: definition.name }
         };
       }
     };
@@ -19807,7 +19807,7 @@ function formatErrorDetail(details) {
   }).join("; ");
 }
 function logPluginError(stage, context, error62) {
-  console.error(`[paseo-opencode-plugin] ${stage} failed`, {
+  console.error(`[psess-opencode-plugin] ${stage} failed`, {
     ...context,
     error: error62 instanceof Error ? error62.message : String(error62)
   });
@@ -19893,5 +19893,5 @@ function unionToZod(items) {
   return nullable2 ? result.nullable() : result;
 }
 export {
-  paseoPlugin as default
+  psessPlugin as default
 };

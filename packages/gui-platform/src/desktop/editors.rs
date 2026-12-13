@@ -304,9 +304,9 @@ pub(crate) fn list_editor_targets() -> Vec<EditorTarget> {
 pub(crate) fn external_environment() -> HashMap<OsString, OsString> {
     let mut environment: HashMap<OsString, OsString> = std::env::vars_os().collect();
     for key in [
-        "PASEO_NODE_ENV",
-        "PASEO_DESKTOP_MANAGED",
-        "PASEO_SUPERVISED",
+        "PSESS_NODE_ENV",
+        "PSESS_DESKTOP_MANAGED",
+        "PSESS_SUPERVISED",
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ATTACH_CONSOLE",
     ] {
@@ -335,7 +335,7 @@ pub(crate) fn run(command: &str, args: &[OsString]) -> Result<(), PlatformError>
 
 /// Starts a detached GUI program.
 pub(crate) fn launch(command: &Path, args: &[OsString]) -> Result<(), PlatformError> {
-    // Only Windows' cmd.exe path adds the PASEO_EDITOR_ARG_<n> variables.
+    // Only Windows' cmd.exe path adds the PSESS_EDITOR_ARG_<n> variables.
     #[cfg(windows)]
     let mut environment = external_environment();
     #[cfg(not(windows))]
@@ -357,7 +357,7 @@ pub(crate) fn launch(command: &Path, args: &[OsString]) -> Result<(), PlatformEr
                         "Windows command arguments must not contain quotes or newlines",
                     ));
                 }
-                environment.insert(format!("PASEO_EDITOR_ARG_{index}").into(), value.clone());
+                environment.insert(format!("PSESS_EDITOR_ARG_{index}").into(), value.clone());
             }
             return super::windows::launch_command_script(&environment, values.len());
         }

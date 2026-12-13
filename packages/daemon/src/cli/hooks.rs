@@ -8,9 +8,9 @@ use std::{
 pub async fn run(provider: &str, event: &str) -> Result<()> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     if [
-        "PASEO_TERMINAL_ID",
-        "PASEO_ACTIVITY_TOKEN",
-        "PASEO_TERMINAL_ACTIVITY_URL",
+        "PSESS_TERMINAL_ID",
+        "PSESS_ACTIVITY_TOKEN",
+        "PSESS_TERMINAL_ACTIVITY_URL",
     ]
     .iter()
     .any(|key| env.get(*key).is_none_or(|v| v.is_empty()))

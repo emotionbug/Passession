@@ -1,5 +1,5 @@
 //! A single-line text field drawn inside a custom view (find, replace, remote location),
-//! Flutter `TextField` with `paseoInputDecoration(size: sm)`: surface2 fill, 6px radius, 8px
+//! Flutter `TextField` with `psessInputDecoration(size: sm)`: surface2 fill, 6px radius, 8px
 //! inset, optional trailing status text.
 
 use makepad_widgets::makepad_draw::event::DigitId;

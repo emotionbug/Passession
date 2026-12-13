@@ -1,4 +1,4 @@
-//! Overlay surfaces: anchored menus (`showPaseoMenu` / `PaseoSelectField`),
+//! Overlay surfaces: anchored menus (`showPsessMenu` / `PsessSelectField`),
 //! adaptive sheets (`showAdaptiveSheet` + `SheetContents`) and the generic
 //! form / report / confirm sheets. Wide layouts get a centered 12px-radius
 //! dialog over a 55% scrim; compact layouts a bottom sheet.
@@ -84,16 +84,16 @@ pub struct Menu {
     pub empty_text: String,
     pub scroll: f64,
     pub style: MenuStyle,
-    /// `showPaseoMenu(compactSheet:)`: compact layouts show a bottom sheet.
+    /// `showPsessMenu(compactSheet:)`: compact layouts show a bottom sheet.
     pub compact_sheet: bool,
 }
 
 /// Which Flutter menu a [`Menu`] reproduces.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuStyle {
-    /// `showPaseoMenu` (dropdown triggers, `SettingsMenuButton`, host picker).
+    /// `showPsessMenu` (dropdown triggers, `SettingsMenuButton`, host picker).
     Menu,
-    /// `showPaseoSelect` (`PaseoSelectField`).
+    /// `showPsessSelect` (`PsessSelectField`).
     Select,
 }
 
@@ -114,7 +114,7 @@ impl Menu {
             compact_sheet: true,
         }
     }
-    /// `PaseoSelectField` picker (see [`MenuStyle::Select`]).
+    /// `PsessSelectField` picker (see [`MenuStyle::Select`]).
     pub fn select(mut self) -> Self {
         self.style = MenuStyle::Select;
         self
@@ -297,19 +297,19 @@ pub fn draw_menu(ui: &mut Ui, menu: &Menu, screen: Rect, view: Rect) -> (Rect, f
         Some(close_menu()),
     );
     match menu.style {
-        MenuStyle::Menu => draw_paseo_menu(ui, menu, screen, view),
+        MenuStyle::Menu => draw_psess_menu(ui, menu, screen, view),
         MenuStyle::Select => draw_select(ui, menu, screen, view),
     }
 }
 
-/// Flutter `showPaseoMenu` + `PaseoMenuItem` (original `MenuSurface` /
+/// Flutter `showPsessMenu` + `PsessMenuItem` (original `MenuSurface` /
 /// `MenuItem`): a surface1 popover with a borderAccent rule, 8px radius,
 /// 4px page inset and 28px rows (40px on compact), each inset 4px with
 /// 8/4 padding, a 6px surface2 hover, a 16px leading slot, 14px label on an
 /// 18px line (two lines at most), trailing muted hint and a 16px check.
 /// Compact layouts with `compact_sheet` get a bottom sheet with a drag
 /// handle and the title header instead.
-fn draw_paseo_menu(ui: &mut Ui, menu: &Menu, screen: Rect, view: Rect) -> (Rect, f64) {
+fn draw_psess_menu(ui: &mut Ui, menu: &Menu, screen: Rect, view: Rect) -> (Rect, f64) {
     let pal = ui.pal;
     let sheet = menu.compact_sheet && ui.compact;
     let row_min = if ui.compact { 40.0 } else { 28.0 };
@@ -513,7 +513,7 @@ fn draw_paseo_menu(ui: &mut Ui, menu: &Menu, screen: Rect, view: Rect) -> (Rect,
     (list, list_h)
 }
 
-/// Flutter `showPaseoSelect` + `_SelectList` / `_SelectItem` (original
+/// Flutter `showPsessSelect` + `_SelectList` / `_SelectItem` (original
 /// `SelectField` popover): at least 220px or the trigger's width, opening
 /// up when fewer than 240px remain below, 120–400px tall, a surface0 panel
 /// with a divider rule and 8px radius; the optional surface1 search row
@@ -1437,7 +1437,7 @@ struct AlertActions {
     confirm: (String, Handler),
 }
 
-/// Material 3 `AlertDialog` with the Paseo theme: `dialogTheme` surface
+/// Material 3 `AlertDialog` with the PSESS theme: `dialogTheme` surface
 /// (surface2 dark, surface0 light, 12px radius), 280–560px wide inside the
 /// 40/24 dialog insets, 24px padding, the 20px semibold title, 16px gap, the
 /// 14px `onSurfaceVariant` (muted) message, 24px gap and end-aligned

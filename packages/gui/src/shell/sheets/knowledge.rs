@@ -6,9 +6,9 @@ use super::{
 use crate::common::{
     PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
 };
-use crate::shell::{PaseoShell, commands, ui::Ui};
+use crate::shell::{PsessShell, commands, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE: usize = 7;
@@ -18,7 +18,7 @@ fn label(key: &str) -> String {
     tr(&format!("knowledge.{key}"))
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
@@ -525,7 +525,7 @@ impl Sheet for Knowledge {
     fn can_go_back(&self) -> bool {
         self.pending.is_none() && !self.trail.is_empty()
     }
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         if !self.graph.data.is_null() && inbox::session_owner(state, &self.target).is_none() {
             self.graph = Graph::default();
             self.trail.clear();

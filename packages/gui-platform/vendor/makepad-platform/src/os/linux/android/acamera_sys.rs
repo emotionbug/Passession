@@ -240,7 +240,7 @@ pub struct AImage {
     _unused: [u8; 0],
 }
 
-// Paseo: libnativewindow exists from API 26; these two symbols are exported by
+// PSESS: libnativewindow exists from API 26; these two symbols are exported by
 // libandroid since API 9.
 #[link(name = "android")]
 extern "C" {

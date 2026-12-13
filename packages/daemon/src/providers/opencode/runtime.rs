@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use super::bridge::Bridge;
 use crate::providers::api::{LaunchContext, ProviderSpec};
 use crate::providers::registry::catalog::refresh_activity;
-use paseo_client::process::{self, CommandSpec, ManagedProcess};
+use psess_client::process::{self, CommandSpec, ManagedProcess};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -128,7 +128,7 @@ impl RuntimeManager {
                 let patch = version[3].trim_start_matches('0');
                 if minor.is_empty() && patch.len() < 2 {
                     bail!(
-                        "OpenCode {}.{}.{} is too old for this Paseo integration. Update OpenCode to 2.0.10 or newer, then refresh the provider in Paseo.",
+                        "OpenCode {}.{}.{} is too old for this PSESS integration. Update OpenCode to 2.0.10 or newer, then refresh the provider in PSESS.",
                         &version[1],
                         &version[2],
                         &version[3]
@@ -201,14 +201,14 @@ impl RuntimeManager {
         fresh: bool,
         generation: Generation,
     ) -> Result<Arc<Runtime>> {
-        let home = paseo_home(&self.spec, context)?;
+        let home = psess_home(&self.spec, context)?;
         let manifest = context
             .map(|c| c.tool_manifest.clone())
             .unwrap_or(Value::Null);
         let dedicated = context.is_some_and(|c| {
             c.env
                 .keys()
-                .any(|key| !matches!(key.as_str(), "PASEO_AGENT_ID" | "PASEO_AGENT_CWD"))
+                .any(|key| !matches!(key.as_str(), "PSESS_AGENT_ID" | "PSESS_AGENT_CWD"))
         }) || has_entries(config.get("mcpServers"))
             || context.is_some_and(|c| has_entries(Some(&c.mcp_servers)));
         // The complete manifest is fixed at plugin import. Session-scoped
@@ -1110,9 +1110,9 @@ fn provider_environment(
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SSE_PORT",
         "CLAUDE_AGENT_SDK_VERSION",
-        "PASEO_NODE_ENV",
-        "PASEO_DESKTOP_MANAGED",
-        "PASEO_SUPERVISED",
+        "PSESS_NODE_ENV",
+        "PSESS_DESKTOP_MANAGED",
+        "PSESS_SUPERVISED",
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",
@@ -1122,20 +1122,20 @@ fn provider_environment(
     environment
 }
 
-fn paseo_home(spec: &ProviderSpec, context: Option<&LaunchContext>) -> Result<PathBuf> {
+fn psess_home(spec: &ProviderSpec, context: Option<&LaunchContext>) -> Result<PathBuf> {
     if let Some(context) = context {
         return Ok(context.home.clone());
     }
     let configured = spec
         .env
-        .get("PASEO_HOME")
+        .get("PSESS_HOME")
         .cloned()
-        .or_else(|| std::env::var("PASEO_HOME").ok());
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("Unable to resolve Paseo home directory"))?;
+        .or_else(|| std::env::var("PSESS_HOME").ok());
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("Unable to resolve PSESS home directory"))?;
     let path = match configured.as_deref() {
         None | Some("~") => {
             if configured.is_none() {
-                home.join(".paseo")
+                home.join(".psess")
             } else {
                 home
             }

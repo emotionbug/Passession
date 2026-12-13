@@ -2,13 +2,13 @@
 
 [中文](index.zh-CN.md)
 
-Paseo's native SDK drives a daemon from your Rust application. It preserves the daemon wire protocol and resource IDs; the application owns connection lifetime, JSON response handling and subscription cleanup.
+PSESS's native SDK drives a daemon from your Rust application. It preserves the daemon wire protocol and resource IDs; the application owns connection lifetime, JSON response handling and subscription cleanup.
 
 | Crate | Purpose |
 | --- | --- |
-| `paseo-client` | Tokio client, local/remote/relay/SSH transports, agent RPCs, internal ownership records, subscriptions, pagination and binary files/terminals. |
-| `paseo-protocol` | Lossless wire messages, native validation, provider catalogs, routing, timeline helpers and encrypted transport codecs. |
-| `paseo-highlight` | Native syntax parsing, borrowed tokens, themes and incremental delivery of completed-document results. |
+| `psess-client` | Tokio client, local/remote/relay/SSH transports, agent RPCs, internal ownership records, subscriptions, pagination and binary files/terminals. |
+| `psess-protocol` | Lossless wire messages, native validation, provider catalogs, routing, timeline helpers and encrypted transport codecs. |
+| `psess-highlight` | Native syntax parsing, borrowed tokens, themes and incremental delivery of completed-document results. |
 
 Use the checkout path dependencies in [Quickstart](quickstart.md). Rust 1.100 and edition 2024 are the workspace baseline. No registry publication is implied. The external agent CLI and its authentication remain separate prerequisites on the daemon machine.
 

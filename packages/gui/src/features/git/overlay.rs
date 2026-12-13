@@ -1,6 +1,6 @@
 //! Git overlays. Menus, confirmations and searchable selects are the shell's
-//! shared overlays (Flutter `showPaseoMenu`, `confirmAction`,
-//! `showPaseoSelect`) under a per-host widget owner; their answers come back
+//! shared overlays (Flutter `showPsessMenu`, `confirmAction`,
+//! `showPsessSelect`) under a per-host widget owner; their answers come back
 //! through [`OverlayHost::poll`]. The two `showAdaptiveSheet` contents of the
 //! git feature — the review comment sheet (`_ReviewCommentSheet`) and the
 //! compact jump-to-file tree (`_jumpToFile`) — are drawn here with the
@@ -123,7 +123,7 @@ impl MenuEntry {
 /// A shared overlay request.
 #[derive(Clone, Debug)]
 pub enum OverlayKind {
-    /// `showPaseoMenu`.
+    /// `showPsessMenu`.
     Menu {
         title: Option<String>,
         anchor: Rect,
@@ -138,7 +138,7 @@ pub enum OverlayKind {
         confirm: String,
         destructive: bool,
     },
-    /// `showPaseoSelect` with its search row (branch switcher).
+    /// `showPsessSelect` with its search row (branch switcher).
     Picker {
         title: String,
         anchor: Rect,
@@ -149,7 +149,7 @@ pub enum OverlayKind {
         placeholder: String,
         empty: String,
     },
-    /// `showPaseoSelect` with prepared options (per-option icons, trailing
+    /// `showPsessSelect` with prepared options (per-option icons, trailing
     /// text, separators): the Git Log ref and author filters.
     Select {
         title: String,
@@ -908,7 +908,7 @@ impl<P> OverlayHost<P> {
             field_width,
             field_height,
         );
-        // paseoInputDecoration: surface2 fill, 8px radius, borderAccent while hovered or focused.
+        // psessInputDecoration: surface2 fill, 8px radius, borderAccent while hovered or focused.
         let focused = cx.has_key_focus(input.area());
         let border = if focused {
             Some((colors.muted, 1.0))

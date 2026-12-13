@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, RequestId};
+use psess_gui_core::{CoreError, RequestId};
 use serde_json::{Value, json};
 
 use crate::common::clock;
@@ -25,7 +25,7 @@ use crate::shell::commands::{self, ShellOverlay};
 use crate::shell::hosts::{self, Host, Status};
 use crate::shell::sheets::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, spinner};
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{PaseoShell, Pending, response_message, sidebar};
+use crate::shell::{PsessShell, Pending, response_message, sidebar};
 use crate::theme::{ControlSize, with_alpha};
 
 /// Pseudo sheet id the page's requests are registered under: no sheet carries it, so
@@ -253,14 +253,14 @@ impl HistoryPage {
         }
     }
 
-    fn target_hosts<'a>(&self, state: &'a paseo_gui_core::CoreState) -> Vec<Host<'a>> {
+    fn target_hosts<'a>(&self, state: &'a psess_gui_core::CoreState) -> Vec<Host<'a>> {
         hosts::hosts(state)
             .into_iter()
             .filter(|h| self.selected_host.is_empty() || h.server_id() == self.selected_host)
             .collect()
     }
 
-    fn reachable_hosts<'a>(&self, state: &'a paseo_gui_core::CoreState) -> Vec<Host<'a>> {
+    fn reachable_hosts<'a>(&self, state: &'a psess_gui_core::CoreState) -> Vec<Host<'a>> {
         self.target_hosts(state)
             .into_iter()
             .filter(|h| h.status() == Status::Connected)
@@ -268,12 +268,12 @@ impl HistoryPage {
     }
 
     /// One gate: a fleet where any host predates history search has no search field.
-    fn search_supported(&self, state: &paseo_gui_core::CoreState) -> bool {
+    fn search_supported(&self, state: &psess_gui_core::CoreState) -> bool {
         let hosts = self.reachable_hosts(state);
         !hosts.is_empty() && hosts.iter().all(|h| h.supports("agentHistorySearch"))
     }
 
-    fn is_searching(&self, state: &paseo_gui_core::CoreState) -> bool {
+    fn is_searching(&self, state: &psess_gui_core::CoreState) -> bool {
         self.search_supported(state) && !self.search.is_empty()
     }
 
@@ -512,7 +512,7 @@ impl HistoryPage {
 // Shell entry points
 
 /// Per event: store changes, the search debounce, scrolling and the search field.
-pub fn tick(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, ui: &mut UiContext) {
+pub fn tick(shell: &mut PsessShell, cx: &mut Cx, event: &Event, ui: &mut UiContext) {
     let Some(mut page) = shell.data.history.take() else {
         return;
     };
@@ -632,7 +632,7 @@ fn is_input(event: &Event) -> bool {
 
 /// Responses routed to the page (requests registered under [`PAGE_SHEET`]).
 pub fn on_response(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     tag: &str,
     result: &Result<Value, CoreError>,
@@ -652,7 +652,7 @@ pub fn on_response(
 
 /// Opens the open History page on `query` (the sidebar's "Search all history"); a no-op
 /// without a History page.
-pub fn search(shell: &mut PaseoShell, cx: &mut Cx, query: &str) {
+pub fn search(shell: &mut PsessShell, cx: &mut Cx, query: &str) {
     let query = query.trim();
     with_page(shell, |page| {
         page.search_field.set_text(cx, query);
@@ -666,7 +666,7 @@ pub fn search(shell: &mut PaseoShell, cx: &mut Cx, query: &str) {
 
 /// A session archived from the session menu: its History row shows the archived badge
 /// without a refetch.
-pub fn mark_archived(shell: &mut PaseoShell, server_id: &str, agent_id: &str) {
+pub fn mark_archived(shell: &mut PsessShell, server_id: &str, agent_id: &str) {
     with_page(shell, |page| {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         for row in page
@@ -679,13 +679,13 @@ pub fn mark_archived(shell: &mut PaseoShell, server_id: &str, agent_id: &str) {
     });
 }
 
-fn with_page(shell: &mut PaseoShell, f: impl FnOnce(&mut HistoryPage)) {
+fn with_page(shell: &mut PsessShell, f: impl FnOnce(&mut HistoryPage)) {
     if let Some(page) = shell.data.history.as_mut() {
         f(page);
     }
 }
 
-pub fn click(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &str) {
+pub fn click(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, id: &str) {
     let state = ui.state.clone();
     let Some(rest) = id.strip_prefix("hist:") else {
         return;
@@ -758,7 +758,7 @@ pub fn click(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &str) 
             }
         }
         "filter" => {
-            // Original `_HostFilter`: `showPaseoSelect` "Filter by host".
+            // Original `_HostFilter`: `showPsessSelect` "Filter by host".
             let p = crate::theme::current_palette();
             let anchor = shell.data.hits.rect_of(&id.to_string()).unwrap_or_default();
             let selected = shell
@@ -811,7 +811,7 @@ pub fn click(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &str) 
 }
 
 /// Host filter answer (`ShellOverlay::HistoryHost`).
-pub fn select_host(shell: &mut PaseoShell, cx: &mut Cx, server_id: &str) {
+pub fn select_host(shell: &mut PsessShell, cx: &mut Cx, server_id: &str) {
     with_page(shell, |page| {
         if page.selected_host != server_id {
             page.selected_host = server_id.to_string();
@@ -823,7 +823,7 @@ pub fn select_host(shell: &mut PaseoShell, cx: &mut Cx, server_id: &str) {
 
 /// Right-click / long-press: the sidebar's session menu (Open, Rename, Archive with its
 /// confirmation, …) for that row.
-pub fn secondary(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, id: &str) {
+pub fn secondary(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, id: &str) {
     let Some(key) = id.strip_prefix("hist:row:") else {
         return;
     };
@@ -930,11 +930,11 @@ fn badge_width(ui: &mut Ui, cx: &mut Cx2d, label: &str, icon: bool) -> f64 {
 }
 
 /// The History page beside the sidebar (wide) or over the shell (compact).
-pub fn draw_page(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, area: Rect) {
+pub fn draw_page(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, area: Rect) {
     let Some(mut page) = shell.data.history.take() else {
         return;
     };
-    let state: Arc<paseo_gui_core::CoreState> = scope
+    let state: Arc<psess_gui_core::CoreState> = scope
         .data
         .get::<UiContext>()
         .map(|ui| ui.state.clone())
@@ -1807,7 +1807,7 @@ fn wide_columns(inner_w: f64) -> [bool; 4] {
 // Import sessions
 
 /// The original import-session sheet: recent provider sessions on a host (or under one
-/// workspace), filterable by provider, imported into Paseo on tap.
+/// workspace), filterable by provider, imported into PSESS on tap.
 pub struct ImportSheet {
     server_id: String,
     scope_cwd: String,
@@ -1831,7 +1831,7 @@ pub struct ImportSheet {
     filter_rect: Rect,
     /// Overlay owner the provider filter menu answers to (unique per sheet).
     owner: String,
-    state: Arc<paseo_gui_core::CoreState>,
+    state: Arc<psess_gui_core::CoreState>,
 }
 
 impl ImportSheet {
@@ -1861,7 +1861,7 @@ impl ImportSheet {
                 overlay_api::WIDGET_OWNER_PREFIX,
                 overlay_api::next_id()
             ),
-            state: Arc::new(paseo_gui_core::CoreState::default()),
+            state: Arc::new(psess_gui_core::CoreState::default()),
         }
     }
 
@@ -1916,7 +1916,7 @@ impl Sheet for ImportSheet {
         560.0
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         self.state = Arc::new(state.clone());
     }
 

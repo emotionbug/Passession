@@ -9,7 +9,7 @@
 //! held; held arrows repeat like a hardware keyboard.
 
 use makepad_widgets::*;
-use paseo_terminal::Key;
+use psess_terminal::Key;
 
 use crate::common::paint::{Font, HitMap, Painter, TextSpec, rect};
 use crate::theme;
@@ -18,11 +18,11 @@ live_design! {
     use link::theme::*;
     use link::shaders::*;
     use link::widgets::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub WaTerminalKeyBar = {{WaTerminalKeyBar}} {
         width: Fill, height: Fit
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 }
 
@@ -377,7 +377,7 @@ impl WaTerminalKeyBarRef {
     pub fn set_state(
         &self,
         cx: &mut Cx,
-        modifiers: paseo_terminal::Modifiers,
+        modifiers: psess_terminal::Modifiers,
         keyboard_visible: bool,
         compact: bool,
     ) {

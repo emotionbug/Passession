@@ -25,7 +25,7 @@ const DESKTOP_ENTRY: &str = "sh.paseo.Paseo";
 static BUS: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
-        .thread_name("paseo-dbus")
+        .thread_name("psess-dbus")
         .enable_all()
         .build()
         .expect("D-Bus runtime")
@@ -62,7 +62,7 @@ pub(crate) fn prepare_process() -> anyhow::Result<()> {
 
 struct SessionsInterface;
 
-#[zbus::interface(name = "sh.paseo.Sessions1")]
+#[zbus::interface(name = "sh.psess.Sessions1")]
 impl SessionsInterface {
     /// GApplication-style command line forwarding from a later launch.
     async fn command_line(&self, argv: Vec<String>, cwd: String) -> bool {
@@ -84,7 +84,7 @@ impl ApplicationInterface {
     }
     async fn open(&self, uris: Vec<String>, _platform_data: HashMap<String, OwnedVariant>) {
         for uri in uris {
-            let activation = if uri.to_ascii_lowercase().starts_with("paseo:") {
+            let activation = if uri.to_ascii_lowercase().starts_with("psess:") {
                 Activation {
                     url: Some(uri),
                     ..Default::default()
@@ -116,20 +116,20 @@ impl ApplicationInterface {
     }
 }
 
-/// my_application.cc `command_line`: a paseo: URL, else the directory after
-/// --open-project/--paseo-project, else the first existing directory argument.
+/// my_application.cc `command_line`: a psess: URL, else the directory after
+/// --open-project/--psess-project, else the first existing directory argument.
 pub(crate) fn parse_activation(argv: &[String], cwd: Option<&Path>, initial: bool) -> Activation {
     let mut index = 1;
     while index < argv.len() {
         let arg = &argv[index];
-        if arg.to_ascii_lowercase().starts_with("paseo:") {
+        if arg.to_ascii_lowercase().starts_with("psess:") {
             return Activation {
                 url: Some(arg.clone()),
                 project_path: None,
                 initial,
             };
         }
-        let candidate = if arg == "--open-project" || arg == "--paseo-project" {
+        let candidate = if arg == "--open-project" || arg == "--psess-project" {
             index += 1;
             match argv.get(index) {
                 Some(value) => value.clone(),
@@ -197,7 +197,7 @@ pub(crate) fn bootstrap(argv: &[String]) -> Bootstrap {
                     connection.call_method(
                         Some(BUS_NAME),
                         OBJECT_PATH,
-                        Some("sh.paseo.Sessions1"),
+                        Some("sh.psess.Sessions1"),
                         "CommandLine",
                         &(argv, cwd),
                     ),
@@ -442,7 +442,7 @@ mod xsmp {
             // The loop thread owns the libraries for as long as the session
             // manager connection is serviced.
             std::thread::Builder::new()
-                .name("paseo-xsmp".into())
+                .name("psess-xsmp".into())
                 .spawn(move || {
                     let _libraries = (sm, ice);
                     let ice_connection = ice_addr as IceConn;

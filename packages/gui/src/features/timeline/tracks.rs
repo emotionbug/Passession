@@ -48,7 +48,7 @@ pub fn control_clearance(compact: bool, height: f64) -> f64 {
 /// subagents/select.ts SubagentRow.
 #[derive(Clone, Debug)]
 pub struct SubagentRow {
-    pub paseo: bool,
+    pub psess: bool,
     pub id: String,
     pub server_id: String,
     pub provider: String,
@@ -75,8 +75,8 @@ pub fn row_label(title: Option<&str>) -> Option<String> {
 
 impl SubagentRow {
     pub fn key(&self) -> String {
-        if self.paseo {
-            format!("paseo:{}:{}", self.server_id, self.id)
+        if self.psess {
+            format!("psess:{}:{}", self.server_id, self.id)
         } else {
             format!("provider:{}", self.id)
         }
@@ -85,7 +85,7 @@ impl SubagentRow {
     /// archive-finished.ts isFinishedSubagent.
     pub fn is_finished(&self) -> bool {
         let s = self.status.as_deref();
-        if self.paseo {
+        if self.psess {
             matches!(s, Some("idle" | "error"))
         } else {
             matches!(s, Some("completed" | "failed" | "canceled"))
@@ -93,7 +93,7 @@ impl SubagentRow {
     }
 
     fn presentation_status(&self) -> Option<&str> {
-        if self.paseo {
+        if self.psess {
             if self.turn_open {
                 return Some("running");
             }
@@ -120,7 +120,7 @@ impl SubagentRow {
 
     pub fn row_subtitle(&self) -> Option<String> {
         let described = row_label(self.description.as_deref()).is_some();
-        if !self.paseo {
+        if !self.psess {
             return row_label(self.subtitle.as_deref()).or_else(|| {
                 if described {
                     row_label(self.title.as_deref())
@@ -719,7 +719,7 @@ fn panel_rows(
                     .hover_hit
                     .as_deref()
                     .is_some_and(|h| h.ends_with(&key));
-                let actions_w = if row.paseo {
+                let actions_w = if row.psess {
                     if model.can_detach { 64.0 } else { 32.0 }
                 } else {
                     0.0
@@ -736,7 +736,7 @@ fn panel_rows(
                 let title = d
                     .kit
                     .layout_clamped(cx, Font::Regular, base, 1.4, &label, text_w, 1);
-                let facts = if row.paseo {
+                let facts = if row.psess {
                     [
                         (row.server_id != model.host_id)
                             .then(|| (model.host_label)(&row.server_id)),
@@ -814,7 +814,7 @@ fn panel_rows(
                     ty += laidout_size(line).y;
                 }
                 cx.end_turtle();
-                if row.paseo && actions_visible {
+                if row.psess && actions_visible {
                     let mut ax = r.pos.x + r.size.x - 8.0 - 28.0;
                     let archive = rect_xywh(ax, cy + (h - 28.0) * 0.5, 28.0, 28.0);
                     let archive_id = format!("subagent-archive:{key}");

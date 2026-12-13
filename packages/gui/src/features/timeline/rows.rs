@@ -22,7 +22,7 @@ use super::tools::{
 use crate::common::transition::tokens;
 use crate::common::widgets::{InlineMetrics, RowMetrics};
 use makepad_widgets::*;
-use paseo_gui_core::CoreHandle;
+use psess_gui_core::CoreHandle;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -60,7 +60,7 @@ pub struct RowContext {
     pub auto_expand_reasoning: bool,
     pub core: CoreHandle,
     pub find: Option<FindTarget>,
-    /// Host agents' titles (Paseo tool target agent titles).
+    /// Host agents' titles (PSESS tool target agent titles).
     pub agent_titles: Rc<HashMap<String, String>>,
     pub footer: LiveFooter,
     pub can_fork_cursor: bool,
@@ -377,7 +377,7 @@ fn glyph_icon(glyph: ToolGlyph) -> &'static str {
         ToolGlyph::Sparkles => "sparkles",
         ToolGlyph::Brain => "brain",
         ToolGlyph::MicVocal => "mic-vocal",
-        ToolGlyph::Paseo => "",
+        ToolGlyph::Psess => "",
         ToolGlyph::Wrench => "wrench",
         ToolGlyph::Plus => "plus",
         ToolGlyph::CircleDot => "circle-dot",
@@ -388,9 +388,9 @@ fn glyph_icon(glyph: ToolGlyph) -> &'static str {
 }
 
 fn draw_glyph(cx: &mut Cx2d, d: &mut Draw, glyph: ToolGlyph, r: Rect, size: f64, color: Vec4) {
-    if glyph == ToolGlyph::Paseo {
+    if glyph == ToolGlyph::Psess {
         let s = size;
-        d.kit.paseo_logo(
+        d.kit.psess_logo(
             cx,
             rect_xywh(r.center().x - s * 0.5, r.center().y - s * 0.5, s, s),
             color,
@@ -640,7 +640,7 @@ fn entry(
         }
         "tool_call" => {
             let target_title =
-                tools::paseo_tool_target_agent_id(str_of(get(item, "name")), get(item, "detail"))
+                tools::psess_tool_target_agent_id(str_of(get(item, "name")), get(item, "detail"))
                     .and_then(|agent| ctx.agent_titles.get(&agent).cloned());
             let presentation =
                 build_tool_call_presentation(item, ctx.cwd.as_deref(), target_title.as_deref());
@@ -2257,7 +2257,7 @@ pub struct SheetHeader {
     pub copy: Option<String>,
 }
 
-/// Draws a badge glyph (Paseo logo or Lucide icon).
+/// Draws a badge glyph (PSESS logo or Lucide icon).
 pub fn paint_glyph(cx: &mut Cx2d, d: &mut Draw, glyph: ToolGlyph, r: Rect, size: f64, color: Vec4) {
     draw_glyph(cx, d, glyph, r, size, color);
 }
@@ -2292,7 +2292,7 @@ pub fn sheet_header(ctx: &RowContext, item: &RowItem, kind: &str) -> Option<Shee
             })
         }
         _ => {
-            let target_title = tools::paseo_tool_target_agent_id(
+            let target_title = tools::psess_tool_target_agent_id(
                 str_of(get(entry_item, "name")),
                 get(entry_item, "detail"),
             )

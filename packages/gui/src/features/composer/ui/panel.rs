@@ -33,7 +33,7 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::theme::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
     use crate::features::composer::ui::draw::DrawComposerImage;
     use crate::features::git::paint::DrawSegment;
     use crate::features::settings::panel::SettingsSheetHost;
@@ -46,7 +46,7 @@ live_design! {
             fn pixel(self) -> vec4 { return vec4(0.0, 0.0, 0.0, 0.0); }
         }
         draw_text: {
-            text_style: <PASEO_FONT_REGULAR> { line_spacing: 1.4 }
+            text_style: <PSESS_FONT_REGULAR> { line_spacing: 1.4 }
             // The hint keeps its colour while focused (TextInput mixes the focus colour
             // over the empty one).
             fn get_color(self) -> vec4 {
@@ -63,7 +63,7 @@ live_design! {
         width: Fill, height: Fit,
         draw_bg: { color: #0000 }
         overlay_bg: { color: #0000 }
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         draw_icon: {
             fn get_color(self) -> vec4 { return self.color; }
         }
@@ -399,8 +399,8 @@ impl Widget for ComposerPanel {
         ui.effects.extend(service::with(|svc| svc.take_effects()));
         if let Event::Actions(actions) = event {
             for action in actions.iter() {
-                if let Some(paseo_gui_platform::PlatformAction::Completed { request, result }) =
-                    action.downcast_ref::<paseo_gui_platform::PlatformAction>()
+                if let Some(psess_gui_platform::PlatformAction::Completed { request, result }) =
+                    action.downcast_ref::<psess_gui_platform::PlatformAction>()
                     && self.ctl().platform_requests.contains_key(request)
                 {
                     let out = self.ctl().handle_platform(ui, *request, result.clone());

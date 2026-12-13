@@ -101,7 +101,7 @@
       "note": "Noto Color Emoji 2.047, noto-emoji 6c211821 (font name table)"
     },
     {
-      "crate": "paseo-gui",
+      "crate": "psess-gui",
       "file": "fonts/NotoSansKR-Regular.otf",
       "sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68",
       "license": "OFL-1.1",
@@ -114,7 +114,7 @@
       "note": "Noto Sans KR 2.004, byte-identical to noto-cjk Sans2.004 Sans/SubsetOTF/KR"
     },
     {
-      "crate": "paseo-gui",
+      "crate": "psess-gui",
       "file": "fonts/NotoSansKR-Bold.otf",
       "sha256": "5a6ceb287ed2fc6cfc6213144ebea68cbd94b20fc9eb873d8486493bf02d9bda",
       "license": "OFL-1.1",
@@ -127,7 +127,7 @@
       "note": "Noto Sans KR 2.004, byte-identical to noto-cjk Sans2.004 Sans/SubsetOTF/KR"
     },
     {
-      "crate": "paseo-gui",
+      "crate": "psess-gui",
       "file": "fonts/Lucide-w300.ttf",
       "sha256": "528e445c720493fd22490eefe7aa2693250828530aee990dd8be7eda33881745",
       "license": "ISC AND MIT",
@@ -145,7 +145,7 @@
       "note": "LucideVariable-w300.ttf from the lucide_icons_flutter 3.1.25 pub archive (same archive digest as the former pubspec.lock); Lucide icons ISC"
     },
     {
-      "crate": "paseo-gui",
+      "crate": "psess-gui",
       "file": "fonts/Jetendard-Regular.ttf",
       "sha256": "2a9eb39d9013fbaf7b6474ae5e37af2de0b4c2a92827cb730ea3c9151dde69c9",
       "license": "OFL-1.1",
@@ -174,7 +174,7 @@
       "note": "Jetendard v0.1.0 (kuskhan/jetendard tag commit dd1998e), unmodified file from release asset Jetendard-TTF.zip (37427141 bytes, SHA-256 399ab416895c01ddc1d43db509d7aa7cede4ad209f597ae8639c6d0194c2b133; the release is not immutable, so the file digest is the binding). Upstream notices: JetBrains Mono 2.304 (patched by Nerd Fonts v3.4.0), Nerd Fonts v3.4.0, Pretendard 1.3.9, Yeomil Mono (implementation basis)."
     },
     {
-      "crate": "paseo-gui",
+      "crate": "psess-gui",
       "file": "fonts/Jetendard-Bold.ttf",
       "sha256": "330f8c4b6d80b13fa4c8eeded163b9169aa0a4a3d07edc52b2219d081932f6d7",
       "license": "OFL-1.1",
@@ -220,7 +220,7 @@
     },
     {
       "name": "app_badge_plus launcher badge port",
-      "path": "packages/gui-platform/android/java/sh/paseo/sessions/PaseoLauncherBadge.java",
+      "path": "packages/gui-platform/android/java/sh/paseo/sessions/PsessLauncherBadge.java",
       "platforms": [
         "android"
       ],
@@ -256,7 +256,7 @@
       "version": "1.0.0",
       "file": "LiberationMono-Regular.ttf",
       "sha256": "3e396ddd3d1c7d3dca1fb16dd64802b32f295f856ac10c0c1f2ab1c738196045",
-      "reason": "Liberation Mono 1.04 is GPL-2.0 with a font exception (Red Hat license agreement). Paseo redirects every code-font use to Jetendard (OFL-1.1) and does not redistribute this file."
+      "reason": "Liberation Mono 1.04 is GPL-2.0 with a font exception (Red Hat license agreement). PSESS redirects every code-font use to Jetendard (OFL-1.1) and does not redistribute this file."
     },
     {
       "crate": "makepad-fonts-chinese-regular",

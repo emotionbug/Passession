@@ -1,6 +1,6 @@
 //! Network.framework's default path monitor (the C API behind `NWPathMonitor`).
 use block2::{Block, RcBlock};
-use paseo_gui_core::CoreHandle;
+use psess_gui_core::CoreHandle;
 use std::{
     cell::RefCell,
     ffi::{c_char, c_void},

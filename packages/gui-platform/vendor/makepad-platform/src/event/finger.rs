@@ -1484,7 +1484,7 @@ impl Event {
 }
 
 #[cfg(test)]
-mod paseo_touch_tests {
+mod psess_touch_tests {
     use super::*;
 
     #[test]

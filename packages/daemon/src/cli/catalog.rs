@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Result, anyhow};
 use clap::{ArgMatches, Command};
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::{Value, json};
 use std::time::Duration;
 mod plugins;
@@ -260,7 +260,7 @@ async fn permit(
     let mut rows = Vec::with_capacity(selected.len());
     for permission in selected {
         let id = text(permission, "id");
-        let ack=client.request_cancellable(json!({"type":"agent_permission_response","agentId":agent["id"],"requestId":id,"response":response}),"agent_permission_resolved",Duration::from_secs(15),context.cancel.clone()).await.map_err(|e|error("PERMISSION_RESPONSE_UNCONFIRMED",format!("Permission response unconfirmed for request {id}: {e}. Use `paseo permit ls` to check whether the request is still pending")))?;
+        let ack=client.request_cancellable(json!({"type":"agent_permission_response","agentId":agent["id"],"requestId":id,"response":response}),"agent_permission_resolved",Duration::from_secs(15),context.cancel.clone()).await.map_err(|e|error("PERMISSION_RESPONSE_UNCONFIRMED",format!("Permission response unconfirmed for request {id}: {e}. Use `psess permit ls` to check whether the request is still pending")))?;
         if ack["agentId"] != agent["id"] {
             return Err(error(
                 "PERMISSION_RESPONSE_UNCONFIRMED",

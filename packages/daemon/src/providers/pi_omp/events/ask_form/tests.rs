@@ -176,7 +176,7 @@ fn form_dialog(html: &str) -> Value {
     json!({"type":"extension_ui_request","id":"form-1","method":"form","html":html,"timeout":300000})
 }
 
-/// The card Paseo shows for OMP's `form` dialog.
+/// The card PSESS shows for OMP's `form` dialog.
 fn form_card(mapper: &mut Mapper, html: &str) -> Value {
     let events = mapper.map(&form_dialog(html));
     let card = events
@@ -794,7 +794,7 @@ fn record_shows_what_was_asked_with_or_without_an_answer() {
 /// Exercise native forms end to end against an installed OMP and its configured model.
 #[test]
 #[ignore = "drives the installed omp and its configured model"]
-fn installed_omp_accepts_paseo_answers() {
+fn installed_omp_accepts_psess_answers() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     type FormCase = (&'static str, fn(&Value) -> Value, Value);

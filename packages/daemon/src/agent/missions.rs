@@ -3,7 +3,7 @@
 use super::{AgentManager, is_busy, profiles, required, storage, teams, text};
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

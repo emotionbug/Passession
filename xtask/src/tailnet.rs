@@ -26,9 +26,9 @@ pub struct NativeBuild {
 
 pub fn library_name(platform: &str) -> Result<&'static str> {
     match platform {
-        "linux" | "android" => Ok("libpaseo_tailscale.so"),
-        "windows" => Ok("paseo_tailscale.dll"),
-        "macos" | "ios" => Ok("libpaseo_tailscale.a"),
+        "linux" | "android" => Ok("libpsess_tailscale.so"),
+        "windows" => Ok("psess_tailscale.dll"),
+        "macos" | "ios" => Ok("libpsess_tailscale.a"),
         _ => bail!("Unsupported embedded Tailscale platform: {platform}"),
     }
 }
@@ -114,10 +114,10 @@ pub fn desktop(platform: &str, minimum: &str) -> Result<NativeBuild> {
         let configured = target_command("go", Some(&desktop))?;
         // Keep Go's compiler separate from target-qualified Rust C compilers:
         // Windows Go cgo uses Zig GNU, while Rust/Ghostty use the MSVC ABI.
-        let compiler = command_env(&configured, "PASEO_CROSS_GO_CC")
-            .context("Cross Tailscale requires a provisioned PASEO_CROSS_GO_CC wrapper")?;
+        let compiler = command_env(&configured, "PSESS_CROSS_GO_CC")
+            .context("Cross Tailscale requires a provisioned PSESS_CROSS_GO_CC wrapper")?;
         target.compiler = which::which(&compiler)
-            .context("Cross Tailscale PASEO_CROSS_GO_CC must name an executable wrapper")?;
+            .context("Cross Tailscale PSESS_CROSS_GO_CC must name an executable wrapper")?;
         for name in ["CFLAGS", "CGO_CFLAGS"] {
             if let Some(flags) = command_env(&configured, name) {
                 target.cflags.push(' ');
@@ -150,7 +150,7 @@ pub fn desktop(platform: &str, minimum: &str) -> Result<NativeBuild> {
         } else if platform == "linux" {
             target
                 .ldflags
-                .push_str(" -Wl,-soname,libpaseo_tailscale.so");
+                .push_str(" -Wl,-soname,libpsess_tailscale.so");
         }
     } else if platform == "macos" {
         let sdk = capture(command("xcrun")?.args(["--sdk", "macosx", "--show-sdk-path"]))?;
@@ -179,7 +179,7 @@ pub fn desktop(platform: &str, minimum: &str) -> Result<NativeBuild> {
         );
         target.compiler_args = format!(" cc -target {cpu}-{platform}-gnu");
         if platform == "linux" {
-            target.ldflags = "-Wl,-soname,libpaseo_tailscale.so".into();
+            target.ldflags = "-Wl,-soname,libpsess_tailscale.so".into();
         }
     }
     build(target)
@@ -211,7 +211,7 @@ pub fn android(triple: &str, compiler: &Path, ndk: &Path) -> Result<NativeBuild>
         compiler_args,
         cflags: "-O2 -g0".into(),
         // Android's 16 KiB page-size devices require aligned load segments.
-        ldflags: "-Wl,-z,max-page-size=16384 -Wl,-soname,libpaseo_tailscale.so".into(),
+        ldflags: "-Wl,-z,max-page-size=16384 -Wl,-soname,libpsess_tailscale.so".into(),
         sdk: fs::read_to_string(ndk.join("source.properties"))?,
     })
 }
@@ -265,7 +265,7 @@ pub(crate) fn pinned_go(source: &Path) -> Result<String> {
 /// prunes and restores the target directory, which collides with Go's read-only
 /// module tree.
 pub(crate) fn go_caches(triple: &str) -> Result<(PathBuf, PathBuf)> {
-    let cache = target_root()?.join("paseo-tailnet");
+    let cache = target_root()?.join("psess-tailnet");
     let pick = |name: &str, default: PathBuf| {
         env::var_os(name)
             .map(PathBuf::from)
@@ -284,7 +284,7 @@ fn build(target: Target) -> Result<NativeBuild> {
         "Install the exact Go toolchain pinned in packages/tailnet/native/go.mod, or set GO",
     )?;
     let pin = pinned_go(&source)?;
-    let directory = target_root()?.join("paseo-tailnet").join(&target.triple);
+    let directory = target_root()?.join("psess-tailnet").join(&target.triple);
     let (modules, go_cache) = go_caches(&target.triple)?;
     fs::create_dir_all(&directory)?;
     let mut base = target_command(&go, target.desktop.as_ref())?;
@@ -478,7 +478,7 @@ fn build(target: Target) -> Result<NativeBuild> {
 
 pub fn require_packaged(executable: &Path, platform: &str) -> Result<()> {
     if platform == "macos" {
-        let legacy = executable.with_file_name("libpaseo_tailscale.dylib");
+        let legacy = executable.with_file_name("libpsess_tailscale.dylib");
         match fs::symlink_metadata(&legacy) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -507,11 +507,11 @@ mod tests {
     #[test]
     fn embedded_library_is_mandatory() {
         let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("paseo-sessions");
+        let executable = directory.path().join("psess-sessions");
         assert!(require_packaged(&executable, "linux").is_err());
-        fs::write(directory.path().join("libpaseo_tailscale.so"), []).unwrap();
+        fs::write(directory.path().join("libpsess_tailscale.so"), []).unwrap();
         assert!(require_packaged(&executable, "linux").is_err());
-        fs::write(directory.path().join("libpaseo_tailscale.so"), b"library").unwrap();
+        fs::write(directory.path().join("libpsess_tailscale.so"), b"library").unwrap();
         require_packaged(&executable, "linux").unwrap();
     }
 
@@ -521,7 +521,7 @@ mod tests {
         let executable = directory.path().join("Passession");
         require_packaged(&executable, "macos").unwrap();
         fs::write(
-            directory.path().join("libpaseo_tailscale.dylib"),
+            directory.path().join("libpsess_tailscale.dylib"),
             b"old library",
         )
         .unwrap();

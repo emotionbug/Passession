@@ -1,19 +1,19 @@
-# paseo-client
+# psess-client
 
-Native asynchronous Rust SDK for an existing Paseo daemon. It provides direct/local/relay/SSH connections, authentication, correlated JSON RPCs, agent/workspace operations, owned observations, reconnection, pagination, and bounded binary file/terminal transport.
+Native asynchronous Rust SDK for an existing PSESS daemon. It provides direct/local/relay/SSH connections, authentication, correlated JSON RPCs, agent/workspace operations, owned observations, reconnection, pagination, and bounded binary file/terminal transport.
 
 Use Rust 1.100 or newer and edition 2024. In an application beside a checkout:
 
 ```toml
 [package]
-name = "paseo-integration"
+name = "psess-integration"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
-paseo-client = { path = "../paseo/packages/client" }
-paseo-protocol = { path = "../paseo/packages/protocol" }
+psess-client = { path = "../psess/packages/client" }
+psess-protocol = { path = "../psess/packages/protocol" }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
@@ -24,18 +24,18 @@ Adjust paths to your checkout. These dependencies do not imply registry publicat
 
 ```rust
 use anyhow::Result;
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use tokio_util::sync::CancellationToken;
 
 async fn connect_remote() -> Result<DaemonClient> {
-    let host = std::env::var("PASEO_HOST")?;
+    let host = std::env::var("PSESS_HOST")?;
     let mut options = ConnectOptions::new(DaemonTarget::Endpoint { host });
-    options.password = std::env::var("PASEO_PASSWORD").ok();
+    options.password = std::env::var("PSESS_PASSWORD").ok();
     DaemonClient::connect(options, CancellationToken::new()).await
 }
 ```
 
-`PASEO_HOST` may be a direct WebSocket endpoint, supported socket/pipe target, SSH target, daemon-generated relay/pairing URL, or registered host ID. `DaemonTarget::select(None, None, false)` instead selects from environment/local discovery. Authentication and encryption are separate: use TLS or a trusted encrypted transport for remote credentials, and preserve the daemon's key pin for relay/encrypted direct access. SSH needs a configured local SSH client and trusted host keys; it never starts the remote daemon.
+`PSESS_HOST` may be a direct WebSocket endpoint, supported socket/pipe target, SSH target, daemon-generated relay/pairing URL, or registered host ID. `DaemonTarget::select(None, None, false)` instead selects from environment/local discovery. Authentication and encryption are separate: use TLS or a trusted encrypted transport for remote credentials, and preserve the daemon's key pin for relay/encrypted direct access. SSH needs a configured local SSH client and trusted host keys; it never starts the remote daemon.
 
 ## API conventions
 

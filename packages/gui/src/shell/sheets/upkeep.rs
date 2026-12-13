@@ -7,13 +7,13 @@ use super::{
     workflows::Body,
 };
 use crate::common::{PanelTarget, UiContext, json as j, tr};
-use crate::shell::{PaseoShell, response_message, ui::Ui};
+use crate::shell::{PsessShell, response_message, ui::Ui};
 use chrono::{DateTime, Local};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

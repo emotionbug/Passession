@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Local, Utc};
 use makepad_widgets::*;
-use paseo_gui_core::CoreState;
-use paseo_gui_platform::PlatformRoute;
+use psess_gui_core::CoreState;
+use psess_gui_platform::PlatformRoute;
 use serde_json::{Value, json};
 
 use crate::common::paint::{Font, rect};
@@ -13,7 +13,7 @@ use crate::shell::sheets::{
     ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, hint, row, row_trailing, separator,
 };
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{Page, PaseoShell, ShellRegion, commands, hosts, sidebar};
+use crate::shell::{Page, PsessShell, ShellRegion, commands, hosts, sidebar};
 use crate::theme::ControlSize;
 
 const PAGE: usize = 20;
@@ -22,7 +22,7 @@ fn label(key: &str) -> String {
     tr(&format!("notificationCenter.{key}"))
 }
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     let sheet = AlertsSheet {
         state: (*ui.state).clone(),
         history: activity::history(&ui.state),
@@ -565,7 +565,7 @@ impl Sheet for AlertsSheet {
         }
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &CoreState) {
         if !std::sync::Arc::ptr_eq(&self.state.prefs, &state.prefs)
             && self.state.prefs.get(HISTORY) != state.prefs.get(HISTORY)
         {

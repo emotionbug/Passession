@@ -14,7 +14,7 @@ use crate::{
     prefs::PlatformPrefs,
 };
 use makepad_widgets::{Cx, Event};
-use paseo_gui_core::CoreEvent;
+use psess_gui_core::CoreEvent;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -32,7 +32,7 @@ const PUSH_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// Events native code raises from any thread; drained on the GUI thread.
 #[derive(Debug, Clone)]
 pub(crate) enum MobileSignal {
-    /// An OS link (`paseo://…`, pairing link) opened the app.
+    /// An OS link (`psess://…`, pairing link) opened the app.
     Link(String),
     /// A notification tap: (delivery identity, application data).
     NotificationTap(String, Map<String, Value>),
@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_connection_link_is_deduplicated_only_until_gui_delivery() {
-        let url = "paseo://pair#offer=example";
+        let url = "psess://pair#offer=example";
         let link = || PlatformEvent::ConnectionLink { url: url.into() };
         let mut routing = Routing::default();
         assert!(routing.route(link()).is_none());

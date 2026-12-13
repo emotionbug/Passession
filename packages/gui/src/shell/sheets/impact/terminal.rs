@@ -1,6 +1,6 @@
 //! A terminal belongs to a directory, not to the last focused agent.
 use super::{
-    Body, PAGE, PanelTarget, PaseoShell, Sheet, SheetFlow, SheetOps, Ui, UiContext, clean, desk,
+    Body, PAGE, PanelTarget, PsessShell, Sheet, SheetFlow, SheetOps, Ui, UiContext, clean, desk,
     inbox, j, open_error, tr,
 };
 use crate::shell::{ShellRegion, hosts};
@@ -31,7 +31,7 @@ fn candidate(tab: &PanelTarget, agent: &Value) -> bool {
 }
 
 pub(crate) fn open_terminal(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     terminal: PanelTarget,

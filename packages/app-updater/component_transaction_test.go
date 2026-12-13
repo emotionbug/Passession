@@ -20,10 +20,10 @@ import (
 // These fixtures execute copied real test executables. Identity is read from
 // each image's own packaged metadata, not echoed from transaction expectations.
 func init() {
-	if os.Getenv("PASEO_COMPONENT_FIXTURE") != "1" {
+	if os.Getenv("PSESS_COMPONENT_FIXTURE") != "1" {
 		return
 	}
-	role := os.Getenv("PASEO_UPDATER_FIXTURE_ROLE")
+	role := os.Getenv("PSESS_UPDATER_FIXTURE_ROLE")
 	if !strings.HasPrefix(role, "component-") {
 		return
 	}
@@ -78,7 +78,7 @@ func init() {
 			os.Exit(86)
 		}
 		if (status.Phase == "checking" || status.Phase == "rollingBack") && status.Phase != lastPhase {
-			if status.Phase == "checking" && os.Getenv("PASEO_COMPONENT_HEALTH") == "unreported" {
+			if status.Phase == "checking" && os.Getenv("PSESS_COMPONENT_HEALTH") == "unreported" {
 				lastPhase = status.Phase
 				continue
 			}
@@ -96,10 +96,10 @@ func init() {
 				}
 				actual[id] = v
 			}
-			if (os.Getenv("PASEO_COMPONENT_HEALTH") == "wrong" || os.Getenv("PASEO_COMPONENT_HEALTH") == "refuse") && status.Phase == "checking" {
+			if (os.Getenv("PSESS_COMPONENT_HEALTH") == "wrong" || os.Getenv("PSESS_COMPONENT_HEALTH") == "refuse") && status.Phase == "checking" {
 				actual["app"] = componentFixtureIdentity("app", "9.0.0")
 			}
-			if status.Phase == "checking" && os.Getenv("PASEO_COMPONENT_HEALTH") == "changed-inventory" {
+			if status.Phase == "checking" && os.Getenv("PSESS_COMPONENT_HEALTH") == "changed-inventory" {
 				if err = os.WriteFile(r.InventoryPath, []byte("{}"), 0600); err != nil {
 					os.Exit(91)
 				}
@@ -120,7 +120,7 @@ func init() {
 			if stop.SchemaVersion != 2 || stop.OperationID != operationID || stop.Nonce != nonce || stop.RestartGroup != "gui" {
 				os.Exit(85)
 			}
-			if os.Getenv("PASEO_COMPONENT_HEALTH") == "refuse" {
+			if os.Getenv("PSESS_COMPONENT_HEALTH") == "refuse" {
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
@@ -205,8 +205,8 @@ func componentFixture(t *testing.T, changed ...string) *componentOperation {
 	if runtime.GOOS != "linux" {
 		t.Skip("real component process fixtures exercise Linux; signed macOS and Windows ACL execution require native runners")
 	}
-	t.Setenv("PASEO_COMPONENT_FIXTURE", "1")
-	t.Setenv("PASEO_UPDATER_FIXTURE_ROLE", "component-gui")
+	t.Setenv("PSESS_COMPONENT_FIXTURE", "1")
+	t.Setenv("PSESS_UPDATER_FIXTURE_ROLE", "component-gui")
 	base := canonicalTemp(t)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
 	root, store, home, opdir := filepath.Join(base, "installed"), filepath.Join(base, "store"), filepath.Join(base, "home"), filepath.Join(base, "operation")
@@ -214,7 +214,7 @@ func componentFixture(t *testing.T, changed ...string) *componentOperation {
 		mustMkdir(t, p)
 	}
 	mustWrite(t, filepath.Join(home, "user-data"), []byte("preserve me"), 0600)
-	t.Setenv("PASEO_HOME", home)
+	t.Setenv("PSESS_HOME", home)
 	target := "linux-x64"
 	if runtime.GOARCH == "arm64" {
 		target = "linux-arm64"
@@ -240,7 +240,7 @@ func componentFixture(t *testing.T, changed ...string) *componentOperation {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := componentRef{ID: id, Target: target, Identity: v, Artifact: componentArtifact{URL: "https://github.com/paseo/fixtures/releases/download/v1.0.0/" + id + ".zip", SHA256: strings.Repeat(string(rune('c'+index)), 64), Size: 1, Format: "zip", OriginTag: "v1.0.0"}, Executable: image, ExecutableSHA256: exeHash, Requires: map[string]uint32{}}
+		c := componentRef{ID: id, Target: target, Identity: v, Artifact: componentArtifact{URL: "https://github.com/psess/fixtures/releases/download/v1.0.0/" + id + ".zip", SHA256: strings.Repeat(string(rune('c'+index)), 64), Size: 1, Format: "zip", OriginTag: "v1.0.0"}, Executable: image, ExecutableSHA256: exeHash, Requires: map[string]uint32{}}
 		writeComponentFixtureDescriptor(t, p, c)
 		r.Current[id] = installedComponent{c, "base/" + id}
 		r.TargetComponents[id] = r.Current[id]
@@ -265,7 +265,7 @@ func componentFixture(t *testing.T, changed ...string) *componentOperation {
 			if e != nil {
 				t.Fatal(e)
 			}
-			c.Artifact = componentArtifact{URL: "https://github.com/paseo/fixtures/releases/download/v2.0.0/" + id + ".zip", SHA256: archiveHash, Size: uint64(st.Size()), Format: "zip", OriginTag: "v2.0.0"}
+			c.Artifact = componentArtifact{URL: "https://github.com/psess/fixtures/releases/download/v2.0.0/" + id + ".zip", SHA256: archiveHash, Size: uint64(st.Size()), Format: "zip", OriginTag: "v2.0.0"}
 			r.TargetComponents[id] = installedComponent{c, "objects/" + archiveHash}
 			r.Staged[id] = archive
 			if id == "app" || id == "tailnet" {
@@ -396,7 +396,7 @@ func TestComponentHandoffAndRollbackRequireExactAckAndProcessExit(t *testing.T) 
 
 func independentComponentFixture(t *testing.T) processIdentity {
 	t.Helper()
-	image := filepath.Join(os.Getenv("PASEO_HOME"), "independent"+exeSuffix())
+	image := filepath.Join(os.Getenv("PSESS_HOME"), "independent"+exeSuffix())
 	fixtureBinary(t, image)
 	p, _ := fixtureProcess(t, image, "component-independent")
 	return p
@@ -511,7 +511,7 @@ func TestComponentGUIRestartCommitsWithoutStoppingIndependentProcess(t *testing.
 	if exited(independent) {
 		t.Fatal("GUI activation stopped the independent process")
 	}
-	home := os.Getenv("PASEO_HOME")
+	home := os.Getenv("PSESS_HOME")
 	if data, err := os.ReadFile(filepath.Join(home, "user-data")); err != nil || string(data) != "preserve me" {
 		t.Fatal("GUI activation modified inherited home data", err)
 	}
@@ -562,7 +562,7 @@ func TestComponentRejectsDaemonChangesAndLegacyRequests(t *testing.T) {
 					ServerID         string `json:"serverId"`
 					DaemonHome       string `json:"daemonHome"`
 					RuntimeProcesses []any  `json:"runtimeProcesses"`
-				}{r, "legacy", os.Getenv("PASEO_HOME"), []any{}}); err != nil {
+				}{r, "legacy", os.Getenv("PSESS_HOME"), []any{}}); err != nil {
 					t.Fatal(err)
 				}
 			} else if kind == "command-field" {
@@ -589,7 +589,7 @@ func TestComponentFailedHealthRestoresCoherentSelection(t *testing.T) {
 		t.Run(health, func(t *testing.T) {
 			o := componentFixture(t, "app")
 			independent := independentComponentFixture(t)
-			t.Setenv("PASEO_COMPONENT_HEALTH", health)
+			t.Setenv("PSESS_COMPONENT_HEALTH", health)
 			o.healthTimeout = 500 * time.Millisecond
 			prepareComponentFixture(t, o)
 			handoffComponentFixture(t, o)
@@ -677,7 +677,7 @@ func TestPinnedComponentInventoryChannel(t *testing.T) {
 		target.Components[id] = componentRef{
 			ID: id, Target: r.Target, Identity: componentFixtureIdentity(id, "1.0.0"),
 			Artifact: componentArtifact{
-				URL: "https://github.com/paseo/fixtures/releases/download/v1.0.0/" + id + ".zip",
+				URL: "https://github.com/psess/fixtures/releases/download/v1.0.0/" + id + ".zip",
 				SHA256: strings.Repeat("a", 64), Size: 1, Format: "zip", OriginTag: "v1.0.0",
 			},
 			Executable: id, ExecutableSHA256: strings.Repeat("b", 64),
@@ -715,7 +715,7 @@ func TestPinnedComponentInventoryChannel(t *testing.T) {
 
 func TestComponentChangedInventoryRollsBackHealthyTrial(t *testing.T) {
 	o := componentFixture(t, "app")
-	t.Setenv("PASEO_COMPONENT_HEALTH", "changed-inventory")
+	t.Setenv("PSESS_COMPONENT_HEALTH", "changed-inventory")
 	prepareComponentFixture(t, o)
 	handoffComponentFixture(t, o)
 	if err := o.activateAndCheck(); err != nil {
@@ -1270,7 +1270,7 @@ func TestComponentHelperQueryRejectsIncorrectActualABI(t *testing.T) {
 
 func TestComponentRollbackRefusalPreservesLiveGUIAndReportsRecovery(t *testing.T) {
 	o := componentFixture(t, "app")
-	t.Setenv("PASEO_COMPONENT_HEALTH", "refuse")
+	t.Setenv("PSESS_COMPONENT_HEALTH", "refuse")
 	o.healthTimeout = 300 * time.Millisecond
 	o.stopTimeout = 100 * time.Millisecond
 	prepareComponentFixture(t, o)
@@ -1332,7 +1332,7 @@ func TestMacTailnetCohortBindsBothDescriptorsToOneImage(t *testing.T) {
 	for _, mutate := range []func(*installedComponent){
 		func(c *installedComponent) { c.Root = "base" },
 		func(c *installedComponent) { c.Component.Artifact.OriginTag = "v2.0.0" },
-		func(c *installedComponent) { c.Component.Executable = "libpaseo_tailscale.dylib" },
+		func(c *installedComponent) { c.Component.Executable = "libpsess_tailscale.dylib" },
 		func(c *installedComponent) { c.Component.ExecutableSHA256 = strings.Repeat("c", 64) },
 	} {
 		candidate := tailnet
@@ -1451,7 +1451,7 @@ func nextComponentFixture(t *testing.T, o *componentOperation, id string) *compo
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Artifact = componentArtifact{URL: "https://github.com/paseo/fixtures/releases/download/v3.0.0/" + id + ".zip", SHA256: archiveHash, Size: uint64(st.Size()), Format: "zip", OriginTag: "v3.0.0"}
+	c.Artifact = componentArtifact{URL: "https://github.com/psess/fixtures/releases/download/v3.0.0/" + id + ".zip", SHA256: archiveHash, Size: uint64(st.Size()), Format: "zip", OriginTag: "v3.0.0"}
 	r.TargetComponents[id] = installedComponent{c, "objects/" + archiveHash}
 	r.Staged = map[string]string{id: archive}
 	r.RestartGroup = map[string]string{"app": "gui", "tailnet": "gui", "update-helper": "none"}[id]
@@ -1577,7 +1577,7 @@ func TestComponentRollbackBeforeCommitRestoresSupersededObjects(t *testing.T) {
 		t.Fatal("first update did not commit", err)
 	}
 	n := nextComponentFixture(t, o, "app")
-	t.Setenv("PASEO_COMPONENT_HEALTH", "wrong")
+	t.Setenv("PSESS_COMPONENT_HEALTH", "wrong")
 	prepareComponentFixture(t, n)
 	handoffComponentFixture(t, n)
 	if err := n.activateAndCheck(); err != nil {

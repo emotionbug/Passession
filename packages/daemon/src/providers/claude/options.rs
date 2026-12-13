@@ -1,7 +1,7 @@
 use super::catalog;
 use crate::providers::api::{LaunchContext, ProviderSpec};
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::CommandSpec;
+use psess_client::process::CommandSpec;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},

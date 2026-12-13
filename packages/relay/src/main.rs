@@ -1,20 +1,20 @@
 use clap::Parser;
-use paseo_relay::{Config, Relay, router};
+use psess_relay::{Config, Relay, router};
 use std::net::SocketAddr;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Paseo opaque WebSocket relay (TLS is terminated at ingress)"
+    about = "PSESS opaque WebSocket relay (TLS is terminated at ingress)"
 )]
 struct Args {
-    #[arg(long, env = "PASEO_RELAY_LISTEN", default_value = "127.0.0.1:8080")]
+    #[arg(long, env = "PSESS_RELAY_LISTEN", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
-    #[arg(long, env = "PASEO_RELAY_MAX_SESSIONS", default_value_t = 4096)]
+    #[arg(long, env = "PSESS_RELAY_MAX_SESSIONS", default_value_t = 4096)]
     max_sessions: usize,
-    #[arg(long, env = "PASEO_RELAY_MAX_SOCKETS", default_value_t = 8192)]
+    #[arg(long, env = "PSESS_RELAY_MAX_SOCKETS", default_value_t = 8192)]
     max_sockets: usize,
-    #[arg(long, env = "PASEO_RELAY_BUFFER_BYTES", default_value_t = 512 * 1024 * 1024)]
+    #[arg(long, env = "PSESS_RELAY_BUFFER_BYTES", default_value_t = 512 * 1024 * 1024)]
     buffer_bytes: usize,
 }
 
@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "paseo_relay=info".into()),
+                .unwrap_or_else(|_| "psess_relay=info".into()),
         )
         .init();
     let args = Args::parse();

@@ -7,15 +7,15 @@ use super::{
 use crate::common::{
     PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
 };
-use crate::shell::{PaseoShell, response_message, ui::Ui};
+use crate::shell::{PsessShell, response_message, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
-use paseo_protocol::agent_team::{
+use psess_gui_core::{CoreError, CoreState};
+use psess_protocol::agent_team::{
     Effort, InvalidTeam, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team,
 };
 use serde_json::{Value, json};
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, agent)) = session_owner(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
@@ -926,7 +926,7 @@ mod tests {
 
     #[test]
     fn stale_project_reply_cannot_replace_an_edited_team() {
-        use paseo_gui_core::DirectorySnapshot;
+        use psess_gui_core::DirectorySnapshot;
         use std::sync::Arc;
 
         let mut state = CoreState::new(json!({"hosts":[{"serverId":"host","directoryKey":1,

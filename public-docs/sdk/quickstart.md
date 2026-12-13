@@ -2,18 +2,18 @@
 
 [中文](quickstart.zh-CN.md) · [SDK overview](index.md)
 
-Use Rust 1.100 or newer. Create an application beside your Paseo checkout and use these path dependencies; adjust paths to your checkout. These instructions do not assume a published crate or release.
+Use Rust 1.100 or newer. Create an application beside your PSESS checkout and use these path dependencies; adjust paths to your checkout. These instructions do not assume a published crate or release.
 
 ```toml
 [package]
-name = "paseo-integration"
+name = "psess-integration"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
-paseo-client = { path = "../paseo/packages/client" }
-paseo-protocol = { path = "../paseo/packages/protocol" }
+psess-client = { path = "../psess/packages/client" }
+psess-protocol = { path = "../psess/packages/protocol" }
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
@@ -22,15 +22,15 @@ tokio-util = "0.7"
 
 ## Connect
 
-Start or select your own development daemon using the [repository instructions](../../README.md). Connecting never starts a daemon. `DaemonTarget::select(None, None, false)` reads `PASEO_HOST` or `PASEO_HOME`, otherwise uses the default local home. Setting both environment variables is ambiguous; select one explicitly. Local discovery reads the daemon's published endpoint and uses its matching local credential. For a remote endpoint, set `PASEO_HOST` and supply the daemon password when required.
+Start or select your own development daemon using the [repository instructions](../../README.md). Connecting never starts a daemon. `DaemonTarget::select(None, None, false)` reads `PSESS_HOST` or `PSESS_HOME`, otherwise uses the default local home. Setting both environment variables is ambiguous; select one explicitly. Local discovery reads the daemon's published endpoint and uses its matching local credential. For a remote endpoint, set `PSESS_HOST` and supply the daemon password when required.
 
 ## Create an agent
 
-Save the following as `src/main.rs`. Install/authenticate the external provider on the daemon host, discover a Codex model using [Providers](providers.md), and set `PASEO_MODEL` to that model's ID. Working directories are paths on the daemon host; replace `current_dir()` for remote use.
+Save the following as `src/main.rs`. Install/authenticate the external provider on the daemon host, discover a Codex model using [Providers](providers.md), and set `PSESS_MODEL` to that model's ID. Working directories are paths on the daemon host; replace `current_dir()` for remote use.
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget, RequestOptions};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget, RequestOptions};
 use serde_json::json;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -39,13 +39,13 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<()> {
     let target = DaemonTarget::select(None, None, false)?;
     let mut options = ConnectOptions::new(target);
-    options.password = std::env::var("PASEO_PASSWORD").ok();
+    options.password = std::env::var("PSESS_PASSWORD").ok();
     let client = DaemonClient::connect(options, CancellationToken::new()).await?;
 
     let result: Result<()> = async {
         let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-        let model = std::env::var("PASEO_MODEL")
-            .context("set PASEO_MODEL to a model ID discovered for codex")?;
+        let model = std::env::var("PSESS_MODEL")
+            .context("set PSESS_MODEL to a model ID discovered for codex")?;
         let created = client.create_agent(json!({
             "config": {"provider": "codex", "model": model, "cwd": cwd},
             "initialPrompt": "Review the current diff and identify its greatest risk."

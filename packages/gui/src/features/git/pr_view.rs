@@ -1,6 +1,6 @@
 //! The pull request pane (original pull_request_panel.dart `PullRequestPanel`
 //! drawing): toolbar, header, checks (or GitLab pipeline), and the activity
-//! timeline. Bodies are `PaseoMarkdown(compact: true)`: the timeline's native
+//! timeline. Bodies are `PsessMarkdown(compact: true)`: the timeline's native
 //! Markdown painter, each body its own selection region.
 
 use super::chrome::{palette, toolbar_band, toolbar_button, ui as ui_px};
@@ -81,7 +81,7 @@ enum PrPurpose {
 pub struct PrView {
     pub target: PanelTarget,
     pub pane: PrPane,
-    core: paseo_gui_core::CoreHandle,
+    core: psess_gui_core::CoreHandle,
     overlay: OverlayHost<PrPurpose>,
     scroll: f64,
     content: f64,
@@ -477,7 +477,7 @@ impl PrView {
         changed
     }
 
-    /// Pointer input over Markdown bodies (original `PaseoMarkdown` inside a
+    /// Pointer input over Markdown bodies (original `PsessMarkdown` inside a
     /// `SelectionArea`): link taps, code copy glyphs, drag / double / triple
     /// tap selection, copy. Returns `Some(redraw)` when a body took the event.
     fn body_event(
@@ -1032,7 +1032,7 @@ impl PrView {
             .unwrap_or(&Value::Null);
         let status = pr_status(state);
         let compact = crate::common::is_compact_layout(cx);
-        // `PaseoMarkdown` look: runtime palette and typography; block gaps follow
+        // `PsessMarkdown` look: runtime palette and typography; block gaps follow
         // the window's compact layout (markdownBlockGap).
         let syntax = ui
             .preference("syntaxTheme")
@@ -1044,8 +1044,8 @@ impl PrView {
             compact,
             mobile: MOBILE,
             list_inset: 12.0,
-            syntax: paseo_highlight::SyntaxThemeId::from_name(syntax)
-                .unwrap_or(paseo_highlight::SyntaxThemeId::One),
+            syntax: psess_highlight::SyntaxThemeId::from_name(syntax)
+                .unwrap_or(psess_highlight::SyntaxThemeId::One),
         });
         self.body_rects.clear();
         // Original `_PaneError`; an offline host is not a checkout without a pull request.
@@ -2473,7 +2473,7 @@ impl PrView {
         );
     }
 
-    /// Original `_markdownBody`: `PaseoMarkdown(data: body, compact: true,
+    /// Original `_markdownBody`: `PsessMarkdown(data: body, compact: true,
     /// onTapLink: _launch)` at `pos`, through the timeline's native Markdown
     /// painter (palette colours, selection, link taps, code copy). Returns its
     /// height; offscreen bodies reuse their last height without drawing.

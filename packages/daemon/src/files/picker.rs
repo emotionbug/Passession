@@ -28,7 +28,7 @@ const HIDDEN: &[&str] = &[
     ".cursor",
     ".github",
     ".opencode",
-    ".paseo",
+    ".psess",
     ".vscode",
 ];
 const IGNORED: &[&str] = &[
@@ -1409,7 +1409,7 @@ mod tests {
     #[tokio::test]
     async fn distinguishes_home_discovery_from_workspace_browsing() {
         let temp = fixture();
-        directory(temp.path(), "projects/paseo");
+        directory(temp.path(), "projects/psess");
         file(temp.path(), "readme.txt");
         assert!(paths(&query(temp.path(), json!({"query": ""})).await).is_empty());
         let response = query(
@@ -1527,11 +1527,11 @@ mod tests {
     #[tokio::test]
     async fn nested_round_robin_reaches_each_sibling_subtree() {
         let temp = fixture();
-        directory(temp.path(), "work/client/team/paseo-desktop");
+        directory(temp.path(), "work/client/team/psess-desktop");
         for index in 0..10 {
             directory(temp.path(), &format!("work/archive/noise-{index:02}"));
         }
-        let input = input(temp.path(), "paseo-desktop");
+        let input = input(temp.path(), "psess-desktop");
         let mut walk = RoundRobin::new(input.root.clone(), input.root.clone(), 1);
         let mut visited = HashSet::from([input.root.clone()]);
         let mut scanned = Vec::new();
@@ -1546,7 +1546,7 @@ mod tests {
         assert!(
             scanned
                 .iter()
-                .any(|p| p == "work/client/team/paseo-desktop")
+                .any(|p| p == "work/client/team/psess-desktop")
         );
     }
 

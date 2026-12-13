@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub(super) const OUTPUT_TOOL: &str = "paseo_structured_output";
+pub(super) const OUTPUT_TOOL: &str = "psess_structured_output";
 #[derive(Default)]
 pub(super) struct Timeline {
     content: HashMap<String, String>,

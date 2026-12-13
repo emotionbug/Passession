@@ -4,7 +4,7 @@ use super::super::{profiles, teams};
 use super::{Job, Mode, Model, Phase, Run, evidence};
 use crate::providers::api::ProviderSpec;
 use anyhow::{Context, Result, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -362,7 +362,7 @@ mod tests {
         let app = AppState::new(
             root.path().join("home"),
             root.path().into(),
-            root.path().join("paseo"),
+            root.path().join("psess"),
         );
         app.config
             .initialize_with_overrides(&json!({"mcpEnabled":true, "mcpInjectIntoAgents":true}))

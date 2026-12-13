@@ -22,7 +22,7 @@ pub(crate) fn log_oracle(args: std::fmt::Arguments<'_>) {
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", target_os = "ios"))]
 pub(crate) fn force_full_redraw() -> bool {
     static FULL_REDRAW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("PASEO_FULL_REDRAW").is_some_and(|value| value == "1")
+        std::env::var_os("PSESS_FULL_REDRAW").is_some_and(|value| value == "1")
     });
     *FULL_REDRAW
 }
@@ -307,7 +307,7 @@ impl DamageFrame {
             {
                 let state = item.state;
                 let shader = &cx.draw_shaders[state.shader.draw_shader_id];
-                log_oracle(format_args!("paseo_damage item frame={frame} ordinal={index} list={:?} slot={} shader={}:{} bounds={:?} old_bounds={:?} changed={} culled={}",
+                log_oracle(format_args!("psess_damage item frame={frame} ordinal={index} list={:?} slot={} shader={}:{} bounds={:?} old_bounds={:?} changed={} culled={}",
                     state.list, state.slot, shader.type_name, shader.class_prop, item.bounds, old.map(|old| old.bounds),
                     old.is_none_or(|old| old.state != state), self.should_cull(index, repair)));
             }

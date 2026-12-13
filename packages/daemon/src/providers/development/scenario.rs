@@ -187,7 +187,7 @@ impl Session {
             }
             let call = format!("{}:steering-replay-shell", t.id);
             let mut detail =
-                json!({"type":"shell","command":"sleep 5","cwd":"/tmp/paseo-mock-load"});
+                json!({"type":"shell","command":"sleep 5","cwd":"/tmp/psess-mock-load"});
             self.timeline(t, tool(call.clone(), "bash", "running", detail.clone()))
                 .await?;
             tokio::time::sleep(Duration::from_millis(5000)).await;
@@ -409,7 +409,7 @@ fn cycle_queue(t: &Turn, cycle: u64, burst: bool) -> VecDeque<Value> {
     push(&mut q, "assistant_message", mid);
     let file = "packages/app/src/hooks/use-scroll-anchor.ts";
     let edit = json!({"type":"edit","filePath":file,"oldString":"const NEAR_BOTTOM_PX = 80;","newString":"const NEAR_BOTTOM_PX = 160;","unifiedDiff":FIXTURES["EditDiff"].as_str().unwrap().replace("${filePath}",file)});
-    let shell = json!({"type":"shell","command":"node scripts/simulate-stream-burst.mjs","cwd":"/tmp/paseo-mock-load","output":"[burst] tick 1 userIsAtBottom=true\n[burst] tick 2 userIsAtBottom=true\n[burst] drag-start isDragging=true\n[burst] tick 3 suppressed\n[burst] drag-end isDragging=false\n","exitCode":0});
+    let shell = json!({"type":"shell","command":"node scripts/simulate-stream-burst.mjs","cwd":"/tmp/psess-mock-load","output":"[burst] tick 1 userIsAtBottom=true\n[burst] tick 2 userIsAtBottom=true\n[burst] drag-start isDragging=true\n[burst] tick 3 suppressed\n[burst] drag-end isDragging=false\n","exitCode":0});
     for (name, detail) in [("edit", edit), ("bash", shell)] {
         for status in ["running", "completed"] {
             q.push_back(tool(

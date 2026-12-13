@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) const MANAGED: &str = ".paseo-managed-files.json";
+pub(super) const MANAGED: &str = ".psess-managed-files.json";
 
 #[derive(Clone)]
 pub(super) struct Targets {

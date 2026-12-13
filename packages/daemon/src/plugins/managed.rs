@@ -1,6 +1,6 @@
 use super::manifest;
 use anyhow::{Context, Result, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -69,7 +69,7 @@ impl ManagedSources {
         let default = config
             .get("pluginRegistryUrl")
             .and_then(Value::as_str)
-            .or_else(|| self.env.get("PASEO_PLUGIN_REGISTRY").map(String::as_str))
+            .or_else(|| self.env.get("PSESS_PLUGIN_REGISTRY").map(String::as_str))
             .unwrap_or("https://plugins.paseo.sh");
         url::Url::parse(default).context("Invalid plugin registry URL")?;
         options["pluginRegistryUrl"] = json!(default.trim_end_matches('/'));
@@ -1029,7 +1029,7 @@ async fn command(
     cwd: &Path,
     env: BTreeMap<String, String>,
 ) -> Result<String> {
-    let result = paseo_client::process::run(
+    let result = psess_client::process::run(
         CommandSpec {
             program: program.to_owned(),
             args,

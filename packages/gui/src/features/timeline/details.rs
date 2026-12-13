@@ -1,6 +1,6 @@
 //! ToolCallDetailsContent painter (tool_call_details.dart): full-bleed shell /
 //! sub-agent / diff blocks, bordered scroll areas for read/write/search/fetch,
-//! plain text sections, Paseo MCP Prompt/Details/Result sections, input/output
+//! plain text sections, PSESS MCP Prompt/Details/Result sections, input/output
 //! JSON groups, the error section and the loading skeleton. Inline details are
 //! capped (400; 200 in overview groups and permission cards) and scroll inside
 //! the cap; long lines never wrap and scroll sideways.
@@ -574,8 +574,8 @@ fn draw_block(
                 .rect(cx, rect_xywh(x, y + h - 1.0, w, 1.0), p.border, 0.0);
             h
         }
-        DetailBlock::Paseo(section) => {
-            // PaseoDetailSection: 16 inset, 12 gap, bottom border; medium title,
+        DetailBlock::Psess(section) => {
+            // PsessDetailSection: 16 inset, 12 gap, bottom border; medium title,
             // content-size prose (1.5) or 120px muted labels beside values.
             let small = d.look.ui(12.0);
             let content = d.look.content();

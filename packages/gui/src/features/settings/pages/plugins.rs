@@ -16,7 +16,7 @@ use crate::features::settings::ui::field::FieldSpec;
 use crate::features::settings::ui::kit::{Ctl, Lead, Ui, Variant, button, row, switch};
 use crate::features::settings::ui::overlay::{Menu, SheetHead, item};
 
-const SOURCE_DOCS: &str = "https://paseo.sh/docs/plugins/reference#plugin-sources";
+const SOURCE_DOCS: &str = "https://github.com/emotionbug/Passession/blob/main/docs/plugins.md";
 
 #[derive(Default)]
 pub struct PluginsState {

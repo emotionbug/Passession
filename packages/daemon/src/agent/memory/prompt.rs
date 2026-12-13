@@ -23,7 +23,10 @@ fn prefix(text: &str, limit: usize) -> &str {
 
 pub(in crate::agent) fn command(text: &str) -> bool {
     let text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    text.is_empty() || text.starts_with(['/', '!']) || text.starts_with("<paseo-system")
+    text.is_empty()
+        || text.starts_with(['/', '!'])
+        || text.starts_with("<psess-system")
+        || text.starts_with("<paseo-system")
 }
 
 fn user_block(block: &Value) -> bool {

@@ -62,9 +62,9 @@ fn validate_directory(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     ensure_private(&metadata)?;
     #[cfg(windows)]
-    paseo_client::windows_security::verify_private_directory(
+    psess_client::windows_security::verify_private_directory(
         directory,
-        paseo_client::windows_security::AllowedDirectoryUsers::CurrentUser,
+        psess_client::windows_security::AllowedDirectoryUsers::CurrentUser,
     )?;
     Ok(())
 }
@@ -128,7 +128,7 @@ fn write(directory: &Path, key: Key) -> Result<()> {
     match builder.create(directory) {
         Ok(()) => {
             #[cfg(windows)]
-            paseo_client::windows_security::restrict_directory_to_current_user(directory)?;
+            psess_client::windows_security::restrict_directory_to_current_user(directory)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),

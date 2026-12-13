@@ -1841,6 +1841,6 @@ mod tests {
     #[test]
     fn middle_ellipsis_keeps_both_ends() {
         assert_eq!(middle_ellipsis("/srv/app", 20), "/srv/app");
-        assert_eq!(middle_ellipsis("/home/me/projects/paseo", 9), "/ho…/paseo");
+        assert_eq!(middle_ellipsis("/home/me/projects/psess", 9), "/ho…/psess");
     }
 }

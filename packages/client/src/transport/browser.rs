@@ -1,8 +1,8 @@
 use super::{Connection, HostError, HostFrame, Queued, Sender};
 use crate::transport::target::{Endpoint, Target};
 use anyhow::{Result, anyhow, bail};
-use paseo_browser::{Socket, SocketEvent};
-use paseo_protocol::crypto::SecurityMode;
+use psess_browser::{Socket, SocketEvent};
+use psess_protocol::crypto::SecurityMode;
 use std::{
     sync::{
         Arc,

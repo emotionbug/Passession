@@ -1613,7 +1613,7 @@ fn detached(event: EventKind, index: usize) -> bool {
 fn transient(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         let name = name.as_encoded_bytes();
-        name.starts_with(b".paseo-watcher-canary-")
+        name.starts_with(b".psess-watcher-canary-")
             || name.starts_with(b".watchman-cookie-")
             || name.starts_with(b"watchman-cookie-")
     })

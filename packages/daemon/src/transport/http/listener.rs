@@ -204,7 +204,7 @@ pub async fn bind(
     } else {
         None
     };
-    let web_dir = std::env::var_os("PASEO_WEB_DIR")
+    let web_dir = std::env::var_os("PSESS_WEB_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| state.executable.parent().map(|parent| parent.join("web")));
@@ -372,12 +372,12 @@ mod tests {
             Target::Tcp { port: 6767, .. }
         ));
         assert!(matches!(
-            parse("unix:///tmp/paseo.sock").unwrap(),
+            parse("unix:///tmp/psess.sock").unwrap(),
             Target::Socket(_)
         ));
-        assert!(matches!(parse(r"\\.\pipe\paseo").unwrap(), Target::Pipe(_)));
+        assert!(matches!(parse(r"\\.\pipe\psess").unwrap(), Target::Pipe(_)));
         assert!(parse("localhost:65536").is_err());
-        assert!(parse(r"C:\paseo.sock").is_err());
+        assert!(parse(r"C:\psess.sock").is_err());
     }
     #[tokio::test]
     async fn loopback_bind_reports_actual_ephemeral_port() {
@@ -443,7 +443,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let app = AppState::new(home, root.path().into(), root.path().join("paseo"));
+            let app = AppState::new(home, root.path().into(), root.path().join("psess"));
             app.config
                 .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
                 .await

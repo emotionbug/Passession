@@ -1,4 +1,4 @@
-// Gradle dependencies of the paseo-gui-platform Java glue. Applied by
+// Gradle dependencies of the psess-gui-platform Java glue. Applied by
 // packaging/android/app/build.gradle.kts (string configuration names: this is
 // an applied script, not a plugin-typed build file).
 dependencies {

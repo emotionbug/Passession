@@ -192,7 +192,7 @@ impl Scripts {
         let config = match config::read(&cwd).await {
             Ok(value) => value,
             Err(error) => {
-                tracing::warn!(%error,workspace_id=id,"Failed to parse paseo.json; treating workspace as having no scripts");
+                tracing::warn!(%error,workspace_id=id,"Failed to parse psess.json; treating workspace as having no scripts");
                 Value::Null
             }
         };
@@ -293,7 +293,7 @@ impl Scripts {
             .iter()
             .find(|(configured, _)| configured == name)
             .map(|(_, script)| script)
-            .ok_or_else(|| anyhow!("Script '{name}' is not configured in paseo.json"))?;
+            .ok_or_else(|| anyhow!("Script '{name}' is not configured in psess.json"))?;
         let key = (id.to_owned(), name.to_owned());
         let existing = self.inner.entries.lock().unwrap().get(&key).cloned();
         if existing.as_ref().is_some_and(|r| r.running) {

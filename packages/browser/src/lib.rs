@@ -1,7 +1,7 @@
 //! Browser bindings of the web client, built for `wasm32-wasip1`.
 //!
-//! The page's `web/boot.js` instantiates the module with the `paseo` imports below and
-//! calls the `paseo_*` exports; the two files change together. Everything here runs on
+//! The page's `web/boot.js` instantiates the module with the `psess` imports below and
+//! calls the `psess_*` exports; the two files change together. Everything here runs on
 //! the page's single thread. Native builds compile this crate empty.
 #![cfg(target_arch = "wasm32")]
 
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod sys {
-    #[link(wasm_import_module = "paseo")]
+    #[link(wasm_import_module = "psess")]
     unsafe extern "C" {
         pub fn ws_open(id: u32, url: *const u8, url_len: usize);
         /// 1 when queued, 0 when the socket is not open (or the browser refused the frame).
@@ -46,7 +46,7 @@ mod sys {
         pub fn webview_run_script(id: u32, script: *const u8, len: usize);
         pub fn webview_blur(id: u32);
         pub fn webview_close(id: u32);
-        /// `(ptr << 32) | len` of a buffer from [`super::paseo_alloc`], or -1 when absent or
+        /// `(ptr << 32) | len` of a buffer from [`super::psess_alloc`], or -1 when absent or
         /// when the browser refused access.
         pub fn storage_get(key: *const u8, key_len: usize) -> i64;
         /// 1 when stored, 0 when the browser refused (quota, private mode).
@@ -63,7 +63,7 @@ mod sys {
         /// `location.href` as [`storage_get`] returns a value.
         pub fn page_url() -> i64;
         /// GET `url` with `headers` (a JSON object), no cookies, no redirects followed, reading at
-        /// most `max_bytes`; answered by `paseo_fetch_done` or `paseo_fetch_failed`.
+        /// most `max_bytes`; answered by `psess_fetch_done` or `psess_fetch_failed`.
         pub fn fetch(
             id: u32,
             url: *const u8,
@@ -85,8 +85,8 @@ mod sys {
             data: *const u8,
             data_len: usize,
         );
-        /// Opens the file chooser; answered by `paseo_pick_file` per file, then `paseo_pick_done(id)`,
-        /// or `paseo_pick_failed(id, …)` when reading a chosen file failed.
+        /// Opens the file chooser; answered by `psess_pick_file` per file, then `psess_pick_done(id)`,
+        /// or `psess_pick_failed(id, …)` when reading a chosen file failed.
         pub fn pick_files(id: u32, accept: *const u8, accept_len: usize, multiple: u32);
         /// 1 when the page prefers a dark color scheme.
         pub fn prefers_dark() -> u32;
@@ -102,11 +102,11 @@ mod sys {
 /// A buffer of `len` bytes for the page to fill. The page hands it back with the call that
 /// names it, which takes ownership.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_alloc(len: usize) -> *mut u8 {
+pub extern "C" fn psess_alloc(len: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; len].into_boxed_slice()).cast()
 }
 
-/// Takes back a buffer from [`paseo_alloc`]; a zero length carries no buffer.
+/// Takes back a buffer from [`psess_alloc`]; a zero length carries no buffer.
 unsafe fn take(ptr: *mut u8, len: usize) -> Vec<u8> {
     if len == 0 || ptr.is_null() {
         return Vec::new();
@@ -211,9 +211,9 @@ impl Drop for Socket {
 }
 
 /// Socket `id` reported `kind` (0 opened, 1 text, 2 binary, 3 failed, 4 closed with `code`).
-/// `data`/`len` is a [`paseo_alloc`] buffer this call owns.
+/// `data`/`len` is a [`psess_alloc`] buffer this call owns.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_ws_event(id: u32, kind: u32, data: *mut u8, len: usize, code: u32) {
+pub extern "C" fn psess_ws_event(id: u32, kind: u32, data: *mut u8, len: usize, code: u32) {
     let data = unsafe { take(data, len) };
     let event = match kind {
         0 => SocketEvent::Opened,
@@ -327,9 +327,9 @@ impl Drop for WebView {
     }
 }
 
-/// JSON or a browser error for `id`; `data` is a [`paseo_alloc`] buffer owned by this call.
+/// JSON or a browser error for `id`; `data` is a [`psess_alloc`] buffer owned by this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_webview_event(id: u32, data: *mut u8, len: usize, failed: u32) {
+pub extern "C" fn psess_webview_event(id: u32, data: *mut u8, len: usize, failed: u32) {
     let data = unsafe { take(data, len) };
     let Ok(data) = std::str::from_utf8(&data) else {
         return;
@@ -476,7 +476,7 @@ fn finish_fetch(id: u32, result: Result<FetchResponse, FetchError>) {
 
 /// Answers [`fetch`] `id` with a response; every buffer is owned by this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_fetch_done(
+pub extern "C" fn psess_fetch_done(
     id: u32,
     status: u32,
     body: *mut u8,
@@ -498,7 +498,7 @@ pub extern "C" fn paseo_fetch_done(
 
 /// Fails [`fetch`] `id`: `kind` 0 network (with `message`), 1 too large, 2 redirect.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_fetch_failed(id: u32, kind: u32, message: *mut u8, message_len: usize) {
+pub extern "C" fn psess_fetch_failed(id: u32, kind: u32, message: *mut u8, message_len: usize) {
     let message = unsafe { take(message, message_len) };
     finish_fetch(
         id,
@@ -586,7 +586,7 @@ pub fn pick_files(
 
 /// One file of [`pick_files`] `id`; every argument buffer is owned by this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_pick_file(
+pub extern "C" fn psess_pick_file(
     id: u32,
     name: *mut u8,
     name_len: usize,
@@ -619,13 +619,13 @@ fn finish_pick(id: u32, result: impl FnOnce(Vec<PickedFile>) -> Result<Vec<Picke
 
 /// Ends [`pick_files`] `id` with the files it reported.
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_pick_done(id: u32) {
+pub extern "C" fn psess_pick_done(id: u32) {
     finish_pick(id, Ok);
 }
 
 /// Fails [`pick_files`] `id`: reading a chosen file failed with `message` (owned by this call).
 #[unsafe(no_mangle)]
-pub extern "C" fn paseo_pick_failed(id: u32, message: *mut u8, message_len: usize) {
+pub extern "C" fn psess_pick_failed(id: u32, message: *mut u8, message_len: usize) {
     let message = String::from_utf8_lossy(&unsafe { take(message, message_len) }).into_owned();
     finish_pick(id, |_| Err(message));
 }

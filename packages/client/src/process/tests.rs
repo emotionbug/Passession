@@ -898,7 +898,7 @@ mod windows {
                 .into_owned(),
             args: vec!["--exact".into(), FIXTURE.into(), "--nocapture".into()],
             cwd: None,
-            env: BTreeMap::from([("PASEO_PROCESS_TEST_MODE".into(), mode.into())]),
+            env: BTreeMap::from([("PSESS_PROCESS_TEST_MODE".into(), mode.into())]),
             clear_env: false,
         }
     }
@@ -907,12 +907,12 @@ mod windows {
     // Without the private role environment this is an ordinary no-op fixture.
     #[test]
     fn child_fixture() {
-        let Ok(mode) = std::env::var("PASEO_PROCESS_TEST_MODE") else {
+        let Ok(mode) = std::env::var("PSESS_PROCESS_TEST_MODE") else {
             return;
         };
         if mode == "args" {
             let expected: Vec<String> =
-                serde_json::from_str(&std::env::var("PASEO_PROCESS_TEST_ARGV").unwrap()).unwrap();
+                serde_json::from_str(&std::env::var("PSESS_PROCESS_TEST_ARGV").unwrap()).unwrap();
             assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), expected);
             println!("ARGUMENTS_OK");
             std::process::exit(0);
@@ -925,8 +925,8 @@ mod windows {
             child = Some(
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", FIXTURE, "--nocapture"])
-                    .env("PASEO_PROCESS_TEST_MODE", "hang")
-                    .env_remove("PASEO_PROCESS_TEST_PID_FILE")
+                    .env("PSESS_PROCESS_TEST_MODE", "hang")
+                    .env_remove("PSESS_PROCESS_TEST_PID_FILE")
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -935,7 +935,7 @@ mod windows {
             );
         }
         let pid = std::process::id();
-        if let Ok(path) = std::env::var("PASEO_PROCESS_TEST_PID_FILE") {
+        if let Ok(path) = std::env::var("PSESS_PROCESS_TEST_PID_FILE") {
             std::fs::write(path, pid.to_string()).unwrap();
         }
         println!(
@@ -975,7 +975,7 @@ mod windows {
     async fn executable_and_batch_script_arguments_preserve_literal_metacharacters() {
         for batch in [false, true] {
             let directory = tempfile::Builder::new()
-                .prefix("paseo %literal% & ! space ")
+                .prefix("psess %literal% & ! space ")
                 .tempdir()
                 .unwrap();
             let mut spec = fixture("args");
@@ -997,7 +997,7 @@ mod windows {
                 .map(String::from),
             );
             spec.env.insert(
-                "PASEO_PROCESS_TEST_ARGV".into(),
+                "PSESS_PROCESS_TEST_ARGV".into(),
                 serde_json::to_string(&spec.args).unwrap(),
             );
             spec.env
@@ -1007,9 +1007,9 @@ mod windows {
             spec.cwd = Some(directory.path().to_path_buf());
             if batch {
                 let script = directory.path().join("provider %literal% & !.cmd");
-                std::fs::write(&script, "@echo off\r\n\"%PASEO_PROCESS_TEST_EXE%\" %*\r\n")
+                std::fs::write(&script, "@echo off\r\n\"%PSESS_PROCESS_TEST_EXE%\" %*\r\n")
                     .unwrap();
-                spec.env.insert("PASEO_PROCESS_TEST_EXE".into(), native);
+                spec.env.insert("PSESS_PROCESS_TEST_EXE".into(), native);
                 spec.program = script.to_string_lossy().into_owned();
             }
             let result = run(
@@ -1065,7 +1065,7 @@ mod windows {
             let pid_file = directory.path().join("pid");
             let mut spec = fixture("hang");
             spec.env.insert(
-                "PASEO_PROCESS_TEST_PID_FILE".into(),
+                "PSESS_PROCESS_TEST_PID_FILE".into(),
                 pid_file.to_string_lossy().into_owned(),
             );
             let cancel = CancellationToken::new();

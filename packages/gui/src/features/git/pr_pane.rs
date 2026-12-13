@@ -12,7 +12,7 @@ use super::store::{GitStore, pr_status};
 use super::wire::{self, Failure};
 use crate::common::UiContext;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreEvent, RequestId};
+use psess_gui_core::{CoreEvent, RequestId};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -344,7 +344,7 @@ impl PrPane {
         cx: &mut Cx,
         store: &mut GitStore,
         query: TimelineQuery,
-        result: &Result<Value, paseo_gui_core::CoreError>,
+        result: &Result<Value, psess_gui_core::CoreError>,
     ) {
         if query.generation != self.timeline_generation {
             return;
@@ -370,7 +370,7 @@ impl PrPane {
         }
     }
 
-    fn on_pipeline(&mut self, generation: u64, result: &Result<Value, paseo_gui_core::CoreError>) {
+    fn on_pipeline(&mut self, generation: u64, result: &Result<Value, psess_gui_core::CoreError>) {
         if generation != self.pipeline_generation {
             return;
         }

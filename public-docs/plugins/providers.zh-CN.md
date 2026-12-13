@@ -8,14 +8,14 @@ nav: Provider 插件
 
 从[快速上手](index.zh-CN.md)开始。本文针对尚未发布的 **0.13.1 源码检出**。Provider 在 daemon 主机的原生可执行文件中运行；原生客户端渲染协议数据，不运行插件 React 组件。现有第一方原生 Provider 仍为内置功能；Kiro 保持禁用，开发插件不会启用它。
 
-完整可运行示例是 [workspace-inspector](../../plugin-examples/workspace-inspector/src/lib.rs)，crate 名为 `paseo-workspace-inspector`。它实现经权限批准的本地 UTF-8 文件统计，不是 AI/模型服务。[快速上手命令](index.zh-CN.md#run-the-repository-example)提供构建、校验和安装步骤。示例有意不声明持久化、转向、配置变更、图片或输出 schema。应参考其真实注册/连接/会话流程，而不是认为它支持所有可选能力。
+完整可运行示例是 [workspace-inspector](../../plugin-examples/workspace-inspector/src/lib.rs)，crate 名为 `psess-workspace-inspector`。它实现经权限批准的本地 UTF-8 文件统计，不是 AI/模型服务。[快速上手命令](index.zh-CN.md#run-the-repository-example)提供构建、校验和安装步骤。示例有意不声明持久化、转向、配置变更、图片或输出 schema。应参考其真实注册/连接/会话流程，而不是认为它支持所有可选能力。
 
 ## 注册直接实现的 Provider {#register-a-direct-provider}
 
 实现公开 [Provider trait](../../packages/plugin/src/provider.rs)：
 
 - `Provider::metadata(&self) -> Metadata`：使用 `Metadata::new(id, label)`，设置适用的描述、`icon_path`、命令及可选能力标志。
-- `Provider::connect(&self, request: Value, events: Events, context: Context) -> Result<Arc<dyn Connection>>`：实现上使用 `#[paseo_plugin::async_trait]`，从 `request.versions`/`request.capabilities` 协商版本和能力子集。
+- `Provider::connect(&self, request: Value, events: Events, context: Context) -> Result<Arc<dyn Connection>>`：实现上使用 `#[psess_plugin::async_trait]`，从 `request.versions`/`request.capabilities` 协商版本和能力子集。
 - `Connection::version() -> u64` 与 `capabilities() -> Vec<String>` 返回协商结果；运行时拒绝宿主未提供的值。
 - `Connection::send(input: Value) -> Result<()>` 接受输入；结果与会话变化通过 `events.emit(event).await` 发送，不是 `send` 返回值。
 - `Connection::close() -> Result<()>` 结束所拥有的会话、生产者任务和子进程，解决待处理权限。`Events::cancellation()` 通知连接关闭，并可中断阻塞的事件发送。
@@ -24,7 +24,7 @@ nav: Provider 插件
 
 ## 启动 Provider CLI {#launch-the-provider-cli}
 
-外部 Agent CLI 是独立产品。使用 `tokio::process::Command` 等 Rust 进程 API，分别传入参数、工作目录，以及 `request.launch` 提供的命令、参数前缀和环境。明确传递解析后的环境，避免意外继承无关凭据，也不要把启动覆盖值当成完整环境。不要用解释器脚本包装 Paseo 插件；`server.executable` 必须仍是原生二进制。
+外部 Agent CLI 是独立产品。使用 `tokio::process::Command` 等 Rust 进程 API，分别传入参数、工作目录，以及 `request.launch` 提供的命令、参数前缀和环境。明确传递解析后的环境，避免意外继承无关凭据，也不要把启动覆盖值当成完整环境。不要用解释器脚本包装 PSESS 插件；`server.executable` 必须仍是原生二进制。
 
 直接实现 `Provider`/`Connection` 时，自行负责平台启动差异、进程树清理和有界等待；旧 JavaScript 的 `spawnProcess`/`execCommand`/`terminateProcess` 函数不是 Rust API。关闭 stdin 请求优雅退出，必要时终止自有进程，不要杀死无关进程。ACP Agent 应使用负责传输与会话生命周期的[原生 ACP 适配器](#adapt-an-acp-agent)。披露所需外部软件，下载/安装前获得用户同意。
 
@@ -70,7 +70,7 @@ nav: Provider 插件
 
 ## 添加持久化与重放 {#add-persistence-and-replay}
 
-仅当底层会话确实可恢复时声明 `session.persistence`。没有 `session.open.persistence` 时新建；存在时恢复对应会话。通过 `session.opened` 或 `session.persistence` 返回不透明持久化值，Paseo 只存储、不解释。
+仅当底层会话确实可恢复时声明 `session.persistence`。没有 `session.open.persistence` 时新建；存在时恢复对应会话。通过 `session.opened` 或 `session.persistence` 返回不透明持久化值，PSESS 只存储、不解释。
 
 `history: "replay"` 时在 `session.ready` 前发送历史完整时间线；`history: "skip"` 不重放。刷新会关闭并以当前配置/持久化重新打开，所以 open 时重读凭据、环境和 MCP 服务器。普通可恢复会话使用 `restoration: "core"`；Provider 拥有的子会话使用 `restoration: "parent"` 和 `parentSessionId`，恢复父会话时重建子会话。不能把临时内存映射宣称为持久化。
 
@@ -90,10 +90,10 @@ nav: Provider 插件
 
 ## 适配 ACP Agent {#adapt-an-acp-agent}
 
-使用 [`paseo_plugin::acp`](../../packages/plugin/src/acp/mod.rs)，它是旧 `runAcpProvider` 功能的原生替代。适配器已实现 `Provider`/`Connection`，在 `plugin.run().await` 前注册即可。已有第一方 ACP 集成也保持原生实现；插件不需要导入 daemon 私有模块，更不能保留 JavaScript worker。
+使用 [`psess_plugin::acp`](../../packages/plugin/src/acp/mod.rs)，它是旧 `runAcpProvider` 功能的原生替代。适配器已实现 `Provider`/`Connection`，在 `plugin.run().await` 前注册即可。已有第一方 ACP 集成也保持原生实现；插件不需要导入 daemon 私有模块，更不能保留 JavaScript worker。
 
 ```rust
-use paseo_plugin::{Plugin, Result, acp::{AcpOptions, AcpProvider}};
+use psess_plugin::{Plugin, Result, acp::{AcpOptions, AcpProvider}};
 
 fn register_acp(plugin: &mut Plugin, command: Vec<String>) -> Result<()> {
     let provider = AcpProvider::command("my-acp", "My ACP agent", command)?
@@ -122,7 +122,7 @@ ACP 客户端声明 `clientCapabilities: {}`，只处理 Agent 发来的 `sessio
 
 ### 供应商转换器 {#vendor-transformers}
 
-使用 `.transformer(implementation)` 按顺序添加扩展，并用 `#[paseo_plugin::async_trait]` 实现 `AcpTransformer`：
+使用 `.transformer(implementation)` 按顺序添加扩展，并用 `#[psess_plugin::async_trait]` 实现 `AcpTransformer`：
 
 - `discover(catalog, AcpContext) -> Result<Value>` 转换发现的目录。
 - `configure(&ConfigChange, AcpContext) -> Result<bool>` 处理模型/模式/思考或 `{id, value}` 设置变更。仅在实际应用后返回 `true`；`false` 交给其他转换器或适配器正常映射。

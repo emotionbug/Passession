@@ -16,7 +16,7 @@ use crate::common::{FileLinkIntent, UiContext, UiEffect};
 use makepad_widgets::makepad_draw::event::{DigitDevice, TAP_COUNT_DISTANCE, TouchState};
 use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
-use paseo_gui_platform::webview::{WebTheme, WebView, WebViewEvent};
+use psess_gui_platform::webview::{WebTheme, WebView, WebViewEvent};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;

@@ -31,18 +31,18 @@ pub(crate) fn acquire_audio_session() -> anyhow::Result<()> {
 pub(crate) fn release_audio_session() {}
 
 pub(crate) fn open_external(_shared: &Arc<Shared>, url: String, done: Completion) {
-    paseo_browser::open_url(&url);
+    psess_browser::open_url(&url);
     done.ok(PlatformValue::Submitted);
 }
 
 pub(crate) fn copy_text(_shared: &Arc<Shared>, text: String, done: Completion) {
-    paseo_browser::clipboard_write(&text);
+    psess_browser::clipboard_write(&text);
     done.ok(PlatformValue::Submitted);
 }
 
 pub(crate) fn pick_files(_shared: &Arc<Shared>, options: PickFilesOptions, done: Completion) {
     let accept = if options.images_only { "image/*" } else { "" };
-    paseo_browser::pick_files(accept, options.multiple, move |result| {
+    psess_browser::pick_files(accept, options.multiple, move |result| {
         let files = result.map(|files| {
             files
                 .into_iter()
@@ -62,7 +62,7 @@ pub(crate) fn pick_files(_shared: &Arc<Shared>, options: PickFilesOptions, done:
 }
 
 pub(crate) fn download_file(name: &str, mime_type: &str, bytes: &[u8], done: Completion) {
-    paseo_browser::download(name, mime_type, bytes);
+    psess_browser::download(name, mime_type, bytes);
     done.ok(PlatformValue::Submitted);
 }
 

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use paseo_protocol::crypto::{
+use psess_protocol::crypto::{
     Frame, HANDSHAKE_TIMEOUT, KeyPair, MAX_WIRE_BYTES, SecureChannel, SecurityMode,
 };
 use std::{

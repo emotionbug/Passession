@@ -1,6 +1,6 @@
 //! Client-boundary compatibility with older daemons (docs/protocol-compatibility.md):
 //! pre-registry workspace grouping (`legacy_workspaces.dart`) and the legacy observation
-//! rules of `PaseoClient._startObservation` / `_legacyMatches` / `_releaseObservation`.
+//! rules of `PsessClient._startObservation` / `_legacyMatches` / `_releaseObservation`.
 use serde_json::{Map, Value, json};
 
 /// Compatibility with daemons predating the workspace registry. IDs are opaque: a Windows

@@ -310,7 +310,7 @@ impl ForgeEngine {
                 return Err(error);
             }
             let Some(lookup) = self.lookup_target(cwd, env, cancel.clone()).await? else {
-                // `getUnavailablePullRequestStatus`: a Paseo-owned worktree without a lookup
+                // `getUnavailablePullRequestStatus`: a PSESS-owned worktree without a lookup
                 // target is an authenticated "no PR"; any other checkout has no branch to ask.
                 if crate::git::command::metadata(cwd, env, cancel.clone())
                     .await

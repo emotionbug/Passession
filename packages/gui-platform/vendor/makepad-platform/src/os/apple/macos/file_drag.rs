@@ -76,7 +76,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let root = std::env::temp_dir()
-                .join(format!("paseo-file-drop-{}-{unique}", std::process::id()));
+                .join(format!("psess-file-drop-{}-{unique}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             for name in [
                 "한글 첨부 파일.txt",

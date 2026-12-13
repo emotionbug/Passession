@@ -1,9 +1,9 @@
-//! Native Agent Client Protocol adapter for standalone Paseo plugins.
+//! Native Agent Client Protocol adapter for standalone PSESS plugins.
 //!
 //! Register [`AcpProvider::command`] for an external ACP executable, or use
 //! [`AcpProvider::connector`] for an owned asynchronous byte transport. Both use
 //! the same bounded JSON-RPC implementation, session lifecycle and transformers.
-//! No JavaScript runtime or dependency on the Paseo daemon is required.
+//! No JavaScript runtime or dependency on the PSESS daemon is required.
 mod mapping;
 mod session;
 mod transport;

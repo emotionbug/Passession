@@ -150,7 +150,7 @@ use {
 };
 pub const FALSE: BOOL = BOOL(0);
 
-/// Paseo: the caption's light/dark appearance (`Cx::set_window_dark_appearance`):
+/// PSESS: the caption's light/dark appearance (`Cx::set_window_dark_appearance`):
 /// 0 until the app picks a theme (the system's light caption), 1 light, 2 dark.
 static DARK_CAPTION: AtomicU8 = AtomicU8::new(0);
 
@@ -186,7 +186,7 @@ pub fn set_dark_appearance(dark: bool) {
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    // Paseo: the cursor's tone follows the theme at once, without waiting for a shape change.
+    // PSESS: the cursor's tone follows the theme at once, without waiting for a shape change.
     WIN32_APP.with(|app| {
         if let Ok(mut app) = app.try_borrow_mut() {
             if let Some(app) = app.as_mut() {
@@ -244,9 +244,9 @@ pub struct Win32App {
     pub event_flow: EventFlow,
     pub dpi_functions: DpiFunctions,
     pub current_cursor: Option<MouseCursor>,
-    /// Paseo: the cursor handle on screen for `current_cursor` and the theme tone.
+    /// PSESS: the cursor handle on screen for `current_cursor` and the theme tone.
     shown_cursor: Option<ShownCursor>,
-    /// Paseo: the pointer left the windows (`WM_MOUSELEAVE`) and no `WM_SETCURSOR` came since.
+    /// PSESS: the pointer left the windows (`WM_MOUSELEAVE`) and no `WM_SETCURSOR` came since.
     pointer_outside: bool,
     pub currently_clicked_window_id: Option<WindowId >,
     pub start_dragging_items: Option<Vec<DragItem >>,
@@ -294,7 +294,7 @@ impl Win32App {
         
         let window_class_name = encode_wide("MakepadWindow\0");
         let instance: HINSTANCE = unsafe {GetModuleHandleW(None).unwrap().into()};
-        // Paseo: the executable's icon resource 1 labels the caption, taskbar and Alt+Tab.
+        // PSESS: the executable's icon resource 1 labels the caption, taskbar and Alt+Tab.
         // Upstream used the stock Windows logo, which stays the fallback without one.
         let app_icon = PCWSTR(1 as *const u16);
         let icon = unsafe {LoadIconW(Some(instance), app_icon).or_else(|_| LoadIconW(None, IDI_WINLOGO)).unwrap()};
@@ -413,7 +413,7 @@ impl Win32App {
             }
             with_win32_app(|app| app.event_callback = Some(callback));
         } else {
-            // Paseo: the callback is running and this message was sent from inside it
+            // PSESS: the callback is running and this message was sent from inside it
             // (a platform op's MoveWindow/ShowWindow, a DPI change, a modal loop).
             with_win32_app(|app| match event {
                 Win32Event::AppGotFocus(window_id) => app.pending_events.focus(window_id, true),
@@ -625,7 +625,7 @@ impl Win32App {
         }
     }
 
-    /// Paseo: re-sets the app's cursor after the native frame showed its own (`WM_SETCURSOR`
+    /// PSESS: re-sets the app's cursor after the native frame showed its own (`WM_SETCURSOR`
     /// over the client area).
     pub fn reapply_mouse_cursor(&mut self) {
         self.pointer_outside = false;
@@ -633,13 +633,13 @@ impl Win32App {
         self.apply_mouse_cursor();
     }
 
-    /// Paseo: `WM_MOUSELEAVE`; upstream recorded `Hidden` here to force the next shape,
+    /// PSESS: `WM_MOUSELEAVE`; upstream recorded `Hidden` here to force the next shape,
     /// which `reapply_mouse_cursor` then showed as no pointer at all on re-entry.
     pub fn mouse_cursor_left(&mut self) {
         self.pointer_outside = true;
     }
 
-    /// Paseo: shows `current_cursor` in the theme's tone. `Hidden` is a null cursor rather
+    /// PSESS: shows `current_cursor` in the theme's tone. `Hidden` is a null cursor rather
     /// than `ShowCursor`, whose display count upstream raised on every shape change, so
     /// hiding never took effect again.
     fn apply_mouse_cursor(&mut self) {
@@ -668,7 +668,7 @@ impl Win32App {
     }
 }
 
-/// Paseo: a system cursor as shown, possibly a recoloured copy this app owns.
+/// PSESS: a system cursor as shown, possibly a recoloured copy this app owns.
 struct ShownCursor {
     cursor: MouseCursor,
     tone: u8,
@@ -676,7 +676,7 @@ struct ShownCursor {
     owned: bool,
 }
 
-/// Paseo: a copy of a system cursor recoloured to contrast with the theme
+/// PSESS: a copy of a system cursor recoloured to contrast with the theme
 /// (`cursor_tone`), or `None` when it already contrasts or cannot be read. The copy keeps
 /// the system image's size, so the user's pointer size and the system scaling apply.
 unsafe fn toned_system_cursor(system: HCURSOR, dark_theme: bool) -> Option<HCURSOR> {
@@ -804,7 +804,7 @@ unsafe fn create_cursor(width: usize, height: usize, pixels: &[u32], x_hotspot: 
 }
 
 impl Win32App {
-    /// Paseo: a theme change re-tones the cursor at once while the pointer is over a window.
+    /// PSESS: a theme change re-tones the cursor at once while the pointer is over a window.
     fn retone_mouse_cursor(&mut self) {
         if !self.pointer_outside {
             self.apply_mouse_cursor();

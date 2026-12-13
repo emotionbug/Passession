@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use makepad_widgets::*;
-use paseo_gui_platform::{PlatformAction, PlatformValue};
+use psess_gui_platform::{PlatformAction, PlatformValue};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 use serde_json::json;
@@ -512,7 +512,7 @@ impl TerminalPanel {
             if let Some(mut view) = output.borrow_mut() {
                 match control {
                     Control::Key(key) => {
-                        view.key(cx, &ctx.core, key, paseo_terminal::Modifiers::default());
+                        view.key(cx, &ctx.core, key, psess_terminal::Modifiers::default());
                     }
                     Control::Modifier(modifier) => {
                         let mut sticky = view.sticky();
@@ -524,7 +524,7 @@ impl TerminalPanel {
                         view.set_sticky(sticky);
                     }
                     Control::Paste => {
-                        if let Some(platform) = paseo_gui_platform::platform() {
+                        if let Some(platform) = psess_gui_platform::platform() {
                             self.paste_request = Some(platform.read_clipboard(false));
                         }
                     }
@@ -690,7 +690,7 @@ impl TerminalPanel {
             exited: bool,
             exit_code: Option<i64>,
             error: Option<String>,
-            sticky: paseo_terminal::Modifiers,
+            sticky: psess_terminal::Modifiers,
             keyboard: bool,
             matches: usize,
             active: Option<usize>,

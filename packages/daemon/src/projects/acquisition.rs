@@ -190,7 +190,7 @@ impl ProjectService {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let staging = parent.join(format!(".paseo-clone-{}", uuid::Uuid::new_v4()));
+        let staging = parent.join(format!(".psess-clone-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir(&staging).await?;
         let app = self.app()?;
         let result = async {
@@ -274,7 +274,7 @@ fn validate_icon(bytes: &[u8]) -> Result<Value> {
 async fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("No icon parent directory")?;
     tokio::fs::create_dir_all(parent).await?;
-    let temp = parent.join(format!(".paseo-icon-{}", uuid::Uuid::new_v4()));
+    let temp = parent.join(format!(".psess-icon-{}", uuid::Uuid::new_v4()));
     let result = async {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)

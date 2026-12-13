@@ -2,11 +2,11 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn native_lock_excludes_node_compatible_writer_before_any_worker_start() {
+fn native_lock_excludes_another_writer_before_any_worker_start() {
     let home = tempfile::tempdir().unwrap();
     let mut lock = lock::PidLock::acquire(home.path()).unwrap();
     let serialized: Value =
-        serde_json::from_slice(&std::fs::read(home.path().join("paseo.pid")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(home.path().join("psess.pid")).unwrap()).unwrap();
     assert_eq!(serialized["pid"], std::process::id());
     assert!(serialized["startedAt"].is_string());
     assert_eq!(serialized["heartbeat"], true);
@@ -16,7 +16,7 @@ fn native_lock_excludes_node_compatible_writer_before_any_worker_start() {
         std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(home.path().join("paseo.pid"))
+            .open(home.path().join("psess.pid"))
             .is_err()
     );
     assert!(lock::PidLock::acquire(home.path()).is_err());
@@ -27,7 +27,19 @@ fn native_lock_excludes_node_compatible_writer_before_any_worker_start() {
         Some("127.0.0.1:4242")
     );
     drop(lock);
-    assert!(!home.path().join("paseo.pid").exists());
+    assert!(!home.path().join("psess.pid").exists());
+}
+
+#[tokio::test]
+async fn explicit_home_with_a_live_previous_supervisor_is_never_claimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let pid = serde_json::to_vec(&json!({"pid":std::process::id()})).unwrap();
+    std::fs::write(home.join("paseo.pid"), &pid).unwrap();
+    assert!(managed::check_profile(&home).await.is_err());
+    assert_eq!(std::fs::read(home.join("paseo.pid")).unwrap(), pid);
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    assert!(read_daemon_instance(&home).await.unwrap().is_none());
 }
 
 #[test]
@@ -37,7 +49,7 @@ fn legacy_live_lock_is_reachable_but_never_signal_authority() {
     let mut legacy = guard.instance.clone();
     legacy.process_start_identity = None;
     std::fs::write(
-        home.path().join("paseo.pid"),
+        home.path().join("psess.pid"),
         serde_json::to_vec(&legacy).unwrap(),
     )
     .unwrap();
@@ -45,7 +57,7 @@ fn legacy_live_lock_is_reachable_but_never_signal_authority() {
     assert!(!identity::verified(&legacy).unwrap());
     assert!(lock::PidLock::acquire(home.path()).is_err());
     drop(guard);
-    assert!(home.path().join("paseo.pid").exists());
+    assert!(home.path().join("psess.pid").exists());
 }
 
 #[test]
@@ -75,7 +87,7 @@ fn release_and_heartbeat_refuse_changed_same_pid_instance() {
     let mut replacement = guard.instance.clone();
     replacement.started_at = "2000-01-01T00:00:00.000Z".into();
     std::fs::write(
-        home.path().join("paseo.pid"),
+        home.path().join("psess.pid"),
         serde_json::to_vec(&replacement).unwrap(),
     )
     .unwrap();
@@ -112,7 +124,7 @@ async fn readiness_is_instance_pinned_cancellable_and_timeout_bounded() {
     );
     guard
         .publish(
-            Some("unix:///isolated/paseo.sock".into()),
+            Some("unix:///isolated/psess.sock".into()),
             Some("server".into()),
         )
         .unwrap();
@@ -132,10 +144,10 @@ async fn readiness_is_instance_pinned_cancellable_and_timeout_bounded() {
 #[test]
 fn invalid_nonempty_lock_is_not_silently_reclaimed() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("paseo.pid"), b"{broken").unwrap();
+    std::fs::write(home.path().join("psess.pid"), b"{broken").unwrap();
     assert!(lock::PidLock::acquire(home.path()).is_err());
     assert_eq!(
-        std::fs::read(home.path().join("paseo.pid")).unwrap(),
+        std::fs::read(home.path().join("psess.pid")).unwrap(),
         b"{broken"
     );
 }
@@ -148,7 +160,7 @@ fn symlinked_pid_file_never_modifies_its_target() {
     let other = tempfile::tempdir().unwrap();
     let target = other.path().join("target");
     std::fs::write(&target, b"untouched").unwrap();
-    symlink(&target, home.path().join("paseo.pid")).unwrap();
+    symlink(&target, home.path().join("psess.pid")).unwrap();
     assert!(lock::PidLock::acquire(home.path()).is_err());
     assert_eq!(std::fs::read(target).unwrap(), b"untouched");
 }
@@ -176,7 +188,7 @@ fn stopping_announcement_carries_intent_and_stays_legacy_compatible() {
         (WorkerExit::Failure, false),
     ] {
         let message = stopping_message("token", exit);
-        assert_eq!(message["type"], "paseo:stopping");
+        assert_eq!(message["type"], "psess:stopping");
         assert_eq!(message["token"], "token");
         // Older supervisors read only `restart`.
         assert_eq!(message["restart"], restart);
@@ -297,6 +309,6 @@ async fn managed_entries_reject_unknown_arguments_before_any_effect() {
         );
     }
     assert!(!directory.path().join("native-installation.json").exists());
-    assert!(!directory.path().join("paseo.pid").exists());
+    assert!(!directory.path().join("psess.pid").exists());
     assert_eq!(managed::probe_report()["version"], crate::VERSION);
 }

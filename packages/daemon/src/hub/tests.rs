@@ -147,7 +147,7 @@ async fn pending_hub_enrollment_does_not_block_transport_start_or_shutdown() {
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    let app = crate::state::AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    let app = crate::state::AppState::new(home.clone(), root.path().into(), root.path().join("psess"));
     app.config
         .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
         .await

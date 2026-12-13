@@ -63,7 +63,7 @@ pub async fn enable_service_scopes() -> Result<Option<String>> {
         slice,
         manager_env,
     };
-    let probe = policy.options(&format!("paseo-probe-{}", std::process::id()));
+    let probe = policy.options(&format!("psess-probe-{}", std::process::id()));
     let output = tokio::process::Command::new(&policy.systemd_run)
         .args(&probe)
         .arg("--")
@@ -130,7 +130,7 @@ impl Policy {
             }
         }
         let name = format!(
-            "paseo-{}-{}-{}",
+            "psess-{}-{}-{}",
             unit_label(&program),
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -229,7 +229,7 @@ mod tests {
         Policy {
             systemd_run: "/usr/bin/systemd-run".into(),
             env: "/usr/bin/env".into(),
-            unit: "paseo.service".into(),
+            unit: "psess.service".into(),
             slice: Some("app.slice".into()),
             manager_env: vec![("XDG_RUNTIME_DIR".into(), "/run/user/1000".into())],
         }
@@ -239,19 +239,19 @@ mod tests {
     fn only_a_user_manager_service_has_a_scope_owner() {
         assert_eq!(
             service_unit(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service\n"
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/psess.service\n"
             ),
-            Some(("paseo.service".into(), Some("app.slice".into())))
+            Some(("psess.service".into(), Some("app.slice".into())))
         );
         assert_eq!(
-            service_unit("0::/user.slice/user-1000.slice/user@1000.service/paseo.service"),
-            Some(("paseo.service".into(), None))
+            service_unit("0::/user.slice/user-1000.slice/user@1000.service/psess.service"),
+            Some(("psess.service".into(), None))
         );
         for foreign in [
-            "0::/system.slice/paseo.service",
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-paseo-42.scope",
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service/worker",
-            "1:name=systemd:/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service",
+            "0::/system.slice/psess.service",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-psess-42.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/psess.service/worker",
+            "1:name=systemd:/user.slice/user-1000.slice/user@1000.service/app.slice/psess.service",
         ] {
             assert_eq!(service_unit(foreign), None, "{foreign}");
         }
@@ -274,12 +274,12 @@ mod tests {
         let command = scoped.args.iter().position(|arg| arg == "--").unwrap();
         assert!(scoped.args[..command].contains(&"--scope".to_owned()));
         assert!(scoped.args[..command].contains(&"--expand-environment=no".to_owned()));
-        assert!(scoped.args[..command].contains(&"--property=BindsTo=paseo.service".to_owned()));
+        assert!(scoped.args[..command].contains(&"--property=BindsTo=psess.service".to_owned()));
         assert!(scoped.args[..command].contains(&"--slice=app.slice".to_owned()));
         assert!(
             scoped.args[..command]
                 .iter()
-                .any(|arg| arg.starts_with("--unit=paseo-omp-"))
+                .any(|arg| arg.starts_with("--unit=psess-omp-"))
         );
         assert_eq!(
             scoped.args[command + 1..],
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn an_unresolvable_program_is_left_to_the_direct_spawn() {
         let missing = CommandSpec {
-            program: "paseo-test-no-such-program".into(),
+            program: "psess-test-no-such-program".into(),
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::from([("PATH".into(), "/nonexistent".into())]),

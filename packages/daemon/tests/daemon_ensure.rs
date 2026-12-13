@@ -9,7 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-const PASEO: &str = env!("CARGO_BIN_EXE_paseo");
+const PSESS: &str = env!("CARGO_BIN_EXE_psess");
 
 // The inherited PATH contains only this fixture. No command may contact the
 // real user manager or write to the real HOME, XDG config, or daemon data.
@@ -32,11 +32,11 @@ case "$1" in
         done
         path="$units/$unit"
         [ -f "$path" ] || exit 1
-        if [ "$unit" = custom-paseo.service ] && [ ! -f "$units/$unit.d/zz-paseo-managed.conf" ]; then
-            entry="$FIXTURE/runtime/paseo"
+        if [ "$unit" = custom-psess.service ] && [ ! -f "$units/$unit.d/zz-psess-managed.conf" ]; then
+            entry="$FIXTURE/runtime/psess"
             args="daemon run --home $FIXTURE_HOME"
         else
-            entry=$(/usr/bin/find "$PASEO_INSTALLATIONS_DIR" -path '*/bin/paseo' -type f)
+            entry=$(/usr/bin/find "$PSESS_INSTALLATIONS_DIR" -path '*/bin/psess' -type f)
             args="__launcher --home $FIXTURE_HOME"
         fi
         printf 'Id=%s\nType=exec\nLoadState=loaded\nFragmentPath=%s\nExecStart={ path=%s ; argv[]=%s %s ; }\nNeedDaemonReload=no\n' "$unit" "$path" "$entry" "$entry" "$args" ;;
@@ -44,7 +44,7 @@ case "$1" in
     enable) : > "$FIXTURE/enabled-$2" ;;
     start)
         [ "$2" = --no-block ]
-        entry=$(/usr/bin/find "$PASEO_INSTALLATIONS_DIR" -path '*/bin/paseo' -type f)
+        entry=$(/usr/bin/find "$PSESS_INSTALLATIONS_DIR" -path '*/bin/psess' -type f)
         "$entry" __launcher --home "$FIXTURE_HOME" </dev/null >"$FIXTURE/service-log" 2>&1 & ;;
     *) exit 2 ;;
 esac
@@ -70,9 +70,9 @@ impl Fixture {
         )
         .unwrap();
         fs::write(runtime.join("complete-runtime-asset"), b"independent copy").unwrap();
-        let image = runtime.join("paseo");
-        if fs::hard_link(PASEO, &image).is_err() {
-            fs::copy(PASEO, &image).unwrap();
+        let image = runtime.join("psess");
+        if fs::hard_link(PSESS, &image).is_err() {
+            fs::copy(PSESS, &image).unwrap();
         }
         fs::write(
             home.join("config.json"),
@@ -99,7 +99,7 @@ impl Fixture {
     }
 
     fn cli(&self) -> Command {
-        let mut command = Command::new(PASEO);
+        let mut command = Command::new(PSESS);
         command
             .env_clear()
             .env("HOME", self.root.path())
@@ -109,7 +109,7 @@ impl Fixture {
             .env("FIXTURE_HOME", &self.home)
             .env("FIXTURE_SYSTEMD", if self.systemd { "yes" } else { "no" })
             .env(
-                "PASEO_INSTALLATIONS_DIR",
+                "PSESS_INSTALLATIONS_DIR",
                 self.root.path().join("installations"),
             )
             .current_dir(self.root.path());
@@ -290,10 +290,10 @@ fn direct_access_saves_both_fields_and_preserves_the_password_and_tcp_port() {
 fn direct_access_errors_leave_non_tcp_and_invalid_config_intact() {
     let fixture = Fixture::new(false);
     let path = fixture.home.join("config.json");
-    let persisted = br#"{"daemon":{"listen":"unix:///private/paseo:9876.sock"}}"#;
+    let persisted = br#"{"daemon":{"listen":"unix:///private/psess:9876.sock"}}"#;
     fs::write(&path, persisted).unwrap();
     let read = success(direct_access(&fixture, &fixture.home, None, &[]));
-    assert_eq!(read["listen"], "unix:///private/paseo:9876.sock");
+    assert_eq!(read["listen"], "unix:///private/psess:9876.sock");
     assert_eq!(read["network"], Value::Null);
     for (input, code) in [
         (
@@ -370,7 +370,7 @@ fn direct_access_reports_overrides_without_saving_them_or_counting_env_auth_as_d
     let path = fixture.home.join("config.json");
     let persisted = br#"{"daemon":{}}"#;
     fs::write(&path, persisted).unwrap();
-    let password_env = [("PASEO_PASSWORD", "env password"), ("PORT", "9091")];
+    let password_env = [("PSESS_PASSWORD", "env password"), ("PORT", "9091")];
     let state = success(direct_access(&fixture, &fixture.home, None, &password_env));
     assert_eq!(state["listen"], "127.0.0.1:9091");
     assert_eq!(state["listenOverridden"], false); // PORT is a fallback, not an override.
@@ -396,8 +396,8 @@ fn direct_access_reports_overrides_without_saving_them_or_counting_env_auth_as_d
     );
 
     let listen_env = [
-        ("PASEO_LISTEN", "desktop.example:9876"),
-        ("PASEO_PASSWORD", " \t"),
+        ("PSESS_LISTEN", "desktop.example:9876"),
+        ("PSESS_PASSWORD", " \t"),
     ];
     let state = success(direct_access(&fixture, &fixture.home, None, &listen_env));
     assert_eq!(state["listen"], "desktop.example:9876");
@@ -434,7 +434,7 @@ fn direct_access_uses_the_live_service_environment_not_the_callers() {
     success(
         fixture
             .ensure(true)
-            .env("PASEO_LISTEN", "localhost:0")
+            .env("PSESS_LISTEN", "localhost:0")
             .output()
             .unwrap(),
     );
@@ -523,18 +523,18 @@ fn direct_access_saved_listen_is_used_on_managed_service_restart() {
     assert_eq!(started["state"], "installed");
     assert_eq!(started["owner"], "systemd-user");
     assert!(started["listen"].as_str().unwrap().starts_with("localhost:"));
-    let unit = fixture.units().join("paseo.service");
+    let unit = fixture.units().join("psess.service");
     let content = fs::read_to_string(&unit).unwrap();
     let selection = fixture.selection();
     assert!(content.contains(selection["control"]["path"].as_str().unwrap()));
     assert!(content.contains("__launcher --home"));
-    assert!(fixture.root.path().join("enabled-paseo.service").exists());
+    assert!(fixture.root.path().join("enabled-psess.service").exists());
     success(fixture.command("stop").output().unwrap());
     let saved = success(direct_access(
         &fixture,
         &fixture.home,
         Some(br#"{"mode":"local"}"#),
-        &[("PASEO_LISTEN", "192.0.2.1:1")],
+        &[("PSESS_LISTEN", "192.0.2.1:1")],
     ));
     assert_eq!(saved["listen"], "127.0.0.1:0");
     assert_eq!(saved["listenOverridden"], false);
@@ -551,14 +551,14 @@ fn direct_access_saved_listen_is_used_on_managed_service_restart() {
     assert_eq!(
         calls
             .lines()
-            .filter(|s| *s == "enable paseo.service")
+            .filter(|s| *s == "enable psess.service")
             .count(),
         1
     );
     assert_eq!(
         calls
             .lines()
-            .filter(|s| *s == "start --no-block paseo.service")
+            .filter(|s| *s == "start --no-block psess.service")
             .count(),
         2
     );
@@ -569,10 +569,10 @@ fn direct_access_saved_listen_is_used_on_managed_service_restart() {
 fn existing_systemd_unit_for_home_is_reused_without_overwriting_original() {
     let fixture = Fixture::new(true);
     fs::create_dir_all(fixture.units()).unwrap();
-    let unit = fixture.units().join("custom-paseo.service");
+    let unit = fixture.units().join("custom-psess.service");
     let original = format!(
         "[Service]\nExecStart={} daemon run --home \"{}\"\n",
-        fixture.runtime.join("paseo").display(),
+        fixture.runtime.join("psess").display(),
         fixture.home.display()
     );
     fs::write(&unit, &original).unwrap();
@@ -580,14 +580,14 @@ fn existing_systemd_unit_for_home_is_reused_without_overwriting_original() {
     assert_eq!(started["owner"], "systemd-user");
     assert_eq!(
         fixture.selection()["registration"]["unit"],
-        "custom-paseo.service"
+        "custom-psess.service"
     );
     assert_eq!(fs::read_to_string(unit).unwrap(), original);
-    assert!(!fixture.units().join("paseo.service").exists());
+    assert!(!fixture.units().join("psess.service").exists());
     assert!(
         fixture
             .units()
-            .join("custom-paseo.service.d/zz-paseo-managed.conf")
+            .join("custom-psess.service.d/zz-psess-managed.conf")
             .exists()
     );
 }
@@ -598,7 +598,7 @@ fn legacy_daemon_waits_for_work_then_migrates_with_same_identity_and_credential(
     let started = success(
         fixture
             .command("start")
-            .env("PASEO_NODE_ENV", "development")
+            .env("PSESS_NODE_ENV", "development")
             .output()
             .unwrap(),
     );
@@ -618,7 +618,7 @@ fn legacy_daemon_waits_for_work_then_migrates_with_same_identity_and_credential(
             .output()
             .unwrap(),
     );
-    let lock_path = fixture.home.join("paseo.pid");
+    let lock_path = fixture.home.join("psess.pid");
     let mut lock = read_json(&lock_path);
     lock["desktopManaged"] = Value::Bool(true);
     // A pre-stage-1 supervisor differs on disk only by this ownership bit;

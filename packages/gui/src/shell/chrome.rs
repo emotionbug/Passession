@@ -1,4 +1,4 @@
-//! Shell chrome (Flutter `PaseoShell.build`, `_header`, `_layout`, `_pane`, `_explorer`,
+//! Shell chrome (Flutter `PsessShell.build`, `_header`, `_layout`, `_pane`, `_explorer`,
 //! `_content`, `_compactExplorerOverlay`, `_welcome`): geometry, drawing and pointer handling
 //! of everything that is not a feature root.
 
@@ -19,7 +19,7 @@ use crate::common::{PanelTarget, Route, UiContext, icons, json as j, layer, tr, 
 use crate::shell::hosts::{self, Host};
 use crate::shell::layout::{Axis, CompactDestination, Layout as WindowLayout, Node};
 use crate::shell::ui::{HitScope, Ui, Variant};
-use crate::shell::{PaseoShell, commands, panels, sidebar};
+use crate::shell::{PsessShell, commands, panels, sidebar};
 use crate::theme::{self, ControlSize, Palette, with_alpha};
 
 /// Geometry of the last frame, for drags and drops.
@@ -131,11 +131,11 @@ fn along(axis: Axis, v: DVec2) -> f64 {
 // ---------------------------------------------------------------------------------------------
 // Titles and icons (Flutter `_title`, `_headerTitle`, `_tabKindLabel`)
 
-fn agent_row<'a>(state: &'a paseo_gui_core::CoreState, target: &PanelTarget) -> Option<&'a Value> {
+fn agent_row<'a>(state: &'a psess_gui_core::CoreState, target: &PanelTarget) -> Option<&'a Value> {
     hosts::host(state, &target.server_id)?.agent(target.id.as_deref()?)
 }
 
-pub fn title(state: &paseo_gui_core::CoreState, target: &PanelTarget) -> String {
+pub fn title(state: &psess_gui_core::CoreState, target: &PanelTarget) -> String {
     if target.kind == "agent"
         && let Some(agent) = agent_row(state, target)
     {
@@ -177,7 +177,7 @@ pub fn title(state: &paseo_gui_core::CoreState, target: &PanelTarget) -> String 
 }
 
 /// `_headerTitle`: an agent header shows the directory's title or "Untitled session".
-pub fn header_title(state: &paseo_gui_core::CoreState, target: &PanelTarget) -> String {
+pub fn header_title(state: &psess_gui_core::CoreState, target: &PanelTarget) -> String {
     if target.kind != "agent" {
         return title(state, target);
     }
@@ -225,7 +225,7 @@ fn in_workspace(tab: Option<&PanelTarget>, workspace: &PanelTarget) -> bool {
 }
 
 /// Supporting views belong to the selected session's host and directory at every width.
-pub fn explorer_keys(shell: &PaseoShell) -> (Vec<String>, Option<String>) {
+pub fn explorer_keys(shell: &PsessShell) -> (Vec<String>, Option<String>) {
     explorer_keys_for(&shell.data)
 }
 
@@ -290,7 +290,7 @@ pub(super) fn visible_tabs(data: &super::Data, explorer: Option<&str>) -> HashSe
 }
 
 /// The focused root: compact explorer → explorer tab; else the focused pane's tab.
-pub fn focused_tab(shell: &PaseoShell) -> Option<String> {
+pub fn focused_tab(shell: &PsessShell) -> Option<String> {
     let explorer = if shell.data.compact
         && shell.data.layout.compact_destination == CompactDestination::Explorer
     {
@@ -313,7 +313,7 @@ pub(super) fn focused_tab_for(data: &super::Data, explorer: Option<&str>) -> Opt
     layout.focused().selected.clone()
 }
 
-pub fn focused_target(shell: &PaseoShell) -> Option<&PanelTarget> {
+pub fn focused_target(shell: &PsessShell) -> Option<&PanelTarget> {
     focused_tab(shell).and_then(|key| shell.data.layout.target(&key))
 }
 
@@ -329,7 +329,7 @@ pub(crate) fn text_line_height(height: f64, font_size: f64) -> f64 {
 /// page layers it laid out. Only invalidated layers repaint; the others replay their retained
 /// draw calls and shell hit regions.
 pub(super) fn draw_live(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     r: Rect,
@@ -385,7 +385,7 @@ pub(super) fn draw_live(
 }
 
 /// Header, banner, tab strips, dividers and empty states; records the layered regions.
-fn draw_chrome(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
+fn draw_chrome(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
     let p = theme::current_palette();
     let state = scope.data.get::<UiContext>().map(|ui| ui.state.clone());
     let chrome = &mut shell.data.chrome;
@@ -492,7 +492,7 @@ fn draw_chrome(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect
     shell.data.chrome.split_minima = split_minima;
 }
 
-fn draw_slot(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, slot: Slot) {
+fn draw_slot(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, slot: Slot) {
     match slot {
         Slot::Sidebar(r) => {
             let Some(state) = scope.data.get::<UiContext>().map(|ui| ui.state.clone()) else {
@@ -539,11 +539,11 @@ fn draw_slot(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, slot: Slo
 /// Makepad appends a primitive to its list's earliest compatible batch, so the first batch of
 /// each shader fixes their stacking. Opening a layer with a transparent box batch keeps
 /// backgrounds under text and icons, as when every region shared the window list.
-fn open_batches(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
+fn open_batches(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect) {
     shell.painter.draw_box.paint(cx, r, Vec4::default(), 0.0);
 }
 
-fn draw_startup_error(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, p: &Palette) {
+fn draw_startup_error(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect, p: &Palette) {
     let t = theme::current_typography();
     let message = crate::shell::startup_error().unwrap_or_else(|| tr("shell.chrome.connecting"));
     let spec = TextSpec::new(Font::Regular, t.ui_size(14.0), p.danger);
@@ -563,7 +563,7 @@ fn draw_startup_error(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, p: &Palett
 
 /// Flutter `MaterialBanner` with the error and a Settings action, in the shared danger alert
 /// styling: tinted danger fill, a `circle-x` glyph and a danger rule.
-fn draw_banner(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, message: &str) -> f64 {
+fn draw_banner(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect, message: &str) -> f64 {
     let p = theme::current_palette();
     let t = theme::current_typography();
     let spec = TextSpec::new(Font::Regular, t.ui_size(14.0), p.foreground);
@@ -618,7 +618,7 @@ fn draw_banner(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, message: &str) ->
     h
 }
 
-pub(crate) fn make_ui(shell: &mut PaseoShell) -> Ui<'_> {
+pub(crate) fn make_ui(shell: &mut PsessShell) -> Ui<'_> {
     let compact = shell.data.compact;
     let data = &mut shell.data;
     Ui {
@@ -670,10 +670,10 @@ fn island(
 }
 
 fn draw_header(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     r: Rect,
 ) {
     let compact = shell.data.compact;
@@ -992,7 +992,7 @@ fn header_subtitle(ui: &mut Ui, cx: &mut Cx2d, r: Rect, project: &str, host: Hos
 }
 
 fn draw_header_git(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     slot: Rect,
@@ -1113,9 +1113,9 @@ fn measure_split_minima(node: &Node, minima: &mut Vec<[DVec2; 2]>) -> DVec2 {
 /// header and banner that `content` starts below.
 #[allow(clippy::too_many_arguments)]
 fn draw_wide(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     content: Rect,
     columns_top: f64,
     page_shown: bool,
@@ -1186,9 +1186,9 @@ fn draw_wide(
 }
 
 fn draw_node(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     node: &Node,
     r: Rect,
     minima: &mut std::slice::Iter<'_, [DVec2; 2]>,
@@ -1266,9 +1266,9 @@ fn split_first(available: f64, ratio: f64, [first, second]: [f64; 2]) -> f64 {
 /// selected root or the empty state.
 #[allow(clippy::too_many_arguments)]
 fn draw_pane(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     pane_id: &str,
     keys: &[String],
     selected: Option<&str>,
@@ -1319,7 +1319,7 @@ fn draw_pane(
 }
 
 /// Mounts a tab root on first use and queues its retained layer.
-fn place_root(shell: &mut PaseoShell, cx: &mut Cx2d, key: &str, r: Rect) {
+fn place_root(shell: &mut PsessShell, cx: &mut Cx2d, key: &str, r: Rect) {
     if !shell.data.panels.contains_key(key) {
         let Some(target) = shell.data.layout.target(key).cloned() else {
             return;
@@ -1355,7 +1355,7 @@ fn place_root(shell: &mut PaseoShell, cx: &mut Cx2d, key: &str, r: Rect) {
 }
 
 /// Draws a mounted tab root in its retained layer.
-fn paint_root(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, key: &str, r: Rect) {
+fn paint_root(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, key: &str, r: Rect) {
     let focused = focused_tab(shell).as_deref() == Some(key);
     let app_active = !shell.data.app_inactive;
     let compact = shell.data.compact;
@@ -1411,7 +1411,7 @@ fn paint_root(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, key: &st
 
 /// Activate retained panels before draw. Draw-list invalidations are ignored during
 /// paint, so waiting until then would capture the old transcript for the transition.
-pub(super) fn sync_panel_activity(shell: &mut PaseoShell, cx: &mut Cx) {
+pub(super) fn sync_panel_activity(shell: &mut PsessShell, cx: &mut Cx) {
     let layout = shell.dispatch_layout();
     if !std::mem::take(&mut shell.data.visibility_sync_pending) {
         return;
@@ -1427,7 +1427,7 @@ pub(super) fn sync_panel_activity(shell: &mut PaseoShell, cx: &mut Cx) {
     }
 }
 
-fn draw_error(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, message: &str) {
+fn draw_error(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect, message: &str) {
     let p = theme::current_palette();
     let t = theme::current_typography();
     let spec = TextSpec::new(Font::Regular, t.ui_size(14.0), p.danger);
@@ -1439,7 +1439,7 @@ fn draw_error(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, message: &str) {
 
 /// `_welcome`: EmptyState "Passession" + new session button. With sessions on a host the
 /// message points to them instead of claiming there are none.
-fn draw_empty(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, has_sessions: bool) {
+fn draw_empty(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect, has_sessions: bool) {
     let mut ui = make_ui(shell);
     let p = ui.p;
     let title = ui.spec(Font::Medium, 18.0, p.foreground);
@@ -1490,7 +1490,7 @@ fn draw_empty(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect, has_sessions: bool
 
 /// The Explorer pane with no directory context (no session focused): a muted, wrapped,
 /// pane-specific note with no call to action, so it never echoes the main empty state.
-fn draw_explorer_empty(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
+fn draw_explorer_empty(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect) {
     let mut ui = make_ui(shell);
     let p = ui.p;
     let spec = ui.spec(Font::Regular, 13.0, p.muted);
@@ -1515,9 +1515,9 @@ fn draw_explorer_empty(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
 /// ellipsis menu and close; the compact Explorer rail uses filled pills.
 #[allow(clippy::too_many_arguments)]
 fn draw_tab_strip(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     pane_id: &str,
     keys: &[String],
     selected: Option<&str>,
@@ -1933,7 +1933,7 @@ fn draw_tab_strip(
 pub fn tab_icon(
     ui: &mut Ui,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     target: &PanelTarget,
     r: Rect,
     color: Vec4,
@@ -1972,7 +1972,7 @@ pub fn tab_icon(
 }
 
 /// Lays out the shown page: the sessions page (shell-drawn) or a mounted page root.
-fn draw_page(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
+fn draw_page(shell: &mut PsessShell, cx: &mut Cx2d, r: Rect) {
     let Some(page) = shell.data.page.clone() else {
         return;
     };
@@ -1992,7 +1992,7 @@ fn draw_page(shell: &mut PaseoShell, cx: &mut Cx2d, r: Rect) {
     shell.data.chrome.slots.push(Slot::Page(r));
 }
 
-fn paint_page(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
+fn paint_page(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect) {
     let Some((page, widget)) = shell.data.page_root.clone() else {
         return;
     };
@@ -2025,9 +2025,9 @@ fn paint_page(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, r: Rect)
 }
 
 fn draw_compact(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     content: Rect,
     page_shown: bool,
 ) {
@@ -2059,7 +2059,7 @@ fn draw_compact(
 /// Compact Explorer overlay (`_compactExplorerOverlay`): slides from the right over a 50%
 /// black backdrop. Drawn by the overlay layer so it covers the conversation.
 pub fn draw_compact_explorer(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     window: Rect,
@@ -2161,7 +2161,7 @@ pub fn draw_compact_explorer(
     place_explorer(shell, cx);
 }
 
-pub(super) fn accessibility_explorer_root(shell: &PaseoShell) -> Option<DrawListId> {
+pub(super) fn accessibility_explorer_root(shell: &PsessShell) -> Option<DrawListId> {
     (!shell.data.chrome.explorer.is_moving())
         .then(|| {
             shell
@@ -2177,7 +2177,7 @@ pub(super) fn accessibility_explorer_root(shell: &PaseoShell) -> Option<DrawList
 // ---------------------------------------------------------------------------------------------
 // Events
 
-pub(crate) fn sidebar_visible(shell: &PaseoShell) -> bool {
+pub(crate) fn sidebar_visible(shell: &PsessShell) -> bool {
     if matches!(
         shell.data.page.as_ref(),
         Some(crate::shell::Page::Settings { .. })
@@ -2194,7 +2194,7 @@ pub(crate) fn sidebar_visible(shell: &PaseoShell) -> bool {
 
 /// The wide sidebar toggle. A sidebar that stepped aside for the Explorer comes back by closing
 /// the Explorer, rather than the toggle silently "hiding" what is already out of sight.
-pub(crate) fn toggle_wide_sidebar(shell: &mut PaseoShell) {
+pub(crate) fn toggle_wide_sidebar(shell: &mut PsessShell) {
     if shell.data.chrome.sidebar_stepped_aside && shell.data.layout.explorer_visible {
         shell.data.layout.show_explorer(false);
     } else {
@@ -2204,7 +2204,7 @@ pub(crate) fn toggle_wide_sidebar(shell: &mut PaseoShell) {
 }
 
 /// Pointer handling for chrome ids recorded in `shell.data.hits`.
-pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+pub fn handle_event(shell: &mut PsessShell, cx: &mut Cx, event: &Event, scope: &mut Scope) {
     let sidebar_visible = sidebar_visible(shell);
     if !sidebar_visible {
         shell.data.sidebar.stop_motion();
@@ -2368,7 +2368,7 @@ pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &
     }
 }
 
-fn start_drag(shell: &mut PaseoShell, id: Option<&str>, abs: DVec2) {
+fn start_drag(shell: &mut PsessShell, id: Option<&str>, abs: DVec2) {
     let chrome = &mut shell.data.chrome;
     chrome.drag = match id {
         Some(id) if id.starts_with("split:") => {
@@ -2406,7 +2406,7 @@ fn start_drag(shell: &mut PaseoShell, id: Option<&str>, abs: DVec2) {
     };
 }
 
-fn update_drag(shell: &mut PaseoShell, abs: DVec2) -> bool {
+fn update_drag(shell: &mut PsessShell, abs: DVec2) -> bool {
     let chrome = &mut shell.data.chrome;
     let Some(drag) = chrome.drag.as_mut() else {
         return false;
@@ -2464,7 +2464,7 @@ fn update_drag(shell: &mut PaseoShell, abs: DVec2) -> bool {
 }
 
 /// Ends a drag: tab drops move the tab (reorder within the strip, or `moveTab`).
-fn finish_drag(shell: &mut PaseoShell, cx: &mut Cx, abs: DVec2) -> bool {
+fn finish_drag(shell: &mut PsessShell, cx: &mut Cx, abs: DVec2) -> bool {
     let Some(drag) = shell.data.chrome.drag.take() else {
         return false;
     };
@@ -2543,7 +2543,7 @@ fn finish_drag(shell: &mut PaseoShell, cx: &mut Cx, abs: DVec2) -> bool {
     }
 }
 
-fn place_explorer(shell: &PaseoShell, cx: &mut Cx) {
+fn place_explorer(shell: &PsessShell, cx: &mut Cx) {
     let chrome = &shell.data.chrome;
     let visual = Intent::OpenExplorer
         .resolve()
@@ -2562,7 +2562,7 @@ fn place_explorer(shell: &PaseoShell, cx: &mut Cx) {
     crate::common::overlay::update_scrim(cx, chrome.explorer_scrim, (visual.scrim * 0.5) as f32);
 }
 
-pub(crate) fn animate_explorer(shell: &mut PaseoShell, cx: &mut Cx, event: &Event) {
+pub(crate) fn animate_explorer(shell: &mut PsessShell, cx: &mut Cx, event: &Event) {
     let open = shell.data.compact
         && shell.data.page.is_none()
         && shell.data.layout.compact_destination == CompactDestination::Explorer;
@@ -2591,7 +2591,7 @@ pub(crate) fn animate_explorer(shell: &mut PaseoShell, cx: &mut Cx, event: &Even
     }
 }
 
-fn pane_at(shell: &PaseoShell, abs: DVec2) -> Option<String> {
+fn pane_at(shell: &PsessShell, abs: DVec2) -> Option<String> {
     shell
         .data
         .chrome
@@ -2605,11 +2605,11 @@ fn pane_at(shell: &PaseoShell, abs: DVec2) -> Option<String> {
 /// itself (terminal, editor, chat). Runs before panels see the event. A mouse focuses on press;
 /// a touch only on a tap released in the pane it started in, so drags never retarget the pane.
 /// A press on a floating surface belongs to that surface, whichever pane lies under it.
-pub(crate) fn observe_pane_focus(shell: &mut PaseoShell, cx: &Cx, event: &Event) {
+pub(crate) fn observe_pane_focus(shell: &mut PsessShell, cx: &Cx, event: &Event) {
     const TAP_SLOP: f64 = 12.0;
     let window = shell.data.os_window;
     let area = shell.data.overlays.area;
-    let pane_at = |shell: &PaseoShell, abs: DVec2| {
+    let pane_at = |shell: &PsessShell, abs: DVec2| {
         pane_at(shell, abs).filter(|_| !cx.pointer_shielded(area, abs))
     };
     match event {

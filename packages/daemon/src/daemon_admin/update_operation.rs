@@ -174,7 +174,7 @@ fn validate_id(id: &str) -> Result<()> {
 pub async fn status(home: &Path, operation_id: &str) -> Result<Value> {
     validate_id(operation_id)?;
     let mut operation = journal::read(home, operation_id).await?.ok_or_else(|| {
-        paseo_client::ClientError::new(
+        psess_client::ClientError::new(
             "UPDATE_OPERATION_NOT_FOUND",
             format!("Unknown native update operation {operation_id}"),
         )

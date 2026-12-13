@@ -140,8 +140,8 @@ mod tests {
     #[test]
     fn history_matches_names_and_bounded_typos_not_transcripts() {
         let agent = json!({"title":"Configure permissions","transcript":"private unique content"});
-        let project = json!({"projectName":"Paseo","workspaceName":"design"});
-        assert!(matches("confug paseo", &agent, &project));
+        let project = json!({"projectName":"PSESS","workspaceName":"design"});
+        assert!(matches("confug psess", &agent, &project));
         assert!(!matches("unique", &agent, &project));
         assert!(matches("desgin", &agent, &project));
         assert!(!matches("despase", &agent, &project));

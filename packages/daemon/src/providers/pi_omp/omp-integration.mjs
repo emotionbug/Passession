@@ -3,8 +3,8 @@ import { join } from "node:path";
 
 // Installed only on restricted launches. Role gates narrow calls, not OS access.
 // Check every component on each call; an external rename can still race execution.
-const policy = /*__PASEO_POLICY__*/ null;
-const projectApprovals = /*__PASEO_PROJECT__*/ false;
+const policy = /*__PSESS_POLICY__*/ null;
+const projectApprovals = /*__PSESS_PROJECT__*/ false;
 
 // Route direct publishing calls to Passession's one-shot review. This is a
 // tool-call guard, not a sandbox for arbitrary programs or shell aliases.
@@ -79,9 +79,9 @@ async function guard({ toolName, input }, ctx) {
 }
 
 // The RPC state exposes neither the running jobs nor explicit OAuth affinity.
-const command = "__PASEO_ACCOUNT_COMMAND__";
+const command = "__PSESS_ACCOUNT_COMMAND__";
 
-export default function paseoOmp(pi) {
+export default function psessOmp(pi) {
   if (projectApprovals) pi.on("tool_call", requireProjectReview);
   if (policy) {
     // --tools alone does not exclude OMP's auto-activated tools. Narrow the
@@ -319,9 +319,9 @@ export default function paseoOmp(pi) {
       );
       if (typeof requestId !== "string") return;
       const reply = (result) =>
-        ctx.ui.notify("PASEO_COMMAND_RESULT " + JSON.stringify({ requestId, result }), "info");
+        ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, result }), "info");
       const fail = (error) =>
-        ctx.ui.notify("PASEO_COMMAND_RESULT " + JSON.stringify({ requestId, ok: false, error }), "info");
+        ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, ok: false, error }), "info");
       if (taskSnapshot || cancelTasks) {
         // cancel_subagent stops the live session and its descendants. Stop
         // the owner's task job too: otherwise even an aborted task delivers

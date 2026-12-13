@@ -3191,11 +3191,11 @@ mod tests {
     #[test]
     fn remote_version_approval_is_host_bound_and_observes_app_only_after_daemon_commit() {
         use makepad_widgets::Cx;
-        use paseo_gui_core::{CoreConfig, CoreState, GuiCore};
+        use psess_gui_core::{CoreConfig, CoreState, GuiCore};
         use std::{fs, sync::Arc};
 
         let dir =
-            std::env::temp_dir().join(format!("paseo-remote-version-{}", du::new_operation_id()));
+            std::env::temp_dir().join(format!("psess-remote-version-{}", du::new_operation_id()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.clone(),
@@ -3406,11 +3406,11 @@ mod tests {
     #[test]
     fn local_version_update_and_removal_use_separate_authorities() {
         use makepad_widgets::Cx;
-        use paseo_gui_core::{CoreConfig, CoreState, GuiCore};
+        use psess_gui_core::{CoreConfig, CoreState, GuiCore};
         use std::{fs, sync::Arc};
 
         let dir =
-            std::env::temp_dir().join(format!("paseo-local-version-{}", du::new_operation_id()));
+            std::env::temp_dir().join(format!("psess-local-version-{}", du::new_operation_id()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.clone(),
@@ -3518,11 +3518,11 @@ mod tests {
     #[test]
     fn restored_standalone_terminal_status_settles_card_and_clears_saved_approval() {
         use makepad_widgets::Cx;
-        use paseo_gui_core::{CoreConfig, GuiCore};
+        use psess_gui_core::{CoreConfig, GuiCore};
         use std::{fs, sync::Arc};
 
         let dir =
-            std::env::temp_dir().join(format!("paseo-update-result-{}", du::new_operation_id()));
+            std::env::temp_dir().join(format!("psess-update-result-{}", du::new_operation_id()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.clone(),
@@ -3642,7 +3642,7 @@ mod tests {
         ));
         assert!(!not_published("GitHub API rate limited"));
 
-        let raw = "systemctl --user show paseo.service --property=MainPID failed \
+        let raw = "systemctl --user show psess.service --property=MainPID failed \
                    (exit status: 1): Failed to connect to user scope bus via local \
                    transport: No such file or directory";
         let support = support_error_text(raw);

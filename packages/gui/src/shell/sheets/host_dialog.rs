@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, HostConfigInfo, inspect_host_config};
-use paseo_gui_platform::qr::{QrScanState, QrScanViewWidgetRefExt};
-use paseo_gui_platform::{PermissionSettings, PlatformAction, PlatformEvent};
+use psess_gui_core::{CoreError, HostConfigInfo, inspect_host_config};
+use psess_gui_platform::qr::{QrScanState, QrScanViewWidgetRefExt};
+use psess_gui_platform::{PermissionSettings, PlatformAction, PlatformEvent};
 use serde_json::{Map, Value, json};
 
 use crate::common::paint::{Font, rect};
@@ -20,14 +20,14 @@ use crate::shell::sheets::{
     Field, FieldEvent, Sheet, SheetFlow, SheetOps, SheetStyle, ShellOp, draw_widget, spinner,
 };
 use crate::shell::ui::{Ui, Variant};
-use crate::shell::{PaseoShell, platform, response_message};
+use crate::shell::{PsessShell, platform, response_message};
 use crate::theme::{ControlSize, MOBILE, argb, with_alpha};
 
 /// Original `showHostConnectionFlow`. Without a `method`, `config` or `link` it opens the
 /// method picker (a form's Cancel returns to it); with a `method` (`direct`, `ssh`, `link`,
 /// `scan`) the welcome screen opens that form directly and Cancel just closes it.
 pub fn open_flow(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     method: Option<&str>,
     config: Option<Value>,
@@ -171,7 +171,7 @@ fn key_fingerprint(key: &str) -> String {
 /// Original `HostConfirmation.confirmLink`: `None` when a saved host of that server already has
 /// this relay connection (endpoint, TLS and daemon key); otherwise the confirmation sheet.
 fn host_confirmation(
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
     info: &HostConfigInfo,
     reply_to: Option<u64>,
 ) -> Option<HostConfirmSheet> {
@@ -415,7 +415,7 @@ impl MethodSheet {
                 tr("pairing.connectionMethods.remoteSsh.description"),
             ));
         }
-        if MOBILE && paseo_gui_platform::platform().is_some_and(|h| h.capabilities().qr_scan) {
+        if MOBILE && psess_gui_platform::platform().is_some_and(|h| h.capabilities().qr_scan) {
             options.push((
                 "scan",
                 "qr-code",
@@ -698,7 +698,7 @@ pub struct ConnectionSheet {
     candidate: Option<(Value, String, bool)>,
     pending: Pending,
     focus_port: bool,
-    state: Arc<paseo_gui_core::CoreState>,
+    state: Arc<psess_gui_core::CoreState>,
 }
 
 impl ConnectionSheet {
@@ -793,7 +793,7 @@ impl ConnectionSheet {
             candidate: None,
             pending: Pending::None,
             focus_port: false,
-            state: Arc::new(paseo_gui_core::CoreState::default()),
+            state: Arc::new(psess_gui_core::CoreState::default()),
             original: config,
         }
     }
@@ -1509,7 +1509,7 @@ impl Sheet for ConnectionSheet {
         }
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         self.state = Arc::new(state.clone());
     }
 
@@ -2127,7 +2127,7 @@ impl Sheet for PairingSheet {
         480.0
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         let host = hosts::host(state, &self.host_id);
         let status = host.map_or(hosts::Status::Disconnected, |h| h.status());
         self.features = host.map(|h| h.features().clone()).unwrap_or(Value::Null);
@@ -2203,7 +2203,7 @@ impl Sheet for PairingSheet {
         match id {
             "retry" => self.load(ops),
             "docs" => {
-                platform::open_external("https://paseo.sh/docs/security");
+                platform::open_external("https://github.com/emotionbug/Passession/blob/main/SECURITY.md");
             }
             "cancel" => return SheetFlow::Close,
             "primary" => {
@@ -2299,7 +2299,7 @@ pub struct ScanSheet {
     scanned: Option<String>,
     /// The scanned config being confirmed or probed.
     candidate: Option<(Value, String)>,
-    state: Arc<paseo_gui_core::CoreState>,
+    state: Arc<psess_gui_core::CoreState>,
     /// Height below the back header (the camera view's `Expanded`).
     body_height: f64,
 }
@@ -2318,7 +2318,7 @@ impl ScanSheet {
             error: None,
             scanned: None,
             candidate: None,
-            state: Arc::new(paseo_gui_core::CoreState::default()),
+            state: Arc::new(psess_gui_core::CoreState::default()),
             body_height: 0.0,
         }
     }
@@ -2472,7 +2472,7 @@ impl Sheet for ScanSheet {
         tr("pairing.scan.title")
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &psess_gui_core::CoreState) {
         self.state = Arc::new(state.clone());
     }
 

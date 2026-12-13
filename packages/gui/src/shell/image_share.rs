@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreHandle, CoreState};
-use paseo_gui_platform::{ImageShareError, SharedImages};
+use psess_gui_core::{CoreError, CoreHandle, CoreState};
+use psess_gui_platform::{ImageShareError, SharedImages};
 use serde_json::{Value, json};
 
 use crate::common::paint::{Font, rect};
@@ -19,10 +19,10 @@ use crate::theme::ControlSize;
 use super::commands::{close_page, navigation_agent_target, toast};
 use super::sheets::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, hint, separator};
 use super::ui::{Ui, Variant};
-use super::{PaseoShell, ShellRegion, hosts, overlays, panels};
+use super::{PsessShell, ShellRegion, hosts, overlays, panels};
 
 pub(super) fn receive(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     share: Result<Arc<SharedImages>, ImageShareError>,
 ) {
@@ -44,7 +44,7 @@ pub(super) fn receive(
     toast(shell, cx, tr(key), true);
 }
 
-pub(super) fn present_pending(shell: &mut PaseoShell, cx: &mut Cx) {
+pub(super) fn present_pending(shell: &mut PsessShell, cx: &mut Cx) {
     if shell.data.restored
         && let Some(share) = shell.data.pending_image_share.take()
     {
@@ -259,7 +259,7 @@ impl Sheet for ShareSheet {
         tr("shareIntake.title")
     }
 
-    fn sync(&mut self, _shell: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &CoreState) {
         self.rows.clear();
         if self.busy() {
             return;
@@ -572,7 +572,7 @@ impl Sheet for ShareSheet {
 }
 
 fn add_to_draft(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     destination: Destination,
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn image_share_resolves_the_requested_host_not_a_matching_session_id() {
-        use paseo_gui_core::DirectorySnapshot;
+        use psess_gui_core::DirectorySnapshot;
 
         let mut state = CoreState::new(json!({"hosts": [
             {"serverId": "a", "directoryKey": 1, "status": "connected"},

@@ -18,7 +18,7 @@
 //! at the cursor ([`composing_text`], [`preedit_cells`]) until the input method commits it.
 
 use makepad_widgets::{KeyCode, KeyModifiers};
-use paseo_terminal::{Key, Modes, Modifiers};
+use psess_terminal::{Key, Modes, Modifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 

@@ -440,7 +440,7 @@ fn parse_hex(hex: &str) -> Option<Vec4> {
 }
 
 /// One preview line's highlighted `(text, style)` spans.
-type PreviewTokens = Vec<(String, Option<paseo_highlight::HighlightStyle>)>;
+type PreviewTokens = Vec<(String, Option<psess_highlight::HighlightStyle>)>;
 
 thread_local! {
     static TOKENS: RefCell<HashMap<String, PreviewTokens>> = RefCell::new(HashMap::new());
@@ -451,7 +451,7 @@ fn tokens(line: &str) -> PreviewTokens {
         if let Some(found) = cache.borrow().get(line) {
             return found.clone();
         }
-        let parsed: PreviewTokens = match paseo_highlight::highlight_line(line, "preview.ts") {
+        let parsed: PreviewTokens = match psess_highlight::highlight_line(line, "preview.ts") {
             Ok(tokens) => tokens
                 .into_iter()
                 .map(|tok| (tok.text.to_string(), tok.style))
@@ -468,13 +468,13 @@ fn tokens(line: &str) -> PreviewTokens {
 fn draw_preview(ui: &mut Ui, syntax: &str, content_px: f64, code_px: f64) {
     let pal = ui.pal;
     let scheme = if pal.dark {
-        paseo_highlight::ColorScheme::Dark
+        psess_highlight::ColorScheme::Dark
     } else {
-        paseo_highlight::ColorScheme::Light
+        psess_highlight::ColorScheme::Light
     };
-    let id = paseo_highlight::SyntaxThemeId::from_name(syntax)
-        .unwrap_or(paseo_highlight::SyntaxThemeId::One);
-    let colors = paseo_highlight::resolve_syntax_colors(id, scheme);
+    let id = psess_highlight::SyntaxThemeId::from_name(syntax)
+        .unwrap_or(psess_highlight::SyntaxThemeId::One);
+    let colors = psess_highlight::resolve_syntax_colors(id, scheme);
     let sample = t("settings.appearance.syntax.previewContent");
     let sample_size = ui.measure(Font::Regular, content_px, &sample, Some(ui.w - 24.0));
     let line_h = (code_px * 1.5).round();
@@ -542,7 +542,7 @@ struct LineGeo {
     w: f64,
     line_h: f64,
     code_px: f64,
-    colors: paseo_highlight::SyntaxColors,
+    colors: psess_highlight::SyntaxColors,
     foreground: Vec4,
 }
 

@@ -9,7 +9,7 @@ use crate::providers::{
 };
 use crate::state::AppState;
 use anyhow::{Context, Result, bail};
-use paseo_client::process::{self, CommandSpec};
+use psess_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,

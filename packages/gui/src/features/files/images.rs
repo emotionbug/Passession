@@ -150,7 +150,7 @@ pub fn spawn_decode(job: impl FnOnce() + Send + 'static) -> u64 {
     queue.jobs.push_back((tag, Box::new(job)));
     if queue.workers < DECODE_WORKERS
         && std::thread::Builder::new()
-            .name("paseo-image-decode".into())
+            .name("psess-image-decode".into())
             .spawn(decode_worker)
             .is_ok()
     {
@@ -172,7 +172,7 @@ pub fn spawn_decode(job: impl FnOnce() + Send + 'static) -> u64 {
     let tag = NEXT_DECODE.get() + 1;
     NEXT_DECODE.set(tag);
     DECODE_JOBS.with(|jobs| jobs.borrow_mut().insert(tag, Box::new(job)));
-    crate::common::background::spawn("paseo-image-decode", move || {
+    crate::common::background::spawn("psess-image-decode", move || {
         let job = DECODE_JOBS.with(|jobs| jobs.borrow_mut().remove(&tag));
         if let Some(job) = job {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));

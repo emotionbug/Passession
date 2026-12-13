@@ -8,7 +8,7 @@ category: Schedules
 
 # Heartbeats from chat
 
-Ask an agent with [Paseo tools enabled](/docs/orchestration#get-started) to create a **heartbeat**. A heartbeat sends a recurring prompt into the current conversation without launching another agent.
+Ask an agent with [PSESS tools enabled](/docs/orchestration#get-started) to create a **heartbeat**. A heartbeat sends a recurring prompt into the current conversation without launching another agent.
 
 > Every 20 minutes, check where you left off on this refactor and take the next step. Stop the heartbeat when the refactor is done, or let it expire after two hours.
 

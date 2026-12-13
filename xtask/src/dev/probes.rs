@@ -1,6 +1,6 @@
 //! Explicit, read-only relay probes. No production endpoint is contacted by builds/tests.
 use anyhow::{Context, Result, ensure};
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -51,8 +51,8 @@ async fn connect(
 ) -> Result<DaemonClient> {
     let mut options = ConnectOptions::new(DaemonTarget::Endpoint { host });
     options.timeout = timeout;
-    options.password = std::env::var("PASEO_PASSWORD").ok();
-    options.client_id = Some(format!("paseo-native-probe-{}", std::process::id()));
+    options.password = std::env::var("PSESS_PASSWORD").ok();
+    options.client_id = Some(format!("psess-native-probe-{}", std::process::id()));
     DaemonClient::connect(options, cancel.child_token()).await
 }
 async fn ping(
@@ -106,16 +106,16 @@ pub(super) async fn run(
     let args = options(args)?;
     let setting =
         |name: &str, env: &str| args.get(name).cloned().or_else(|| std::env::var(env).ok());
-    let server = setting("server-id", "PASEO_SERVER_ID")
-        .context("Provide --server-id or PASEO_SERVER_ID")?;
-    let key = setting("daemon-public-key-b64", "PASEO_DAEMON_PUBLIC_KEY_B64")
-        .context("Provide --daemon-public-key-b64 or PASEO_DAEMON_PUBLIC_KEY_B64")?;
-    let endpoint = setting("relay-endpoint", "PASEO_RELAY_ENDPOINT")
+    let server = setting("server-id", "PSESS_SERVER_ID")
+        .context("Provide --server-id or PSESS_SERVER_ID")?;
+    let key = setting("daemon-public-key-b64", "PSESS_DAEMON_PUBLIC_KEY_B64")
+        .context("Provide --daemon-public-key-b64 or PSESS_DAEMON_PUBLIC_KEY_B64")?;
+    let endpoint = setting("relay-endpoint", "PSESS_RELAY_ENDPOINT")
         .unwrap_or_else(|| "relay.paseo.sh:443".into());
     let timeout = Duration::from_millis(number(
         &args,
         "timeout-ms",
-        "PASEO_PROVE_TIMEOUT_MS",
+        "PSESS_PROVE_TIMEOUT_MS",
         if production { 60_000 } else { 15_000 },
     )?);
     ensure!(!timeout.is_zero(), "timeout-ms must be positive");
@@ -140,7 +140,7 @@ pub(super) async fn run(
     let relay = connect(relay_url.to_string(), timeout, cancel).await?;
     let result = async {
         if production {
-            let stability = Duration::from_millis(number(&args, "stability-ms", "PASEO_PROVE_STABILITY_MS", 30_000)?);
+            let stability = Duration::from_millis(number(&args, "stability-ms", "PSESS_PROVE_STABILITY_MS", 30_000)?);
             let started = Instant::now(); let mut samples = 0;
             loop {
                 ping(&relay, timeout, cancel).await?; samples += 1;
@@ -149,10 +149,10 @@ pub(super) async fn run(
             }
             println!("{}", serde_json::to_string_pretty(&json!({"ok":true,"serverId":server,"relayEndpoint":endpoint,"stabilityMs":stability.as_millis(),"successfulPings":samples,"transport":"protected-relay"}))?);
         } else {
-            let count = number(&args, "count", "PASEO_PROBE_COUNT", 20)?;
-            let warmup = number(&args, "warmup", "PASEO_PROBE_WARMUP", 3)?;
+            let count = number(&args, "count", "PSESS_PROBE_COUNT", 20)?;
+            let warmup = number(&args, "warmup", "PSESS_PROBE_WARMUP", 3)?;
             ensure!(count > 0, "count must be positive");
-            let direct = connect(setting("direct-endpoint", "PASEO_DIRECT_ENDPOINT").unwrap_or_else(|| "localhost:6767".into()), timeout, cancel).await?;
+            let direct = connect(setting("direct-endpoint", "PSESS_DIRECT_ENDPOINT").unwrap_or_else(|| "localhost:6767".into()), timeout, cancel).await?;
             let direct_result = measure(&direct, count, warmup, timeout, cancel).await;
             direct.close().await;
             let direct_result = direct_result?;
@@ -163,7 +163,7 @@ pub(super) async fn run(
                 url.query_pairs_mut().append_pair("serverId", &format!("latency_probe_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())).append_pair("role", "client").append_pair("clientId", &format!("probe_{index}"));
                 let started = Instant::now();
                 let (mut socket, _) = tokio::select! {
-                    result = tokio::time::timeout(timeout, paseo_client::transport::connect_websocket(url.as_str(), None)) => result.context("Raw WebSocket connect timed out")??,
+                    result = tokio::time::timeout(timeout, psess_client::transport::connect_websocket(url.as_str(), None)) => result.context("Raw WebSocket connect timed out")??,
                     _ = cancel.cancelled() => anyhow::bail!("Probe cancelled"),
                 };
                 raw.push(started.elapsed().as_secs_f64() * 1000.0);

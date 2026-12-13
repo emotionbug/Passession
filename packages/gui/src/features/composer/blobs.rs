@@ -12,11 +12,11 @@ use super::attachments::{
 };
 use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
-use paseo_gui_platform::ClipboardImage;
+use psess_gui_platform::ClipboardImage;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_gui_platform::PickedFile;
+use psess_gui_platform::PickedFile;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_gui_platform::image::sniff_image_header;
+use psess_gui_platform::image::sniff_image_header;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -46,7 +46,7 @@ pub enum BlobJob {
     /// moves with the job, including if its requester closes before IO finishes.
     #[cfg(not(target_arch = "wasm32"))]
     ImportSharedImages {
-        share: Arc<paseo_gui_platform::SharedImages>,
+        share: Arc<psess_gui_platform::SharedImages>,
         inline: bool,
         reply: ToUISender<Vec<Result<Value, ImageImportError>>>,
     },
@@ -539,7 +539,7 @@ impl BlobStore {
             let dir = self.dir.clone();
             let results = self.results.sender();
             let spawned = std::thread::Builder::new()
-                .name("paseo-composer-blobs".into())
+                .name("psess-composer-blobs".into())
                 .spawn(move || run_worker(dir, receiver, results));
             if spawned.is_err() {
                 return false;
@@ -555,7 +555,7 @@ impl BlobStore {
     pub fn submit(&mut self, job: BlobJob) -> bool {
         let dir = self.dir.clone();
         let results = self.results.sender();
-        crate::common::background::spawn("paseo-composer-blobs", move || {
+        crate::common::background::spawn("psess-composer-blobs", move || {
             if let Some(result) = run_job(&dir, job) {
                 let _ = results.send(result);
             }
@@ -662,8 +662,8 @@ mod tests {
 
     #[test]
     fn markup_saves_a_separate_png_and_keeps_one_recoverable_original() {
-        let dir = std::env::temp_dir().join(format!("paseo-markup-{}", uuid::Uuid::new_v4()));
-        let bytes = paseo_gui_platform::image::encode_rgba_png(10, 10, &[255; 400]).unwrap();
+        let dir = std::env::temp_dir().join(format!("psess-markup-{}", uuid::Uuid::new_v4()));
+        let bytes = psess_gui_platform::image::encode_rgba_png(10, 10, &[255; 400]).unwrap();
         let mut source = encode_image(&bytes, "image/png");
         source["fileName"] = json!("screen.png");
         let dot = |x| super::super::markup::Mark::Stroke(vec![dvec2(x, 0.5)]);
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn retained_image_import_preserves_picker_mime_and_original_bytes() {
-        let dir = std::env::temp_dir().join(format!("paseo-image-import-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-image-import-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let source = dir.join("opaque");
         let blobs = dir.join("blobs");
@@ -710,9 +710,9 @@ mod tests {
 
     #[test]
     fn image_import_keeps_valid_picks_around_a_failed_pick() {
-        let dir = std::env::temp_dir().join(format!("paseo-image-batch-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-image-batch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        let png = psess_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
         for (name, bytes) in [
             ("first.png", png.as_slice()),
             ("broken.png", b"not a PNG"),
@@ -740,9 +740,9 @@ mod tests {
 
     #[test]
     fn shared_images_keep_valid_items_when_one_staged_file_disappears() {
-        let dir = std::env::temp_dir().join(format!("paseo-image-share-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-image-share-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        let png = psess_gui_platform::image::encode_rgba_png(1, 1, &[0, 0, 0, 255]).unwrap();
         let files: Vec<_> = ["expired", "opaque-image"]
             .into_iter()
             .map(|name| {
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn drop_stat_keeps_readable_paths_after_a_missing_path() {
-        let dir = std::env::temp_dir().join(format!("paseo-drop-batch-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-drop-batch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let good = dir.join("valid.txt");
         let missing = dir.join("missing.txt");

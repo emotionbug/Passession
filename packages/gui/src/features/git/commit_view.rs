@@ -21,7 +21,7 @@ use crate::common::paint::TextSpec;
 use crate::common::{PanelTarget, UiContext};
 use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreEvent, RequestId};
+use psess_gui_core::{CoreError, CoreEvent, RequestId};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -914,7 +914,7 @@ impl CommitView {
                             // an explicit refresh/inspection, never an automatic replay.
                             self.uncertain = match result {
                                 Err(error) => error.outcome_unknown,
-                                Ok(payload) => paseo_gui_core::response_error(payload, "commit")
+                                Ok(payload) => psess_gui_core::response_error(payload, "commit")
                                     .is_some_and(|error| error.outcome_unknown),
                             };
                         }

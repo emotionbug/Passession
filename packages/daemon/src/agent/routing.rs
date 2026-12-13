@@ -3,7 +3,7 @@
 use super::{AgentManager, required, storage, teams, text};
 use crate::{providers::pi_omp::omp_worker_usage, transport::RequestContext};
 use anyhow::{Context, Result, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

@@ -9,7 +9,7 @@ use hyper::{Request, header};
 #[cfg(not(target_arch = "wasm32"))]
 use hyper_util::rt::TokioIo;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_tailnet::Proxy;
+use psess_tailnet::Proxy;
 use tokio_util::sync::CancellationToken;
 
 pub struct HostHttpResponse {
@@ -171,7 +171,7 @@ async fn browser_get(
             &[]
         };
         let (reply, received) = tokio::sync::oneshot::channel();
-        let _fetch = paseo_browser::fetch(url.as_str(), headers, max_bytes, move |response| {
+        let _fetch = psess_browser::fetch(url.as_str(), headers, max_bytes, move |response| {
             let _ = reply.send(response);
         });
         let response = received.await??;

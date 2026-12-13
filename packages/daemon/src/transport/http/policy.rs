@@ -129,7 +129,7 @@ pub(super) fn same_origin(origin: &str, host: &str) -> bool {
 }
 
 pub(super) fn allowed_origin(origin: &str, config: &Value, listen: &Value) -> bool {
-    if origin == "paseo://app" {
+    if matches!(origin, "psess://app" | "paseo://app") {
         return true;
     }
     if config["corsAllowedOrigins"]

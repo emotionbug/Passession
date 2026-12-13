@@ -67,9 +67,9 @@ impl Catalog {
             self.alias(&format!("{server}.{tool}"), &identity);
         } else {
             // These are the daemon's existing internal MCP namespace aliases.
-            self.alias(&format!("mcp__paseo__{name}"), &identity);
-            self.alias(&format!("mcp__paseo_{name}"), &identity);
-            self.alias(&format!("paseo.{name}"), &identity);
+            self.alias(&format!("mcp__psess__{name}"), &identity);
+            self.alias(&format!("mcp__psess_{name}"), &identity);
+            self.alias(&format!("psess.{name}"), &identity);
         }
     }
 

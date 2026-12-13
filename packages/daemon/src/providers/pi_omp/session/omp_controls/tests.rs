@@ -11,23 +11,23 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
-const MODEL_SWITCH_FIXTURE: &str = "--paseo-model-switch-fixture";
-const CLEAR_REFUSED_FIXTURE: &str = "--paseo-clear-refused-fixture";
-const INTERRUPT_FIXTURE: &str = "--paseo-interrupt-fixture";
+const MODEL_SWITCH_FIXTURE: &str = "--psess-model-switch-fixture";
+const CLEAR_REFUSED_FIXTURE: &str = "--psess-clear-refused-fixture";
+const INTERRUPT_FIXTURE: &str = "--psess-interrupt-fixture";
 
 #[test]
 #[ignore = "subprocess protocol fixture"]
 fn fake_native_omp() {
-    let Some(root) = std::env::var_os("PASEO_FAKE_OMP_ROOT").map(std::path::PathBuf::from) else {
+    let Some(root) = std::env::var_os("PSESS_FAKE_OMP_ROOT").map(std::path::PathBuf::from) else {
         return;
     };
-    let args = std::env::var("PASEO_FAKE_OMP_ARGS").unwrap();
+    let args = std::env::var("PSESS_FAKE_OMP_ARGS").unwrap();
     let arg = |flag| args.lines().skip_while(|part| *part != flag).nth(1);
     let secondary = arg("--session").is_some();
     let owner = root.join("exclusive-owner");
     let exclusive = args
         .lines()
-        .any(|arg| arg == "--paseo-exclusive-session-fixture");
+        .any(|arg| arg == "--psess-exclusive-session-fixture");
     if exclusive {
         if arg("--approval-mode") == Some("write") && root.join("reject-write").exists() {
             return;
@@ -51,7 +51,7 @@ fn fake_native_omp() {
                 .find_map(|line| line.strip_prefix("const command = \"")?.strip_suffix("\";"))
                 .map(str::to_owned)
         })
-        .filter(|_| std::env::var_os("PASEO_FAKE_OMP_NO_ACCOUNTS").is_none());
+        .filter(|_| std::env::var_os("PSESS_FAKE_OMP_NO_ACCOUNTS").is_none());
     let model_switch = args.lines().any(|arg| arg == MODEL_SWITCH_FIXTURE);
     let catalog_bridge = model_switch.then(|| std::env::var(launch::CATALOG_COMMAND_ENV).unwrap());
     let mut cached_model_loaded = false;
@@ -169,7 +169,7 @@ fn fake_native_omp() {
             json!({"name":"kiro-accounts","source":"extension"}),
             json!({"name":"session","source":"builtin"}),
         ];
-        if !args.lines().any(|arg| arg == "--paseo-no-compact") {
+        if !args.lines().any(|arg| arg == "--psess-no-compact") {
             commands.push(json!({"name":"compact","source":"builtin"}));
         }
         if let Some(bridge) = &bridge {
@@ -189,7 +189,7 @@ fn fake_native_omp() {
                 "statusKey":bridge,"statusText":jobs.to_string()})
         );
     };
-    if args.lines().any(|arg| arg == "--paseo-background-fixture") {
+    if args.lines().any(|arg| arg == "--psess-background-fixture") {
         let jobs = json!({"running":[{"jobId":"tests","token":job_token,"type":"bash","description":"Run tests",
             "command":"cargo test","status":"running","startedAtMs":1777777777000i64}],"recent":[]});
         inventory(jobs.clone());
@@ -197,7 +197,7 @@ fn fake_native_omp() {
     }
     if args
         .lines()
-        .any(|arg| arg == "--paseo-extension-ui-fixture")
+        .any(|arg| arg == "--psess-extension-ui-fixture")
     {
         let (key, text) = if arg("--approval-mode") == Some("always-ask") {
             ("fresh", "new process")
@@ -417,7 +417,7 @@ fn fake_native_omp() {
                     // An old sibling materializes while the accepted steer is
                     // starting unrelated work, without a lifecycle notification.
                     workers.insert("joining".to_owned());
-                    if args.lines().any(|arg| arg == "--paseo-reused-child") {
+                    if args.lines().any(|arg| arg == "--psess-reused-child") {
                         replacement = true;
                     }
                 }
@@ -485,7 +485,7 @@ fn fake_native_omp() {
             "abort_and_restore_queue" => {
                 assert!(bash.is_none(), "do not abort an unrelated idle shell");
                 abort_count += 1;
-                if args.lines().any(|arg| arg == "--paseo-stale-stop") {
+                if args.lines().any(|arg| arg == "--psess-stale-stop") {
                     respond(
                         &json!({"id":"expired","type":"abort_and_restore_queue"}),
                         Value::Null,
@@ -755,7 +755,7 @@ fn fake_native_omp() {
                 if q["message"] == "prompt during shell"
                     || q["message"]
                         .as_str()
-                        .is_some_and(|text| text.starts_with("<paseo-system ")) =>
+                        .is_some_and(|text| text.starts_with("<psess-system ")) =>
             {
                 let message = q["message"].as_str().unwrap();
                 if message == "prompt during shell" {
@@ -810,7 +810,7 @@ fn fake_native_omp() {
                         json!({"requestId":payload["requestId"],"result":{"refreshed":refreshed}});
                     println!(
                         "{}",
-                        notice("catalog", format!("PASEO_COMMAND_RESULT {result}"))
+                        notice("catalog", format!("PSESS_COMMAND_RESULT {result}"))
                     );
                 } else if bridge.as_deref() == Some(name) {
                     let payload: Value =
@@ -830,7 +830,7 @@ fn fake_native_omp() {
                         let result = json!({"requestId":payload["requestId"],"result":jobs});
                         println!(
                             "{}",
-                            notice("tasks", format!("PASEO_COMMAND_RESULT {result}"))
+                            notice("tasks", format!("PSESS_COMMAND_RESULT {result}"))
                         );
                         continue;
                     }
@@ -840,7 +840,7 @@ fn fake_native_omp() {
                         let result = json!({"requestId":payload["requestId"],"result":true});
                         println!(
                             "{}",
-                            notice("cancel", format!("PASEO_COMMAND_RESULT {result}"))
+                            notice("cancel", format!("PSESS_COMMAND_RESULT {result}"))
                         );
                         continue;
                     }
@@ -854,7 +854,7 @@ fn fake_native_omp() {
                         let result = json!({"requestId":payload["requestId"],"result":true});
                         println!(
                             "{}",
-                            notice("cancel", format!("PASEO_COMMAND_RESULT {result}"))
+                            notice("cancel", format!("PSESS_COMMAND_RESULT {result}"))
                         );
                         continue;
                     }
@@ -878,7 +878,7 @@ fn fake_native_omp() {
                     );
                     println!(
                         "{}",
-                        notice("bridge", format!("PASEO_COMMAND_RESULT {result}"))
+                        notice("bridge", format!("PSESS_COMMAND_RESULT {result}"))
                     );
                 } else {
                     match (name, args) {
@@ -978,7 +978,7 @@ fn fake_native_omp() {
                     let mut child = json!({"id":"child-42","status":"running"});
                     if fanout {
                         child["parentToolCallId"] = json!("spawn");
-                    } else if args.lines().any(|arg| arg == "--paseo-reused-child") {
+                    } else if args.lines().any(|arg| arg == "--psess-reused-child") {
                         child["parentToolCallId"] = json!("old");
                     }
                     roster.push(child);
@@ -1026,7 +1026,7 @@ fn fake_native_omp() {
                     println!("{}", notice("late-stop", "Stopped late worker".into()));
                 }
                 match q["subagentId"].as_str().unwrap() {
-                    "child-42" if args.lines().any(|arg| arg == "--paseo-reused-child") => {
+                    "child-42" if args.lines().any(|arg| arg == "--psess-reused-child") => {
                         assert!(
                             !replacement,
                             "must not retry cancellation against the new worker"
@@ -1040,11 +1040,11 @@ fn fake_native_omp() {
                         );
                         respond(&q, json!({"cancelled":false}));
                     }
-                    "child-42" if args.lines().any(|arg| arg == "--paseo-late-cancel") => {
+                    "child-42" if args.lines().any(|arg| arg == "--psess-late-cancel") => {
                         finishing_child = true;
                         respond(&q, json!({"cancelled":false}));
                     }
-                    "child-42" if args.lines().any(|arg| arg == "--paseo-refuse-cancel") => {
+                    "child-42" if args.lines().any(|arg| arg == "--psess-refuse-cancel") => {
                         respond(&q, json!({"cancelled":false}));
                     }
                     "child-42" => {
@@ -1160,13 +1160,13 @@ pub(crate) fn fixture_provider_spec(root: &Path) -> ProviderSpec {
     ProviderSpec {
         id: "configured-omp".into(),
         family: "omp".into(),
-        command: vec!["sh".into(), "-c".into(), "export PASEO_FAKE_OMP_ARGS=\"$(printf '%s\\n' \"$@\")\"; exec \"$PASEO_FAKE_OMP_EXE\" \"$PASEO_FAKE_OMP_FILTER\" --nocapture --ignored".into(), "fake-omp".into()],
+        command: vec!["sh".into(), "-c".into(), "export PSESS_FAKE_OMP_ARGS=\"$(printf '%s\\n' \"$@\")\"; exec \"$PSESS_FAKE_OMP_EXE\" \"$PSESS_FAKE_OMP_FILTER\" --nocapture --ignored".into(), "fake-omp".into()],
         env: BTreeMap::from([
             ("HOME".into(), path.into()),
             ("PI_CODING_AGENT_DIR".into(), path.into()),
-            ("PASEO_FAKE_OMP_ROOT".into(), path.into()),
-            ("PASEO_FAKE_OMP_EXE".into(), exe.to_str().unwrap().into()),
-            ("PASEO_FAKE_OMP_FILTER".into(), FIXTURE_FILTER.into()),
+            ("PSESS_FAKE_OMP_ROOT".into(), path.into()),
+            ("PSESS_FAKE_OMP_EXE".into(), exe.to_str().unwrap().into()),
+            ("PSESS_FAKE_OMP_FILTER".into(), FIXTURE_FILTER.into()),
         ]),
         options: json!({"rpcTimeoutMs":3000}), defaults: json!({}), runtime_settings: json!({}), configured_models: Vec::new(),
     }
@@ -1207,7 +1207,7 @@ async fn open_native_fixture(
     }
     if hide_accounts {
         spec.env
-            .insert("PASEO_FAKE_OMP_NO_ACCOUNTS".into(), "1".into());
+            .insert("PSESS_FAKE_OMP_NO_ACCOUNTS".into(), "1".into());
     }
     let session = Session::open(
         spec,
@@ -1261,7 +1261,7 @@ async fn until(
 #[tokio::test]
 async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
     let (root, session, mut events) =
-        open_fixture_with_args(false, &["--paseo-exclusive-session-fixture"]).await;
+        open_fixture_with_args(false, &["--psess-exclusive-session-fixture"]).await;
     let original = session.describe_persistence().unwrap();
     session.set_mode("ask").await.unwrap();
     let reject = root.path().join("reject-write");
@@ -1315,7 +1315,7 @@ fn omp_background_history_bounds_utf8_output_without_guessing_exit_codes() {
 #[tokio::test]
 async fn omp_background_inventory_is_live_and_stop_is_bound_to_the_offered_run() {
     let (_root, session, mut events) =
-        open_fixture_with_args(false, &["--paseo-background-fixture"]).await;
+        open_fixture_with_args(false, &["--psess-background-fixture"]).await;
     let changed = |event: &Value| {
         assert_ne!(event["type"], "omp_extension_ui");
         event["type"] == "provider_tasks_changed"
@@ -1353,7 +1353,7 @@ async fn omp_background_inventory_is_live_and_stop_is_bound_to_the_offered_run()
 #[tokio::test]
 async fn omp_extension_ui_restart_replaces_old_generation_with_new_startup_state() {
     let (_root, session, mut events) =
-        open_fixture_with_args(false, &["--paseo-extension-ui-fixture"]).await;
+        open_fixture_with_args(false, &["--psess-extension-ui-fixture"]).await;
     let initial = until(&mut events, |e| e["type"] == "omp_extension_ui").await;
     assert_eq!(initial["key"], "old");
     session.set_mode("ask").await.unwrap();
@@ -1475,7 +1475,7 @@ async fn omp_stop_withdraws_unread_input_and_rewind_replays_the_new_journal() {
 fn omp_stop_distinguishes_empty_and_incomplete_restore_without_exposing_envelopes() {
     assert!(withdrawn_messages(&json!({"steering":[],"followUp":[]})).is_none());
     let warning = withdrawn_messages(
-        &json!({"steering":[{"text":"<paseo-system>internal</paseo-system>"}],
+        &json!({"steering":[{"text":"<psess-system>internal</psess-system>"}],
         "truncated":true,"imagesDropped":true}),
     )
     .unwrap();
@@ -1598,7 +1598,7 @@ async fn omp_terminal_agent_end_waits_for_settlement_but_legacy_end_still_comple
 
 #[tokio::test]
 async fn omp_user_stop_fences_only_at_its_matching_receipt() {
-    let (_root, session, mut events) = open_fixture_with_args(true, &["--paseo-stale-stop"]).await;
+    let (_root, session, mut events) = open_fixture_with_args(true, &["--psess-stale-stop"]).await;
     let start = session
         .start_turn(json!("queue fixture"), json!({}))
         .await
@@ -1709,7 +1709,7 @@ async fn omp_user_stop_withdraws_input_stops_children_and_fences_late_wakes() {
 async fn omp_user_stop_during_partial_native_fanout_catches_all_twelve_workers() {
     for registered in [1, 6, 11] {
         let (_root, session, mut events) =
-            open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--paseo-background-fixture"]).await;
+            open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--psess-background-fixture"]).await;
         let runtime = session.inner.runtime().unwrap();
         session
             .start_turn(json!("queue fixture"), json!({}))
@@ -1809,7 +1809,7 @@ async fn omp_user_stop_late_sibling_after_new_prompt_spares_a_replacement_worker
 #[tokio::test]
 async fn omp_user_steer_discovers_old_siblings_without_canceling_reused_names_or_new_jobs() {
     let (_root, session, mut events) =
-        open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--paseo-reused-child"]).await;
+        open_fixture_with_args(false, &[INTERRUPT_FIXTURE, "--psess-reused-child"]).await;
     let runtime = session.inner.runtime().unwrap();
     let start = session
         .start_turn(json!("queue fixture"), json!({}))
@@ -1894,7 +1894,7 @@ async fn omp_user_steer_expires_only_the_old_permission_after_admission() {
 
 #[tokio::test]
 async fn omp_user_compact_does_not_prompt_when_the_native_builtin_is_absent() {
-    let (_root, session, mut events) = open_fixture_with_args(true, &["--paseo-no-compact"]).await;
+    let (_root, session, mut events) = open_fixture_with_args(true, &["--psess-no-compact"]).await;
     let refusal = oob(&session, "/compact").await.unwrap_err();
     assert!(refusal.to_string().contains("built-in /compact"));
     let turn = session
@@ -2203,7 +2203,7 @@ async fn dropped_extension_request_does_not_block_the_next_idle_operation() {
 #[tokio::test]
 async fn omp_cancel_confirmation_distinguishes_reused_worker_names() {
     let (_root, session, mut events) =
-        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-reused-child"]).await;
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--psess-reused-child"]).await;
     let runtime = session.inner.runtime().unwrap();
     let captured = session.inner.capture_omp_children(&runtime).await.unwrap();
     session
@@ -2229,7 +2229,7 @@ async fn omp_cancel_confirmation_distinguishes_reused_worker_names() {
 #[tokio::test]
 async fn omp_user_stop_waits_for_a_child_exiting_after_the_first_roster_reply() {
     let (_root, session, mut events) =
-        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-late-cancel"]).await;
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--psess-late-cancel"]).await;
     let runtime = session.inner.runtime().unwrap();
     runtime
         .request(json!({"type":"fixture_start_children"}))
@@ -2254,7 +2254,7 @@ async fn omp_user_stop_waits_for_a_child_exiting_after_the_first_roster_reply() 
 #[tokio::test]
 async fn omp_user_stop_does_not_claim_success_for_a_still_live_child() {
     let (_root, session, mut events) =
-        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--paseo-refuse-cancel"]).await;
+        open_fixture_with_args(true, &[INTERRUPT_FIXTURE, "--psess-refuse-cancel"]).await;
     let runtime = session.inner.runtime().unwrap();
     runtime
         .request(json!({"type":"fixture_start_children"}))
@@ -2374,7 +2374,7 @@ async fn omp_native_controls_account_pin_auto_and_unsupported_runtime() {
             .await
             .unwrap()
             .iter()
-            .all(|c| !c["name"].as_str().unwrap().starts_with("paseo-account-"))
+            .all(|c| !c["name"].as_str().unwrap().starts_with("psess-account-"))
     );
     let usage = session.usage_session().unwrap();
     assert_eq!(usage["provider"], "configured-omp");

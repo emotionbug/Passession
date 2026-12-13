@@ -8,7 +8,7 @@ These async functions use a connected client and the quickstart dependencies. Th
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 
 async fn start_issue(client: &DaemonClient, cwd: &str, model: &str,
@@ -29,7 +29,7 @@ Persist the agent ID in your integration. On later webhooks, fetch and reuse tha
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ Both agents begin work at creation, and the waits run concurrently. Each known c
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 
 async fn planner(client: &DaemonClient, cwd: &str, model: &str) -> Result<String> {

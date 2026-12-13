@@ -24,14 +24,14 @@ Profiles are saved on that host. The available settings depend on the provider a
 
 ## Apply settings in one click
 
-When creating an agent, open the model picker and select a saved profile under **Profiles**. Paseo applies its settings together; you can still adjust them before sending your prompt.
+When creating an agent, open the model picker and select a saved profile under **Profiles**. PSESS applies its settings together; you can still adjust them before sending your prompt.
 
 Changing a saved profile affects future selections. It does not update agents you already launched.
 
 ## Guide selection with notes
 
 Use **When to use** to record the kinds of work each profile suits. The app and owner MCP can
-access saved profiles on that host. Agent-bound Paseo tools cannot look them up, and provider-native
+access saved profiles on that host. Agent-bound PSESS tools cannot look them up, and provider-native
 subagent tools use their own settings.
 
 Give each profile a clear specialty:

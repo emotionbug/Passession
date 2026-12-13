@@ -10,7 +10,7 @@ use std::{cell::OnceCell, rc::Rc};
 use image::ImageEncoder;
 use mermaid_rs_renderer::{self as mermaid, DiagramKind, LayoutConfig, Theme};
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_gui_platform::appearance::{self as fonts, FontFace, FontRequest, Role};
+use psess_gui_platform::appearance::{self as fonts, FontFace, FontRequest, Role};
 use resvg::{tiny_skia, usvg};
 
 use super::{Failure, FailureKind};
@@ -390,9 +390,9 @@ pub(super) fn load_bundled_fonts(cx: &makepad_widgets::Cx) {
                 ("makepad_widgets", "IBMPlexSans-SemiBold.ttf"),
                 ("makepad_widgets", "IBMPlexSans-Italic.ttf"),
                 ("makepad_widgets", "IBMPlexSans-BoldItalic.ttf"),
-                ("paseo_gui", "fonts/NotoSansKR-Regular.otf"),
-                ("paseo_gui", "fonts/NotoSansKR-Bold.otf"),
-                ("paseo_gui", "fonts/Jetendard-Regular.ttf"),
+                ("psess_gui", "fonts/NotoSansKR-Regular.otf"),
+                ("psess_gui", "fonts/NotoSansKR-Bold.otf"),
+                ("psess_gui", "fonts/Jetendard-Regular.ttf"),
             ]
             .into_iter()
             .map(|(crate_name, name)| dependency(crate_name, name))

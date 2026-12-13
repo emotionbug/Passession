@@ -1,4 +1,4 @@
-//! Paseo: the pointer shows the shape of what is under it.
+//! PSESS: the pointer shows the shape of what is under it.
 //!
 //! Widgets ask for a shape with `Cx::set_cursor`, mostly when the pointer enters them, and
 //! upstream Makepad keeps whatever was asked last. Leaving a link for a region that asks

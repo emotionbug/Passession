@@ -1,4 +1,4 @@
-//! Transport-independent Paseo contracts. JSON Schema assets are the native wire
+//! Transport-independent PSESS contracts. JSON Schema assets are the native wire
 //! authority; extension fields are preserved rather than discarded by DTO casts.
 //! Crypto is socket-independent and never performs application authentication.
 pub mod agent_team;

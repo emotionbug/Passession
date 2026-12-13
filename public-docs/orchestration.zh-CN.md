@@ -6,7 +6,7 @@ nav: 概览
 
 # 编排 {#orchestration}
 
-Paseo 让你的编程 Agent 协调其他 Agent，把工作分配到不同的 Provider 和机器上，并自动推进任务。
+PSESS 让你的编程 Agent 协调其他 Agent，把工作分配到不同的 Provider 和机器上，并自动推进任务。
 
 也可在原生应用亲自监督任务：[在现有目录中运行并行任务](/docs/parallel-development)，检查 diff 和只读脚本日志，再使用项目工具或外部浏览器/终端测试，决定合并内容。
 
@@ -19,14 +19,14 @@ Paseo 让你的编程 Agent 协调其他 Agent，把工作分配到不同的 Pro
 
 ## 开始使用 {#get-started}
 
-本地委派时，请让 Agent 使用当前 Provider 的原生子 Agent 工具，无需注入 Paseo 工具。如果 Provider 不支持所需的工作流，你可以在应用或 CLI 中另开一个本地会话。
+本地委派时，请让 Agent 使用当前 Provider 的原生子 Agent 工具，无需注入 PSESS 工具。如果 Provider 不支持所需的工作流，你可以在应用或 CLI 中另开一个本地会话。
 
-### 内置 Paseo 工具（MCP） {#built-in-paseo-tools-mcp}
+### 内置 PSESS 工具（MCP） {#built-in-psess-tools-mcp}
 
-启用 Paseo 工具后，Agent 可以在已连接的 daemon 上委派工作、管理自己主机上已配置的脚本，以及为当前对话创建 heartbeat。只有在另一台 daemon 上工作时才需要注册目标。
+启用 PSESS 工具后，Agent 可以在已连接的 daemon 上委派工作、管理自己主机上已配置的脚本，以及为当前对话创建 heartbeat。只有在另一台 daemon 上工作时才需要注册目标。
 
 1. [在运行 Agent 的 daemon 上注册目标 daemon](/docs/cli#connected-hosts)。
-2. 在运行 Agent 的主机上打开 **设置 → 你的主机 → Agents**，打开 **启用 Paseo tools**。工具注入默认关闭。
+2. 在运行 Agent 的主机上打开 **设置 → 你的主机 → Agents**，打开 **启用 PSESS tools**。工具注入默认关闭。
 3. 启动新 Agent，或重新加载已有 Agent，让它收到工具目录。
 4. 提出要求：
 
@@ -38,12 +38,12 @@ Paseo 让你的编程 Agent 协调其他 Agent，把工作分配到不同的 Pro
 
 ### CLI {#cli}
 
-从你自己的终端使用 CLI 启动和管理完整的 Paseo 会话，无需注入工具。在已安装 Paseo、daemon 正在运行并且配置了 Codex 的情况下：
+从你自己的终端使用 CLI 启动和管理完整的 PSESS 会话，无需注入工具。在已安装 PSESS、daemon 正在运行并且配置了 Codex 的情况下：
 
 ```bash
-paseo run --provider codex --no-wait \
+psess run --provider codex --no-wait \
   "Review this branch without changing files"
-paseo ls -a
+psess ls -a
 ```
 
 第一条命令在 shell 的当前目录中启动顶层会话并立即返回；第二条命令还会列出已归档和后台会话。不创建目录或分支。

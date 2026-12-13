@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::{ArgMatches, Command};
-use paseo_client::{ClientError, DaemonClient, DaemonTarget};
+use psess_client::{ClientError, DaemonClient, DaemonTarget};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -44,7 +44,7 @@ fn launch_options(mut command: Command) -> Command {
 }
 pub fn command() -> Command {
     Command::new("daemon")
-        .about("Manage the Paseo daemon")
+        .about("Manage the PSESS daemon")
         .subcommand_required(true)
         .subcommand(launch_options(
             Command::new("start").arg(option("timeout", "timeout")),
@@ -73,7 +73,7 @@ pub fn command() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Replace the daemon runtime as a durable operation; status and wait only observe it")
-                .after_help("Submit: paseo daemon update [--from <complete-runtime>] [--operation-id <uuid>] [--resume-agent <agent-id> --continuation-file <file>] [--idle-timeout <duration>] [--force-running]\nObserve: paseo daemon update status <operation-id>\n         paseo daemon update wait <operation-id>\n--from and --continuation-file read files on this computer and require a local --home. Without --from the latest official release is installed.")
+                .after_help("Submit: psess daemon update [--from <complete-runtime>] [--operation-id <uuid>] [--resume-agent <agent-id> --continuation-file <file>] [--idle-timeout <duration>] [--force-running]\nObserve: psess daemon update status <operation-id>\n         psess daemon update wait <operation-id>\n--from and --continuation-file read files on this computer and require a local --home. Without --from the latest official release is installed.")
                 .arg(positional("action", false).value_parser(["status", "wait"]))
                 .arg(positional("operation", false))
                 .arg(option("from", "from"))
@@ -108,16 +108,16 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
         for &(key, config, value) in REMOVED_FLAGS {
             if (value && string(m, key).is_some()) || (!value && flag(m, key)) {
                 let guidance = if config.is_empty() {
-                    "Use paseo daemon run --home <path> for foreground deployment.".to_owned()
+                    "Use psess daemon run --home <path> for foreground deployment.".to_owned()
                 } else {
                     format!(
-                        "Use paseo daemon config set {config} <value> --home <path>, then start or restart."
+                        "Use psess daemon config set {config} <value> --home <path>, then start or restart."
                     )
                 };
                 return Err(error(
                     "REMOVED_LAUNCH_OPTION",
                     format!(
-                        "--{key} was removed. {guidance} Deployment environment overrides belong to paseo daemon run."
+                        "--{key} was removed. {guidance} Deployment environment overrides belong to psess daemon run."
                     ),
                 ));
             }
@@ -266,7 +266,7 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
                 .unwrap_or_else(|| json!([]));
             let mut data = json!({"appliedPaths":payload["appliedPaths"],"restartRequiredPaths":payload["restartRequiredPaths"],"overrideControlledPaths":payload["overrideControlledPaths"],"ignoredSettings":ignored});
             let selector = target_selector(&ctx.target)?;
-            let restart = format!("paseo daemon restart {selector}");
+            let restart = format!("psess daemon restart {selector}");
             data["restartCommand"] = json!(restart);
             let mut human = "Configuration reloaded.".to_owned();
             for (field, heading) in [
@@ -300,7 +300,7 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
             if offer["relayEnabled"] != true || offer["url"].as_str().is_none_or(str::is_empty) {
                 return Err(error(
                     "RELAY_DISABLED",
-                    "Relay pairing is disabled for this daemon. Run paseo daemon pair --relay to enable it.",
+                    "Relay pairing is disabled for this daemon. Run psess daemon pair --relay to enable it.",
                 ));
             }
             let text = format!(
@@ -360,7 +360,7 @@ async fn set_password(ctx: &Context) -> Result<Output> {
         std::io::stdin().is_terminal(),
         error(
             "PASSWORD_TTY_REQUIRED",
-            "paseo daemon set-password needs a terminal to read the password. Run it in an interactive terminal, or set PASEO_PASSWORD in the daemon's environment instead."
+            "psess daemon set-password needs a terminal to read the password. Run it in an interactive terminal, or set PSESS_PASSWORD in the daemon's environment instead."
         )
     );
     let home = ctx.local_home()?;
@@ -374,7 +374,7 @@ async fn set_password(ctx: &Context) -> Result<Output> {
     set_path(&mut config, "daemon.auth.password", Some(json!(hash)))?;
     crate::config::save_persisted(&home, &config).await?;
     let restart = format!(
-        "paseo daemon restart --home {}",
+        "psess daemon restart --home {}",
         serde_json::to_string(&home)?
     );
     let message = format!(
@@ -386,7 +386,7 @@ async fn set_password(ctx: &Context) -> Result<Output> {
 async fn reload(client: &DaemonClient) -> Result<Value> {
     client.require_feature(
         "daemonConfigReload",
-        "Update the Paseo daemon before reloading configuration.",
+        "Update the PSESS daemon before reloading configuration.",
     )?;
     client
         .request(
@@ -433,14 +433,14 @@ async fn update(m: &ArgMatches, ctx: &Context) -> Result<Output> {
             return Err(error(
                 "UPDATE_OPTION_CONFLICT",
                 format!(
-                    "--{key} configures a new update; paseo daemon update {action} only observes an existing operation."
+                    "--{key} configures a new update; psess daemon update {action} only observes an existing operation."
                 ),
             ));
         }
         let raw = string(m, "operation").ok_or_else(|| {
             error(
                 "OPERATION_ID_REQUIRED",
-                format!("Usage: paseo daemon update {action} <operation-id>"),
+                format!("Usage: psess daemon update {action} <operation-id>"),
             )
         })?;
         let id = admin::update_operation_id(raw)?;
@@ -529,7 +529,7 @@ async fn update(m: &ArgMatches, ctx: &Context) -> Result<Output> {
                 }
             };
             let executor = std::env::current_exe()
-                .context("Cannot locate this paseo executable for the update executor handoff")?;
+                .context("Cannot locate this psess executable for the update executor handoff")?;
             let request = SubmitRequest {
                 operation_id: operation_id.clone(),
                 source,
@@ -544,7 +544,7 @@ async fn update(m: &ArgMatches, ctx: &Context) -> Result<Output> {
     let operation = submitted.map_err(|failure| unconfirmed(&operation_id, failure))?;
     let selector = target_selector(&ctx.target)?;
     let human = format!(
-        "{}\nObserve: paseo daemon update wait {operation_id} {selector}\nStatus:  paseo daemon update status {operation_id} {selector}",
+        "{}\nObserve: psess daemon update wait {operation_id} {selector}\nStatus:  psess daemon update status {operation_id} {selector}",
         update_text(&operation)
     );
     Ok(Output::new(operation).id("operationId").human(human))
@@ -557,7 +557,7 @@ fn resume_agent_id(raw: &str) -> Result<String> {
             && !id.chars().any(|c| c.is_whitespace() || c.is_control()),
         error(
             "INVALID_RESUME_AGENT",
-            "--resume-agent must name one existing Paseo agent ID."
+            "--resume-agent must name one existing PSESS agent ID."
         )
     );
     Ok(id.to_owned())
@@ -604,7 +604,7 @@ fn unconfirmed(operation_id: &str, failure: anyhow::Error) -> anyhow::Error {
     ClientError::new(
         &code,
         format!(
-            "{failure:#}\nOperation {operation_id}: retry with --operation-id {operation_id}, or inspect paseo daemon update status {operation_id}."
+            "{failure:#}\nOperation {operation_id}: retry with --operation-id {operation_id}, or inspect psess daemon update status {operation_id}."
         ),
     )
     .details(json!({"operationId":operation_id}))
@@ -618,7 +618,7 @@ async fn remote_client(ctx: &Context) -> Result<DaemonClient> {
         client.close().await;
         return Err(error(
             "DURABLE_UPDATE_UNSUPPORTED",
-            "This daemon does not offer durable updates. Update it from its own host with paseo daemon update --home.",
+            "This daemon does not offer durable updates. Update it from its own host with psess daemon update --home.",
         ));
     }
     Ok(client)
@@ -1104,7 +1104,7 @@ async fn configuration(action: &str, m: &ArgMatches, ctx: &Context) -> Result<Ou
         result["action"] = json!("saved");
         return Ok(pretty(result)?.quiet_text("configuration"));
     }
-    Ok(pretty(json!({"action":"saved","applied":false,"message":"Saved; not applied to a running daemon","nextCommand":format!("paseo daemon {} --home {}",if running{"reload"}else{"start"},serde_json::to_string(&home)?)}))?.quiet_text("configuration"))
+    Ok(pretty(json!({"action":"saved","applied":false,"message":"Saved; not applied to a running daemon","nextCommand":format!("psess daemon {} --home {}",if running{"reload"}else{"start"},serde_json::to_string(&home)?)}))?.quiet_text("configuration"))
 }
 fn secret(key: &str) -> bool {
     let key = key.to_lowercase().replace(['_', '-'], "");
@@ -1155,7 +1155,7 @@ pub async fn pairing(
     let result = async {
         client.require_feature(
             "daemonStatusRpc",
-            "Update the Paseo daemon before pairing from this command.",
+            "Update the PSESS daemon before pairing from this command.",
         )?;
         let request = || {
             client.request(
@@ -1168,7 +1168,7 @@ pub async fn pairing(
         if offer["relayEnabled"] != true && enable {
             client.require_feature(
                 "relayConfig",
-                "Update the Paseo daemon before enabling relay from this command.",
+                "Update the PSESS daemon before enabling relay from this command.",
             )?;
             client
                 .request(
@@ -1293,7 +1293,7 @@ pub async fn onboard(m: &ArgMatches, ctx: &Context) -> Result<Output> {
     };
     if !flag(m, "no-relay") && offer["relayEnabled"] != true && super::prompts::interactive() {
         eprintln!(
-            "Your connection is end-to-end encrypted. Paseo cannot read your code or messages.\nLearn how it works: https://paseo.sh/docs/security"
+            "Your connection is end-to-end encrypted. PSESS cannot read your code or messages.\nLearn how it works: https://github.com/emotionbug/Passession/blob/main/SECURITY.md"
         );
         if super::prompts::confirm("Enable relay to pair a device?", false, &ctx.cancel).await? {
             offer = pairing(&ctx.target, true, &ctx.cancel).await?;
@@ -1371,7 +1371,7 @@ mod tests {
     }
     fn update_matches(args: &[&str]) -> clap::error::Result<ArgMatches> {
         let parsed = crate::cli::build_command()
-            .try_get_matches_from(["paseo", "daemon", "update"].iter().chain(args))?;
+            .try_get_matches_from(["psess", "daemon", "update"].iter().chain(args))?;
         let (_, daemon) = parsed.subcommand().unwrap();
         let (name, update) = daemon.subcommand().unwrap();
         assert_eq!(name, "update");

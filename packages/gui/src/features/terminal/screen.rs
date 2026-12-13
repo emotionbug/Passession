@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use paseo_terminal::{Cursor, Emulator, Error, HistoryStart, Key, Line, Modes, Modifiers, Options};
+use psess_terminal::{Cursor, Emulator, Error, HistoryStart, Key, Line, Modes, Modifiers, Options};
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -390,7 +390,7 @@ mod tests {
         let mut screen = screen_with("a\x1b[31mb\x1b[0mc");
         let line = screen.read(0, 1)[0].clone();
         assert_eq!(line.runs.len(), 3);
-        assert_eq!(line.runs[1].style.fg, paseo_terminal::Color::Indexed(1));
+        assert_eq!(line.runs[1].style.fg, psess_terminal::Color::Indexed(1));
         assert_eq!(line.text, "abc");
     }
 

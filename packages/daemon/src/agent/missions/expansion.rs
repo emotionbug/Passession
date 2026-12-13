@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 const STALE: &str = "Worker changed; refresh and check the current turn";
 const CONFLICT: &str = "Mission board changed. Refresh before applying changes.";
-const MARKER: &str = "PASEO_SCOPE_REQUEST ";
+const MARKER: &str = "PSESS_SCOPE_REQUEST ";
 
 // Pending stores a commitment, not a copy of the worker's transcript. Re-read
 // the same final reply for display and again at the decision boundary.

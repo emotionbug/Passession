@@ -1,5 +1,5 @@
 [package]
-name = "paseo-gui"
+name = "psess-gui"
 description = "Passession native client (Makepad)"
 version.workspace = true
 edition.workspace = true
@@ -8,12 +8,12 @@ license.workspace = true
 publish = false
 
 [lib]
-name = "paseo_gui"
+name = "psess_gui"
 path = "src/lib.rs"
 # xtask builds the Android library with `cargo rustc --lib --crate-type cdylib`.
 
 [[bin]]
-name = "paseo-sessions"
+name = "psess-sessions"
 path = "src/main.rs"
 
 [features]
@@ -22,12 +22,12 @@ desktop-smoke = []
 
 [dependencies]
 makepad-widgets = "=1.0.0"
-paseo-gui-core = { path = "../gui-core" }
-paseo-gui-platform = { path = "../gui-platform" }
-paseo-client = { path = "../client" }
-paseo-protocol = { path = "../protocol" }
-paseo-highlight = { path = "../highlight" }
-paseo-terminal = { path = "../terminal" }
+psess-gui-core = { path = "../gui-core" }
+psess-gui-platform = { path = "../gui-platform" }
+psess-client = { path = "../client" }
+psess-protocol = { path = "../protocol" }
+psess-highlight = { path = "../highlight" }
+psess-terminal = { path = "../terminal" }
 anyhow = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -50,7 +50,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-paseo-browser = { path = "../browser" }
+psess-browser = { path = "../browser" }
 
 [build-dependencies]
 embed-resource = "3"

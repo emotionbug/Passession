@@ -1,7 +1,7 @@
 use super::{CreateTerminal, scripts::config};
 use crate::state::AppState;
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{CommandSpec, ManagedProcess};
+use psess_client::process::{CommandSpec, ManagedProcess};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -577,9 +577,9 @@ impl Setup {
 fn sanitize_environment(env: &mut BTreeMap<String, String>) {
     for key in [
         "BASH_ENV",
-        "PASEO_NODE_ENV",
-        "PASEO_DESKTOP_MANAGED",
-        "PASEO_SUPERVISED",
+        "PSESS_NODE_ENV",
+        "PSESS_DESKTOP_MANAGED",
+        "PSESS_SUPERVISED",
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",

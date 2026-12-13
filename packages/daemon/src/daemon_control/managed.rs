@@ -4,7 +4,7 @@
 //! The operation journal (native-update-operation.json) belongs to
 //! `daemon_admin::update_operation`; the selection here is not a second journal.
 mod ensure;
-pub(crate) use ensure::{ensure_daemon, registered_owner};
+pub(crate) use ensure::{check_launch, ensure_daemon, registered_owner};
 
 use super::{
     DaemonInstance, StopOptions, error, identity, lock, read_daemon_instance, same_daemon_instance,
@@ -12,6 +12,7 @@ use super::{
 };
 use crate::daemon_admin::update_operation::RuntimeIdentity;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use psess_client::migration::{require_stopped, stored_server_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,12 +33,13 @@ const LEASE: &str = "installation.lock";
 const POINTER: &str = "native-installation.json";
 /// Increase only when the launcher contract changes; ordinary updates keep the entry.
 /// 2: the control entry also forwards user commands to the active runtime.
-const CONTROL_PROTOCOL: u32 = 2;
-const DROP_IN: &str = "zz-paseo-managed.conf";
-const DROP_IN_HEADER: &str = "# Managed by Paseo: fixed control entry.";
+/// 3: psess executable, profile, PID and supervisor environment.
+const CONTROL_PROTOCOL: u32 = 3;
+const DROP_IN: &str = "zz-psess-managed.conf";
+const DROP_IN_HEADER: &str = "# Managed by PSESS: fixed control entry.";
 #[cfg(target_os = "linux")]
-const EXECUTOR_UNIT_PREFIX: &str = "paseo-update-";
-const EXECUTABLE: &str = if cfg!(windows) { "paseo.exe" } else { "paseo" };
+const EXECUTOR_UNIT_PREFIX: &str = "psess-update-";
+const EXECUTABLE: &str = if cfg!(windows) { "psess.exe" } else { "psess" };
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn unsupported(message: impl Into<String>) -> anyhow::Error {
@@ -79,12 +81,70 @@ fn read_pointer(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(root))
 }
 
+fn shared_predecessor(home: &Path, user: &Path) -> Result<Option<PathBuf>> {
+    if home.parent() != Some(user) && home.parent() != Some(user.canonicalize()?.as_path()) {
+        return Ok(None);
+    }
+    let Some(id) = stored_server_id(home)? else {
+        return Ok(None);
+    };
+    let previous = user.join(if home.ends_with(".psess") {
+        ".paseo"
+    } else {
+        ".psess"
+    });
+    if stored_server_id(&previous)?.as_deref() != Some(id.as_str()) {
+        return Ok(None);
+    }
+    require_stopped(&previous)?;
+    if let Some(instance) = lock::read(&previous)? {
+        ensure!(
+            !identity::owner_running(&instance)?,
+            "A daemon is using the same server identity in {}. Stop it before starting another copy.",
+            previous.display()
+        );
+    }
+    // Only the previous default can have a predecessor service registration.
+    Ok(previous.ends_with(".paseo").then_some(previous))
+}
+
+/// A predecessor's PID or installation is never authority to stop, upgrade
+/// or clean up its daemon. This also covers explicit legacy launch arguments.
+pub(super) async fn check_profile(home: &Path) -> Result<Option<PathBuf>> {
+    let home = home.to_owned();
+    blocking(move || {
+        if !home.try_exists()? {
+            return Ok(None);
+        }
+        let home = home.canonicalize()?;
+        require_stopped(&home)?;
+        if let Some(root) = read_pointer(&home)? {
+            let installation = Installation::at(root, home.clone())?;
+            if installation.load()?.is_none() {
+                let old_control = installation.root().join("bin")
+                    .join(format!("paseo{}", std::env::consts::EXE_SUFFIX));
+                ensure!(
+                    !old_control.try_exists()?,
+                    "An incomplete previous daemon installation owns this profile. Stop and disable it, then start psess without --home."
+                );
+            }
+        }
+        if (home.ends_with(".psess") || home.ends_with(".paseo"))
+            && let Some(user) = dirs::home_dir()
+        {
+            return shared_predecessor(&home, &user);
+        }
+        Ok(None)
+    })
+    .await
+}
+
 /// Internal `__managed-probe`: proves a copied image starts from its new
 /// location (loader and linked libraries resolve without its runtime tree).
 pub(crate) fn probe_report() -> Value {
     json!({
         "version": crate::VERSION,
-        "sourceSha": option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or(""),
+        "sourceSha": option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or(""),
         "controlProtocol": CONTROL_PROTOCOL,
         "legacyMigrationCredential": true,
     })
@@ -137,10 +197,19 @@ async fn probe_executable(path: &Path) -> Result<Value> {
         .with_context(|| format!("{} returned an invalid startup probe", path.display()))?;
     ensure!(
         report["controlProtocol"].as_u64() >= Some(u64::from(CONTROL_PROTOCOL)),
-        "{} does not implement the managed control protocol",
+        "{} does not support the psess daemon profile; install the complete Passession package",
         path.display()
     );
     Ok(report)
+}
+
+pub(crate) async fn probe_candidate(runtime: &RuntimeIdentity) -> Result<()> {
+    let report = probe_executable(&runtime.root.join(EXECUTABLE)).await?;
+    ensure!(
+        report["version"] == runtime.version,
+        "Daemon executable version does not match its runtime marker"
+    );
+    Ok(())
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -241,7 +310,10 @@ pub(crate) async fn direct_access_overrides(
 
     let home = home.to_owned();
     let instance = read_daemon_instance(&home).await.map_err(|_| {
-        error("DIRECT_ACCESS_LAUNCH", "Cannot inspect the local daemon launch settings.")
+        error(
+            "DIRECT_ACCESS_LAUNCH",
+            "Cannot inspect the local daemon launch settings.",
+        )
     })?;
     blocking(move || {
         let inspect = || -> Result<LaunchOverrides> {
@@ -260,7 +332,9 @@ pub(crate) async fn direct_access_overrides(
                     true,
                     ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
                 );
-                let process = system.process(pid).context("Daemon supervisor is unavailable")?;
+                let process = system
+                    .process(pid)
+                    .context("Daemon supervisor is unavailable")?;
                 ensure!(verified()?, "Daemon supervisor changed during inspection");
                 let env = |key| {
                     process.environ().iter().find_map(|entry| {
@@ -269,18 +343,18 @@ pub(crate) async fn direct_access_overrides(
                     })
                 };
                 let options: Value = serde_json::from_str(
-                    env("PASEO_NATIVE_OPTIONS").context("Cannot inspect daemon launch options")?,
+                    env("PSESS_NATIVE_OPTIONS").context("Cannot inspect daemon launch options")?,
                 )?;
                 let listen = options
                     .get("listen")
                     .filter(|value| !value.is_null())
                     .map(|value| value.as_str().context("Invalid daemon listen option"))
                     .transpose()?
-                    .or_else(|| env("PASEO_LISTEN"));
+                    .or_else(|| env("PSESS_LISTEN"));
                 return Ok(LaunchOverrides::new(
                     listen.map(str::to_owned),
                     env("PORT").map(str::to_owned),
-                    env("PASEO_PASSWORD"),
+                    env("PSESS_PASSWORD"),
                 ));
             }
             if let Some(root) = read_pointer(&home)?
@@ -292,9 +366,11 @@ pub(crate) async fn direct_access_overrides(
                 // current environment authoritative for the next launch.
                 return Ok(LaunchOverrides::default());
             }
-            let password = std::env::var("PASEO_PASSWORD").ok().map(zeroize::Zeroizing::new);
+            let password = std::env::var("PSESS_PASSWORD")
+                .ok()
+                .map(zeroize::Zeroizing::new);
             Ok(LaunchOverrides::new(
-                std::env::var("PASEO_LISTEN").ok(),
+                std::env::var("PSESS_LISTEN").ok(),
                 std::env::var("PORT").ok(),
                 password.as_deref().map(String::as_str),
             ))
@@ -368,7 +444,7 @@ fn pinned_image(pid: u32, birth: &str) -> Result<(PathBuf, String)> {
     Ok((path, digest))
 }
 
-fn is_paseo_run(cmd: &[String]) -> bool {
+fn is_psess_run(cmd: &[String]) -> bool {
     cmd.windows(2)
         .any(|pair| pair[0] == "daemon" && pair[1] == "run")
         || cmd.iter().any(|arg| arg == "__launcher")
@@ -549,7 +625,7 @@ pub(crate) struct ServiceOwner {
 }
 
 /// Private relaunch facts of a detached standalone supervisor. The fixed
-/// launcher replays them through `paseo daemon start`.
+/// launcher replays them through `psess daemon start`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StandaloneLaunch {
@@ -597,7 +673,7 @@ async fn authenticated_status(
     instance: &DaemonInstance,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    let mut connect = crate::client::ConnectOptions::new(paseo_client::DaemonTarget::Instance {
+    let mut connect = crate::client::ConnectOptions::new(psess_client::DaemonTarget::Instance {
         home: home.to_owned(),
     });
     connect.instance = Some(instance.clone());
@@ -620,7 +696,7 @@ pub(crate) async fn discover_owner(home: &Path) -> Result<LaunchOwner> {
     })?;
     if instance.desktop_managed {
         return Err(unsupported(
-            "This daemon must be migrated with `paseo daemon ensure` before it can update independently.",
+            "This daemon must be migrated with `psess daemon ensure` before it can update independently.",
         ));
     }
     let server_id = match (&instance.listen, &instance.server_id) {
@@ -679,7 +755,7 @@ pub(crate) async fn discover_owner(home: &Path) -> Result<LaunchOwner> {
         environment: facts
             .environ
             .iter()
-            .filter(|(key, _)| !key.starts_with("PASEO_NATIVE_") && key != "PASEO_HOST")
+            .filter(|(key, _)| !key.starts_with("PSESS_NATIVE_") && key != "PSESS_HOST")
             .cloned()
             .collect(),
         working_directory: facts.cwd.clone(),
@@ -701,7 +777,7 @@ pub(crate) async fn discover_owner(home: &Path) -> Result<LaunchOwner> {
 pub(crate) async fn legacy_migration_owner(
     home: &Path,
     instance: &DaemonInstance,
-    client: &paseo_client::DaemonClient,
+    client: &psess_client::DaemonClient,
 ) -> Result<LaunchOwner> {
     ensure!(
         instance.desktop_managed
@@ -722,7 +798,7 @@ pub(crate) async fn legacy_migration_owner(
                 && process_facts(pid, false)?.is_some_and(|facts| {
                     facts.cmd.get(1).is_some_and(|arg| arg == "__supervisor")
                 }),
-            "Legacy daemon does not run as a native Paseo supervisor"
+            "Legacy daemon does not run as a native PSESS supervisor"
         );
         Ok((image, digest))
     })
@@ -803,7 +879,7 @@ pub(crate) async fn inspect_current_runtime(owner: &LaunchOwner) -> Result<Runti
 }
 
 /// A systemd user service owns the daemon only when its main process is the
-/// supervisor's `paseo daemon run` parent. Detached daemons merely hosted in a
+/// supervisor's `psess daemon run` parent. Detached daemons merely hosted in a
 /// service cgroup remain standalone.
 #[cfg(target_os = "linux")]
 async fn service_owner(
@@ -848,9 +924,9 @@ async fn service_owner(
         return Err(unsupported(format!("systemd unit {unit} is transient")));
     }
     let main = process_facts(main_pid, false)?.context("Service main process disappeared")?;
-    if !is_paseo_run(&main.cmd) || main.cmd.len() < 2 {
+    if !is_psess_run(&main.cmd) || main.cmd.len() < 2 {
         return Err(unsupported(format!(
-            "systemd unit {unit} does not launch `paseo daemon run`"
+            "systemd unit {unit} does not launch `psess daemon run`"
         )));
     }
     if let Some(configured) = home_argument(&main.cmd[1..])
@@ -886,13 +962,13 @@ async fn service_owner(
     Ok(None)
 }
 
-/// Standalone means a detached supervisor started by `paseo daemon start`.
+/// Standalone means a detached supervisor started by `psess daemon start`.
 async fn standalone_owner(instance: &DaemonInstance, facts: &ProcessFacts) -> Result<()> {
     if let Some(parent) = facts.parent {
         let parent_facts = blocking(move || process_facts(parent, false)).await?;
-        if parent_facts.is_some_and(|parent| is_paseo_run(&parent.cmd)) {
+        if parent_facts.is_some_and(|parent| is_psess_run(&parent.cmd)) {
             return Err(unsupported(
-                "Daemon is owned by a foreground `paseo daemon run` outside a supported service manager",
+                "Daemon is owned by a foreground `psess daemon run` outside a supported service manager",
             ));
         }
     }
@@ -1008,18 +1084,18 @@ impl Installation {
         if let Some(root) = read_pointer(&home)? {
             return Self::at(root, home);
         }
-        let base = match std::env::var_os("PASEO_INSTALLATIONS_DIR") {
+        let base = match std::env::var_os("PSESS_INSTALLATIONS_DIR") {
             Some(base) => {
                 let base = PathBuf::from(base);
                 ensure!(
                     base.is_absolute(),
-                    "PASEO_INSTALLATIONS_DIR must be absolute"
+                    "PSESS_INSTALLATIONS_DIR must be absolute"
                 );
                 base
             }
             None => dirs::data_local_dir()
                 .context("Local data directory is unavailable")?
-                .join("paseo")
+                .join("psess")
                 .join("installations"),
         };
         fs::create_dir_all(&base)?;
@@ -1136,6 +1212,10 @@ impl Installation {
         ensure!(
             selection.home == self.home,
             "Managed installation belongs to another daemon home"
+        );
+        ensure!(
+            selection.control.path == self.root.join("bin").join(EXECUTABLE),
+            "This home is bound to a different daemon control entry. Stop and disable the previous daemon, then run psess without --home to import the default profile."
         );
         let runtimes = self.runtimes();
         let owned = |runtime: &RuntimeIdentity| runtime.root.parent() == Some(runtimes.as_path());
@@ -1337,11 +1417,8 @@ impl Installation {
     }
 
     fn control_intact(&self, selection: &Selection) -> Result<bool> {
-        Ok(
-            selection.control.path == self.root.join("bin").join(EXECUTABLE)
-                && sha256_file(&selection.control.path).ok().as_deref()
-                    == Some(selection.control.sha256.as_str()),
-        )
+        Ok(sha256_file(&selection.control.path).ok().as_deref()
+            == Some(selection.control.sha256.as_str()))
     }
 
     /// Installs the fixed control entry from this executable by rename, never by
@@ -1757,7 +1834,7 @@ async fn verify_service_ownership(
                 || control.as_ref() == Some(&image)
                 || image.starts_with(&runtimes);
             let same_home = facts.is_none_or(|facts| {
-                is_paseo_run(&facts.cmd)
+                is_psess_run(&facts.cmd)
                     && home_argument(facts.cmd.get(1..).unwrap_or(&[])).is_none_or(|configured| {
                         Path::new(configured).canonicalize().ok().as_deref() == Some(home.as_path())
                     })
@@ -1973,7 +2050,7 @@ pub(crate) async fn restore_service(
         Ok(content) => {
             ensure!(
                 content.starts_with(DROP_IN_HEADER),
-                "Refusing to remove a drop-in Paseo did not write"
+                "Refusing to remove a drop-in PSESS did not write"
             );
             fs::remove_file(&path)?;
             sync_directory(path.parent().context("Missing drop-in directory")?)?;
@@ -2029,7 +2106,7 @@ pub(crate) async fn start_owner(
                     command
                         .args(["--user", "--scope", "--quiet", "--collect"])
                         .arg(format!(
-                            "--unit=paseo-daemon-{}",
+                            "--unit=psess-daemon-{}",
                             &uuid::Uuid::new_v4().simple().to_string()[..12]
                         ))
                         .arg("--")
@@ -2325,7 +2402,7 @@ fn stage_image(source: &Path, target: &Path) -> Result<(Option<tempfile::TempPat
     }
     let directory = target.parent().context("Missing image directory")?;
     let mut temporary = tempfile::Builder::new()
-        .prefix(".paseo-image-")
+        .prefix(".psess-image-")
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(directory)?;
     std::io::copy(&mut File::open(source)?, temporary.as_file_mut())?;
@@ -2434,8 +2511,8 @@ pub(crate) async fn spawn_executor(
         command
             .args(executor_arguments(&owner.home, operation_id))
             .current_dir(&owner.home)
-            .env_remove("PASEO_NATIVE_SUPERVISOR")
-            .env_remove("PASEO_NATIVE_TOKEN")
+            .env_remove("PSESS_NATIVE_SUPERVISOR")
+            .env_remove("PSESS_NATIVE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2476,10 +2553,10 @@ async fn systemd_executor(
             "--quiet".to_owned(),
             "--collect".to_owned(),
             format!("--unit={unit}"),
-            format!("--description=Paseo daemon update {operation_id}"),
+            format!("--description=PSESS daemon update {operation_id}"),
             "--property=Type=exec".to_owned(),
             format!("--property=WorkingDirectory={}", owner.home.display()),
-            format!("--setenv=PASEO_HOME={}", owner.home.display()),
+            format!("--setenv=PSESS_HOME={}", owner.home.display()),
         ];
         args.push("--".to_owned());
         args.push(helper.to_string_lossy().into_owned());
@@ -2534,8 +2611,8 @@ fn spawn_detached(program: &Path, args: &[std::ffi::OsString], cwd: &Path) -> Re
     command
         .args(args)
         .current_dir(cwd)
-        .env_remove("PASEO_NATIVE_SUPERVISOR")
-        .env_remove("PASEO_NATIVE_TOKEN")
+        .env_remove("PSESS_NATIVE_SUPERVISOR")
+        .env_remove("PSESS_NATIVE_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2629,7 +2706,7 @@ fn launch_order(selection: &Selection, executor_alive: bool) -> Vec<&RuntimeIden
 
 /// The fixed control entry is also the stable user command: when `exe` is an
 /// installation's control entry, every non-internal command runs the active
-/// runtime's CLI, so a PATH entry for `<installation>/bin/paseo` follows updates
+/// runtime's CLI, so a PATH entry for `<installation>/bin/psess` follows updates
 /// while links to one runtime break once cleanup removes it.
 fn control_cli_target(exe: &Path) -> Result<Option<PathBuf>> {
     let (Some(bin), Some(name)) = (exe.parent(), exe.file_name()) else {
@@ -2683,11 +2760,12 @@ pub(crate) fn forward_control_cli(args: &[String]) -> Result<Option<i32>> {
 /// Internal `__launcher`: the fixed service entry. Bootstrap recovery runs
 /// first; the launcher itself never mutates the selection.
 pub(crate) async fn run_launcher(home: &Path, standalone: bool) -> Result<i32> {
-    let installation = Installation::for_home(home)?;
+    let installation = Installation::recorded(home)?
+        .context("Daemon home has no installation binding; run psess daemon ensure first")?;
     if let Err(recovery) =
         crate::daemon_admin::update_operation::recover_bootstrap(&installation.home).await
     {
-        eprintln!("Paseo update recovery failed; launching the known-good runtime: {recovery:#}");
+        eprintln!("PSESS update recovery failed; launching the known-good runtime: {recovery:#}");
     }
     let selection = installation
         .load()?
@@ -2724,10 +2802,11 @@ pub(crate) async fn run_launcher(home: &Path, standalone: bool) -> Result<i32> {
         let mut command = Command::new(&executable);
         command
             .args(&args)
-            .env("PASEO_CLI", &selection.control.path);
+            .env("PSESS_HOME", &installation.home)
+            .env("PSESS_CLI", &selection.control.path);
         if selection.registration.is_some() {
             clean_runtime_environment(&mut command);
-            command.env_remove("PASEO_SERVER_ID");
+            command.env_remove("PSESS_SERVER_ID");
         }
         #[cfg(unix)]
         {
@@ -2807,6 +2886,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_predecessor_control_cannot_launch_or_rebind_the_profile() -> Result<()> {
+        let (_base, installation, _lease, mut selection) = fixture();
+        installation.bind_home()?;
+        selection.control.path = installation
+            .root()
+            .join("bin")
+            .join(format!("paseo{}", std::env::consts::EXE_SUFFIX));
+        selection.control.protocol = 2;
+        let previous = serde_json::to_vec(&selection)?;
+        fs::write(installation.root().join(SELECTION), &previous)?;
+
+        let home = &installation.home;
+        let error = check_launch(home).await.unwrap_err();
+        assert!(error.to_string().contains("different daemon control entry"));
+        let args = vec!["--home".into(), home.to_str().unwrap().to_owned()];
+        assert!(
+            crate::daemon_control::run_internal("__launcher", &args)
+                .await
+                .is_err()
+        );
+        assert!(!home.join("daemon.log").exists());
+        assert!(!home.join("psess.pid").exists());
+        assert_eq!(fs::read(installation.root().join(SELECTION))?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restarted_predecessor_blocks_only_the_shared_server_identity() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let user = base.path().canonicalize()?;
+        let previous = user.join(".paseo");
+        let current = user.join(".psess");
+        fs::create_dir(&previous)?;
+        fs::create_dir(&current)?;
+        let pid = serde_json::to_vec(&json!({"pid":std::process::id()}))?;
+        fs::write(previous.join("paseo.pid"), &pid)?;
+        fs::write(previous.join("server-id"), b"srv_one\n")?;
+        fs::write(current.join("server-id"), b"srv_other\n")?;
+        assert_eq!(shared_predecessor(&current, &user)?, None);
+        fs::write(current.join("server-id"), b"srv_one\n")?;
+        assert!(shared_predecessor(&current, &user).is_err());
+        assert_eq!(fs::read(previous.join("paseo.pid"))?, pid);
+        fs::remove_file(previous.join("paseo.pid"))?;
+        assert_eq!(shared_predecessor(&current, &user)?, Some(previous.clone()));
+        let _current = lock::PidLock::acquire(&current)?;
+        assert!(shared_predecessor(&previous, &user).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn standalone_updater_accepts_registered_bootstrap_bytes() -> Result<()> {
         let (_base, installation, _lease, mut selection) = fixture();
         let active = &mut selection.active;
@@ -2833,8 +2962,8 @@ mod tests {
         for registration in [
             ensure::Registration::Detached,
             ensure::Registration::SystemdUser {
-                unit: "paseo.service".into(),
-                unit_file: installation.root().join("paseo.service"),
+                unit: "psess.service".into(),
+                unit_file: installation.root().join("psess.service"),
                 reused: false,
             },
         ] {
@@ -2883,7 +3012,7 @@ mod tests {
             control_cli_target(&control).unwrap(),
             Some(candidate.root.join(EXECUTABLE))
         );
-        // Runtime images and unrelated `bin/paseo` files run themselves.
+        // Runtime images and unrelated `bin/psess` files run themselves.
         let runtime_exe = candidate.root.join(EXECUTABLE);
         assert_eq!(control_cli_target(&runtime_exe).unwrap(), None);
         let elsewhere = tempfile::tempdir().unwrap();
@@ -3073,8 +3202,8 @@ mod tests {
     #[test]
     #[ignore = "subprocess fixture for standalone launcher completion"]
     fn standalone_launcher_process_fixture() {
-        let address = std::env::var("PASEO_LAUNCHER_FIXTURE_ADDRESS").unwrap();
-        if std::env::var_os("PASEO_LAUNCHER_FIXTURE_DESCENDANT").is_some() {
+        let address = std::env::var("PSESS_LAUNCHER_FIXTURE_ADDRESS").unwrap();
+        if std::env::var_os("PSESS_LAUNCHER_FIXTURE_DESCENDANT").is_some() {
             let mut connection = std::net::TcpStream::connect(address).unwrap();
             connection
                 .set_read_timeout(Some(Duration::from_secs(30)))
@@ -3092,13 +3221,13 @@ mod tests {
             return;
         }
         let _descendant = launcher_fixture_command()
-            .env("PASEO_LAUNCHER_FIXTURE_DESCENDANT", "1")
+            .env("PSESS_LAUNCHER_FIXTURE_DESCENDANT", "1")
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         eprintln!("launcher fixture diagnostic");
         std::process::exit(
-            std::env::var("PASEO_LAUNCHER_FIXTURE_EXIT")
+            std::env::var("PSESS_LAUNCHER_FIXTURE_EXIT")
                 .unwrap()
                 .parse()
                 .unwrap(),
@@ -3117,11 +3246,11 @@ mod tests {
             let mut launcher = launcher_fixture_command();
             launcher
                 .env(
-                    "PASEO_LAUNCHER_FIXTURE_ADDRESS",
+                    "PSESS_LAUNCHER_FIXTURE_ADDRESS",
                     listener.local_addr().unwrap().to_string(),
                 )
-                .env("PASEO_LAUNCHER_FIXTURE_EXIT", exit.to_string())
-                .env_remove("PASEO_LAUNCHER_FIXTURE_DESCENDANT");
+                .env("PSESS_LAUNCHER_FIXTURE_EXIT", exit.to_string())
+                .env_remove("PSESS_LAUNCHER_FIXTURE_DESCENDANT");
             let mut launcher = Command::from(launcher);
             let deadline = Duration::from_secs(15);
             let (result, connection) = tokio::join!(
@@ -3206,12 +3335,12 @@ mod tests {
 
     #[test]
     fn service_cgroups_and_launch_arguments_are_classified() {
-        let service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service\n";
+        let service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/psess.service\n";
         assert_eq!(
             user_service_cgroup(service),
             Some((
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service".into(),
-                "paseo.service".into()
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/psess.service".into(),
+                "psess.service".into()
             ))
         );
         assert_eq!(
@@ -3219,20 +3348,20 @@ mod tests {
             None
         );
         assert_eq!(
-            user_service_cgroup("0::/system.slice/paseo.service\n"),
+            user_service_cgroup("0::/system.slice/psess.service\n"),
             None
         );
-        let args: Vec<String> = ["/opt/paseo", "--home", "/h", "daemon", "run"]
+        let args: Vec<String> = ["/opt/psess", "--home", "/h", "daemon", "run"]
             .map(String::from)
             .into();
-        assert!(is_paseo_run(&args));
+        assert!(is_psess_run(&args));
         assert_eq!(home_argument(&args[1..]), Some("/h"));
         assert_eq!(
             home_argument(&["daemon".into(), "--home=/x".into()]),
             Some("/x")
         );
-        assert!(!is_paseo_run(&[
-            "/opt/paseo".into(),
+        assert!(!is_psess_run(&[
+            "/opt/psess".into(),
             "daemon".into(),
             "start".into()
         ]));
@@ -3244,7 +3373,7 @@ mod tests {
 
     #[test]
     fn drop_in_overrides_only_exec_start_with_escaped_paths() {
-        let content = drop_in_content(Path::new("/i/b in/paseo"), Path::new("/h/100%$x"));
+        let content = drop_in_content(Path::new("/i/b in/psess"), Path::new("/h/100%$x"));
         assert!(content.starts_with(DROP_IN_HEADER));
         let directives: Vec<_> = content
             .lines()
@@ -3255,7 +3384,7 @@ mod tests {
             [
                 "[Service]",
                 "ExecStart=",
-                "ExecStart=\"/i/b in/paseo\" __launcher --home \"/h/100%%$$x\""
+                "ExecStart=\"/i/b in/psess\" __launcher --home \"/h/100%%$$x\""
             ]
         );
     }

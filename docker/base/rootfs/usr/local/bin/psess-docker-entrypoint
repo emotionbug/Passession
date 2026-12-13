@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_HOME="/home/psess"
+
+: "${HOME:=$IMAGE_HOME}"
+: "${PSESS_HOME:=${HOME}/.psess}"
+: "${PSESS_LISTEN:=0.0.0.0:6767}"
+: "${PSESS_LOG_LEVEL:=info}"
+: "${PSESS_LOG_FORMAT:=json}"
+: "${CLAUDE_CONFIG_DIR:=${HOME}/.claude}"
+: "${CODEX_HOME:=${HOME}/.codex}"
+: "${XDG_CONFIG_HOME:=${HOME}/.config}"
+: "${XDG_DATA_HOME:=${HOME}/.local/share}"
+: "${XDG_STATE_HOME:=${HOME}/.local/state}"
+: "${XDG_CACHE_HOME:=${HOME}/.cache}"
+
+export HOME
+export PSESS_HOME
+export PSESS_LISTEN
+export PSESS_LOG_LEVEL
+export PSESS_LOG_FORMAT
+export CLAUDE_CONFIG_DIR
+export CODEX_HOME
+export XDG_CONFIG_HOME
+export XDG_DATA_HOME
+export XDG_STATE_HOME
+export XDG_CACHE_HOME
+
+ensure_dir() {
+  local dir="$1"
+  mkdir -p "$dir"
+  if [[ "$(id -u)" == "0" ]]; then
+    local owner
+    owner="$(stat -c "%u" "$dir")"
+    if [[ "$owner" == "0" ]]; then
+      chown psess:psess "$dir"
+    fi
+  fi
+}
+
+ensure_dir "$HOME"
+ensure_dir "$PSESS_HOME"
+ensure_dir "$CLAUDE_CONFIG_DIR"
+ensure_dir "$CODEX_HOME"
+ensure_dir "$XDG_CONFIG_HOME"
+ensure_dir "$XDG_DATA_HOME"
+ensure_dir "$XDG_STATE_HOME"
+ensure_dir "$XDG_CACHE_HOME"
+
+if [[ "$#" -gt 0 ]]; then
+  if [[ "$(id -u)" == "0" ]]; then
+    exec gosu psess "$@"
+  fi
+  exec "$@"
+fi
+
+if [[ -z "${PSESS_PASSWORD:-}" ]]; then
+  {
+    echo "[psess] WARNING: PSESS_PASSWORD is not set."
+    echo "[psess] The daemon accepts unauthenticated control connections from any client that can reach it."
+    echo "[psess] Set PSESS_PASSWORD for any published port or network-reachable deployment."
+  } >&2
+fi
+
+echo "[psess] starting native daemon on ${PSESS_LISTEN}"
+if [[ "$(id -u)" == "0" ]]; then
+  exec gosu psess psess daemon run
+fi
+exec psess daemon run

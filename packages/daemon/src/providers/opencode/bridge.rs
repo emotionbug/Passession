@@ -137,7 +137,7 @@ impl Bridge {
                         .as_str()
                         .or_else(|| entry.get(0).and_then(Value::as_str));
                     !specifier.is_some_and(|specifier| {
-                        specifier.contains("/paseo-") && specifier.ends_with(".mjs")
+                        specifier.contains("/psess-") && specifier.ends_with(".mjs")
                     })
                 });
                 plugins.push(json!([self.plugin_url, options]));
@@ -317,7 +317,7 @@ async fn route_authorized(
     let Some(binding) = binding else {
         return Ok(reply(
             StatusCode::NOT_FOUND,
-            json!({"error":"OpenCode session is not bound to a Paseo agent"}),
+            json!({"error":"OpenCode session is not bound to a PSESS agent"}),
         ));
     };
     if is_context {
@@ -332,7 +332,7 @@ async fn route_authorized(
     let Some(executor) = &binding.executor else {
         return Ok(reply(
             StatusCode::FORBIDDEN,
-            json!({"error":"Paseo tools are disabled for this session"}),
+            json!({"error":"PSESS tools are disabled for this session"}),
         ));
     };
     let tool_name = percent_encoding::percent_decode_str(pieces[2])
@@ -342,7 +342,7 @@ async fn route_authorized(
     if !binding.tools.contains(&tool_name) {
         return Err(BridgeClientError {
             status: StatusCode::NOT_FOUND,
-            message: format!("Paseo tool not found: {tool_name}"),
+            message: format!("PSESS tool not found: {tool_name}"),
         }
         .into());
     }
@@ -452,11 +452,11 @@ fn manifest(catalog: &Value) -> Result<Vec<Value>> {
 fn add_model_visible_structured_content(mut result: Value) -> Result<Value> {
     let object = result
         .as_object_mut()
-        .ok_or_else(|| anyhow!("Native Paseo tool returned a non-object result"))?;
+        .ok_or_else(|| anyhow!("Native PSESS tool returned a non-object result"))?;
     let content = object
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("Native Paseo tool returned no content array"))?;
+        .ok_or_else(|| anyhow!("Native PSESS tool returned no content array"))?;
     if !content.is_empty() {
         return Ok(result);
     }
@@ -478,13 +478,13 @@ async fn materialize_plugin(home: &Path, generation: Generation) -> Result<Strin
     let digest = hex::encode(Sha256::digest(artifact));
     let root = home.join("runtime").join("opencode");
     let destination = if generation == Generation::Legacy {
-        let destination = root.join(format!("paseo-{digest}.mjs"));
+        let destination = root.join(format!("psess-{digest}.mjs"));
         atomic_write(destination.clone(), artifact).await?;
         destination
     } else {
-        let directory = root.join(format!("paseo-v2-{digest}"));
+        let directory = root.join(format!("psess-v2-{digest}"));
         atomic_write(directory.join("server.js"), artifact).await?;
-        atomic_write(directory.join("package.json"), br#"{"name":"paseo-opencode-bridge","private":true,"type":"module","exports":{"./server":"./server.js"}}"#).await?;
+        atomic_write(directory.join("package.json"), br#"{"name":"psess-opencode-bridge","private":true,"type":"module","exports":{"./server":"./server.js"}}"#).await?;
         directory
     };
     url::Url::from_file_path(&destination)

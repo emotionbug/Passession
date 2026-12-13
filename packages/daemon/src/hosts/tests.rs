@@ -71,7 +71,7 @@ async fn registration_deduplicates_intent_and_preserves_ownership() {
 async fn invalid_saved_connection_does_not_block_other_registrations() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
-    let app = AppState::new(home.clone(), root.path().into(), root.path().join("paseo"));
+    let app = AppState::new(home.clone(), root.path().into(), root.path().join("psess"));
     app.config
         .initialize_with_overrides(&json!({"listen":"127.0.0.1:0","relayEnabled":false}))
         .await
@@ -246,11 +246,11 @@ fn connection_grammar_hides_credentials_and_preserves_native_endpoints() {
         assert!(!error.to_string().contains("secret"));
     }
     assert!(matches!(
-        Target::parse("unix:///tmp/paseo.sock").unwrap().endpoint,
+        Target::parse("unix:///tmp/psess.sock").unwrap().endpoint,
         Endpoint::Socket { ipc: Some(_), .. }
     ));
     assert!(matches!(
-        Target::parse("pipe://\\\\.\\pipe\\paseo").unwrap().endpoint,
+        Target::parse("pipe://\\\\.\\pipe\\psess").unwrap().endpoint,
         Endpoint::Socket { ipc: Some(_), .. }
     ));
 }

@@ -332,7 +332,7 @@ pub(super) async fn commit_selected(
     let lock_path = tempfile::TempPath::try_from_path(lock_path)?;
     drop(lock);
     let scratch = tempfile::Builder::new()
-        .prefix("paseo-selected-")
+        .prefix("psess-selected-")
         .tempdir_in(&directory)?;
     let temporary_index = scratch.path().join("index");
     let mut isolated = env.clone();

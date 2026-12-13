@@ -15,7 +15,7 @@ use super::{
     wire::{self, Error, Frame, Status, Turn},
 };
 use crate::providers::{api::*, jsonl::LineReader, prompt};
-use paseo_client::process::ManagedProcess;
+use psess_client::process::ManagedProcess;
 
 type Reply = oneshot::Sender<Result<Value>>;
 enum Command {
@@ -89,7 +89,7 @@ impl Session {
             &spec.id,
             None,
             "Antigravity is running with full access",
-            "Antigravity's CLI cannot ask for permission when another app drives it, so Paseo starts it with --dangerously-skip-permissions. Every tool call, including shell commands, runs without asking.",
+            "Antigravity's CLI cannot ask for permission when another app drives it, so PSESS starts it with --dangerously-skip-permissions. Every tool call, including shell commands, runs without asking.",
         );
         let initial = vec![json!({"item":notice["item"],"timestamp":notice["timestamp"]})];
         let config_events = runtime.config_events();
@@ -646,7 +646,7 @@ impl Runtime {
                 if self.images.is_none() {
                     self.images = Some(
                         tempfile::Builder::new()
-                            .prefix("paseo-antigravity-images-")
+                            .prefix("psess-antigravity-images-")
                             .tempdir()?,
                     );
                 }

@@ -10,23 +10,23 @@ pub(crate) struct ScriptConfig {
 }
 
 pub(crate) async fn read(cwd: &Path) -> Result<Value> {
-    let path = cwd.join("paseo.json");
+    let path = cwd.join("psess.json");
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => {
             return Err(anyhow!(
-                "Failed to parse paseo.json at {}: {error}",
+                "Failed to parse psess.json at {}: {error}",
                 path.display()
             ));
         }
     };
     let mut value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow!("Failed to parse paseo.json at {}: {error}", path.display()))?;
+        .map_err(|error| anyhow!("Failed to parse psess.json at {}: {error}", path.display()))?;
     if !value.is_object() {
         return Ok(serde_json::json!({}));
     }
-    // PaseoConfigSchema is deliberately forgiving; an invalid worktree section
+    // PsessConfigSchema is deliberately forgiving; an invalid worktree section
     // falls back as a whole, while invalid script entries are ignored separately.
     if let Some(worktree) = value.get_mut("worktree") {
         if !worktree.is_object()
@@ -55,7 +55,7 @@ pub(crate) async fn read(cwd: &Path) -> Result<Value> {
     Ok(value)
 }
 
-/// `PaseoServicePortAllocationSchema`: a strict `{range?, portScript?}` object
+/// `PsessServicePortAllocationSchema`: a strict `{range?, portScript?}` object
 /// carrying at least one valid field.
 pub(crate) fn valid_allocation(v: &Value) -> bool {
     let Some(o) = v.as_object() else { return false };
@@ -211,7 +211,7 @@ mod tests {
     async fn missing_invalid_and_forgiving_config_are_distinct() {
         let directory = tempfile::tempdir().unwrap();
         assert_eq!(read(directory.path()).await.unwrap(), Value::Null);
-        let path = directory.path().join("paseo.json");
+        let path = directory.path().join("psess.json");
         tokio::fs::write(&path,br#"{"worktree":{"setup":"echo ok","servicePorts":{"range":"0-1"}},"scripts":{"dev":{"command":"run"}}}"#).await.unwrap();
         let parsed = read(directory.path()).await.unwrap();
         assert!(commands(&parsed, "setup").is_empty());
@@ -222,7 +222,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("Failed to parse paseo.json")
+                .contains("Failed to parse psess.json")
         );
     }
 }

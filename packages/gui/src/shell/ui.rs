@@ -187,7 +187,7 @@ impl<'a> Ui<'a> {
         self.painter.icon(cx, r, name, size, color);
     }
 
-    /// Original `PaseoChromeButton` / icon-button chrome: `extent` square, `radius` corners,
+    /// Original `PsessChromeButton` / icon-button chrome: `extent` square, `radius` corners,
     /// muted glyph, `interactionHighlight` while hovered/pressed.
     #[allow(clippy::too_many_arguments)]
     pub fn icon_button(
@@ -276,7 +276,7 @@ impl<'a> Ui<'a> {
         text + icon_w + pad * 2.0
     }
 
-    /// Original `PaseoButton`.
+    /// Original `PsessButton`.
     #[allow(clippy::too_many_arguments)]
     pub fn button(
         &mut self,

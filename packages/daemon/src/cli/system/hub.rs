@@ -24,7 +24,7 @@ fn authority(command: Command) -> Command {
 }
 pub fn command() -> Command {
     Command::new("hub")
-        .about("Manage Paseo Hub")
+        .about("Manage PSESS Hub")
         .subcommand_required(true)
         .subcommand(Command::new("login").arg(positional("origin", false)))
         .subcommand(Command::new("init"))
@@ -138,8 +138,8 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
     let external_authority = path != ["login"]
         && path != ["logout"]
         && (string(m, "origin").or_else(|| string(m, "hub")).is_some()
-            || std::env::var_os("PASEO_HUB_URL").is_some())
-        && (string(m, "api-key").is_some() || std::env::var_os("PASEO_HUB_API_KEY").is_some());
+            || std::env::var_os("PSESS_HUB_URL").is_some())
+        && (string(m, "api-key").is_some() || std::env::var_os("PSESS_HUB_API_KEY").is_some());
     let mut store = if external_authority {
         Store::default()
     } else {
@@ -227,7 +227,7 @@ pub async fn execute(path: &[&str], m: &ArgMatches, ctx: &Context) -> Result<Out
                 {
                     let _ = rpc(ctx, "disconnect", Some(json!({"force":false}))).await;
                     bail!(
-                        "The daemon did not honor the requested Hub access. Update Paseo before connecting it."
+                        "The daemon did not honor the requested Hub access. Update PSESS before connecting it."
                     );
                 }
             }

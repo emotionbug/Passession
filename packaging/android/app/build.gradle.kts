@@ -22,9 +22,9 @@ apply(from = platformDir.resolve("platform.gradle.kts"))
 
 // Direct Gradle invocations must not silently produce a client without its
 // app-only tailnet. xtask stages both native libraries for every selected ABI.
-val nativeDirectory = file(required("paseoJniLibs"))
-for (abi in required("paseoAbis").split(",")) {
-    for (library in listOf("libmakepad.so", "libpaseo_tailscale.so")) {
+val nativeDirectory = file(required("psessJniLibs"))
+for (abi in required("psessAbis").split(",")) {
+    for (library in listOf("libmakepad.so", "libpsess_tailscale.so")) {
         val artifact = nativeDirectory.resolve("$abi/$library")
         require(artifact.isFile && artifact.length() > 0) {
             "Missing required native library $artifact; build with cargo xtask build-gui android"
@@ -51,7 +51,7 @@ require(signingValues.all { it == null } || signingValues.all { it != null }) {
 val hasReleaseSigning = releaseStore != null
 val releaseRequested = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
 if (releaseRequested && !hasReleaseSigning) {
-    require(System.getenv("PASEO_ANDROID_REQUIRE_RELEASE_SIGNING") != "1") {
+    require(System.getenv("PSESS_ANDROID_REQUIRE_RELEASE_SIGNING") != "1") {
         "A production Android signing key is required for this release."
     }
     logger.warn("Building a locally installable, debug-signed Sessions release; not for production publishing.")
@@ -63,7 +63,7 @@ android {
     compileSdk = 37
     compileSdkMinor = 0
     ndkVersion = "28.2.13676358"
-    ndkPath = required("paseoNdkPath")
+    ndkPath = required("psessNdkPath")
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -72,14 +72,14 @@ android {
 
     defaultConfig {
         applicationId = "sh.paseo.sessions"
-        manifestPlaceholders["paseoFirebaseConfigured"] = firebaseConfigured
+        manifestPlaceholders["psessFirebaseConfigured"] = firebaseConfigured
         // Same floor as the Flutter client. The native library links the API 24
         // NDK sysroot; xtask rejects libraries that need newer system libraries.
         minSdk = 24
         targetSdk = 36
-        versionCode = maxOf(13000, required("paseoVersionCode").toInt())
-        versionName = required("paseoVersionName")
-        ndk.abiFilters.addAll(required("paseoAbis").split(","))
+        versionCode = maxOf(13000, required("psessVersionCode").toInt())
+        versionName = required("psessVersionName")
+        ndk.abiFilters.addAll(required("psessAbis").split(","))
     }
 
     sourceSets {
@@ -87,8 +87,8 @@ android {
             manifest.srcFile(platformDir.resolve("AndroidManifest.xml"))
             java.directories += listOf(rootProject.file("makepad/java").path, platformDir.resolve("java").path)
             res.directories += listOf(rootProject.file("res").path, platformDir.resolve("res").path)
-            assets.directories += required("paseoAssets")
-            jniLibs.directories += required("paseoJniLibs")
+            assets.directories += required("psessAssets")
+            jniLibs.directories += required("psessJniLibs")
         }
     }
 

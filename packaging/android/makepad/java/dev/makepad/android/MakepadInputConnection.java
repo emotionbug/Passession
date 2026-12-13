@@ -16,7 +16,7 @@ import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputMethodManager;
 import java.util.function.BooleanSupplier;
 
-/** Paseo: a full editor, not BaseInputConnection's key-event fallback mode.
+/** PSESS: a full editor, not BaseInputConnection's key-event fallback mode.
  * Android owns UTF-16 selection/composing spans; Rust owns the widget and undo.
  * Session + revision fence delayed callbacks and acknowledgements across focus.
  */
@@ -241,7 +241,7 @@ final class MakepadInputConnection extends BaseInputConnection {
         int start = Math.min(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
         int end = Math.max(Selection.getSelectionStart(editable), Selection.getSelectionEnd(editable));
         if (id == android.R.id.copy || id == android.R.id.cut) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("Paseo", editable.subSequence(start, end)));
+            clipboard.setPrimaryClip(ClipData.newPlainText("PSESS", editable.subSequence(start, end)));
             if (id == android.R.id.cut) return edit(() -> {
                 removeComposingSpans(editable);
                 editable.delete(start, end);

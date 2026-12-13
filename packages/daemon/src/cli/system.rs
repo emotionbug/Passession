@@ -42,7 +42,7 @@ pub async fn execute(
     Ok(Some(result))
 }
 pub(crate) fn error(code: &str, message: impl Into<String>) -> anyhow::Error {
-    paseo_client::ClientError::new(code, message).into()
+    psess_client::ClientError::new(code, message).into()
 }
 pub(crate) fn duration(
     matches: &ArgMatches,

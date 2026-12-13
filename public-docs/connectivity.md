@@ -1,6 +1,6 @@
 ---
 title: Connectivity
-description: Connect a Paseo client to your daemon through SSH, the relay, or Tailscale.
+description: Connect a PSESS client to your daemon through SSH, the relay, or Tailscale.
 nav: Connectivity
 order: 4
 category: Getting started
@@ -10,70 +10,70 @@ category: Getting started
 
 The native client connects to the Rust daemon on your desktop computer or server. Linux, macOS, and Windows clients can use a local daemon or remote hosts; Android and iOS are remote-only clients. Desktop and the Rust CLI can tunnel through SSH; mobile can use the encrypted relay or a direct connection over Tailscale. There is no daemon-served web product client.
 
-On the daemon host, use `paseo onboard` for explicit setup, then `paseo daemon start` and `paseo daemon status`. Bare `paseo` opens chat. Normal operation uses port `6767`; repository development defaults to `.dev/paseo-home` and `6768`. This native migration is unpublished; see [Updates](/docs/updates) for local build availability.
+On the daemon host, use `psess onboard` for explicit setup, then `psess daemon start` and `psess daemon status`. Bare `psess` opens chat. Normal operation uses port `6767`; repository development defaults to `.dev/psess-home` and `6768`. This native migration is unpublished; see [Updates](/docs/updates) for local build availability.
 
 An app's saved connection lets that client reach a daemon. It does not register a peer for
 [daemon-to-daemon delegation](/docs/cli#connected-hosts). [Hub](/docs/hub), the service that
 starts agents from GitHub, Slack, and Discord events, is separate from both.
 
 - [SSH](#ssh)
-- [Paseo relay](#paseo-relay)
+- [PSESS relay](#psess-relay)
 - [Tailscale](#tailscale)
 
 ## SSH
 
-SSH transport connects to an existing daemon through your local OpenSSH client. It does not install, start, or configure Paseo on the remote host.
+SSH transport connects to an existing daemon through your local OpenSSH client. It does not install, start, or configure PSESS on the remote host.
 
 Before connecting:
 
-1. Start the Paseo daemon on the remote host.
-2. Confirm `ssh user@host` works with a key or SSH agent. Paseo uses non-interactive SSH and follows your OpenSSH config.
+1. Start the PSESS daemon on the remote host.
+2. Confirm `ssh user@host` works with a key or SSH agent. PSESS uses non-interactive SSH and follows your OpenSSH config.
 
 The CLI accepts an SSH URI as its host:
 
 ```bash
-paseo --host ssh://user@host ls -a
+psess --host ssh://user@host ls -a
 ```
 
 The daemon is expected at `127.0.0.1:6767` on the remote host. The port in the SSH URL is the SSH server port:
 
 ```bash
-paseo --host ssh://user@host:2222 ls -a
+psess --host ssh://user@host:2222 ls -a
 ```
 
 Set a different remote daemon port with `daemonPort`:
 
 ```bash
-paseo --host 'ssh://user@host?daemonPort=7777' ls -a
+psess --host 'ssh://user@host?daemonPort=7777' ls -a
 ```
 
-Put `--host` before the command. `paseo daemon status` observes the default local home; use `paseo --host ssh://user@host daemon status` to query a remote daemon. `paseo --host ssh://user@host run --cwd /path/on/remote ...` requires a working directory that exists on the remote host.
+Put `--host` before the command. `psess daemon status` observes the default local home; use `psess --host ssh://user@host daemon status` to query a remote daemon. `psess --host ssh://user@host run --cwd /path/on/remote ...` requires a working directory that exists on the remote host.
 
-In Paseo Desktop, open **Settings → Add host → Remote SSH** and enter the same `ssh://` destination, including `:port` or `?daemonPort=` when those differ from the defaults.
+In PSESS Desktop, open **Settings → Add host → Remote SSH** and enter the same `ssh://` destination, including `:port` or `?daemonPort=` when those differ from the defaults.
 
-If the remote daemon has a password, enter it in **Daemon password**; it is stored with the host and sent on every connection, the same as a direct connection's password. SSH login itself stays key-based — Paseo never prompts for an SSH password.
+If the remote daemon has a password, enter it in **Daemon password**; it is stored with the host and sent on every connection, the same as a direct connection's password. SSH login itself stays key-based — PSESS never prompts for an SSH password.
 
-## Paseo relay
+## PSESS relay
 
 The relay works without Tailscale, port forwarding, or network configuration. Traffic is end-to-end encrypted.
 
 Relay is disabled until you enable it.
 
-### Enable relay from Paseo Desktop
+### Enable relay from PSESS Desktop
 
 1. Open **Settings → your host → Daemon server** and select **Show QR code** under **Pairing and relay**.
 2. Select **Enable relay**.
-3. Scan the QR code with Paseo on your phone, or copy the pairing link and paste it into the phone app.
+3. Scan the QR code with PSESS on your phone, or copy the pairing link and paste it into the phone app.
 
 ### Enable relay from the CLI
 
 Run:
 
 ```bash
-paseo daemon pair
+psess daemon pair
 ```
 
-Confirm when prompted. Paseo prints a QR code and pairing link. Scan the QR code with Paseo on your phone, or choose **Paste pairing link** in the phone app.
+Confirm when prompted. PSESS prints a QR code and pairing link. Scan the QR code with PSESS on your phone, or choose **Paste pairing link** in the phone app.
 
 ## Tailscale
 
@@ -93,11 +93,11 @@ Copy the address it prints. The example below uses `100.101.102.103`.
 
 ### 2. Configure the daemon
 
-Open `~/.paseo/config.json` and set `daemon.listen` to the Tailscale IP:
+Open `~/.psess/config.json` and set `daemon.listen` to the Tailscale IP:
 
 ```json
 {
-  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "$schema": "https://paseo.sh/schemas/psess.config.v1.json",
   "version": 1,
   "daemon": {
     "listen": "100.101.102.103:6767"
@@ -112,10 +112,10 @@ To restrict access with a password, see [Password authentication](/docs/configur
 Restart the daemon:
 
 ```bash
-paseo daemon restart
+psess daemon restart
 ```
 
-If Paseo Desktop manages the daemon, use **Settings → your host → Daemon server → Restart daemon**.
+If PSESS Desktop manages the daemon, use **Settings → your host → Daemon server → Restart daemon**.
 
 ### 3. Connect the phone app
 
@@ -137,12 +137,12 @@ Encrypted node state depends on OS secure storage: Linux Secret Service, Apple K
 
 ## Troubleshooting
 
-- **SSH authentication failed:** Run `ssh user@host` in a terminal and fix the key, agent, host key, or `~/.ssh/config` entry there. Paseo does not prompt for SSH passwords.
-- **SSH connects but Paseo is refused:** Run `paseo daemon status` on the remote host. SSH transport does not start the daemon.
-- **SSH connects but Paseo reports "Password required":** The remote daemon is password-protected. Remove the SSH connection from the host and add it again, this time entering the daemon password in **Daemon password**.
+- **SSH authentication failed:** Run `ssh user@host` in a terminal and fix the key, agent, host key, or `~/.ssh/config` entry there. PSESS does not prompt for SSH passwords.
+- **SSH connects but PSESS is refused:** Run `psess daemon status` on the remote host. SSH transport does not start the daemon.
+- **SSH connects but PSESS reports "Password required":** The remote daemon is password-protected. Remove the SSH connection from the host and add it again, this time entering the daemon password in **Daemon password**.
 - **Connection timed out:** Check the app's **Settings → Tailscale** status, the daemon machine's Tailscale connection, and tailnet ACL/firewall access. Confirm that this host is using the intended Normal or Embedded Tailscale mode.
-- **Connection refused:** Run `paseo daemon status` and confirm the daemon is running on the configured IP and port.
-- **Config change has no effect:** Run `paseo reload`. `daemon.listen` is a startup setting, so restart when the command reports it.
+- **Connection refused:** Run `psess daemon status` and confirm the daemon is running on the configured IP and port.
+- **Config change has no effect:** Run `psess reload`. `daemon.listen` is a startup setting, so restart when the command reports it.
 - **Embedded library missing:** Use a complete native app bundle built by `cargo xtask build-gui`; the standalone Rust GUI executable does not include its adjacent native library.
 - **Secure storage unavailable:** Unlock the OS credential store. Linux additionally needs a running Secret Service and session bus. Passession does not fall back to plaintext keys.
 - **Unknown embedded host:** Use a peer's Tailscale IP or MagicDNS name. Unrelated public hosts should use Normal mode; enabling Tailscale does not make the entire internet a tailnet route.

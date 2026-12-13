@@ -198,7 +198,7 @@ impl ConfigService {
             && before.resolved.get("relayEnabledMutable") == Some(&Value::Bool(false))
         {
             bail!(
-                "Relay is controlled by a daemon launch override. Remove PASEO_RELAY_ENABLED or the relay CLI flag before changing it here."
+                "Relay is controlled by a daemon launch override. Remove PSESS_RELAY_ENABLED or the relay CLI flag before changing it here."
             );
         }
         if get(&patch, "web.enabled").is_some()
@@ -209,7 +209,7 @@ impl ConfigService {
                 .is_some_and(|paths| paths.iter().any(|path| path == "daemon.web.enabled"))
         {
             bail!(
-                "Web UI is controlled by PASEO_WEB_ENABLED. Remove the launch override before changing this setting."
+                "Web UI is controlled by PSESS_WEB_ENABLED. Remove the launch override before changing this setting."
             );
         }
         let removed = transactions::removed(&patch);

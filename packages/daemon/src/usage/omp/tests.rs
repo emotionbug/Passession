@@ -221,7 +221,7 @@ async fn omp_fake_cli_uses_launch_settings_and_refreshes_agent_inventory() {
         r#"
 set -eu
 [ "${HOME:?}" = "$PWD" ]
-[ "${PASEO_NODE_ENV-unset}" = unset ]
+[ "${PSESS_NODE_ENV-unset}" = unset ]
 [ "$1" = --profile ] && [ "$2" = fixture ] && [ "$3" = usage ]
 shift 3
 kind=usage
@@ -269,7 +269,7 @@ printf '%s\n' "$kind" >> calls
                 [
                     ("HOME".into(), home.path().to_string_lossy().into_owned()),
                     ("GLOBAL_HOME".into(), home.path().to_string_lossy().into_owned()),
-                    ("PASEO_NODE_ENV".into(), "private-wrapper-env".into()),
+                    ("PSESS_NODE_ENV".into(), "private-wrapper-env".into()),
                 ],
             ),
             spec(

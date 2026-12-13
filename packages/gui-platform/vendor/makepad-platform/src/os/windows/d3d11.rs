@@ -622,7 +622,7 @@ pub struct D3d11Window {
     pub win32_window: Box<Win32Window>,
     pub render_target_view: Option<ID3D11RenderTargetView >,
     pub swap_texture: Option<ID3D11Texture2D >,
-    /// Paseo: the swap chain's buffer size in pixels; `None` forces the next resize.
+    /// PSESS: the swap chain's buffer size in pixels; `None` forces the next resize.
     pub alloc_size: Option<(u32, u32)>,
     pub first_draw: bool,
     pub swap_chain: IDXGISwapChain1,
@@ -783,7 +783,7 @@ impl D3d11Window {
     
 }
 
-/// Paseo: the client area in pixels for the swap chain. Upstream compared logical sizes,
+/// PSESS: the client area in pixels for the swap chain. Upstream compared logical sizes,
 /// so a scale change that kept the logical size (100% to 200%) left the buffers at the old
 /// pixel size, and truncating `size * dpi` could fall one pixel short of the client area.
 fn swap_chain_pixels(geom: &WindowGeom) -> (u32, u32) {

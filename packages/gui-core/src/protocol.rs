@@ -1,10 +1,10 @@
-//! Request/response rules of the Flutter `PaseoClient`: response type derivation, structural
+//! Request/response rules of the Flutter `PsessClient`: response type derivation, structural
 //! response validation, domain rejections and server-reported outcome uncertainty.
 use serde_json::Value;
 
 use crate::CoreError;
 
-/// Flutter `PaseoClient._responseType`. `None` means the caller must name the response.
+/// Flutter `PsessClient._responseType`. `None` means the caller must name the response.
 pub fn response_type_for(request_type: &str) -> Option<String> {
     let special = match request_type {
         "subscribe_terminals_request" => Some("terminals_changed"),
@@ -33,7 +33,7 @@ pub fn response_type_for(request_type: &str) -> Option<String> {
     None
 }
 
-/// Flutter `PaseoClient._serverOutcomeUnknown`.
+/// Flutter `PsessClient._serverOutcomeUnknown`.
 pub(crate) fn server_outcome_unknown(body: &Value) -> bool {
     fn reports(value: &Value) -> bool {
         const CODES: [&str; 2] = [
@@ -56,7 +56,7 @@ pub(crate) fn server_outcome_unknown(body: &Value) -> bool {
             .any(|field| body[*field].is_object() && reports(&body[*field]))
 }
 
-/// Flutter `PaseoClient._domainError`: the daemon answered but rejected the operation.
+/// Flutter `PsessClient._domainError`: the daemon answered but rejected the operation.
 /// Payloads are delivered as `Ok` so receipts and creation snapshots stay available; this
 /// converts one into the error the Flutter client would have thrown.
 pub fn response_error(payload: &Value, request_type: &str) -> Option<CoreError> {
@@ -131,7 +131,7 @@ pub(crate) fn invalid_response(message: impl Into<String>) -> CoreError {
     CoreError::new("DAEMON_INVALID_RESPONSE", message, true)
 }
 
-/// Flutter `PaseoClient._validateResponse`.
+/// Flutter `PsessClient._validateResponse`.
 pub(crate) fn validate_response(
     body: &Value,
     request_type: &str,

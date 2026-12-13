@@ -6,13 +6,13 @@ use crate::{
     transport::RequestContext,
 };
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
-pub(crate) const PROFILE_CONTEXT: &str = "PASEO_INTERNAL_OMP_POLICY";
+pub(crate) const PROFILE_CONTEXT: &str = "PSESS_INTERNAL_OMP_POLICY";
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_PROFILES: usize = 32;
 

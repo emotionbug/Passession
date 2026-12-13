@@ -1,7 +1,7 @@
 //! Process-wide embedded-node ownership. UI messages are local operations, never daemon RPCs.
 use super::{Core, directory, hosts, store};
 use crate::{CoreError, RequestId, host_config};
-use paseo_tailnet::{Config, KeyStore, Manager, Proxy, Status};
+use psess_tailnet::{Config, KeyStore, Manager, Proxy, Status};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -88,7 +88,11 @@ impl Settings {
     }
     fn runtime(&self, core: &Core) -> Config {
         Config {
-            state_dir: core.config.state_dir.join("paseo-native").join("tailnet"),
+            state_dir: core
+                .config
+                .state_dir
+                .join(psess_client::migration::NATIVE_DIR)
+                .join("tailnet"),
             hostname: self.hostname.clone(),
             control_url: self.control_url.clone(),
         }
@@ -104,7 +108,7 @@ fn terminal(backend_state: &str) -> bool {
     matches!(backend_state, "NeedsLogin" | "NeedsMachineAuth" | "Stopped")
 }
 
-/// The embedded node's blocking operations: `paseo_tailnet::Manager`, or a fake in tests.
+/// The embedded node's blocking operations: `psess_tailnet::Manager`, or a fake in tests.
 trait Backend: Send + Sync {
     fn start(&self, config: Config) -> anyhow::Result<Status>;
     fn status(&self) -> anyhow::Result<Status>;

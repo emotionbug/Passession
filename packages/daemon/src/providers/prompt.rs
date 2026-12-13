@@ -96,7 +96,7 @@ pub fn render_attachment(attachment: &Value) -> Result<String> {
         )),
         "review" => {
             let mut output = format!(
-                "Paseo review attachment ({})\nCWD: {}",
+                "PSESS review attachment ({})\nCWD: {}",
                 string(attachment, "mode")?,
                 string(attachment, "cwd")?
             );
@@ -269,7 +269,7 @@ fn image_directory() -> Result<Arc<PathBuf>> {
     }
     // Persist after shutdown: timeline Markdown references these paths on replay.
     let path = tempfile::Builder::new()
-        .prefix("paseo-attachments-")
+        .prefix("psess-attachments-")
         .tempdir()?
         .keep();
     private_mode(&path, 0o700)?;

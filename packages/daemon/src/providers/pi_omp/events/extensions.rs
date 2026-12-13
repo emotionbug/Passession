@@ -270,7 +270,7 @@ impl Extensions {
         out
     }
     pub fn notification(&mut self, message: &str) -> Option<Vec<Value>> {
-        let raw = message.strip_prefix("PASEO_GOTGENES_CHILD_SESSION ")?;
+        let raw = message.strip_prefix("PSESS_GOTGENES_CHILD_SESSION ")?;
         let Ok(v) = serde_json::from_str::<Value>(raw) else {
             return Some(Vec::new());
         };

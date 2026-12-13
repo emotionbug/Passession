@@ -18,7 +18,7 @@ VIProductVersion "${NUMERIC_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "Passession"
 VIAddVersionKey /LANG=1033 "FileDescription" "Passession Installer"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "Paseo contributors"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "PSESS contributors"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -29,7 +29,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Paseo contributors"
 
 ; Refuse collisions with files not owned by an existing installation at this
 ; exact location. A shared user-selected directory is never implicitly owned.
-Function PaseoCheckOwnedFile
+Function PsessCheckOwnedFile
   Pop $0
   ReadRegStr $3 HKCU "Software\Paseo Sessions" "InstallDir"
   StrCmp $3 $INSTDIR 0 unrelated
@@ -54,7 +54,7 @@ Function PaseoCheckOwnedFile
     Abort
 FunctionEnd
 
-Function PaseoTrimNewline
+Function PsessTrimNewline
   Exch $0
   trim_loop:
     StrCpy $5 $0 1 -1
@@ -70,7 +70,7 @@ FunctionEnd
 ; An upgrade replaces the previous payload at the same registered location,
 ; including a Flutter-era layout: delete every file its inventory owned and
 ; remove directories that became empty. Files the user created stay.
-Function PaseoRemovePreviousFiles
+Function PsessRemovePreviousFiles
   ReadRegStr $3 HKCU "Software\Paseo Sessions" "InstallDir"
   StrCmp $3 $INSTDIR 0 previous_done
   ClearErrors
@@ -81,7 +81,7 @@ Function PaseoRemovePreviousFiles
     FileRead $1 $2
     IfErrors previous_close
     Push $2
-    Call PaseoTrimNewline
+    Call PsessTrimNewline
     Pop $2
     StrCmp $2 "" previous_loop
     StrCmp $2 ".paseo-sessions-owned-files" previous_loop
@@ -103,8 +103,8 @@ FunctionEnd
 
 Section "Passession" SEC_MAIN
   SetShellVarContext current
-  !insertmacro PaseoCheckOwnedFiles
-  Call PaseoRemovePreviousFiles
+  !insertmacro PsessCheckOwnedFiles
+  Call PsessRemovePreviousFiles
   ClearErrors
   SetOutPath "$INSTDIR"
   IfErrors install_failed
@@ -112,13 +112,24 @@ Section "Passession" SEC_MAIN
   IfErrors install_failed
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   File /oname=.paseo-sessions-owned-files "${INVENTORY_MANIFEST}"
+  IfErrors install_failed
+  ; Do not remove another installation's protocol handler or shortcuts.
+  ReadRegStr $3 HKCU "Software\Paseo Sessions" "InstallDir"
+  StrCmp $3 $INSTDIR 0 register_install
+  ReadRegStr $0 HKCU "Software\Classes\paseo\shell\open\command" ""
+  StrCmp $0 '"$INSTDIR\paseo_sessions.exe" "%1"' 0 register_install
+  DeleteRegKey HKCU "Software\Classes\paseo"
+  Delete "$SMPROGRAMS\Paseo Sessions.lnk"
+  Delete "$DESKTOP\Paseo Sessions.lnk"
+  register_install:
+  ClearErrors
   WriteRegStr HKCU "Software\Paseo Sessions" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Classes\paseo" "" "URL:Paseo agent link"
-  WriteRegStr HKCU "Software\Classes\paseo" "URL Protocol" ""
-  WriteRegStr HKCU "Software\Classes\paseo\DefaultIcon" "" '"$INSTDIR\paseo_sessions.exe",0'
+  WriteRegStr HKCU "Software\Classes\psess" "" "URL:PSESS agent link"
+  WriteRegStr HKCU "Software\Classes\psess" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\psess\DefaultIcon" "" '"$INSTDIR\psess-sessions.exe",0'
   WriteRegStr HKCU "Software\Classes\AppUserModelId\sh.paseo.sessions.desktop" "DisplayName" "Passession"
-  WriteRegStr HKCU "Software\Classes\AppUserModelId\sh.paseo.sessions.desktop" "IconUri" "$INSTDIR\paseo_sessions.exe"
-  WriteRegStr HKCU "Software\Classes\paseo\shell\open\command" "" '"$INSTDIR\paseo_sessions.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\sh.paseo.sessions.desktop" "IconUri" "$INSTDIR\psess-sessions.exe"
+  WriteRegStr HKCU "Software\Classes\psess\shell\open\command" "" '"$INSTDIR\psess-sessions.exe" "%1"'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop" "DisplayName" "Passession"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -126,12 +137,9 @@ Section "Passession" SEC_MAIN
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop" "NoRepair" 1
   IfErrors install_failed
-  ; Shortcuts created under the pre-rename product name.
-  Delete "$SMPROGRAMS\Paseo Sessions.lnk"
-  Delete "$DESKTOP\Paseo Sessions.lnk"
   ClearErrors
-  CreateShortCut "$SMPROGRAMS\Passession.lnk" "$INSTDIR\paseo_sessions.exe"
-  CreateShortCut "$DESKTOP\Passession.lnk" "$INSTDIR\paseo_sessions.exe"
+  CreateShortCut "$SMPROGRAMS\Passession.lnk" "$INSTDIR\psess-sessions.exe"
+  CreateShortCut "$DESKTOP\Passession.lnk" "$INSTDIR\psess-sessions.exe"
   IfErrors install_failed
   SetErrorLevel 0
   Goto install_done
@@ -146,17 +154,15 @@ Section "Uninstall"
   SetShellVarContext current
   Delete "$SMPROGRAMS\Passession.lnk"
   Delete "$DESKTOP\Passession.lnk"
-  Delete "$SMPROGRAMS\Paseo Sessions.lnk"
-  Delete "$DESKTOP\Paseo Sessions.lnk"
-  ReadRegStr $0 HKCU "Software\Classes\paseo\shell\open\command" ""
-  StrCmp $0 '"$INSTDIR\paseo_sessions.exe" "%1"' 0 +2
-  DeleteRegKey HKCU "Software\Classes\paseo"
+  ReadRegStr $0 HKCU "Software\Classes\psess\shell\open\command" ""
+  StrCmp $0 '"$INSTDIR\psess-sessions.exe" "%1"' 0 +2
+  DeleteRegKey HKCU "Software\Classes\psess"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\sh.paseo.sessions.desktop"
   DeleteRegKey HKCU "Software\Paseo Sessions"
   ; Toast activation: the app registers this COM LocalServer32 and the AUMID's
   ; CustomActivator at startup; the AUMID key itself is written by this installer.
   DeleteRegKey HKCU "Software\Classes\CLSID\{72054DD0-FC41-4C29-8F0E-D407AFCC7265}"
   DeleteRegKey HKCU "Software\Classes\AppUserModelId\sh.paseo.sessions.desktop"
-  !insertmacro PaseoRemoveOwnedFiles
+  !insertmacro PsessRemoveOwnedFiles
   ; Daemon configuration, credentials, sessions and user CLI links are never deleted here.
 SectionEnd

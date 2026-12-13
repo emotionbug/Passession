@@ -1,5 +1,5 @@
 //! Pane chrome shared by the explorer and file views (Flutter `pane_chrome.dart` plus the
-//! `PaseoButton` / `PaseoSegmentedControl` geometry they use), drawn immediate-mode with the
+//! `PsessButton` / `PsessSegmentedControl` geometry they use), drawn immediate-mode with the
 //! runtime [`Palette`].
 
 use makepad_widgets::*;
@@ -135,7 +135,7 @@ impl ButtonSize {
     }
 }
 
-/// The width a `PaseoButton` needs (12px padding, 8px icon gap).
+/// The width a `PsessButton` needs (12px padding, 8px icon gap).
 pub fn button_width(
     cx: &mut Cx,
     kit: &mut Kit,
@@ -159,7 +159,7 @@ pub fn button_width(
     (24.0 + text + icon).ceil()
 }
 
-/// Original `PaseoButton` (outline / ghost / primary at xs/sm).
+/// Original `PsessButton` (outline / ghost / primary at xs/sm).
 #[allow(clippy::too_many_arguments)]
 pub fn button(
     cx: &mut Cx2d,
@@ -244,7 +244,7 @@ pub fn button(
     }
 }
 
-/// Original `PaseoSegmentedControl` xs: 24px segments 8px padded, 12px radius, 4px apart.
+/// Original `PsessSegmentedControl` xs: 24px segments 8px padded, 12px radius, 4px apart.
 /// Returns each segment's rect.
 #[allow(clippy::too_many_arguments)] // independent drawing inputs
 pub fn segmented(

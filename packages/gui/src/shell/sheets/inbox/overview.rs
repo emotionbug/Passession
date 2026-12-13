@@ -7,7 +7,7 @@ use crate::shell::sheets::{apply_ops, desk, review_center as review, workflows::
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::shell::sheets) fn open(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -17,7 +17,7 @@ pub(in crate::shell::sheets) fn open(
 }
 
 pub(crate) fn lineage(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -26,7 +26,7 @@ pub(crate) fn lineage(
 }
 
 fn show(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -640,7 +640,7 @@ impl Sheet for Overview {
     fn can_go_back(&self) -> bool {
         self.origin != desk::Origin::Direct
     }
-    fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &CoreState) {
         let Some(host) = live_host(state, &self.target.server_id).filter(|host| {
             host.0["live"] == true && host.0["connectionGeneration"] == self.generation
         }) else {
@@ -889,7 +889,7 @@ mod tests {
                 "pendingPermissionCount": usize::from(index == COUNT - 1),
             }))
         });
-        let directory = paseo_gui_core::DirectorySnapshot {
+        let directory = psess_gui_core::DirectorySnapshot {
             workspaces: Arc::new(vec![Arc::new(json!({"id":"ws", "projectId":"p"}))]),
             agents: rows.collect(),
             ..Default::default()

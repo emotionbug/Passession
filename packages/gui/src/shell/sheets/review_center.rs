@@ -1,7 +1,7 @@
 //! Completion evidence is a point-in-time read, not a verdict inferred from chat text.
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreHandle};
+use psess_gui_core::{CoreError, CoreHandle};
 use serde_json::{Value, json};
 
 use super::desk::binding::Session;
@@ -10,12 +10,12 @@ use super::inbox::{action, open_destination, session_owner, tail};
 use super::{Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, hint, separator};
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
 use crate::features::git::{pull_request as pr, wire};
-use crate::shell::{PaseoShell, response_message, ui::Ui};
+use crate::shell::{PsessShell, response_message, ui::Ui};
 
 const FILES: usize = 32;
 const MODEL_ROWS: usize = 30;
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = session_owner(&ui.state, &target)
         .and_then(|(host, agent)| Session::capture(host, &target, agent))
     else {
@@ -439,7 +439,7 @@ impl Review {
 }
 
 impl Sheet for Review {
-    fn sync(&mut self, _: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &psess_gui_core::CoreState) {
         self.studio = super::impact::available(state, &self.target);
     }
 

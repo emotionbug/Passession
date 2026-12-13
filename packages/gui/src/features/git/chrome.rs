@@ -426,7 +426,7 @@ pub fn button_height(size: ButtonSize, compact: bool) -> f64 {
     button_metrics(size, compact).0
 }
 
-/// Original `PaseoButton`.
+/// Original `PsessButton`.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
     cx: &mut Cx2d,

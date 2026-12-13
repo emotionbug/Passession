@@ -22,7 +22,7 @@ fn web_ui_defaults_off_and_resolves_persisted_and_environment_settings() {
     assert_eq!(persisted["daemon"]["web"]["enabled"], true);
     assert_eq!(resolve(&persisted, &BTreeMap::new())["webEnabled"], true);
 
-    let env = BTreeMap::from([("PASEO_WEB_ENABLED".into(), "off".into())]);
+    let env = BTreeMap::from([("PSESS_WEB_ENABLED".into(), "off".into())]);
     let overridden = resolve(&persisted, &env);
     assert_eq!(overridden["webEnabled"], false);
     assert_eq!(
@@ -105,7 +105,7 @@ async fn startup_and_reload_run_without_an_unusable_setting_and_name_it() {
     let app = crate::state::AppState::new(
         home,
         dir.path().join("user"),
-        dir.path().join("bin").join("paseo"),
+        dir.path().join("bin").join("psess"),
     );
     app.config.initialize().await.unwrap();
     let ignored = ["log.level: Expected one of trace, debug, info, warn, error, fatal"];
@@ -260,8 +260,8 @@ fn atomic_configuration_write_preserves_symlink_and_private_mode() {
 fn launch_overrides_survive_reload_without_erasing_hostname_sources() {
     let home = tempfile::tempdir().unwrap();
     let environment = std::collections::BTreeMap::from([
-        ("PASEO_HOSTNAMES".to_owned(), "env.example".to_owned()),
-        ("PASEO_RELAY_USE_TLS".to_owned(), "false".to_owned()),
+        ("PSESS_HOSTNAMES".to_owned(), "env.example".to_owned()),
+        ("PSESS_RELAY_USE_TLS".to_owned(), "false".to_owned()),
     ]);
     let cli = json!({"relayEnabled":false,"relayUseTls":true,"mcpEnabled":false,"hostnames":["cli.example"]});
     let persisted = json!({"daemon":{"hostnames":["disk.example"],"relay":{"enabled":true}}});

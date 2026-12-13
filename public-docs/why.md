@@ -1,14 +1,14 @@
 ---
-title: Why Paseo?
+title: Why PSESS?
 description: A full agentic development environment for running coding agents, editing files, reviewing changes, and testing your work.
-nav: Why Paseo?
+nav: Why PSESS?
 order: 2
 category: Getting started
 ---
 
-# Why Paseo?
+# Why PSESS?
 
-Paseo is a native environment for agent-driven development: run coding agents, edit source, read Markdown, review diffs and pull requests, and inspect script output. Native Rust clients connect to a Rust daemon that owns the work and preserves it across devices.
+PSESS is a native environment for agent-driven development: run coding agents, edit source, read Markdown, review diffs and pull requests, and inspect script output. Native Rust clients connect to a Rust daemon that owns the work and preserves it across devices.
 
 ## Develop in a session
 
@@ -24,20 +24,20 @@ Configure [project scripts](/docs/worktrees#scripts-and-services) to start devel
 
 ## Use your agents and tools
 
-Paseo runs the coding agents you already use, with your subscriptions, credentials, configuration, skills, and MCP servers. Your agents work with the files and tools on your machine. See [supported providers](/docs/supported-providers).
+PSESS runs the coding agents you already use, with your subscriptions, credentials, configuration, skills, and MCP servers. Your agents work with the files and tools on your machine. See [supported providers](/docs/supported-providers).
 
 ## Continue from another device
 
 The daemon owns running sessions. Native desktop/mobile clients and the Rust CLI connect to the same environment. Existing IDs, history, configuration and host-side files are preserved.
 
-Use Paseo on your laptop or connect to another machine. Android and iOS provide remote chat, files, diffs, terminals and read-only script logs, without running a daemon; a mobile **Terminal** tab drives the host's shell, not a local one. [Connect your devices](/docs/connectivity) directly or through the optional end-to-end encrypted relay. There is no product web client or embedded browser/automation; use your own external browser when needed.
+Use PSESS on your laptop or connect to another machine. Android and iOS provide remote chat, files, diffs, terminals and read-only script logs, without running a daemon; a mobile **Terminal** tab drives the host's shell, not a local one. [Connect your devices](/docs/connectivity) directly or through the optional end-to-end encrypted relay. There is no product web client or embedded browser/automation; use your own external browser when needed.
 
 ## Automate and extend your workflow
 
-Use provider-native subagents for local work. Give agents [Paseo tools](orchestration.md) to reuse
+Use provider-native subagents for local work. Give agents [PSESS tools](orchestration.md) to reuse
 sessions or launch new children on connected daemons. Use the [CLI](cli.md) or [Rust SDK](sdk/index.md)
 to automate session and script operations.
 
-[Backend plugins](plugins/index.md) add providers, RPCs, lifecycle behavior and usage integrations through native executables and the Rust SDK. Built-ins run in Rust; executable React UI plugins are not supported. Paseo runtime/build tools require no Node, Electron or Chromium. [Hub](hub/index.md) connects external events to agents running on your machines.
+[Backend plugins](plugins/index.md) add providers, RPCs, lifecycle behavior and usage integrations through native executables and the Rust SDK. Built-ins run in Rust; executable React UI plugins are not supported. PSESS runtime/build tools require no Node, Electron or Chromium. [Hub](hub/index.md) connects external events to agents running on your machines.
 
-Paseo source is Apache-2.0, with no telemetry, tracking or required Paseo account. Dependency licenses remain their own. Preserve generated third-party notices and consult the checkout's `docs/release.md` before distributing binaries.
+PSESS source is Apache-2.0, with no telemetry, tracking or required PSESS account. Dependency licenses remain their own. Preserve generated third-party notices and consult the checkout's `docs/release.md` before distributing binaries.

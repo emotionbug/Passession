@@ -508,7 +508,7 @@ done
             "/bin/sh".into(),
             "-c".into(),
             script.into(),
-            "paseo-codex-test".into(),
+            "psess-codex-test".into(),
             root.join("reply.json").to_string_lossy().into_owned(),
         ],
         env: [

@@ -52,7 +52,7 @@ func canonicalTemp(t *testing.T) string {
 func fixtureProcess(t *testing.T, path, role string) (processIdentity, *exec.Cmd) {
 	t.Helper()
 	cmd := exec.Command(path)
-	cmd.Env = append(os.Environ(), "PASEO_UPDATER_FIXTURE_ROLE="+role)
+	cmd.Env = append(os.Environ(), "PSESS_UPDATER_FIXTURE_ROLE="+role)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -171,8 +171,9 @@ func TestRelaunchPreservesHomeAndClearsStaleUpdateState(t *testing.T) {
 		},
 		journal: componentJournal{Status: componentStatus{Nonce: "fresh"}},
 	}
-	for _, home := range [][]string{nil, {"PASEO_HOME=/independent/home"}, {"PASEO_HOME="}} {
-		base := append(slices.Clone(home), "KEEP=present", "PASEO_UPDATE_NONCE=stale", "PASEO_UPDATE_OTHER=stale",
+	for _, home := range [][]string{nil, {"PSESS_HOME=/independent/home"}, {"PSESS_HOME="}} {
+		base := append(slices.Clone(home), "KEEP=present", "PASEO_UPDATE_NONCE=stale", "PSESS_UPDATE_OTHER=stale",
+			"PASEO_COMPONENT_REEXEC=1",
 			"PASEO_COMPONENT_STORE=/old", "PASEO_COMPONENT_BASE_ROOT=/old", "APPIMAGE=/old", "APPDIR=/old-mount",
 			"APPIMAGE_EXTRACT_AND_RUN=stale", "LD_LIBRARY_PATH=/old-libs", "LD_PRELOAD=/old-lib", "LD_AUDIT=/old-audit")
 		want := append(slices.Clone(home), "KEEP=present", "PASEO_UPDATE_OPERATION_DIRECTORY=/isolated/op",

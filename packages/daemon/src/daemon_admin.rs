@@ -7,7 +7,7 @@ pub(crate) mod updater;
 
 use crate::{state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, anyhow};
-use paseo_client::ClientError;
+use psess_client::ClientError;
 use serde_json::{Value, json};
 use std::{
     sync::Weak,
@@ -185,13 +185,13 @@ fn remote_submit_request(message: &Value) -> Result<SubmitRequest> {
     {
         return Err(reject(
             "LOCAL_SOURCE_REJECTED",
-            "Local runtime paths are accepted only by paseo daemon update --from with a local --home; remote requests install official releases.",
+            "Local runtime paths are accepted only by psess daemon update --from with a local --home; remote requests install official releases.",
         ));
     }
     if message.get("resume").is_some_and(|v| !v.is_null()) {
         return Err(reject(
             "RESUME_REQUIRES_LOCAL_HOME",
-            "Session continuation is accepted only by paseo daemon update --resume-agent with a local --home.",
+            "Session continuation is accepted only by psess daemon update --resume-agent with a local --home.",
         ));
     }
     let idle = match message.get("idleTimeoutMs") {
@@ -248,7 +248,7 @@ async fn check_update(app: &AppState) -> Value {
     let (ownership, release) = tokio::join!(ownership, updater::check_release(&app.home));
     let mut result = json!({
         "current": {"version": crate::VERSION,
-            "sourceSha": option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or("")},
+            "sourceSha": option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or("")},
         "serverId": app.transport.identity()["serverId"],
         "targetKind": "daemon",
         "supported": false, "updateAvailable": false,

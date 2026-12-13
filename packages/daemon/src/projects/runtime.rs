@@ -13,7 +13,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, sync::watch};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 
-use paseo_client::process::{self, CommandSpec, ManagedProcess};
+use psess_client::process::{self, CommandSpec, ManagedProcess};
 
 pub type PortPlan = BTreeMap<String, f64>;
 
@@ -338,10 +338,10 @@ pub async fn allocate_workspace_service_port(
         let cwd_string = cwd.to_string_lossy();
         let mut env = external_environment();
         env.extend([
-            ("PASEO_SCRIPTNAME".to_owned(), script_name.to_owned()),
-            ("PASEO_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
-            ("PASEO_BRANCH_NAME".to_owned(), branch.to_owned()),
-            ("PASEO_WORKTREE_PATH".to_owned(), cwd_string.to_string()),
+            ("PSESS_SCRIPTNAME".to_owned(), script_name.to_owned()),
+            ("PSESS_WORKSPACE_ID".to_owned(), workspace_id.to_owned()),
+            ("PSESS_BRANCH_NAME".to_owned(), branch.to_owned()),
+            ("PSESS_WORKTREE_PATH".to_owned(), cwd_string.to_string()),
         ]);
         let spec = CommandSpec {
             program: command.to_owned(),
@@ -404,9 +404,9 @@ fn external_environment() -> BTreeMap<String, String> {
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "PASEO_NODE_ENV"
-                    | "PASEO_DESKTOP_MANAGED"
-                    | "PASEO_SUPERVISED"
+                "PSESS_NODE_ENV"
+                    | "PSESS_DESKTOP_MANAGED"
+                    | "PSESS_SUPERVISED"
                     | "ELECTRON_RUN_AS_NODE"
                     | "ELECTRON_NO_ATTACH_CONSOLE"
                     | "ESBUILD_BINARY_PATH"
@@ -680,7 +680,7 @@ pub fn build_workspace_service_env(
             "HOST".to_owned(),
             resolve_service_bind_host(daemon_listen_host).to_owned(),
         ),
-        ("PASEO_PORT".to_owned(), js_number_string(own.port)),
+        ("PSESS_PORT".to_owned(), js_number_string(own.port)),
     ]);
     if let Some(url) = service_proxy_url(
         project_slug,
@@ -689,12 +689,12 @@ pub fn build_workspace_service_env(
         daemon_port,
         public_base_url,
     )? {
-        env.insert("PASEO_URL".to_owned(), url);
+        env.insert("PSESS_URL".to_owned(), url);
     }
     for peer in peers {
         let name = normalize_service_env_name(&peer.script_name);
         env.insert(
-            format!("PASEO_SERVICE_{name}_PORT"),
+            format!("PSESS_SERVICE_{name}_PORT"),
             js_number_string(peer.port),
         );
         if let Some(url) = service_proxy_url(
@@ -704,7 +704,7 @@ pub fn build_workspace_service_env(
             daemon_port,
             public_base_url,
         )? {
-            env.insert(format!("PASEO_SERVICE_{name}_URL"), url);
+            env.insert(format!("PSESS_SERVICE_{name}_URL"), url);
         }
     }
     Ok(env)
@@ -991,7 +991,7 @@ mod tests {
         // does not stop a child retaining a probe socket until then, so dropping
         // our listener need not make its port immediately reusable. Run this
         // close-and-rebind fixture in a process that does not spawn other tests.
-        const CHILD: &str = "PASEO_PORT_PROBE_TEST_CHILD";
+        const CHILD: &str = "PSESS_PORT_PROBE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -1142,15 +1142,15 @@ mod tests {
             &peers,
         )?;
         assert_eq!(env["HOST"], "127.0.0.1");
-        assert_eq!(env["PASEO_PORT"], "3000");
-        assert_eq!(env["PASEO_SERVICE_WEB_UI_PORT"], "3000");
+        assert_eq!(env["PSESS_PORT"], "3000");
+        assert_eq!(env["PSESS_SERVICE_WEB_UI_PORT"], "3000");
         assert_eq!(
-            env["PASEO_URL"],
+            env["PSESS_URL"],
             "http://web-ui--feature-x--cafe.localhost:6767"
         );
         let env = build_workspace_service_env("api", "app", None, None, Some(" "), None, &peers)?;
         assert_eq!(env["HOST"], "0.0.0.0");
-        assert!(!env.contains_key("PASEO_URL"));
+        assert!(!env.contains_key("PSESS_URL"));
         let urls = project_service_proxy_urls(
             "app",
             Some("main"),
@@ -1179,7 +1179,7 @@ mod tests {
     #[tokio::test]
     async fn port_script_receives_exact_arguments_and_rejects_invalid_output() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = script(temp.path(), r#"[ "$1" = "$PASEO_SCRIPTNAME" ] && [ "$2" = "$PASEO_WORKSPACE_ID" ] && [ "$3" = "$PASEO_BRANCH_NAME" ] && [ "$4" = "$PASEO_WORKTREE_PATH" ] || exit 2
+        let path = script(temp.path(), r#"[ "$1" = "$PSESS_SCRIPTNAME" ] && [ "$2" = "$PSESS_WORKSPACE_ID" ] && [ "$3" = "$PSESS_BRANCH_NAME" ] && [ "$4" = "$PSESS_WORKTREE_PATH" ] || exit 2
 printf ' 43210\n'"#).await?;
         let allocation = json!({"portScript":path});
         assert_eq!(
@@ -1343,9 +1343,9 @@ printf ' 43210\n'"#).await?;
             .collect();
         let env =
             build_workspace_service_env("negative", "project", None, None, None, None, &peers)?;
-        assert_eq!(env["PASEO_PORT"], "-1.5");
-        assert_eq!(env["PASEO_SERVICE_HUGE_PORT"], "1e+25");
-        assert_eq!(env["PASEO_SERVICE_ZERO_PORT"], "0");
+        assert_eq!(env["PSESS_PORT"], "-1.5");
+        assert_eq!(env["PSESS_SERVICE_HUGE_PORT"], "1e+25");
+        assert_eq!(env["PSESS_SERVICE_ZERO_PORT"], "0");
         Ok(())
     }
 

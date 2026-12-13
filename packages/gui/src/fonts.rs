@@ -1,6 +1,6 @@
 //! Operating-system fonts for the theme's text styles.
 //!
-//! Every Paseo and stock text style resolves to one of five DSL font families
+//! Every PSESS and stock text style resolves to one of five DSL font families
 //! (`THEME_FONT_REGULAR`, `_BOLD`, `_ITALIC`, `_BOLD_ITALIC`, `_CODE`), each a
 //! bundled fallback chain. [`SystemFontState`] resolves UI/mono preferences on a
 //! worker thread and installs a missing-glyph queue shared by both layout paths.
@@ -41,7 +41,7 @@ use makepad_widgets::makepad_draw::text::fonts::Fonts;
 use makepad_widgets::makepad_draw::text::loader::{FontDefinition, FontFamilyDefinition};
 use makepad_widgets::*;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_gui_platform::appearance::{self, FontFace, FontRequest, Role, SystemFonts};
+use psess_gui_platform::appearance::{self, FontFace, FontRequest, Role, SystemFonts};
 use serde_json::Value;
 
 live_design! {
@@ -49,7 +49,7 @@ live_design! {
 
     // Never drawn: applying these styles defines the five redefinable families
     // and exposes their ids.
-    pub PaseoFontRoles = {{FontRoles}} {
+    pub PsessFontRoles = {{FontRoles}} {
         regular: { text_style: <THEME_FONT_REGULAR> {} }
         bold: { text_style: <THEME_FONT_BOLD> {} }
         italic: { text_style: <THEME_FONT_ITALIC> {} }
@@ -158,7 +158,7 @@ impl SystemFontState {
         self.fallback_pending = None;
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
-        let spawned = crate::common::background::spawn("paseo-system-fonts", move || {
+        let spawned = crate::common::background::spawn("psess-system-fonts", move || {
             let resolved = prepare(request, appearance::system_fonts);
             if sender.send(resolved).is_ok() {
                 SignalToUI::set_ui_signal();
@@ -262,7 +262,7 @@ impl SystemFontState {
         let families = roles.family_ids();
         let (sender, receiver) = mpsc::channel();
         self.fallback_pending = Some(receiver);
-        if let Err(error) = crate::common::background::spawn("paseo-font-fallback", move || {
+        if let Err(error) = crate::common::background::spawn("psess-font-fallback", move || {
             let resolved = prepare_fallbacks(&request, &families, &missing);
             if sender.send(resolved).is_ok() {
                 SignalToUI::set_ui_signal();
@@ -490,7 +490,7 @@ fn natural_metrics(face: &FontFace) -> Option<Metrics> {
 #[cfg(not(target_arch = "wasm32"))]
 fn system_font_id(content: u64, reference: Option<FontId>) -> FontId {
     let mut hasher = DefaultHasher::new();
-    "paseo-system-font".hash(&mut hasher);
+    "psess-system-font".hash(&mut hasher);
     content.hash(&mut hasher);
     reference.hash(&mut hasher);
     FontId::from(hasher.finish())
@@ -806,8 +806,8 @@ mod tests {
     fn installed_system_fallback_shapes_unfamiliar_scripts() {
         // Explicit input makes missing system fixtures fail instead of silently
         // skipping; native/emulator smoke can require its installed languages.
-        let Ok(text) = std::env::var("PASEO_TEST_FALLBACK_TEXT") else {
-            eprintln!("set PASEO_TEST_FALLBACK_TEXT to require installed-script coverage");
+        let Ok(text) = std::env::var("PSESS_TEST_FALLBACK_TEXT") else {
+            eprintln!("set PSESS_TEST_FALLBACK_TEXT to require installed-script coverage");
             return;
         };
         let text = format!("+ 123 daemon workflow step {text}");

@@ -230,7 +230,7 @@ async fn corrupt_managed_registry_does_not_block_local_plugin_loading() -> Resul
     let app = crate::state::AppState::new(
         home,
         temporary.path().join("user"),
-        temporary.path().join("bin/paseo"),
+        temporary.path().join("bin/psess"),
     );
     app.config.initialize_with_overrides(&json!({})).await?;
     app.plugins.initialize().await?;

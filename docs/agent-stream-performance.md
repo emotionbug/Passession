@@ -1,6 +1,6 @@
 # Agent stream performance
 
-Provider output flows through the Rust daemon's agent owner and transport into `paseo-gui-core` and the Makepad timeline. Network/disk work belongs off the GUI thread; feature controllers retain paged history rather than putting transcripts into the shared directory/preferences state.
+Provider output flows through the Rust daemon's agent owner and transport into `psess-gui-core` and the Makepad timeline. Network/disk work belongs off the GUI thread; feature controllers retain paged history rather than putting transcripts into the shared directory/preferences state.
 
 Ownership:
 

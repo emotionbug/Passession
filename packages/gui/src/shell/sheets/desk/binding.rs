@@ -2,7 +2,7 @@
 //! also bind their reads and approvals to one connection and session incarnation.
 use super::{inbox, project};
 use crate::{common::PanelTarget, shell::hosts};
-use paseo_gui_core::CoreState;
+use psess_gui_core::CoreState;
 use serde_json::Value;
 
 #[cfg_attr(test, derive(Default))]

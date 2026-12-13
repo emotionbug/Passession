@@ -24,5 +24,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "paseo-sessions"
+rootProject.name = "psess-sessions"
 include(":app")

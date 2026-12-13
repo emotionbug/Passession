@@ -1,4 +1,4 @@
-use paseo_plugin::{
+use psess_plugin::{
     CancellationToken, Plugin, Result,
     acp::{AcpContext, AcpProvider, AcpStream, AcpTransformer, ConfigChange},
 };
@@ -207,7 +207,7 @@ impl Harness {
     }
 }
 struct Alias;
-#[paseo_plugin::async_trait]
+#[psess_plugin::async_trait]
 impl AcpTransformer for Alias {
     async fn discover(&self, mut catalog: Value, _context: AcpContext) -> Result<Value> {
         catalog["extension"] = json!("transformed");

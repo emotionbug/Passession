@@ -44,7 +44,7 @@ pub fn desktop(platform: &str) -> Result<PathBuf> {
     let go = which::which(env::var_os("GO").unwrap_or_else(|| "go".into()))
         .with_context(|| format!("Install {pin} or set GO to the pinned toolchain"))?;
     let (modules, go_cache) = tailnet::go_caches(target.triple)?;
-    let directory = target_root()?.join("paseo-app-updater").join(target.triple);
+    let directory = target_root()?.join("psess-app-updater").join(target.triple);
     fs::create_dir_all(&directory)?;
     let command = || -> Result<Command> {
         let mut command = crate::common::command(&go)?;

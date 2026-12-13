@@ -23,7 +23,7 @@
 			<string>sh.paseo.sessions.desktop</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>paseo</string>
+				<string>psess</string>
 			</array>
 		</dict>
 	</array>
@@ -32,9 +32,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>$(PASEO_VERSION)</string>
+	<string>$(PSESS_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>$(PASEO_BUILD_NUMBER)</string>
+	<string>$(PSESS_BUILD_NUMBER)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOS_MINIMUM)</string>
 	<key>NSHighResolutionCapable</key>
@@ -42,7 +42,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Passession connects to your local daemon and development servers.</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 sh.paseo. All rights reserved.</string>
+	<string>Copyright © 2026 sh.psess. All rights reserved.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

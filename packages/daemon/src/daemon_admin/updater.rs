@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
-use paseo_protocol::components::{
+use psess_protocol::components::{
     ComponentId, ComponentRef, ReleaseInventory, parse_inventory, rank_release_page,
 };
 use serde_json::Value;
@@ -238,7 +238,7 @@ pub(crate) fn platform() -> Result<(&'static str, &'static str)> {
 /// install a genuine newer official release verified against this root.
 const OFFICIAL_REPOSITORY: &str = "emotionbug/Passession";
 fn repository() -> Result<&'static str> {
-    let repository = option_env!("PASEO_UPDATE_REPOSITORY").unwrap_or(OFFICIAL_REPOSITORY);
+    let repository = option_env!("PSESS_UPDATE_REPOSITORY").unwrap_or(OFFICIAL_REPOSITORY);
     let parts = repository.split('/').collect::<Vec<_>>();
     if parts.len() != 2
         || parts.iter().any(|s| {
@@ -253,7 +253,7 @@ fn repository() -> Result<&'static str> {
     Ok(repository)
 }
 fn channel() -> Result<&'static str> {
-    let channel = option_env!("PASEO_RELEASE_CHANNEL").unwrap_or(if crate::VERSION.contains('-') {
+    let channel = option_env!("PSESS_RELEASE_CHANNEL").unwrap_or(if crate::VERSION.contains('-') {
         "beta"
     } else {
         "stable"
@@ -265,7 +265,7 @@ fn channel() -> Result<&'static str> {
 }
 fn http() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .user_agent(format!("paseo-native/{}", crate::VERSION))
+        .user_agent(format!("psess-native/{}", crate::VERSION))
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let trusted = trusted_update_host(attempt.url());
@@ -542,7 +542,7 @@ pub(super) fn validate_component_release(
     arch: &str,
     manifest_digest: String,
 ) -> Result<Release> {
-    paseo_protocol::components::validate_inventory(inventory, repository)?;
+    psess_protocol::components::validate_inventory(inventory, repository)?;
     let tag = published["tag_name"]
         .as_str()
         .context("Missing release tag")?;
@@ -582,7 +582,7 @@ fn select_daemon(
         "tar.gz"
     };
     let origin =
-        paseo_protocol::components::component_artifact_origin(target, ComponentId::Daemon)?;
+        psess_protocol::components::component_artifact_origin(target, ComponentId::Daemon)?;
     anyhow::ensure!(
         origin.package.is_none(),
         "Standalone daemon cannot activate a signed app container"
@@ -627,7 +627,7 @@ pub(super) fn require_origin_component(
     published: &Value,
     repository: &str,
 ) -> Result<()> {
-    paseo_protocol::components::validate_inventory(origin, repository)?;
+    psess_protocol::components::validate_inventory(origin, repository)?;
     anyhow::ensure!(
         published["tag_name"] == release.tag
             && published["draft"] != true
@@ -1001,9 +1001,9 @@ async fn verify_source_commit(
 }
 pub(crate) fn executable_name(platform: &str) -> &'static str {
     if platform == "windows" {
-        "paseo.exe"
+        "psess.exe"
     } else {
-        "paseo"
+        "psess"
     }
 }
 fn read_marker(root: &Path) -> Result<Value> {
@@ -1044,7 +1044,7 @@ pub(crate) fn lease(root: &Path) -> Result<File> {
         .file_name()
         .context("Runtime installation has no name")?
         .to_string_lossy();
-    let path = parent.join(format!(".paseo-{name}.update.lock"));
+    let path = parent.join(format!(".psess-{name}.update.lock"));
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -1431,10 +1431,10 @@ pub(crate) async fn validate_signature(old: &Path, new: &Path) -> Result<()> {
     {
         let (old, new) = (old.to_owned(), new.to_owned());
         windows_signature_check(move || {
-            paseo_client::windows_security::verify_update_signature(
+            psess_client::windows_security::verify_update_signature(
                 &old,
                 &new,
-                paseo_client::windows_security::UnsignedPolicy::AllowSignedUpgrade,
+                psess_client::windows_security::UnsignedPolicy::AllowSignedUpgrade,
             )
         })
         .await?;
@@ -1464,7 +1464,7 @@ async fn validate_local_signature(executable: &Path) -> Result<()> {
     {
         let executable = executable.to_owned();
         windows_signature_check(move || {
-            paseo_client::windows_security::verify_local_signature(&executable)
+            psess_client::windows_security::verify_local_signature(&executable)
         })
         .await?;
     }

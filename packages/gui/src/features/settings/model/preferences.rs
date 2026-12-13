@@ -137,7 +137,7 @@ pub fn normalized_theme(value: &Value) -> String {
     }
 }
 
-/// `paseoLanguagePreference`.
+/// `psessLanguagePreference`.
 pub fn language_preference(value: &Value) -> &'static str {
     let Some(stored) = value.as_str() else {
         return "system";

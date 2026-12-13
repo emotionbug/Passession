@@ -113,7 +113,7 @@ static const NSUInteger MiB = 1024 * 1024;
     self.providers = providers;
     NSFileManager *manager = NSFileManager.defaultManager;
     NSURL *group = [manager containerURLForSecurityApplicationGroupIdentifier:@"group.sh.paseo.sessions"];
-    NSURL *root = [group URLByAppendingPathComponent:@"Library/Caches/paseo-inbound-share" isDirectory:YES];
+    NSURL *root = [group URLByAppendingPathComponent:@"Library/Caches/psess-inbound-share" isDirectory:YES];
     if (!root || ![manager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil]) {
         [self fail:@"unreadable"];
         return;

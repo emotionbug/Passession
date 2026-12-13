@@ -3,12 +3,12 @@ use super::{SheetFlow, SheetOps, action_label, inbox, row_control};
 use crate::common::paint::{Font, TextSpec, rect};
 use crate::common::{PanelTarget, UiContext, tr, widgets::RowMetrics};
 use crate::shell::{
-    PaseoShell, hosts, response_message,
+    PsessShell, hosts, response_message,
     ui::{Ui, Variant},
 };
 use crate::theme::ControlSize;
 use makepad_widgets::{Cx, Cx2d, Rect};
-use paseo_gui_core::{CoreError, CoreState};
+use psess_gui_core::{CoreError, CoreState};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -180,7 +180,7 @@ pub(crate) fn tools<'a>(
             "review" => !target.cwd.is_empty(),
             "teams" => host.supports("agentTeams"),
             "handoff" => host.supports("agentStructuredHandoff"),
-            "workflows" => host.supports(paseo_protocol::workflows::FEATURE),
+            "workflows" => host.supports(psess_protocol::workflows::FEATURE),
             "extensions" => host.supports("pluginDeclarativeUi"),
             _ => desk,
         }
@@ -313,7 +313,7 @@ pub(super) fn launch(ops: &mut SheetOps, target: PanelTarget, area: &'static str
 }
 
 pub(crate) fn open(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,
@@ -323,7 +323,7 @@ pub(crate) fn open(
 }
 
 pub(super) fn open_from(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     ui: &mut UiContext,
     target: PanelTarget,

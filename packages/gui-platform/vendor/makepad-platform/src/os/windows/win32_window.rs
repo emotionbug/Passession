@@ -352,7 +352,7 @@ impl Drop for Clipboard {
     }
 }
 
-/// Paseo: the drop effect answered to a drag source for the widgets' response, limited to
+/// PSESS: the drop effect answered to a drag source for the widgets' response, limited to
 /// the effects the source allows. Widgets that take files only read them: when the source
 /// offers no copy, a link is still true to that; a move (the source then removes its
 /// files) is answered only when a widget asked for one.
@@ -406,7 +406,7 @@ impl Win32Window {
 
         let title = encode_wide(title);
         
-        // Paseo: the standard overlapped frame: the OS draws the caption, its buttons, the
+        // PSESS: the standard overlapped frame: the OS draws the caption, its buttons, the
         // resize borders and Snap. Upstream used a borderless popup and a drawn caption bar.
         let style = WS_OVERLAPPEDWINDOW
             | WS_CLIPSIBLINGS
@@ -702,7 +702,7 @@ impl Win32Window {
                 );
             },
 
-            // from DropTarget. Paseo: the result answers the drag source: the drop effect
+            // from DropTarget. PSESS: the result answers the drag source: the drop effect
             // the widgets chose for Enter/Over (none: the source shows "no drop" and
             // never drops), and whether a widget took the files for Drop.
             WM_DROPTARGET => {
@@ -892,14 +892,14 @@ impl Win32Window {
         }
     }
     
-    /// Paseo: hides the window (no taskbar entry) while keeping it and its swap chain alive.
+    /// PSESS: hides the window (no taskbar entry) while keeping it and its swap chain alive.
     pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
     
-    /// Paseo: shows a hidden or minimized window again in its previous state and activates it.
+    /// PSESS: shows a hidden or minimized window again in its previous state and activates it.
     pub fn show_again(&self) {
         unsafe {
             if IsIconic(self.hwnd).as_bool() {

@@ -120,14 +120,14 @@ fn seed_home(source: &Path, target: &Path, reset: bool, owned: bool) -> Result<(
         !target.starts_with(&source) && !source.starts_with(&target),
         "Seed homes must not contain one another"
     );
-    let production = absolute(&user_home()?.join(".paseo"))?;
+    let production = absolute(&user_home()?.join(".psess"))?;
     ensure!(
         !target.starts_with(&production) && !production.starts_with(&target),
-        "Development seed target must not overlap the production Paseo home"
+        "Development seed target must not overlap the production PSESS home"
     );
     if reset && target.exists() {
         ensure!(
-            owned && target.join(".paseo-dev-home").is_file(),
+            owned && target.join(".psess-dev-home").is_file(),
             "Reset requires a previously managed development home marker"
         );
         fs::remove_dir_all(&target)?;
@@ -151,68 +151,68 @@ fn seed_home(source: &Path, target: &Path, reset: bool, owned: bool) -> Result<(
         )?;
     }
     if owned {
-        fs::write(target.join(".paseo-dev-home"), b"paseo development home\n")?;
+        fs::write(target.join(".psess-dev-home"), b"psess development home\n")?;
     }
     Ok(())
 }
 fn seed_worktree() -> Result<()> {
-    let Some(source) = variable("PASEO_SOURCE_CHECKOUT_PATH") else {
+    let Some(source) = variable("PSESS_SOURCE_CHECKOUT_PATH") else {
         return Ok(());
     };
-    let target = std::env::var_os("PASEO_WORKTREE_PATH")
+    let target = std::env::var_os("PSESS_WORKTREE_PATH")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
     if absolute(Path::new(&source))? == absolute(&target)? {
         return Ok(());
     }
-    let source = std::env::var_os("PASEO_DEV_SEED_HOME")
+    let source = std::env::var_os("PSESS_DEV_SEED_HOME")
         .map(PathBuf::from)
-        .unwrap_or(PathBuf::from(source).join(".dev/paseo-home"));
+        .unwrap_or(PathBuf::from(source).join(".dev/psess-home"));
     seed_home(
         &source,
-        &target.join(".dev/paseo-home"),
-        variable("PASEO_DEV_RESET_HOME").as_deref() == Some("1"),
+        &target.join(".dev/psess-home"),
+        variable("PSESS_DEV_RESET_HOME").as_deref() == Some("1"),
         true,
     )
 }
 fn development_env(root: &Path) -> Result<BTreeMap<OsString, OsString>> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    let owned = variable("PASEO_HOME").is_none()
-        || variable("PASEO_DEV_MANAGED_HOME").as_deref() == Some("1");
-    let home = std::env::var_os("PASEO_HOME")
+    let owned = variable("PSESS_HOME").is_none()
+        || variable("PSESS_DEV_MANAGED_HOME").as_deref() == Some("1");
+    let home = std::env::var_os("PSESS_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("PASEO_DEV_ROOT")
-                .or_else(|| std::env::var_os("PASEO_WORKTREE_PATH"))
+            std::env::var_os("PSESS_DEV_ROOT")
+                .or_else(|| std::env::var_os("PSESS_WORKTREE_PATH"))
                 .map(PathBuf::from)
                 .unwrap_or(root.to_owned())
-                .join(".dev/paseo-home")
+                .join(".dev/psess-home")
         });
     let home = absolute(&home)?;
-    let production = absolute(&user_home()?.join(".paseo"))?;
+    let production = absolute(&user_home()?.join(".psess"))?;
     ensure!(
         !home.starts_with(&production) && !production.starts_with(&home),
-        "Development home must not overlap production ~/.paseo; select an isolated PASEO_HOME"
+        "Development home must not overlap production ~/.psess; select an isolated PSESS_HOME"
     );
-    if let Some(source) = std::env::var_os("PASEO_DEV_SEED_HOME") {
+    if let Some(source) = std::env::var_os("PSESS_DEV_SEED_HOME") {
         seed_home(
             Path::new(&source),
             &home,
-            variable("PASEO_DEV_RESET_HOME").as_deref() == Some("1"),
+            variable("PSESS_DEV_RESET_HOME").as_deref() == Some("1"),
             owned,
         )?;
     }
     private_directory(&home)?;
     if owned {
-        fs::write(home.join(".paseo-dev-home"), b"paseo development home\n")?;
+        fs::write(home.join(".psess-dev-home"), b"psess development home\n")?;
     }
-    let listen = variable("PASEO_LISTEN").unwrap_or_else(|| {
-        variable("PASEO_SERVICE_DAEMON_PORT")
-            .or_else(|| variable("PASEO_PORT"))
+    let listen = variable("PSESS_LISTEN").unwrap_or_else(|| {
+        variable("PSESS_SERVICE_DAEMON_PORT")
+            .or_else(|| variable("PSESS_PORT"))
             .map(|p| format!("0.0.0.0:{p}"))
             .unwrap_or_else(|| "127.0.0.1:6768".into())
     });
-    if owned || variable("PASEO_DEV_SEED_HOME").is_some() {
+    if owned || variable("PSESS_DEV_SEED_HOME").is_some() {
         let filename = home.join("config.json");
         let mut config = if filename.exists() {
             crate::common::read_json(&filename)?
@@ -242,19 +242,19 @@ fn development_env(root: &Path) -> Result<BTreeMap<OsString, OsString>> {
         private_json(&filename, &config)?;
     }
     for name in [
-        "PASEO_NATIVE_RELEASE",
-        "PASEO_UPDATE_REPOSITORY",
-        "PASEO_RELEASE_CHANNEL",
+        "PSESS_NATIVE_RELEASE",
+        "PSESS_UPDATE_REPOSITORY",
+        "PSESS_RELEASE_CHANNEL",
     ] {
         env.remove(std::ffi::OsStr::new(name));
     }
-    env.insert("PASEO_HOME".into(), home.into_os_string());
-    env.insert("PASEO_LISTEN".into(), listen.into());
-    env.insert("PASEO_NODE_ENV".into(), "development".into());
-    env.entry("PASEO_CORS_ORIGINS".into())
+    env.insert("PSESS_HOME".into(), home.into_os_string());
+    env.insert("PSESS_LISTEN".into(), listen.into());
+    env.insert("PSESS_NODE_ENV".into(), "development".into());
+    env.entry("PSESS_CORS_ORIGINS".into())
         .or_insert_with(|| "*".into());
     if owned {
-        env.insert("PASEO_DEV_MANAGED_HOME".into(), "1".into());
+        env.insert("PSESS_DEV_MANAGED_HOME".into(), "1".into());
     }
     Ok(env)
 }
@@ -351,7 +351,7 @@ async fn development(args: &[String], cancel: &CancellationToken) -> Result<()> 
             .current_dir(&root)
             .env_clear()
             .envs(&env)
-            .env("PASEO_XTASK_CANCEL_FILE", &cancellation_path)
+            .env("PSESS_XTASK_CANCEL_FILE", &cancellation_path)
             .spawn()?;
         let status = tokio::select! {
             status = child.wait() => status?,
@@ -369,7 +369,7 @@ async fn development(args: &[String], cancel: &CancellationToken) -> Result<()> 
         if args.len() == 1 {
             println!(
                 "{}",
-                Path::new(&env[std::ffi::OsStr::new("PASEO_HOME")]).display()
+                Path::new(&env[std::ffi::OsStr::new("PSESS_HOME")]).display()
             );
             return Ok(());
         }
@@ -420,7 +420,7 @@ async fn development(args: &[String], cancel: &CancellationToken) -> Result<()> 
     } else {
         BTreeMap::new()
     };
-    let mut rebuild = variable("PASEO_SKIP_NATIVE_BUILD").as_deref() != Some("1");
+    let mut rebuild = variable("PSESS_SKIP_NATIVE_BUILD").as_deref() != Some("1");
     let mut child: Option<Child> = None;
     let mut initial_start = !rebuild;
     loop {

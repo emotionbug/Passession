@@ -6,7 +6,7 @@ nav: 发布
 
 # 发布插件 {#publish-a-plugin}
 
-从一个可用的[原生插件](index.zh-CN.md)开始。本文说明 **0.13.1 源码检出的分发契约**，不表示 Paseo、SDK crate、注册表条目或你的插件已经发布。不再有 npm 获取或 JavaScript 运行时回退。使用原生 Git 源码、Cargo crate 或 HTTPS 发行归档；注册表记录可选择这些来源。
+从一个可用的[原生插件](index.zh-CN.md)开始。本文说明 **0.13.1 源码检出的分发契约**，不表示 PSESS、SDK crate、注册表条目或你的插件已经发布。不再有 npm 获取或 JavaScript 运行时回退。使用原生 Git 源码、Cargo crate 或 HTTPS 发行归档；注册表记录可选择这些来源。
 
 可扩展的只有后端行为：RPC、钩子、设置数据、Provider 和用量。原生客户端不执行插件界面、面板、主题或 React 时间线渲染器。请说明实际功能、支持的操作系统/架构、外部 Agent 依赖和限制。
 
@@ -55,9 +55,9 @@ nav: 发布
 以下仅展示语法，请替换为真实仓库和审查过的修订：
 
 ```sh
-paseo plugin install github:acme/paseo-review --ref v1.2.0
-paseo plugin install git:https://git.example/acme/review.git --ref v1.2.0
-paseo plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
+psess plugin install github:acme/psess-review --ref v1.2.0
+psess plugin install git:https://git.example/acme/review.git --ref v1.2.0
+psess plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
 ```
 
 私有 Git 使用 daemon 主机的 Git 配置。应审查不可变提交，而不是只信任可变分支名。直接 Git 普通更新跟随默认 HEAD，除非显式 `--ref` 指定目标；初次标签不会冻结以后普通更新。
@@ -68,7 +68,7 @@ paseo plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
 
 发布 crate 必须包含 `paseo-plugin.json`、全部 Rust 源码/资源，以及 `--locked` 所需锁文件。注意 Cargo 包含规则；工作区相对依赖和遗漏资源会让本地可用项目在打包后失败。宿主安全解包、执行声明准备，再校验暂存目录内可执行文件。明确支持的主机目标；Unix 清单不会自动选择 Windows 可执行文件。
 
-实际完成发布并检查包后，用户可安装精确版本，例如 `paseo plugin install cargo:paseo-review@1.2.0`。这只是示例名称/版本，不表示该包可获取。显式更新用 `paseo plugin update review --version 1.2.1`；普通最新版本可先用 `--check` 预览。
+实际完成发布并检查包后，用户可安装精确版本，例如 `psess plugin install cargo:psess-review@1.2.0`。这只是示例名称/版本，不表示该包可获取。显式更新用 `psess plugin update review --version 1.2.1`；普通最新版本可先用 `--check` 预览。
 
 ## 预编译发行归档 {#prebuilt-release-archives}
 
@@ -77,7 +77,7 @@ paseo plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
 安装契约：
 
 ```text
-paseo plugin install release:<HTTPS-archive-URL> --version <semver> --sha256 <64-character-lowercase-digest> --format <tar.gz|zip> [--path <plugin-subdirectory>]
+psess plugin install release:<HTTPS-archive-URL> --version <semver> --sha256 <64-character-lowercase-digest> --format <tar.gz|zip> [--path <plugin-subdirectory>]
 ```
 
 SHA-256 针对**归档字节**而非仅二进制；从可信发行渠道取得摘要。要求无 URL 凭据的 HTTPS，只有已识别后缀才可省略 `--format`。宿主有界下载、校验摘要、解包、校验，再激活。这能阻止意外替换/路径逃逸，但不证明代码可信，也不沙箱化构建脚本。
@@ -85,7 +85,7 @@ SHA-256 针对**归档字节**而非仅二进制；从可信发行渠道取得�
 发行来源没有“发现最新版本”功能。显式预览下一归档：
 
 ```text
-paseo plugin update <installed-id> --url <HTTPS-archive-URL> --version <semver> --sha256 <digest> --format <tar.gz|zip> --check
+psess plugin update <installed-id> --url <HTTPS-archive-URL> --version <semver> --sha256 <digest> --format <tar.gz|zip> --check
 ```
 
 只有审查精确目标后才去掉 `--check`；显式选择即授权该目标。URL 必须保持已安装来源的 origin。注册表托管发行跟随审查过的产物目标。普通更新需要 `--yes`；提案绑定精确产物身份，发生变化会失败，不会安装其他内容。
@@ -100,7 +100,7 @@ paseo plugin update <installed-id> --url <HTTPS-archive-URL> --version <semver> 
 
 文档 `id` 应与请求注册表 ID 一致。安装记录保留来源身份与完整产物收据，更新固定到审查过的不可变目标。注册表配置和凭据边界见[来源管理](reference.zh-CN.md#plugin-sources)。
 
-仓库消费者支持新格式，不证明公共注册表已接受 schema、迁移条目或部署接收服务。宣传 `paseo plugin install owner/slug` 前确认原生支持；此期间可直接使用原生来源分发。不要继续使用旧 npm 发布/提交步骤。
+仓库消费者支持新格式，不证明公共注册表已接受 schema、迁移条目或部署接收服务。宣传 `psess plugin install owner/slug` 前确认原生支持；此期间可直接使用原生来源分发。不要继续使用旧 npm 发布/提交步骤。
 
 ## 分发前验证行为 {#validate-behavior-before-distribution}
 

@@ -34,7 +34,7 @@ use crate::{
     deep_link,
     platform::{Completion, PlatformConfig, Shared},
 };
-use paseo_gui_core::CoreEvent;
+use psess_gui_core::CoreEvent;
 use serde_json::{Map, Value, json};
 use settings::DesktopSettings;
 use std::{

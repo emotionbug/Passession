@@ -25,10 +25,10 @@ Hub 接受以下结构的 YAML：
 
 ```yaml
 environments:
-  paseo:
+  psess:
     kind: daemon
     daemon: laptop
-    cwd: /Users/you/code/paseo
+    cwd: /Users/you/code/psess
   hub:
     kind: daemon
     daemon: devbox
@@ -69,7 +69,7 @@ environments:
     cwd: /workspace/project
 ```
 
-若执行之间不能共享文件，请在 Paseo 之外准备独立目录。已有的外部管理 Git worktree 可通过路径选择。Paseo 不为每次执行创建分支，也不删除或迁移已有目录。
+若执行之间不能共享文件，请在 PSESS 之外准备独立目录。已有的外部管理 Git worktree 可通过路径选择。PSESS 不为每次执行创建分支，也不删除或迁移已有目录。
 
 环境是一个完整的具名对象。step 选择它的名称；对象不会被继承、合并或部分覆盖。
 
@@ -81,13 +81,13 @@ environments:
 | ------------------ | -------- | --------------------------------------------------------------------------------- |
 | `provider`         | 是       | Provider ID。Hub 在无人值守的情况下运行，因此为 `claude`、`codex` 或 `opencode`。 |
 | `model`            | 否       | Provider 的模型 ID。                                                              |
-| `mode`             | 否       | Paseo 模式 ID。                                                                   |
+| `mode`             | 否       | PSESS 模式 ID。                                                                   |
 | `thinkingOptionId` | 否       | Provider 的思考选项。                                                             |
 | `options`          | 否       | 可安全序列化为 JSON 的 Provider 原生选项，保留名称和嵌套结构。                    |
 
 具名选择会保留完整的对象，包括结构化的选项。具名 Agent 没有父级、补丁或按 step 的覆盖。
 
-Hub 把 `model`、`mode`、`thinkingOptionId` 和 `options` 传给 Paseo daemon，不会重命名或展平 Provider 字段。保存或部署触发器时，所选的 daemon 会按它当前的 Provider schema 校验这些值，因此它不提供的值会在那时被拒绝，而不是等到第一次运行；Hub 不会转换 Provider 原生选项。见[保存时会对照 daemon 检查 Agent](/docs/hub/triggers#saving-checks-the-agent-against-the-daemon)。
+Hub 把 `model`、`mode`、`thinkingOptionId` 和 `options` 传给 PSESS daemon，不会重命名或展平 Provider 字段。保存或部署触发器时，所选的 daemon 会按它当前的 Provider schema 校验这些值，因此它不提供的值会在那时被拒绝，而不是等到第一次运行；Hub 不会转换 Provider 原生选项。见[保存时会对照 daemon 检查 Agent](/docs/hub/triggers#saving-checks-the-agent-against-the-daemon)。
 
 ## workflow 文件 {#workflow-files}
 
@@ -103,7 +103,7 @@ inputs:
   repo:
     type: string
     required: true
-    choices: [paseo, hub]
+    choices: [psess, hub]
 steps:
   - id: inspect
     environment: ${{ paseo.inputs.repo }}
@@ -262,7 +262,7 @@ Hub 不读取 TOML 或单体的 `triggers` 部分，CLI 也不会改写这两种
 
 ### 升级 {#upgrading}
 
-在启用新版 Hub 之前，请先升级已连接的 Paseo daemon。Hub 需要 daemon 的常规 Agent RPC 和请求回执能力；较旧的主机会产生一个可操作的发起错误。
+在启用新版 Hub 之前，请先升级已连接的 PSESS daemon。Hub 需要 daemon 的常规 Agent RPC 和请求回执能力；较旧的主机会产生一个可操作的发起错误。
 
 Hub 的数据库迁移会添加会话以及可为空的执行关联。已有的执行会保留它们已保存的启动契约和执行专属的 MCP 端点，直到完成。已有自包含触发器文档的新到达使用对话默认值。历史上的 Agent 不会被回填到会话中。
 

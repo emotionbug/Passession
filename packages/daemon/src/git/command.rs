@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{CommandOutput, CommandSpec};
+use psess_client::process::{CommandOutput, CommandSpec};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -83,7 +83,7 @@ pub async fn run(
     environment.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
     // Repository/error classification must not depend on the desktop locale.
     environment.insert("LC_ALL".into(), "C".into());
-    paseo_client::process::run(
+    psess_client::process::run(
         CommandSpec {
             program: "git".into(),
             args: args.to_vec(),
@@ -221,7 +221,7 @@ pub async fn metadata(
     metadata_in_git_dir(&git_dir(cwd, env, cancel).await?).await
 }
 pub(super) async fn metadata_in_git_dir(dir: &Path) -> Result<Option<Value>> {
-    let path = dir.join("paseo/worktree.json");
+    let path = dir.join("psess/worktree.json");
     match tokio::fs::read(path).await {
         Ok(bytes) => Ok(Some(crate::projects::runtime::parse_metadata(
             &serde_json::from_slice::<Value>(&bytes)?,

@@ -1,2 +1,2 @@
 [alias]
-xtask = "run --package paseo-xtask --"
+xtask = "run --package psess-xtask --"

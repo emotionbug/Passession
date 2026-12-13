@@ -8,7 +8,7 @@ Connecting or calling `subscribe()` only attaches a transport listener; it does 
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -36,13 +36,13 @@ The initial payload is `observation.snapshot`; subsequent `recv()` values are wh
 
 ## Follow timeline events
 
-`client.observe_timeline(&[agent_id.to_owned()], RequestOptions::default()).await?` returns an owned observation. Consume `agent_stream` and timeline-related messages according to their `type` and payload. A stream delta is not necessarily a complete message. Preserve item/turn identity, apply replacements rather than appending duplicate items, and refetch when a replacement invalidates your cache. Helpers live in `paseo_protocol::timeline`; the client does not maintain a presentation cache for you.
+`client.observe_timeline(&[agent_id.to_owned()], RequestOptions::default()).await?` returns an owned observation. Consume `agent_stream` and timeline-related messages according to their `type` and payload. A stream delta is not necessarily a complete message. Preserve item/turn identity, apply replacements rather than appending duplicate items, and refetch when a replacement invalidates your cache. Helpers live in `psess_protocol::timeline`; the client does not maintain a presentation cache for you.
 
 ## Fetch timeline history
 
 ```rust
 use anyhow::Result;
-use paseo_client::{CursorPages, DaemonClient, RequestOptions};
+use psess_client::{CursorPages, DaemonClient, RequestOptions};
 
 async fn history(client: &DaemonClient, agent_id: &str) -> Result<()> {
     let mut pages = CursorPages::timeline(agent_id, "before", 100)?;
@@ -65,7 +65,7 @@ Subscribe with `observe_events(json!({"events": ["providers_snapshot_update", "a
 
 ```rust
 use anyhow::Result;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn deny(client: &DaemonClient, agent_id: &str, permission_request_id: &str) -> Result<()> {

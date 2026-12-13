@@ -1,6 +1,6 @@
 ---
 title: Supported providers
-description: Every coding agent Paseo can launch, natively supported providers and the ACP catalog.
+description: Every coding agent PSESS can launch, natively supported providers and the ACP catalog.
 nav: Supported providers
 order: 21
 category: Providers
@@ -8,11 +8,11 @@ category: Providers
 
 # Supported providers
 
-For the concept and how Paseo manages providers, see [Providers](/docs/providers). To add or configure your own, see [Custom providers](/docs/custom-providers).
+For the concept and how PSESS manages providers, see [Providers](/docs/providers). To add or configure your own, see [Custom providers](/docs/custom-providers).
 
 ## Native support
 
-Built-in adapters execute in Rust and use the underlying provider CLI installed and authenticated on the daemon host. Provider programs may have their own runtime requirements; that does not add Node to Paseo's default installed runtime.
+Built-in adapters execute in Rust and use the underlying provider CLI installed and authenticated on the daemon host. Provider programs may have their own runtime requirements; that does not add Node to PSESS's default installed runtime.
 
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Anthropic's coding agent with MCP support, streaming, and deep reasoning.
 - [Codex](/docs/codex). OpenAI's workspace agent with sandbox controls and optional network access.
@@ -24,23 +24,23 @@ Built-in adapters execute in Rust and use the underlying provider CLI installed 
 ### Antigravity
 
 Install the Antigravity CLI (`agy`) on your daemon host, then run `agy` once to sign in. Pick
-**Antigravity** in Paseo. The provider ships with Paseo; no separate plugin install is required.
+**Antigravity** in PSESS. The provider ships with PSESS; no separate plugin install is required.
 
 **Full access** is the only permission mode. Antigravity cannot ask for permission when another
-app drives it, so Paseo starts `agy` with `--dangerously-skip-permissions`. Every tool call,
+app drives it, so PSESS starts `agy` with `--dangerously-skip-permissions`. Every tool call,
 including shell commands, runs without asking. Each session starts with a warning explaining
 this, including when you reopen a chat. Antigravity's own policy can still deny
 an action.
 
-After a daemon restart, Antigravity remembers the conversation, but Paseo's transcript starts
+After a daemon restart, Antigravity remembers the conversation, but PSESS's transcript starts
 fresh because `agy` does not replay its history.
 
 This integration uses your installed CLI and sign-in. It is not endorsed by Google.
 
-Paseo MCP tools and steering are unavailable. Your own `agy` MCP servers still work. Attached
+PSESS MCP tools and steering are unavailable. Your own `agy` MCP servers still work. Attached
 images are passed as file references for the agent to read.
 
-If `agy` is outside your daemon's PATH, override its command in `~/.paseo/config.json`. Use `env`
+If `agy` is outside your daemon's PATH, override its command in `~/.psess/config.json`. Use `env`
 for provider-specific environment variables:
 
 ```json
@@ -106,12 +106,12 @@ The in-app catalog is the canonical, version-pinned source. Anything not listed 
 
 Install the [Hoplite CLI](https://hoplite.sh/docs/cli) on your daemon host and run
 `hoplite login`. In **Settings → Hosts → your host → Providers**, find **Hoplite**
-in the catalog and choose **Add**. Paseo launches `hoplite acp` through the generic ACP adapter.
+in the catalog and choose **Add**. PSESS launches `hoplite acp` through the generic ACP adapter.
 
 Hoplite runs the agent in a cloud workspace. Open a repository linked to a Hoplite project,
 or set `agents.providers.hoplite.env.HOPLITE_PROJECT_ID` to use one project everywhere.
 Without a linked repository or pinned project, discovery reports `No Hoplite project`.
-Your local files and Paseo's loopback MCP tools are not available in that cloud workspace.
+Your local files and PSESS's loopback MCP tools are not available in that cloud workspace.
 
 See [Hoplite's ACP guide](https://hoplite.sh/docs/cli/acp) for authentication and project setup.
 Use a [command override](/docs/custom-providers) if `hoplite` is outside your daemon's PATH;

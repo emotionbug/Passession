@@ -16,7 +16,7 @@ fn valid_source(value: &str) -> bool {
 pub const STANDALONE_LOCAL: &str = "standalone-local";
 
 fn native_release_env() -> bool {
-    env::var("PASEO_NATIVE_RELEASE").as_deref() == Ok("1")
+    env::var("PSESS_NATIVE_RELEASE").as_deref() == Ok("1")
 }
 
 /// A standalone-local runtime must come from a local build: no release flag,
@@ -37,33 +37,33 @@ fn ensure_local_identity(identity: &Value) -> Result<()> {
 
 pub fn release_identity() -> Result<Value> {
     ensure!(
-        env::var("PASEO_NATIVE_RELEASE").as_deref() == Ok("1"),
-        "Release packaging requires PASEO_NATIVE_RELEASE=1; local builds are not verified releases"
+        env::var("PSESS_NATIVE_RELEASE").as_deref() == Ok("1"),
+        "Release packaging requires PSESS_NATIVE_RELEASE=1; local builds are not verified releases"
     );
-    let repository = env::var("PASEO_UPDATE_REPOSITORY")
-        .context("Set PASEO_UPDATE_REPOSITORY=emotionbug/Passession")?;
+    let repository = env::var("PSESS_UPDATE_REPOSITORY")
+        .context("Set PSESS_UPDATE_REPOSITORY=emotionbug/Passession")?;
     ensure!(
         repository == "emotionbug/Passession",
         "Release repository must be emotionbug/Passession"
     );
     let channel =
-        env::var("PASEO_RELEASE_CHANNEL").context("Set PASEO_RELEASE_CHANNEL to stable or beta")?;
+        env::var("PSESS_RELEASE_CHANNEL").context("Set PSESS_RELEASE_CHANNEL to stable or beta")?;
     ensure!(
         matches!(channel.as_str(), "stable" | "beta"),
-        "PASEO_RELEASE_CHANNEL must be stable or beta"
+        "PSESS_RELEASE_CHANNEL must be stable or beta"
     );
-    let source = env::var("PASEO_BUILD_SOURCE_SHA")
-        .context("Set PASEO_BUILD_SOURCE_SHA to the exact release commit")?;
+    let source = env::var("PSESS_BUILD_SOURCE_SHA")
+        .context("Set PSESS_BUILD_SOURCE_SHA to the exact release commit")?;
     ensure!(
         valid_source(&source),
-        "PASEO_BUILD_SOURCE_SHA must be an exact commit hash"
+        "PSESS_BUILD_SOURCE_SHA must be an exact commit hash"
     );
     Ok(
         json!({"version":version()?,"platform":platform()?,"arch":arch()?,"sourceSha":source,"channel":channel,"repository":repository}),
     )
 }
 
-/// Provenance `cargo xtask build-web` records beside its bundle. Under `PASEO_NATIVE_RELEASE=1`
+/// Provenance `cargo xtask build-web` records beside its bundle. Under `PSESS_NATIVE_RELEASE=1`
 /// it carries the release identity, which release runtimes require of the bundle they ship.
 pub fn web_identity() -> Result<Value> {
     let source = capture(command("git")?.args(["rev-parse", "HEAD"]))?;
@@ -73,7 +73,7 @@ pub fn web_identity() -> Result<Value> {
         let expected = release_identity()?;
         ensure!(
             expected["sourceSha"] == source,
-            "PASEO_BUILD_SOURCE_SHA must identify the checked-out release source"
+            "PSESS_BUILD_SOURCE_SHA must identify the checked-out release source"
         );
         identity["channel"] = expected["channel"].clone();
         identity["repository"] = expected["repository"].clone();
@@ -200,7 +200,7 @@ pub fn build_daemon(args: &[String]) -> Result<()> {
         return run(command(env::current_exe()?)?
             .arg("build-daemon")
             .args(args)
-            .env("PASEO_BUILD_TARGET", selected.id()));
+            .env("PSESS_BUILD_TARGET", selected.id()));
     }
     let _lease = crate::build_cache::acquire()?;
     build_native(profile.unwrap_or("dev-fast"), false)
@@ -213,20 +213,20 @@ pub fn build_native(profile: &str, container: bool) -> Result<()> {
 fn build_native_command(profile: &str, container: bool) -> Result<()> {
     let target = BuildTarget::current()?;
     require_zig()?;
-    let release = env::var("PASEO_NATIVE_RELEASE").as_deref() == Ok("1");
+    let release = env::var("PSESS_NATIVE_RELEASE").as_deref() == Ok("1");
     ensure!(
         !release || profile == "release",
-        "PASEO_NATIVE_RELEASE=1 requires a release build"
+        "PSESS_NATIVE_RELEASE=1 requires a release build"
     );
-    if let Ok(expected) = env::var("PASEO_VERSION") {
+    if let Ok(expected) = env::var("PSESS_VERSION") {
         ensure!(
             expected == version()?,
-            "PASEO_VERSION must match packaging/release.json"
+            "PSESS_VERSION must match packaging/release.json"
         );
     }
     let source = if container {
-        let source = env::var("PASEO_BUILD_SOURCE_SHA")
-            .context("Pass --build-arg PASEO_BUILD_SOURCE_SHA=<source commit>")?;
+        let source = env::var("PSESS_BUILD_SOURCE_SHA")
+            .context("Pass --build-arg PSESS_BUILD_SOURCE_SHA=<source commit>")?;
         ensure!(
             valid_source(&source),
             "Container source identity must be an exact commit hash"
@@ -248,21 +248,21 @@ fn build_native_command(profile: &str, container: bool) -> Result<()> {
     };
     ensure!(
         identity["sourceSha"] == source,
-        "PASEO_BUILD_SOURCE_SHA must identify the checked-out release source"
+        "PSESS_BUILD_SOURCE_SHA must identify the checked-out release source"
     );
     let directory = directory(profile)?;
-    remove_if_exists(&directory.join("paseo-build.json"))?;
+    remove_if_exists(&directory.join("psess-build.json"))?;
     let mut cargo = command(cargo())?;
     cargo
-        .args(["build", "--locked", "-p", "paseo-daemon", "--bin", "paseo"])
+        .args(["build", "--locked", "-p", "psess-daemon", "--bin", "psess"])
         .env_remove("CARGO_BUILD_TARGET")
         .env(
-            "PASEO_DAEMON_VERSION",
+            "PSESS_DAEMON_VERSION",
             identity["version"]
                 .as_str()
                 .context("Missing daemon version")?,
         )
-        .env("PASEO_BUILD_SOURCE_SHA", &source);
+        .env("PSESS_BUILD_SOURCE_SHA", &source);
     cargo.args([
         "--profile",
         if profile == "debug" { "dev" } else { profile },
@@ -272,9 +272,9 @@ fn build_native_command(profile: &str, container: bool) -> Result<()> {
     }
     if !release {
         for key in [
-            "PASEO_NATIVE_RELEASE",
-            "PASEO_UPDATE_REPOSITORY",
-            "PASEO_RELEASE_CHANNEL",
+            "PSESS_NATIVE_RELEASE",
+            "PSESS_UPDATE_REPOSITORY",
+            "PSESS_RELEASE_CHANNEL",
         ] {
             cargo.env_remove(key);
         }
@@ -297,7 +297,7 @@ fn build_native_command(profile: &str, container: bool) -> Result<()> {
     identity["release"] = json!(release);
     identity["profile"] = json!(profile);
     identity["executableSha256"] = json!(sha256_file(&executable)?);
-    write_json(&directory.join("paseo-build.json"), &identity)?;
+    write_json(&directory.join("psess-build.json"), &identity)?;
     println!("{}", executable.display());
     Ok(())
 }
@@ -309,7 +309,7 @@ pub struct NativeBuild {
 }
 
 pub fn read_native_build(profile: &str, require_release: bool) -> Result<NativeBuild> {
-    let executable = match env::var_os("PASEO_NATIVE_EXECUTABLE") {
+    let executable = match env::var_os("PSESS_NATIVE_EXECUTABLE") {
         Some(path) => absolute(path)?,
         None => directory(profile)?.join(executable()),
     };
@@ -318,7 +318,7 @@ pub fn read_native_build(profile: &str, require_release: bool) -> Result<NativeB
         .context("Native executable has no parent")?
         .to_path_buf();
     assert_architecture(&executable)?;
-    let identity = read_json(&directory.join("paseo-build.json"))?;
+    let identity = read_json(&directory.join("psess-build.json"))?;
     ensure!(
         identity["schemaVersion"] == 1
             && identity["runtime"] == "rust"
@@ -336,7 +336,7 @@ pub fn read_native_build(profile: &str, require_release: bool) -> Result<NativeB
         identity["sourceSha"].as_str().is_some_and(valid_source),
         "Native build source identity is invalid"
     );
-    if require_release || env::var("PASEO_NATIVE_RELEASE").as_deref() == Ok("1") {
+    if require_release || env::var("PSESS_NATIVE_RELEASE").as_deref() == Ok("1") {
         let expected = release_identity()?;
         ensure!(
             profile == "release"
@@ -379,7 +379,7 @@ pub fn bundle_raw_runtime(destination: &Path, profile: &str, kind: &str) -> Resu
     );
     ensure!(
         kind != STANDALONE_LOCAL || !native_release_env(),
-        "standalone-local packages a local build; unset PASEO_NATIVE_RELEASE or use --kind standalone-archive"
+        "standalone-local packages a local build; unset PSESS_NATIVE_RELEASE or use --kind standalone-archive"
     );
     // Packages the existing build output only; this never rebuilds the daemon.
     let build = read_native_build(profile, kind == "standalone-archive")?;
@@ -474,7 +474,7 @@ pub fn validate_runtime(runtime: &Path, kind: &str, profile: &str) -> Result<Val
     if kind == STANDALONE_LOCAL {
         ensure!(
             !native_release_env(),
-            "standalone-local runtimes are not release packages; unset PASEO_NATIVE_RELEASE"
+            "standalone-local runtimes are not release packages; unset PSESS_NATIVE_RELEASE"
         );
         ensure_local_identity(&identity)?;
     } else if native_release_env() || kind == "standalone-archive" {
@@ -562,10 +562,10 @@ pub fn stage_command(args: &[String]) -> Result<()> {
     }
     if kind == STANDALONE_LOCAL {
         // Complete it exactly like the official standalone archive payload, so
-        // `paseo daemon update --from DESTINATION` receives a full runtime.
+        // `psess daemon update --from DESTINATION` receives a full runtime.
         let runtime = absolute(destination)?;
         let stage = tempfile::Builder::new()
-            .prefix("paseo-local-runtime-")
+            .prefix("psess-local-runtime-")
             .tempdir()?;
         finish_standalone_runtime(&runtime, stage.path())?;
         validate_runtime(&runtime, kind, profile)?;
@@ -580,8 +580,8 @@ pub fn container_runtime(args: &[String]) -> Result<()> {
         "Usage: cargo xtask container-runtime DESTINATION (Linux host required)"
     );
     ensure!(
-        env::var_os("PASEO_NATIVE_EXECUTABLE").is_none(),
-        "Container staging must use its freshly built executable; unset PASEO_NATIVE_EXECUTABLE"
+        env::var_os("PSESS_NATIVE_EXECUTABLE").is_none(),
+        "Container staging must use its freshly built executable; unset PSESS_NATIVE_EXECUTABLE"
     );
     build_native("release", true)?;
     let runtime = Path::new(&args[0]);

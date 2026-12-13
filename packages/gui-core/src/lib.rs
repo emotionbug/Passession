@@ -1,4 +1,4 @@
-//! Non-UI runtime of the Paseo GUI.
+//! Non-UI runtime of the PSESS GUI.
 //!
 //! The native runtime runs on a dedicated core thread. In the browser it runs on the page
 //! thread, driven by `GuiCore::turn` on GUI signals and timer ticks. In either case
@@ -30,9 +30,11 @@ use tokio::sync::mpsc;
 pub use error::CoreError;
 pub use host_config::{HostConfigInfo, inspect_host_config};
 pub use protocol::{response_error, response_type_for};
+#[cfg(not(target_arch = "wasm32"))]
+pub use storage::import_native_profile;
 
 use events::EventQueue;
-pub use paseo_client::transport::http::HostHttpResponse;
+pub use psess_client::transport::http::HostHttpResponse;
 
 pub type RequestId = String;
 
@@ -187,12 +189,12 @@ impl FromIterator<Arc<Value>> for DirectoryAgents {
 /// Startup configuration supplied by the shell/platform layer.
 #[derive(Clone, Debug)]
 pub struct CoreConfig {
-    /// The Flutter-compatible application-support directory. The core owns
-    /// `state_dir/paseo-native/` and `state_dir/shared_preferences.json`.
+    /// The application's support directory. The core owns
+    /// `state_dir/psess-native/` and `state_dir/shared_preferences.json`.
     /// In the browser, storage is scoped to the origin and this is not a filesystem path.
     pub state_dir: PathBuf,
-    /// Daemon home used for desktop local-daemon discovery. `None` uses `$PASEO_HOME` or
-    /// `~/.paseo` on desktop and disables discovery on Android/iOS.
+    /// Daemon home used for desktop local-daemon discovery. `None` uses `$PSESS_HOME` or
+    /// `~/.psess` on desktop and disables discovery on Android/iOS.
     #[cfg(not(target_arch = "wasm32"))]
     pub daemon_home: Option<PathBuf>,
     /// An endpoint that must be present as a saved host (development daemons).
@@ -200,7 +202,7 @@ pub struct CoreConfig {
     pub default_endpoint: Option<String>,
     /// Platform-protected encryption key for the embedded node. Normal hosts need no key store.
     #[cfg(not(target_arch = "wasm32"))]
-    pub tailnet_key_store: Option<Arc<dyn paseo_tailnet::KeyStore>>,
+    pub tailnet_key_store: Option<Arc<dyn psess_tailnet::KeyStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -237,7 +239,7 @@ pub enum CoreEvent {
 
 pub(crate) type OperationFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub(crate) type Operation =
-    Box<dyn FnOnce(Arc<paseo_client::DaemonClient>) -> OperationFuture + Send>;
+    Box<dyn FnOnce(Arc<psess_client::DaemonClient>) -> OperationFuture + Send>;
 
 pub(crate) enum Command {
     Tailnet {
@@ -545,7 +547,7 @@ impl CoreHandle {
     /// Runs an SDK operation with the host's admitted client on the core runtime.
     pub fn operation<F, Fut>(&self, host_id: &str, f: F) -> RequestId
     where
-        F: FnOnce(Arc<paseo_client::DaemonClient>) -> Fut + Send + 'static,
+        F: FnOnce(Arc<psess_client::DaemonClient>) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<Value>> + Send + 'static,
     {
         let request_id = ids::new_id();
@@ -588,7 +590,7 @@ impl GuiCore {
     pub fn start(config: CoreConfig, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<GuiCore> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .thread_name("paseo-gui-core-io")
+            .thread_name("psess-gui-core-io")
             .build()?;
         let state_dir = config.state_dir.clone();
         let queue = Arc::new(EventQueue::new(wake));
@@ -596,8 +598,23 @@ impl GuiCore {
         let (done_tx, done) = std_mpsc::channel();
         let events = queue.clone();
         let thread = std::thread::Builder::new()
-            .name("paseo-gui-core".into())
+            .name("psess-gui-core".into())
             .spawn(move || {
+                // Mobile starts from the OS lifecycle, not the desktop bootstrap.
+                // Finish the copy before loading prefs or starting the embedded node.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Err(error) = import_native_profile(&config.state_dir) {
+                    events.push(CoreEvent::Error {
+                        host_id: None,
+                        error: CoreError::new(
+                            "STORAGE_MIGRATION",
+                            format!("Cannot import saved Passession data. Resolve the error and reopen Passession: {error:#}"),
+                            false,
+                        ),
+                    });
+                    let _ = done_tx.send(());
+                    return;
+                }
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, runtime::run(config, events, receiver));
                 drop(local);
@@ -666,7 +683,7 @@ impl GuiCore {
         self.queue.stage(output)
     }
 
-    /// Pending event count and age of the oldest event (`PASEO_FRAME_TRACE=1`).
+    /// Pending event count and age of the oldest event (`PSESS_FRAME_TRACE=1`).
     pub fn event_backlog(&self) -> (usize, Duration) {
         self.queue.backlog()
     }

@@ -46,7 +46,7 @@ pub fn script_hint(script: &Value) -> String {
 /// Starts a stopped script or stops a running one (`workspace.script.start|stop`).
 pub fn toggle<K>(
     pending: &mut Pending<K>,
-    core: &paseo_gui_core::CoreHandle,
+    core: &psess_gui_core::CoreHandle,
     host_id: &str,
     workspace_id: &str,
     script: &Value,

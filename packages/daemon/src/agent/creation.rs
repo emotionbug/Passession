@@ -462,8 +462,8 @@ impl AgentManager {
             }
             return Ok(json!({"executionId":execution_id,"agent":projected,"created":false}));
         }
-        if input["mcpServers"].get("paseo").is_some() {
-            bail!("Hub execution MCP server name \"paseo\" is reserved by the daemon");
+        if input["mcpServers"].get("psess").is_some() {
+            bail!("Hub execution MCP server name \"psess\" is reserved by the daemon");
         }
         for grant in array(&input["toolPolicy"], "preapproved") {
             let server = required(grant, "server")?;

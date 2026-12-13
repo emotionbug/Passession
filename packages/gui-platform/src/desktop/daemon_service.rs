@@ -30,12 +30,12 @@ impl DaemonRuntime {
         }
         // Finder supplies only the system PATH. Agent CLIs and their runtimes
         // are installed through the user's interactive login shell.
-        let output = paseo_client::process::run(
-            paseo_client::process::CommandSpec {
+        let output = psess_client::process::run(
+            psess_client::process::CommandSpec {
                 program: shell.to_string_lossy().into_owned(),
                 args: vec![
                     "-ilc".into(),
-                    "printf '\\0PASEO_PATH=%s\\0' \"$PATH\"".into(),
+                    "printf '\\0PSESS_PATH=%s\\0' \"$PATH\"".into(),
                 ],
                 cwd: None,
                 env: Default::default(),
@@ -50,7 +50,7 @@ impl DaemonRuntime {
         let path = output
             .stdout
             .split(|byte| *byte == 0)
-            .find_map(|field| field.strip_prefix(b"PASEO_PATH="))
+            .find_map(|field| field.strip_prefix(b"PSESS_PATH="))
             .filter(|path| !path.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Login shell did not return PATH"))?;
         self.environment
@@ -63,7 +63,7 @@ impl DaemonRuntime {
     fn locate() -> anyhow::Result<Self> {
         if let Some(store) = super::component_store::Store::discover()? {
             let selected = store.selected()?;
-            let reference = &selected[&paseo_protocol::components::ComponentId::Daemon];
+            let reference = &selected[&psess_protocol::components::ComponentId::Daemon];
             let executable = store.image(reference)?;
             return Ok(Self {
                 working_directory: executable
@@ -74,7 +74,7 @@ impl DaemonRuntime {
                 environment: HashMap::new(),
             });
         }
-        let manifest = match std::env::var_os("PASEO_DESKTOP_RUNTIME") {
+        let manifest = match std::env::var_os("PSESS_DESKTOP_RUNTIME") {
             Some(path) => PathBuf::from(path),
             None => {
                 let executable = std::env::current_exe()?;
@@ -92,7 +92,7 @@ impl DaemonRuntime {
         };
         let bytes = std::fs::read(&manifest).map_err(|error| {
             anyhow::anyhow!(
-                "Bundled native runtime manifest is missing. Package the native Paseo runtime. ({}: {error})",
+                "Bundled native runtime manifest is missing. Package the native PSESS runtime. ({}: {error})",
                 manifest.display()
             )
         })?;
@@ -146,12 +146,24 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn home() -> Result<PathBuf, PlatformError> {
-    let home = std::env::var_os("PASEO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".paseo")))
-        .ok_or_else(|| PlatformError::new("DAEMON_HOME", "Cannot locate the local daemon home."))?;
-    Ok(std::path::absolute(home)?)
+    if let Some(home) = std::env::var_os("PSESS_HOME").filter(|v| !v.is_empty()) {
+        let path = std::path::absolute(home)?;
+        if path.try_exists()? {
+            psess_client::migration::require_stopped(&path.canonicalize()?)
+                .map_err(|error| PlatformError::new("DAEMON_HOME", format!("{error:#}")))?;
+        }
+        return Ok(path);
+    }
+    if std::env::var_os("PSESS_GUI_STATE_DIR").is_some_and(|v| !v.is_empty()) {
+        return Err(PlatformError::new(
+            "DAEMON_HOME",
+            "Set PSESS_HOME to an isolated daemon directory when using PSESS_GUI_STATE_DIR.",
+        ));
+    }
+    // The bundled CLI receives an explicit --home. Import before passing that
+    // path to either the CLI or the desktop update bridge.
+    psess_client::resolve_home(None)
+        .map_err(|error| PlatformError::new("DAEMON_HOME", format!("{error:#}")))
 }
 
 fn daemon_command(
@@ -215,6 +227,15 @@ async fn runtime(cached: &OnceCell<DaemonRuntime>) -> Result<&DaemonRuntime, Pla
                 }
                 runtime
             };
+            // A component-store update can leave an older daemon selected.
+            // It would register a different supervisor in the same directory.
+            let probe = run(&runtime, vec!["__managed-probe".into()]).await?;
+            if probe["controlProtocol"].as_u64().is_none_or(|v| v < 3) {
+                return Err(PlatformError::new(
+                    "RUNTIME_INCOMPATIBLE",
+                    "Install the complete Passession package with the psess daemon before starting the local daemon.",
+                ));
+            }
             Ok(runtime)
         })
         .await
@@ -298,7 +319,7 @@ async fn run_direct_access(
     let mut child = command.spawn().map_err(|_| {
         PlatformError::new(
             "DAEMON_DIRECT_ACCESS_START",
-            "Could not start the bundled Paseo CLI for direct access settings.",
+            "Could not start the bundled PSESS CLI for direct access settings.",
         )
     })?;
     let stdout = child.stdout.take().ok_or_else(direct_access_io_error)?;
@@ -348,9 +369,13 @@ async fn read_direct_access_output(
 ) -> std::io::Result<Zeroizing<Vec<u8>>> {
     const LIMIT: usize = 64 * 1024;
     let mut bytes = Zeroizing::new(Vec::new());
-    pipe.take((LIMIT + 1) as u64).read_to_end(&mut bytes).await?;
+    pipe.take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
     if bytes.len() > LIMIT {
-        return Err(std::io::Error::other("CLI output exceeded the capture limit"));
+        return Err(std::io::Error::other(
+            "CLI output exceeded the capture limit",
+        ));
     }
     Ok(bytes)
 }
@@ -358,14 +383,14 @@ async fn read_direct_access_output(
 fn direct_access_io_error() -> PlatformError {
     PlatformError::new(
         "DAEMON_DIRECT_ACCESS_IO",
-        "Could not communicate with the bundled Paseo CLI for direct access settings.",
+        "Could not communicate with the bundled PSESS CLI for direct access settings.",
     )
 }
 
 fn direct_access_output_error() -> PlatformError {
     PlatformError::new(
         "DAEMON_DIRECT_ACCESS_OUTPUT",
-        "The bundled Paseo CLI returned an invalid direct access status.",
+        "The bundled PSESS CLI returned an invalid direct access status.",
     )
 }
 
@@ -375,7 +400,7 @@ fn direct_access_failure(stderr: &[u8]) -> PlatformError {
     {
         return PlatformError::new(
             "DAEMON_DIRECT_ACCESS_UNAVAILABLE",
-            "Update the local Paseo daemon to manage direct access settings.",
+            "Update the local PSESS daemon to manage direct access settings.",
         );
     }
     #[derive(Deserialize)]
@@ -393,14 +418,18 @@ fn direct_access_failure(stderr: &[u8]) -> PlatformError {
         .unwrap_or_default();
     let message = match code {
         "DIRECT_ACCESS_PASSWORD_REQUIRED" => "Set a password before allowing network connections.",
-        "DIRECT_ACCESS_LISTEN_OVERRIDDEN" => "The daemon's listen address is set outside these settings.",
-        "DIRECT_ACCESS_PASSWORD_OVERRIDDEN" => "The daemon's password is set outside these settings.",
+        "DIRECT_ACCESS_LISTEN_OVERRIDDEN" => {
+            "The daemon's listen address is set outside these settings."
+        }
+        "DIRECT_ACCESS_PASSWORD_OVERRIDDEN" => {
+            "The daemon's password is set outside these settings."
+        }
         "DIRECT_ACCESS_UNSUPPORTED_LISTEN" => "The daemon's listen address does not use TCP.",
         "DIRECT_ACCESS_INVALID_PASSWORD" => "Enter a valid daemon password.",
         _ => {
             return PlatformError::new(
                 "DAEMON_DIRECT_ACCESS_FAILED",
-                "The bundled Paseo CLI could not manage direct access settings.",
+                "The bundled PSESS CLI could not manage direct access settings.",
             );
         }
     };
@@ -411,7 +440,7 @@ pub(super) async fn status(
     cached: &OnceCell<DaemonRuntime>,
     home: &Path,
 ) -> Result<Value, PlatformError> {
-    if !tokio::fs::try_exists(home.join("paseo.pid")).await? {
+    if !tokio::fs::try_exists(home.join("psess.pid")).await? {
         return Ok(json!({"status":"stopped", "home":home}));
     }
     // Use the CLI's PID/boot/birth checks, not the presence of a stale lock file.
@@ -492,17 +521,60 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn desktop_daemon_home_imports_only_before_default_handoff() {
+        const PROBE: &str = "PSESS_TEST_DAEMON_HOME_PROBE";
+        if let Some(mode) = std::env::var_os(PROBE) {
+            let base = PathBuf::from(std::env::var_os("HOME").unwrap());
+            if mode == "isolated" {
+                assert_eq!(home().unwrap_err().code, "DAEMON_HOME");
+            } else if mode == "explicit" {
+                assert_eq!(home().unwrap(), base.join("custom"));
+            } else {
+                assert_eq!(home().unwrap(), base.join(".psess"));
+            }
+            return;
+        }
+        // Keep the process environment and the installed profile out of the test.
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join(".paseo")).unwrap();
+        std::fs::write(base.join(".paseo/server-id"), b"srv_original\n").unwrap();
+        for mode in ["isolated", "explicit", "default"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "desktop::daemon_service::tests::desktop_daemon_home_imports_only_before_default_handoff"])
+                .env("HOME", &base)
+                .env_remove("PSESS_HOME")
+                .env_remove("PSESS_GUI_STATE_DIR")
+                .env(PROBE, mode);
+            if mode != "default" {
+                child.env("PSESS_GUI_STATE_DIR", base.join("isolated"));
+            }
+            if mode == "explicit" {
+                child.env("PSESS_HOME", base.join("custom"));
+            }
+            assert!(child.status().unwrap().success());
+            assert_eq!(base.join(".psess").exists(), mode == "default");
+            assert!(!base.join("custom").exists());
+        }
+        assert_eq!(
+            std::fs::read(base.join(".psess/server-id")).unwrap(),
+            b"srv_original\n"
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn desktop_daemon_direct_access_uses_local_home_and_redacts_output() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("paseo");
+        let executable = directory.path().join("psess");
         std::fs::write(
             &executable,
             r#"#!/bin/sh
 [ "$1" = daemon ] && [ "$2" = direct-access ] && [ "$3" = --home ] &&
-[ "$4" = "$PASEO_TEST_DIRECT_ACCESS_HOME" ] && [ "$5" = --json ] || exit 7
+[ "$4" = "$PSESS_TEST_DIRECT_ACCESS_HOME" ] && [ "$5" = --json ] || exit 7
 if [ "$#" -eq 6 ] && [ "$6" = --apply-stdin ]; then
     input=$(cat)
     [ "$input" = '{"mode":"network","password":"example $password \"quoted\""}' ] || exit 8
@@ -522,7 +594,7 @@ fi
             executable,
             working_directory: directory.path().to_owned(),
             environment: HashMap::from([(
-                "PASEO_TEST_DIRECT_ACCESS_HOME".into(),
+                "PSESS_TEST_DIRECT_ACCESS_HOME".into(),
                 home.to_str().unwrap().into(),
             )]),
         };
@@ -532,9 +604,10 @@ fi
             json!({"listen":"/tmp/daemon.sock","network":null,"passwordSet":false,"listenOverridden":false,"passwordOverridden":false})
         );
         let patch = json!({"mode":"network", "password":"example $password \"quoted\""});
-        let observed = run_direct_access(&runtime, &home, Some(direct_access_input(&patch).unwrap()))
-            .await
-            .unwrap();
+        let observed =
+            run_direct_access(&runtime, &home, Some(direct_access_input(&patch).unwrap()))
+                .await
+                .unwrap();
         assert_eq!(
             observed,
             json!({"listen":"0.0.0.0:6767","network":true,"passwordSet":true,"listenOverridden":false,"passwordOverridden":false})
@@ -574,7 +647,7 @@ fi
         let shell = tools.join("login shell");
         std::fs::write(
             &shell,
-            "#!/bin/sh\n[ \"$1\" = '-ilc' ] || exit 7\nprintf 'shell startup banner\\n'\nprintf '\\0PASEO_PATH=%s\\0' \"${0%/*}\"\n",
+            "#!/bin/sh\n[ \"$1\" = '-ilc' ] || exit 7\nprintf 'shell startup banner\\n'\nprintf '\\0PSESS_PATH=%s\\0' \"${0%/*}\"\n",
         ).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
         for cli in ["codex", "claude"] {
@@ -631,7 +704,7 @@ fi
         let home = directory.path().join("daemon-home");
         let bundled = directory.path().join("bundle");
         let runtime = DaemonRuntime {
-            executable: bundled.join("paseo"),
+            executable: bundled.join("psess"),
             working_directory: bundled.clone(),
             environment: HashMap::new(),
         };
@@ -678,7 +751,7 @@ fi
     #[cfg(windows)]
     #[test]
     fn daemon_cli_console_fixture() {
-        if std::env::var_os("PASEO_HELPER_CONSOLE_PROBE").is_none() {
+        if std::env::var_os("PSESS_HELPER_CONSOLE_PROBE").is_none() {
             return;
         }
         use windows::Win32::System::Console::GetConsoleWindow;
@@ -707,7 +780,7 @@ fi
             ]
             .map(OsString::from),
         );
-        command.env("PASEO_HELPER_CONSOLE_PROBE", "1");
+        command.env("PSESS_HELPER_CONSOLE_PROBE", "1");
         let output = tokio::time::timeout(Duration::from_secs(10), command.output())
             .await
             .unwrap()

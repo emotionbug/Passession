@@ -17,6 +17,8 @@ const PROPERTIES: &[&str] = &[
     "Id",
     "Type",
     "LoadState",
+    "UnitFileState",
+    "ActiveState",
     "FragmentPath",
     "ExecStart",
     "Environment",
@@ -52,6 +54,39 @@ impl Manager {
             .join("systemd/user"))
     }
 
+    async fn unit_files(&self) -> Result<String> {
+        self.run(
+            &[
+                "list-unit-files",
+                "--type=service",
+                "--no-legend",
+                "--no-pager",
+            ],
+            TOOL_TIMEOUT,
+        )
+        .await
+    }
+
+    // Imported credentials still identify the same server. An enabled
+    // predecessor can reclaim it on login even if there is no live PID now.
+    pub(super) async fn check_previous(&self, home: &Path) -> Result<()> {
+        if self
+            .run(&["show-environment"], Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+        let files = self.unit_files().await?;
+        let home = home.canonicalize()?;
+        for chunk in unit_names(&files).chunks(64) {
+            for unit in self.properties(chunk).await? {
+                check_registration(&unit, &home, None)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn select(
         &self,
         home: &Path,
@@ -67,23 +102,9 @@ impl Manager {
         };
         let config = Self::config_dir()?;
         fs::create_dir_all(&config)?;
-        let lease = acquire_lease(&config.join(".paseo-registration.lock"), cancel).await?;
-        let files = self
-            .run(
-                &[
-                    "list-unit-files",
-                    "--type=service",
-                    "--no-legend",
-                    "--no-pager",
-                ],
-                TOOL_TIMEOUT,
-            )
-            .await?;
-        let names: Vec<_> = files
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter(|name| valid_unit(name) && !name.ends_with("@.service"))
-            .collect();
+        let lease = acquire_lease(&config.join(".psess-registration.lock"), cancel).await?;
+        let files = self.unit_files().await?;
+        let names = unit_names(&files);
         let default_home = effective_default_home(&environment);
         let mut existing = None;
         // Ask about installed files, not just loaded units (stopped units may
@@ -91,6 +112,7 @@ impl Manager {
         for chunk in names.chunks(64) {
             let props = self.properties(chunk).await?;
             for unit in props {
+                check_registration(&unit, home, Some(control))?;
                 if !matches_home(&unit, home, control, default_home.as_deref()) {
                     continue;
                 }
@@ -127,14 +149,14 @@ impl Manager {
                 let taken = |name: &str| {
                     names.contains(&name) || fs::symlink_metadata(config.join(name)).is_ok()
                 };
-                let unit = if taken("paseo.service") {
+                let unit = if taken("psess.service") {
                     let suffix = root
                         .file_name()
                         .and_then(|part| part.to_str())
                         .context("Managed installation has no directory name")?;
-                    format!("paseo-{suffix}.service")
+                    format!("psess-{suffix}.service")
                 } else {
-                    "paseo.service".to_owned()
+                    "psess.service".to_owned()
                 };
                 ensure!(
                     valid_unit(&unit) && !taken(&unit),
@@ -219,7 +241,7 @@ impl Manager {
                 "Invalid systemd unit path"
             );
             let content = format!(
-                "# Installed by Paseo; manages only this daemon home.\n[Unit]\nDescription=Paseo daemon\n\n[Service]\nType=exec\nExecStart={} __launcher --home {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
+                "# Installed by PSESS; manages only this daemon home.\n[Unit]\nDescription=PSESS daemon\n\n[Service]\nType=exec\nExecStart={} __launcher --home {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
                 quote_systemd(control),
                 quote_systemd(home),
             );
@@ -293,6 +315,56 @@ impl Manager {
     }
 }
 
+fn unit_names(files: &str) -> Vec<&str> {
+    files
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| valid_unit(name) && !name.ends_with("@.service"))
+        .collect()
+}
+
+fn check_registration(
+    properties: &BTreeMap<String, String>,
+    home: &Path,
+    control: Option<&Path>,
+) -> Result<()> {
+    let Some(exec) = properties.get("ExecStart") else {
+        return Ok(());
+    };
+    for path in exec_start_paths(exec) {
+        let executable = Path::new(&path);
+        let name = executable.file_name().and_then(|name| name.to_str());
+        let other_launcher = name == Some(EXECUTABLE)
+            && control != Some(executable)
+            && due_for_home(exec, executable, home, "__launcher");
+        let previous = name == Some("paseo")
+            && (due_for_home(exec, executable, home, "__launcher")
+                || due_for_home(exec, executable, home, "daemon run")
+                || (control.is_none()
+                    && matches!(
+                        argv(exec, executable),
+                        Some("daemon run" | "daemon run --no-tray")
+                    )));
+        if !other_launcher && !previous {
+            continue;
+        }
+        let inactive = properties
+            .get("ActiveState")
+            .is_some_and(|state| matches!(state.as_str(), "inactive" | "failed"));
+        let disabled = properties.get("UnitFileState").is_some_and(|state| {
+            matches!(state.as_str(), "disabled" | "masked" | "masked-runtime")
+        });
+        let unit = properties
+            .get("Id")
+            .context("Conflicting daemon service has no name")?;
+        ensure!(
+            inactive && disabled,
+            "Service {unit} can launch the same daemon identity. Stop and disable it before starting psess."
+        );
+    }
+    Ok(())
+}
+
 fn valid_unit(name: &str) -> bool {
     !name.starts_with(['.', '-'])
         && name.ends_with(".service")
@@ -346,9 +418,9 @@ fn due_for_home(exec: &str, executable: &Path, home: &Path, command: &str) -> bo
 fn effective_default_home(environment: &str) -> Option<PathBuf> {
     environment
         .lines()
-        .find_map(|line| line.strip_prefix("PASEO_HOME="))
+        .find_map(|line| line.strip_prefix("PSESS_HOME="))
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|path| path.join(".paseo")))
+        .or_else(|| dirs::home_dir().map(|path| path.join(".psess")))
 }
 
 fn matches_home(
@@ -397,9 +469,9 @@ fn matches_home(
         .unwrap_or_default();
     let configured = environment
         .split_whitespace()
-        .find_map(|pair| pair.strip_prefix("PASEO_HOME="));
+        .find_map(|pair| pair.strip_prefix("PSESS_HOME="));
     // Quoted or escaped values cannot be taken from the display grammar safely.
-    if configured.is_none() && environment.contains("PASEO_HOME=") {
+    if configured.is_none() && environment.contains("PSESS_HOME=") {
         return false;
     }
     configured
@@ -444,4 +516,47 @@ fn write_once(path: &Path, text: &str) -> Result<bool> {
         Err(error) => return Err(error.error.into()),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_services_are_not_adopted_or_started_alongside_the_new_daemon() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let home = base.path().canonicalize()?;
+        let control = home.join("new/bin/psess");
+        let mut properties = parse_properties(
+            "Id=custom.service\nUnitFileState=enabled\nActiveState=inactive\nLoadState=loaded",
+        );
+        for image in ["/old/bin/paseo", "/another/bin/psess"] {
+            properties.insert(
+                "ExecStart".into(),
+                format!(
+                    "{{ path={image} ; argv[]={image} __launcher --home {} ; }}",
+                    home.display()
+                ),
+            );
+            assert!(check_registration(&properties, &home, Some(&control)).is_err());
+            assert!(!matches_home(&properties, &home, &control, None));
+            let unrelated = tempfile::tempdir()?;
+            check_registration(
+                &properties,
+                &unrelated.path().canonicalize()?,
+                Some(&control),
+            )?;
+        }
+        properties.insert(
+            "ExecStart".into(),
+            "{ path=/bin/paseo ; argv[]=/bin/paseo daemon run ; }".into(),
+        );
+        check_registration(&properties, &home, Some(&control))?;
+        assert!(check_registration(&properties, &home, None).is_err());
+        properties.insert("UnitFileState".into(), "disabled".into());
+        check_registration(&properties, &home, None)?;
+        properties.insert("ActiveState".into(), "activating".into());
+        assert!(check_registration(&properties, &home, None).is_err());
+        Ok(())
+    }
 }

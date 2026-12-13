@@ -60,19 +60,19 @@ pub fn resolve_activity(provider: &str, event: &str, input: Option<&str>) -> Opt
 /// fail an agent tool or prompt. This does not retry ambiguously delivered POSTs.
 pub async fn post_activity(state: &str, env: &BTreeMap<String, String>) -> Result<()> {
     let Some(id) = env
-        .get("PASEO_TERMINAL_ID")
+        .get("PSESS_TERMINAL_ID")
         .filter(|value| !value.is_empty())
     else {
         return Ok(());
     };
     let Some(token) = env
-        .get("PASEO_ACTIVITY_TOKEN")
+        .get("PSESS_ACTIVITY_TOKEN")
         .filter(|value| !value.is_empty())
     else {
         return Ok(());
     };
     let Some(url) = env
-        .get("PASEO_TERMINAL_ACTIVITY_URL")
+        .get("PSESS_TERMINAL_ACTIVITY_URL")
         .filter(|value| !value.is_empty())
     else {
         return Ok(());
@@ -130,7 +130,7 @@ fn config_path(provider: &str, home: &Path, env: &BTreeMap<String, String>) -> R
                         .unwrap_or_else(|| home.join(".config"))
                         .join("opencode")
                 });
-            (dir, "plugins/paseo-terminal-activity.js")
+            (dir, "plugins/psess-terminal-activity.js")
         }
         _ => bail!("Unknown terminal hook provider"),
     };
@@ -226,12 +226,12 @@ fn merge_hooks(value: &mut Value, provider: &str, enabled: bool) {
         }
         if enabled {
             let command = format!(
-                "if [ -n \"$PASEO_TERMINAL_ID\" ]; then \"${{PASEO_HOOK_CLI:-paseo}}\" hooks {provider} {event}; fi"
+                "if [ -n \"$PSESS_TERMINAL_ID\" ]; then \"${{PSESS_HOOK_CLI:-psess}}\" hooks {provider} {event}; fi"
             );
             let mut hook = json!({"type":"command","command":command,"timeout":10});
             if provider == "codex" {
                 hook["commandWindows"] = json!(format!(
-                    "if defined PASEO_TERMINAL_ID (if defined PASEO_HOOK_CLI (\"%PASEO_HOOK_CLI%\" hooks {provider} {event}) else (paseo hooks {provider} {event})) else (exit /b 0)"
+                    "if defined PSESS_TERMINAL_ID (if defined PSESS_HOOK_CLI (\"%PSESS_HOOK_CLI%\" hooks {provider} {event}) else (psess hooks {provider} {event})) else (exit /b 0)"
                 ));
             }
             entries.push(json!({"matcher":"","hooks":[hook]}));
@@ -292,7 +292,7 @@ mod tests {
     }
     #[test]
     fn installing_and_removing_preserves_foreign_hooks_and_metadata() {
-        let mut value = json!({"model":"kept","hooks":{"Stop":[{"matcher":"custom","unknown":42,"hooks":[{"type":"command","command":"keep"},{"command_windows":"paseo hooks codex Stop"}]}],"Foreign":[{"hooks":[{"command":"other"}]}]}});
+        let mut value = json!({"model":"kept","hooks":{"Stop":[{"matcher":"custom","unknown":42,"hooks":[{"type":"command","command":"keep"},{"command_windows":"psess hooks codex Stop"}]}],"Foreign":[{"hooks":[{"command":"other"}]}]}});
         merge_hooks(&mut value, "codex", true);
         assert_eq!(value["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(value["hooks"]["Stop"][0]["unknown"], 42);
@@ -317,7 +317,7 @@ mod tests {
         assert!(
             !home
                 .path()
-                .join(".config/opencode/plugins/paseo-terminal-activity.js")
+                .join(".config/opencode/plugins/psess-terminal-activity.js")
                 .exists()
         );
     }

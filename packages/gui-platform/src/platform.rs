@@ -7,7 +7,7 @@ use crate::{
     notification_policy::NotificationRequest,
 };
 use makepad_widgets::{Cx, Event, SignalToUI};
-use paseo_gui_core::{CoreEvent, CoreHandle};
+use psess_gui_core::{CoreEvent, CoreHandle};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -192,7 +192,7 @@ impl Platform {
         #[cfg(not(target_arch = "wasm32"))]
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("paseo-platform")
+            .thread_name("psess-platform")
             .enable_all()
             .build()?;
         let audio = AudioEngine::default();
@@ -289,7 +289,7 @@ fn validate_external_url(url: &str) -> Result<String, PlatformError> {
     let parsed = url::Url::parse(url.trim())
         .map_err(|_| PlatformError::invalid(format!("Not a valid URL: {url}")))?;
     match parsed.scheme() {
-        "http" | "https" | "mailto" | "paseo" => Ok(parsed.to_string()),
+        "http" | "https" | "mailto" | "psess" => Ok(parsed.to_string()),
         scheme => Err(PlatformError::invalid(format!(
             "Refusing to open a {scheme}: link."
         ))),

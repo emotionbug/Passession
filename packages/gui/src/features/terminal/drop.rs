@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::{Value, json};
 
 use crate::features::composer::attachments::{FILE_UPLOAD_MAX_BYTES, mime_type_for_path};

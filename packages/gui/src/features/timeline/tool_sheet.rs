@@ -679,7 +679,7 @@ pub fn draw_tool_call_sheets(cx: &mut Cx2d, window_id: &str, window: Rect) {
             compact: crate::common::is_compact_width(window.size.x),
             mobile: MOBILE,
             list_inset: if window.size.x < 720.0 { 12.0 } else { 16.0 },
-            syntax: paseo_highlight::SyntaxThemeId::One,
+            syntax: psess_highlight::SyntaxThemeId::One,
         };
         layer.window = window;
         list.begin_always(cx);

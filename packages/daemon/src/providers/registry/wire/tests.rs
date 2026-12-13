@@ -21,7 +21,7 @@ fn compatibility(references: bool) -> Compatibility {
 }
 fn fixture() -> Snapshot {
     Snapshot {
-        cwd: "paseo:global".into(),
+        cwd: "psess:global".into(),
         records: vec![
             Arc::new(SnapshotRecord {
                 content_hash: "fixture".into(),

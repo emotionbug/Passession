@@ -1008,7 +1008,7 @@ mod tests {
         ] {
             assert!(validate_relative_image(path).is_err(), "{path}");
         }
-        assert!(validate_relative_image("Paseo.app/Contents/MacOS/Paseo").is_ok());
+        assert!(validate_relative_image("PSESS.app/Contents/MacOS/PSESS").is_ok());
         for url in [
             "http://github.com/emotionbug/Passession/releases/download/v0.13.25/a.tar.gz",
             "https://github.com@evil.test/emotionbug/Passession/releases/download/v0.13.25/a.tar.gz",

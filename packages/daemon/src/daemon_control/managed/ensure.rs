@@ -47,6 +47,17 @@ pub(crate) struct EnsureResult {
     pub migration: Option<&'static str>,
 }
 
+pub(crate) async fn check_launch(home: &Path) -> Result<()> {
+    let previous = super::check_profile(home).await?;
+    #[cfg(target_os = "linux")]
+    if let Some(previous) = previous {
+        systemd::Manager::default().check_previous(&previous).await?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = previous;
+    Ok(())
+}
+
 pub(crate) async fn ensure_daemon(
     home: &Path,
     runtime: Option<&Path>,
@@ -70,6 +81,7 @@ pub(crate) async fn ensure_daemon(
         let owner = existing_owner(&home, &instance).await;
         return report("running", owner, instance, None);
     }
+    check_launch(&home).await?;
     let _ensure = acquire_lease(&home.join(".native-ensure.lock"), cancel).await?;
 
     // A daemon we did not install is never adopted, configured, or stopped.
@@ -92,6 +104,16 @@ pub(crate) async fn ensure_daemon(
     let mut registration_lease = None;
     let (selection, created) = match installation.load()? {
         Some(selection) => {
+            ensure!(
+                installation.control_intact(&selection)?,
+                "Managed control entry is missing or changed"
+            );
+            if legacy.is_none() {
+                ensure!(
+                    super::stored_server_id(&home)?.as_deref() == Some(selection.server_id.as_str()),
+                    "Managed installation belongs to another server identity"
+                );
+            }
             installation.bind_home()?;
             (selection, false)
         }
@@ -144,12 +166,6 @@ pub(crate) async fn ensure_daemon(
             (selection, true)
         }
     };
-    if !created {
-        ensure!(
-            installation.control_intact(&selection)?,
-            "Managed control entry is missing or changed"
-        );
-    }
     if legacy.is_none()
         && let Some(instance) = read_daemon_instance(&home).await?
     {
@@ -272,7 +288,7 @@ async fn ready(
         }
         if let Some(instance) = instance
             && let Some(listen) = instance.listen.as_deref().filter(|v| !v.is_empty())
-            && paseo_client::read_local_credential_for_target(home, listen)
+            && psess_client::read_local_credential_for_target(home, listen)
                 .await?
                 .is_some()
         {

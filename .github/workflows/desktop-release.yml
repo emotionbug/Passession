@@ -135,10 +135,10 @@ jobs:
     timeout-minutes: 60
     runs-on: ubuntu-24.04
     env:
-      PASEO_NATIVE_RELEASE: "1"
-      PASEO_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
-      PASEO_UPDATE_REPOSITORY: emotionbug/Passession
-      PASEO_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      PSESS_NATIVE_RELEASE: "1"
+      PSESS_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
+      PSESS_UPDATE_REPOSITORY: emotionbug/Passession
+      PSESS_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - name: Keep checkout bytes identical to the planned fingerprints
         shell: bash
@@ -195,7 +195,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: |
-            .dev/build/.paseo-managed
+            .dev/build/.psess-managed
             .dev/build/web
             .dev/build/web-build.json
 
@@ -213,10 +213,10 @@ jobs:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
       SOURCE_DATE_EPOCH: ${{ needs.source.outputs.epoch }}
       RELEASE_VERSION: ${{ needs.source.outputs.version }}
-      PASEO_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
-      PASEO_NATIVE_RELEASE: "1"
-      PASEO_UPDATE_REPOSITORY: emotionbug/Passession
-      PASEO_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      PSESS_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
+      PSESS_NATIVE_RELEASE: "1"
+      PSESS_UPDATE_REPOSITORY: emotionbug/Passession
+      PSESS_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       TARGET_ID: ${{ matrix.id }}
     steps:
       - name: Keep checkout bytes identical to the planned fingerprints
@@ -258,8 +258,8 @@ jobs:
           }
           git fetch --no-tags --depth=1 origin "$NOTICE_SUPPLEMENT_SHA"
           notice_path=packaging/cargo-notice-supplements.json
-          git show "$NOTICE_SUPPLEMENT_SHA:$notice_path" > "$RUNNER_TEMP/paseo-cargo-notices.json"
-          cp "$RUNNER_TEMP/paseo-cargo-notices.json" "$notice_path"
+          git show "$NOTICE_SUPPLEMENT_SHA:$notice_path" > "$RUNNER_TEMP/psess-cargo-notices.json"
+          cp "$RUNNER_TEMP/psess-cargo-notices.json" "$notice_path"
           printf 'Application source: `%s`\n\nPackaging notices: `%s`\n' \
             "$SOURCE_SHA" "$NOTICE_SUPPLEMENT_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -371,13 +371,13 @@ jobs:
       - uses: actions/cache@v6
         if: matrix.finalizer
         with:
-          path: ~/.cache/paseo-cross/${{ matrix.id }}
+          path: ~/.cache/psess-cross/${{ matrix.id }}
           key: cross-${{ matrix.id }}-${{ hashFiles('xtask/src/cross.rs', 'xtask/src/cross_tools.rs', 'xtask/src/cross_tools/**') }}
       - name: Provision pinned cross toolchain
         if: matrix.finalizer
         shell: bash
         run: |
-          root="$HOME/.cache/paseo-cross/$TARGET_ID"
+          root="$HOME/.cache/psess-cross/$TARGET_ID"
           cargo xtask cross-tools "$TARGET_ID" --root "$root" --github-env "$GITHUB_ENV"
           # Let cross builds inherit the same GHOSTTY_CACHE_DIR that the
           # workflow restores and saves, not a path in the toolchain cache.
@@ -408,8 +408,8 @@ jobs:
         if: steps.packaging-cache.outputs.key != ''
         with:
           path: |
-            ~/.cache/paseo-packaging/*
-            !~/.cache/paseo-packaging/gradle-*-bin.zip
+            ~/.cache/psess-packaging/*
+            !~/.cache/psess-packaging/gradle-*-bin.zip
             ~/.gradle/caches
           key: native-packaging-${{ runner.os }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.packaging-cache.outputs.key }}
           restore-keys: |
@@ -467,8 +467,8 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [[ -n "$KEYSTORE" ]]; then
-            printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/paseo-release.keystore"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/paseo-release.keystore" >> "$GITHUB_ENV"
+            printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/psess-release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/psess-release.keystore" >> "$GITHUB_ENV"
           fi
       - name: Stage optional Firebase configuration for Android push
         if: matrix.platform == 'android'
@@ -488,7 +488,7 @@ jobs:
         run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage compile --handoff "artifacts/handoff-$TARGET_ID"
         env:
           GH_TOKEN: ${{ github.token }}
-          PASEO_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
+          PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
       - name: Cross-compile Windows COM and desktop-helper smoke tests
         if: matrix.finalizer && matrix.platform == 'windows' && contains(matrix.components, 'app')
         shell: bash
@@ -496,8 +496,8 @@ jobs:
           RUST_TARGET: ${{ matrix.triple }}
         run: |
           set -euo pipefail
-          cargo xtask cross-run "$TARGET_ID" -- cargo test --locked --release --no-run -p paseo-gui-platform --lib --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$RUNNER_TEMP/windows-smoke.json"
-          mapfile -t executables < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "paseo_gui_platform" and .executable != null) | .executable' "$RUNNER_TEMP/windows-smoke.json")
+          cargo xtask cross-run "$TARGET_ID" -- cargo test --locked --release --no-run -p psess-gui-platform --lib --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$RUNNER_TEMP/windows-smoke.json"
+          mapfile -t executables < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "psess_gui_platform" and .executable != null) | .executable' "$RUNNER_TEMP/windows-smoke.json")
           [[ "${#executables[@]}" == 1 ]] || { echo "Expected one Windows smoke test executable" >&2; exit 1; }
           mkdir -p "artifacts/smoke-$TARGET_ID"
           cp "${executables[0]}" "artifacts/smoke-$TARGET_ID/windows-smoke.exe"
@@ -515,8 +515,8 @@ jobs:
         if: ${{ !matrix.finalizer && matrix.platform == 'windows' && contains(matrix.components, 'app') }}
         shell: bash
         run: |
-          cargo test --locked --release -p paseo-gui-platform --lib share_item_resolves_across_apartments
-          cargo test --locked --release -p paseo-gui-platform --lib desktop_daemon_cli_starts_without_console_and_captures_output
+          cargo test --locked --release -p psess-gui-platform --lib share_item_resolves_across_apartments
+          cargo test --locked --release -p psess-gui-platform --lib desktop_daemon_cli_starts_without_console_and_captures_output
       - name: Build only planned components and changed OS packages
         if: ${{ !matrix.finalizer }}
         run: cargo xtask components build --plan artifacts/component-plan.json --target "${{ env.TARGET_ID }}"
@@ -525,7 +525,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          PASEO_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
+          PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
           CSC_LINK: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_ID: ${{ matrix.platform == 'macos' && secrets.APPLE_ID || '' }}
@@ -579,7 +579,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: |
-            artifacts/native/Paseo-Component-*
+            artifacts/native/PSESS-Component-*
             artifacts/native/Passession-*
             artifacts/native/components-*.json
             artifacts/native/packages-*.json
@@ -599,10 +599,10 @@ jobs:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
       SOURCE_DATE_EPOCH: ${{ needs.source.outputs.epoch }}
       RELEASE_VERSION: ${{ needs.source.outputs.version }}
-      PASEO_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
-      PASEO_NATIVE_RELEASE: "1"
-      PASEO_UPDATE_REPOSITORY: emotionbug/Passession
-      PASEO_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      PSESS_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
+      PSESS_NATIVE_RELEASE: "1"
+      PSESS_UPDATE_REPOSITORY: emotionbug/Passession
+      PSESS_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       TARGET_ID: ${{ matrix.id }}
     steps:
       - name: Keep checkout bytes identical to the planned fingerprints
@@ -655,7 +655,7 @@ jobs:
         run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
         env:
           GH_TOKEN: ${{ github.token }}
-          PASEO_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
+          PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
           CSC_LINK: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_ID: ${{ matrix.platform == 'macos' && secrets.APPLE_ID || '' }}
@@ -674,7 +674,7 @@ jobs:
           work=$(cd "$work" && pwd -P)
           inventory="artifacts/native/components-$TARGET_ID.json"
           archive="$work/cohort.tar.gz"
-          ln "artifacts/native/Paseo-Component-app-$RELEASE_VERSION-$TARGET_ID.tar.gz" "$archive"
+          ln "artifacts/native/PSESS-Component-app-$RELEASE_VERSION-$TARGET_ID.tar.gz" "$archive"
           mkdir "$work/image"
           tar -xzf "$archive" -C "$work/image"
           codesign --verify --deep --strict "$work/image/Passession.app"
@@ -693,7 +693,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           path: |
-            artifacts/native/Paseo-Component-*
+            artifacts/native/PSESS-Component-*
             artifacts/native/Passession-*
             artifacts/native/components-*.json
             artifacts/native/packages-*.json
@@ -713,7 +713,7 @@ jobs:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
       RELEASE_VERSION: ${{ needs.source.outputs.version }}
       RELEASE_TAG: ${{ needs.source.outputs.release_tag }}
-      PASEO_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
+      PSESS_RELEASE_CHANNEL: ${{ needs.source.outputs.channel }}
       EXPECTED_TARGETS: ${{ needs.source.outputs.expected }}
       RECOVERY_TARGETS: ${{ needs.source.outputs.recovery }}
     steps:

@@ -13,7 +13,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const MARKER: &str = "paseo-build-cache-v1\n";
+const MARKER: &str = "psess-build-cache-v1\n";
 const MIN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const GENERATION_SECONDS: u64 = 30 * 24 * 60 * 60;
 const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -21,7 +21,7 @@ static TARGET: LazyLock<Result<PathBuf, String>> =
     LazyLock::new(|| resolve_target().map_err(|error| format!("{error:#}")));
 
 fn managed_root() -> Result<PathBuf> {
-    Ok(cache()?.join("paseo-build/v1"))
+    Ok(cache()?.join("psess-build/v1"))
 }
 
 fn repository_key() -> Result<String> {
@@ -99,7 +99,7 @@ fn mark(path: &Path) -> Result<()> {
         "Refusing symlink build directory {}",
         path.display()
     );
-    let marker = path.join(".paseo-managed");
+    let marker = path.join(".psess-managed");
     ensure!(
         !fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.file_type().is_symlink()),
         "Refusing symlink cache marker"
@@ -110,8 +110,13 @@ fn mark(path: &Path) -> Result<()> {
             "Unknown build directory marker"
         );
     } else {
+        // A checkout can already have staging outputs from before the CLI rename.
+        // Require its exact ownership record, not just a familiar directory name.
+        let previous = path.join(".paseo-managed");
         ensure!(
-            fs::read_dir(path)?.next().is_none(),
+            fs::read_dir(path)?.next().is_none()
+                || (fs::symlink_metadata(&previous).is_ok_and(|m| m.is_file())
+                    && fs::read_to_string(previous)? == "paseo-build-cache-v1\n"),
             "Refusing to adopt existing unmarked build directory {}",
             path.display()
         );
@@ -221,9 +226,9 @@ pub fn configure(command: &mut Command) -> Result<()> {
             command.env_remove(name);
         }
     }
-    if env::var("PASEO_SCCACHE").as_deref() == Ok("1") && env::var_os("RUSTC_WRAPPER").is_none() {
+    if env::var("PSESS_SCCACHE").as_deref() == Ok("1") && env::var_os("RUSTC_WRAPPER").is_none() {
         let wrapper =
-            which::which("sccache").context("PASEO_SCCACHE=1 requires sccache on PATH")?;
+            which::which("sccache").context("PSESS_SCCACHE=1 requires sccache on PATH")?;
         command.env("RUSTC_WRAPPER", wrapper);
         // sccache cannot cache incremental Rust compilations. An explicit caller
         // choice still wins, including CARGO_INCREMENTAL=1.
@@ -231,12 +236,12 @@ pub fn configure(command: &mut Command) -> Result<()> {
             command.env("CARGO_INCREMENTAL", "0");
         }
     }
-    if env::var("PASEO_FAST_LINKER").as_deref() == Ok("1")
+    if env::var("PSESS_FAST_LINKER").as_deref() == Ok("1")
         && !crate::common::BuildTarget::current()?.is_cross()?
     {
         ensure!(
             cfg!(target_os = "linux") && cfg!(target_env = "gnu"),
-            "PASEO_FAST_LINKER supports native Linux GNU targets only"
+            "PSESS_FAST_LINKER supports native Linux GNU targets only"
         );
         let target = format!(
             "{}_UNKNOWN_LINUX_GNU",
@@ -250,12 +255,12 @@ pub fn configure(command: &mut Command) -> Result<()> {
             && env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
         {
             let clang =
-                which::which("clang").context("PASEO_FAST_LINKER=1 requires clang on PATH")?;
+                which::which("clang").context("PSESS_FAST_LINKER=1 requires clang on PATH")?;
             let flavor = if which::which("mold").is_ok() {
                 "mold"
             } else {
                 which::which("ld.lld")
-                    .context("PASEO_FAST_LINKER=1 requires mold or ld.lld on PATH")?;
+                    .context("PSESS_FAST_LINKER=1 requires mold or ld.lld on PATH")?;
                 "lld"
             };
             command
@@ -268,7 +273,7 @@ pub fn configure(command: &mut Command) -> Result<()> {
 
 fn eligible(path: &Path, now: SystemTime) -> Result<bool> {
     if fs::symlink_metadata(path)?.file_type().is_symlink()
-        || fs::read_to_string(path.join(".paseo-managed"))
+        || fs::read_to_string(path.join(".psess-managed"))
             .ok()
             .as_deref()
             != Some(MARKER)
@@ -344,7 +349,7 @@ pub fn housekeeping(args: &[String]) -> Result<()> {
             {
                 continue;
             }
-            if fs::read_to_string(entry.path().join(".paseo-managed"))
+            if fs::read_to_string(entry.path().join(".psess-managed"))
                 .ok()
                 .as_deref()
                 != Some(MARKER)
@@ -435,7 +440,24 @@ mod tests {
         fs::write(&file, b"operator data").unwrap();
         assert!(mark(directory.path()).is_err());
         assert_eq!(fs::read(file).unwrap(), b"operator data");
-        assert!(!directory.path().join(".paseo-managed").exists());
+        assert!(!directory.path().join(".psess-managed").exists());
+    }
+
+    #[test]
+    fn upgrades_only_a_recognized_legacy_build_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let previous = root.join(".paseo-managed");
+        fs::write(&previous, b"unknown\n").unwrap();
+        assert!(mark(root).is_err());
+        fs::write(&previous, b"paseo-build-cache-v1\n").unwrap();
+        fs::write(root.join("bundle"), b"built").unwrap();
+        mark(root).unwrap();
+        assert_eq!(fs::read(root.join("bundle")).unwrap(), b"built");
+        assert_eq!(
+            fs::read_to_string(root.join(".psess-managed")).unwrap(),
+            MARKER
+        );
     }
 
     #[test]
@@ -452,7 +474,7 @@ mod tests {
         assert!(!eligible(directory.path(), last + MIN_AGE - Duration::from_secs(1)).unwrap());
         assert!(eligible(directory.path(), last + MIN_AGE).unwrap());
         assert!(!eligible(directory.path(), last - Duration::from_secs(1)).unwrap());
-        fs::remove_file(directory.path().join(".paseo-managed")).unwrap();
+        fs::remove_file(directory.path().join(".psess-managed")).unwrap();
         assert!(!eligible(directory.path(), last + MIN_AGE).unwrap());
     }
 

@@ -10,7 +10,7 @@ use super::api::{
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use paseo_client::process::{self, CommandSpec};
+use psess_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
 use session::Session;
 use std::{
@@ -515,7 +515,7 @@ mod tests {
         MuseProvider::new(ProviderSpec {
             id: "muse".into(),
             family: "muse".into(),
-            command: vec!["paseo-test-missing-muse".into()],
+            command: vec!["psess-test-missing-muse".into()],
             env: BTreeMap::new(),
             options: Value::Null,
             defaults: json!({}),
@@ -586,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn unreadable_child_is_an_error_not_an_empty_replay() {
         let (result, events) = read(request(parent(), json!({"sessionId":"child-a"}))).await;
-        assert!(result.is_err_and(|error| error.to_string().contains("paseo-test-missing-muse")));
+        assert!(result.is_err_and(|error| error.to_string().contains("psess-test-missing-muse")));
         assert!(events.is_empty());
     }
 }

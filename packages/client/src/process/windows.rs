@@ -43,7 +43,7 @@ pub(super) fn command(spec: &CommandSpec) -> io::Result<Command> {
     // cmd expands %VAR% even inside a quoted executable path. Indirection makes
     // path expansion single-pass, preserving literal '%' without interpreting
     // its contents again. Windows file paths cannot contain double quotes.
-    let script_key = format!("PASEO_SCRIPT_{}", uuid::Uuid::new_v4().simple());
+    let script_key = format!("PSESS_SCRIPT_{}", uuid::Uuid::new_v4().simple());
     let mut line = format!("\"\"%{script_key}%\"");
     for argument in &spec.args {
         line.push(' ');

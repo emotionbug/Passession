@@ -8,7 +8,7 @@ use super::{
 };
 use crate::providers::pi_omp::{config_root, lexical_path, session_profile_flag};
 use anyhow::{Result, anyhow, bail};
-use paseo_client::process::{self, CommandOutput, CommandSpec};
+use psess_client::process::{self, CommandOutput, CommandSpec};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -523,13 +523,13 @@ impl Launch {
         // Match pi_omp::launch::external_env; none of the runtime control flags
         // should propagate to a standalone OMP command.
         for key in [
-            "PASEO_NODE_ENV",
-            "PASEO_DESKTOP_MANAGED",
-            "PASEO_SUPERVISED",
+            "PSESS_NODE_ENV",
+            "PSESS_DESKTOP_MANAGED",
+            "PSESS_SUPERVISED",
             "ELECTRON_RUN_AS_NODE",
             "ELECTRON_NO_ATTACH_CONSOLE",
             "ESBUILD_BINARY_PATH",
-            "PASEO_AGENT_ID",
+            "PSESS_AGENT_ID",
         ] {
             env.remove(key);
         }

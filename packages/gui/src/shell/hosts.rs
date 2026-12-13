@@ -1,7 +1,7 @@
 //! The one adapter between core `State.hosts[]` (core-api.md) and the shell: Flutter
 //! `HostState` accessors, `hostDisplayLabel`, agent/workspace/project lookups.
 
-use paseo_gui_core::{CoreState, DirectorySnapshot};
+use psess_gui_core::{CoreState, DirectorySnapshot};
 use serde_json::Value;
 use std::sync::Arc;
 

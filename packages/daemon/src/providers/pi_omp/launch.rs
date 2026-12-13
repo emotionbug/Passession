@@ -10,8 +10,8 @@ use crate::providers::{
     registry::catalog::memo::{self, Loaded, Memo},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use paseo_client::process::{self, CommandSpec};
-use paseo_protocol::agent_team::Role;
+use psess_client::process::{self, CommandSpec};
+use psess_protocol::agent_team::Role;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -24,7 +24,7 @@ use std::{
 /// instance. The MCP integration depends on which extension provides `mcp`.
 pub type CommandProbes = Memo<Arc<[Value]>>;
 
-pub(super) const CATALOG_COMMAND_ENV: &str = "PASEO_OMP_CATALOG_COMMAND";
+pub(super) const CATALOG_COMMAND_ENV: &str = "PSESS_OMP_CATALOG_COMMAND";
 
 pub struct Assets {
     pub directory: tempfile::TempDir,
@@ -45,9 +45,9 @@ fn provider_env(
         env.extend(context_env.clone());
     }
     for key in [
-        "PASEO_NODE_ENV",
-        "PASEO_DESKTOP_MANAGED",
-        "PASEO_SUPERVISED",
+        "PSESS_NODE_ENV",
+        "PSESS_DESKTOP_MANAGED",
+        "PSESS_SUPERVISED",
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",
@@ -366,17 +366,17 @@ pub(super) fn command(
         } else {
             let approvals = policy.as_ref().is_some_and(Policy::project_approvals);
             let path = assets.directory.path().join(if approvals {
-                "paseo-project.mjs"
+                "psess-project.mjs"
             } else {
-                "paseo-integration.mjs"
+                "psess-integration.mjs"
             });
             if let Some(command) = &assets.account_command
                 && !path.try_exists()?
             {
                 let code = include_str!("omp-integration.mjs")
-                    .replace("__PASEO_ACCOUNT_COMMAND__", command)
+                    .replace("__PSESS_ACCOUNT_COMMAND__", command)
                     .replace(
-                        "/*__PASEO_PROJECT__*/ false",
+                        "/*__PSESS_PROJECT__*/ false",
                         if approvals { "true" } else { "false" },
                     );
                 private_write(&path, code.as_bytes())?;
@@ -403,9 +403,9 @@ pub(super) fn command(
 
 pub fn omp_assets() -> Result<Assets> {
     let directory = tempfile::Builder::new()
-        .prefix("paseo-omp-extension-")
+        .prefix("psess-omp-extension-")
         .tempdir()?;
-    let account_command = format!("paseo-account-{}", uuid::Uuid::new_v4().simple());
+    let account_command = format!("psess-account-{}", uuid::Uuid::new_v4().simple());
     Ok(Assets {
         directory,
         mcp: false,
@@ -665,7 +665,7 @@ pub async fn pi_assets(
     probes: &CommandProbes,
 ) -> Result<Assets> {
     let directory = tempfile::Builder::new()
-        .prefix("paseo-pi-extension-")
+        .prefix("psess-pi-extension-")
         .tempdir()?;
     let mut builtin = json!({});
     let servers = context.mcp_servers.as_object();
@@ -748,7 +748,7 @@ pub async fn pi_assets(
         &serde_json::to_vec(&json!({"systemPrompt":system_prompt(config),"mcpServers":builtin}))?,
     )?;
     private_write(
-        &directory.path().join("paseo-integration.mjs"),
+        &directory.path().join("psess-integration.mjs"),
         include_bytes!("pi-integration.mjs"),
     )?;
     Ok(Assets {
@@ -794,7 +794,7 @@ pub fn private_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{ProviderSpec, Source, command, probe_key, validate_options};
-    use paseo_client::process::CommandSpec;
+    use psess_client::process::CommandSpec;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, path::Path};
 
@@ -1323,7 +1323,7 @@ mod tests {
             args: vec!["--mode".into(), "rpc".into()],
             cwd: Some(cwd.to_path_buf()),
             env: BTreeMap::from([
-                ("PASEO_AGENT_ID".to_owned(), agent.to_owned()),
+                ("PSESS_AGENT_ID".to_owned(), agent.to_owned()),
                 (
                     "PI_CODING_AGENT_DIR".to_owned(),
                     agent_dir.to_string_lossy().into_owned(),

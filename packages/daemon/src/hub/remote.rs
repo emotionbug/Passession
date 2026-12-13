@@ -115,7 +115,7 @@ impl Remote {
             .max_frame_size(Some(100 * 1024 * 1024));
         let opened = tokio::time::timeout(
             Duration::from_secs(15),
-            paseo_client::transport::connect_websocket(request, Some(config)),
+            psess_client::transport::connect_websocket(request, Some(config)),
         )
         .await
         .context("Hub WebSocket handshake timed out")?;

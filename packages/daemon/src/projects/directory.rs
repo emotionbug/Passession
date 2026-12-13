@@ -1239,7 +1239,7 @@ mod tests {
         app.projects.initialize().await?;
         app.agents.initialize().await?;
         tokio::fs::write(
-            dir.path().join("paseo.json"),
+            dir.path().join("psess.json"),
             br#"{"scripts":{"build":{"command":"true","type":"script"}}}"#,
         )
         .await?;

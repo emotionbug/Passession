@@ -1,5 +1,5 @@
 [package]
-name = "paseo-daemon"
+name = "psess-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,11 +7,11 @@ license.workspace = true
 publish = false
 
 [lib]
-name = "paseo_daemon"
+name = "psess_daemon"
 path = "src/lib.rs"
 
 [[bin]]
-name = "paseo"
+name = "psess"
 path = "src/main.rs"
 
 [dependencies]
@@ -42,9 +42,9 @@ memchr = "2"
 mime_guess = "2"
 notify = "9"
 node-semver = "2.2"
-paseo-client = { path = "../client" }
-paseo-protocol = { path = "../protocol" }
-paseo-terminal = { path = "../terminal" }
+psess-client = { path = "../client" }
+psess-protocol = { path = "../protocol" }
+psess-terminal = { path = "../terminal" }
 percent-encoding = "2"
 portable-pty = "0.9"
 pulldown-cmark = "0.13"

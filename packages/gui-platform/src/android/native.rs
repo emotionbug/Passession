@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub(crate) fn prepare_process(_cx: &mut Cx) -> anyhow::Result<()> {
-    paseo_tailnet::register_android_network_monitor(|enabled| {
+    psess_tailnet::register_android_network_monitor(|enabled| {
         call("tailnetNetworkMonitor", json!({ "enabled": enabled }))
             .map(|_| ())
             .map_err(|error| anyhow::anyhow!("{error:?}"))
@@ -23,7 +23,7 @@ pub(crate) fn prepare_process(_cx: &mut Cx) -> anyhow::Result<()> {
 /// ConnectivityManager callbacks carry real java.net.NetworkInterface snapshots;
 /// they never ask Android to create a VPN or alter routing/DNS.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeTailnetNetwork(
+pub extern "system" fn Java_sh_paseo_sessions_PsessBridge_nativeTailnetNetwork(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
     snapshot: jni::objects::JString,
@@ -32,7 +32,7 @@ pub extern "system" fn Java_sh_paseo_sessions_PaseoBridge_nativeTailnetNetwork(
         .get_string(&snapshot)
         .map(String::from)
         .map_err(anyhow::Error::from)
-        .and_then(|snapshot| paseo_tailnet::android_network_update(&snapshot));
+        .and_then(|snapshot| psess_tailnet::android_network_update(&snapshot));
     match result {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => env
@@ -98,7 +98,7 @@ pub(crate) fn start_services(_cx: &mut Cx, _shared: &Arc<Shared>, state: &mut Pl
     let _ = call("startServices", json!({}));
 }
 
-/// Foreground returns arrive from `PaseoBridge.onResume` ("resumed").
+/// Foreground returns arrive from `PsessBridge.onResume` ("resumed").
 pub(crate) fn handle_event(
     _cx: &mut Cx,
     _shared: &Arc<Shared>,
@@ -113,7 +113,7 @@ pub(crate) fn report_error(_shared: &Arc<Shared>, message: &str) {
     });
 }
 
-/// `Some` starts or updates `PaseoTailnetService` (a foreground service whose
+/// `Some` starts or updates `PsessTailnetService` (a foreground service whose
 /// ongoing notification carries Pause/Resume and Stop); `None` stops it. Java
 /// defers a start Android refuses in the background until the next resume.
 pub(crate) fn set_tailnet_presence(shared: &Arc<Shared>, presence: Option<TailnetPresence>) {
@@ -919,7 +919,7 @@ pub(crate) mod fonts {
             assert!(backend.lookup(&alias, Role::Regular, true).is_some());
             assert!(
                 backend
-                    .lookup("No Such Family Paseo 7f3a", Role::Regular, true)
+                    .lookup("No Such Family PSESS 7f3a", Role::Regular, true)
                     .is_none()
             );
         }

@@ -12,7 +12,7 @@ are omitted.
 
 Upstream implements `miette::Diagnostic` for `SemverError` and `SemverErrorKind`,
 which compiles miette, miette-derive and unicode-width 0.1 into the daemon and
-plugin SDK for diagnostic metadata Paseo never renders. The patch removes that
+plugin SDK for diagnostic metadata PSESS never renders. The patch removes that
 implementation, the `#[diagnostic]` attributes and `SemverError::span()`;
 `SemverError` stores the byte offset that `offset()` and `location()` already
 returned. The nom parser, range semantics, `Display` text and `Error` impls are

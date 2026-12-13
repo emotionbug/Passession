@@ -13,7 +13,7 @@ const V2_EVENTS = {
   "permission.replied": "permission.replied",
 };
 
-function paseoEventForV1(event) {
+function psessEventForV1(event) {
   const type = event.type;
   if (type === "permission.asked") return "permission.asked";
   if (type === "permission.replied") return "permission.replied";
@@ -23,11 +23,11 @@ function paseoEventForV1(event) {
 
 let pendingHook = Promise.resolve();
 
-function runPaseoHook(event) {
-  if (!process.env.PASEO_TERMINAL_ID) return;
+function runPsessHook(event) {
+  if (!process.env.PSESS_TERMINAL_ID) return;
   pendingHook = pendingHook.then(async () => {
     try {
-      const child = Bun.spawn(["paseo", "hooks", "opencode", event], {
+      const child = Bun.spawn(["psess", "hooks", "opencode", event], {
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -42,12 +42,12 @@ function runPaseoHook(event) {
 }
 
 export default {
-  id: "paseo-terminal-activity",
+  id: "psess-terminal-activity",
   server() {
     return {
       event: async ({ event }) => {
-        const paseoEvent = paseoEventForV1(event);
-        if (paseoEvent) await runPaseoHook(paseoEvent);
+        const psessEvent = psessEventForV1(event);
+        if (psessEvent) await runPsessHook(psessEvent);
       },
     };
   },
@@ -55,8 +55,8 @@ export default {
     const controller = new AbortController();
     void (async () => {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-        const paseoEvent = V2_EVENTS[event.type];
-        if (paseoEvent) await runPaseoHook(paseoEvent);
+        const psessEvent = V2_EVENTS[event.type];
+        if (psessEvent) await runPsessHook(psessEvent);
       }
     })().catch(() => {});
     return () => controller.abort();

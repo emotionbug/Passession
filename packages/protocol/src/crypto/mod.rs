@@ -9,7 +9,7 @@
 //! and reason and stop delivery. Opening this channel is NOT owner authentication.
 //!
 //! ```no_run
-//! use paseo_protocol::crypto::{Frame, SecureChannel, SecurityMode};
+//! use psess_protocol::crypto::{Frame, SecureChannel, SecurityMode};
 //! # fn example(remote_public: [u8; 32], incoming: Frame) -> Result<(), Box<dyn std::error::Error>> {
 //! let mut channel = SecureChannel::initiator(remote_public, SecurityMode::Protected)?;
 //! let hello_to_send = channel.hello().unwrap(); // Send this same text on retries.

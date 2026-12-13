@@ -169,7 +169,7 @@ impl Drop for SharedImages {
 #[test]
 fn inbound_share_copies_exist_only_while_a_lease_is_held() {
     let temp = tempfile::tempdir().unwrap();
-    let directory = temp.path().join("paseo-inbound-share/batch-test");
+    let directory = temp.path().join("psess-inbound-share/batch-test");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("image-1");
     std::fs::write(&path, b"staged").unwrap();

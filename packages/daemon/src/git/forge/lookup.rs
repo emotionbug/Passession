@@ -28,7 +28,7 @@ impl ForgeEngine {
         let gitdir = self
             .local_git(cwd, env, &cancel, &["rev-parse", "--absolute-git-dir"])
             .await?;
-        let metadata = match tokio::fs::read(Path::new(&gitdir).join("paseo/worktree.json")).await {
+        let metadata = match tokio::fs::read(Path::new(&gitdir).join("psess/worktree.json")).await {
             Ok(bytes) => {
                 crate::projects::runtime::parse_metadata(&serde_json::from_slice::<Value>(&bytes)?)?
             }

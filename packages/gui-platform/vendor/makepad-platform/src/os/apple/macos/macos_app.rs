@@ -162,7 +162,7 @@ pub fn get_macos_class_global() -> &'static MacosClasses {
     }
 }
 
-/// Paseo: the native title bars, menus and system panels follow the app's light/dark theme
+/// PSESS: the native title bars, menus and system panels follow the app's light/dark theme
 /// rather than only the system setting (`Cx::set_window_dark_appearance`).
 pub fn set_dark_appearance(dark: bool) {
     unsafe {

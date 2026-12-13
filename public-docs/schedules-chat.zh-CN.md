@@ -6,7 +6,7 @@ nav: 聊天
 
 # 在聊天中创建 heartbeat {#schedules-from-chat}
 
-请[已启用 Paseo 工具的 Agent](/docs/orchestration#get-started)创建 **heartbeat**。它会定期向当前对话发送提示词，不会启动新的 Agent。
+请[已启用 PSESS 工具的 Agent](/docs/orchestration#get-started)创建 **heartbeat**。它会定期向当前对话发送提示词，不会启动新的 Agent。
 
 > 每 20 分钟检查这次重构做到哪里，然后继续下一步。重构完成后停止 heartbeat，或者让它在两小时后过期。
 

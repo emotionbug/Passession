@@ -76,6 +76,7 @@ pub(crate) struct Api {
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 unsafe extern "C" {
+    // The v1 C symbols are also loaded by installed update probes.
     fn PaseoAbiVersion() -> u32;
     fn PaseoIdentity() -> *mut c_char;
     fn PaseoNew(config: *const c_char, key: *const u8) -> u64;
@@ -107,7 +108,7 @@ impl Api {
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         let api = unsafe {
             #[cfg(target_os = "android")]
-            let path = std::path::PathBuf::from("libpaseo_tailscale.so");
+            let path = std::path::PathBuf::from("libpsess_tailscale.so");
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             let path = {
                 let exe = std::env::current_exe().context("locate app-owned Tailscale library")?;
@@ -115,9 +116,9 @@ impl Api {
                     .parent()
                     .context("application has no parent directory")?;
                 #[cfg(target_os = "windows")]
-                let name = "paseo_tailscale.dll";
+                let name = "psess_tailscale.dll";
                 #[cfg(target_os = "linux")]
-                let name = "libpaseo_tailscale.so";
+                let name = "libpsess_tailscale.so";
                 SELECTED_LIBRARY
                     .get()
                     .cloned()

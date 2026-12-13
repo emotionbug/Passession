@@ -169,7 +169,7 @@ pub(super) fn context(home: &std::path::Path) -> crate::providers::api::LaunchCo
     crate::providers::api::LaunchContext {
         agent_id: "agent".into(),
         home: home.to_owned(),
-        executable: home.join("paseo"),
+        executable: home.join("psess"),
         env: Default::default(),
         mcp_servers: serde_json::json!({}),
         tool_catalog: Value::Null,

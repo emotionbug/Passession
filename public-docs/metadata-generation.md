@@ -1,6 +1,6 @@
 ---
 title: Metadata generation
-description: How Paseo uses providers to generate commit messages and pull request text, and how to configure them.
+description: How PSESS uses providers to generate commit messages and pull request text, and how to configure them.
 nav: Metadata generation
 order: 42
 category: Configuration
@@ -8,18 +8,18 @@ category: Configuration
 
 # Metadata generation
 
-Paseo asks a language model to write short pieces of text for you so you don't have to. This is separate from the agent you're talking to: it's a small, one-shot call made in the background.
+PSESS asks a language model to write short pieces of text for you so you don't have to. This is separate from the agent you're talking to: it's a small, one-shot call made in the background.
 
-Paseo can draft Git metadata for your existing checkout:
+PSESS can draft Git metadata for your existing checkout:
 
 - **Commit messages** — a concise message for the changes you're committing.
 - **Pull request title and body** — drafted from the diff when you open a PR.
 
 ## How a model is chosen
 
-Paseo has two modes. **Automatic** is the default and needs no configuration. **Manual** uses only the models you choose.
+PSESS has two modes. **Automatic** is the default and needs no configuration. **Manual** uses only the models you choose.
 
-In Automatic mode, Paseo builds an ordered list of candidates and tries each one until a generation succeeds, so a slow or unavailable model falls through to the next:
+In Automatic mode, PSESS builds an ordered list of candidates and tries each one until a generation succeeds, so a slow or unavailable model falls through to the next:
 
 1. **Built-in defaults**, matched against the models of the providers you have enabled:
    1. a `haiku` model
@@ -30,17 +30,17 @@ In Automatic mode, Paseo builds an ordered list of candidates and tries each one
 
 Each default is a match on the model id or name, so the first enabled provider that ships a matching model wins. Defaults with no match are skipped. Duplicates are removed, then generation tries the list top to bottom. The default order prefers small, fast, cheap models for these short tasks before falling back to whatever you have selected.
 
-In Manual mode, Paseo tries only your configured models, in your order. It never adds the built-in defaults or the selected model, so your prompts and diffs only go to providers you chose. If every configured model fails, commits and pull requests get placeholder text. Pick a model that works for these tasks and review the generated text before submitting.
+In Manual mode, PSESS tries only your configured models, in your order. It never adds the built-in defaults or the selected model, so your prompts and diffs only go to providers you chose. If every configured model fails, commits and pull requests get placeholder text. Pick a model that works for these tasks and review the generated text before submitting.
 
-Every failure is written to `$PASEO_HOME/daemon.log` (`~/.paseo/daemon.log` by default) with the provider, the model and the error. Look there when a manual model doesn't produce commit messages or pull request text.
+Every failure is written to `$PSESS_HOME/daemon.log` (`~/.psess/daemon.log` by default) with the provider, the model and the error. Look there when a manual model doesn't produce commit messages or pull request text.
 
 ## Choose a model
 
-Open **Settings → Host → Metadata** and select **Automatic** or **Manual**. In Manual mode, pick the model Paseo uses. Choosing a model replaces the first entry in `agents.metadataGeneration.providers` and preserves the rest of the list. Switching back to Automatic clears the list.
+Open **Settings → Host → Metadata** and select **Automatic** or **Manual**. In Manual mode, pick the model PSESS uses. Choosing a model replaces the first entry in `agents.metadataGeneration.providers` and preserves the rest of the list. Switching back to Automatic clears the list.
 
 ## Configure a custom fallback order
 
-To use more than one model in Manual mode, list them in `agents.metadataGeneration.providers` in `~/.paseo/config.json`. Paseo tries your entries in order and nothing else. An empty list means Automatic.
+To use more than one model in Manual mode, list them in `agents.metadataGeneration.providers` in `~/.psess/config.json`. PSESS tries your entries in order and nothing else. An empty list means Automatic.
 
 ```json
 {
@@ -65,7 +65,7 @@ The Settings screen replaces only the first entry and preserves the rest of a cu
 
 ## Per-project instructions
 
-You can steer Git metadata wording per repository with an on-disk `paseo.json` at the checkout root reported by `git rev-parse --show-toplevel`. Paseo does not read this configuration from a committed base-branch version. An externally created linked Git worktree uses its own checkout's file.
+You can steer Git metadata wording per repository with an on-disk `psess.json` at the checkout root reported by `git rev-parse --show-toplevel`. PSESS does not read this configuration from a committed base-branch version. An externally created linked Git worktree uses its own checkout's file.
 
 ```json
 {
@@ -76,4 +76,4 @@ You can steer Git metadata wording per repository with an on-disk `paseo.json` a
 }
 ```
 
-Each key is optional; only the ones you set are affected. Your instructions **replace** the default style for that metadata type — they are not appended to it — so your wording never competes with Paseo's defaults. The functional requirements (what to produce and the output format) always apply and cannot be overridden.
+Each key is optional; only the ones you set are affected. Your instructions **replace** the default style for that metadata type — they are not appended to it — so your wording never competes with PSESS's defaults. The functional requirements (what to produce and the output format) always apply and cannot be overridden.

@@ -224,13 +224,13 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.paseoTools",
-        "Enable Paseo tools for this provider",
-        "이 프로바이더에 Paseo 도구 사용",
+        "Enable PSESS tools for this provider",
+        "이 프로바이더에 PSESS 도구 사용",
     ),
     (
         "settingsNative.disabledTools",
-        "Disabled Paseo tool IDs (one per line)",
-        "비활성화할 Paseo 도구 ID (한 줄에 하나)",
+        "Disabled PSESS tool IDs (one per line)",
+        "비활성화할 PSESS 도구 ID (한 줄에 하나)",
     ),
     (
         "settingsNative.archiveMerged",
@@ -239,8 +239,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.archiveMergedHint",
-        "Automatically archive clean Paseo workspaces after their pull request is merged",
-        "풀 리퀘스트가 병합되면 깨끗한 Paseo 워크스페이스를 자동으로 보관합니다",
+        "Automatically archive clean PSESS workspaces after their pull request is merged",
+        "풀 리퀘스트가 병합되면 깨끗한 PSESS 워크스페이스를 자동으로 보관합니다",
     ),
     (
         "settingsNative.terminalAgents",
@@ -304,8 +304,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.server.directElsewhereHint",
-        "Set on the computer that runs this daemon: open Passession there and go to Settings → Daemon server. In a terminal, use paseo daemon set-password and paseo daemon config set daemon.listen.",
-        "이 데몬이 실행되는 컴퓨터에서 설정합니다. 그 컴퓨터의 Passession에서 설정 → 데몬 서버를 여세요. 터미널에서는 paseo daemon set-password와 paseo daemon config set daemon.listen을 사용합니다.",
+        "Set on the computer that runs this daemon: open Passession there and go to Settings → Daemon server. In a terminal, use psess daemon set-password and psess daemon config set daemon.listen.",
+        "이 데몬이 실행되는 컴퓨터에서 설정합니다. 그 컴퓨터의 Passession에서 설정 → 데몬 서버를 여세요. 터미널에서는 psess daemon set-password와 psess daemon config set daemon.listen을 사용합니다.",
     ),
     (
         "settingsNative.server.needsConnection",
@@ -420,8 +420,8 @@ const LOCAL: &[(&str, &str, &str)] = &[
     ),
     (
         "settingsNative.peers.sheetIntro",
-        "Enter how {{name}} reaches the other daemon. On that computer, copy the pairing link from Settings → Daemon server → Pairing and relay (in a terminal: paseo daemon pair), or use its direct address and password.",
-        "{{name}}에서 상대 데몬에 접속할 정보를 입력하세요. 상대 컴퓨터의 Passession에서 설정 → 데몬 서버 → 페어링 및 릴레이의 링크를 복사하거나(터미널에서는 paseo daemon pair), 직접 연결 주소와 비밀번호를 사용합니다.",
+        "Enter how {{name}} reaches the other daemon. On that computer, copy the pairing link from Settings → Daemon server → Pairing and relay (in a terminal: psess daemon pair), or use its direct address and password.",
+        "{{name}}에서 상대 데몬에 접속할 정보를 입력하세요. 상대 컴퓨터의 Passession에서 설정 → 데몬 서버 → 페어링 및 릴레이의 링크를 복사하거나(터미널에서는 psess daemon pair), 직접 연결 주소와 비밀번호를 사용합니다.",
     ),
     ("settingsNative.peers.name", "Name", "이름"),
     (

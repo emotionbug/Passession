@@ -18,7 +18,7 @@ use crate::common::overlay::{SelectOption, tooltip_at};
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect};
 use makepad_widgets::Hit as Pointer;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreEvent, RequestId};
+use psess_gui_core::{CoreEvent, RequestId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};

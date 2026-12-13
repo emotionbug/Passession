@@ -1,5 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
-use paseo_relay::{
+use psess_relay::{
     Config, Relay,
     crypto::{Frame, KeyPair, SecureChannel, SecurityMode},
     router,

@@ -1,5 +1,5 @@
 //! Live components shared by the workspace, schedules, logs and command-center features
-//! (Flutter `ui/controls.dart` PaseoButton variants, `SettingsCard`/`SettingsRow`,
+//! (Flutter `ui/controls.dart` PsessButton variants, `SettingsCard`/`SettingsRow`,
 //! `WorkspaceAlert`, `HostStatusDot`, `StatusBadge`, field triggers, form fields).
 //!
 //! Every component repaints from the runtime [`Palette`] (`theme::current_palette()`), so a
@@ -23,7 +23,7 @@ live_design! {
     use link::widgets::*;
     use crate::theme::*;
     use crate::common::widgets::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     // ---- Text (authored px at the 14px UI base) -------------------------------------
 
@@ -44,16 +44,16 @@ live_design! {
     pub WaIcon = {{WaIcon}} {
         width: Fit, height: Fit
         size: 16., role: Muted
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     // ---- Buttons -------------------------------------------------------------------
 
     pub WaButtonBase = {{WaButton}} {
         width: Fit, height: Fit,
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
-    // `PaseoButton` (original `components/ui/button.tsx`): bordered pill per variant.
+    // `PsessButton` (original `components/ui/button.tsx`): bordered pill per variant.
     pub WaButton = <WaButtonBase> { kind: Secondary, size: Sm }
     pub WaButtonPrimary = <WaButton> { kind: Primary }
     pub WaButtonOutline = <WaButton> { kind: Outline }
@@ -79,7 +79,7 @@ live_design! {
     // `FieldTrigger` (`new-workspace/form/field-trigger.tsx`): desktop badge, compact field.
     pub WaTrigger = {{WaTrigger}} {
         width: Fit, height: Fit
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     // ---- Inputs --------------------------------------------------------------------
@@ -93,12 +93,12 @@ live_design! {
             margin: 0.
             empty_text: ""
             // The original fields' 1.4 line height: a 20px line at 14px.
-            draw_text: { text_style: <PASEO_FONT_REGULAR> { line_spacing: 1.43 } }
+            draw_text: { text_style: <PSESS_FONT_REGULAR> { line_spacing: 1.43 } }
         }
     }
     pub WaInputMono = <WaInput> {
         mono: true
-        input = { draw_text: { text_style: <PASEO_FONT_MONO> { line_spacing: 1.43 } } }
+        input = { draw_text: { text_style: <PSESS_FONT_MONO> { line_spacing: 1.43 } } }
     }
     // `SettingsTextAreaCard`: multi-line input on a bordered settings card.
     pub WaTextArea = <WaInput> { look: Area, multiline: true }
@@ -137,7 +137,7 @@ live_design! {
     // a 14px (16px large) circle-x / triangle-alert / circle-check icon, title in the tone, muted description
     // and actions indented under the title.
     pub WaFrameBase = {{WaFrame}} {
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
     pub WaAlert = <WaFrameBase> {
         width: Fill, height: Fit, flow: Down, spacing: 2.
@@ -169,19 +169,19 @@ live_design! {
     // `HostStatusDot`: 8px dot.
     pub WaStatusDot = {{WaDot}} {
         width: 14., height: 14.
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     // `ProjectIconSquare`: identity fill with the white initial.
     pub WaProjectIcon = {{WaProjectIcon}} {
         width: 16., height: 16.
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     // `StatusBadge`.
     pub WaBadge = {{WaBadge}} {
         width: Fit, height: Fit
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
 
     // A non-virtualized list of `template` instances for short dynamic lists inside a
@@ -280,7 +280,7 @@ pub enum WaButtonKind {
     Chip,
 }
 
-/// Field control size (`PaseoControlSize` sm 32px / md 44px). `Adaptive` is the forms'
+/// Field control size (`PsessControlSize` sm 32px / md 44px). `Adaptive` is the forms'
 /// `isCompactLayout ? md : sm`.
 #[derive(Live, LiveHook, Clone, Copy, Debug, PartialEq, Eq)]
 #[live_ignore]
@@ -308,7 +308,7 @@ pub enum WaButtonAction {
     None,
 }
 
-/// One button primitive for every `PaseoButton` variant, field trigger, badge trigger, link and
+/// One button primitive for every `PsessButton` variant, field trigger, badge trigger, link and
 /// icon button these features draw. Pill variants follow `PButton` (original `button.tsx`:
 /// 1px bordered, 8px icon gap, 0.85 pressed / 0.5 disabled opacity); `Icon` follows
 /// `icon-button-chrome`; `Field` follows the themed `InputDecoration` with a trailing chevron.
@@ -1477,7 +1477,7 @@ impl WaInput {
         input.apply_over(cx, live! { draw_text: { color: (color), color_focus: (color), color_hover: (color), color_down: (color) } });
     }
 
-    /// Vertical padding giving the 32 / 44px control (`paseoInputDecoration`).
+    /// Vertical padding giving the 32 / 44px control (`psessInputDecoration`).
     fn field_pad(&self, md: bool) -> f64 {
         let target = if md { 44.0 } else { 32.0 };
         ((target - 2.0 - self.line_height.unwrap_or(20.0)) / 2.0).max(2.0)

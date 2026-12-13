@@ -647,7 +647,7 @@ struct SelectField<'f> {
     setter: Setter,
 }
 
-/// Flutter `PaseoFormField` + `PaseoSelectField` (md): the muted label, then
+/// Flutter `PsessFormField` + `PsessSelectField` (md): the muted label, then
 /// a full-width surface2 field (44px, 8px radius, 16px padding, borderAccent
 /// rule on hover), the selected option's label (else the muted placeholder),
 /// a 14px spinner while `loading` and a muted 16px chevron.
@@ -1235,7 +1235,7 @@ pub fn draw_metadata_page(ui: &mut Ui, s: &Settings, host: &HostView) {
     let docs = Ctl::Link {
         key: format!("metadata.{id}.docs"),
         label: mt("docs"),
-        url: "https://paseo.sh/docs/metadata-generation".into(),
+        url: "https://github.com/emotionbug/Passession/blob/main/public-docs/metadata-generation.md".into(),
         leading: false,
     };
     ui.section_title(

@@ -85,7 +85,7 @@ fn chunk_boundaries_do_not_change_cells_effects_or_responses() {
 }
 
 #[test]
-fn queries_are_answered_with_paseo_capabilities_colors_and_current_cursor() {
+fn queries_are_answered_with_psess_capabilities_colors_and_current_cursor() {
     let mut screen = screen(3, 10);
     assert_eq!(
         screen

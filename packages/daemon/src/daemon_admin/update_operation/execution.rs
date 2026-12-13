@@ -144,6 +144,10 @@ async fn activate(
         .context("Update has no staged runtime")?;
     super::super::updater::verify_runtime(&candidate).await?;
     if operation.phase == Phase::Staged || operation.phase == Phase::Draining {
+        // A matching marker alone does not prove this runtime can use the
+        // selected profile. Refuse the candidate before pausing any work.
+        managed::probe_candidate(&candidate).await?;
+        managed::check_launch(&operation.home).await?;
         operation.phase = Phase::Draining;
         journal::save(operation).await?;
         drain(operation).await?;
@@ -477,7 +481,7 @@ pub async fn recover_bootstrap(home: &Path) -> Result<()> {
         // retained after its commit goes without waiting for the next update.
         if let Err(error) = cleanup(home, &installation, &lease).await {
             eprintln!(
-                "Paseo runtime store cleanup failed; nothing selected was affected: {error:#}"
+                "PSESS runtime store cleanup failed; nothing selected was affected: {error:#}"
             );
         }
         return Ok(());

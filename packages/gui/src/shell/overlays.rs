@@ -1,4 +1,4 @@
-//! Shell-drawn overlays: anchored menus / compact menu sheets (`showPaseoMenu`), confirm and
+//! Shell-drawn overlays: anchored menus / compact menu sheets (`showPsessMenu`), confirm and
 //! text prompt dialogs, adaptive sheets (`showAdaptiveSheet` + `SheetContents`), toasts
 //! (`showToast`) and tooltips. Drawn into a last-overlay draw list; while a modal is open the
 //! sweep lock keeps the content below from reacting.
@@ -17,7 +17,7 @@ use crate::common::paint::{Font, HitMap, TextSpec, inset, rect};
 use crate::common::transition::{Intent, Style, Transition};
 use crate::common::widgets::PTextFieldWidgetRefExt;
 use crate::common::{UiContext, tr};
-use crate::shell::PaseoShell;
+use crate::shell::PsessShell;
 use crate::shell::sheets::{Sheet, SheetFlow, SheetOps, SheetStyle};
 use crate::shell::ui::{Pointer, Press, RowLead, Ui, Variant};
 use crate::theme::{self, ControlSize, with_alpha};
@@ -39,7 +39,7 @@ pub struct OpenMenu {
     pub active: Option<usize>,
 }
 
-/// An open `showPaseoSelect` (original `Combobox`).
+/// An open `showPsessSelect` (original `Combobox`).
 pub struct OpenSelect {
     pub id: u64,
     pub owner: String,
@@ -869,7 +869,7 @@ fn dismiss_toast(overlays: &mut Overlays, cx: &mut Cx) {
 
 /// The toast is drawn above tool sheets, window modals and the Command Center.
 /// Dispatch it before those surfaces; only pointer events on its visible body are owned.
-pub fn handle_toast(shell: &mut PaseoShell, cx: &mut Cx, event: &Event) -> bool {
+pub fn handle_toast(shell: &mut PsessShell, cx: &mut Cx, event: &Event) -> bool {
     match toast_input(&mut shell.data.overlays, cx, event, shell.data.os_window) {
         ToastPress::None => false,
         ToastPress::Captured | ToastPress::Dismissed => true,
@@ -987,7 +987,7 @@ pub fn handle_timers(overlays: &mut Overlays, cx: &mut Cx, event: &Event) {
 
 /// Chrome hover → tooltip anchored to the hovered control after the theme's 500ms
 /// (`TooltipThemeData.waitDuration`).
-pub fn hover_tooltip(shell: &mut PaseoShell, cx: &mut Cx, hover: Option<String>, abs: DVec2) {
+pub fn hover_tooltip(shell: &mut PsessShell, cx: &mut Cx, hover: Option<String>, abs: DVec2) {
     let hover_id = hover.clone();
     let tip = hover.and_then(|id| {
         let text = shell.data.tooltips.get(&id).cloned()?;
@@ -1058,7 +1058,7 @@ fn entries_height(entries: &[MenuEntry], compact: bool) -> f64 {
 // ---------------------------------------------------------------------------------------------
 // Drawing
 
-fn overlay_ui(shell: &mut PaseoShell) -> Ui<'_> {
+fn overlay_ui(shell: &mut PsessShell) -> Ui<'_> {
     let compact = shell.data.compact;
     let overlays = &mut shell.data.overlays;
     Ui {
@@ -1075,7 +1075,7 @@ fn overlay_ui(shell: &mut PaseoShell) -> Ui<'_> {
     }
 }
 
-pub fn draw(shell: &mut PaseoShell, cx: &mut Cx2d, scope: &mut Scope, window: Rect) {
+pub fn draw(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, window: Rect) {
     shell.data.overlays.sync_focus(cx);
     shell.data.overlays.sync_motion(cx, shell.data.compact);
     let full_window = window;
@@ -1239,14 +1239,14 @@ fn sheet_height(modal: &Modal) -> Option<f64> {
     }
 }
 
-fn new_layer(shell: &mut PaseoShell, cx: &mut Cx2d) {
+fn new_layer(shell: &mut PsessShell, cx: &mut Cx2d) {
     let group = shell.overlay_painter.new_layer(cx);
     shell.overlay_icon.draw_vars.set_draw_call_group(group);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_modal(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     index: usize,
@@ -1385,7 +1385,7 @@ fn menu_rect(menu: &OpenMenu, window: Rect, height: f64) -> Rect {
 }
 
 fn draw_menu(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     menu: &mut OpenMenu,
     window: Rect,
@@ -1675,11 +1675,11 @@ fn select_list_height(select: &OpenSelect, visible: &[usize], sheet: bool) -> f6
     h
 }
 
-/// Original `showPaseoSelect`: anchored surface0 popover (8px radius, divider border, md
+/// Original `showPsessSelect`: anchored surface0 popover (8px radius, divider border, md
 /// shadow, 400px max) on wide layouts; a surface0 bottom sheet with a drag handle and the
 /// medium title on compact ones. The optional search row filters label and description.
 fn draw_select(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     select: &mut OpenSelect,
@@ -2165,7 +2165,7 @@ fn dialog_frame(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_confirm(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     window: Rect,
     title: &str,
@@ -2264,7 +2264,7 @@ fn draw_confirm(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_prompt(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     window: Rect,
@@ -2398,7 +2398,7 @@ fn draw_prompt(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_sheet(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     window: Rect,
@@ -2521,7 +2521,7 @@ fn draw_sheet(
 /// `SheetStyle::Draggable` on compact layouts.
 #[allow(clippy::too_many_arguments)]
 fn draw_draggable_sheet(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     window: Rect,
@@ -2664,7 +2664,7 @@ fn draw_draggable_sheet(
 /// muted arrow, lg medium title 8px after it), then the body with 24px sides and bottom.
 #[allow(clippy::too_many_arguments)]
 fn draw_full_screen_sheet(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx2d,
     scope: &mut Scope,
     window: Rect,
@@ -2740,7 +2740,7 @@ fn draw_full_screen_sheet(
     cx.end_turtle();
 }
 
-fn draw_toast(shell: &mut PaseoShell, cx: &mut Cx2d, window: Rect) {
+fn draw_toast(shell: &mut PsessShell, cx: &mut Cx2d, window: Rect) {
     let Some((message, error, action)) = shell.data.overlays.toast.as_ref().map(|t| {
         let action = t.action.as_ref().map(|a| a.label.clone());
         (t.message.clone(), t.error, action)
@@ -2818,7 +2818,7 @@ fn draw_toast(shell: &mut PaseoShell, cx: &mut Cx2d, window: Rect) {
     }
 }
 
-fn draw_tooltip(shell: &mut PaseoShell, cx: &mut Cx2d, window: Rect) {
+fn draw_tooltip(shell: &mut PsessShell, cx: &mut Cx2d, window: Rect) {
     let Some(tip) = shell.data.overlays.tooltip.clone() else {
         return;
     };
@@ -2869,7 +2869,7 @@ fn draw_tooltip(shell: &mut PaseoShell, cx: &mut Cx2d, window: Rect) {
 // Events
 
 /// Returns true while a modal overlay owns input.
-pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &mut Scope) -> bool {
+pub fn handle_event(shell: &mut PsessShell, cx: &mut Cx, event: &Event, scope: &mut Scope) -> bool {
     let area = shell.data.overlays.area;
     // The layer's capture instance can change between frames (window resize, a new draw
     // list); a lock taken on an older area would block everything, so release it.
@@ -3063,7 +3063,7 @@ pub fn handle_event(shell: &mut PaseoShell, cx: &mut Cx, event: &Event, scope: &
 /// the sheet to .9 then scrolls its list; dragging down scrolls back, then shrinks it. A
 /// release snaps to .3/.6/.9, or dismisses below half the minimum. A drag past 8px cancels
 /// the pending tap. Returns `true` when the sheet was dismissed.
-fn drag_sheet(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, hit: &Hit) -> bool {
+fn drag_sheet(shell: &mut PsessShell, cx: &mut Cx, scope: &mut Scope, hit: &Hit) -> bool {
     let compact = shell.data.compact;
     let overlays = &mut shell.data.overlays;
     let mut cancel_tap = false;
@@ -3240,7 +3240,7 @@ fn select_option_span(
 /// Keyboard for the top menu, select and confirm dialog: ↑/↓ (Tab) move the highlight, Enter
 /// (Space outside a search field) picks it, →/← open and leave submenus, ←/→/Tab switch the
 /// confirm buttons. Returns true when the key was used.
-fn modal_key(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, key: &KeyEvent) -> bool {
+fn modal_key(shell: &mut PsessShell, cx: &mut Cx, scope: &mut Scope, key: &KeyEvent) -> bool {
     let m = key.modifiers;
     if m.control || m.alt || m.logo {
         return false;
@@ -3332,7 +3332,7 @@ fn modal_key(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, key: &KeyEv
         },
         _ => return false,
     };
-    let menu_depth = |shell: &PaseoShell| match shell.data.overlays.stack.last() {
+    let menu_depth = |shell: &PsessShell| match shell.data.overlays.stack.last() {
         Some(Modal::Menu(menu)) => Some((menu.id, menu.pages.len())),
         _ => None,
     };
@@ -3351,7 +3351,7 @@ fn modal_key(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, key: &KeyEv
     true
 }
 
-fn scroll_viewport(shell: &PaseoShell) -> Rect {
+fn scroll_viewport(shell: &PsessShell) -> Rect {
     match shell.data.overlays.stack.last() {
         Some(Modal::Menu(menu)) => menu.viewport,
         Some(Modal::Select(select)) => select.viewport,
@@ -3361,7 +3361,7 @@ fn scroll_viewport(shell: &PaseoShell) -> Rect {
 }
 
 pub(super) fn accessibility_scroll(
-    shell: &PaseoShell,
+    shell: &PsessShell,
 ) -> Option<(u64, Rect, AccessibilityActions)> {
     if shell.data.overlays.top_waits_for_paint() {
         return None;
@@ -3403,7 +3403,7 @@ fn sheet_scroll_max(compact: bool, style: SheetStyle, height: f64, viewport: Rec
     height + padding - viewport.size.y
 }
 
-fn scroll_top(shell: &mut PaseoShell, delta: f64) {
+fn scroll_top(shell: &mut PsessShell, delta: f64) {
     let overlays = &mut shell.data.overlays;
     let (scroll, max) = match overlays.stack.last_mut() {
         Some(Modal::Sheet {
@@ -3432,7 +3432,7 @@ fn scroll_top(shell: &mut PaseoShell, delta: f64) {
 }
 
 fn answer(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     scope: &mut Scope,
     owner: &str,
@@ -3447,7 +3447,7 @@ fn answer(
 
 /// Closes every shell menu, dialog and sheet as if dismissed (owners get their cancel answer;
 /// sheets run `closed`). Used when a notification takes the user to a session.
-pub fn dismiss_all(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+pub fn dismiss_all(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     // An answer may open a follow-up (a close guard's next step); stop after a bounded number.
     for _ in 0..64 {
         if !dismiss_one(shell, cx, Some(ui)) {
@@ -3457,12 +3457,12 @@ pub fn dismiss_all(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
     shell.invalidate_region(cx, crate::shell::ShellRegion::Overlays);
 }
 
-fn dismiss_top(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope) {
+fn dismiss_top(shell: &mut PsessShell, cx: &mut Cx, scope: &mut Scope) {
     dismiss_one(shell, cx, scope.data.get_mut::<UiContext>());
     shell.invalidate_region(cx, crate::shell::ShellRegion::Overlays);
 }
 
-fn dismiss_one(shell: &mut PaseoShell, cx: &mut Cx, ui: Option<&mut UiContext>) -> bool {
+fn dismiss_one(shell: &mut PsessShell, cx: &mut Cx, ui: Option<&mut UiContext>) -> bool {
     let Some(index) = shell.data.overlays.stack.len().checked_sub(1) else {
         return false;
     };
@@ -3500,7 +3500,7 @@ fn dismiss_one(shell: &mut PaseoShell, cx: &mut Cx, ui: Option<&mut UiContext>) 
     true
 }
 
-fn click(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, id: &str) {
+fn click(shell: &mut PsessShell, cx: &mut Cx, scope: &mut Scope, id: &str) {
     let Some(top) = shell.data.overlays.stack.len().checked_sub(1) else {
         if id == "compact:backdrop" {
             shell.data.layout.show_compact_explorer(false);
@@ -3632,7 +3632,7 @@ fn click(shell: &mut PaseoShell, cx: &mut Cx, scope: &mut Scope, id: &str) {
 }
 
 fn sheet_event(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     event: &Event,
     scope: &mut Scope,
@@ -3686,19 +3686,19 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        PaseoShell::register_main_module(&mut cx);
+        PsessShell::register_main_module(&mut cx);
         crate::app::live_design(&mut cx);
         cx.live_expand();
         cx.live_scan_dependencies();
         cx.native_load_dependencies();
-        let mut shell = PaseoShell::new_local(&mut cx);
+        let mut shell = PsessShell::new_local(&mut cx);
         crate::shell::sheets::register_qr_ptr(shell.qr_scan);
         let pass = Pass::new(&mut cx);
         let window = rect(0.0, 0.0, 960.0, 640.0);
         pass.set_size(&mut cx, window.size);
         let mut root = DrawList2d::new(&mut cx);
         let overlay = Overlay::new(&mut cx);
-        let mut paint = |cx: &mut Cx, shell: &mut PaseoShell| {
+        let mut paint = |cx: &mut Cx, shell: &mut PsessShell| {
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             draw.begin_pass(&pass, Some(1.0));
@@ -3723,7 +3723,7 @@ mod tests {
         let list = layer.list.as_ref().unwrap().id();
         let original_transform = cx.draw_lists[list].draw_list_uniforms.view_transform;
         let trace =
-            std::env::var_os("PASEO_FRAME_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
+            std::env::var_os("PSESS_FRAME_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
 
         for (opening, start) in [(true, 0.0), (false, 2.0)] {
             if !opening {
@@ -3762,7 +3762,7 @@ mod tests {
             assert!(frames > 1);
             if trace {
                 eprintln!(
-                    "PASEO_FRAME_TRACE headless ScanSheet {}: {frames} sampled frames, {:.4} ms/composition",
+                    "PSESS_FRAME_TRACE headless ScanSheet {}: {frames} sampled frames, {:.4} ms/composition",
                     if opening { "open" } else { "close" },
                     compose.as_secs_f64() * 1000.0 / f64::from(frames),
                 );

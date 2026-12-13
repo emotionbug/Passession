@@ -6,7 +6,7 @@
 //! `gitRequest` reading on top.
 
 use super::json::error_message;
-use paseo_gui_core::{CoreError, CoreHandle, RequestId};
+use psess_gui_core::{CoreError, CoreHandle, RequestId};
 use serde_json::{Value, json};
 
 /// A failed request: the user-facing message plus the daemon code.

@@ -11,10 +11,10 @@ use super::{
 use crate::common::{
     PanelTarget, UiContext, json as j, paint::rect, tr, tr_args, widgets::StatusBucket,
 };
-use crate::shell::{PaseoShell, hosts, ui::Ui};
+use crate::shell::{PsessShell, hosts, ui::Ui};
 use editor::Page;
 use makepad_widgets::{Cx, Cx2d, Event, Scope};
-use paseo_gui_core::{CoreError, CoreState};
+use psess_gui_core::{CoreError, CoreState};
 use preferences::Preferences;
 use serde_json::{Value, json};
 
@@ -106,7 +106,7 @@ struct WorkHome {
     limit: usize,
 }
 
-pub(super) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = Owner::new(&ui.state, target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
@@ -319,7 +319,7 @@ impl Sheet for WorkHome {
         self.pending.is_none() && !matches!(self.page, Page::Home)
     }
 
-    fn sync(&mut self, _: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &CoreState) {
         let Some(host) = inbox::live_host(state, &self.owner.target.server_id) else {
             self.loading = false;
             self.attached = false;

@@ -1,6 +1,6 @@
-//! The source's `ProjectConfigSession` with `paseo-config-file.ts` and
+//! The source's `ProjectConfigSession` with `psess-config-file.ts` and
 //! `worktree-setup-commit-status.ts`: a client's read/write surface for a known
-//! project's `paseo.json`, guarded by an `{mtimeMs, size}` revision.
+//! project's `psess.json`, guarded by an `{mtimeMs, size}` revision.
 
 use super::*;
 use crate::git::command;
@@ -8,7 +8,7 @@ use crate::terminals::scripts::config::valid_allocation;
 use serde_json::Map;
 use std::time::UNIX_EPOCH;
 
-const FILE_NAME: &str = "paseo.json";
+const FILE_NAME: &str = "psess.json";
 
 impl ProjectService {
     pub(super) async fn handle_project_config(
@@ -85,7 +85,7 @@ async fn canonical_root(root: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
-/// `statPaseoConfigPath`: `null` when the file is absent.
+/// `statPsessConfigPath`: `null` when the file is absent.
 async fn revision(root: &Path) -> std::io::Result<Value> {
     match tokio::fs::metadata(root.join(FILE_NAME)).await {
         Ok(metadata) => {
@@ -102,7 +102,7 @@ async fn revision(root: &Path) -> std::io::Result<Value> {
     }
 }
 
-/// `readPaseoConfigForEdit`: a missing (or JSON `null`) file is `{config: null,
+/// `readPsessConfigForEdit`: a missing (or JSON `null`) file is `{config: null,
 /// revision: null}`; unreadable or schema-invalid content is
 /// `invalid_project_config`.
 async fn read_for_edit(root: &Path) -> std::result::Result<(Value, Value), Value> {
@@ -123,7 +123,7 @@ async fn read_for_edit(root: &Path) -> std::result::Result<(Value, Value), Value
     Ok((config, revision))
 }
 
-/// `writePaseoConfigForEdit`: validate, stage a temp file beside the target,
+/// `writePsessConfigForEdit`: validate, stage a temp file beside the target,
 /// compare revisions, then rename into place.
 async fn write_for_edit(
     root: &Path,
@@ -180,7 +180,7 @@ async fn write_for_edit(
     }
 }
 
-/// `paseoConfigRevisionsEqual`.
+/// `psessConfigRevisionsEqual`.
 fn same_revision(left: &Value, right: &Value) -> bool {
     if left.is_null() || right.is_null() {
         return left.is_null() && right.is_null();
@@ -215,7 +215,7 @@ async fn uncommitted_setup_changes(root: &Path, current: &Value) -> Result<bool>
     } else {
         let shown = command::text(root, &["show", &format!("HEAD:{path}")], &env, cancel).await?;
         let json: Value = serde_json::from_str(&shown)?;
-        parse_raw(&json).context("Committed paseo.json is invalid")?
+        parse_raw(&json).context("Committed psess.json is invalid")?
     };
     Ok(lifecycle_commands(&current["worktree"]["setup"])
         != lifecycle_commands(&committed["worktree"]["setup"]))
@@ -234,7 +234,7 @@ fn lifecycle_commands(value: &Value) -> Vec<&str> {
     }
 }
 
-/// `PaseoConfigRawSchema.parse`: `None` when invalid, otherwise the parsed
+/// `PsessConfigRawSchema.parse`: `None` when invalid, otherwise the parsed
 /// output (known keys first, unknown keys passed through, `servicePorts`
 /// strings trimmed, invalid `metadataGeneration` parts caught as `{}`).
 fn parse_raw(value: &Value) -> Option<Value> {
@@ -306,7 +306,7 @@ fn parse_worktree(value: &Value) -> Option<Value> {
     Some(Value::Object(output))
 }
 
-/// `PaseoMetadataGenerationSchema` and its entries both `.catch({})`.
+/// `PsessMetadataGenerationSchema` and its entries both `.catch({})`.
 fn parse_metadata(value: &Value) -> Value {
     let Some(object) = value.as_object() else {
         return json!({});

@@ -1377,7 +1377,7 @@ fn stamp(events: &mut [Value], frame: &Value) {
                 event["timestamp"] = json!(time);
             }
         }
-        // Native turns and Paseo turns are distinct identities.
+        // Native turns and PSESS turns are distinct identities.
         if let Some(native) = s(frame, "turn_id").or_else(|| s(frame, "turnId")) {
             event["nativeTurnId"] = json!(native);
         }

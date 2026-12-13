@@ -1,18 +1,18 @@
-//! The shell's adapter to `paseo-gui-platform`. Asynchronous results arrive as
+//! The shell's adapter to `psess-gui-platform`. Asynchronous results arrive as
 //! `PlatformAction`s in `Event::Actions`.
 
-use paseo_gui_platform::{
+use psess_gui_platform::{
     PermissionSettings, PlatformAction, PlatformEvent, PlatformHandle, PlatformRequestId,
     QuitReason,
 };
 
 fn handle() -> Option<PlatformHandle> {
-    paseo_gui_platform::platform()
+    psess_gui_platform::platform()
 }
 
 /// OS dark appearance for theme `auto`.
 pub fn system_prefers_dark() -> bool {
-    paseo_gui_platform::appearance::system_prefers_dark()
+    psess_gui_platform::appearance::system_prefers_dark()
 }
 
 pub fn open_external(url: &str) -> Option<PlatformRequestId> {
@@ -85,20 +85,20 @@ pub fn revoke_push_host(host_id: &str) -> Option<PlatformRequestId> {
         .map(|h| h.revoke_push_host(host_id))
 }
 
-pub fn window_geometry(key: &str) -> Option<paseo_gui_platform::WindowGeometry> {
+pub fn window_geometry(key: &str) -> Option<psess_gui_platform::WindowGeometry> {
     handle().and_then(|h| h.window_geometry(key))
 }
 
-pub fn record_window_geometry(key: &str, geometry: paseo_gui_platform::WindowGeometry) {
+pub fn record_window_geometry(key: &str, geometry: psess_gui_platform::WindowGeometry) {
     if let Some(h) = handle() {
         h.record_window_geometry(key, geometry);
     }
 }
 
-pub fn safe_insets() -> paseo_gui_platform::SafeInsets {
+pub fn safe_insets() -> psess_gui_platform::SafeInsets {
     handle()
         .map(|h| h.safe_insets())
-        .unwrap_or(paseo_gui_platform::SafeInsets {
+        .unwrap_or(psess_gui_platform::SafeInsets {
             top: 0.0,
             bottom: 0.0,
             left: 0.0,
@@ -111,7 +111,7 @@ pub fn safe_insets() -> paseo_gui_platform::SafeInsets {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick_image_file() -> Option<PlatformRequestId> {
     handle().map(|h| {
-        h.pick_files(paseo_gui_platform::PickFilesOptions {
+        h.pick_files(psess_gui_platform::PickFilesOptions {
             multiple: false,
             images_only: true,
             title: None,

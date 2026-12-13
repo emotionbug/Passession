@@ -12,7 +12,7 @@
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ async fn review(client: &DaemonClient, cwd: &str, model: &str) -> Result<Value> 
 
 ```rust
 use anyhow::Result;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn inspect(client: &DaemonClient, id: &str) -> Result<()> {
@@ -71,7 +71,7 @@ async fn inspect(client: &DaemonClient, id: &str) -> Result<()> {
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::{Value, json};
 
 async fn assess(client: &DaemonClient, cwd: &str, model: &str) -> Result<Value> {

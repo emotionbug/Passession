@@ -64,7 +64,7 @@ async fn wait_connected(origin: &str, ctx: &Context) -> Result<String> {
             tokio::time::Instant::now() < deadline,
             error(
                 "HUB_DAEMON_CONNECTION_TIMEOUT",
-                "The daemon did not connect within 60 seconds. Check paseo hub status, then run Hub init again."
+                "The daemon did not connect within 60 seconds. Check psess hub status, then run Hub init again."
             )
         );
         pause(ctx).await?;
@@ -108,7 +108,7 @@ async fn connect(
             let _ = rpc(ctx, "disconnect", Some(json!({"force":false}))).await;
             return Err(error(
                 "HUB_PERMISSIONS_MISMATCH",
-                "The daemon did not honor the requested Hub access. Update Paseo before connecting it.",
+                "The daemon did not honor the requested Hub access. Update PSESS before connecting it.",
             ));
         }
     }
@@ -130,7 +130,7 @@ async fn ensure_connection(
                     .is_some_and(|permissions| permissions.iter().any(|p| p == "hub.execute")),
                 error(
                     "HUB_DAEMON_EXECUTION_NOT_ALLOWED",
-                    "This daemon is connected to Hub but cannot run Hub automations. Run paseo hub permissions grant hub.execute, then run Hub init again."
+                    "This daemon is connected to Hub but cannot run Hub automations. Run psess hub permissions grant hub.execute, then run Hub init again."
                 )
             );
             Ok(id)
@@ -160,15 +160,15 @@ pub(super) async fn continue_login(
         Connection::Pending=>{wait_connected(origin,ctx).await?;}
         Connection::Conflict(other)=>eprintln!("This daemon is connected to {other}. Disconnect it before connecting to {origin}."),
         Connection::Connect=>{
-            if prompts::confirm("Connect this daemon to Paseo Hub?\nConnecting lets Hub identify this daemon and show whether it is online. It does not allow Hub to create or run agent sessions.",true,&ctx.cancel).await? {
+            if prompts::confirm("Connect this daemon to PSESS Hub?\nConnecting lets Hub identify this daemon and show whether it is online. It does not allow Hub to create or run agent sessions.",true,&ctx.cancel).await? {
                 let execution=prompts::confirm("Allow Hub automations to run agents on this daemon?\nThis lets workflows triggered from integrations create and run agent sessions here. Agents can access files in their directories and run commands allowed by their runtime.",false,&ctx.cancel).await?;
                 connect(origin,if execution{&["hub.execute"]}else{&[]},http,store,ctx).await?;
-                if !execution{eprintln!("Daemon connected with no permissions. Enable Hub automations later: paseo hub permissions grant hub.execute");}
-            }else{eprintln!("Skipped daemon connection. Connect later with: paseo hub connect {origin}");}
+                if !execution{eprintln!("Daemon connected with no permissions. Enable Hub automations later: psess hub permissions grant hub.execute");}
+            }else{eprintln!("Skipped daemon connection. Connect later with: psess hub connect {origin}");}
         }
     }
     eprintln!(
-        "Configure triggers in Hub: {origin}/triggers\nOr scaffold triggers as code: paseo hub init"
+        "Configure triggers in Hub: {origin}/triggers\nOr scaffold triggers as code: psess hub init"
     );
     Ok(())
 }
@@ -177,14 +177,14 @@ pub(super) async fn run(ctx: &Context) -> Result<Output> {
         prompts::interactive(),
         error(
             "HUB_INIT_INTERACTIVE_REQUIRED",
-            "paseo hub init requires a TTY."
+            "psess hub init requires a TTY."
         )
     );
     let result = run_inner(ctx).await;
     match result {
         Err(error)
             if error
-                .downcast_ref::<paseo_client::ClientError>()
+                .downcast_ref::<psess_client::ClientError>()
                 .is_some_and(|e| e.code == "PROMPT_CANCELLED") =>
         {
             eprintln!("{error}");
@@ -194,7 +194,7 @@ pub(super) async fn run(ctx: &Context) -> Result<Output> {
     }
 }
 async fn run_inner(ctx: &Context) -> Result<Output> {
-    eprintln!("Set up Paseo Hub");
+    eprintln!("Set up PSESS Hub");
     let home = credentials::home()?;
     let mut store = Store::read(&home).await?;
     let http = HubHttp::new(ctx.cancel.child_token())?;
@@ -223,7 +223,7 @@ async fn run_inner(ctx: &Context) -> Result<Output> {
     } else {
         let initial = active
             .filter(|o| o != "https://hub.paseo.sh")
-            .or_else(|| std::env::var("PASEO_HUB_URL").ok());
+            .or_else(|| std::env::var("PSESS_HUB_URL").ok());
         loop {
             let value = prompts::text("Custom Hub URL", initial.as_deref(), &ctx.cancel).await?;
             match credentials::normalize(&value) {
@@ -247,7 +247,7 @@ async fn run_inner(ctx: &Context) -> Result<Output> {
     eprintln!("Logged in to {origin}");
     let daemon_id = ensure_connection(&origin, &http, &store, ctx).await?;
     let key = store.resolve_key(&origin, None)?;
-    let resources=http.get(&origin,"/api/v1/configuration-resources",&key).await.map_err(|e|if e.downcast_ref::<paseo_client::ClientError>().is_some_and(|e|matches!(e.code.as_str(),"HUB_NOT_FOUND"|"HUB_INVALID_RESPONSE")){error("HUB_UPDATE_REQUIRED","This Hub needs an update before guided setup can use organization triggers. Update Hub and try again.")}else{e})?;
+    let resources=http.get(&origin,"/api/v1/configuration-resources",&key).await.map_err(|e|if e.downcast_ref::<psess_client::ClientError>().is_some_and(|e|matches!(e.code.as_str(),"HUB_NOT_FOUND"|"HUB_INVALID_RESPONSE")){error("HUB_UPDATE_REQUIRED","This Hub needs an update before guided setup can use organization triggers. Update Hub and try again.")}else{e})?;
     let cwd = std::env::current_dir()?;
     let remote = command_value("git", &["remote", "get-url", "origin"], Some(&cwd)).await;
     let repository = remote.as_deref().and_then(github_repository);
@@ -256,7 +256,7 @@ async fn run_inner(ctx: &Context) -> Result<Output> {
         !connections.is_empty(),
         error(
             "PROMPT_CANCELLED",
-            "No Hub app connection is ready for this trigger. Connect GitHub, Slack, or Discord in Hub Apps, then run paseo hub init again."
+            "No Hub app connection is ready for this trigger. Connect GitHub, Slack, or Discord in Hub Apps, then run psess hub init again."
         )
     );
     eprintln!("Hub app connections ready for this trigger:");
@@ -264,7 +264,7 @@ async fn run_inner(ctx: &Context) -> Result<Output> {
         eprintln!("{}", item.label);
     }
     eprintln!(
-        "Only configured connections are shown. To add another, open Hub Apps, then run paseo hub init again."
+        "Only configured connections are shown. To add another, open Hub Apps, then run psess hub init again."
     );
     let selected = if connections.len() == 1 {
         0
@@ -340,7 +340,7 @@ async fn run_inner(ctx: &Context) -> Result<Output> {
         .await?;
         eprintln!("Deployed");
     } else {
-        eprintln!("Skipped deployment. Run paseo hub deploy when ready.");
+        eprintln!("Skipped deployment. Run psess hub deploy when ready.");
     }
     eprintln!("{test_action}\nManage it at {origin}/triggers");
     Ok(Output::new(Value::Null).silent())
@@ -432,9 +432,9 @@ async fn choose_runtime(ctx: &Context, cwd: &Path) -> Result<Value> {
             let response=client.request(json!({"type":"get_providers_snapshot_request","cwd":cwd}),"get_providers_snapshot_response",Duration::from_secs(30)).await?;
             let entries=response["entries"].as_array().context("Invalid provider snapshot")?;
             let providers:Vec<_>=entries.iter().filter(|entry|entry["status"]=="ready"&&entry["enabled"]==true&&entry["models"].as_array().is_some_and(|models|models.iter().any(|model|model["isSelectable"]!=false))).cloned().collect();
-            if !providers.is_empty(){let providers:Vec<_>=providers.into_iter().filter(|p|p["modes"].as_array().is_some_and(|m|!m.is_empty())).collect();ensure!(!providers.is_empty(),error("HUB_AGENT_RUNTIME_REQUIRED","No agent runtime with an execution mode is available from this daemon. Configure one, then run paseo hub init again."));break providers;}
-            ensure!(entries.is_empty()||entries.iter().any(|e|e["enabled"]==true&&e["status"]=="loading"),error("HUB_AGENT_RUNTIME_REQUIRED","No usable agent runtime is available from this daemon. Configure an enabled provider with a selectable model, then run paseo hub init again."));
-            ensure!(tokio::time::Instant::now()<deadline,error("HUB_AGENT_RUNTIME_TIMEOUT","Agent runtime discovery did not finish within 60 seconds. Check the daemon provider configuration, then run paseo hub init again."));pause(ctx).await?;
+            if !providers.is_empty(){let providers:Vec<_>=providers.into_iter().filter(|p|p["modes"].as_array().is_some_and(|m|!m.is_empty())).collect();ensure!(!providers.is_empty(),error("HUB_AGENT_RUNTIME_REQUIRED","No agent runtime with an execution mode is available from this daemon. Configure one, then run psess hub init again."));break providers;}
+            ensure!(entries.is_empty()||entries.iter().any(|e|e["enabled"]==true&&e["status"]=="loading"),error("HUB_AGENT_RUNTIME_REQUIRED","No usable agent runtime is available from this daemon. Configure an enabled provider with a selectable model, then run psess hub init again."));
+            ensure!(tokio::time::Instant::now()<deadline,error("HUB_AGENT_RUNTIME_TIMEOUT","Agent runtime discovery did not finish within 60 seconds. Check the daemon provider configuration, then run psess hub init again."));pause(ctx).await?;
         };
         let choices=providers.iter().map(|p|(p["provider"].as_str().unwrap().to_owned(),p["label"].as_str().or_else(||p["provider"].as_str()).unwrap().to_owned())).collect::<Vec<_>>();
         let selected=prompts::select("Starter agent provider",&choices,None,&ctx.cancel).await?;
@@ -465,22 +465,22 @@ fn scaffold(
                 .context("GitHub repository required")?;
             (
                 "github.issue_comment",
-                json!({"repo":repo,"contains":"@paseo","from_users":[user]}),
+                json!({"repo":repo,"contains":"@psess","from_users":[user]}),
                 None,
-                format!("Comment @paseo have a look on {repo}."),
+                format!("Comment @psess have a look on {repo}."),
             )
         }
         "slack" => (
             "slack.mention",
             json!({"from_users":[user]}),
             Some("slack.reply"),
-            "Mention @Paseo have a look in Slack.".to_owned(),
+            "Mention @PSESS have a look in Slack.".to_owned(),
         ),
         _ => (
             "discord.mention",
             json!({"from_users":[user]}),
             Some("discord.reply"),
-            "Mention @Paseo have a look in Discord.".to_owned(),
+            "Mention @PSESS have a look in Discord.".to_owned(),
         ),
     };
     let mut trigger = json!({"name":format!("{provider}-help"),"enabled":true,"on":{},"max_runtime":"2h","run":{"target":{"daemon":daemon,"cwd":cwd},"agent":agent,"continuation":{"mode":"conversation"},"max_runtime":"90m","idle_timeout":"10m","prompt":format!("{}complete this request and call hub.finish_execution when done.\n\n<user-prompt>\n${{{{ paseo.prompt }}}}\n</user-prompt>\n",if reply.is_some(){"Answer with hub.reply, then "}else{""})}});

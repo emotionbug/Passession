@@ -1,6 +1,6 @@
 //! Port of `features/navigation/welcome_screen.dart` (original `components/welcome-screen.tsx`),
 //! drawn in the content area while no host is saved: the Passession logo, onboarding title and
-//! subtitle (plus the Paseo daemon docs link on mobile), the connection method buttons, a ghost Settings
+//! subtitle (plus the PSESS daemon docs link on mobile), the connection method buttons, a ghost Settings
 //! button and the app version. Each method opens the matching connection flow; the screen
 //! disappears by itself once a host is saved.
 
@@ -14,9 +14,9 @@ use crate::common::paint::{Font, rect};
 use crate::common::{UiContext, tr, tr_args};
 use crate::shell::chrome::make_ui;
 use crate::shell::ui::Variant;
-use crate::shell::{Page, PaseoShell, hosts, platform};
+use crate::shell::{Page, PsessShell, hosts, platform};
 use crate::theme::{ControlSize, MOBILE};
-use paseo_gui_platform::desktop::LocalDaemon;
+use psess_gui_platform::desktop::LocalDaemon;
 
 const LOGO_SVG: &str = include_str!("../../../resources/icons/passession-logo.svg");
 /// Width over height of the logo's path bounds (its viewBox). `DrawIcon` scales uniformly
@@ -33,7 +33,7 @@ struct Action {
 /// Mobile: Scan QR code (primary, when the camera scanner exists), Direct connection, Paste
 /// pairing link. Desktop: Direct connection (primary), Remote SSH, Paste pairing link.
 fn actions() -> Vec<Action> {
-    let scan = MOBILE && paseo_gui_platform::platform().is_some_and(|h| h.capabilities().qr_scan);
+    let scan = MOBILE && psess_gui_platform::platform().is_some_and(|h| h.capabilities().qr_scan);
     let desktop = !cfg!(target_arch = "wasm32") && (platform::desktop_host() || !MOBILE);
     let mut actions = Vec::new();
     if scan {
@@ -86,7 +86,7 @@ fn local_daemon() -> Option<LocalDaemon> {
     if MOBILE || !platform::desktop_host() {
         return None;
     }
-    match paseo_gui_platform::desktop::local_daemon() {
+    match psess_gui_platform::desktop::local_daemon() {
         LocalDaemon::Unavailable => None,
         state => Some(state),
     }
@@ -113,10 +113,10 @@ thread_local! {
 /// Wheel and touch scrolling of the welcome body (shell window events). Only while the welcome
 /// screen is what the content area shows and no modal layer covers it.
 pub fn handle_event(
-    shell: &mut PaseoShell,
+    shell: &mut PsessShell,
     cx: &mut Cx,
     event: &Event,
-    state: &paseo_gui_core::CoreState,
+    state: &psess_gui_core::CoreState,
 ) {
     let shown = hosts::hosts(state).is_empty()
         && !matches!(shell.data.page, Some(Page::Settings { .. }))
@@ -161,7 +161,7 @@ pub fn handle_event(
     }
 }
 
-pub fn draw(shell: &mut PaseoShell, cx: &mut Cx2d, area: Rect) {
+pub fn draw(shell: &mut PsessShell, cx: &mut Cx2d, area: Rect) {
     let actions = actions();
     #[cfg(not(target_arch = "wasm32"))]
     let daemon = local_daemon();
@@ -315,7 +315,7 @@ pub fn draw(shell: &mut PaseoShell, cx: &mut Cx2d, area: Rect) {
     y += subtitle_h;
     if MOBILE {
         y += 8.0;
-        // The daemon the app connects to is Paseo: the link is its docs, labeled as such.
+        // The daemon the app connects to is PSESS: the link is its docs, labeled as such.
         let spec = ui.spec(Font::Medium, 14.0, p.accent_bright);
         let label = tr("onboarding.daemonDocs");
         let w = ui.measure(cx, spec, &label).min(inner.size.x - 20.0);
@@ -483,15 +483,15 @@ pub fn draw(shell: &mut PaseoShell, cx: &mut Cx2d, area: Rect) {
     cx.end_turtle();
 }
 
-pub fn click(shell: &mut PaseoShell, cx: &mut Cx, _ui: &mut UiContext, id: &str) {
+pub fn click(shell: &mut PsessShell, cx: &mut Cx, _ui: &mut UiContext, id: &str) {
     match id {
         "website" => {
-            platform::open_external("https://paseo.sh");
+            platform::open_external("https://github.com/emotionbug/Passession");
         }
         "settings" => crate::shell::commands::open_settings(shell, cx, None, ""),
         #[cfg(not(target_arch = "wasm32"))]
         "daemonstart" => {
-            if let Some(handle) = paseo_gui_platform::platform() {
+            if let Some(handle) = psess_gui_platform::platform() {
                 handle.desktop_invoke("start_desktop_daemon", serde_json::json!({}));
             }
         }

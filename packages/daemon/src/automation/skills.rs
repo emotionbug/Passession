@@ -152,7 +152,7 @@ fn targets(app: &AppState) -> Targets {
     let executable_directory = app.executable.parent().unwrap_or(std::path::Path::new("."));
     let candidates = [
         executable_directory.join("skills"),
-        executable_directory.join("../share/paseo/skills"),
+        executable_directory.join("../share/psess/skills"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills"),
     ];
     let source = candidates

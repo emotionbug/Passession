@@ -1,5 +1,5 @@
 [package]
-name = "paseo-xtask"
+name = "psess-xtask"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,8 +15,8 @@ dirs = "7"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
-paseo-client = { path = "../packages/client" }
-paseo-protocol = { path = "../packages/protocol" }
+psess-client = { path = "../packages/client" }
+psess-protocol = { path = "../packages/protocol" }
 rand = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "multipart"] }

@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     common::{PanelTarget, UiContext, json as j, tr, tr_args},
-    shell::{PaseoShell, ui::Ui},
+    shell::{PsessShell, ui::Ui},
 };
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE: usize = 8;
@@ -28,7 +28,7 @@ fn title(row: &Value) -> String {
     format!("{}  {}", short(sha), j::text(row, "subject"))
 }
 
-pub(super) fn open(shell: &mut PaseoShell, _cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, _cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(session) = Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

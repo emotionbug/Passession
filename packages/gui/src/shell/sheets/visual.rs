@@ -4,9 +4,9 @@ mod report;
 
 use super::{Field, Sheet, SheetFlow, SheetOps, desk, inbox, workflows::Body};
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreState};
+use psess_gui_core::{CoreError, CoreState};
 use report::Report;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -96,7 +96,7 @@ fn project<'a>(state: &'a CoreState, target: &PanelTarget) -> Option<&'a str> {
     desk::project(host, target)
 }
 
-pub(super) fn open(shell: &mut PaseoShell, _cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(super) fn open(shell: &mut PsessShell, _cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(project) = project(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
@@ -243,7 +243,7 @@ impl Sheet for Visual {
     fn can_go_back(&self) -> bool {
         self.page != Page::Form && self.pending.is_none()
     }
-    fn sync(&mut self, _shell: &PaseoShell, state: &CoreState) {
+    fn sync(&mut self, _shell: &PsessShell, state: &CoreState) {
         self.available = project(state, &self.target) == Some(self.project.as_str());
     }
     fn draw(

@@ -27,10 +27,10 @@ Only direct `.yml` children of `.paseo/workflows/` are workflows. Each file cont
 
 ```yaml
 environments:
-  paseo:
+  psess:
     kind: daemon
     daemon: laptop
-    cwd: /Users/you/code/paseo
+    cwd: /Users/you/code/psess
   hub:
     kind: daemon
     daemon: devbox
@@ -71,7 +71,7 @@ environments:
     cwd: /workspace/project
 ```
 
-Prepare separate directories outside Paseo when executions must not share files. An existing externally managed Git worktree can be selected by its path. Paseo does not create per-execution branches or delete/migrate existing directories.
+Prepare separate directories outside PSESS when executions must not share files. An existing externally managed Git worktree can be selected by its path. PSESS does not create per-execution branches or delete/migrate existing directories.
 
 An environment is a complete named object. A step selects its name; objects are not inherited, merged, or partially overridden.
 
@@ -83,13 +83,13 @@ Each agent is one complete provider configuration:
 | ------------------ | -------- | ---------------------------------------------------------------------- |
 | `provider`         | yes      | Provider ID. Hub runs unattended, so `claude`, `codex`, or `opencode`. |
 | `model`            | no       | Provider model ID.                                                     |
-| `mode`             | no       | Paseo mode ID.                                                         |
+| `mode`             | no       | PSESS mode ID.                                                         |
 | `thinkingOptionId` | no       | Provider thinking option.                                              |
 | `options`          | no       | JSON-safe provider-native options, preserving names and nesting.       |
 
 A named selection preserves the complete object, including structured options. Named agents have no parent, patch, or per-step override.
 
-Hub passes `model`, `mode`, `thinkingOptionId`, and `options` to the Paseo daemon without renaming or flattening provider fields. The selected daemon validates them against its current provider schema when the trigger is saved or deployed, so a value it does not offer is refused then rather than at the first run; Hub does not translate provider-native options. See [Saving checks the agent against the daemon](/docs/hub/triggers#saving-checks-the-agent-against-the-daemon).
+Hub passes `model`, `mode`, `thinkingOptionId`, and `options` to the PSESS daemon without renaming or flattening provider fields. The selected daemon validates them against its current provider schema when the trigger is saved or deployed, so a value it does not offer is refused then rather than at the first run; Hub does not translate provider-native options. See [Saving checks the agent against the daemon](/docs/hub/triggers#saving-checks-the-agent-against-the-daemon).
 
 ## Workflow files
 
@@ -105,7 +105,7 @@ inputs:
   repo:
     type: string
     required: true
-    choices: [paseo, hub]
+    choices: [psess, hub]
 steps:
   - id: inspect
     environment: ${{ paseo.inputs.repo }}
@@ -264,7 +264,7 @@ A follow-up steers the active agent without extending its runtime deadline or cr
 
 ### Upgrading
 
-Upgrade the connected Paseo daemons before enabling the new Hub version. Hub requires the daemon's ordinary agent RPC and request receipt capabilities; an older host produces an actionable dispatch error.
+Upgrade the connected PSESS daemons before enabling the new Hub version. Hub requires the daemon's ordinary agent RPC and request receipt capabilities; an older host produces an actionable dispatch error.
 
 Hub's database migration adds sessions and nullable execution associations. Existing executions retain their saved launch contract and execution-specific MCP endpoint until they finish. New arrivals for existing self-contained trigger documents use the conversation default. Historical agents are not backfilled into sessions.
 

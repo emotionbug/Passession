@@ -9,8 +9,8 @@
     <key>CFBundleExecutable</key><string>PassessionShare</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleShortVersionString</key><string>$(PASEO_VERSION)</string>
-    <key>CFBundleVersion</key><string>$(PASEO_BUILD_NUMBER)</string>
+    <key>CFBundleShortVersionString</key><string>$(PSESS_VERSION)</string>
+    <key>CFBundleVersion</key><string>$(PSESS_BUILD_NUMBER)</string>
     <key>MinimumOSVersion</key><string>$(MINIMUM_OS_VERSION)</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>NSExtension</key>

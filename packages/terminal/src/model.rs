@@ -10,7 +10,7 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-/// The SGR attributes Paseo presents and serializes.
+/// The SGR attributes PSESS presents and serializes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct CellStyle {

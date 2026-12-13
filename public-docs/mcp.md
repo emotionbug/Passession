@@ -1,6 +1,6 @@
 ---
 title: MCP reference
-description: Reference for the Paseo tools available to bound agents and owner MCP clients.
+description: Reference for the PSESS tools available to bound agents and owner MCP clients.
 nav: MCP reference
 order: 34
 category: Orchestration
@@ -8,25 +8,25 @@ category: Orchestration
 
 # MCP reference
 
-[Enable Paseo tools](/docs/orchestration#get-started) to give a launched session the **agent-bound** catalog. **Owner MCP** is the unbound catalog for a human or an integration acting as the daemon owner. The catalogs differ: bound agents discover models and delegate on connected daemons, and can set heartbeats for themselves. Owner MCP retains local provider and profile discovery and new-agent schedule management.
+[Enable PSESS tools](/docs/orchestration#get-started) to give a launched session the **agent-bound** catalog. **Owner MCP** is the unbound catalog for a human or an integration acting as the daemon owner. The catalogs differ: bound agents discover models and delegate on connected daemons, and can set heartbeats for themselves. Owner MCP retains local provider and profile discovery and new-agent schedule management.
 
 ## Configuration
 
 | Setting                       | Default | Purpose                                            |
 | ----------------------------- | ------- | -------------------------------------------------- |
 | `daemon.mcp.enabled`          | `true`  | Run the MCP server.                                |
-| `daemon.mcp.injectIntoAgents` | `false` | Give agents launched by Paseo access to its tools. |
+| `daemon.mcp.injectIntoAgents` | `false` | Give agents launched by PSESS access to its tools. |
 
-Depending on the provider, Paseo delivers tools through its native tool interface or MCP. The capabilities are the same. Start a new agent or reload an existing one after changing injection settings.
+Depending on the provider, PSESS delivers tools through its native tool interface or MCP. The capabilities are the same. Start a new agent or reload an existing one after changing injection settings.
 
-## Limit Paseo tools by provider
+## Limit PSESS tools by provider
 
-Use provider policies when different agent profiles should receive different Paseo tools. Enable
+Use provider policies when different agent profiles should receive different PSESS tools. Enable
 tool injection globally, then add `paseoTools` to the exact provider IDs you launch:
 
 ```json
 {
-  "$schema": "https://paseo.sh/schemas/paseo.config.v1.json",
+  "$schema": "https://paseo.sh/schemas/psess.config.v1.json",
   "version": 1,
   "daemon": {
     "mcp": {
@@ -59,7 +59,7 @@ tool injection globally, then add `paseoTools` to the exact provider IDs you lau
 }
 ```
 
-Run `paseo reload` after editing `~/.paseo/config.json`, then start a new agent or reload an
+Run `psess reload` after editing `~/.psess/config.json`, then start a new agent or reload an
 existing one. A running session keeps the catalog it received at launch.
 
 Omitting `paseoTools` enables the full agent-bound catalog. Set `enabled` to `false` to remove it,
@@ -76,9 +76,9 @@ that can access the host through a shell.
 ## Mental model
 
 Use the current provider's native subagent tools for local delegation, when available. The
-agent-bound Paseo catalog offers cross-daemon delegation, not local equivalents of those tools.
+agent-bound PSESS catalog offers cross-daemon delegation, not local equivalents of those tools.
 Remote creation requires a directory that already exists on the destination. Directory selection
-does not change parentage. Paseo does not create Git worktrees or prepare branches for sessions.
+does not change parentage. PSESS does not create Git worktrees or prepare branches for sessions.
 
 MCP does not expose an agent-detach tool. Detaching is a manual user action in the app or CLI.
 
@@ -238,7 +238,7 @@ title leaves the row labelled **Eval**, without using code or output as its titl
 
 ### Scripts
 
-Configured `paseo.json` scripts are managed in the app or with [`paseo script`](/docs/cli#scripts), not through MCP. For a one-off command or multiline script on a connected daemon, use `run_remote_command`.
+Configured `psess.json` scripts are managed in the app or with [`psess script`](/docs/cli#scripts), not through MCP. For a one-off command or multiline script on a connected daemon, use `run_remote_command`.
 
 ### Terminals
 
@@ -359,7 +359,7 @@ New-agent runs archive their sessions and stop owned terminals when they end by 
 
 ### Agent profiles
 
-Owner MCP only. The bound catalog cannot look up saved Paseo profiles.
+Owner MCP only. The bound catalog cannot look up saved PSESS profiles.
 
 | Tool            | Function                                                                                                                           |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -367,7 +367,7 @@ Owner MCP only. The bound catalog cannot look up saved Paseo profiles.
 
 `list_profiles` describes the calling daemon. Use `notes` to guide your choice of settings.
 These notes do not tell you what is available on a connected destination. Provider-native
-subagents use their provider's settings, not Paseo profiles.
+subagents use their provider's settings, not PSESS profiles.
 
 `create_agent` takes explicit `provider/model`, not a `profile` parameter. Use `list_models` on
 the calling daemon to fill in a missing model when launching there. For a connected destination,

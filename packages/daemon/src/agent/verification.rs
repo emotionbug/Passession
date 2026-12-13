@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{git::command, state::AppState, transport::RequestContext};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::agent_team::Role;
+use psess_protocol::agent_team::Role;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

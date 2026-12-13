@@ -88,7 +88,7 @@ pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Op
                 "Use /session info or the Account picker. Replacing or deleting the native OMP session here is unsafe.",
             )
         }
-        name if name.starts_with("paseo-account-") || name.starts_with("paseo-catalog-") => {
+        name if name.starts_with("psess-account-") || name.starts_with("psess-catalog-") => {
             Some("This is an internal Passession command.")
         }
         _ => None,
@@ -996,7 +996,7 @@ pub(super) fn withdrawn_messages(queue: &Value) -> Option<Value> {
                 .as_array()
                 .is_some_and(|images| !images.is_empty());
             if let Some(text) = entry["text"].as_str().filter(|s| !s.is_empty()) {
-                if text.starts_with("<paseo-system") {
+                if text.starts_with("<psess-system") || text.starts_with("<paseo-system") {
                     session_message = true;
                 } else {
                     let _ = write!(body, "\n• {text}");

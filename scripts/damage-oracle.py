@@ -113,7 +113,7 @@ class Display:
                 continue
             name = c.c_char_p()
             if fetch_name(self.d, window, c.byref(name)) and name:
-                if name.value in (b'Paseo', b'Passession'):
+                if name.value in (b'PSESS', b'Passession'):
                     matches.append(window)
                 free(c.cast(name, P))
         if len(matches) > 1:
@@ -121,7 +121,7 @@ class Display:
             frames = {ancestor for child in matches for ancestor in self.ancestors(child)}
             matches = [window for window in matches if window not in frames]
         if len(matches) > 1:
-            raise RuntimeError('More than one new Paseo window; refusing to inject input')
+            raise RuntimeError('More than one new PSESS window; refusing to inject input')
         return next(iter(matches), None)
 
     def ancestors(self, window):
@@ -197,7 +197,7 @@ class Display:
         self.touch(x, y, [(0, 0), (2, 0)])
 
     def touch(self, x, y, positions):
-        atom = intern_atom(self.d, b'PASEO_DAMAGE_ORACLE_TOUCH', 1)
+        atom = intern_atom(self.d, b'PSESS_DAMAGE_ORACLE_TOUCH', 1)
         if not atom:
             raise RuntimeError('The debug client does not expose the damage oracle touch mover')
         for phase, distance in positions:
@@ -310,9 +310,9 @@ def phase(name, log, display, run, output, settle=0.65):
         if before == image.tobytes():
             print(f'{name}: unchanged final pixels', flush=True)
     text = slog(log, start)
-    oracle = re.findall(r'^paseo_damage frame=\d+ result=(full|equal|mismatch|error)', text, re.M)
+    oracle = re.findall(r'^psess_damage frame=\d+ result=(full|equal|mismatch|error)', text, re.M)
     # The first one-second bucket can begin before this phase.
-    buckets = re.findall(r'PASEO_FRAME_TRACE .*?render_frames=(\d+).*?render_ms=([\d.]+)', text)[1:]
+    buckets = re.findall(r'PSESS_FRAME_TRACE .*?render_frames=(\d+).*?render_ms=([\d.]+)', text)[1:]
     frames = sum(int(count) for count, _ in buckets)
     timing = (f'{sum(float(ms) for _, ms in buckets) / frames:.3f} ms/frame'
               if frames else 'no complete timing samples')
@@ -415,31 +415,31 @@ def run(args, case):
             'MESA_LOADER_DRIVER_OVERRIDE', 'GALLIUM_DRIVER')
     env = {key: os.environ[key] for key in keys if key in os.environ}
     env.update(PATH='/usr/bin:/bin', LANG='C.UTF-8', LC_ALL='C.UTF-8')
-    for key, name in {'HOME': 'home', 'PASEO_HOME': 'paseo', 'XDG_CONFIG_HOME': 'config', 'XDG_DATA_HOME': 'data', 'XDG_STATE_HOME': 'state', 'XDG_CACHE_HOME': 'cache', 'XDG_RUNTIME_DIR': 'runtime', 'TMPDIR': 'tmp'}.items():
+    for key, name in {'HOME': 'home', 'PSESS_HOME': 'psess', 'XDG_CONFIG_HOME': 'config', 'XDG_DATA_HOME': 'data', 'XDG_STATE_HOME': 'state', 'XDG_CACHE_HOME': 'cache', 'XDG_RUNTIME_DIR': 'runtime', 'TMPDIR': 'tmp'}.items():
         directory = case / name
         directory.mkdir(mode=0o700)
         env[key] = str(directory)
-    env.update(GDK_BACKEND='x11', XDG_SESSION_TYPE='x11', XDG_CURRENT_DESKTOP='PaseoDamageOracle', GIO_USE_VFS='local', GTK_USE_PORTAL='0', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1', PASEO_NODE_ENV='development', PASEO_FRAME_TRACE='1')
-    env['PASEO_DAMAGE_ORACLE_TOUCH'] = '1'
+    env.update(GDK_BACKEND='x11', XDG_SESSION_TYPE='x11', XDG_CURRENT_DESKTOP='PsessDamageOracle', GIO_USE_VFS='local', GTK_USE_PORTAL='0', GSETTINGS_BACKEND='memory', NO_AT_BRIDGE='1', PSESS_NODE_ENV='development', PSESS_FRAME_TRACE='1')
+    env['PSESS_DAMAGE_ORACLE_TOUCH'] = '1'
     if not args.profile:
-        env['PASEO_VERIFY_DAMAGE'] = '1'
-        env['PASEO_DAMAGE_DUMP_DIR'] = str(case)
+        env['PSESS_VERIFY_DAMAGE'] = '1'
+        env['PSESS_DAMAGE_DUMP_DIR'] = str(case)
     if args.full:
-        env['PASEO_FULL_REDRAW'] = '1'
+        env['PSESS_FULL_REDRAW'] = '1'
     settings = {'daemon': {'startDaemonIfNotRunning': False}}
     write_json(case / 'data/sh.paseo.sessions.desktop/desktop-settings.json', settings)
     manifest = case / 'native-runtime.json'
     write_json(manifest, {'executable': str(args.cli), 'workingDirectory': str(args.cli.parent)})
-    env['PASEO_DESKTOP_RUNTIME'] = str(manifest)
+    env['PSESS_DESKTOP_RUNTIME'] = str(manifest)
     project = case / 'project'
     subprocess.run(['git', 'init', '-q', str(project)], check=True, env=env)
-    seed(case / 'paseo', project, args.compact)
+    seed(case / 'psess', project, args.compact)
     log = case / 'app.log'
     app = None
     display = Display(args.dpr)
     with (case / 'daemon-cli.log').open('w') as cli_log:
         def cli(*arguments, check=True):
-            subprocess.run([args.cli, *arguments, '--home', env['PASEO_HOME'], '--json'], timeout=20, env=env, cwd=project, check=check, stdout=cli_log, stderr=cli_log)
+            subprocess.run([args.cli, *arguments, '--home', env['PSESS_HOME'], '--json'], timeout=20, env=env, cwd=project, check=check, stdout=cli_log, stderr=cli_log)
 
         try:
             cli('daemon', 'start')
@@ -449,7 +449,7 @@ def run(args, case):
             else:
                 cli('run', '--provider', 'mock', '--title', 'Damage live spinner', '--cwd', str(project), '--detach', prompt)
             with log.open('w') as output:
-                app = subprocess.Popen([args.app, f'paseo://h/{SERVER}/agent/{PARENT}'], cwd=args.app.parent, env=env, stdout=output, stderr=output)
+                app = subprocess.Popen([args.app, f'psess://h/{SERVER}/agent/{PARENT}'], cwd=args.app.parent, env=env, stdout=output, stderr=output)
             for _ in range(250):
                 display.window = display.find_app()
                 if display.window is not None:
@@ -528,8 +528,8 @@ def main():
     bus = os.environ.get('DBUS_SESSION_BUS_ADDRESS')
     # dbus-run-session sets this sentinel; never enumerate/terminate processes
     # on the user's desktop bus, even if a wrapper passes an address by mistake.
-    if not bus or not os.environ.get('PASEO_ORACLE_PRIVATE_BUS') or bus.startswith('unix:path=/run/user/'):
-        parser.error('Use dbus-run-session -- env PASEO_ORACLE_PRIVATE_BUS=1 ...')
+    if not bus or not os.environ.get('PSESS_ORACLE_PRIVATE_BUS') or bus.startswith('unix:path=/run/user/'):
+        parser.error('Use dbus-run-session -- env PSESS_ORACLE_PRIVATE_BUS=1 ...')
     try:
         with tempfile.TemporaryDirectory(prefix='damage-oracle-', dir=ROOT / 'target') as case:
             run(args, Path(case))

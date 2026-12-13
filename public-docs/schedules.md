@@ -10,7 +10,7 @@ category: Schedules
 
 A schedule starts a new agent for you on a cron cadence: at this time, run this prompt, in this repo, with these agent settings.
 
-Paseo also has **heartbeats**. A heartbeat sends a recurring prompt back into one existing agent so it can reassess and continue the same conversation.
+PSESS also has **heartbeats**. A heartbeat sends a recurring prompt back into one existing agent so it can reassess and continue the same conversation.
 
 Both concepts use the same cron engine, but their product surfaces stay separate:
 
@@ -32,7 +32,7 @@ Both run on a cadence you set. To start an agent from an external event instead 
 ## Ways to create one
 
 - **In the app** — open the Schedules view and choose agent settings, a cron cadence, a repo, and a prompt.
-- **[From the CLI](/docs/schedules-cli)** — use `paseo schedule create` for headless boxes and scripts.
+- **[From the CLI](/docs/schedules-cli)** — use `psess schedule create` for headless boxes and scripts.
 - **[Over owner MCP](/docs/mcp#schedules-and-heartbeats)** — create and manage new-agent schedules programmatically.
 
 In an agent chat, [ask for a heartbeat](/docs/schedules-chat) to continue that conversation. The agent-bound MCP tools cannot manage schedules that start new agents.
@@ -41,6 +41,6 @@ In an agent chat, [ask for a heartbeat](/docs/schedules-chat) to continue that c
 
 Each new-agent schedule run starts a session in the configured existing directory. Runs share that directory's files, so coordinate overlapping edits or choose separate directories for independent jobs.
 
-**Archive on finish** is on by default: when the run ends, Paseo archives its session and stops its terminals. To keep subsequent run sessions active, open the schedule in the app's Schedules view, turn off **Archive on finish**, and save. Archiving never deletes the directory or its files.
+**Archive on finish** is on by default: when the run ends, PSESS archives its session and stops its terminals. To keep subsequent run sessions active, open the schedule in the app's Schedules view, turn off **Archive on finish**, and save. Archiving never deletes the directory or its files.
 
 The stored option is `target.config.archiveOnFinish`, a boolean that defaults to `true` when omitted. The CLI and MCP schedule tools do not expose this option; use the app to change it. Heartbeats use an existing agent and do not have this option.

@@ -166,7 +166,7 @@ pub(super) async fn handle(
                         if !supports(context, "projected_subagent_timeline") {
                             payload["hasOlder"] = json!(false);
                             payload["hasNewer"] = json!(false);
-                            payload["rows"] = json!([{"seq":payload["window"]["maxSeq"],"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"item":{"type":"assistant_message","text":"Please upgrade the Paseo app to view this subagent conversation."}}]);
+                            payload["rows"] = json!([{"seq":payload["window"]["maxSeq"],"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),"item":{"type":"assistant_message","text":"Please upgrade the PSESS app to view this subagent conversation."}}]);
                         }
                     } else {
                         let agent = manager

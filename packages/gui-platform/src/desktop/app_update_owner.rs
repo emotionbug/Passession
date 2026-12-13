@@ -1,5 +1,5 @@
 use super::{Shared, app_update, daemon_service};
-use paseo_client::desktop_app_bridge::{Method, Owner, Refusal};
+use psess_client::desktop_app_bridge::{Method, Owner, Refusal};
 use serde_json::Value;
 use std::{io, path::Path, sync::Arc, time::Duration};
 

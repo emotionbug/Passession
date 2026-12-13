@@ -14,7 +14,7 @@ use super::markdown;
 use super::paint::Draw;
 use super::tools::{detail_blocks, detail_is_full_bleed};
 use makepad_widgets::*;
-use paseo_gui_platform::webview::{WebTheme, WebView, WebViewOptions};
+use psess_gui_platform::webview::{WebTheme, WebView, WebViewOptions};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 
@@ -56,7 +56,7 @@ pub fn elicitation_url(request: &Value) -> Option<String> {
         return None;
     }
     let raw = get(get(request, "input"), "url").as_str()?;
-    paseo_protocol::helpers::mcp_elicitation_url(raw).map(Into::into)
+    psess_protocol::helpers::mcp_elicitation_url(raw).map(Into::into)
 }
 
 pub(crate) const OPEN_ELICITATION_URL: &str = "mcp_open_url";

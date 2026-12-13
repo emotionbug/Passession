@@ -8,9 +8,9 @@ category: Plugins
 
 # Migrate a plugin to the native backend runtime
 
-This is the **0.13.1 source migration**, not a publication announcement. Existing JavaScript/TypeScript plugins are **not executable in the new runtime**. The daemon rejects legacy runtime manifests with an actionable native migration error while preserving installation records and settings. It does not load a Node worker, install an interpreter, or silently delete/enable old plugins. `PASEO_PLUGIN_NODE` and `PASEO_PLUGIN_WORKER` are not migration mechanisms.
+This is the **0.13.1 source migration**, not a publication announcement. Existing JavaScript/TypeScript plugins are **not executable in the new runtime**. The daemon rejects legacy runtime manifests with an actionable native migration error while preserving installation records and settings. It does not load a Node worker, install an interpreter, or silently delete/enable old plugins. `PSESS_PLUGIN_NODE` and `PSESS_PLUGIN_WORKER` are not migration mechanisms.
 
-The migration is a real port, not renaming an entry or changing a version requirement. Existing Rust built-ins remain native; Kiro remains disabled and is not part of these instructions. External agent CLIs are separate products, not Paseo's plugin runtime.
+The migration is a real port, not renaming an entry or changing a version requirement. Existing Rust built-ins remain native; Kiro remains disabled and is not part of these instructions. External agent CLIs are separate products, not PSESS's plugin runtime.
 
 ## 1. Classify the plugin
 
@@ -20,7 +20,7 @@ The migration is a real port, not renaming an entry or changing a version requir
 | Lifecycle events/transforms | `Plugin::on`/`before`, cancellation and owned-resource cleanup. |
 | Settings schemas/migrations | `SettingsDefinition`, `Plugin::settings`, compatible stored envelopes and revisions. |
 | Direct provider | `Provider`/`Connection`, real session events, permissions and cleanup. |
-| ACP adapter | `paseo_plugin::acp::AcpProvider` with a command or owned stream; port vendor extensions to `AcpTransformer`. This replaces `runAcpProvider` behavior, not its JavaScript source API. |
+| ACP adapter | `psess_plugin::acp::AcpProvider` with a command or owned stream; port vendor extensions to `AcpTransformer`. This replaces `runAcpProvider` behavior, not its JavaScript source API. |
 | Usage discovery/fetch | `UsageSource`, explicit input validation and account/credential boundaries. |
 | Screens, panels, sidebar/header components, attachment pickers, themes | No executable client plugin equivalent. Remove obsolete UI registrations. |
 | React timeline transforms/renderers | Emit standard protocol items; do not require extension code to read important output. |
@@ -30,14 +30,14 @@ Native Markdown/source views and configuration descriptors are product features/
 
 ## 2. Build a native executable
 
-Use `paseo plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` as a starting point, then port the actual behavior. The project contains `Cargo.toml`, `src/main.rs`, `paseo-plugin.json` and author docs. Use Rust 1.100+, edition 2024, and the real `paseo-plugin` crate; do not add a dependency on an unpublished registry version.
+Use `psess plugin init <new-empty-directory> --sdk-path <checkout>/packages/plugin` as a starting point, then port the actual behavior. The project contains `Cargo.toml`, `src/main.rs`, `paseo-plugin.json` and author docs. Use Rust 1.100+, edition 2024, and the real `psess-plugin` crate; do not add a dependency on an unpublished registry version.
 
 ```json
 {
   "id": "review-tools",
   "runtime": "native",
   "requirements": { "paseo": ">=0.13.1" },
-  "server": { "executable": "target/release/paseo-plugin-server", "args": [] },
+  "server": { "executable": "target/release/psess-plugin-server", "args": [] },
   "build": [["cargo", "build", "--release", "--target-dir", "target"]]
 }
 ```
@@ -55,9 +55,9 @@ Port I/O and dependencies to Rust, then remove obsolete runtime entries, package
 | `on`/`before` callbacks | Async `(Value, Context) -> Result<Value>`; before input is `{request: ...}`, null preserves it. |
 | Returned cleanup callback | `Plugin::cleanup`; observe `Context::cancellation`. |
 | `defineSettings`/`registerSettings` | `SettingsDefinition::new(...).migrate(...)`, `Plugin::settings`. |
-| Server-side Paseo client | `context.daemon.client().await?` gives `Arc<paseo_client::DaemonClient>`. |
-| Provider registration | `paseo_plugin::provider::{Provider, Connection, Events, Metadata}`. |
-| Usage registration | `UsageSource::new`, `Plugin::usage_source`; `paseo_plugin::usage` helpers/types. |
+| Server-side PSESS client | `context.daemon.client().await?` gives `Arc<psess_client::DaemonClient>`. |
+| Provider registration | `psess_plugin::provider::{Provider, Connection, Events, Metadata}`. |
+| Usage registration | `UsageSource::new`, `Plugin::usage_source`; `psess_plugin::usage` helpers/types. |
 | JavaScript process helpers | Real Rust process ownership and platform-specific cleanup, not compatibility shims. |
 
 Author SDK: [packages/plugin](../../packages/plugin/src/lib.rs); host: [daemon plugins](../../packages/daemon/src/plugins.rs); client: [Rust SDK reference](../sdk/reference.md). No old SDK export implies UI support.
@@ -78,10 +78,10 @@ Use directory, Git, Cargo or checksum-pinned HTTPS release sources. Old npm sour
 
 For an explicit non-destructive **directory runtime migration**:
 
-1. Disable the old installation with `paseo plugin disable <id>`.
+1. Disable the old installation with `psess plugin disable <id>`.
 2. Separately obtain/build a trusted native port and run its `--validate <directory> <daemon-version>`.
 3. Back up the selected daemon configuration/settings. Edit only the existing `plugins[<id>]` configuration entry to `{"source":"directory","path":"/absolute/path/to/native-plugin","enabled":false}`, preserving the installation ID and every other configuration entry.
-4. Apply the configuration with `paseo reload --json`, then deliberately enable/reload the same ID and inspect status/logs.
+4. Apply the configuration with `psess reload --json`, then deliberately enable/reload the same ID and inspect status/logs.
 
 This keeps `plugin-settings/<id>` and old managed receipts/files. It does **not** migrate the old managed source record; source-management commands can continue to report the legacy-source migration error. A managed receipt/source replacement workflow is a separate missing capability, not something to hide by deleting records. Use a test copy first and keep backups before migrating real data.
 
@@ -95,12 +95,12 @@ For a scaffold-shaped project, on an isolated test host:
 
 ```sh
 cargo build --release --target-dir target
-./target/release/paseo-plugin-server --validate . 0.13.1
-paseo plugin install /absolute/path/to/native-plugin
-paseo plugin ls <installed-id>
-paseo plugin logs <installed-id>
+./target/release/psess-plugin-server --validate . 0.13.1
+psess plugin install /absolute/path/to/native-plugin
+psess plugin ls <installed-id>
+psess plugin logs <installed-id>
 ```
 
-Use the actual executable name and `.exe` on Windows. After edits, rebuild and `paseo plugin reload <installed-id>`. Both root `pluginsEnabled` and installation enablement must allow execution. Exercise every retained RPC, hook, setting/migration, usage source and real provider turn/permission path, including cleanup while active. `running` and successful validation are not behavioral coverage. No publication, deployment or test execution is claimed here.
+Use the actual executable name and `.exe` on Windows. After edits, rebuild and `psess plugin reload <installed-id>`. Both root `pluginsEnabled` and installation enablement must allow execution. Exercise every retained RPC, hook, setting/migration, usage source and real provider turn/permission path, including cleanup while active. `running` and successful validation are not behavioral coverage. No publication, deployment or test execution is claimed here.
 
 The repository's maintained runnable example is [workspace-inspector](index.md#run-the-repository-example), not the old JavaScript example directories. Former client-only examples cannot be made useful by adding a no-op backend; state the unsupported feature plainly.

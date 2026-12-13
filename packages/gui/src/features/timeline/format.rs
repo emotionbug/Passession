@@ -150,7 +150,7 @@ pub fn overview_summary(summary: &OverviewSummary) -> String {
         (summary.read_file_count, "toolCallGroup.readFiles"),
         (summary.search_count, "toolCallGroup.searches"),
         (summary.other_tool_count, "toolCallGroup.otherTools"),
-        (summary.paseo_call_count, "toolCallGroup.paseoCalls"),
+        (summary.psess_call_count, "toolCallGroup.psessCalls"),
     ] {
         if count > 0 {
             let suffix = if count == 1 { "one" } else { "other" };

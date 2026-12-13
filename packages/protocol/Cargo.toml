@@ -1,10 +1,10 @@
 [package]
-name = "paseo-protocol"
+name = "psess-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Paseo wire contracts, shared metadata, binary frames and endpoint cryptography"
+description = "PSESS wire contracts, shared metadata, binary frames and endpoint cryptography"
 
 [dependencies]
 base64 = "0.23"

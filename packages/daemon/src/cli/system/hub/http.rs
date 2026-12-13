@@ -44,7 +44,7 @@ impl HubHttp {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = tokio::select! {_=self.cancel.cancelled()=>return Err(error("CANCELLED","Hub operation cancelled")),response=request.send()=>response.map_err(|_|error("HUB_NETWORK_ERROR",format!("Could not reach Paseo Hub at {origin}. Check the Hub URL and network connection.")))?};
+        let response = tokio::select! {_=self.cancel.cancelled()=>return Err(error("CANCELLED","Hub operation cancelled")),response=request.send()=>response.map_err(|_|error("HUB_NETWORK_ERROR",format!("Could not reach PSESS Hub at {origin}. Check the Hub URL and network connection.")))?};
         let status = response.status().as_u16();
         if status != expected {
             let is_problem = response
@@ -145,7 +145,7 @@ impl HubHttp {
                 .await;
             let outcome = match outcome {
                 Err(e)
-                    if e.downcast_ref::<paseo_client::ClientError>()
+                    if e.downcast_ref::<psess_client::ClientError>()
                         .is_some_and(|e| e.code == "HUB_NETWORK_ERROR") =>
                 {
                     continue;

@@ -117,10 +117,10 @@ static VERIFY_DAMAGE: LazyLock<bool> = LazyLock::new(|| {
             fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
         }
         let mut value = [0 as c_char; 92]; // PROP_VALUE_MAX
-        let len = unsafe { __system_property_get(c"debug.paseo.verify_damage".as_ptr(), value.as_mut_ptr()) };
+        let len = unsafe { __system_property_get(c"debug.psess.verify_damage".as_ptr(), value.as_mut_ptr()) };
         if len == 1 && value[0] == b'1' as c_char { return true; }
     }
-    std::env::var_os("PASEO_VERIFY_DAMAGE").is_some_and(|value| value == "1")
+    std::env::var_os("PSESS_VERIFY_DAMAGE").is_some_and(|value| value == "1")
 });
 
 impl EglWindowDamage {
@@ -263,7 +263,7 @@ impl EglWindowDamage {
     }
 
     fn oracle_error(&self, frame: &mut Frame, error: &'static str) {
-        log_oracle(format_args!("paseo_damage oracle_error frame={} reason={error}", self.frame + 1));
+        log_oracle(format_args!("psess_damage oracle_error frame={} reason={error}", self.frame + 1));
         if frame.oracle_result != OracleResult::Mismatch {
             frame.oracle_result = OracleResult::Error;
         }
@@ -281,18 +281,18 @@ impl EglWindowDamage {
             bounds = bounds.union(DamageRect { x0: x, y0: y, x1: x + 1, y1: y + 1 });
             pixels += 1;
         }
-        log_oracle(format_args!("paseo_damage mismatch_detail frame={} repair={:?} first_pixel={first:?} bbox={:?} pixels={pixels}",
+        log_oracle(format_args!("psess_damage mismatch_detail frame={} repair={:?} first_pixel={first:?} bbox={:?} pixels={pixels}",
             self.frame + 1, frame.logical.egl(), bounds.egl()));
         if let Some((x, y, ..)) = first {
             self.scene.log_pixel(cx, self.frame + 1, (x, y), frame.logical);
         }
         #[cfg(target_os = "linux")]
         if self.oracle.mismatch_count < 4 {
-            if let Some(dir) = std::env::var_os("PASEO_DAMAGE_DUMP_DIR") {
+            if let Some(dir) = std::env::var_os("PSESS_DAMAGE_DUMP_DIR") {
                 for (name, bytes) in [("partial", &self.oracle.candidate), ("reference", &self.oracle.reference)] {
                     let file = std::path::Path::new(&dir).join(format!("{}-{}x{}-{name}.rgba", self.frame + 1, frame.size[0], frame.size[1]));
                     if let Err(error) = std::fs::write(&file, bytes) {
-                        log_oracle(format_args!("paseo_damage could not dump {file:?}: {error}"));
+                        log_oracle(format_args!("psess_damage could not dump {file:?}: {error}"));
                     }
                 }
             }
@@ -333,14 +333,14 @@ impl EglWindowDamage {
             self.oracle.results[frame.oracle_result as usize] += 1;
             if self.frame == 1 || self.frame.is_multiple_of(120) {
                 let [full, equal, mismatch, error] = std::mem::take(&mut self.oracle.results);
-                log_oracle(format_args!("paseo_damage summary frame={} full={full} equal={equal} mismatch={mismatch} error={error} age={} egl_fallback={} logical_full={:?} size={}x{}",
+                log_oracle(format_args!("psess_damage summary frame={} full={full} equal={equal} mismatch={mismatch} error={error} age={} egl_fallback={} logical_full={:?} size={}x{}",
                     self.frame, frame.age, frame.egl_fallback, frame.logical_full, frame.size[0], frame.size[1]));
             }
             if !matches!(frame.oracle_result, OracleResult::Mismatch | OracleResult::Error) {
                 return;
             }
         }
-        log_oracle(format_args!("paseo_damage frame={} result={} age={} egl_fallback={} logical_full={:?} size={}x{} repair={:?} logical={:?}",
+        log_oracle(format_args!("psess_damage frame={} result={} age={} egl_fallback={} logical_full={:?} size={}x{} repair={:?} logical={:?}",
             self.frame, frame.oracle_result.label(), frame.age, frame.egl_fallback, frame.logical_full,
             frame.size[0], frame.size[1], frame.repair.egl(), frame.logical.egl()));
     }

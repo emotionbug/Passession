@@ -1,7 +1,7 @@
 use super::plan::{self, Plan, TargetPlan};
 use crate::{app_updater, build as daemon, common::*, gui, libraries, package, signing, tailnet};
 use anyhow::{Context, Result, bail, ensure};
-use paseo_protocol::components::{
+use psess_protocol::components::{
     ArtifactRef, ComponentId, ComponentIdentity, ComponentRef, PackageRef, TargetInventory,
     validate_component, validate_relative_image, validate_target_inventory,
 };
@@ -265,13 +265,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     // Select the target before any worker threads exist, without mutating the
     // process environment. Compiler children inherit the same explicit identity.
     if matches!(build_target.platform, "linux" | "windows" | "macos")
-        && env::var("PASEO_BUILD_TARGET").as_deref() != Ok(target_name)
+        && env::var("PSESS_BUILD_TARGET").as_deref() != Ok(target_name)
     {
         return crate::common::run(
             command(env::current_exe()?)?
                 .args(["components", "build"])
                 .args(args)
-                .env("PASEO_BUILD_TARGET", target_name),
+                .env("PSESS_BUILD_TARGET", target_name),
         );
     }
     let plan = plan::read(Path::new(path))?;
@@ -361,18 +361,18 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             process
                 .args(["components", "compile", &target.target, id.as_str()])
                 .arg(&object)
-                .env("PASEO_NATIVE_RELEASE", "1")
-                .env("PASEO_RELEASE_CHANNEL", &plan.channel)
-                .env("PASEO_UPDATE_REPOSITORY", REPOSITORY)
-                .env("PASEO_VERSION", &identity.version)
-                .env("PASEO_DAEMON_VERSION", &identity.version)
-                .env("PASEO_BUILD_SOURCE_SHA", &identity.source_sha)
-                .env("PASEO_COMPONENT_VERSION", &identity.version)
-                .env("PASEO_COMPONENT_SOURCE_SHA", &identity.source_sha)
-                .env("PASEO_COMPONENT_INPUT_HASH", &identity.input_hash)
-                .env("PASEO_COMPONENT_ABI", identity.abi_version.to_string());
+                .env("PSESS_NATIVE_RELEASE", "1")
+                .env("PSESS_RELEASE_CHANNEL", &plan.channel)
+                .env("PSESS_UPDATE_REPOSITORY", REPOSITORY)
+                .env("PSESS_VERSION", &identity.version)
+                .env("PSESS_DAEMON_VERSION", &identity.version)
+                .env("PSESS_BUILD_SOURCE_SHA", &identity.source_sha)
+                .env("PSESS_COMPONENT_VERSION", &identity.version)
+                .env("PSESS_COMPONENT_SOURCE_SHA", &identity.source_sha)
+                .env("PSESS_COMPONENT_INPUT_HASH", &identity.input_hash)
+                .env("PSESS_COMPONENT_ABI", identity.abi_version.to_string());
             if matches!(os, "linux" | "windows" | "macos") {
-                process.env("PASEO_BUILD_TARGET", &target.target);
+                process.env("PSESS_BUILD_TARGET", &target.target);
             }
             if matches!(os, "macos" | "ios") && id == ComponentId::App {
                 process.arg(
@@ -689,7 +689,7 @@ fn image(id: ComponentId, target: &str) -> Result<String> {
         (ComponentId::App | ComponentId::Tailnet, "macos") => {
             format!("{}/{}", gui::MACOS_BUNDLE, gui::desktop_executable(os))
         }
-        (ComponentId::App, "ios") => "Passession.app/paseo-sessions".into(),
+        (ComponentId::App, "ios") => "Passession.app/psess-sessions".into(),
         (ComponentId::App | ComponentId::Tailnet, "android") => format!(
             "jniLibs/{}/{}",
             if cpu == "arm64" {
@@ -700,12 +700,12 @@ fn image(id: ComponentId, target: &str) -> Result<String> {
             if id == ComponentId::App {
                 "libmakepad.so"
             } else {
-                "libpaseo_tailscale.so"
+                "libpsess_tailscale.so"
             }
         ),
         (ComponentId::App, _) => gui::desktop_executable(os).into(),
-        (ComponentId::Daemon, "windows") => "paseo.exe".into(),
-        (ComponentId::Daemon, _) => "paseo".into(),
+        (ComponentId::Daemon, "windows") => "psess.exe".into(),
+        (ComponentId::Daemon, _) => "psess".into(),
         (ComponentId::Tailnet, _) => tailnet::library_name(os)?.into(),
         (ComponentId::UpdateHelper, _) => app_updater::executable_name(os).into(),
     })
@@ -793,7 +793,7 @@ fn component_ref(descriptor: Descriptor, artifact: ArtifactRef) -> ComponentRef 
     }
 }
 fn asset_name(id: ComponentId, version: &str, target: &str, format: &str) -> String {
-    format!("Paseo-Component-{id}-{version}-{target}.{format}")
+    format!("PSESS-Component-{id}-{version}-{target}.{format}")
 }
 fn artifact(path: &Path, version: &str, format: &str) -> Result<ArtifactRef> {
     let name = path
@@ -1188,7 +1188,7 @@ mod tests {
         };
         let object = work.join("raw");
         fs::create_dir(&object)?;
-        text(&object.join("paseo"), "fixture image", 0o755)?;
+        text(&object.join("psess"), "fixture image", 0o755)?;
         text(&object.join("LICENSE"), "fixture license", 0o644)?;
         let output = work.join("handoff");
         write_handoff(
@@ -1206,7 +1206,7 @@ mod tests {
             let work = tempfile::tempdir()?;
             let (plan, output) = handoff_fixture(work.path())?;
             verify_handoff(&output, &plan, &plan.targets[0])?;
-            let image = output.join("objects/daemon/paseo");
+            let image = output.join("objects/daemon/psess");
             match change {
                 "changed" => fs::write(image, "tampered")?,
                 "missing" => fs::remove_file(image)?,
@@ -1274,12 +1274,12 @@ mod tests {
     #[test]
     fn archive_paths_reject_traversal_and_windows_escapes() {
         for path in [
-            "../paseo",
-            "/paseo",
-            "C:/paseo",
-            "dir\\paseo",
-            "a/../paseo",
-            "./paseo",
+            "../psess",
+            "/psess",
+            "C:/psess",
+            "dir\\psess",
+            "a/../psess",
+            "./psess",
         ] {
             assert!(safe_member(path).is_err(), "{path}");
         }
@@ -1313,7 +1313,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let root = work.path().join("original");
         fs::create_dir(&root).unwrap();
-        text(&root.join("paseo"), "fixture executable", 0o755).unwrap();
+        text(&root.join("psess"), "fixture executable", 0o755).unwrap();
         text(&root.join("LICENSE"), "fixture license", 0o644).unwrap();
         let identity = ComponentIdentity {
             version: "1.2.3".into(),
@@ -1329,7 +1329,7 @@ mod tests {
         .unwrap();
         let archive = work
             .path()
-            .join("Paseo-Component-daemon-1.2.3-linux-x64.tar.gz");
+            .join("PSESS-Component-daemon-1.2.3-linux-x64.tar.gz");
         package::archive(&root, &archive, false).unwrap();
         let reference = component_ref(descriptor, artifact(&archive, "1.2.3", "tar.gz").unwrap());
         let original = reference.clone();

@@ -20,7 +20,7 @@ fn read(state: &CoreState, key: &str) -> Stamps {
         .unwrap_or_default()
 }
 
-fn store(core: &paseo_gui_core::CoreHandle, key: &str, stamps: Stamps) {
+fn store(core: &psess_gui_core::CoreHandle, key: &str, stamps: Stamps) {
     let mut entries: Vec<_> = stamps.into_iter().collect();
     if entries.len() > MAX_STAMPS {
         entries.select_nth_unstable_by_key(MAX_STAMPS, |(_, time)| Reverse(*time));
@@ -51,15 +51,15 @@ pub(crate) fn checkpoint_on_leave(ui: &UiContext) {
     }
 }
 
-pub(crate) fn all_hosts(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext) {
+pub(crate) fn all_hosts(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext) {
     show(shell, cx, ui, None);
 }
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     show(shell, cx, ui, Some(target));
 }
 
-fn show(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: Option<PanelTarget>) {
+fn show(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: Option<PanelTarget>) {
     let mut ops = SheetOps::new(ui);
     let mut page = Briefing {
         target,
@@ -586,7 +586,7 @@ mod tests {
             {"serverId":"a","directoryKey":1,"status":"connected"},
             {"serverId":"b","directoryKey":2,"status":"connected"}
         ]}));
-        let directory = Arc::new(paseo_gui_core::DirectorySnapshot {
+        let directory = Arc::new(psess_gui_core::DirectorySnapshot {
             workspaces: Arc::new(vec![Arc::new(json!({"id":"ws","projectId":"p"}))]),
             agents: (0..=BATCH + 1)
                 .map(|i| {

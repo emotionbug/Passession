@@ -1,4 +1,4 @@
-//! Paseo vendoring change (see VENDORED.md): NDK libraries newer than the
+//! PSESS vendoring change (see VENDORED.md): NDK libraries newer than the
 //! app's minimum SDK (libaaudio API 26, libamidi API 29) are resolved at
 //! runtime instead of linked, so the library links against the API 24 sysroot
 //! and loads on every supported device. Each wrapper keeps the original

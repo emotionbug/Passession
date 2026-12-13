@@ -10,7 +10,7 @@ import (
 	"sync"
 
 	"tailscale.com/net/netmon"
-	"tailscale.com/paseo-libtailscale/tsnet"
+	"tailscale.com/psess-libtailscale/tsnet"
 )
 
 var androidNetwork = struct {

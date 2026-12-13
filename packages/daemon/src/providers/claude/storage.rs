@@ -923,7 +923,7 @@ fn sdk_fork_title(entries: &[Value]) -> String {
     )
 }
 
-/// Port of SDK 0.3.246 J8e -> $4 -> Vze/F4 -> z4 for Paseo's project-folder
+/// Port of SDK 0.3.246 J8e -> $4 -> Vze/F4 -> z4 for PSESS's project-folder
 /// SessionStore. This is deliberately not the SDK's default filesystem fork:
 /// the configured store only has load/append, so it does not copy sidecars.
 pub async fn fork_session(

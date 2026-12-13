@@ -11,7 +11,7 @@ pub(super) fn command() -> Command {
                 .about("Create a native Rust server plugin")
                 .arg(positional("directory", true))
                 .arg(option("id", "id"))
-                .arg(option("sdk-path", "sdk-path").help("Use a local paseo-plugin SDK crate")),
+                .arg(option("sdk-path", "sdk-path").help("Use a local psess-plugin SDK crate")),
             Command::new("ls")
                 .alias("status")
                 .arg(positional("id", false)),
@@ -496,7 +496,7 @@ pub(super) async fn init(m: &ArgMatches) -> Result<Output> {
         ));
     }
     let executable = format!(
-        "target/release/paseo-plugin-server{}",
+        "target/release/psess-plugin-server{}",
         std::env::consts::EXE_SUFFIX
     );
     let manifest = json!({
@@ -508,10 +508,10 @@ pub(super) async fn init(m: &ArgMatches) -> Result<Output> {
         "requirements": {"paseo": format!(">={version}")}
     });
     let cargo = format!(
-        "[package]\nname = \"{id}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"{rust_version}\"\ninclude = [\"paseo-plugin.json\", \"OVERVIEW*.md\", \"README.md\", \"src/**\"]\n\n[[bin]]\nname = \"paseo-plugin-server\"\npath = \"src/main.rs\"\n\n[dependencies]\npaseo-plugin = {sdk}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n[workspace]\n"
+        "[package]\nname = \"{id}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"{rust_version}\"\ninclude = [\"paseo-plugin.json\", \"OVERVIEW*.md\", \"README.md\", \"src/**\"]\n\n[[bin]]\nname = \"psess-plugin-server\"\npath = \"src/main.rs\"\n\n[dependencies]\npsess-plugin = {sdk}\nserde_json = \"1\"\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n\n[workspace]\n"
     );
     let readme = format!(
-        "# {id}\n\nA native Paseo plugin exposing the `greeting.create` RPC. Send `{{\"name\":\"World\"}}` to receive `{{\"message\":\"Hello, World!\"}}`.\n\n## Develop\n\nInstall Rust {rust_version} or newer, then run these commands in this directory:\n\n```sh\ncargo build --release --target-dir target\n./{executable} --validate . {version}\npaseo plugin install .\n```\n\nOn Windows, invoke `.\\{windows_executable}` instead of `./{executable}`. Validation prints the registered contributions as JSON. Keep stdout reserved for the SDK protocol; use stderr for diagnostics.\n\nThe manifest's build command is also run during managed installation. After local edits, rebuild and run `paseo plugin reload {id}`. If moving the project between operating systems, update `server.executable` in `paseo-plugin.json` to include `.exe` on Windows and omit it elsewhere.\n\nBy default the SDK comes from the Paseo Git repository. For local SDK development, generate a new plugin with `paseo plugin init <directory> --sdk-path <paseo-checkout>/packages/plugin`; this writes an absolute path dependency instead. Local path dependencies must be replaced with a published SDK dependency before distributing the plugin.\n\nCommit Cargo.lock after the first build. Review dependency and build-script changes before installing or updating: native plugins run unsandboxed with the daemon user's privileges. Include `paseo-plugin.json`, the source, and your completed OVERVIEW.md when publishing a crate or Git repository. Cargo registry publication requires replacing Git/path SDK dependencies with the published `paseo-plugin` version.\n",
+        "# {id}\n\nA native PSESS plugin exposing the `greeting.create` RPC. Send `{{\"name\":\"World\"}}` to receive `{{\"message\":\"Hello, World!\"}}`.\n\n## Develop\n\nInstall Rust {rust_version} or newer, then run these commands in this directory:\n\n```sh\ncargo build --release --target-dir target\n./{executable} --validate . {version}\npsess plugin install .\n```\n\nOn Windows, invoke `.\\{windows_executable}` instead of `./{executable}`. Validation prints the registered contributions as JSON. Keep stdout reserved for the SDK protocol; use stderr for diagnostics.\n\nThe manifest's build command is also run during managed installation. After local edits, rebuild and run `psess plugin reload {id}`. If moving the project between operating systems, update `server.executable` in `paseo-plugin.json` to include `.exe` on Windows and omit it elsewhere.\n\nBy default the SDK comes from the PSESS Git repository. For local SDK development, generate a new plugin with `psess plugin init <directory> --sdk-path <psess-checkout>/packages/plugin`; this writes an absolute path dependency instead. Local path dependencies must be replaced with a published SDK dependency before distributing the plugin.\n\nCommit Cargo.lock after the first build. Review dependency and build-script changes before installing or updating: native plugins run unsandboxed with the daemon user's privileges. Include `paseo-plugin.json`, the source, and your completed OVERVIEW.md when publishing a crate or Git repository. Cargo registry publication requires replacing Git/path SDK dependencies with the published `psess-plugin` version.\n",
         windows_executable = executable.replace('/', "\\")
     );
     let files = [
@@ -543,7 +543,7 @@ pub(super) async fn init(m: &ArgMatches) -> Result<Output> {
         .columns(&[("PLUGIN", "id"), ("DIRECTORY", "directory")])
         .widths(&[20, 60]))
 }
-const PLUGIN_MAIN: &str = r#"use paseo_plugin::{Plugin, Result, anyhow};
+const PLUGIN_MAIN: &str = r#"use psess_plugin::{Plugin, Result, anyhow};
 use serde_json::json;
 
 #[tokio::main]
@@ -565,7 +565,7 @@ Use this file to describe your backend plugin for its registry listing. Keep it
 beside paseo-plugin.json at the pinned commit and in your Cargo crate.
 Replace this comment with useful facts before publishing.
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
+This overview is for people choosing a plugin in PSESS, on the plugin page under
 its install command. README assumes a GitHub audience and includes technical
 details, installation instructions, and badges. Long, AI-generated READMEs leave
 people reading past that material to understand what the plugin does.
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(
             manifest["server"]["executable"],
             format!(
-                "target/release/paseo-plugin-server{}",
+                "target/release/psess-plugin-server{}",
                 std::env::consts::EXE_SUFFIX
             )
         );

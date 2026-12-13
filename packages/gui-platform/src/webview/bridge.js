@@ -1,14 +1,14 @@
 // Passession's script for an `ask` form shown in a web view. The app injects it; the page's own
 // scripts never run (a CSP in `wrap_html` and each engine's settings block them). Native
 // engines evaluate it in the page; the browser build evaluates it in the app's page against
-// the sandboxed iframe's document. `paseoInit(doc, post, config)` returns `{submit, setTheme}`.
+// the sandboxed iframe's document. `psessInit(doc, post, config)` returns `{submit, setTheme}`.
 //
 // Messages to the app (`post`): {type:"height", value} with the content height in CSS px;
 // {type:"submitted", data:{values:{name:[value...]}, other:{name:text}}}; {type:"invalid"};
 // {type:"scroll", dx, dy} for a wheel turn the page does not use, in CSS px.
 (function () {
     // The value of an injected Other box; never a value the form can submit itself.
-    const OTHER = "\u0000paseo-other";
+    const OTHER = "\u0000psess-other";
 
     function init(doc, post, config) {
         const root = doc.documentElement;
@@ -40,7 +40,7 @@
             if (group.length === 0) continue;
             const last = group[group.length - 1];
             const row = doc.createElement("label");
-            row.className = "paseo-other";
+            row.className = "psess-other";
             const box = doc.createElement("input");
             box.type = last.type;
             box.name = name;
@@ -141,5 +141,5 @@
         return { submit, setTheme };
     }
 
-    window.paseoInit = init;
+    window.psessInit = init;
 })();

@@ -18,7 +18,7 @@ use crate::providers::registry::catalog::{
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use paseo_client::process::{CommandSpec, run};
+use psess_client::process::{CommandSpec, run};
 use projection::Projection;
 use serde_json::{Value, json};
 use std::{
@@ -674,7 +674,7 @@ impl AgentProvider for ClaudeProvider {
             Err(error) => Ok(format!("Claude Code\nAuth diagnostic failed: {error}")),
         }
     }
-    // Claude has no native archive mutation; archival belongs to Paseo's store.
+    // Claude has no native archive mutation; archival belongs to PSESS's store.
     async fn archive_native_session(&self, _persistence: &Value) -> Result<()> {
         Ok(())
     }

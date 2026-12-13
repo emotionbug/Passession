@@ -11,15 +11,15 @@ live_design! {
     use link::theme::*;
     use link::shaders::*;
     use crate::theme::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub SettingsDraws = {{Draws}} {
         rect: <DrawBox> {}
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         provider_icon: {}
-        text: { text_style: <PASEO_FONT_REGULAR> { line_spacing: 1.3 } }
-        medium: { text_style: <PASEO_FONT_MEDIUM> { line_spacing: 1.3 } }
-        code: { text_style: <PASEO_FONT_MONO> { line_spacing: 1.4 } }
+        text: { text_style: <PSESS_FONT_REGULAR> { line_spacing: 1.3 } }
+        medium: { text_style: <PSESS_FONT_MEDIUM> { line_spacing: 1.3 } }
+        code: { text_style: <PSESS_FONT_MONO> { line_spacing: 1.4 } }
     }
 }
 

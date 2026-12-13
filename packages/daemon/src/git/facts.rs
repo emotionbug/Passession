@@ -952,7 +952,7 @@ pub async fn branches(
 }
 pub async fn stashes(
     cwd: &Path,
-    paseo_only: bool,
+    psess_only: bool,
     env: &BTreeMap<String, String>,
     cancel: CancellationToken,
 ) -> Result<Vec<Value>> {
@@ -965,8 +965,8 @@ pub async fn stashes(
                 .split_once("paseo-auto-stash:")
                 .map(|(_, s)| s.trim())
                 .filter(|s| !s.is_empty());
-            let is_paseo = subject.contains("paseo-auto-stash:");
-            if paseo_only && !is_paseo {
+            let is_psess = subject.contains("paseo-auto-stash:");
+            if psess_only && !is_psess {
                 return None;
             }
             let index = reference
@@ -974,7 +974,7 @@ pub async fn stashes(
                 .strip_suffix('}')?
                 .parse::<u64>()
                 .ok()?;
-            Some(json!({"index":index,"message":subject,"branch":branch,"isPaseo":is_paseo}))
+            Some(json!({"index":index,"message":subject,"branch":branch,"isPaseo":is_psess}))
         })
         .collect())
 }

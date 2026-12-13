@@ -1,7 +1,7 @@
 use crate::providers::jsonl::{LineError, LineReader};
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use paseo_client::process::{CommandSpec, ManagedProcess, WriteError};
+use psess_client::process::{CommandSpec, ManagedProcess, WriteError};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,

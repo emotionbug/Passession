@@ -26,7 +26,7 @@ keep referring to the original text. Nonbreaking spaces do not hang. Word
 fitting skips the untrimmed-width estimate because it can reject a fitting word
 with trailing spaces; grapheme fitting keeps the upstream estimate.
 
-`paseo_linebreak_tests` covers punctuation, hanging spaces with cursor byte
+`psess_linebreak_tests` covers punctuation, hanging spaces with cursor byte
 positions, and nonbreaking spaces using the adjacent widgets crate's existing
 Liberation Mono fixture. No font resources are added.
 
@@ -65,7 +65,7 @@ distance from its row-local x (including `first_row_indent_in_lpxs`) to the next
 multiple of `TAB_STOP_IN_SPACES` (4) space advances. The word/grapheme fitter
 measures candidates from the row position they would start at, so wrapping sees
 the same widths; trailing tabs hang like other breakable whitespace.
-`paseo_linebreak_tests` covers tab stops with cursor/selection geometry, the
+`psess_linebreak_tests` covers tab stops with cursor/selection geometry, the
 zero-width controls and wrapping.
 
 ## Retained asynchronous layout
@@ -172,7 +172,7 @@ glyphs; it does not implement full bidi visual ordering.
 A definition whose bytes do not parse at its face index, or an undefined font
 id, no longer panics: `Loader::get_or_load_font` returns `None`, logs the
 failure once and families skip that face (an all-failed family shapes nothing,
-as an empty family did before). `paseo_font_tests` and the async-layout test
+as an empty family did before). `psess_font_tests` and the async-layout test
 `a_family_redefinition_withholds_the_stale_result_and_relayouts_with_new_fonts`
 cover redefinition, stale results and skipped faces with the existing widgets
 fixtures. The variation and `.ttc` tests read system fonts named by
@@ -214,7 +214,7 @@ rustybuzz fork with its own `makepad-ttf-parser`, with the standard `rustybuzz`
 0.20. Its `rustybuzz::ttf_parser` is the `ttf-parser` 0.25 this crate already
 required directly, so faces, outlines and shaping use one parser shared with
 makepad-vector and the GUI's resvg. `src/cx_draw.rs`, `src/text/{font,font_face,
-glyph_outline,glyph_raster_image,shaper}.rs` and `paseo_font_tests.rs` drop the
+glyph_outline,glyph_raster_image,shaper}.rs` and `psess_font_tests.rs` drop the
 `makepad_rustybuzz as rustybuzz` alias or name `rustybuzz::` directly.
 
 `png` moves from 0.17 to the 0.18 the GUI uses. In `src/text/glyph_raster_image.rs`,

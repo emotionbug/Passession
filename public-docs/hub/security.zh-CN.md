@@ -12,7 +12,7 @@ Hub 负责认证触发器、选择 workflow 并派发 Agent。它不会把 Provi
 external event → Hub → daemon → provider process → cwd, filesystem, network
 ```
 
-主机、Provider 凭据、文件系统、网络以及由此产生的操作仍由你掌控。daemon 认证、配对和中继边界见 [Paseo 安全](/docs/security)。
+主机、Provider 凭据、文件系统、网络以及由此产生的操作仍由你掌控。daemon 认证、配对和中继边界见 [PSESS 安全](/docs/security)。
 
 ## 选择 daemon 权限 {#choose-daemon-authority}
 
@@ -48,7 +48,7 @@ prompt:
 
 ## 保护配置权限 {#protect-configuration-authority}
 
-保护包含 `.paseo` 配置包的仓库的推送权限。一次修改就可以选择连接、daemon、工作目录、完整的命名 Agent 以及输出能力。
+保护包含 `.psess` 配置包的仓库的推送权限。一次修改就可以选择连接、daemon、工作目录、完整的命名 Agent 以及输出能力。
 
 文件边界不会削减权限：`hub.yml` 负责资源，每个 workflow 负责一个触发器及其 step。请把它们作为一个整体进行审查。
 

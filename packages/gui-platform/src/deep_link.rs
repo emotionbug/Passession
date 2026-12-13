@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 
 /// `@getpaseo/protocol` agent-deep-link.ts `parseAgentDeepLink`: exactly
-/// `paseo://h/<serverId>/agent/<agentId>` with no credentials, port, query or
+/// `psess://h/<serverId>/agent/<agentId>` with no credentials, port, query or
 /// fragment. Segments are percent-decoded and trimmed; a malformed or non-UTF-8
 /// escape or a blank segment rejects the link.
 pub fn parse_agent_deep_link(link: &str) -> Option<(String, String)> {
     let url = url::Url::parse(link.trim()).ok()?;
-    if !url.scheme().eq_ignore_ascii_case("paseo")
+    if !url.scheme().eq_ignore_ascii_case("psess")
         || url.host_str() != Some("h")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -56,7 +56,7 @@ fn valid_escapes(segment: &str) -> bool {
 
 /// desktop open-project-routing.ts `parseOpenProjectPathFromArgv`: ignoring
 /// `-psn_*` and `--no-sandbox*`, the first non-flag existing absolute directory
-/// wins, else the directory following `--open-project` (`--paseo-project`).
+/// wins, else the directory following `--open-project` (`--psess-project`).
 pub fn open_project_path_from_argv(argv: &[String]) -> Option<PathBuf> {
     let directory = |candidate: &str| {
         let path = Path::new(candidate);
@@ -76,7 +76,7 @@ pub fn open_project_path_from_argv(argv: &[String]) -> Option<PathBuf> {
     let index = args
         .iter()
         .position(|arg| *arg == "--open-project")
-        .or_else(|| args.iter().position(|arg| *arg == "--paseo-project"))?;
+        .or_else(|| args.iter().position(|arg| *arg == "--psess-project"))?;
     let flagged = args.get(index + 1)?;
     directory(flagged).then(|| PathBuf::from(flagged))
 }
@@ -101,16 +101,16 @@ mod tests {
     #[test]
     fn agent_links_follow_the_protocol_parser() {
         assert_eq!(
-            parse_agent_deep_link("paseo://h/srv%20one/agent/a1"),
+            parse_agent_deep_link("psess://h/srv%20one/agent/a1"),
             Some(("srv one".into(), "a1".into()))
         );
-        assert_eq!(parse_agent_deep_link("paseo://h/srv/agent/%20"), None);
-        assert_eq!(parse_agent_deep_link("paseo://h/srv/agent/a%2"), None);
-        assert_eq!(parse_agent_deep_link("paseo://h/srv/agent/a?x=1"), None);
-        assert_eq!(parse_agent_deep_link("paseo://user@h/srv/agent/a"), None);
-        assert_eq!(parse_agent_deep_link("paseo://h:1/srv/agent/a"), None);
-        assert_eq!(parse_agent_deep_link("paseo://h/srv/session/a"), None);
-        assert_eq!(parse_agent_deep_link("paseo://h/srv/agent/%FF"), None);
+        assert_eq!(parse_agent_deep_link("psess://h/srv/agent/%20"), None);
+        assert_eq!(parse_agent_deep_link("psess://h/srv/agent/a%2"), None);
+        assert_eq!(parse_agent_deep_link("psess://h/srv/agent/a?x=1"), None);
+        assert_eq!(parse_agent_deep_link("psess://user@h/srv/agent/a"), None);
+        assert_eq!(parse_agent_deep_link("psess://h:1/srv/agent/a"), None);
+        assert_eq!(parse_agent_deep_link("psess://h/srv/session/a"), None);
+        assert_eq!(parse_agent_deep_link("psess://h/srv/agent/%FF"), None);
     }
 
     #[test]

@@ -2,19 +2,19 @@
 
 [English](reference.md) · [依赖与 Tokio 配置](quickstart.zh-CN.md)
 
-Rust 公开入口为 `paseo_client`、`paseo_protocol`、`paseo_highlight`。参见[客户端源码](../../packages/client/src/lib.rs)、[操作映射](../../packages/client/src/operations.rs)、[订阅类型](../../packages/client/src/subscriptions.rs)。JSON 参数与响应 payload 使用 `serde_json::Value`，保留 Provider/插件扩展字段。不存在隐式 Agent/工作区门面对象。
+Rust 公开入口为 `psess_client`、`psess_protocol`、`psess_highlight`。参见[客户端源码](../../packages/client/src/lib.rs)、[操作映射](../../packages/client/src/operations.rs)、[订阅类型](../../packages/client/src/subscriptions.rs)。JSON 参数与响应 payload 使用 `serde_json::Value`，保留 Provider/插件扩展字段。不存在隐式 Agent/工作区门面对象。
 
 ## 连接与认证
 
 ```rust
 use anyhow::Result;
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use tokio_util::sync::CancellationToken;
 
 async fn connect_remote() -> Result<DaemonClient> {
-    let host = std::env::var("PASEO_HOST")?;
+    let host = std::env::var("PSESS_HOST")?;
     let mut options = ConnectOptions::new(DaemonTarget::Endpoint { host });
-    options.password = std::env::var("PASEO_PASSWORD").ok();
+    options.password = std::env::var("PSESS_PASSWORD").ok();
     DaemonClient::connect(options, CancellationToken::new()).await
 }
 ```
@@ -31,9 +31,9 @@ async fn connect_remote() -> Result<DaemonClient> {
 | Relay | daemon 生成的 `relay://` URL 或带 `#connect=` / `#offer=` 的配对 URL |
 | 已注册主机 | 通过本地管理 daemon 解析的 `hst_…` 或 `srv_…` |
 
-原样使用 daemon 生成的配对材料，不要编造公钥。Relay URL 携带 daemon 公钥固定值；加密直连设置 `ConnectOptions.server_public_key`。`minimum_security: paseo_client::crypto::SecurityMode::Protected` 要求受保护的加密记录，不会启用 TLS，也不替代公钥固定/密码。`wss` 验证 TLS 端点。不要通过不可信明文 `ws` 发送 daemon 密码。
+原样使用 daemon 生成的配对材料，不要编造公钥。Relay URL 携带 daemon 公钥固定值；加密直连设置 `ConnectOptions.server_public_key`。`minimum_security: psess_client::crypto::SecurityMode::Protected` 要求受保护的加密记录，不会启用 TLS，也不替代公钥固定/密码。`wss` 验证 TLS 端点。不要通过不可信明文 `ws` 发送 daemon 密码。
 
-`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`、`SecurityMode::Legacy`。可选 `password` 覆盖 URL 认证，否则可从 `PASEO_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、配对 URL 或密钥。
+`ConnectOptions::new(target)` 默认连接超时 15 秒、`client_type: "cli"`、`SecurityMode::Legacy`。可选 `password` 覆盖 URL 认证，否则可从 `PSESS_PASSWORD` 读取。`local_credential` 显式指定本地凭据。自动本地凭据仅用于选定本地 daemon 公布的精确端点，绝不发给任意远端。`home` 为显式端点指定身份/发现存储目录；`client_id` 覆盖通常持久化的 SDK 身份。不要在日志中泄露密码、凭据文件、配对 URL 或密钥。
 
 SSH 使用本机 `ssh` 可执行文件、非交互批量认证及指向远端回环的 `-W` 转发。事先配置密钥/agent 和可信主机密钥，不会启动远端 daemon。`password` 是 daemon 认证，不是 SSH 登录密码。SSH 配置和主机验证由 SSH 客户端负责。
 
@@ -70,7 +70,7 @@ SSH 使用本机 `ssh` 可执行文件、非交互批量认证及指向远端回
 | 显式脚本 | `list_workspace_scripts`、`start_workspace_script_with_status`、`stop_workspace_script` |
 | 内部标签 | `list_workspace_labels`、`set_workspace_label`、`update_workspace_label`、`delete_workspace_label` |
 
-工作区命名的 SDK 操作和协议类型为兼容性保留，不是公开 MCP 工作区工具或产品导航。脚本方法使用会话保留的 `workspaceId`。`fetch_workspace_setup_status` 和 `run_workspace_setup` 仍是 SDK 映射，不表示自动初始化生命周期。Paseo 不创建/删除 Git worktree，也不在最后一个会话完成时自动归档归属记录。
+工作区命名的 SDK 操作和协议类型为兼容性保留，不是公开 MCP 工作区工具或产品导航。脚本方法使用会话保留的 `workspaceId`。`fetch_workspace_setup_status` 和 `run_workspace_setup` 仍是 SDK 映射，不表示自动初始化生命周期。PSESS 不创建/删除 Git worktree，也不在最后一个会话完成时自动归档归属记录。
 
 参数见 [Agent](agents.zh-CN.md)、[会话与目录](workspaces.zh-CN.md)及[完整请求 schema](../../packages/protocol/schema/session-inbound.json)。`CursorPages::{agents,workspaces,history}` 和可失败的 `CursorPages::timeline` 提供 `next(&client, options).await -> Result<Option<Value>>`；重复游标是错误。除非调用者收集，否则不会累计所有页面。
 
@@ -83,7 +83,7 @@ SSH 使用本机 `ssh` 可执行文件、非交互批量认证及指向远端回
 <a id="terminals-and-files"></a>
 ## 终端与文件
 
-`create_terminal`、`list_terminals`、`rename_terminal`、`capture_terminal`、`kill_terminal` 管理 daemon PTY。传入会话的内部 `workspaceId` 和实际 `cwd`，明确归属。`observe_terminal(id, restore, options)` 返回 `TerminalStream`；`recv` 产生 `TerminalEvent::{Frame,Exit}`，`input` 发送字节，`resize` 接受 `paseo_protocol::binary_frames::TerminalResize`。显式释放 `stream.subscription`。原生客户端的 **Terminal** 标签页使用的也是这些 daemon 终端。
+`create_terminal`、`list_terminals`、`rename_terminal`、`capture_terminal`、`kill_terminal` 管理 daemon PTY。传入会话的内部 `workspaceId` 和实际 `cwd`，明确归属。`observe_terminal(id, restore, options)` 返回 `TerminalStream`；`recv` 产生 `TerminalEvent::{Frame,Exit}`，`input` 发送字节，`resize` 接受 `psess_protocol::binary_frames::TerminalResize`。显式释放 `stream.subscription`。原生客户端的 **Terminal** 标签页使用的也是这些 daemon 终端。
 
 `read_file(cwd, path, max_bytes, options)` 返回有字节上限的 `DownloadedFile { metadata, bytes }`。自定义下载读取方在发送 `file_explorer_request` 之前调用 `file_transfer_frames(request_id)`：它按顺序收到该请求的每个文件帧，而 `subscribe_binary` 会为跟不上的读取方丢弃帧。`upload_file(file_name, mime, modified_at, bytes, options)` 使用有限大小二进制帧。`list_directory`、`write_file`、`create_file_entry`、`rename_file_entry`、`duplicate_file_entry`、`delete_file_entry` 提供文件操作；破坏性调用前确认准确 schema。上传取消不保证回滚或自动重试。
 
@@ -93,7 +93,7 @@ Provider 方法：`list_available_providers`、`get_providers_snapshot`、`refre
 
 配置方法为 `get_daemon_config`、`patch_daemon_config`、`read_project_config`、`write_project_config`；`get_daemon_status` 和能力检查后的 `daemon_status(timeout)` 读取状态。诊断输出不得泄露秘密。`restart`、`shutdown`、`update_daemon`、`reload_daemon_config` 等管理操作影响所选正在运行的 daemon，必须有操作员明确意图。`features.durableDaemonUpdates` 为 true 时，`submit_daemon_update`（调用方生成 UUID `operationId`，仅限官方发布版）返回已持久接受的 `operation`，`get_daemon_update_status` 按 `operationId` 读取。确认丢失后用同一 `operationId` 重新提交会返回同一操作；断开连接不会取消它。`phase` 为 `committed`、`rolled_back` 或 `failed` 才是更新结果，`continuation.state` 单独报告请求的会话恢复。旧版 `update_daemon` 使用同一引擎，仅在操作 committed 时报告 `success: true`。这类 daemon 还接受在 `session.events.set_subscription` 中订阅 `daemon.update.maintenance` 事件（旧 daemon 会拒绝未知事件名，因此仅在声明该能力时订阅）。其 payload `{operationId, active}` 表示更新何时暂停新消息和新建 Agent；`server_info.daemonUpdate`（`{operationId, active: true}`）在每次连接时携带当前暂停状态，否则不存在。仅当 `active: false` 指向你正在显示的操作时才清除提示。
 
-连接主机使用 `list_hosts`、`add_host`、`update_host`、`remove_host`、`open_host_route`、`open_host_link`。把注册 ID 用作 `DaemonTarget::Endpoint` 即可使用管理路由。管理 daemon 和目标 daemon 都必须支持所需能力。路由不隐含管理其他 daemon 的授权。底层路由元数据/帧编解码位于 `paseo_protocol::{routing,binary_frames}`。
+连接主机使用 `list_hosts`、`add_host`、`update_host`、`remove_host`、`open_host_route`、`open_host_link`。把注册 ID 用作 `DaemonTarget::Endpoint` 即可使用管理路由。管理 daemon 和目标 daemon 都必须支持所需能力。路由不隐含管理其他 daemon 的授权。底层路由元数据/帧编解码位于 `psess_protocol::{routing,binary_frames}`。
 
 操作模块还提供 checkout/forge、调度、插件、用量和浏览器主机注册 RPC，保留协议而不创建额外本地运行时。无需命名便利方法时可用 `rpc` 显式指定请求/响应对。
 
@@ -102,7 +102,7 @@ Provider 方法：`list_available_providers`、`get_providers_snapshot`、`refre
 
 ```rust
 use anyhow::Result;
-use paseo_client::{ClientError, DaemonClient};
+use psess_client::{ClientError, DaemonClient};
 use serde_json::json;
 
 async fn inspect_errors(client: &DaemonClient, id: &str) -> Result<()> {
@@ -126,14 +126,14 @@ RPC payload 中的字符串 `error`、`accepted: false` 或 `success: false` 通
 
 ## 协议 API
 
-`paseo_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` 验证原生 JSON schema。`Inbound` 表示**发往 daemon**，`Outbound` 表示**来自 daemon**。`SessionMessage::parse` 验证且不剥除未知扩展字段；`new` 和普通反序列化不执行完整 schema 验证。协议 crypto 负责传输加密，不负责应用密码授权。权威 schema 维护与示例见[协议验证](../../docs/protocol-validation.md)。
+`psess_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` 验证原生 JSON schema。`Inbound` 表示**发往 daemon**，`Outbound` 表示**来自 daemon**。`SessionMessage::parse` 验证且不剥除未知扩展字段；`new` 和普通反序列化不执行完整 schema 验证。协议 crypto 负责传输加密，不负责应用密码授权。权威 schema 维护与示例见[协议验证](../../docs/protocol-validation.md)。
 
 ## 语法高亮
 
-在快速开始应用依赖中加入 `paseo-highlight = { path = "../paseo/packages/highlight" }`。原生语法除 Rust/Cargo 外还需要平台 C 编译器。独立同步示例：
+在快速开始应用依赖中加入 `psess-highlight = { path = "../psess/packages/highlight" }`。原生语法除 Rust/Cargo 外还需要平台 C 编译器。独立同步示例：
 
 ```rust
-use paseo_highlight::{ColorScheme, SyntaxThemeId, highlight_code, resolve_syntax_colors};
+use psess_highlight::{ColorScheme, SyntaxThemeId, highlight_code, resolve_syntax_colors};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = "fn main() { println!(\"hello\"); }";

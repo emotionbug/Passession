@@ -1,11 +1,11 @@
-//! Owned daemon subscriptions (Flutter `PaseoClient.observe` / `OwnedObservation`) over the
+//! Owned daemon subscriptions (Flutter `PsessClient.observe` / `OwnedObservation`) over the
 //! core's [`CoreHandle::observe`]: the first snapshot arrives as the observation's
 //! `Response`; after a reconnect the core re-subscribes and delivers
 //! `subscription.restored` (a fresh snapshot replaces the old one) or `subscription.error`;
 //! every routed update carries the observation id in its top-level `observations` list.
 //! Dropping an [`Observation`] releases it (`cancel_request`).
 
-use paseo_gui_core::{CoreEvent, CoreHandle, RequestId};
+use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use serde_json::Value;
 
 use super::rpc::{RpcError, message, payload, str_of};

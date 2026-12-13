@@ -8,7 +8,7 @@
 
 ```rust
 use anyhow::Result;
-use paseo_client::{DaemonClient, RequestOptions};
+use psess_client::{DaemonClient, RequestOptions};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -36,13 +36,13 @@ async fn watch(client: &Arc<DaemonClient>) -> Result<()> {
 
 ## 跟踪时间线事件
 
-`client.observe_timeline(&[agent_id.to_owned()], RequestOptions::default()).await?` 返回持有式观察。根据 `type` 和 payload 处理 `agent_stream` 及时间线相关消息。流增量不一定是完整消息。保留条目/轮次身份；替换事件应替换原条目而不是重复追加，缓存失效时重新读取。辅助函数位于 `paseo_protocol::timeline`，客户端不会代管展示缓存。
+`client.observe_timeline(&[agent_id.to_owned()], RequestOptions::default()).await?` 返回持有式观察。根据 `type` 和 payload 处理 `agent_stream` 及时间线相关消息。流增量不一定是完整消息。保留条目/轮次身份；替换事件应替换原条目而不是重复追加，缓存失效时重新读取。辅助函数位于 `psess_protocol::timeline`，客户端不会代管展示缓存。
 
 ## 获取时间线历史
 
 ```rust
 use anyhow::Result;
-use paseo_client::{CursorPages, DaemonClient, RequestOptions};
+use psess_client::{CursorPages, DaemonClient, RequestOptions};
 
 async fn history(client: &DaemonClient, agent_id: &str) -> Result<()> {
     let mut pages = CursorPages::timeline(agent_id, "before", 100)?;
@@ -65,7 +65,7 @@ async fn history(client: &DaemonClient, agent_id: &str) -> Result<()> {
 
 ```rust
 use anyhow::Result;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn deny(client: &DaemonClient, agent_id: &str, permission_request_id: &str) -> Result<()> {

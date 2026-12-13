@@ -1,6 +1,6 @@
 # Floating panels
 
-Menus, selects, tooltips and dialogs use `packages/gui/src/common/overlay.rs` and are painted above content by `src/shell/overlays.rs`. Shell workflows use `src/shell/sheets`; feature-specific surfaces, including timeline tool/subagent sheets and composer suggestions, retain their feature owner. These are Makepad surfaces, not OS dialogs; file pickers and other OS presenters belong to `paseo-gui-platform`.
+Menus, selects, tooltips and dialogs use `packages/gui/src/common/overlay.rs` and are painted above content by `src/shell/overlays.rs`. Shell workflows use `src/shell/sheets`; feature-specific surfaces, including timeline tool/subagent sheets and composer suggestions, retain their feature owner. These are Makepad surfaces, not OS dialogs; file pickers and other OS presenters belong to `psess-gui-platform`.
 
 ## Coordinates and ownership
 

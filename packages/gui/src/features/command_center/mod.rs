@@ -32,7 +32,7 @@ pub fn parse_ms(value: Option<&Value>) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
-/// `describeTimeAgo` (`paseoTimeAgo`): never sub-minute, then the date after a week.
+/// `describeTimeAgo` (`psessTimeAgo`): never sub-minute, then the date after a week.
 pub fn time_ago(at: Option<i64>, now: DateTime<Utc>) -> String {
     let Some(at) = at else { return String::new() };
     let elapsed = now.timestamp_millis().saturating_sub(at);
@@ -91,19 +91,19 @@ live_design! {
     use link::widgets::*;
     use crate::theme::*;
     use crate::common::widgets::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
     use crate::common::provider_icon::*;
     use crate::features::files::kit::DrawFilesImage;
     use crate::features::workspace::kit::*;
 
     WaShortcutBadge = {{WaShortcutBadge}} {
         width: Fit, height: Fit
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
     WaScopeChip = <WaButtonBase> { kind: Chip, trailing: "x", height: 40. }
     WaMatchTextBase = {{WaMatchText}} {
         width: Fill, height: Fit
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
     }
     WaFileIconBase = {{WaFileIcon}} {
         width: 16., height: 16.

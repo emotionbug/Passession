@@ -2376,8 +2376,8 @@ mod tests {
         json!([{"type":"text","text":value}])
     }
 
-    /// A Pi file after `paseo_tree` rewound to u2: navigateTree moved the leaf
-    /// to a1, then the extension appended the paseo_rewind marker there.
+    /// A Pi file after `psess_tree` rewound to u2: navigateTree moved the leaf
+    /// to a1, then the extension appended the psess_rewind marker there.
     fn rewound_session() -> String {
         [
             json!({"type":"session","id":"session","cwd":"/work","timestamp":"2026-01-01T00:00:00.000Z"}),
@@ -2385,7 +2385,7 @@ mod tests {
             json!({"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":text("one")}}),
             json!({"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":text("second")}}),
             json!({"type":"message","id":"a2","parentId":"u2","message":{"role":"assistant","content":text("two")}}),
-            json!({"type":"custom","id":"r1","parentId":"a1","customType":"paseo_rewind","data":{"targetId":"u2"}}),
+            json!({"type":"custom","id":"r1","parentId":"a1","customType":"psess_rewind","data":{"targetId":"u2"}}),
         ]
         .iter()
         .map(|entry| format!("{entry}\n"))

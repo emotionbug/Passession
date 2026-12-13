@@ -7,7 +7,7 @@ use super::store::GitStore;
 use super::text::t;
 use super::wire;
 use crate::common::{PanelTarget, UiContext};
-use paseo_gui_core::{CoreError, CoreEvent, RequestId};
+use psess_gui_core::{CoreError, CoreEvent, RequestId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -100,7 +100,7 @@ impl DiffController {
         self.active
     }
 
-    pub fn dispose(&mut self, core: &paseo_gui_core::CoreHandle, _store: &mut GitStore) {
+    pub fn dispose(&mut self, core: &psess_gui_core::CoreHandle, _store: &mut GitStore) {
         self.generation += 1;
         for (request, _) in self.pending.drain() {
             core.cancel_request(&request);
@@ -394,10 +394,10 @@ mod tests {
 
     #[test]
     fn commit_metadata_failure_keeps_the_focused_patch_and_reports_the_error() {
-        use paseo_gui_core::{CoreConfig, GuiCore};
+        use psess_gui_core::{CoreConfig, GuiCore};
         use std::{rc::Rc, sync::Arc};
 
-        let dir = std::env::temp_dir().join(format!("paseo-commit-patch-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-commit-patch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let core = GuiCore::start(
             CoreConfig {

@@ -111,22 +111,32 @@ pub fn is_likely_namespaced_tool_name(name: &str) -> bool {
     let second = segments.next();
     first.is_some() && second.is_some_and(|s| s.contains('_') || segments.next().is_some())
 }
-pub fn paseo_tool_leaf_name(name: &str) -> Option<String> {
+// A stored timeline can outlive the MCP namespace used by the daemon that wrote it.
+// Match a complete namespace, never a prefix of an unrelated server name.
+pub fn psess_tool_leaf_name(name: &str) -> Option<String> {
     let name = normalize_tool_name(name);
-    if name.contains("__") {
-        let segments: Vec<_> = name.split("__").filter(|s| !s.is_empty()).collect();
-        if segments.len() >= 3
-            && segments[0] == "mcp"
-            && (segments[1] == "paseo" || segments[1].starts_with("paseo_"))
-        {
-            return Some(segments[2..].join("__"));
-        }
-    } else if let Some((prefix, leaf)) = name.split_once('.')
-        && (prefix == "paseo" || prefix.starts_with("paseo_"))
+    let internal = |prefix: &str| matches!(prefix.split('_').next(), Some("psess" | "paseo"));
+    if name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|s| !s.is_empty())
+        == Some("speak")
     {
-        return Some(leaf.to_owned());
+        return None;
     }
-    None
+    if name.contains("__") {
+        let mut parts = name.split("__").filter(|s| !s.is_empty());
+        if parts.next()? != "mcp" || !internal(parts.next()?) {
+            return None;
+        }
+        let mut leaf = parts.next()?.to_owned();
+        for part in parts {
+            leaf.push_str("__");
+            leaf.push_str(part);
+        }
+        return Some(leaf);
+    }
+    let (prefix, leaf) = name.split_once('.')?;
+    internal(prefix).then(|| leaf.to_owned())
 }
 pub fn strip_cwd_prefix(file_path: &str, cwd: Option<&str>) -> String {
     let Some(cwd) = cwd.filter(|s| !s.is_empty()) else {

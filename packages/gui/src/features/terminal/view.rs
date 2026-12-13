@@ -11,8 +11,8 @@
 //! swipes go to the program instead of the local scrollback ([`input::wheel_route`]).
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreHandle;
-use paseo_terminal::{CellStyle, CursorShape, Key, Line, Modifiers};
+use psess_gui_core::CoreHandle;
+use psess_terminal::{CellStyle, CursorShape, Key, Line, Modifiers};
 
 use super::find::{FindHits, FindMatch, SearchMode};
 use super::grid::{CellGrid, CellPos, GridPaint, GridSelection, grapheme_column, selected_text};
@@ -1179,7 +1179,7 @@ impl WaTerminalViewRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_terminal::Run;
+    use psess_terminal::Run;
 
     #[test]
     fn terminal_tap_requests_ime_even_without_a_painted_cursor() {

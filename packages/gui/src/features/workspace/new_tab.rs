@@ -45,7 +45,7 @@ use crate::features::composer::ui::draw::DrawComposerImage;
 use crate::features::composer::{agent_form, attachments, controls_model, forge, ops};
 use crate::features::files::picker::{RemoteFolderPickerAction, RemoteFolderPickerWidgetExt};
 use crate::theme;
-use paseo_gui_platform::{PickFilesOptions, PlatformAction, PlatformValue, platform};
+use psess_gui_platform::{PickFilesOptions, PlatformAction, PlatformValue, platform};
 
 live_design! {
     use link::theme::*;
@@ -53,7 +53,7 @@ live_design! {
     use link::widgets::*;
     use crate::theme::*;
     use crate::common::widgets::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
     use crate::common::file_drop::FileDropZone;
     use crate::common::provider_icon::ProviderIcon;
     use crate::features::composer::ui::draw::DrawComposerImage;
@@ -65,8 +65,8 @@ live_design! {
     pub WaAttachmentPill = {{WaAttachmentPill}} {
         width: Fit, height: Fit
         margin: { right: 8., bottom: 8. }
-        painter: <PaseoPainter> {}
-        disc: <PaseoPainter> {}
+        painter: <PsessPainter> {}
+        disc: <PsessPainter> {}
         draw_image: <DrawComposerImage> {}
     }
     // `_input(suffix: _fieldAction(...))`: an inline ghost xs search action inside the field.
@@ -2336,7 +2336,7 @@ impl WaNewTabView {
         }
     }
 
-    fn paste_images(&mut self, ctx: &mut UiContext, images: &[paseo_gui_platform::ClipboardImage]) {
+    fn paste_images(&mut self, ctx: &mut UiContext, images: &[psess_gui_platform::ClipboardImage]) {
         if images.is_empty() {
             ctx.toast(t("composer.errors.noClipboardImage"), true);
             return;
@@ -2444,7 +2444,7 @@ impl WaNewTabView {
     fn platform_call(
         &mut self,
         kind: PlatformReq,
-        call: impl FnOnce(&paseo_gui_platform::PlatformHandle) -> u64,
+        call: impl FnOnce(&psess_gui_platform::PlatformHandle) -> u64,
     ) {
         if let Some(handle) = platform() {
             let id = call(&handle);
@@ -3931,7 +3931,7 @@ impl Widget for WaNewTabView {
 mod completion_tests {
     use super::*;
     use crate::shell::layout::Layout;
-    use paseo_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_core::{CoreConfig, GuiCore};
     use std::{path::PathBuf, sync::Arc};
 
     struct Harness {
@@ -3948,7 +3948,7 @@ mod completion_tests {
 
     impl Harness {
         fn new(agent: bool, terminal: bool) -> Self {
-            let dir = std::env::temp_dir().join(format!("paseo-creation-{}", new_id()));
+            let dir = std::env::temp_dir().join(format!("psess-creation-{}", new_id()));
             std::fs::create_dir_all(&dir).unwrap();
             let core = GuiCore::start(
                 CoreConfig {
@@ -4014,7 +4014,7 @@ mod completion_tests {
         fn deliver_operation(&mut self, req: Req, value: Value) {
             let request_id = new_id();
             self.view.pending.track_operation(request_id.clone(), req);
-            let events = [paseo_gui_core::CoreEvent::Response {
+            let events = [psess_gui_core::CoreEvent::Response {
                 host_id: self.view.target.host_id.clone(),
                 request_id,
                 result: Ok(value),
@@ -4175,7 +4175,7 @@ mod completion_tests {
         let mut h = Harness::new(false, false);
         use base64::Engine;
         let path = h.dir.join("한글 그림");
-        let bytes = paseo_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let bytes = psess_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let picked = attachments::SelectedFile {
             name: "한글 그림.jpg".into(),
@@ -4223,13 +4223,13 @@ mod completion_tests {
     #[test]
     fn new_session_clipboard_keeps_valid_images_when_another_image_is_invalid() {
         let mut h = Harness::new(false, false);
-        let png = paseo_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
+        let png = psess_gui_platform::image::encode_rgba_png(1, 1, &[255, 0, 0, 255]).unwrap();
         let images = [
-            paseo_gui_platform::ClipboardImage {
+            psess_gui_platform::ClipboardImage {
                 bytes: Arc::new(b"not a PNG".to_vec()),
                 mime_type: "image/png".into(),
             },
-            paseo_gui_platform::ClipboardImage {
+            psess_gui_platform::ClipboardImage {
                 bytes: Arc::new(png),
                 mime_type: "text/plain".into(),
             },

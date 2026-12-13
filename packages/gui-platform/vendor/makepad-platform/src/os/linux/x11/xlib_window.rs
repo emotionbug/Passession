@@ -209,7 +209,7 @@ impl XlibWindow {
             self.attributes = Some(attributes);
             self.visual_info = Some(visual_info);
             self.window = Some(window);
-            // Paseo: the next pointer motion defines the current shape on this window too.
+            // PSESS: the next pointer motion defines the current shape on this window too.
             get_xlib_app_global().shown_cursor = None;
             self.xic = (!xic.is_null()).then_some(xic);
             self.last_window_geom = self.get_window_geom();
@@ -282,7 +282,7 @@ impl XlibWindow {
         }
     }
     
-    /// Paseo: withdraws the window (no taskbar entry) while keeping it and its GL context alive.
+    /// PSESS: withdraws the window (no taskbar entry) while keeping it and its GL context alive.
     pub fn hide(&self) {
         unsafe {
             let display = get_xlib_app_global().display;
@@ -292,7 +292,7 @@ impl XlibWindow {
         }
     }
     
-    /// Paseo: maps a withdrawn or iconified window again and asks the window manager to
+    /// PSESS: maps a withdrawn or iconified window again and asks the window manager to
     /// activate it (EWMH `_NET_ACTIVE_WINDOW`, source indication 2 = user action).
     pub fn show(&self) {
         unsafe {

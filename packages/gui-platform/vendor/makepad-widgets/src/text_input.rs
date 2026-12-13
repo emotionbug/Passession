@@ -2019,7 +2019,7 @@ impl Widget for TextInput {
         };
         match hit {
             Hit::FingerHoverIn(_) => {
-                // Paseo: upstream left the arrow over editable text.
+                // PSESS: upstream left the arrow over editable text.
                 cx.set_cursor(MouseCursor::Text);
                 self.animator_play(cx, id!(hover.on));
             }

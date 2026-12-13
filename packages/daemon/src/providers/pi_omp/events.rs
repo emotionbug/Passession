@@ -818,7 +818,7 @@ impl Mapper {
                     "message":"Passession cannot collect this secret. Enter it in standalone OMP."})));
             }
             "extension_ui_request"=>{
-                if frame["method"]=="notify"{let message=string(&frame["message"]);if let Some(changes)=self.extensions.notification(message){out.extend(self.subagents(changes));}else if !["PASEO_ENTRY_CAPTURE ","PASEO_SUBMITTED_USER_ENTRY ","PASEO_COMMAND_RESULT "].iter().any(|prefix|message.strip_prefix(*prefix).and_then(|body|serde_json::from_str::<Value>(body).ok()).is_some_and(|v|v.is_object()))&&!message.is_empty(){out.push(self.timeline(json!({"type":"notification","level":match string(&frame["notifyType"]){"warning"=>"warning","error"=>"error",_=>"info"},"message":message})));}}
+                if frame["method"]=="notify"{let message=string(&frame["message"]);if let Some(changes)=self.extensions.notification(message){out.extend(self.subagents(changes));}else if !["PSESS_ENTRY_CAPTURE ","PSESS_SUBMITTED_USER_ENTRY ","PSESS_COMMAND_RESULT "].iter().any(|prefix|message.strip_prefix(*prefix).and_then(|body|serde_json::from_str::<Value>(body).ok()).is_some_and(|v|v.is_object()))&&!message.is_empty(){out.push(self.timeline(json!({"type":"notification","level":match string(&frame["notifyType"]){"warning"=>"warning","error"=>"error",_=>"info"},"message":message})));}}
                 else if self.family == "omp"
                     && matches!(frame["method"].as_str(), Some("setStatus" | "setWidget"))
                 {
@@ -2484,7 +2484,7 @@ mod native_turn_tests {
     use super::*;
 
     #[test]
-    fn omp_native_handoff_turn_completes_without_paseo_turn_id() {
+    fn omp_native_handoff_turn_completes_without_psess_turn_id() {
         let mut mapper = Mapper::new("omp", "work-omp");
         mapper.map(&json!({"type":"agent_start","sessionId":"native-session"}));
         assert_eq!(

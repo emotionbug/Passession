@@ -5,7 +5,7 @@ use crate::providers::{
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use paseo_client::process::CommandSpec;
+use psess_client::process::CommandSpec;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -167,7 +167,7 @@ impl Inner {
                 inner.turn_changed.notify_waiters();
             }
         });
-        let initialized=inner.rpc.request("initialize",json!({"protocolVersion":1,"clientCapabilities":compat::client_capabilities(),"clientInfo":{"name":"paseo","version":"1"}}),Some(Duration::from_secs(10))).await;
+        let initialized=inner.rpc.request("initialize",json!({"protocolVersion":1,"clientCapabilities":compat::client_capabilities(),"clientInfo":{"name":"psess","version":"1"}}),Some(Duration::from_secs(10))).await;
         match initialized {
             Ok(response) => {
                 *inner.agent_capabilities.lock().unwrap() = response

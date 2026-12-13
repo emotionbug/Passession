@@ -47,7 +47,7 @@ pub(crate) fn bootstrap(argv: &[String]) -> Bootstrap {
     let mut open: Vec<OsString> = vec!["-b".into(), BUNDLE_ID.into()];
     if let Some(link) = args
         .iter()
-        .find(|a| a.to_ascii_lowercase().starts_with("paseo:"))
+        .find(|a| a.to_ascii_lowercase().starts_with("psess:"))
     {
         open.push(link.into());
     } else if let Some(path) = crate::deep_link::open_project_path_from_argv(&args) {
@@ -87,7 +87,7 @@ extern "C" fn open_urls(_this: &AnyObject, _sel: Sel, _app: Id, urls: Id) {
                     }));
                 }
             } else if let Some(text) = rust_string(msg_send![url, absoluteString]) {
-                if text.to_ascii_lowercase().starts_with("paseo:") {
+                if text.to_ascii_lowercase().starts_with("psess:") {
                     deliver(NativeSignal::Activation(Activation {
                         url: Some(text),
                         project_path: None,
@@ -253,7 +253,7 @@ pub(crate) fn call_usize_block(block: Id, value: usize) {
 pub(crate) fn init_notifications(_shared: &Arc<Shared>) -> Result<(), PlatformError> {
     unsafe {
         let class = apple::define_class(
-            c"PaseoNotificationDelegate",
+            c"PsessNotificationDelegate",
             class!(NSObject),
             &[
                 (

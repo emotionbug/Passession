@@ -24,12 +24,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState, DirectorySnapshot};
+use psess_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState, DirectorySnapshot};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
 pub use i18n::{locale_tag, month_day, tr, tr_args, tr_count};
-pub use paseo_gui_core::RequestId;
+pub use psess_gui_core::RequestId;
 
 /// The display name of a host record. Endpoint/server-id labels are automatic names,
 /// so the daemon hostname takes precedence; only a custom stored label overrides it.
@@ -261,7 +261,7 @@ impl Default for PanelActivity {
     }
 }
 
-/// A shell command offered to one tab root (Flutter `PaseoCommands.invoke`).
+/// A shell command offered to one tab root (Flutter `PsessCommands.invoke`).
 #[derive(Clone, Debug)]
 pub struct UiCommand {
     pub tab_key: String,

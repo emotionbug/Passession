@@ -7,16 +7,16 @@ pub fn apply(command: &mut Command, target: &BuildTarget) -> Result<()> {
     if !target.is_cross()? {
         return Ok(());
     }
-    let root = PathBuf::from(env::var_os("PASEO_CROSS_ROOT").with_context(|| {
-        format!("Cross-compiling {} requires PASEO_CROSS_ROOT pointing to a provisioned toolchain with cross.json", target.id())
+    let root = PathBuf::from(env::var_os("PSESS_CROSS_ROOT").with_context(|| {
+        format!("Cross-compiling {} requires PSESS_CROSS_ROOT pointing to a provisioned toolchain with cross.json", target.id())
     })?);
     ensure!(
         root.is_dir(),
-        "PASEO_CROSS_ROOT is not a provisioned toolchain directory: {}",
+        "PSESS_CROSS_ROOT is not a provisioned toolchain directory: {}",
         root.display()
     );
     let manifest = read_json(&root.join("cross.json"))
-        .context("Reading provisioned cross toolchain manifest (PASEO_CROSS_ROOT/cross.json)")?;
+        .context("Reading provisioned cross toolchain manifest (PSESS_CROSS_ROOT/cross.json)")?;
     ensure!(
         manifest["schemaVersion"] == 1 && manifest["target"].as_str() == Some(target.id().as_str()),
         "Cross toolchain manifest schema or target does not match {}",

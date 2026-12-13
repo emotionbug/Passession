@@ -15,7 +15,7 @@ use super::text::{t, tr};
 use super::wire::{self, Failure};
 use crate::common::UiContext;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreEvent, CoreHandle, RequestId};
+use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -125,7 +125,7 @@ struct ActionRun {
 impl ActionRun {
     fn accept_response(
         &mut self,
-        result: &Result<Value, paseo_gui_core::CoreError>,
+        result: &Result<Value, psess_gui_core::CoreError>,
     ) -> Result<(), Failure> {
         let outcome = wire::git_result(result).map(|_| ());
         if outcome.is_ok() {
@@ -514,7 +514,7 @@ impl GitStore {
         cx: &mut Cx,
         ui: &mut UiContext,
         pending: Pending,
-        result: &Result<Value, paseo_gui_core::CoreError>,
+        result: &Result<Value, psess_gui_core::CoreError>,
     ) {
         match pending {
             Pending::StatusRead { key: checkout, seq } => {
@@ -723,7 +723,7 @@ impl GitStore {
         cx: &mut Cx,
         ui: &mut UiContext,
         mut run: ActionRun,
-        result: &Result<Value, paseo_gui_core::CoreError>,
+        result: &Result<Value, psess_gui_core::CoreError>,
     ) {
         let checkout = key(&run.host, &run.cwd);
         let outcome = run.accept_response(result);
@@ -1015,10 +1015,10 @@ pub fn pr_status(state: Option<&CheckoutState>) -> &Value {
     }
 }
 
-fn action_retryable(result: &Result<Value, paseo_gui_core::CoreError>) -> bool {
+fn action_retryable(result: &Result<Value, psess_gui_core::CoreError>) -> bool {
     match result {
         Err(error) => !error.outcome_unknown,
-        Ok(payload) => paseo_gui_core::response_error(payload, "git action")
+        Ok(payload) => psess_gui_core::response_error(payload, "git action")
             .is_none_or(|error| !error.outcome_unknown),
     }
 }
@@ -1112,13 +1112,13 @@ mod tests {
 
     #[test]
     fn retry_refuses_unknown_transport_and_server_outcomes() {
-        let error = paseo_gui_core::CoreError {
+        let error = psess_gui_core::CoreError {
             code: "DAEMON_REQUEST_TIMEOUT".into(),
             message: "Timed out".into(),
             outcome_unknown: true,
         };
         assert!(!action_retryable(&Err(error.clone())));
-        assert!(action_retryable(&Err(paseo_gui_core::CoreError {
+        assert!(action_retryable(&Err(psess_gui_core::CoreError {
             outcome_unknown: false,
             ..error
         })));

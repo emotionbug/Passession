@@ -1,13 +1,13 @@
-//! Native terminal grid and the Paseo wire projection of it.
+//! Native terminal grid and the PSESS wire projection of it.
 //!
-//! Ghostty (`paseo_terminal`) owns VT parsing, query replies, scrolling,
+//! Ghostty (`psess_terminal`) owns VT parsing, query replies, scrolling,
 //! character sets, reflow and both screen buffers. A second, incremental VTE
-//! parser observes only the Paseo shell protocol and input-mode extensions
+//! parser observes only the PSESS shell protocol and input-mode extensions
 //! Ghostty does not model; it never attempts to emulate the display.
 
 use std::fmt::Write as _;
 
-use paseo_terminal::{
+use psess_terminal::{
     CellStyle, CellWidth, Color, Cursor, CursorShape, Emulator, Options, Row, RowCell, ThreadBound,
 };
 use serde_json::{Value, json};
@@ -32,9 +32,9 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn new(rows: u16, cols: u16) -> Result<Self, paseo_terminal::Error> {
+    pub fn new(rows: u16, cols: u16) -> Result<Self, psess_terminal::Error> {
         Ok(Self {
-            state: ThreadBound::spawn("paseo-screen", move || State::new(rows, cols))?,
+            state: ThreadBound::spawn("psess-screen", move || State::new(rows, cols))?,
         })
     }
 
@@ -43,7 +43,7 @@ impl Screen {
         self.state.call(move |state| state.process(&bytes))
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), paseo_terminal::Error> {
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), psess_terminal::Error> {
         let (rows, cols) = size(rows, cols);
         self.state
             .call(move |state| state.emulator.resize(rows, cols))
@@ -114,7 +114,7 @@ struct State {
 }
 
 impl State {
-    fn new(rows: u16, cols: u16) -> Result<Self, paseo_terminal::Error> {
+    fn new(rows: u16, cols: u16) -> Result<Self, psess_terminal::Error> {
         let (rows, cols) = size(rows, cols);
         Ok(Self {
             emulator: Emulator::new(Options {
@@ -497,7 +497,7 @@ fn write_ansi(style: CellStyle, output: &mut String) {
     output.push('m');
 }
 
-/// Paseo protocol state Ghostty does not model: shell command completion,
+/// PSESS protocol state Ghostty does not model: shell command completion,
 /// the win32 input mode, and whether a program has chosen the cursor
 /// presentation (Ghostty holds the values themselves).
 #[derive(Default)]

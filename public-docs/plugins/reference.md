@@ -18,7 +18,7 @@ Sources of truth: [SDK](../../packages/plugin/src/lib.rs), [settings](../../pack
 
 ## Project files
 
-`paseo plugin init <directory> --sdk-path <checkout>/packages/plugin` creates a Rust executable project, manifest and author documentation. It requires an empty directory, does not build it, and writes an absolute SDK path dependency. Without `--sdk-path`, it uses a Git dependency. Compile the executable before activation.
+`psess plugin init <directory> --sdk-path <checkout>/packages/plugin` creates a Rust executable project, manifest and author documentation. It requires an empty directory, does not build it, and writes an absolute SDK path dependency. Without `--sdk-path`, it uses a Git dependency. Compile the executable before activation.
 
 ### Requirements and runtime entries
 
@@ -29,14 +29,14 @@ Sources of truth: [SDK](../../packages/plugin/src/lib.rs), [settings](../../pack
   "description": "Reviews local changes",
   "runtime": "native",
   "requirements": { "paseo": ">=0.13.1" },
-  "server": { "executable": "target/release/paseo-plugin-server", "args": [] },
+  "server": { "executable": "target/release/psess-plugin-server", "args": [] },
   "build": [["cargo", "build", "--release", "--target-dir", "target"]]
 }
 ```
 
 Use `.exe` on Windows. The plugin ID starts with a lowercase letter and contains lowercase letters, digits or hyphens. `server.args` is required, even when empty; arguments are passed directly, without shell concatenation. The executable must be a normalized relative path to a regular native ELF/Mach-O/PE file inside the plugin directory, including after symlink resolution. Absolute paths, traversal, scripts and interpreter shims are rejected; Unix files need executable permission. A valid header does not prove host architecture compatibility.
 
-Declare the Paseo semver range you actually support. Omitted `requirements.paseo` means the historical `<0.8.0` default, not unrestricted compatibility. Empty/invalid ranges and unknown requirement keys fail. A version change alone cannot port an old plugin.
+Declare the PSESS semver range you actually support. Omitted `requirements.paseo` means the historical `<0.8.0` default, not unrestricted compatibility. Empty/invalid ranges and unknown requirement keys fail. A version change alone cannot port an old plugin.
 
 ### Validation and readiness
 
@@ -55,7 +55,7 @@ Normal startup receives `initialize` with `pluginId`, `pluginDirectory`, `appVer
 This complete `src/main.rs` uses the scaffold's dependencies:
 
 ```rust
-use paseo_plugin::{Plugin, Result, ensure};
+use psess_plugin::{Plugin, Result, ensure};
 use serde_json::{Value, json};
 
 #[tokio::main]
@@ -89,9 +89,9 @@ Events: `agent.created`, `agent.closed`, `agent.turn_started`, `agent.turn_ended
 
 Before hooks: `agent.create` can transform public configuration except `cwd`, plus launch `env`; `agent.session_open` can change only `env`; the retained `workspace.create` hook transforms explicit internal directory-owner creation requests. Worktree sources are unsupported. Preserve unrelated fields and previous transforms. `env` contains launch overrides, not the whole inherited environment. Session opening includes create/resume/refresh/import and history work. Respect cancellation; do not assume every permission is a shell command or every permission resolution is a completed turn.
 
-## Connected hosts and the Paseo SDK {#connected-hosts}
+## Connected hosts and the PSESS SDK {#connected-hosts}
 
-Call `context.daemon.client().await?` to obtain an `Arc<paseo_client::DaemonClient>`. This lazy connection uses the plugin IPC bridge, including text/binary frames, not an extra token or network connection. Host closure invalidates the cached session; a later call opens another logical session. Use the [Rust client SDK](../sdk/reference.md) for ordinary agent, directory, permission, provider and configuration operations. Fetch bounded history when necessary rather than logging private conversation contents by default. Host IDs, paths and internal `workspaceId` values are scoped to their daemon connection, not globally interchangeable.
+Call `context.daemon.client().await?` to obtain an `Arc<psess_client::DaemonClient>`. This lazy connection uses the plugin IPC bridge, including text/binary frames, not an extra token or network connection. Host closure invalidates the cached session; a later call opens another logical session. Use the [Rust client SDK](../sdk/reference.md) for ordinary agent, directory, permission, provider and configuration operations. Fetch bounded history when necessary rather than logging private conversation contents by default. Host IDs, paths and internal `workspaceId` values are scoped to their daemon connection, not globally interchangeable.
 
 ## Persisted settings {#settings-screens}
 
@@ -108,17 +108,17 @@ These are data APIs, not executable settings screens.
 
 ## Providers
 
-Implement `paseo_plugin::provider::{Provider, Connection}` and register with `plugin.provider(...)`. `Provider::connect` receives request JSON, `Events` and `Context`; return `Arc<dyn Connection>`. Negotiate only offered versions/capabilities. `Connection::send` reports acceptance, not turn completion. Publish typed-by-protocol JSON through `Events::emit`; implement `close` to stop tasks/processes and resolve pending permissions. Optional status/catalog-cache capabilities must agree with metadata. Full session, permission, configuration, persistence and timeline contracts are covered in the [provider guide](providers.md).
+Implement `psess_plugin::provider::{Provider, Connection}` and register with `plugin.provider(...)`. `Provider::connect` receives request JSON, `Events` and `Context`; return `Arc<dyn Connection>`. Negotiate only offered versions/capabilities. `Connection::send` reports acceptance, not turn completion. Publish typed-by-protocol JSON through `Events::emit`; implement `close` to stop tasks/processes and resolve pending permissions. Optional status/catalog-cache capabilities must agree with metadata. Full session, permission, configuration, persistence and timeline contracts are covered in the [provider guide](providers.md).
 
 `Metadata::icon_path` is a relative SVG file path contained in the plugin directory, not inline SVG or a URL. `UsageSource::icon` is **inline SVG text**, a different wire field. Host validation limits SVG to 64 KiB and rejects active content such as scripts, foreign objects, styles, event handlers and external references. Listing PNGs have a separate [distribution contract](publishing.md#icons-and-screenshots).
 
-For ACP agents, register [`paseo_plugin::acp::AcpProvider`](../../packages/plugin/src/acp/mod.rs) instead of rebuilding the provider protocol yourself. `AcpProvider::command(id, label, argv)` and `::connector(id, label, factory)` return `Result<AcpProvider>`; builders `.options(AcpOptions)`, `.transformer(impl AcpTransformer)`, `.description(...)` and `.icon_path(...)` return the provider. The connector returns a fresh owned `AcpStream` asynchronously and receives a cancellation token. `AcpTransformer` exposes ordered catalog discovery/configuration and notification/tool-snapshot transforms; `AcpContext::config` provides `ConfigAccess::read`/`set`. See the [ACP guide](providers.md#adapt-an-acp-agent) for lifecycle and capability boundaries. This is a native implementation of the former ACP helper functionality, not JavaScript source compatibility.
+For ACP agents, register [`psess_plugin::acp::AcpProvider`](../../packages/plugin/src/acp/mod.rs) instead of rebuilding the provider protocol yourself. `AcpProvider::command(id, label, argv)` and `::connector(id, label, factory)` return `Result<AcpProvider>`; builders `.options(AcpOptions)`, `.transformer(impl AcpTransformer)`, `.description(...)` and `.icon_path(...)` return the provider. The connector returns a fresh owned `AcpStream` asynchronously and receives a cancellation token. `AcpTransformer` exposes ordered catalog discovery/configuration and notification/tool-snapshot transforms; `AcpContext::config` provides `ConfigAccess::read`/`set`. See the [ACP guide](providers.md#adapt-an-acp-agent) for lifecycle and capability boundaries. This is a native implementation of the former ACP helper functionality, not JavaScript source compatibility.
 
 ## Usage sources
 
 `UsageSource::new(id, label, discover, fetch)` registers with `plugin.usage_source(...)`. Both async callbacks receive JSON plus `Context`. Validate scope/input before accessing files or contacting a service; there is no automatic Zod/schema parser.
 
-The public [`paseo_plugin::usage` module](../../packages/plugin/src/usage.rs) supplies Serde `Scope`, `Account`, `Report`, `Problem`, `Window`, `Balance`, `Detail`, `Unit` and `Tone` types. Deserialize callback input with `serde_json::from_value` and serialize typed output with `serde_json::to_value`. Helpers include `hash_account_key`, `used_pct_of`, `tone_from_used_pct`, `balance_tone_from_remaining`, `window_from_used_pct` and `window_from_reported_duration`. The duration helper takes reported seconds, optional stable scope ID/label, explicit unknown ID/label/short-label, used percentage and reset time; never pass a reset countdown as the period duration.
+The public [`psess_plugin::usage` module](../../packages/plugin/src/usage.rs) supplies Serde `Scope`, `Account`, `Report`, `Problem`, `Window`, `Balance`, `Detail`, `Unit` and `Tone` types. Deserialize callback input with `serde_json::from_value` and serialize typed output with `serde_json::to_value`. Helpers include `hash_account_key`, `used_pct_of`, `tone_from_used_pct`, `balance_tone_from_remaining`, `window_from_used_pct` and `window_from_reported_duration`. The duration helper takes reported seconds, optional stable scope ID/label, explicit unknown ID/label/short-label, used percentage and reset time; never pass a reset countdown as the period duration.
 
 - Discovery receives global or session scope and returns accounts with stable `key`, optional `label`/`harness`, and JSON `input` identifying a credential store, **never credentials**. Session scope includes `provider`, optional `model` and launch `env`; return only the session's account, or `[]` for unrelated/missing logins. Do not scan other agents' stores as fallback.
 - Fetch returns `available` with windows and optional balances/details, `unavailable` with a typed problem, or `error` with a message. Re-read credentials; do not redeem refresh tokens or rewrite another CLI's store.
@@ -132,9 +132,9 @@ Built-in usage integrations already run in Rust; no extra executable or custom n
 
 | Source | Selector |
 | --- | --- |
-| Host directory | `/srv/paseo/plugins/review` or `./review` |
-| GitHub/Git | `github:acme/paseo-review`, `git:acme/paseo-review`, `git:https://git.example/acme/review.git` |
-| Cargo crate | `cargo:paseo-review@1.2.0` (exact semver), or `cargo:paseo-review` (latest stable non-yanked) |
+| Host directory | `/srv/psess/plugins/review` or `./review` |
+| GitHub/Git | `github:acme/psess-review`, `git:acme/psess-review`, `git:https://git.example/acme/review.git` |
+| Cargo crate | `cargo:psess-review@1.2.0` (exact semver), or `cargo:psess-review` (latest stable non-yanked) |
 | Release archive | `release:https://releases.example/review-1.2.0.zip` plus `--version 1.2.0 --sha256 <digest> --format zip` |
 | Registry | `owner/slug` or `registry.example/owner/slug` |
 
@@ -142,7 +142,7 @@ Names/URLs in this table illustrate syntax, not existing published plugins. Bare
 
 Release URLs require HTTPS without embedded credentials, an explicit version and lowercase 64-character SHA-256. `--format` is `tar.gz` or `zip`; it can be inferred from recognized URL suffixes. Downloads are bounded/checksummed before safe extraction. Source acquisition is not a sandbox: preparation and validation execute trusted code afterward.
 
-Default registry: `https://plugins.paseo.sh`; `PASEO_PLUGIN_REGISTRY` selects another default. Private registry authorization is configured with `pluginRegistries: {"host":{"authorization":"Bearer token"}}`; credentials are not forwarded to artifact hosts or redirects. Existing installs retain their source/registry identity. A registry must serve native Git/Cargo/release records; this checkout does not prove the public registry has migrated or published any native plugin. npm sources and legacy JavaScript records are not executed; see [migration](migration.md).
+Default registry: `https://plugins.paseo.sh`; `PSESS_PLUGIN_REGISTRY` selects another default. Private registry authorization is configured with `pluginRegistries: {"host":{"authorization":"Bearer token"}}`; credentials are not forwarded to artifact hosts or redirects. Existing installs retain their source/registry identity. A registry must serve native Git/Cargo/release records; this checkout does not prove the public registry has migrated or published any native plugin. npm sources and legacy JavaScript records are not executed; see [migration](migration.md).
 
 `--id` overrides installation identity. Duplicate IDs fail. Removing a directory install preserves user-owned sources; removing a managed install removes its managed files, not arbitrary external directories.
 
@@ -153,20 +153,20 @@ Manifest `build` is an array of nonempty argv arrays (as in the manifest above).
 ## CLI reference
 
 ```sh
-paseo plugin init /absolute/path/to/plugin --sdk-path /absolute/path/to/paseo/packages/plugin
-paseo plugin install /absolute/path/to/plugin
-paseo plugin ls review
-paseo plugin logs review
-paseo plugin update review --check
-paseo plugin update review --yes
-paseo plugin update --all --check
-paseo plugin update --all --yes
-paseo plugin update review --version 1.2.0
-paseo plugin update review --ref v2
-paseo plugin reload review
-paseo plugin disable review
-paseo plugin enable review
-paseo plugin remove review
+psess plugin init /absolute/path/to/plugin --sdk-path /absolute/path/to/psess/packages/plugin
+psess plugin install /absolute/path/to/plugin
+psess plugin ls review
+psess plugin logs review
+psess plugin update review --check
+psess plugin update review --yes
+psess plugin update --all --check
+psess plugin update --all --yes
+psess plugin update review --version 1.2.0
+psess plugin update review --ref v2
+psess plugin reload review
+psess plugin disable review
+psess plugin enable review
+psess plugin remove review
 ```
 
 Use the actual installed ID in place of `review`. `install` also accepts `add`. Ordinary updates preview and require `--yes`; `--check` never applies. Explicit `--version` selects a Cargo version; `--ref` selects Git. Explicit selections authorize one target, not `--all`. Release updates require `--url <HTTPS URL> --version <version> --sha256 <digest> [--format zip|tar.gz]` and retain the installed URL origin. They have no implicit latest-release discovery.
@@ -175,4 +175,4 @@ Direct Git updates follow default HEAD, Cargo updates choose stable non-yanked r
 
 ## Debug backend output
 
-`paseo plugin logs <id>` returns a recent snapshot, not a live follower. Use stderr or `Context::log`; arbitrary stdout corrupts IPC. Never log secrets. Missing binary, wrong architecture, absent execute permission, incompatible requirements, invalid metadata or runtime failure are real load errors: fix the cause, rebuild when appropriate and reload. A legacy runtime needs a native port, not an interpreter setting. `running` is not proof of provider correctness or UI compatibility.
+`psess plugin logs <id>` returns a recent snapshot, not a live follower. Use stderr or `Context::log`; arbitrary stdout corrupts IPC. Never log secrets. Missing binary, wrong architecture, absent execute permission, incompatible requirements, invalid metadata or runtime failure are real load errors: fix the cause, rebuild when appropriate and reload. A legacy runtime needs a native port, not an interpreter setting. `running` is not proof of provider correctness or UI compatibility.

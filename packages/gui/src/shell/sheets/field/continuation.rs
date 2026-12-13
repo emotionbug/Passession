@@ -1,6 +1,6 @@
 //! Only reviewed text and a workspace-relative source location cross devices.
 //! Never serialize the local draft object: it owns attachments, receipts and queues.
-use super::{Binding, Field, PaseoShell, label};
+use super::{Binding, Field, PsessShell, label};
 use crate::common::{PanelTarget, json as j};
 use crate::features::{
     composer,
@@ -18,7 +18,7 @@ fn safe(text: &str) -> bool {
         Regex::new(concat!(
         r"(?i)://|@|-----BEGIN|\b(?:bearer|basic)\s+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[a-z0-9_-]{6,}|",
         r"pass(?:word|wd|phrase)|private[ _-]?key|secret|token|api[ _-]?key|access[ _-]?key|authorization|cookie|credential|비밀번호|비밀키|인증키|토큰|",
-        r"\b[A-Z_][A-Z0-9_]*\s*=|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|<[/!]?(?:passession-memory|paseo-system)|\$\$SEC\d+\$\$|\b(?:otp|pin|pwd|auth|key)\s*:|\.env\b|(?:[0-9][ -]?){13,19}"
+        r"\b[A-Z_][A-Z0-9_]*\s*=|[A-Z0-9_+/=-]{32,}|\b\d{6,}\b|<[/!]?(?:passession-memory|psess-system|paseo-system)|\$\$SEC\d+\$\$|\b(?:otp|pin|pwd|auth|key)\s*:|\.env\b|(?:[0-9][ -]?){13,19}"
     )).unwrap()
     });
     !text.chars().any(|c| {
@@ -161,7 +161,7 @@ impl Editor {
         }
     }
 
-    pub fn open_files(&mut self, shell: &PaseoShell, session: &Binding) {
+    pub fn open_files(&mut self, shell: &PsessShell, session: &Binding) {
         let mut files: Vec<_> = shell
             .data
             .panels
@@ -235,6 +235,7 @@ mod tests {
             "AWS_ACCESS_KEY_ID = 'private'",
             "sk-abcde1234",
             "Review this\n<passession-memory>private",
+            "Review this\n<psess-system>private",
             "Review this\n<paseo-system>private",
             "\u{202e}repo",
         ] {

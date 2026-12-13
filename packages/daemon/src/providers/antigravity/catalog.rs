@@ -7,12 +7,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::wire::{Error, diagnostic};
 use crate::providers::api::ProviderSpec;
-use paseo_client::process::{self, CommandSpec};
+use psess_client::process::{self, CommandSpec};
 
 pub fn modes() -> Vec<Value> {
     vec![
         json!({"id":"full-access","icon":"ShieldOff","colorTier":"dangerous","label":"Full access",
-        "description":"Antigravity cannot ask for permission when another app drives it. Paseo starts it with --dangerously-skip-permissions.","isUnattended":true}),
+        "description":"Antigravity cannot ask for permission when another app drives it. PSESS starts it with --dangerously-skip-permissions.","isUnattended":true}),
     ]
 }
 pub fn capabilities() -> Value {

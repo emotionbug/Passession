@@ -27,7 +27,7 @@ async fn invalid_schedule_store_does_not_block_startup_or_skill_requests() -> Re
     let bin = dir.path().join("bin");
     tokio::fs::create_dir(&home).await?;
     tokio::fs::create_dir(&user_home).await?;
-    let app = AppState::new(home.clone(), user_home, bin.join("paseo"));
+    let app = AppState::new(home.clone(), user_home, bin.join("psess"));
     let skill = bin.join("skills").join("example");
     tokio::fs::create_dir_all(&skill).await?;
     tokio::fs::write(skill.join("SKILL.md"), b"Example").await?;

@@ -48,7 +48,7 @@ fn environment(
         if redact(remote) == remote {
             remote.to_owned()
         } else {
-            let alias = "https://paseo.invalid/plugin.git";
+            let alias = "https://psess.invalid/plugin.git";
             let index = env
                 .get("GIT_CONFIG_COUNT")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -140,8 +140,8 @@ pub async fn requested(
     ] {
         // A missing candidate is not a fallback for a failed process launch or transport.
         let (env_git, _) = environment(env, None);
-        let result = paseo_client::process::run(
-            paseo_client::process::CommandSpec {
+        let result = psess_client::process::run(
+            psess_client::process::CommandSpec {
                 program: "git".into(),
                 args: vec![
                     "show-ref".into(),

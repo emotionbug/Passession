@@ -8,7 +8,7 @@ use crate::client::ConnectOptions;
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use output::{Format, Output, OutputOptions};
-use paseo_client::{DaemonClient, DaemonTarget};
+use psess_client::{DaemonClient, DaemonTarget};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -24,11 +24,11 @@ pub struct Context {
 impl Context {
     pub async fn connect(&self) -> Result<DaemonClient> {
         crate::client::connect(ConnectOptions::new(self.target.clone()),self.cancel.clone()).await.map_err(|error|{
-            let code=error.downcast_ref::<paseo_client::ClientError>().map(|error|error.code.as_str()).or_else(||error.downcast_ref::<crate::daemon_control::DaemonInstanceError>().map(|error|error.code.as_str())).unwrap_or("DAEMON_UNREACHABLE");
+            let code=error.downcast_ref::<psess_client::ClientError>().map(|error|error.code.as_str()).or_else(||error.downcast_ref::<crate::daemon_control::DaemonInstanceError>().map(|error|error.code.as_str())).unwrap_or("DAEMON_UNREACHABLE");
             let description=self.target.description();let mut message=error.to_string();if let DaemonTarget::Endpoint{host}=&self.target{message=message.replace(host,&description);}
             if !message.starts_with("Cannot connect to daemon at "){message=format!("Cannot connect to daemon at {description}: {message}");}
-            let details=match code{"AUTH_REQUIRED"=>"The daemon requires a password. Set PASEO_PASSWORD and retry.".into(),"AUTH_FAILED"=>"The daemon rejected the password. Check PASEO_PASSWORD and retry.".into(),_=>match &self.target{DaemonTarget::Instance{home}=>format!("Start with: paseo daemon start --home {}",serde_json::to_string(&home.to_string_lossy()).expect("path string serializes")),DaemonTarget::Endpoint{..}=>"Check the selected endpoint and credentials. SSH transport does not install or start the daemon.".into()}};
-            paseo_client::ClientError::new(code,message).details(details).into()
+            let details=match code{"AUTH_REQUIRED"=>"The daemon requires a password. Set PSESS_PASSWORD and retry.".into(),"AUTH_FAILED"=>"The daemon rejected the password. Check PSESS_PASSWORD and retry.".into(),_=>match &self.target{DaemonTarget::Instance{home}=>format!("Start with: psess daemon start --home {}",serde_json::to_string(&home.to_string_lossy()).expect("path string serializes")),DaemonTarget::Endpoint{..}=>"Check the selected endpoint and credentials. SSH transport does not install or start the daemon.".into()}};
+            psess_client::ClientError::new(code,message).details(details).into()
         })
     }
     pub fn local_home(&self) -> Result<PathBuf> {
@@ -125,11 +125,11 @@ pub fn provider_model(
     model: Option<&str>,
     default_provider: Option<&str>,
 ) -> Result<(String, Option<String>)> {
-    let provider=provider.map(str::trim).filter(|v|!v.is_empty()).or(default_provider).ok_or_else(||paseo_client::ClientError::new("MISSING_PROVIDER","Provider is required. Set a CLI default profile in Paseo host settings, or pass --provider <provider>."))?;
+    let provider=provider.map(str::trim).filter(|v|!v.is_empty()).or(default_provider).ok_or_else(||psess_client::ClientError::new("MISSING_PROVIDER","Provider is required. Set a CLI default profile in PSESS host settings, or pass --provider <provider>."))?;
     let model = match model {
         Some(value) => {
             if value.trim().is_empty() {
-                return Err(paseo_client::ClientError::new(
+                return Err(psess_client::ClientError::new(
                     "INVALID_MODEL",
                     "--model cannot be empty",
                 )
@@ -142,14 +142,14 @@ pub fn provider_model(
     if let Some((provider, embedded)) = provider.split_once('/') {
         let (provider, embedded) = (provider.trim(), embedded.trim());
         if provider.is_empty() || embedded.is_empty() {
-            return Err(paseo_client::ClientError::new(
+            return Err(psess_client::ClientError::new(
                 "INVALID_PROVIDER",
                 "Invalid --provider value",
             )
             .into());
         }
         if model.is_some_and(|model| model != embedded) {
-            return Err(paseo_client::ClientError::new(
+            return Err(psess_client::ClientError::new(
                 "CONFLICTING_MODEL_OPTIONS",
                 "Conflicting model values provided",
             )
@@ -161,8 +161,8 @@ pub fn provider_model(
     }
 }
 pub fn build_command() -> Command {
-    let mut command = Command::new("paseo")
-        .about("Paseo CLI - control your AI coding agents from the command line")
+    let mut command = Command::new("psess")
+        .about("PSESS CLI - control your AI coding agents from the command line")
         .version(crate::VERSION)
         .disable_version_flag(true)
         .arg(
@@ -250,7 +250,7 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
         return Ok(0);
     }
     #[cfg(windows)]
-    if args.first().is_some_and(|s| s == "__paseo_pty_child") {
+    if args.first().is_some_and(|s| s == "__psess_pty_child") {
         return crate::terminals::windows::run_child();
     }
     let command = build_command();
@@ -259,7 +259,7 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
         && !first.starts_with('-')
         && !known.contains(&first.as_str())
     {
-        let path = paseo_client::resolve_home(Some(first))?;
+        let path = psess_client::resolve_home(Some(first))?;
         if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
             open_desktop(&[path.to_string_lossy().into_owned()]).await?;
             return Ok(0);
@@ -281,7 +281,7 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
         args.insert(0, "chat".into());
     }
     let parsed = match command
-        .try_get_matches_from(std::iter::once("paseo".to_owned()).chain(args.iter().cloned()))
+        .try_get_matches_from(std::iter::once("psess".to_owned()).chain(args.iter().cloned()))
     {
         Ok(m) => m,
         Err(e) => {
@@ -338,7 +338,10 @@ pub async fn run_args(mut args: Vec<String>) -> Result<i32> {
             path.as_slice(),
             ["start"]
                 | ["onboard"]
-                | ["daemon", "start" | "run" | "ensure" | "set-password" | "direct-access"]
+                | [
+                    "daemon",
+                    "start" | "run" | "ensure" | "set-password" | "direct-access"
+                ]
                 | ["daemon", "config", ..]
         );
         let target = DaemonTarget::select(
@@ -405,7 +408,7 @@ async fn dispatch(path: &[&str], matches: &ArgMatches, context: &Context) -> Res
     if let Some(output) = system::execute(path, matches, context).await? {
         return Ok(output);
     }
-    bail!("Choose a subcommand; run paseo {} --help", path.join(" "))
+    bail!("Choose a subcommand; run psess {} --help", path.join(" "))
 }
 fn desktop_application() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
@@ -440,45 +443,39 @@ fn desktop_application() -> Result<PathBuf> {
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        let names: &[&str] = if cfg!(windows) {
-            &["paseo_sessions.exe"]
+        let name = if cfg!(windows) {
+            "psess-sessions.exe"
         } else {
-            &["paseo-sessions", "paseo_sessions"]
+            "psess-sessions"
         };
         if runtime.file_name().is_some_and(|name| name == "runtime")
             && let Some(parent) = runtime.parent()
         {
-            let bundled = parent.join(if cfg!(windows) {
-                "paseo_sessions.exe"
-            } else {
-                "paseo_sessions"
-            });
+            let bundled = parent.join(name);
             if bundled.is_file() {
                 return Ok(bundled);
             }
         }
         if let Some(search) = std::env::var_os("PATH") {
             for directory in std::env::split_paths(&search) {
-                for name in names {
-                    let candidate = directory.join(name);
-                    if candidate.is_file() {
-                        return Ok(candidate);
-                    }
+                let candidate = directory.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
                 }
             }
         }
         #[cfg(target_os = "linux")]
         {
             for installed in [
-                "/usr/bin/paseo-sessions",
-                "/opt/paseo-sessions/paseo_sessions",
+                "/usr/bin/psess-sessions",
+                "/opt/psess-sessions/psess-sessions",
             ] {
                 if Path::new(installed).is_file() {
                     return Ok(PathBuf::from(installed));
                 }
             }
             if let Some(home) = dirs::home_dir() {
-                let installed = home.join(".local/bin/paseo-sessions");
+                let installed = home.join(".local/bin/psess-sessions");
                 if installed.is_file() {
                     return Ok(installed);
                 }
@@ -486,12 +483,12 @@ fn desktop_application() -> Result<PathBuf> {
         }
         #[cfg(windows)]
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            // Upgrades keep the pre-rename "Paseo Sessions" folder; new installs use Passession.
+            // Upgrades may retain the install directory chosen by the previous installer.
             for folder in ["Passession", "Paseo Sessions"] {
                 let installed = PathBuf::from(&local)
                     .join("Programs")
                     .join(folder)
-                    .join("paseo_sessions.exe");
+                    .join(name);
                 if installed.is_file() {
                     return Ok(installed);
                 }
@@ -502,7 +499,7 @@ fn desktop_application() -> Result<PathBuf> {
 }
 
 pub(super) async fn open_agent_desktop(server: &str, agent: &str) -> Result<()> {
-    let mut link = url::Url::parse("paseo://h").expect("constant hierarchical app URL");
+    let mut link = url::Url::parse("psess://h").expect("constant hierarchical app URL");
     link.path_segments_mut()
         .expect("hierarchical app URL")
         .extend([server, "agent", agent]);
@@ -527,7 +524,7 @@ async fn launch_desktop(args: &[String], tray_home: Option<&Path>) -> Result<()>
         // Leaving the process group is not enough to leave a systemd unit's
         // cgroup. The user manager starts the app in a separate unit with the
         // current desktop environment (which may postdate daemon startup).
-        let mut home_env = std::ffi::OsString::from("--setenv=PASEO_HOME=");
+        let mut home_env = std::ffi::OsString::from("--setenv=PSESS_HOME=");
         home_env.push(home);
         let status = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -553,7 +550,7 @@ async fn launch_desktop(args: &[String], tray_home: Option<&Path>) -> Result<()>
         let mut command = tokio::process::Command::new("open");
         command.arg("-a").arg(path);
         if let Some(home) = tray_home {
-            let mut home_env = std::ffi::OsString::from("PASEO_HOME=");
+            let mut home_env = std::ffi::OsString::from("PSESS_HOME=");
             home_env.push(home);
             command.arg("--env").arg(home_env);
         }
@@ -563,7 +560,7 @@ async fn launch_desktop(args: &[String], tray_home: Option<&Path>) -> Result<()>
     let mut command = tokio::process::Command::new(path);
     #[cfg(not(target_os = "macos"))]
     if let Some(home) = tray_home {
-        command.env("PASEO_HOME", home);
+        command.env("PSESS_HOME", home);
     }
     command
         .args(args)

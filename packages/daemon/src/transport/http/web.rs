@@ -41,7 +41,7 @@ pub(super) async fn serve(
         Some(response) => response,
         None if matches!(path, "/" | "/index.html") => plain(
             StatusCode::NOT_FOUND,
-            "Web UI bundle not found. Install a daemon runtime with web assets or set PASEO_WEB_DIR to a bundle built with cargo xtask build-web.",
+            "Web UI bundle not found. Install a daemon runtime with web assets or set PSESS_WEB_DIR to a bundle built with cargo xtask build-web.",
         ),
         None => plain(StatusCode::NOT_FOUND, "404 Not Found"),
     };

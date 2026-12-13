@@ -473,16 +473,16 @@ fn error_payload(error: &anyhow::Error, forge: Option<&str>) -> Value {
 }
 fn status_query(entries: &[Target]) -> String {
     let mut query =
-        String::from("query PaseoBatchPullRequestStatus { rateLimit { limit remaining resetAt } ");
+        String::from("query PsessBatchPullRequestStatus { rateLimit { limit remaining resetAt } ");
     for (index, entry) in entries.iter().enumerate() {
-        query.push_str(&format!("t{index}: repository(owner: {}, name: {}) {{ owner {{ login }} isFork parent {{ owner {{ login }} name }} autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod pullRequests(headRefName: {}, first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...PaseoPollPullRequest }} }} }}",json!(entry.owner),json!(entry.name),entry.lookup["headRef"]));
+        query.push_str(&format!("t{index}: repository(owner: {}, name: {}) {{ owner {{ login }} isFork parent {{ owner {{ login }} name }} autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod pullRequests(headRefName: {}, first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...PsessPollPullRequest }} }} }}",json!(entry.owner),json!(entry.name),entry.lookup["headRef"]));
     }
-    query.push_str(" } fragment PaseoPollPullRequest on PullRequest { number url title state isDraft baseRefName headRefName headRefOid mergedAt mergeable reviewDecision headRepositoryOwner { login } mergeStateStatus autoMergeRequest { enabledAt mergeMethod enabledBy { login } } viewerCanEnableAutoMerge viewerCanDisableAutoMerge viewerCanMergeAsAdmin viewerCanUpdateBranch isMergeQueueEnabled isInMergeQueue }");
+    query.push_str(" } fragment PsessPollPullRequest on PullRequest { number url title state isDraft baseRefName headRefName headRefOid mergedAt mergeable reviewDecision headRepositoryOwner { login } mergeStateStatus autoMergeRequest { enabledAt mergeMethod enabledBy { login } } viewerCanEnableAutoMerge viewerCanDisableAutoMerge viewerCanMergeAsAdmin viewerCanUpdateBranch isMergeQueueEnabled isInMergeQueue }");
     query
 }
 fn checks_query(entries: &[(Target, Value, Value, Option<String>)]) -> String {
     let mut query =
-        String::from("query PaseoBatchPullRequestChecks { rateLimit { limit remaining resetAt } ");
+        String::from("query PsessBatchPullRequestChecks { rateLimit { limit remaining resetAt } ");
     for (index, (entry, node, _, _)) in entries.iter().enumerate() {
         query.push_str(&format!("t{index}: repository(owner: {}, name: {}) {{ pullRequest(number: {}) {{ commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) {{ nodes {{ __typename ... on CheckRun {{ databaseId name status conclusion detailsUrl startedAt completedAt checkSuite {{ workflowRun {{ databaseId workflow {{ name }} }} }} }} ... on StatusContext {{ context state targetUrl createdAt }} }} }} }} }} }} }} }} }}",json!(entry.owner),json!(entry.name),node["number"]));
     }

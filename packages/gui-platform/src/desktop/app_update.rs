@@ -1,6 +1,6 @@
 //! Local APP update admission, authenticated GUI handoff and durable status.
 use super::*;
-use paseo_protocol::components::ComponentId;
+use psess_protocol::components::ComponentId;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::{path::Path, process::Stdio};
@@ -71,11 +71,7 @@ fn operations_root() -> Result<PathBuf, PlatformError> {
         .ok_or_else(|| {
             error("One-time packaged upgrade required: component inventory is missing.")
         })?;
-    Ok(
-        component_store::canonical_path(&crate::paths::app_paths().support_dir)?
-            .join("desktop-app-update")
-            .join(store.installation_id),
-    )
+    Ok(store.operations_root())
 }
 fn validate_id(id: &str) -> Result<(), PlatformError> {
     let parsed = uuid::Uuid::parse_str(id).map_err(|_| error("Invalid operation UUID."))?;
@@ -201,10 +197,14 @@ pub async fn status_local(shared: &Arc<Shared>, args: &Value) -> Result<Value, P
     let updates = &shared.desktop.app_updates;
     // Only the installation's journal *location* is stable across polls. A
     // submission or recovery still verifies a fresh selection and live images.
-    let root = updates.status_root.get_or_try_init(|| async {
-        tokio::task::spawn_blocking(operations_root)
-            .await.map_err(|e| error(e.to_string()))?
-    }).await?;
+    let root = updates
+        .status_root
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(operations_root)
+                .await
+                .map_err(|e| error(e.to_string()))?
+        })
+        .await?;
     updates.status(root, id).await
 }
 
@@ -233,37 +233,64 @@ impl Operations {
                 Some(helper) => {
                     // A helper may finish after a previous desktop recorded an
                     // interrupted handoff. Its authenticated terminal result wins.
-                    if waiting || matches!(helper["phase"].as_str(), Some("committed" | "failed" | "rolledBack")) {
+                    if waiting
+                        || matches!(
+                            helper["phase"].as_str(),
+                            Some("committed" | "failed" | "rolledBack")
+                        )
+                    {
                         merge_helper(&mut operation, &helper)?;
                     }
                     if operation["terminal"] != true && previous_session {
                         let identity = helper["helperProcess"].clone();
-                        let exited = tokio::task::spawn_blocking(move || component_store::process_exited(&identity))
-                            .await.map_err(|e| error(e.to_string()))??;
+                        let exited = tokio::task::spawn_blocking(move || {
+                            component_store::process_exited(&identity)
+                        })
+                        .await
+                        .map_err(|e| error(e.to_string()))??;
                         if exited {
                             // The final status can land between the read and
                             // observing process exit, including a durable commit.
                             let last = read_json(&path).await?;
                             merge_helper(&mut operation, &last)?;
-                            if operation["terminal"] != true && last["helperProcess"] == helper["helperProcess"] {
-                                interrupted(&mut operation, "APP updater was interrupted. Native installation state requires recovery; this operation will not be replayed.", true);
+                            if operation["terminal"] != true
+                                && last["helperProcess"] == helper["helperProcess"]
+                            {
+                                interrupted(
+                                    &mut operation,
+                                    "APP updater was interrupted. Native installation state requires recovery; this operation will not be replayed.",
+                                    true,
+                                );
                             }
                         }
                     }
                 }
                 None if waiting && previous_session => {
-                    interrupted(&mut operation, "APP helper handoff was interrupted before its journal appeared. Inspect retained recovery files.", true);
+                    interrupted(
+                        &mut operation,
+                        "APP helper handoff was interrupted before its journal appeared. Inspect retained recovery files.",
+                        true,
+                    );
                 }
                 None => {}
             }
         } else if waiting && previous_session {
-            interrupted(&mut operation, "APP preparation was interrupted before helper handoff. This operation will not be replayed.", false);
+            interrupted(
+                &mut operation,
+                "APP preparation was interrupted before helper handoff. This operation will not be replayed.",
+                false,
+            );
         }
-        if operation["terminal"] == true && (waiting || (unresolved && operation["recoveryRequired"] != true)) {
+        if operation["terminal"] == true
+            && (waiting || (unresolved && operation["recoveryRequired"] != true))
+        {
             atomic_json(&path, &operation).await?;
         }
-        if previous_session && operation["terminal"] == true && operation["phase"] == "failed"
-            && operation["outcome"] == "failed" && operation["recoveryRequired"] == true
+        if previous_session
+            && operation["terminal"] == true
+            && operation["phase"] == "failed"
+            && operation["outcome"] == "failed"
+            && operation["recoveryRequired"] == true
             && operation["helperStarted"] == true
         {
             return reconcile_installed_package(directory, operation).await;
@@ -294,14 +321,20 @@ async fn reconcile_installed_package(
             store.installed_repair(&directory, &operation, &executable)
         })();
         (directory, operation, repair)
-    }).await.map_err(|e| error(e.to_string()))?;
+    })
+    .await
+    .map_err(|e| error(e.to_string()))?;
     // Missing evidence, a live helper/launch, an unverified image or an
     // unobservable process leaves the original failure available for inspection.
     if let Ok(Some(repair)) = repair
-        && observed_with_helper(&repair.helper).await.is_ok_and(|actual| actual == repair.expected)
+        && observed_with_helper(&repair.helper)
+            .await
+            .is_ok_and(|actual| actual == repair.expected)
     {
         operation["recoveryRequired"] = json!(false);
-        operation["message"] = json!("A newer installed desktop package is verified and running. The previous update failed and was not replayed.");
+        operation["message"] = json!(
+            "A newer installed desktop package is verified and running. The previous update failed and was not replayed."
+        );
         atomic_json(&directory.join("operation.json"), &operation).await?;
     }
     Ok(public_operation(operation))
@@ -354,7 +387,8 @@ fn merge_helper(operation: &mut Value, helper: &Value) -> Result<(), PlatformErr
     let phase = helper["phase"]
         .as_str()
         .ok_or_else(|| error("Missing helper phase."))?;
-    let recovery = helper["recoveryRequired"].as_bool()
+    let recovery = helper["recoveryRequired"]
+        .as_bool()
         .ok_or_else(|| error("Missing helper recovery state."))?;
     if recovery && matches!(phase, "committed" | "rolledBack") {
         return Err(error("Completed helper journal still requires recovery."));
@@ -433,7 +467,8 @@ async fn retire_pre_handoff_helper(
             if operation["terminal"] == true {
                 return atomic_json(&directory.join("operation.json"), &operation).await;
             }
-            helper_identity.is_some() && operation["restartGroup"] != "none"
+            helper_identity.is_some()
+                && operation["restartGroup"] != "none"
                 && matches!(
                     status["phase"].as_str(),
                     Some("preparation" | "waitingForParent")
@@ -444,7 +479,11 @@ async fn retire_pre_handoff_helper(
     if safe {
         operation["helperStarted"] = json!(false);
     } else {
-        interrupted(&mut operation, "The helper exited without a conclusive journal. The failed operation needs recovery; no activation was replayed.", true);
+        interrupted(
+            &mut operation,
+            "The helper exited without a conclusive journal. The failed operation needs recovery; no activation was replayed.",
+            true,
+        );
     }
     atomic_json(&directory.join("operation.json"), &operation).await
 }
@@ -480,7 +519,7 @@ async fn execute(
     let target: super::component_store::Installed =
         serde_json::from_value(helper_request["targetComponents"].clone())
             .map_err(|e| error(e.to_string()))?;
-    let inventory: paseo_protocol::components::ReleaseInventory =
+    let inventory: psess_protocol::components::ReleaseInventory =
         super::component_store::read_json(
             Path::new(
                 helper_request["inventoryPath"]
@@ -503,7 +542,10 @@ async fn execute(
     super::updater::copy_private(&helper_path()?, &helper, true).await?;
     let request_path = directory.join("request.json");
     atomic_json(&request_path, &helper_request).await?;
-    let log = create_private_file(&directory.join("helper.stderr"), false).await?.into_std().await;
+    let log = create_private_file(&directory.join("helper.stderr"), false)
+        .await?
+        .into_std()
+        .await;
     operation["helperStarted"] = json!(true);
     atomic_json(&directory.join("operation.json"), &operation).await?;
     let mut command = tokio::process::Command::new(&helper);
@@ -526,7 +568,9 @@ async fn execute(
             return Err(e.into());
         }
     };
-    let pid = child.id().ok_or_else(|| error("Missing spawned helper PID"))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| error("Missing spawned helper PID"))?;
     let helper_identity = match process_identity(pid).await {
         Ok(identity) => identity,
         Err(e) => {
@@ -620,7 +664,10 @@ async fn execute(
 
 fn helper_exit_error(directory: &Path, exit: std::process::ExitStatus) -> PlatformError {
     let log = directory.join("helper.stderr");
-    let detail = component_store::private(&log).ok().and_then(|()| tail(&log, 2048).ok()).unwrap_or_default();
+    let detail = component_store::private(&log)
+        .ok()
+        .and_then(|()| tail(&log, 2048).ok())
+        .unwrap_or_default();
     let mut message = format!("Component helper exited before authenticated readiness ({exit})");
     if !detail.trim().is_empty() {
         message.push_str(": ");
@@ -668,7 +715,7 @@ pub(super) async fn private_dir(path: &Path) -> Result<(), PlatformError> {
     {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            paseo_client::windows_security::restrict_directory_to_current_user(&path)
+            psess_client::windows_security::restrict_directory_to_current_user(&path)
         })
         .await
         .map_err(|e| error(e.to_string()))?
@@ -695,7 +742,9 @@ async fn read_json_file(path: &Path, meta: std::fs::Metadata) -> Result<Value, P
     }
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || component_store::read_private_journal(&path, LIMIT))
-        .await.map_err(|e| error(e.to_string()))?.map_err(PlatformError::from)
+        .await
+        .map_err(|e| error(e.to_string()))?
+        .map_err(PlatformError::from)
 }
 /// Creates a new updater file with its final access policy before writing bytes.
 pub(super) async fn create_private_file(
@@ -716,7 +765,7 @@ pub(super) async fn create_private_file(
         let _ = executable;
         let path = path.to_owned();
         let file = tokio::task::spawn_blocking(move || {
-            paseo_client::windows_security::create_private_file(&path)
+            psess_client::windows_security::create_private_file(&path)
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -761,6 +810,9 @@ pub(super) async fn recover_health(shared: &Arc<Shared>) -> Result<bool, Platfor
     let nonce = std::env::var("PASEO_UPDATE_NONCE").map_err(|_| error("Missing recovery nonce"))?;
     let store =
         component_store::Store::discover()?.ok_or_else(|| error("Component store disappeared"))?;
+    if !component_store::same_path(&directory, &store.operations_root().join(&id)) {
+        return Err(error("Component recovery belongs to another installation."));
+    }
     let owner = read_json(&store.directory.join("lease-owner.json")).await?;
     if owner["schemaVersion"] != 1
         || owner["operationId"] != id
@@ -837,10 +889,16 @@ pub(super) async fn recover_health(shared: &Arc<Shared>) -> Result<bool, Platfor
         };
         // Hash the selected files for a health report, not every 250 ms
         // while waiting for the helper to commit or request a rollback.
-        if let Some(name) = health && reported != Some(name) {
+        if let Some(name) = health
+            && reported != Some(name)
+        {
             let selection = store.selection()?;
             let expected = if phase == "checking" {
-                selection.trial.as_ref().filter(|trial| trial.operation_id == id).map(|trial| &trial.components)
+                selection
+                    .trial
+                    .as_ref()
+                    .filter(|trial| trial.operation_id == id)
+                    .map(|trial| &trial.components)
             } else {
                 selection.trial.is_none().then_some(&selection.active)
             };
@@ -869,7 +927,7 @@ async fn observed_components() -> Result<Value, PlatformError> {
 }
 
 async fn observed_with_helper(helper: &Path) -> Result<Value, PlatformError> {
-    let tailnet = paseo_tailnet::native_identity().map_err(PlatformError::from)?;
+    let tailnet = psess_tailnet::native_identity().map_err(PlatformError::from)?;
     let mut command = tokio::process::Command::new(helper);
     command
         .arg("--identity")
@@ -950,27 +1008,47 @@ mod tests {
     #[tokio::test]
     async fn early_helper_exit_reports_the_private_cause_and_preserves_an_unpublished_journal() {
         let temporary = tempfile::tempdir().unwrap();
-        let directory = component_store::canonical_path(temporary.path()).unwrap().join("operation");
+        let directory = component_store::canonical_path(temporary.path())
+            .unwrap()
+            .join("operation");
         private_dir(&directory).await.unwrap();
         let path = directory.join("operation.json");
         let operation = json!({"operationId":"one","restartGroup":"gui","helperStarted":true,
             "targetComponents":{"app":{"version":"2"}},"terminal":false});
-        let log = create_private_file(&directory.join("helper.stderr"), false).await.unwrap().into_std().await;
+        let log = create_private_file(&directory.join("helper.stderr"), false)
+            .await
+            .unwrap()
+            .into_std()
+            .await;
         let exit = std::process::Command::new("/bin/sh")
             .args(["-c", "echo 'cannot acquire installation lease' >&2; exit 7"])
-            .stderr(log).status().unwrap();
+            .stderr(log)
+            .status()
+            .unwrap();
         for journal in [false, true] {
             atomic_json(&path, &operation).await.unwrap();
             if journal {
-                atomic_json(&directory.join("journal.json"), &json!({"step":"activating"})).await.unwrap();
+                atomic_json(
+                    &directory.join("journal.json"),
+                    &json!({"step":"activating"}),
+                )
+                .await
+                .unwrap();
             }
             retire_pre_handoff_helper(&directory, None).await.unwrap();
-            fail_operation(&directory, &helper_exit_error(&directory, exit).message).await.unwrap();
+            fail_operation(&directory, &helper_exit_error(&directory, exit).message)
+                .await
+                .unwrap();
             let failed = read_json(&path).await.unwrap();
             assert_eq!(failed["outcome"], "failed");
             assert_eq!(failed["recoveryRequired"], journal);
             if !journal {
-                assert!(failed["error"].as_str().unwrap().contains("cannot acquire installation lease"));
+                assert!(
+                    failed["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cannot acquire installation lease")
+                );
             }
         }
     }
@@ -1140,9 +1218,14 @@ mod tests {
         private_dir(&directory).await.unwrap();
         let path = directory.join("operation.json");
         let expected = json!({"app":{"version":"2"}});
-        atomic_json(&path, &json!({"operationId":id,"targetKind":"app","ownerSession":"previous",
+        atomic_json(
+            &path,
+            &json!({"operationId":id,"targetKind":"app","ownerSession":"previous",
             "phase":"preparation","terminal":false,"helperStarted":true,"restartGroup":"gui",
-            "targetComponents":expected,"recoveryRequired":false})).await.unwrap();
+            "targetComponents":expected,"recoveryRequired":false}),
+        )
+        .await
+        .unwrap();
         let updates = Operations::default();
         let first = updates.status(&root, &id).await.unwrap();
         assert_eq!(first["outcome"], "failed");

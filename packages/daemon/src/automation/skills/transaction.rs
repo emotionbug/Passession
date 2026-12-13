@@ -8,9 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const OWNER: &str = "paseo-skills-transaction";
-const PREFIX: &str = ".paseo-skills-transaction-";
-const RECOVERED: &str = ".paseo-skills-recovered-";
+const OWNER: &str = "psess-skills-transaction";
+const PREFIX: &str = ".psess-skills-transaction-";
+const RECOVERED: &str = ".psess-skills-recovered-";
 const JOURNAL: &str = "transaction.json";
 
 #[derive(Serialize, Deserialize)]

@@ -156,17 +156,17 @@ pub fn resolve_with_options(
     let relay_enabled = cli
         .get("relayEnabled")
         .and_then(Value::as_bool)
-        .or_else(|| boolean(ev(env, "PASEO_RELAY_ENABLED")));
+        .or_else(|| boolean(ev(env, "PSESS_RELAY_ENABLED")));
     let endpoint = pick(
         env,
-        "PASEO_RELAY_ENDPOINT",
+        "PSESS_RELAY_ENDPOINT",
         persisted,
         "/daemon/relay/endpoint",
         json!(RELAY_ENDPOINT),
     );
     let public_endpoint = pick(
         env,
-        "PASEO_RELAY_PUBLIC_ENDPOINT",
+        "PSESS_RELAY_PUBLIC_ENDPOINT",
         persisted,
         "/daemon/relay/publicEndpoint",
         endpoint.clone(),
@@ -174,14 +174,14 @@ pub fn resolve_with_options(
     let tls = cli
         .get("relayUseTls")
         .and_then(Value::as_bool)
-        .or_else(|| ev(env, "PASEO_RELAY_USE_TLS").map(|v| boolean(Some(v)).unwrap_or(false)))
+        .or_else(|| ev(env, "PSESS_RELAY_USE_TLS").map(|v| boolean(Some(v)).unwrap_or(false)))
         .or_else(|| {
             persisted
                 .pointer("/daemon/relay/useTls")
                 .and_then(Value::as_bool)
         })
         .unwrap_or(endpoint.as_str() == Some(RELAY_ENDPOINT));
-    let public_tls = ev(env, "PASEO_RELAY_PUBLIC_USE_TLS")
+    let public_tls = ev(env, "PSESS_RELAY_PUBLIC_USE_TLS")
         .map(|v| boolean(Some(v)).unwrap_or(false))
         .or_else(|| {
             persisted
@@ -189,7 +189,7 @@ pub fn resolve_with_options(
                 .and_then(Value::as_bool)
         })
         .unwrap_or(tls);
-    let optional_layers = boolean(ev(env, "PASEO_SERVICE_PROXY_ENABLED")).or_else(|| {
+    let optional_layers = boolean(ev(env, "PSESS_SERVICE_PROXY_ENABLED")).or_else(|| {
         persisted
             .pointer("/daemon/serviceProxy/enabled")
             .and_then(Value::as_bool)
@@ -198,29 +198,29 @@ pub fn resolve_with_options(
     if optional_layers {
         let public = pick(
             env,
-            "PASEO_SERVICE_PROXY_PUBLIC_BASE_URL",
+            "PSESS_SERVICE_PROXY_PUBLIC_BASE_URL",
             persisted,
             "/daemon/serviceProxy/publicBaseUrl",
             Value::Null,
         );
         if let Some(raw) = public.as_str() {
             let url = url::Url::parse(raw)
-                .with_context(|| format!("Invalid PASEO_SERVICE_PROXY_PUBLIC_BASE_URL: {raw}"))?;
+                .with_context(|| format!("Invalid PSESS_SERVICE_PROXY_PUBLIC_BASE_URL: {raw}"))?;
             let url = url.as_str();
             service_proxy["publicBaseUrl"] = json!(url.strip_suffix('/').unwrap_or(url));
         }
         service_proxy["standaloneListen"] = pick(
             env,
-            "PASEO_SERVICE_PROXY_LISTEN",
+            "PSESS_SERVICE_PROXY_LISTEN",
             persisted,
             "/daemon/serviceProxy/listen",
             Value::Null,
         );
     }
     let git = json!({
-        "maxProcessesPerSecond": positive(ev(env, "PASEO_GIT_MAX_PROCESSES_PER_SECOND"))
+        "maxProcessesPerSecond": positive(ev(env, "PSESS_GIT_MAX_PROCESSES_PER_SECOND"))
             .unwrap_or_else(|| defaulted(persisted, "/daemon/git/maxProcessesPerSecond", json!(64))),
-        "maxProcessConcurrency": positive(ev(env, "PASEO_GIT_MAX_PROCESS_CONCURRENCY"))
+        "maxProcessConcurrency": positive(ev(env, "PSESS_GIT_MAX_PROCESS_CONCURRENCY"))
             .unwrap_or_else(|| defaulted(persisted, "/daemon/git/maxProcessConcurrency", json!(8))),
     });
     let mut controlled: BTreeSet<String> = override_paths_for(env).into_iter().collect();
@@ -242,14 +242,14 @@ pub fn resolve_with_options(
         }
     }
     let mut resolved = json!({
-        "listen": present(cli, "/listen").cloned().unwrap_or_else(|| json!(daemon_listen(persisted, ev(env, "PASEO_LISTEN"), ev(env, "PORT")))),
+        "listen": present(cli, "/listen").cloned().unwrap_or_else(|| json!(daemon_listen(persisted, ev(env, "PSESS_LISTEN"), ev(env, "PORT")))),
         "tray": cli["tray"].as_bool().or_else(|| persisted.pointer("/daemon/tray").and_then(Value::as_bool)).unwrap_or(true),
         "corsAllowedOrigins": cors(persisted, env),
         "hostnames": hostnames(persisted, env, cli),
         "trustedProxies": trusted_proxies(env).unwrap_or_else(|| defaulted(persisted, "/daemon/trustedProxies", json!(["loopback"]))),
         "mcpEnabled": present(cli, "/mcpEnabled").cloned().unwrap_or_else(|| defaulted(persisted, "/daemon/mcp/enabled", json!(true))),
         "mcpInjectIntoAgents": present(cli, "/mcpInjectIntoAgents").cloned().unwrap_or_else(|| defaulted(persisted, "/daemon/mcp/injectIntoAgents", json!(false))),
-        "webEnabled": boolean(ev(env, "PASEO_WEB_ENABLED")).map(Value::Bool).unwrap_or_else(|| defaulted(persisted, "/daemon/web/enabled", json!(false))),
+        "webEnabled": boolean(ev(env, "PSESS_WEB_ENABLED")).map(Value::Bool).unwrap_or_else(|| defaulted(persisted, "/daemon/web/enabled", json!(false))),
         "git": git,
         "enableTerminalAgentHooks": defaulted(persisted, "/daemon/enableTerminalAgentHooks", json!(false)),
         "appendSystemPrompt": defaulted(persisted, "/daemon/appendSystemPrompt", json!("")),
@@ -263,7 +263,7 @@ pub fn resolve_with_options(
         "relayUseTls": tls,
         "relayPublicUseTls": public_tls,
         "serviceProxy": service_proxy,
-        "appBaseUrl": pick(env, "PASEO_APP_BASE_URL", persisted, "/app/baseUrl", json!(APP_BASE_URL)),
+        "appBaseUrl": pick(env, "PSESS_APP_BASE_URL", persisted, "/app/baseUrl", json!(APP_BASE_URL)),
         "configReload": {
             "overrideControlledPaths": controlled.into_iter().collect::<Vec<_>>(),
             "relayEnabledFallback": fallback,
@@ -300,9 +300,9 @@ pub fn resolve_with_options(
     insert_optional(
         &mut resolved,
         "pluginRegistryUrl",
-        ev(env, "PASEO_PLUGIN_REGISTRY").map(|s| json!(s)),
+        ev(env, "PSESS_PLUGIN_REGISTRY").map(|s| json!(s)),
     );
-    if let Some(password) = nonempty(ev(env, "PASEO_PASSWORD")) {
+    if let Some(password) = nonempty(ev(env, "PSESS_PASSWORD")) {
         // bcryptjs truncates UTF-8 password bytes at 72 bytes, including mid-codepoint.
         let bytes = password.as_bytes();
         resolved["auth"] = json!({"password": bcrypt::hash(&bytes[..bytes.len().min(72)], 12)?});
@@ -373,12 +373,12 @@ fn cors(persisted: &Value, env: &BTreeMap<String, String>) -> Value {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     json!(unique(configured.chain(
-        csv(ev(env, "PASEO_CORS_ORIGINS").unwrap_or("")).map(str::to_owned)
+        csv(ev(env, "PSESS_CORS_ORIGINS").unwrap_or("")).map(str::to_owned)
     )))
 }
 fn hostnames(persisted: &Value, env: &BTreeMap<String, String>, cli: &Value) -> Value {
     let configured = persisted.pointer("/daemon/hostnames");
-    let from_env = ev(env, "PASEO_HOSTNAMES");
+    let from_env = ev(env, "PSESS_HOSTNAMES");
     if configured.and_then(Value::as_bool) == Some(true)
         || from_env.is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
         || cli.get("hostnames").and_then(Value::as_bool) == Some(true)
@@ -409,7 +409,7 @@ fn hostnames(persisted: &Value, env: &BTreeMap<String, String>, cli: &Value) -> 
     ))
 }
 fn trusted_proxies(env: &BTreeMap<String, String>) -> Option<Value> {
-    let raw = nonempty(ev(env, "PASEO_TRUSTED_PROXIES"))?;
+    let raw = nonempty(ev(env, "PSESS_TRUSTED_PROXIES"))?;
     Some(match boolean(Some(raw)) {
         Some(true) => json!(true),
         Some(false) => json!([]),
@@ -437,12 +437,12 @@ fn set_path(target: &mut Value, path: &[&str], value: Value) {
 fn log_overrides(env: &BTreeMap<String, String>) -> Vec<(Vec<&'static str>, Value)> {
     let mut result = Vec::new();
     // The log file belongs to the supervisor, which reads `log.file` from the stored
-    // configuration and `PASEO_LOG_FILE_ROTATE_SIZE`/`PASEO_LOG_FILE_ROTATE_COUNT` itself.
+    // configuration and `PSESS_LOG_FILE_ROTATE_SIZE`/`PSESS_LOG_FILE_ROTATE_COUNT` itself.
     for (key, path, format) in [
-        ("PASEO_LOG_LEVEL", vec!["level"], false),
-        ("PASEO_LOG_FORMAT", vec!["format"], true),
-        ("PASEO_LOG_CONSOLE_LEVEL", vec!["console", "level"], false),
-        ("PASEO_LOG_CONSOLE_FORMAT", vec!["console", "format"], true),
+        ("PSESS_LOG_LEVEL", vec!["level"], false),
+        ("PSESS_LOG_FORMAT", vec!["format"], true),
+        ("PSESS_LOG_CONSOLE_LEVEL", vec!["console", "level"], false),
+        ("PSESS_LOG_CONSOLE_FORMAT", vec!["console", "format"], true),
     ] {
         if let Some(value) = log_enum(ev(env, key), format) {
             result.push((path, value));
@@ -459,44 +459,44 @@ fn override_paths_for(env: &BTreeMap<String, String>) -> Vec<String> {
         }
     };
     for (key, path) in [
-        ("PASEO_LISTEN", "daemon.listen"),
-        ("PASEO_APP_BASE_URL", "app.baseUrl"),
-        ("PASEO_RELAY_ENDPOINT", "daemon.relay.endpoint"),
-        ("PASEO_RELAY_PUBLIC_ENDPOINT", "daemon.relay.publicEndpoint"),
-        ("PASEO_RELAY_USE_TLS", "daemon.relay.useTls"),
-        ("PASEO_RELAY_PUBLIC_USE_TLS", "daemon.relay.publicUseTls"),
+        ("PSESS_LISTEN", "daemon.listen"),
+        ("PSESS_APP_BASE_URL", "app.baseUrl"),
+        ("PSESS_RELAY_ENDPOINT", "daemon.relay.endpoint"),
+        ("PSESS_RELAY_PUBLIC_ENDPOINT", "daemon.relay.publicEndpoint"),
+        ("PSESS_RELAY_USE_TLS", "daemon.relay.useTls"),
+        ("PSESS_RELAY_PUBLIC_USE_TLS", "daemon.relay.publicUseTls"),
     ] {
         add(env.contains_key(key), path);
     }
     add(trusted_proxies(env).is_some(), "daemon.trustedProxies");
     add(
-        positive(ev(env, "PASEO_GIT_MAX_PROCESSES_PER_SECOND")).is_some(),
+        positive(ev(env, "PSESS_GIT_MAX_PROCESSES_PER_SECOND")).is_some(),
         "daemon.git.maxProcessesPerSecond",
     );
     add(
-        positive(ev(env, "PASEO_GIT_MAX_PROCESS_CONCURRENCY")).is_some(),
+        positive(ev(env, "PSESS_GIT_MAX_PROCESS_CONCURRENCY")).is_some(),
         "daemon.git.maxProcessConcurrency",
     );
     add(
-        nonempty(ev(env, "PASEO_PASSWORD")).is_some(),
+        nonempty(ev(env, "PSESS_PASSWORD")).is_some(),
         "daemon.auth.password",
     );
     add(
-        boolean(ev(env, "PASEO_RELAY_ENABLED")).is_some(),
+        boolean(ev(env, "PSESS_RELAY_ENABLED")).is_some(),
         "daemon.relay.enabled",
     );
     add(
-        boolean(ev(env, "PASEO_WEB_ENABLED")).is_some(),
+        boolean(ev(env, "PSESS_WEB_ENABLED")).is_some(),
         "daemon.web.enabled",
     );
-    let proxy = boolean(ev(env, "PASEO_SERVICE_PROXY_ENABLED"));
+    let proxy = boolean(ev(env, "PSESS_SERVICE_PROXY_ENABLED"));
     add(proxy.is_some(), "daemon.serviceProxy.enabled");
     add(
-        env.contains_key("PASEO_SERVICE_PROXY_LISTEN") || proxy == Some(false),
+        env.contains_key("PSESS_SERVICE_PROXY_LISTEN") || proxy == Some(false),
         "daemon.serviceProxy.listen",
     );
     add(
-        env.contains_key("PASEO_SERVICE_PROXY_PUBLIC_BASE_URL") || proxy == Some(false),
+        env.contains_key("PSESS_SERVICE_PROXY_PUBLIC_BASE_URL") || proxy == Some(false),
         "daemon.serviceProxy.publicBaseUrl",
     );
     for (path, _) in log_overrides(env) {

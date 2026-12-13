@@ -1,21 +1,21 @@
-# Minimal native Paseo daemon deployment (no browser UI).
+# Minimal native PSESS daemon deployment (no browser UI).
 #
-# Connect the Paseo app to http://localhost:6767 after `docker compose up -d`.
-# For any network-reachable deployment, change PASEO_PASSWORD first.
+# Connect the PSESS app to http://localhost:6767 after `docker compose up -d`.
+# For any network-reachable deployment, change PSESS_PASSWORD first.
 services:
-  paseo:
-    image: ghcr.io/getpaseo/paseo:latest
-    container_name: paseo
+  psess:
+    image: ghcr.io/emotionbug/psess:latest
+    container_name: psess
     restart: unless-stopped
     ports:
       - "6767:6767"
     environment:
-      PASEO_PASSWORD: "change-me"
+      PSESS_PASSWORD: "change-me"
       # Add DNS names you use to reach this container. IPs and localhost are
       # already allowed by default.
-      # PASEO_HOSTNAMES: "paseo.example.com,.lan"
+      # PSESS_HOSTNAMES: "psess.example.com,.lan"
     volumes:
       # Persistent daemon state and agent credentials/config.
-      - ./paseo-home:/home/paseo
-      # Code visible to Paseo and the agents it launches.
+      - ./psess-home:/home/psess
+      # Code visible to PSESS and the agents it launches.
       - ./workspace:/workspace

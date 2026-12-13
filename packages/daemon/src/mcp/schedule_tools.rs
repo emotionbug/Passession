@@ -320,7 +320,7 @@ pub(crate) async fn execute(
     input: Value,
 ) -> Result<Value> {
     if caller.is_some() != matches!(name, "create_heartbeat" | "delete_heartbeat") {
-        return Err(input_error(format!("Paseo tool not found: {name}")));
+        return Err(input_error(format!("PSESS tool not found: {name}")));
     }
     if name == "list_schedules" {
         let schedules = app
@@ -452,7 +452,7 @@ pub(crate) async fn execute(
             }
             app.automation.update(&patch).await?
         }
-        _ => return Err(input_error(format!("Paseo tool not found: {name}"))),
+        _ => return Err(input_error(format!("PSESS tool not found: {name}"))),
     };
     Ok(result(value))
 }

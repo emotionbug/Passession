@@ -22,12 +22,12 @@ use crate::model::{CellStyle, CellWidth, Color, Cursor, CursorShape, Line, Row, 
 const DEFAULT_FOREGROUND: RgbColor = RgbColor { r: 0xe6, g: 0xe6, b: 0xe6 };
 const DEFAULT_BACKGROUND: RgbColor = RgbColor { r: 0x0b, g: 0x0b, b: 0x0b };
 
-/// DA1 `CSI ? 62 ; 4 ; 22 c`: VT220-class with the features Paseo has always
+/// DA1 `CSI ? 62 ; 4 ; 22 c`: VT220-class with the features PSESS has always
 /// reported to programs running in its PTYs.
 const PRIMARY_ATTRIBUTES: PrimaryDeviceAttributes =
     PrimaryDeviceAttributes::new(ConformanceLevel::VT220, &[DeviceAttributeFeature::SIXEL, DeviceAttributeFeature::ANSI_COLOR]);
 
-/// Nominal cell size for pixel size reports; Paseo has no pixel geometry for
+/// Nominal cell size for pixel size reports; PSESS has no pixel geometry for
 /// a PTY observed by several clients.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;

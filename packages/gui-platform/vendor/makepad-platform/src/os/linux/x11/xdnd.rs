@@ -1,4 +1,4 @@
-//! Paseo: the XDND drop target (protocol version 5) of every Xlib window.
+//! PSESS: the XDND drop target (protocol version 5) of every Xlib window.
 //!
 //! Upstream announced `XdndAware`, answered every `XdndPosition` with "accepted,
 //! XdndActionPrivate" and asked for the selection on `XdndDrop`, but never read it, never

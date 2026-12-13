@@ -555,10 +555,10 @@ fn speak(name: &str) -> bool {
     matches!(
         name,
         "speak"
-            | "paseo.speak"
-            | "paseo_voice.speak"
-            | "mcp__paseo__speak"
-            | "mcp__paseo_voice__speak"
+            | "psess.speak"
+            | "psess_voice.speak"
+            | "mcp__psess__speak"
+            | "mcp__psess_voice__speak"
     )
 }
 fn tool(

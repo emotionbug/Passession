@@ -12,7 +12,7 @@ use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mapping::*;
-use paseo_client::process::CommandSpec;
+use psess_client::process::CommandSpec;
 use rpc::{Rpc, RpcError};
 use serde_json::{Value, json};
 use std::{
@@ -979,7 +979,7 @@ impl AcpProvider {
             }
             client["_meta"]["parameterizedModelPicker"] = json!(true);
         }
-        match inner.rpc.call("initialize",json!({"protocolVersion":1,"clientCapabilities":client,"clientInfo":{"name":"Paseo","version":crate::VERSION}})).await {
+        match inner.rpc.call("initialize",json!({"protocolVersion":1,"clientCapabilities":client,"clientInfo":{"name":"PSESS","version":crate::VERSION}})).await {
             Ok(response)=>{*inner.agent_capabilities.lock().unwrap()=response.get("agentCapabilities").cloned().unwrap_or_else(||json!({}));Ok(inner)},
             Err(error)=>{let _=inner.close().await;Err(error)},
         }

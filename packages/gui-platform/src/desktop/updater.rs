@@ -4,7 +4,7 @@ use super::component_store::{self, InstalledRef, Store};
 use crate::action::PlatformError;
 use base64::Engine as _;
 use chrono::{DateTime, TimeDelta, Utc};
-use paseo_protocol::components::{self, ComponentId, ComponentRef, ReleaseInventory};
+use psess_protocol::components::{self, ComponentId, ComponentRef, ReleaseInventory};
 use reqwest::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ const REPOSITORY: &str = component_store::REPOSITORY;
 const MAX_VERIFIED_RELEASES: usize = 8;
 pub(super) const RATE_LIMIT_CODE: &str = "github_rate_limited";
 pub(super) const RATE_LIMIT_MESSAGE: &str = "GitHub is limiting update checks from this network.";
-const DEFAULT_CHANNEL: &str = match option_env!("PASEO_RELEASE_CHANNEL") {
+const DEFAULT_CHANNEL: &str = match option_env!("PSESS_RELEASE_CHANNEL") {
     Some(v) => v,
     None => "stable",
 };
@@ -139,6 +139,17 @@ fn plan_app_updates(
     available: &components::TargetInventory,
     selected: Option<&BTreeSet<ComponentId>>,
 ) -> Result<components::ComponentUpdatePlan, PlatformError> {
+    // A channel switch can still find a pre-rename collection. Its GUI would
+    // reopen the previous profile against a daemon the app cannot replace.
+    if available
+        .components
+        .get(&ComponentId::Daemon)
+        .is_some_and(|daemon| daemon.executable != component_store::DAEMON_IMAGE)
+    {
+        return Err(error(
+            "This release predates the psess runtime. Choose a newer Passession desktop release.",
+        ));
+    }
     let all_app_changes;
     let selected = match selected {
         Some(selected) if !selected.contains(&ComponentId::Daemon) => selected,
@@ -167,7 +178,6 @@ pub(crate) struct Updater {
     client: reqwest::Client,
     last_error: Mutex<Option<String>>,
     flights: Mutex<BTreeMap<(String, String), Weak<DiscoveryFlight>>>,
-    cache_root: PathBuf,
     cache_io: Mutex<()>,
     #[cfg(test)]
     test_server: Option<Url>,
@@ -191,7 +201,6 @@ impl Updater {
                 .expect("reqwest client"),
             last_error: Default::default(),
             flights: Default::default(),
-            cache_root: crate::paths::app_paths().support_dir.clone(),
             cache_io: Default::default(),
             #[cfg(test)]
             test_server: None,
@@ -221,12 +230,14 @@ impl Updater {
     async fn fetch_app_release(&self, channel: &str) -> DiscoveryResult<Value> {
         let Some(store) = Store::discover().map_err(convert)? else {
             return Ok(
-                json!({"current":{"version":self.version,"sourceSha":option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or("")},"supported":false,"updateAvailable":false,"latest":null,"owner":{"kind":"desktopApp"},"supportError":"One-time packaged upgrade required: this installation has no component inventory.","checkError":null,"components":{},"componentRequirements":{},"availableComponents":[],"restartGroup":"none","atomicGroups":[]}),
+                json!({"current":{"version":self.version,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or("")},"supported":false,"updateAvailable":false,"latest":null,"owner":{"kind":"desktopApp"},"supportError":"One-time packaged upgrade required: this installation has no component inventory.","checkError":null,"components":{},"componentRequirements":{},"availableComponents":[],"restartGroup":"none","atomicGroups":[]}),
             );
         };
         let installed = store.selected().map_err(convert)?;
         let current = store.inventory(&installed).map_err(convert)?;
-        let release = self.discover(channel, &store.target).await?;
+        let release = self
+            .discover(channel, &store.target, store.support_dir())
+            .await?;
         let available = release
             .inventory
             .targets
@@ -241,7 +252,7 @@ impl Updater {
             .map(|(id, c)| (*id, app_requirements(&c.requires)))
             .collect();
         Ok(
-            json!({"current":{"version":self.version,"sourceSha":option_env!("PASEO_BUILD_SOURCE_SHA").unwrap_or("")},"supported":true,"updateAvailable":!plan.changed.is_empty(),"latest":release.pin(),"owner":{"kind":"desktopApp"},"supportError":null,"checkError":null,"components":component_store::app_identities(&installed),"componentRequirements":requirements,"availableComponents":changes,"restartGroup":plan.restart_group,"atomicGroups":available.atomic_groups}),
+            json!({"current":{"version":self.version,"sourceSha":option_env!("PSESS_BUILD_SOURCE_SHA").unwrap_or("")},"supported":true,"updateAvailable":!plan.changed.is_empty(),"latest":release.pin(),"owner":{"kind":"desktopApp"},"supportError":null,"checkError":null,"components":component_store::app_identities(&installed),"componentRequirements":requirements,"availableComponents":changes,"restartGroup":plan.restart_group,"atomicGroups":available.atomic_groups}),
         )
     }
     pub(super) async fn prepare_helper(
@@ -266,7 +277,9 @@ impl Updater {
             ));
         }
         let current = store.inventory(&selection.active).map_err(convert)?;
-        let release = self.discover(channel, &store.target).await?;
+        let release = self
+            .discover(channel, &store.target, store.support_dir())
+            .await?;
         if release.pin() != *expected {
             return Err(error("The collection changed. Check for updates again."));
         }
@@ -286,7 +299,6 @@ impl Updater {
         let inventory_path = directory.join("inventory.json");
         write_private(&inventory_path, &release.bytes).await?;
         let mut target_components = selection.active.clone();
-        let current_app = &selection.active[&ComponentId::App];
         let mut staged = BTreeMap::new();
         let mut archives = BTreeMap::<String, PathBuf>::new();
         let mut expanded = BTreeMap::<String, PathBuf>::new();
@@ -317,8 +329,15 @@ impl Updater {
                 expanded.insert(digest.clone(), root.clone());
                 root
             };
-            self.validate_staged(&store, current_app, component, &root, &archive, directory)
-                .await?;
+            self.validate_staged(
+                &store,
+                &selection.active,
+                component,
+                &root,
+                &archive,
+                directory,
+            )
+            .await?;
             target_components.insert(
                 *id,
                 InstalledRef {
@@ -367,7 +386,7 @@ impl Updater {
     async fn validate_staged(
         &self,
         store: &Store,
-        current_app: &InstalledRef,
+        current: &component_store::Installed,
         component: &ComponentRef,
         root: &Path,
         archive: &Path,
@@ -386,7 +405,7 @@ impl Updater {
         if component.identity.abi_version != component.id.initial_abi_version() {
             return Err(error("Unsupported component ABI"));
         }
-        let current_image = store.image(current_app).map_err(convert)?;
+        let current_image = store.image(&current[&ComponentId::App]).map_err(convert)?;
         validate_publisher(&current_image, &image, component.id).await?;
         match component.id {
             ComponentId::Daemon => return Err(error("Daemon activation is not an app update.")),
@@ -423,7 +442,10 @@ impl Updater {
                 .await?;
             }
             ComponentId::App => {
-                let output = command_output(&image, &["--component-identity".as_ref()]).await?;
+                let daemon = current[&ComponentId::Daemon].component.executable.as_str();
+                let output =
+                    command_output(&image, &["--component-identity".as_ref(), daemon.as_ref()])
+                        .await?;
                 let value = component_store::strict_json(output.as_bytes()).map_err(convert)?;
                 if value["schemaVersion"] != 1
                     || value["id"] != "app"
@@ -435,7 +457,12 @@ impl Updater {
         }
         Ok(())
     }
-    async fn discover(&self, channel: &str, target: &str) -> DiscoveryResult<Arc<Release>> {
+    async fn discover(
+        &self,
+        channel: &str,
+        target: &str,
+        support: &Path,
+    ) -> DiscoveryResult<Arc<Release>> {
         if !matches!(channel, "stable" | "beta") {
             return Err(error("Invalid component channel").into());
         }
@@ -454,7 +481,7 @@ impl Updater {
         };
         // A later check fetches fresh inventory; only overlapping callers share the cell.
         flight
-            .get_or_init(|| self.discover_uncached(channel, target))
+            .get_or_init(|| self.discover_uncached(channel, target, support))
             .await
             .clone()
     }
@@ -463,6 +490,7 @@ impl Updater {
         &self,
         channel: &str,
         target: &str,
+        support: &Path,
     ) -> DiscoveryResult<Arc<Release>> {
         let name = format!("components-{channel}.json");
         let latest = if channel == "stable" {
@@ -488,7 +516,7 @@ impl Updater {
         };
         let path = {
             let _cache = self.cache_io.lock().await;
-            self.verified_cache_path().await.ok()
+            Self::verified_cache_path(support).await.ok()
         };
         if let Some(path) = &path
             && verified_releases(path).await.contains(&key)
@@ -517,9 +545,8 @@ impl Updater {
         Ok(Arc::new(release))
     }
 
-    async fn verified_cache_path(&self) -> Result<PathBuf, PlatformError> {
-        let directory =
-            component_store::canonical_path(&self.cache_root)?.join("desktop-release-check");
+    async fn verified_cache_path(support: &Path) -> Result<PathBuf, PlatformError> {
+        let directory = component_store::canonical_path(support)?.join("desktop-release-check");
         app_update::private_dir(&directory).await?;
         Ok(directory.join("verified-releases-v1.json"))
     }
@@ -666,7 +693,9 @@ impl Updater {
             return Err(error("Collection release source differs").into());
         }
         let provenance = self
-            .json(metadata_url(&format!("provenance-components-{channel}.json"))?)
+            .json(metadata_url(&format!(
+                "provenance-components-{channel}.json"
+            ))?)
             .await?;
         if provenance["schemaVersion"] != 2
             || provenance["workflow"] != ".github/workflows/desktop-release.yml"
@@ -836,7 +865,10 @@ impl Updater {
                 && url.host_str() == Some("github.com")
             {
                 let redirected_tag = release_asset_tag(&url, name)?;
-                if tag.as_deref().is_some_and(|tag| tag != redirected_tag.as_ref()) {
+                if tag
+                    .as_deref()
+                    .is_some_and(|tag| tag != redirected_tag.as_ref())
+                {
                     return Err(
                         error("Latest release redirects disagree on the collection tag").into(),
                     );
@@ -1022,7 +1054,10 @@ fn trusted_asset<'a>(assets: &'a [Value], name: &str) -> Result<&'a Value, Platf
     ))
 }
 
-fn release_asset_tag<'a>(url: &'a Url, name: &str) -> Result<std::borrow::Cow<'a, str>, PlatformError> {
+fn release_asset_tag<'a>(
+    url: &'a Url,
+    name: &str,
+) -> Result<std::borrow::Cow<'a, str>, PlatformError> {
     let tag = url
         .path()
         .strip_prefix('/')
@@ -1033,7 +1068,9 @@ fn release_asset_tag<'a>(url: &'a Url, name: &str) -> Result<std::borrow::Cow<'a
         .map(|(tag, _)| tag)
         .filter(|_| url.query().is_none() && url.fragment().is_none())
         .ok_or_else(|| error("Release asset URL does not match the selected inventory"))?;
-    percent_encoding::percent_decode_str(tag).decode_utf8().map_err(convert)
+    percent_encoding::percent_decode_str(tag)
+        .decode_utf8()
+        .map_err(convert)
 }
 
 fn asset_url<'a>(asset: &'a Value, tag: &str, name: &str) -> Result<&'a str, PlatformError> {
@@ -1091,7 +1128,7 @@ async fn validate_publisher(
 ) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        use paseo_client::windows_security::{UnsignedPolicy, verify_update_signature};
+        use psess_client::windows_security::{UnsignedPolicy, verify_update_signature};
         let (current, image) = (current.to_path_buf(), image.to_path_buf());
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -1261,9 +1298,8 @@ mod tests {
             Self { url, routes, task }
         }
 
-        fn updater(&self, root: &Path) -> Updater {
+        fn updater(&self) -> Updater {
             let mut updater = Updater::new("1.0.0".into());
-            updater.cache_root = root.to_owned();
             updater.test_server = Some(self.url.clone());
             updater.client = reqwest::Client::builder()
                 .no_proxy()
@@ -1428,6 +1464,23 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn changing_channels_cannot_activate_a_pre_rename_gui_over_psess() {
+        let target = |version, daemon| {
+            let mut inventory = inventory(version, "stable", true);
+            let value = &mut inventory["targets"][TARGET];
+            value["components"]["daemon"]["executable"] = json!(daemon);
+            serde_json::from_value(value.take()).unwrap()
+        };
+        let current = target("2.0.0", component_store::DAEMON_IMAGE);
+        let old = target("1.0.0", "paseo");
+        assert!(plan_app_updates(TARGET, &current, &old, None).is_err());
+        let next = target("3.0.0", component_store::DAEMON_IMAGE);
+        let plan = plan_app_updates(TARGET, &current, &next, None).unwrap();
+        assert!(plan.changed.contains(&ComponentId::App));
+        assert!(!plan.changed.contains(&ComponentId::Daemon));
+    }
+
     #[tokio::test]
     async fn component_archive_staging_uses_only_published_cache_entries() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1458,7 +1511,7 @@ mod tests {
         let asset = Url::parse(&component.artifact.url).unwrap();
         let site = TestSite::start().await;
         site.reply(asset.path(), "200 OK", String::new(), bytes.to_vec());
-        let updater = site.updater(&root);
+        let updater = site.updater();
 
         let fresh = operation.join("fresh");
         updater
@@ -1558,7 +1611,7 @@ mod tests {
         );
 
         let site = TestSite::start().await;
-        let updater = site.updater(&root);
+        let updater = site.updater();
         let published = format!("/{REPOSITORY}/releases/download/v2.0.0/passession.zip");
         let url = format!("https://github.com{published}");
         let bytes = b"component archive fixture";
@@ -1590,10 +1643,10 @@ mod tests {
         site.publish(&manifest);
         site.latest("v2.0.0");
 
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let (first, concurrent) = tokio::join!(
-            updater.discover("stable", TARGET),
-            updater.discover("stable", TARGET),
+            updater.discover("stable", TARGET, root.path()),
+            updater.discover("stable", TARGET, root.path()),
         );
         let first = first.unwrap();
         assert!(Arc::ptr_eq(&first, &concurrent.unwrap()));
@@ -1603,8 +1656,11 @@ mod tests {
         assert_eq!(rest_count(&requests), 3);
         assert!(!requests.contains(&list_path()));
 
-        let updater = site.updater(root.path());
-        let again = updater.discover("stable", TARGET).await.unwrap();
+        let updater = site.updater();
+        let again = updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(again.pin(), first.pin());
         let requests = site.take_requests();
         assert!(requests.contains(&latest_path()));
@@ -1613,14 +1669,20 @@ mod tests {
         manifest["targets"][TARGET]["components"]["app"]["identity"]["inputHash"] =
             json!("e".repeat(64));
         site.publish(&manifest);
-        let republished = updater.discover("stable", TARGET).await.unwrap();
+        let republished = updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(republished.inventory.version, first.inventory.version);
         assert_ne!(republished.pin(), first.pin());
         assert_eq!(rest_count(&site.take_requests()), 3);
 
-        let cache = updater.verified_cache_path().await.unwrap();
+        let cache = Updater::verified_cache_path(root.path()).await.unwrap();
         tokio::fs::write(&cache, b"not JSON").await.unwrap();
-        updater.discover("stable", TARGET).await.unwrap();
+        updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(rest_count(&site.take_requests()), 3);
         assert_eq!(verified_releases(&cache).await.len(), 1);
     }
@@ -1629,7 +1691,7 @@ mod tests {
     async fn stable_carried_forward_components_require_exact_verified_origin() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let mut carried = inventory("2.0.0", "stable", true);
         site.publish(&carried);
         carried["version"] = json!("3.0.0");
@@ -1640,18 +1702,29 @@ mod tests {
         carried["targets"][TARGET]["components"]["app"]["executableSha256"] = json!("e".repeat(64));
         site.publish(&carried);
         assert!(matches!(
-            updater.discover("stable", TARGET).await,
+            updater.discover("stable", TARGET, root.path()).await,
             Err(DiscoveryError::Platform(_))
         ));
         assert_eq!(rest_count(&site.take_requests()), 5);
-        assert!(updater.discover("stable", TARGET).await.is_err());
+        assert!(
+            updater
+                .discover("stable", TARGET, root.path())
+                .await
+                .is_err()
+        );
         assert_eq!(rest_count(&site.take_requests()), 5);
 
         carried["targets"][TARGET]["components"]["app"] = original;
         site.publish(&carried);
-        updater.discover("stable", TARGET).await.unwrap();
+        updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(rest_count(&site.take_requests()), 5);
-        updater.discover("stable", TARGET).await.unwrap();
+        updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(rest_count(&site.take_requests()), 0);
     }
 
@@ -1659,29 +1732,35 @@ mod tests {
     async fn discovery_falls_back_to_list_for_beta_and_missing_stable_app() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let beta = site.publish(&inventory("4.0.0-beta.1", "beta", true));
         site.json_reply(&list_path(), &json!([beta]));
-        let release = updater.discover("beta", TARGET).await.unwrap();
+        let release = updater.discover("beta", TARGET, root.path()).await.unwrap();
         assert_eq!(release.inventory.version, "4.0.0-beta.1");
         let requests = site.take_requests();
         assert_eq!(requests.first(), Some(&list_path()));
         assert_eq!(rest_count(&requests), 3);
-        updater.discover("beta", TARGET).await.unwrap();
+        updater.discover("beta", TARGET, root.path()).await.unwrap();
         assert_eq!(rest_count(&site.take_requests()), 1);
 
         let incomplete = site.publish(&inventory("3.0.0", "stable", false));
         let stable = site.publish(&inventory("2.0.0", "stable", true));
         site.latest("v3.0.0");
         site.json_reply(&list_path(), &json!([incomplete, stable]));
-        let release = updater.discover("stable", TARGET).await.unwrap();
+        let release = updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         assert_eq!(release.inventory.version, "2.0.0");
         let requests = site.take_requests();
         assert_eq!(requests.first(), Some(&latest_path()));
         assert!(requests.contains(&list_path()));
         assert_eq!(rest_count(&requests), 3);
 
-        updater.discover("stable", TARGET).await.unwrap();
+        updater
+            .discover("stable", TARGET, root.path())
+            .await
+            .unwrap();
         let requests = site.take_requests();
         assert_eq!(rest_count(&requests), 1);
         assert!(requests.contains(&list_path()));
@@ -1691,7 +1770,7 @@ mod tests {
     async fn unordered_release_history_selects_highest_supported_version() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let mut versions: Vec<_> = (1..=250).collect();
         versions.swap(248, 37);
         versions.swap(249, 137);
@@ -1701,13 +1780,16 @@ mod tests {
                 .map(|v| site.publish(&inventory(&format!("1.0.0-beta.{v}"), "beta", true)))
                 .collect();
             site.json_reply(
-                &format!("/repos/{REPOSITORY}/releases?per_page=100&page={}", index + 1),
+                &format!(
+                    "/repos/{REPOSITORY}/releases?per_page=100&page={}",
+                    index + 1
+                ),
                 &json!(releases),
             );
         }
 
         let start = std::time::Instant::now();
-        let release = updater.discover("beta", TARGET).await.unwrap();
+        let release = updater.discover("beta", TARGET, root.path()).await.unwrap();
         let elapsed = start.elapsed();
         assert_eq!(release.inventory.version, "1.0.0-beta.250");
         let requests = site.take_requests();
@@ -1726,14 +1808,17 @@ mod tests {
     async fn list_discovery_rejects_misbound_newest_even_without_an_app_target() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let older = site.publish(&inventory("1.0.0-beta.1", "beta", true));
         let mut newest = site.publish(&inventory("2.0.0-beta.1", "beta", false));
         newest["assets"][0]["browser_download_url"] =
             older["assets"][0]["browser_download_url"].clone();
         site.json_reply(&list_path(), &json!([older, newest]));
 
-        assert!(matches!(updater.discover("beta", TARGET).await, Err(DiscoveryError::Platform(_))));
+        assert!(matches!(
+            updater.discover("beta", TARGET, root.path()).await,
+            Err(DiscoveryError::Platform(_))
+        ));
         assert_eq!(site.take_requests(), [list_path()]);
     }
 
@@ -1741,14 +1826,14 @@ mod tests {
     async fn discovery_rejects_latest_redirect_tag_mismatch_before_rest() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         site.latest("v9.9.9");
         site.json_reply(
             &format!("/{REPOSITORY}/releases/download/v9.9.9/components-stable.json"),
             &inventory("2.0.0", "stable", true),
         );
         assert!(matches!(
-            updater.discover("stable", TARGET).await,
+            updater.discover("stable", TARGET, root.path()).await,
             Err(DiscoveryError::Platform(_))
         ));
         assert_eq!(rest_count(&site.take_requests()), 0);
@@ -1758,7 +1843,7 @@ mod tests {
     async fn discovery_reports_typed_github_rate_limit_with_reset_time() {
         let site = TestSite::start().await;
         let root = tempfile::tempdir().unwrap();
-        let updater = site.updater(root.path());
+        let updater = site.updater();
         let reset = 1_900_000_000;
         site.reply(
             &list_path(),
@@ -1767,7 +1852,7 @@ mod tests {
             Vec::new(),
         );
         assert!(matches!(
-            updater.discover("stable", TARGET).await,
+            updater.discover("stable", TARGET, root.path()).await,
             Err(DiscoveryError::RateLimited(at)) if at.timestamp() == reset
         ));
         assert_eq!(rest_count(&site.take_requests()), 1);
@@ -1780,13 +1865,13 @@ mod tests {
             Vec::new(),
         );
         assert!(matches!(
-            updater.discover("beta", TARGET).await,
+            updater.discover("beta", TARGET, root.path()).await,
             Err(DiscoveryError::RateLimited(at))
                 if at >= before + TimeDelta::minutes(10) && at <= Utc::now() + TimeDelta::minutes(10)
         ));
         site.reply(&list_path(), "403 Forbidden", String::new(), Vec::new());
         assert!(matches!(
-            updater.discover("beta", TARGET).await,
+            updater.discover("beta", TARGET, root.path()).await,
             Err(DiscoveryError::Status(StatusCode::FORBIDDEN))
         ));
     }

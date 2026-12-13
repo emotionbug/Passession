@@ -620,8 +620,8 @@ impl CommandCenterPanel {
             || ctx.events.iter().any(|event| {
                 matches!(
                     event,
-                    paseo_gui_core::CoreEvent::Connected { .. }
-                        | paseo_gui_core::CoreEvent::Disconnected { .. }
+                    psess_gui_core::CoreEvent::Connected { .. }
+                        | psess_gui_core::CoreEvent::Disconnected { .. }
                 )
             });
         if self.open && (changed || relevant) {

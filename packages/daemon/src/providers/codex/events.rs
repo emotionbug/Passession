@@ -331,7 +331,7 @@ impl CodexSession {
         {
             if !matches!(
                 method.as_str(),
-                "paseo/transportClosed" | "serverRequest/resolved" | "thread/started"
+                "psess/transportClosed" | "serverRequest/resolved" | "thread/started"
             ) {
                 if s.orphan_events.len() >= 32 && !s.orphan_events.contains_key(id) {
                     bail!("Codex announced more than 32 unresolved child threads")
@@ -430,7 +430,7 @@ impl CodexSession {
                     ));
                 }
             }
-            "paseo/transportClosed" => {
+            "psess/transportClosed" => {
                 let active = s.foreground.is_some() || s.native_turn.is_some();
                 for (thread, items) in s.live_items.drain() {
                     items.cancel_previews(

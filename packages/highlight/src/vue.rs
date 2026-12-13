@@ -15,7 +15,7 @@ pub(crate) fn highlight(
         .filter(|span| {
             matches!(
                 span.capture.as_str(),
-                "punctuation.special" | "paseo.interpolation"
+                "punctuation.special" | "psess.interpolation"
             ) && source[span.start as usize..span.end as usize].starts_with("{{")
         })
         .map(|span| (span.start as usize, span.end as usize))

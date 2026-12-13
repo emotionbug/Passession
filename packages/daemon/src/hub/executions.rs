@@ -306,8 +306,8 @@ fn require_workspace(snapshot: &Value) -> Result<&str> {
 }
 fn validate_policy(input: &Value) -> Result<()> {
     ensure!(
-        input["mcpServers"].get("paseo").is_none(),
-        "Hub execution MCP server name \"paseo\" is reserved by the daemon"
+        input["mcpServers"].get("psess").is_none() && input["mcpServers"].get("paseo").is_none(),
+        "Hub execution MCP server name \"psess\" is reserved by the daemon"
     );
     if let Some(grants) = input["toolPolicy"]["preapproved"].as_array() {
         for grant in grants {
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn tool_policy_cannot_approve_foreign_or_daemon_mcp_servers() {
-        assert!(validate_policy(&json!({"mcpServers":{"paseo":{}}})).is_err());
+        assert!(validate_policy(&json!({"mcpServers":{"psess":{}}})).is_err());
         assert!(validate_policy(&json!({"toolPolicy":{"preapproved":[{"server":"foreign","tool":"execute"}]},"mcpServers":{"allowed":{}}})).is_err());
         assert!(validate_policy(&json!({"toolPolicy":{"preapproved":[{"server":"allowed","tool":"execute"}]},"mcpServers":{"allowed":{}}})).is_ok());
     }

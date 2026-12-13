@@ -4,7 +4,7 @@
 use makepad_widgets::*;
 
 live_design! {
-    link paseo_makepad_theme;
+    link psess_makepad_theme;
     use link::shaders::*;
 
     // GLOBAL PARAMETERS

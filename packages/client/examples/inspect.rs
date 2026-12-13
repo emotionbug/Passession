@@ -1,8 +1,8 @@
-//! Read-only example: cargo run -p paseo-client --example inspect -- ws://127.0.0.1:6767/ws
-//! With no endpoint, use the existing daemon discovered under PASEO_HOME.
-//! PASEO_PASSWORD or the matching local credential supplies authentication.
+//! Read-only example: cargo run -p psess-client --example inspect -- ws://127.0.0.1:6767/ws
+//! With no endpoint, use the existing daemon discovered under PSESS_HOME.
+//! PSESS_PASSWORD or the matching local credential supplies authentication.
 use anyhow::Result;
-use paseo_client::{ConnectOptions, CursorPages, DaemonClient, DaemonTarget, RequestOptions};
+use psess_client::{ConnectOptions, CursorPages, DaemonClient, DaemonTarget, RequestOptions};
 use serde_json::json;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;

@@ -12,7 +12,7 @@ use crate::features::files::images::{self as decoder, MAX_SIDE};
 use base64::Engine;
 use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
-use paseo_gui_core::{CoreHandle, RequestId};
+use psess_gui_core::{CoreHandle, RequestId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
@@ -601,7 +601,7 @@ fn pump(images: &mut Images) {
                             &cwd,
                             &path,
                             MAX_FILE_BYTES,
-                            paseo_client::RequestOptions::default(),
+                            psess_client::RequestOptions::default(),
                         )
                         .await?;
                     // The mime travels with the bytes so an SVG decodes as one.

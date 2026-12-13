@@ -39,7 +39,7 @@ pub fn init_xlib_app_global(event_callback: Box<dyn FnMut(&mut XlibApp, XlibEven
     }
 }
 
-/// Paseo: the app's light/dark theme for the window manager's frame
+/// PSESS: the app's light/dark theme for the window manager's frame
 /// (`Cx::set_window_dark_appearance`): 0 until the app picks one, 1 light, 2 dark.
 static DARK_APPEARANCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -96,10 +96,10 @@ pub struct XlibApp {
     pub event_flow: EventFlow,
     /// The shape the app asked for.
     pub current_cursor: MouseCursor,
-    /// Paseo: the resize shape of the window edge under the pointer, which wins over the
+    /// PSESS: the resize shape of the window edge under the pointer, which wins over the
     /// app's shape while the pointer is on the edge.
     pub edge_cursor: Option<MouseCursor>,
-    /// Paseo: the shape and theme tone defined on the windows; `None` re-defines it.
+    /// PSESS: the shape and theme tone defined on the windows; `None` re-defines it.
     pub shown_cursor: Option<(MouseCursor, u8)>,
     pub atoms: XlibAtoms,
     pub dnd: Dnd,
@@ -144,9 +144,9 @@ impl XlibApp {
                 dnd: Dnd::new(display),
                 next_keypress_is_repeat: false,
                 #[cfg(debug_assertions)]
-                damage_oracle_touch_atom: std::env::var_os("PASEO_DAMAGE_ORACLE_TOUCH")
+                damage_oracle_touch_atom: std::env::var_os("PSESS_DAMAGE_ORACLE_TOUCH")
                     .filter(|value| value == "1")
-                    .map(|_| x11_sys::XInternAtom(display, c"PASEO_DAMAGE_ORACLE_TOUCH".as_ptr(), 0)),
+                    .map(|_| x11_sys::XInternAtom(display, c"PSESS_DAMAGE_ORACLE_TOUCH".as_ptr(), 0)),
             }
         }
     }
@@ -241,7 +241,7 @@ impl XlibApp {
                             continue;
                         };
                         let window_id = (**window_ptr).window_id;
-                        // Paseo: property None means the owner refused the conversion (no
+                        // PSESS: property None means the owner refused the conversion (no
                         // clipboard owner, or no UTF8_STRING target, e.g. an image-only
                         // clipboard); reading property None is a BadAtom that exits the process.
                         // first get the size of the thing
@@ -806,7 +806,7 @@ impl XlibApp {
         }
     }
     
-    /// Paseo: hands one XDND step to the application and answers the drag source with
+    /// PSESS: hands one XDND step to the application and answers the drag source with
     /// what the widgets decided (see `xdnd.rs`).
     unsafe fn dnd_step(&mut self, step: DndStep) {
         match step {
@@ -899,7 +899,7 @@ impl XlibApp {
         self.timers.time_now()
     }
     
-    /// Paseo: loads the first named cursor of the user's Xcursor theme at the user's size,
+    /// PSESS: loads the first named cursor of the user's Xcursor theme at the user's size,
     /// recoloured to contrast with the app theme (`cursor_tone`). Without theme images the
     /// core X cursor of that name is used as it is.
     pub fn load_first_cursor(&self, names: &[&[u8]]) -> Option<c_ulong> {
@@ -947,13 +947,13 @@ impl XlibApp {
         self.show_mouse_cursor();
     }
 
-    /// Paseo: the window edge's resize shape while the pointer is on it, else `None`.
+    /// PSESS: the window edge's resize shape while the pointer is on it, else `None`.
     pub fn set_edge_cursor(&mut self, cursor: Option<MouseCursor>) {
         self.edge_cursor = cursor;
         self.show_mouse_cursor();
     }
 
-    /// Paseo: defines the edge's or the app's shape on every window, once per change of
+    /// PSESS: defines the edge's or the app's shape on every window, once per change of
     /// shape or theme tone. Upstream reloaded the theme files on every pointer motion and
     /// skipped an edge shape it had shown before, so re-entering an edge kept the app's.
     pub fn show_mouse_cursor(&mut self) {
@@ -1224,7 +1224,7 @@ impl XlibAtoms {
             new_wm_state_maximized_vert: x11_sys::XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT\0".as_ptr() as *const _, 0),
             targets: x11_sys::XInternAtom(display, "TARGETS\0".as_ptr() as *const _, 0),
             string: x11_sys::XInternAtom(display, "STRING\0".as_ptr() as *const _, 0),
-            // Paseo: create the atom like the others. With only_if_exists it is None on an X
+            // PSESS: create the atom like the others. With only_if_exists it is None on an X
             // server where no client has interned UTF8_STRING yet, and Ctrl+V then sends
             // XConvertSelection with target None (BadAtom, which exits the process).
             utf8_string: x11_sys::XInternAtom(display, "UTF8_STRING\0".as_ptr() as *const _, 0),

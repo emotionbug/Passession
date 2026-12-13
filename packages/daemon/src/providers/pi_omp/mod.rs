@@ -24,7 +24,7 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 pub(super) use catalog::modes as omp_modes;
 pub(super) use launch::{omp_helper_command, omp_update_command, validate_catalog_options};
-use paseo_client::process::{self, CommandSpec};
+use psess_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
 use session::Session;
 use std::{

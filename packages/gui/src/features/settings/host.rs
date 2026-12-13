@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::json::{arr, as_obj, get, str_of};
-use paseo_gui_core::{CoreHandle, CoreState};
+use psess_gui_core::{CoreHandle, CoreState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {

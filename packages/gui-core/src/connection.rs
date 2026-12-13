@@ -1,8 +1,8 @@
 //! One admitted daemon connection: the SDK transport (`transport::connector::Connection` for
 //! direct/relay/IPC/SSH endpoints, or a connected-host route over a parent connection) feeding
-//! a `paseo_client::DaemonClient` through an owned pump.
+//! a `psess_client::DaemonClient` through an owned pump.
 //!
-//! The pump is the Flutter client boundary (`PaseoClient._receive` and `_AdmittedTransport`):
+//! The pump is the Flutter client boundary (`PsessClient._receive` and `_AdmittedTransport`):
 //! - the SDK hello is rewritten to the Flutter client identity: `clientType: "mobile"`, the
 //!   Flutter capability set and the hello credential;
 //! - invalid inbound frames are dropped instead of tearing the connection down; a malformed
@@ -24,8 +24,8 @@ use std::{
 
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
-use paseo_client::transport::encode_frame;
-use paseo_client::{
+use psess_client::transport::encode_frame;
+use psess_client::{
     DaemonClient, IncomingFrame,
     crypto::SecurityMode,
     transport::{
@@ -503,7 +503,7 @@ pub(crate) async fn open_direct(
     request: OpenRequest,
     global: Arc<Semaphore>,
     parent: &CancellationToken,
-    #[cfg(not(target_arch = "wasm32"))] proxy: Option<paseo_tailnet::Proxy>,
+    #[cfg(not(target_arch = "wasm32"))] proxy: Option<psess_tailnet::Proxy>,
 ) -> Result<Opened, CoreError> {
     let deadline = request.timeout;
     let cancel = parent.child_token();

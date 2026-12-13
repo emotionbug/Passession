@@ -18,7 +18,7 @@ use crate::common::overlay::tooltip_at;
 use crate::common::provider_icon::icon_path;
 use crate::common::{PanelTarget, TabPlacement, UiContext, UiEffect, is_compact_layout};
 use makepad_widgets::*;
-use paseo_gui_platform::{PlatformAction, PlatformValue, platform};
+use psess_gui_platform::{PlatformAction, PlatformValue, platform};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,7 +421,7 @@ pub struct OpenInButton {
     #[rust]
     local_resolved: bool,
     #[rust]
-    editors: Vec<paseo_gui_platform::EditorTarget>,
+    editors: Vec<psess_gui_platform::EditorTarget>,
     #[rust]
     editors_request: Option<u64>,
     #[rust]
@@ -578,7 +578,7 @@ impl OpenInButton {
                     .map(|relative| std::path::PathBuf::from(format!("{root}/{relative}")));
                 self.opening = true;
                 self.open_request =
-                    Some(platform.open_editor(paseo_gui_platform::OpenEditorRequest {
+                    Some(platform.open_editor(psess_gui_platform::OpenEditorRequest {
                         editor_id: target.id.clone(),
                         workspace_path: std::path::PathBuf::from(&self.cwd),
                         file_path: file,

@@ -1,12 +1,12 @@
 use super::*;
 use std::io::BufRead;
 
-const REPOSITORY: &str = "example/paseo";
-const DOWNLOAD: &str = "https://github.com/example/paseo/releases/download";
-const API: &str = "https://api.github.com/repos/example/paseo";
-const LIST: &str = "https://api.github.com/repos/example/paseo/releases?per_page=100&page=1";
+const REPOSITORY: &str = "example/psess";
+const DOWNLOAD: &str = "https://github.com/example/psess/releases/download";
+const API: &str = "https://api.github.com/repos/example/psess";
+const LIST: &str = "https://api.github.com/repos/example/psess/releases?per_page=100&page=1";
 const LATEST: &str =
-    "https://github.com/example/paseo/releases/latest/download/components-stable.json";
+    "https://github.com/example/psess/releases/latest/download/components-stable.json";
 
 #[derive(Default)]
 struct GitHub {
@@ -61,13 +61,13 @@ impl GitHub {
         } else {
             "stable"
         };
-        let name = format!("Paseo-Daemon-{version}-{target}.tar.gz");
+        let name = format!("PSESS-Daemon-{version}-{target}.tar.gz");
         let sha256 = "c".repeat(64);
         let component = reused.cloned().unwrap_or_else(|| json!({
             "id":"daemon", "target":target,
             "identity":{"version":version,"sourceSha":source,"inputHash":"b".repeat(64),"abiVersion":1},
             "artifact":{"url":format!("{base}/{name}"),"originTag":tag,"format":"tar.gz","size":123,"sha256":sha256},
-            "executable":"paseo","executableSha256":"d".repeat(64),"requires":{}
+            "executable":"psess","executableSha256":"d".repeat(64),"requires":{}
         }));
         let target_inventory =
             json!({"components":{"daemon":component},"packages":[],"atomicGroups":[]});

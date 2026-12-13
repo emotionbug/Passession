@@ -6,12 +6,12 @@
 //! Host identity is the daemon `serverId` (Flutter `HostState.serverId`). Two hosts with
 //! equal directories or agent names stay distinct because every list is read per host.
 
-use paseo_gui_core::{CoreState, DirectorySnapshot};
+use psess_gui_core::{CoreState, DirectorySnapshot};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use paseo_gui_core::CoreEvent;
+use psess_gui_core::CoreEvent;
 use serde_json::Value;
 
 use super::rpc::{empty_object, object_of, str_of};
@@ -137,7 +137,7 @@ impl<'a> Host<'a> {
         empty_object()
     }
 
-    /// `PaseoClient.supports(feature)`.
+    /// `PsessClient.supports(feature)`.
     pub fn supports(&self, feature: &str) -> bool {
         let info = self.server_info();
         if info.as_object().is_some_and(|m| !m.is_empty()) {

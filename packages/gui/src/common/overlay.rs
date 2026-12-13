@@ -1,5 +1,5 @@
-//! Shell-drawn menus and dialogs requested by any widget (Flutter `showPaseoMenu`,
-//! `showPaseoSelect`, `confirmAction`, `promptText`). The shell renders them above the window
+//! Shell-drawn menus and dialogs requested by any widget (Flutter `showPsessMenu`,
+//! `showPsessSelect`, `confirmAction`, `promptText`). The shell renders them above the window
 //! content; the answer `{"id": <id>, "value": <item value> | "confirmed": bool |
 //! "text": string, "cancelled": bool}` comes back to the requesting tab as a [`UiCommand`] with
 //! action [`OVERLAY_ACTION`] on the next dispatch. Widgets without a tab key (shell header
@@ -352,7 +352,7 @@ pub enum OverlayKind {
         /// `promptText(multiline: true)`: 4–12 lines, Enter inserts a newline.
         multiline: bool,
     },
-    /// `showPaseoSelect` (original `Combobox`): anchored popover on wide layouts, bottom sheet
+    /// `showPsessSelect` (original `Combobox`): anchored popover on wide layouts, bottom sheet
     /// on compact ones, with an optional search row.
     Select {
         title: String,
@@ -367,7 +367,7 @@ pub enum OverlayKind {
     },
 }
 
-/// One choice of [`OverlayKind::Select`] (`PaseoSelectOption`).
+/// One choice of [`OverlayKind::Select`] (`PsessSelectOption`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectOption {
     pub value: String,
@@ -429,7 +429,7 @@ impl SelectOption {
         self
     }
 
-    /// `showPaseoSelect` filter: label or description contains the trimmed, lowercased query.
+    /// `showPsessSelect` filter: label or description contains the trimmed, lowercased query.
     pub fn matches(&self, needle: &str) -> bool {
         needle.is_empty()
             || self.label.to_lowercase().contains(needle)
@@ -1185,7 +1185,7 @@ fn enqueue(ui: &UiContext, kind: OverlayKind) -> u64 {
     id
 }
 
-/// Popover placement options (`showPaseoMenu` width/alignEnd/compactSheet).
+/// Popover placement options (`showPsessMenu` width/alignEnd/compactSheet).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuOptions {
     pub width: f64,
@@ -1325,7 +1325,7 @@ fn enqueue_prompt(
     )
 }
 
-/// `showPaseoSelect` arguments beyond the anchor.
+/// `showPsessSelect` arguments beyond the anchor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectRequest {
     pub title: String,
@@ -1368,7 +1368,7 @@ impl SelectRequest {
     }
 }
 
-/// Original `showPaseoSelect`; `anchor` is the trigger rect in window coordinates. Answers
+/// Original `showPsessSelect`; `anchor` is the trigger rect in window coordinates. Answers
 /// `{"value": <option value>}` or `{"cancelled": true}`.
 pub fn open_select(ui: &mut UiContext, anchor: Rect, request: SelectRequest) -> u64 {
     ui.effects.push(crate::common::UiEffect::RedrawOverlays);

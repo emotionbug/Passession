@@ -30,9 +30,9 @@ Published releases contain only the arm64 APK. Other ABI and AAB options above
 remain explicit local tooling for emulator/development or store preparation;
 the release workflow neither builds nor publishes them.
 
-The build compiles `paseo-gui` as a `cdylib` per ABI with the NDK clang for API 24, stores it as `lib/<abi>/libmakepad.so` (the library name the vendored `MakepadActivity` loads), copies every Makepad resource directory to `assets/makepad/<crate>/resources`, and adds `THIRD-PARTY-NOTICES.txt` and `LICENSE` to the assets. It then runs a pinned Gradle 9.9.0 (SHA-256 checked, cached under `$XDG_CACHE_HOME/paseo-packaging`) on `packaging/android` with AGP **9.5.1** (its default DSL and built-in Kotlin support, backed by Kotlin Gradle plugin 2.4.21), compile SDK **37.0**, target SDK 36 and `--no-daemon`. APKs use the assemble task; AABs use the bundle task. Gradle state and staged resources stay in the checkout's `.dev/build/gui/android/<profile>/`; Cargo compilation uses the [shared target cache](development.md).
+The build compiles `psess-gui` as a `cdylib` per ABI with the NDK clang for API 24, stores it as `lib/<abi>/libmakepad.so` (the library name the vendored `MakepadActivity` loads), copies every Makepad resource directory to `assets/makepad/<crate>/resources`, and adds `THIRD-PARTY-NOTICES.txt` and `LICENSE` to the assets. It then runs a pinned Gradle 9.9.0 (SHA-256 checked, cached under `$XDG_CACHE_HOME/psess-packaging`) on `packaging/android` with AGP **9.5.1** (its default DSL and built-in Kotlin support, backed by Kotlin Gradle plugin 2.4.21), compile SDK **37.0**, target SDK 36 and `--no-daemon`. APKs use the assemble task; AABs use the bundle task. Gradle state and staged resources stay in the checkout's `.dev/build/gui/android/<profile>/`; Cargo compilation uses the [shared target cache](development.md).
 
-**Minimum SDK is 24**, as for the Flutter client. Published makepad-platform 1.0.0 cannot load below API 29: it links `libamidi` (API 29), `libaaudio` and `libnativewindow` (API 26), references `AChoreographer_postFrameCallback64` (API 29) directly, and its Java calls `WindowInsets.Type` (API 30). Paseo therefore patches makepad-platform through the vendored copy at `packages/gui-platform/vendor/makepad-platform` (newer libraries and symbols resolved at runtime; app audio uses AudioTrack on every version) and the Java in `packaging/android/makepad` (API guards, listed in `PATCHES.diff`). Linking against the API 24 NDK stubs turns a newer `-l` library into a link error, and xtask also rejects a library whose `DT_NEEDED` names a system library newer than API 24. A newer *symbol* in an API 24 library is not caught at link time; keep those behind runtime lookup.
+**Minimum SDK is 24**, as for the Flutter client. Published makepad-platform 1.0.0 cannot load below API 29: it links `libamidi` (API 29), `libaaudio` and `libnativewindow` (API 26), references `AChoreographer_postFrameCallback64` (API 29) directly, and its Java calls `WindowInsets.Type` (API 30). PSESS therefore patches makepad-platform through the vendored copy at `packages/gui-platform/vendor/makepad-platform` (newer libraries and symbols resolved at runtime; app audio uses AudioTrack on every version) and the Java in `packaging/android/makepad` (API guards, listed in `PATCHES.diff`). Linking against the API 24 NDK stubs turns a newer `-l` library into a link error, and xtask also rejects a library whose `DT_NEEDED` names a system library newer than API 24. A newer *symbol* in an API 24 library is not caught at link time; keep those behind runtime lookup.
 
 The development run selects the single attached `adb` device or the `--device` serial, builds only that device's primary ABI (an x86_64 emulator gets an x86_64 library; a 32-bit-only device is rejected), installs with `adb install -r`, starts the launcher activity and follows `adb logcat` for the app process until interrupted. `--run` rejects an explicit `--arch` or AAB output.
 
@@ -44,7 +44,7 @@ The earlier ARM64 Rust APK was signature/alignment-checked and installed as an i
 
 - `packaging/android/` — Gradle project (`settings.gradle.kts`, `app/build.gradle.kts`), launcher and notification icons (`res/`), `app/debug.keystore`, `version.properties`.
 - `packaging/android/makepad/` — Makepad's Android Java (`dev.makepad.android.*`) vendored from makepad commit `a1868e19d3bb955200957efb3c880791a43424eb`, the revision makepad-platform 1.0.0 was published from. Local changes include API 24–29 guards and the shared Editable-backed `MakepadInputConnection`: UTF-16 text/selection/composition snapshots, session/revision fencing, batch ownership, modifier-preserving composition and hardware insertion. The activity also keeps long-press coordinates within the current gesture and cancels long presses after scrolling starts. `PATCHES.diff` records the changes; `UPSTREAM.json` records upstream/current digests. The crate's JNI symbols require these exact classes; crates.io has no `cargo-makepad` for 1.0.0.
-- `packages/gui-platform/android/` — `AndroidManifest.xml` (launcher `sh.paseo.sessions.MainActivity`, which extends `MakepadActivity`; the `paseo` VIEW filter on the `PaseoLinkActivity` trampoline; Firebase messaging service; `PaseoTailnetService`; FileProvider `sh.paseo.sessions.files`), the Java glue in `java/sh/paseo/sessions/`, `res/` (theme and FileProvider paths) and `platform.gradle.kts` (androidx.core and the Firebase BOM/messaging). The Gradle project compiles these directly; there is no second Gradle app or Makepad Java copy there.
+- `packages/gui-platform/android/` — `AndroidManifest.xml` (launcher `sh.paseo.sessions.MainActivity`, which extends `MakepadActivity`; the `psess` VIEW filter on the `PsessLinkActivity` trampoline; Firebase messaging service; `PsessTailnetService`; FileProvider `sh.paseo.sessions.files`), the Java glue in `java/sh/paseo/sessions/`, `res/` (theme and FileProvider paths) and `platform.gradle.kts` (androidx.core and the Firebase BOM/messaging). The Gradle project compiles these directly; there is no second Gradle app or Makepad Java copy there.
 
 Native code reaches the Java glue by class and method name over JNI, so the release build never minifies.
 
@@ -70,8 +70,8 @@ that TalkBack stays inside it until it closes.
 With the app in the foreground, inspect the same virtual nodes through ADB:
 
 ```sh
-adb shell uiautomator dump /sdcard/paseo-window.xml
-adb pull /sdcard/paseo-window.xml
+adb shell uiautomator dump /sdcard/psess-window.xml
+adb pull /sdcard/psess-window.xml
 ```
 
 Check the nodes' `text` or `content-desc`, `class`, `bounds`, and action state
@@ -90,9 +90,9 @@ existing instance without a second window or task:
   share chooser, camera or permission dialog left open on top is still there,
   and its result still arrives. The Embedded Tailscale notification returns to
   the app the same way.
-- `paseo://` links go through `PaseoLinkActivity`, an exported trampoline with
+- `psess://` links go through `PsessLinkActivity`, an exported trampoline with
   no UI (`Theme.NoDisplay`, `noHistory`, `excludeFromRecents`, empty
-  affinity). It accepts only a VIEW of scheme `paseo`, forwards the link in an
+  affinity). It accepts only a VIEW of scheme `psess`, forwards the link in an
   extra with `NEW_TASK | SINGLE_TOP | CLEAR_TOP` and finishes. A link opened
   from a browser therefore never creates `MainActivity` inside the browser's
   task.
@@ -115,7 +115,7 @@ rather than a second native app in the old one. See the vendored
 
 ## Embedded Tailscale in the background
 
-While Embedded Tailscale is enabled, `PaseoTailnetService` runs as a
+While Embedded Tailscale is enabled, `PsessTailnetService` runs as a
 `specialUse` foreground service. It keeps the process out of the cached and
 frozen states while the app is in the background; it holds no wake lock and
 owns no networking. Its silent, ongoing notification on the low-importance
@@ -180,7 +180,7 @@ For release signing supply all four values together:
 - `ANDROID_KEY_ALIAS`
 - `ANDROID_KEY_PASSWORD`
 
-Alternatively use the corresponding `storeFile`, `storePassword`, `keyAlias`, and `keyPassword` properties in `packaging/android/key.properties` (ignored by Git). A partial configuration is an error. `PASEO_ANDROID_REQUIRE_RELEASE_SIGNING=1` rejects a release build without production credentials instead of creating debug-signed output.
+Alternatively use the corresponding `storeFile`, `storePassword`, `keyAlias`, and `keyPassword` properties in `packaging/android/key.properties` (ignored by Git). A partial configuration is an error. `PSESS_ANDROID_REQUIRE_RELEASE_SIGNING=1` rejects a release build without production credentials instead of creating debug-signed output.
 
 The app ID stays `sh.paseo.sessions`, separate from the upstream app. Optional Firebase configuration is supplied with `GOOGLE_SERVICES_FILE_SESSIONS`; the wrapper checks that it belongs to this package, stages it as `packaging/android/app/google-services.json` for the Gradle Google Services plugin, and restores the previous state after success, failure or cancellation. Play Store credentials, submission and signing authorization are not included in this source fork.
 
@@ -188,7 +188,7 @@ Without a matching configuration, build without `GOOGLE_SERVICES_FILE_SESSIONS` 
 
 ## Version codes
 
-`xtask/src/common.rs` resolves the build number from `PASEO_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then `packaging/android/version.properties` (`versionCode=`); empty variables count as unset. Android clamps it to at least `13000`. `cargo xtask release version` rewrites `version.properties` (it replaced the pubspec `+build` suffix). Set the next code against actual installed/store history before a distribution. Do not reuse the former Expo version-code formula or EAS remote counters.
+`xtask/src/common.rs` resolves the build number from `PSESS_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then `packaging/android/version.properties` (`versionCode=`); empty variables count as unset. Android clamps it to at least `13000`. `cargo xtask release version` rewrites `version.properties` (it replaced the pubspec `+build` suffix). Set the next code against actual installed/store history before a distribution. Do not reuse the former Expo version-code formula or EAS remote counters.
 
 The repository's `fastlane/metadata/android` store text and changelog tooling are metadata, not evidence of an F-Droid/Play release. The old Expo source-only/F-Droid flags are not an Android build mode for this project. A source-distribution/store build needs its own completed dependency, signing and policy review; no such submission is claimed here.
 
@@ -197,7 +197,7 @@ The repository's `fastlane/metadata/android` store text and changelog tooling ar
 Start an isolated daemon on the development machine:
 
 ```sh
-PASEO_LISTEN=0.0.0.0:6768 cargo xtask dev daemon
+PSESS_LISTEN=0.0.0.0:6768 cargo xtask dev daemon
 ```
 
 Add its host address in the client. A standard Android AVD can reach the machine at `10.0.2.2:6768`; `localhost` inside the emulator means the emulator itself. A physical phone needs a reachable LAN/VPN address or encrypted relay. Use a password for any network-reachable daemon and avoid exposing the port beyond the intended network.

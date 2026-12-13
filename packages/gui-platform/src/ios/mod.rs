@@ -1,4 +1,4 @@
-//! iOS integration (original ios/Runner AppDelegate, PaseoPushEnvironmentPlugin,
+//! iOS integration (original ios/Runner AppDelegate, PsessPushEnvironmentPlugin,
 //! flutter_local_notifications/firebase_messaging iOS paths, mobile_scanner's
 //! permission handling, file_selector/share_plus/pasteboard iOS). Delegate
 //! methods are added to Makepad's `NSAppDelegate`; UIKit work runs on the main
@@ -166,7 +166,7 @@ pub(crate) fn install_delegates() {
             "v@:@@",
         );
         let class = apple::define_class(
-            c"PaseoNotificationDelegate",
+            c"PsessNotificationDelegate",
             class!(NSObject),
             &[
                 (

@@ -72,7 +72,7 @@ pub type AChoreographerPostCallbackFn = unsafe extern "C" fn(
 extern "C" {
     // Android SDK >= 24
     pub fn AChoreographer_getInstance() -> *mut AChoreographer;
-    // Paseo: AChoreographer_postVsyncCallback (API 33) and
+    // PSESS: AChoreographer_postVsyncCallback (API 33) and
     // AChoreographer_postFrameCallback64 (API 29) are resolved at runtime in
     // android_jni.rs so the library links against the API 24 sysroot.
 }

@@ -1,4 +1,4 @@
-use paseo_protocol::{
+use psess_protocol::{
     MAX_SAFE_INTEGER, binary_frames::*, helpers::*, providers::*, routing::*, timeline::*, wire::*,
 };
 use serde_json::{Value, json};
@@ -794,7 +794,7 @@ fn every_declared_session_type_matches_the_checked_in_union() {
             let result = validate_session(&message, direction);
             assert_ne!(
                 result,
-                Err(paseo_protocol::ProtocolError::UnknownMessage),
+                Err(psess_protocol::ProtocolError::UnknownMessage),
                 "{kind}"
             );
             assert_eq!(result.is_ok(), reference.is_valid(&message), "{kind}");
@@ -858,7 +858,7 @@ fn indexed_session_envelopes_preserve_structural_errors() {
         assert_eq!(
             parse_envelope(&serde_json::to_vec(&envelope).unwrap(), Direction::Outbound)
                 .unwrap_err(),
-            paseo_protocol::ProtocolError::Schema(error.instance_path().to_string())
+            psess_protocol::ProtocolError::Schema(error.instance_path().to_string())
         );
     }
 }
@@ -933,8 +933,8 @@ fn terminal_and_listing_metadata_remain_optional_and_lossless() {
 
 #[test]
 fn native_plugin_review_targets_are_complete_and_npm_writes_are_rejected() {
-    let identity = json!({"kind":"cargo","crateName":"paseo-demo","pluginPath":""});
-    let target = json!({"kind":"cargo","version":"1.2.3","checksum":"a".repeat(64),"resolved":"https://static.crates.io/crates/paseo-demo/paseo-demo-1.2.3.crate"});
+    let identity = json!({"kind":"cargo","crateName":"psess-demo","pluginPath":""});
+    let target = json!({"kind":"cargo","version":"1.2.3","checksum":"a".repeat(64),"resolved":"https://static.crates.io/crates/psess-demo/psess-demo-1.2.3.crate"});
     let mut message = json!({"type":"plugin.source.update.apply.request","requestId":"r","proposals":[{"id":"demo","expected":{"identity":identity,"installationRoot":"/plugins/demo","revision":"1.2.2","artifact":target.clone()},"target":target}]});
     validate_session(&message, Direction::Inbound).unwrap();
     message["proposals"][0]["target"]["checksum"] = json!("bad");

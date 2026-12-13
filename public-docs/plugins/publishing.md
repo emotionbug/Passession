@@ -8,7 +8,7 @@ category: Plugins
 
 # Publish a plugin
 
-Start with a working [native plugin](index.md). This guide describes the **0.13.1 checkout's distribution contract**, not an announcement that Paseo, its SDK crates, a registry listing or your plugin has been published. There is no npm acquisition or JavaScript runtime fallback. Use native Git sources, Cargo crates or HTTPS release archives; registry records may select those sources.
+Start with a working [native plugin](index.md). This guide describes the **0.13.1 checkout's distribution contract**, not an announcement that PSESS, its SDK crates, a registry listing or your plugin has been published. There is no npm acquisition or JavaScript runtime fallback. Use native Git sources, Cargo crates or HTTPS release archives; registry records may select those sources.
 
 Only backend behavior is extensible: RPC, hooks, settings data, providers and usage. The native client does not execute plugin screens, panels, themes or custom React timeline renderers. Document real behavior, supported operating systems/architectures, external agent dependencies and limitations.
 
@@ -57,9 +57,9 @@ Replace local SDK path dependencies with a Git dependency pinned to an available
 The following selectors illustrate syntax; substitute a real repository and reviewed revision:
 
 ```sh
-paseo plugin install github:acme/paseo-review --ref v1.2.0
-paseo plugin install git:https://git.example/acme/review.git --ref v1.2.0
-paseo plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
+psess plugin install github:acme/psess-review --ref v1.2.0
+psess plugin install git:https://git.example/acme/review.git --ref v1.2.0
+psess plugin install github:acme/monorepo --path plugins/review --ref v1.2.0
 ```
 
 Private Git access uses the daemon host's Git configuration. Review immutable commits rather than trusting a mutable branch name. Direct Git updates follow default HEAD unless an explicit `--ref` selects a target; the initial tag does not freeze future ordinary updates.
@@ -70,7 +70,7 @@ The native source selector is `cargo:<crate>[@<exact-semver>]`. With no version,
 
 Include `paseo-plugin.json`, all Rust source and assets, and the lockfile needed by `--locked` preparation in the published crate. Check Cargo package inclusion rules: workspace-relative dependencies and omitted assets can make a locally working project unusable after packaging. The host safely extracts, runs declared preparation, then validates the executable inside the staged plugin directory. Use an explicit supported host target; a single Unix manifest does not automatically select a Windows executable.
 
-After actually publishing and inspecting a package through your normal release process, users can install its exact version, for example `paseo plugin install cargo:paseo-review@1.2.0`. That name/version is illustrative, not a claimed available package. Update with `paseo plugin update review --version 1.2.1` for an explicit target, or preview ordinary latest selection with `--check`.
+After actually publishing and inspecting a package through your normal release process, users can install its exact version, for example `psess plugin install cargo:psess-review@1.2.0`. That name/version is illustrative, not a claimed available package. Update with `psess plugin update review --version 1.2.1` for an explicit target, or preview ordinary latest selection with `--check`.
 
 ## Prebuilt release archives
 
@@ -79,7 +79,7 @@ Ship one appropriate native binary per host platform/architecture, plus its `pas
 The install contract is:
 
 ```text
-paseo plugin install release:<HTTPS-archive-URL> --version <semver> --sha256 <64-character-lowercase-digest> --format <tar.gz|zip> [--path <plugin-subdirectory>]
+psess plugin install release:<HTTPS-archive-URL> --version <semver> --sha256 <64-character-lowercase-digest> --format <tar.gz|zip> [--path <plugin-subdirectory>]
 ```
 
 Compute the SHA-256 over the **archive bytes**, not the executable alone. Supply the digest from a trusted release channel. HTTPS without URL credentials is required; `--format` may be omitted only when a recognized URL suffix identifies the format. The host downloads with bounds, verifies the digest, extracts and validates before activation. These controls prevent accidental substitution/path escapes; they do not make the executable trustworthy or sandbox its build scripts.
@@ -87,7 +87,7 @@ Compute the SHA-256 over the **archive bytes**, not the executable alone. Supply
 Release sources do not discover a latest version. Preview an explicit next archive using:
 
 ```text
-paseo plugin update <installed-id> --url <HTTPS-archive-URL> --version <semver> --sha256 <digest> --format <tar.gz|zip> --check
+psess plugin update <installed-id> --url <HTTPS-archive-URL> --version <semver> --sha256 <digest> --format <tar.gz|zip> --check
 ```
 
 Omit `--check` only after reviewing the exact target; explicit selection authorizes that target. The URL must retain the installed origin. Registry-managed releases instead follow the registry's reviewed artifact target. Ordinary updates require `--yes`; exact artifact identity is bound into the proposal, and changed proposals fail rather than installing different content.
@@ -102,7 +102,7 @@ Registry IDs remain `owner/slug` (or a registry-host prefix). A compatible regis
 
 Keep the document's `id` consistent with the requested registry ID. Installation records preserve source identity and full artifact receipts; updates are pinned to reviewed immutable targets. See [source management](reference.md#plugin-sources) for registry configuration and credential boundaries.
 
-This repository's native consumer support does not prove that a public registry has accepted the new schema, migrated its listings, or deployed an intake service. Confirm the registry's native support before advertising `paseo plugin install owner/slug`; distribute through direct native sources in the meantime. Do not reuse the former npm publication/submission instructions.
+This repository's native consumer support does not prove that a public registry has accepted the new schema, migrated its listings, or deployed an intake service. Confirm the registry's native support before advertising `psess plugin install owner/slug`; distribute through direct native sources in the meantime. Do not reuse the former npm publication/submission instructions.
 
 ## Validate behavior before distribution
 

@@ -34,10 +34,10 @@ strip = "debuginfo"
 # As single units the two largest crates dominated release compile time. With
 # four build jobs, four units halved the daemon's compile and link; 8 and 16
 # units were slower and produced larger binaries.
-[profile.release.package.paseo-daemon]
+[profile.release.package.psess-daemon]
 codegen-units = 4
 
-[profile.release.package.paseo-gui]
+[profile.release.package.psess-gui]
 codegen-units = 4
 
 [profile.dev]

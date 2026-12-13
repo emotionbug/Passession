@@ -1,7 +1,7 @@
 //! Configuration and review only. Neither a new task nor opening a draft sends a prompt.
 use chrono::{DateTime, Local};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,13 +9,13 @@ use super::handoff::reviewed_draft;
 use super::inbox::{action, open_destination};
 use super::{Sheet, SheetFlow, SheetOps, apply_ops, desk, hint, separator};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 
 const WATCH: [&str; 3] = ["issue", "failedCi", "comment"];
 const SESSION: [&str; 3] = ["finished", "error", "permission"];
 const CHANNELS: [&str; 3] = ["ntfy", "discord", "telegram"];
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

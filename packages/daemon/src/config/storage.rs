@@ -98,7 +98,7 @@ pub fn atomic_private_write(path: &Path, raw: &[u8]) -> Result<()> {
         .parent()
         .context("Configuration target has no parent")?;
     let mut temporary = tempfile::Builder::new()
-        .prefix(".paseo-config-")
+        .prefix(".psess-config-")
         .tempfile_in(directory)
         .context("[Config] Failed to create private configuration file")?;
     private_file(temporary.path());

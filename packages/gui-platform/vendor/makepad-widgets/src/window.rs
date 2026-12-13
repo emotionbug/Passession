@@ -168,7 +168,7 @@ impl LiveHook for Window {
         }
         match cx.os_type() {
             OsType::Windows => {
-                // Paseo: Windows keeps its native caption (makepad-platform win32_window.rs);
+                // PSESS: Windows keeps its native caption (makepad-platform win32_window.rs);
                 // the drawn caption bar and its buttons stay hidden.
             }
             OsType::Macos => {

@@ -5,13 +5,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY packages ./packages
 COPY xtask ./xtask
 COPY plugin-examples ./plugin-examples
-RUN cargo build --locked --release --package paseo-relay
+RUN cargo build --locked --release --package psess-relay
 
 FROM debian:bookworm-slim
 RUN groupadd --gid 10001 relay && useradd --uid 10001 --gid relay --no-create-home relay
-COPY --from=build /source/target/release/paseo-relay /usr/local/bin/paseo-relay
+COPY --from=build /source/target/release/psess-relay /usr/local/bin/psess-relay
 USER 10001:10001
-ENV PASEO_RELAY_LISTEN=0.0.0.0:8080
+ENV PSESS_RELAY_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/paseo-relay"]
+ENTRYPOINT ["/usr/local/bin/psess-relay"]

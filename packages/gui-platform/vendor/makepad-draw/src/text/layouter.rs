@@ -954,13 +954,13 @@ impl LaidoutGlyph {
 }
 
 #[cfg(test)]
-mod paseo_linebreak_tests {
+mod psess_linebreak_tests {
     use super::*;
 
     fn layouter() -> (Layouter, Style) {
         let mut layouter = Layouter::new(Settings::default());
-        let font_id = FontId::from("paseo-wrap-test");
-        let family_id = FontFamilyId::from("paseo-wrap-test");
+        let font_id = FontId::from("psess-wrap-test");
+        let family_id = FontFamilyId::from("psess-wrap-test");
         // Existing upstream fixture in the adjacent vendored widgets crate.
         let data = include_bytes!("../../../makepad-widgets/resources/LiberationMono-Regular.ttf");
         layouter.define_font(font_id, FontDefinition {

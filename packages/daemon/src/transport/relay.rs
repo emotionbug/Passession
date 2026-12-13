@@ -6,7 +6,7 @@ mod tests;
 use crate::state::AppState;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use paseo_protocol::crypto::{KeyPair, MAX_WIRE_BYTES};
+use psess_protocol::crypto::{KeyPair, MAX_WIRE_BYTES};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -165,7 +165,7 @@ fn socket_config() -> WebSocketConfig {
 async fn connect(url: &url::Url, deadline: Duration) -> Result<Socket> {
     Ok(tokio::time::timeout(
         deadline,
-        paseo_client::transport::connect_websocket(url.as_str(), Some(socket_config())),
+        psess_client::transport::connect_websocket(url.as_str(), Some(socket_config())),
     )
     .await??
     .0)

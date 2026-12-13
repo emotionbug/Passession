@@ -58,7 +58,7 @@ fn inbox() -> Option<PathBuf> {
     autoreleasepool(|_| unsafe {
         let bundle: Id = msg_send![class!(NSBundle), mainBundle];
         let enabled: Id =
-            msg_send![bundle, objectForInfoDictionaryKey: ns_string("PaseoShareEnabled")];
+            msg_send![bundle, objectForInfoDictionaryKey: ns_string("PsessShareEnabled")];
         if enabled.is_null() {
             return None;
         }
@@ -72,7 +72,7 @@ fn inbox() -> Option<PathBuf> {
             return None;
         }
         let path = rust_string(msg_send![url, path])?;
-        Some(PathBuf::from(path).join("Library/Caches/paseo-inbound-share/batch-share"))
+        Some(PathBuf::from(path).join("Library/Caches/psess-inbound-share/batch-share"))
     })
 }
 

@@ -2,7 +2,7 @@
 //!
 //! This edge never accepts, decodes or terminates a WebSocket itself. Cloudflare's
 //! fetch implementation forwards the upgrade and the unmodified upstream response;
-//! the native paseo-relay service owns connection identity, limits and cleanup.
+//! the native psess-relay service owns connection identity, limits and cleanup.
 
 /// Replace only the origin, retaining the original path and query (including
 /// repeated parameters). The configured upstream's path/query are intentionally
@@ -49,7 +49,7 @@ mod edge {
     /// Neither encrypted frames nor authentication material are read or logged.
     #[wasm_bindgen]
     pub async fn proxy_fetch(request: Request, env: JsValue) -> Result<Response, JsValue> {
-        let upstream = Reflect::get(&env, &JsValue::from_str("PASEO_RELAY_UPSTREAM"))?.as_string();
+        let upstream = Reflect::get(&env, &JsValue::from_str("PSESS_RELAY_UPSTREAM"))?.as_string();
         let Some(upstream) = upstream.filter(|value| !value.is_empty()) else {
             return unavailable();
         };

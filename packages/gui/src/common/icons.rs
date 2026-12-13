@@ -1,5 +1,5 @@
 //! Lucide glyphs (the font behind `lucide_icons_flutter` `*300` icons) drawn as text with
-//! `PASEO_FONT_ICON`. Names are Lucide kebab-case names (`square-pen`, `message-square`).
+//! `PSESS_FONT_ICON`. Names are Lucide kebab-case names (`square-pen`, `message-square`).
 
 use std::collections::HashMap;
 

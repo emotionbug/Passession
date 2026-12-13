@@ -1,6 +1,6 @@
 //! Interactive terminals (original `TerminalPane`) and the terminal core shared with the
 //! read-only execution logs: the `subscribe_terminal_request` stream, the Ghostty screen
-//! (`paseo-terminal`), the snapshot renderer and the cell grid. `TerminalPanel` shows a
+//! (`psess-terminal`), the snapshot renderer and the cell grid. `TerminalPanel` shows a
 //! daemon-owned shell (tab kind `terminal`); input and resizes go to the daemon as
 //! `terminal_input` session messages.
 

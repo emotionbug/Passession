@@ -120,7 +120,7 @@ impl Elicitation {
     pub(super) fn url(raw: &Value, id: &Value) -> Result<Self> {
         required_text(id, "elicitation ID")?;
         let value = required_text(raw, "URL")?;
-        let url = paseo_protocol::helpers::mcp_elicitation_url(value)
+        let url = psess_protocol::helpers::mcp_elicitation_url(value)
             .ok_or_else(|| anyhow!("MCP elicitation needs a valid HTTP(S) URL without credentials"))?;
         Ok(Self::Url(url))
     }

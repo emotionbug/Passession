@@ -172,7 +172,7 @@ mod process_tests {
 
     #[tokio::test]
     async fn provider_setup_v2_metadata_reaches_only_opted_in_direct_owners() {
-        use paseo_protocol::wire::{Direction, parse_envelope, validate_session};
+        use psess_protocol::wire::{Direction, parse_envelope, validate_session};
 
         let script = r#"
             echo '{"kind":"input","id":"region","label":"Region","masked":false}'

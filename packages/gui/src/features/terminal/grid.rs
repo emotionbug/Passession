@@ -4,7 +4,7 @@
 //! selection model with its touch handles and text actions.
 
 use makepad_widgets::*;
-use paseo_terminal::{CellStyle, Color, Line};
+use psess_terminal::{CellStyle, Color, Line};
 
 use crate::theme::{self, Palette, Typography};
 
@@ -15,15 +15,15 @@ live_design! {
 
     pub WaCellGrid = {{CellGrid}} {
         draw_text: {
-            text_style: <PASEO_FONT_MONO> { line_spacing: 1.0 }
+            text_style: <PSESS_FONT_MONO> { line_spacing: 1.0 }
         }
         draw_text_bold: {
-            text_style: <PASEO_FONT_MONO> { line_spacing: 1.0 }
+            text_style: <PSESS_FONT_MONO> { line_spacing: 1.0 }
         }
         // The code font ships no italic face; like the original's synthesized oblique, glyphs
         // shear 0.2 around the bottom of their box.
         draw_text_italic: {
-            text_style: <PASEO_FONT_MONO> { line_spacing: 1.0 }
+            text_style: <PSESS_FONT_MONO> { line_spacing: 1.0 }
             fn vertex(self) -> vec4 {
                 let p = mix(self.rect_pos, self.rect_pos + self.rect_size, self.geom_pos);
                 let p_clipped = clamp(p, self.draw_clip.xy, self.draw_clip.zw);
@@ -568,7 +568,7 @@ impl GridSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use paseo_terminal::Run;
+    use psess_terminal::Run;
 
     fn line(text: &str, columns: &[usize], cells: usize) -> Line {
         Line {

@@ -256,7 +256,7 @@ pub fn build_fork_context(input: &Value) -> Result<Value> {
         selected.iter().map(|r| &r["item"]),
         &json!({"labelAssistantMessages":true,"includeKinds":["user_message","assistant_message","tool_call"],"includeExternalToolInput":false}),
     )?;
-    let mut header = "Chat history from a previous Paseo agent.".to_owned();
+    let mut header = "Chat history from a previous PSESS agent.".to_owned();
     for (field, label) in [("agentTitle", "Source agent"), ("cwd", "Source directory")] {
         let value = str_field(input, field).trim();
         if !value.is_empty() {

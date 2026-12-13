@@ -20,9 +20,13 @@ The internal workspace registry preserves durable directory ownership for sessio
 
 The session-only product retains these records and foreign keys without presenting Workspace as a creation or navigation concept. Reconciliation can refresh Git facts but must not change `projectId`, `cwd`, `displayName` or `baseBranch`. Historical ownership flags never authorize deleting, recreating or moving a checkout. Archive and restore only update retained record state; missing directories require the user's own filesystem/Git workflow.
 
-Paseo uses **file-based JSON persistence**. The Rust daemon owns validation and mutation in `packages/daemon/src/config`, `agent`, `projects`, and `automation`. Existing persisted records, IDs, provider handles and configuration shapes remain compatible; the TypeScript-style shapes below describe data, not a Node runtime. Store implementations own atomic writes and compatibility normalization. Do not reset a home or rekey existing records as part of the native client cutover.
+PSESS uses **file-based JSON persistence**. The Rust daemon owns validation and mutation in `packages/daemon/src/config`, `agent`, `projects`, and `automation`. Existing persisted records, IDs, provider handles and configuration shapes remain compatible; the TypeScript-style shapes below describe data, not a Node runtime. Store implementations own atomic writes and compatibility normalization. Do not reset a home or rekey existing records as part of the native client cutover.
 
-All server-side stores live under `$PASEO_HOME` (defaults to `~/.paseo`).
+All server-side stores live under `$PSESS_HOME` (defaults to `~/.psess`).
+
+On the first local start, the default home imports the previous `~/.paseo` directory. Stop its daemon and disable automatic restarts first. An explicit `--home` or `PSESS_HOME` chooses exactly that directory instead; it never imports the default profile. For a custom home, keep selecting your directory explicitly. Change any `PASEO_` variables in service and shell configuration to `PSESS_`. Repository configuration now uses `psess.json`; rename a previous `paseo.json` in the project if it should be used. No checkout files are changed by the import.
+
+The importer makes a private, independent copy next to the destination and publishes it only after copying succeeds. Keep enough free space for a second copy. It preserves the server ID and keypair, settings, sessions, projects, uploads and schedules. It excludes live process records, per-run credentials, logs and updater state. It does not follow symlinks or replace a nonempty destination. If an import is blocked, stop the reported process or correct the file permissions and retry. Verify the imported history and connections before retiring the original. To roll back, stop PSESS first; the previous installation still sees the original data, not changes made after migration. Never start both profiles with the same server ID.
 
 ## Store Surface Rules
 
@@ -32,12 +36,14 @@ Store APIs own persistence atomicity and should not make services coordinate raw
 
 ## Directory layout
 
+Existing linked Git checkouts stay where Git registered them. Imported project records still point to those paths. Do not delete the previous `worktrees/` directory while a project uses it. Move a linked checkout with Git, not by copying its `.git` file.
+
 ```
-$PASEO_HOME/
+$PSESS_HOME/
 ├── config.json                          # Daemon configuration
 ├── server-id                            # Stable daemon identifier (plain text, "srv_<base64url>")
 ├── daemon-keypair.json                  # E2EE keypair for relay (mode 0600)
-├── paseo.pid                            # Daemon PID lock file
+├── psess.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
 ├── daemon.log                           # Default log file (path configurable)
 ├── agents/
@@ -57,7 +63,7 @@ $PASEO_HOME/
 │   └── icons/                           # Host-local custom project icon images
 ├── runtime/
 │   └── managed-processes/
-│       └── {recordId}.json              # Helper processes owned by Paseo; reconciled on daemon bootstrap
+│       └── {recordId}.json              # Helper processes owned by PSESS; reconciled on daemon bootstrap
 ├── plugins/
 │   ├── sources.json                      # Managed kind and Git acquisition remote
 │   └── {pluginId}/{uuid}/                # Managed native Git/Cargo source or release archive
@@ -83,7 +89,7 @@ uploads you know no session or process still needs.
 
 ## 1. Agent Record
 
-**Path:** `$PASEO_HOME/agents/{project-dir}/{agentId}.json`
+**Path:** `$PSESS_HOME/agents/{project-dir}/{agentId}.json`
 
 Each agent is stored as a separate JSON file, grouped by project directory.
 
@@ -103,7 +109,7 @@ crash only those two activity timestamps may be up to five seconds old.
 | `lastActivityAt`     | `string?` (ISO 8601)                     | Last activity timestamp                                                                                                                                                                                                                                                                                                                                                             |
 | `lastUserMessageAt`  | `string?` (ISO 8601)                     | Last user message timestamp                                                                                                                                                                                                                                                                                                                                                         |
 | `title`              | `string?`                                | User-visible title                                                                                                                                                                                                                                                                                                                                                                  |
-| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). Paseo uses `paseo.parent-agent-id` for parentage and client-scoped `paseo.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
+| `labels`             | `Record<string, string>`                 | Key-value labels (default `{}`). PSESS uses `paseo.parent-agent-id` for parentage and client-scoped `psess.open-agent-tab.*` labels while managed subagent tabs are open — see [agent-lifecycle.md](./agent-lifecycle.md)                                                                                                                                                           |
 | `lastStatus`         | `AgentStatus`                            | One of: `"initializing"`, `"idle"`, `"running"`, `"error"`, `"closed"`. `closed` means the record is resumable but has no live provider runtime; archive remains represented separately by `archivedAt`.                                                                                                                                                                            |
 | `lastModeId`         | `string?`                                | Last active mode ID                                                                                                                                                                                                                                                                                                                                                                 |
 | `config`             | `SerializableConfig?`                    | Agent session configuration (see below)                                                                                                                                                                                                                                                                                                                                             |
@@ -189,7 +195,7 @@ Terminal activity contributes to the workspace status bucket **per `workspaceId`
 
 ## 2. Daemon Configuration
 
-**Path:** `$PASEO_HOME/config.json`
+**Path:** `$PSESS_HOME/config.json`
 
 Single file, validated with `PersistedConfigSchema`.
 
@@ -200,7 +206,7 @@ one serialized owner. Codex discovers the shared directory. Startup reconciliati
 background after the daemon is ready; a skills request waits for it (or runs it first) through the
 same owner, so no request sees a half-reconciled directory.
 
-`paseo reload` reads and validates this file once inside the daemon. That snapshot drives resolution,
+`psess reload` reads and validates this file once inside the daemon. That snapshot drives resolution,
 classification, application, and reload bookkeeping. `DaemonConfigStore` owns applying runtime-safe
 fields and their removal/default semantics; session handlers and the CLI only relay the structured
 result. Normal config patches persist only the requested fields, so launch overrides and resolved
@@ -286,13 +292,13 @@ rather than storing something it cannot describe. That is why the client gates t
 UI on `server_info.features.agentProfiles` instead of letting a save appear to succeed against an
 older daemon.
 
-### Agent provider Paseo tools
+### Agent provider PSESS tools
 
 `agents.providers` is keyed by the exact provider ID used to launch the agent. The built-in IDs are
 `claude`, `codex`, `copilot`, `opencode`, `pi`, and `omp`. Custom provider IDs are their literal
 configuration keys, such as `my-claude` or `zai`, not the provider named by `extends`.
 
-Each entry may include a Paseo-tool policy:
+Each entry may include a PSESS-tool policy:
 
 ```json
 {
@@ -311,14 +317,14 @@ Each entry may include a Paseo-tool policy:
 }
 ```
 
-Absent `paseoTools`, or absent fields within it, means Paseo tools are enabled and all tools are
-allowed. `enabled: false` disables the provider's Paseo catalog; `disabledTools` lists exact tool
+Absent `paseoTools`, or absent fields within it, means PSESS tools are enabled and all tools are
+allowed. `enabled: false` disables the provider's PSESS catalog; `disabledTools` lists exact tool
 IDs to omit. The policy covers the core and browser catalog, not the voice-only `speak` tool.
 This policy controls the catalog presented to an agent. It is not an authorization boundary for
 agents that can access the host through a shell.
 
 `daemon.mcp.injectIntoAgents` is the global override. When it is `false`, no provider receives
-Paseo tools; otherwise the provider policy applies. Provider and global policy are resolved when a
+PSESS tools; otherwise the provider policy applies. Provider and global policy are resolved when a
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
 
@@ -350,17 +356,17 @@ Environment variables override `config.json`:
 
 | Environment variable                 | Setting                 |
 | ------------------------------------ | ----------------------- |
-| `PASEO_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond` |
-| `PASEO_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency` |
+| `PSESS_GIT_MAX_PROCESSES_PER_SECOND` | `maxProcessesPerSecond` |
+| `PSESS_GIT_MAX_PROCESS_CONCURRENCY`  | `maxProcessConcurrency` |
 
-Run `paseo reload` after changing `config.json`. Environment changes require a daemon restart; the
+Run `psess reload` after changing `config.json`. Environment changes require a daemon restart; the
 launch environment remains authoritative during reload.
 
 ---
 
 ## 3. Schedule
 
-**Path:** `$PASEO_HOME/schedules/{id}.json`
+**Path:** `$PSESS_HOME/schedules/{id}.json`
 
 One file per schedule. ID is 8 hex characters.
 
@@ -413,7 +419,7 @@ successful result for the canceled work.
 
 ## 4. Project Registry
 
-**Path:** `$PASEO_HOME/projects/projects.json`
+**Path:** `$PSESS_HOME/projects/projects.json`
 
 Array of project records.
 
@@ -448,7 +454,7 @@ workspace together with its owning project.
 
 ## 5. Internal Directory-Owner Registry
 
-**Path:** `$PASEO_HOME/projects/workspaces.json`
+**Path:** `$PSESS_HOME/projects/workspaces.json`
 
 Array of retained workspace wire records representing directory ownership within a project. New sessions use existing directories. The filename, IDs and field shapes stay compatible; they do not expose a separate Workspace product lifecycle.
 
@@ -477,7 +483,7 @@ Array of retained workspace wire records representing directory ownership within
 
 ### Workspace label catalog
 
-**Path:** `$PASEO_HOME/projects/workspace-labels.json`
+**Path:** `$PSESS_HOME/projects/workspace-labels.json`
 
 The catalog is shared by every workspace on one host. A definition contains a display name and one
 of the ten identity colour names in the shared wire contract; trimmed, collapsed, case-insensitive name identity is
@@ -507,7 +513,7 @@ than treating it as valid.
 
 ## 6. Push Token Store
 
-**Path:** `$PASEO_HOME/push-tokens.json`
+**Path:** `$PSESS_HOME/push-tokens.json`
 
 ```json
 {
@@ -521,13 +527,13 @@ Expo push subscription leases. A live client heartbeat renews its token's `expir
 
 ## 7. Daemon meta files
 
-These small files are persisted under `$PASEO_HOME` for native daemon identity and runtime coordination.
+These small files are persisted under `$PSESS_HOME` for native daemon identity and runtime coordination.
 
 | Path                  | Format                                                         | Notes                                                                             |
 | --------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$PASEO_HOME` daemon ID. Overridable via `PASEO_SERVER_ID` env.        |
+| `server-id`           | Plain text, e.g. `srv_<base64url>`                             | Stable per-`$PSESS_HOME` daemon ID. Overridable via `PSESS_SERVER_ID` env.        |
 | `daemon-keypair.json` | `{ v: 2, publicKeyB64, secretKeyB64 }` (libsodium box keypair) | E2EE relay identity. Written with mode `0600`. Regenerated if file is unreadable. |
-| `paseo.pid`           | JSON `{ pid, startedAt, ... }`                                 | PID lock; prevents two daemons sharing one `$PASEO_HOME`.                         |
+| `psess.pid`           | JSON `{ pid, startedAt, ... }`                                 | PID lock; prevents two daemons sharing one `$PSESS_HOME`.                         |
 | `local-credential`    | 32 random bytes encoded as base64url text                      | Rotated before each listen and deleted on shutdown; mode `0600`.                  |
 | `daemon.log`          | Native daemon log output                                       | Default location; selected-home logging configuration applies.                    |
 
@@ -535,9 +541,9 @@ These small files are persisted under `$PASEO_HOME` for native daemon identity a
 
 ## Client-side stores
 
-The native client keeps its state in the platform application-support directory, independently of the daemon's `$PASEO_HOME`. The Rust client uses the same directory and files as the Flutter client it replaces, so existing installs keep their hosts, preferences and layout. `packages/gui-core/src/storage` owns this boundary; `paseo-gui-platform` resolves the directory, and `PASEO_GUI_STATE_DIR` replaces it for development runs (`cargo xtask dev app` sets it to `.dev/gui-state`).
+The native client stores hosts, preferences, layout and drafts separately from the daemon. On desktop, the first launch copies these from the previous application-support directory to `sh.psess.sessions.desktop` under the Linux or macOS application-support root, or `%APPDATA%\PSESS\PSESS Sessions` on Windows. The installer and component store remain bound to their installation, not the copied user data. On mobile the OS keeps the application's sandbox and only the `paseo-native` subtree moves to `psess-native`. An explicit `PSESS_GUI_STATE_DIR` uses only that profile, not the installed one. Set `PSESS_HOME` too if an isolated client should discover a local daemon.
 
-Under `paseo-native/`:
+Under `psess-native/`:
 
 - `state.json` contains versioned preferences, saved hosts, route suppression and layout. Unknown keys are retained. A corrupt file or a newer unsupported version is never overwritten.
 - `state.lock` serializes updates. Writes merge changes three-way against the latest file so another window's or process's unrelated preference and host edits are not lost.

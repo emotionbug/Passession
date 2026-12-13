@@ -10,7 +10,7 @@
 
 ```rust
 use anyhow::Result;
-use paseo_client::DaemonClient;
+use psess_client::DaemonClient;
 use serde_json::json;
 
 async fn discover(client: &DaemonClient, cwd: &str) -> Result<()> {
@@ -36,7 +36,7 @@ async fn discover(client: &DaemonClient, cwd: &str) -> Result<()> {
 
 ```rust
 use anyhow::{Context, Result};
-use paseo_protocol::providers::{CompactProviderSnapshot, expand_provider_snapshot};
+use psess_protocol::providers::{CompactProviderSnapshot, expand_provider_snapshot};
 use serde_json::Value;
 
 fn entries(payload: &Value) -> Result<Vec<Value>> {
@@ -48,7 +48,7 @@ fn entries(payload: &Value) -> Result<Vec<Value>> {
 }
 ```
 
-若发送 `ifNoneMatch` 并收到 `notModified`，应保留匹配的缓存快照，不要替换为空条目。缓存键应包含 daemon、目录和快照 hash；仅含 hash 的通知不是完整目录。静态 `paseo_protocol::providers::definitions()` 是元数据，不会探测已安装或已认证的 Provider。
+若发送 `ifNoneMatch` 并收到 `notModified`，应保留匹配的缓存快照，不要替换为空条目。缓存键应包含 daemon、目录和快照 hash；仅含 hash 的通知不是完整目录。静态 `psess_protocol::providers::definitions()` 是元数据，不会探测已安装或已认证的 Provider。
 
 ## 发现模式、思考级别和功能
 

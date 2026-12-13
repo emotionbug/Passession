@@ -32,30 +32,6 @@ fn humanize(name: &str) -> String {
         None => sentence,
     }
 }
-fn leaf(name: &str) -> Option<String> {
-    let name = name.trim().to_lowercase();
-    if name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .rfind(|s| !s.is_empty())
-        == Some("speak")
-    {
-        return None;
-    }
-    if name.contains("__") {
-        let segments: Vec<&str> = name.split("__").filter(|s| !s.is_empty()).collect();
-        if segments.len() >= 3
-            && segments[0] == "mcp"
-            && (segments[1] == "paseo" || segments[1].starts_with("paseo_"))
-        {
-            return Some(segments[2..].join("__"));
-        }
-    } else if let Some((namespace, leaf)) = name.split_once('.')
-        && (namespace == "paseo" || namespace.starts_with("paseo_"))
-    {
-        return Some(leaf.into());
-    }
-    None
-}
 pub(super) fn external_tool_name(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
@@ -118,7 +94,7 @@ fn context(value: Option<&Value>) -> String {
         _ => String::new(),
     }
 }
-fn paseo_display(name: &str, input: &Value, target: Option<&Value>) -> (String, String) {
+fn psess_display(name: &str, input: &Value, target: Option<&Value>) -> (String, String) {
     let (label, keys): (&str, &[&str]) = match name {
         "create_agent" => ("Create agent", &["title", "initialPrompt"]),
         "send_agent_prompt" => ("Send message", &["prompt"]),
@@ -220,8 +196,8 @@ pub fn tool_display(item: &Value) -> Value {
     let detail = &item["detail"];
     let (display_name, summary) = if item["agentMessage"].is_object() {
         agent_message_display(&item["agentMessage"])
-    } else if let Some(leaf) = leaf(name) {
-        paseo_display(
+    } else if let Some(leaf) = psess_protocol::helpers::psess_tool_leaf_name(name) {
+        psess_display(
             &leaf,
             if detail["type"] == "unknown" {
                 &detail["input"]
@@ -316,7 +292,9 @@ mod tests {
             "command":"printf hello\nprintf world",
         });
         for (name, title) in [
-            ("mcp__paseo__list_remote_models", "List remote models"),
+            ("mcp__psess__list_remote_models", "List remote models"),
+            ("psess.run_remote_command", "Run remote command"),
+            ("mcp__paseo_old__list_remote_models", "List remote models"),
             ("paseo.run_remote_command", "Run remote command"),
         ] {
             let item = json!({"name":name,"detail":{"type":"unknown","input":input}});
@@ -326,7 +304,7 @@ mod tests {
             );
         }
         let missing_server = json!({
-            "name":"paseo.run_remote_command",
+            "name":"psess.run_remote_command",
             "detail":{"type":"unknown","input":{"command":input["command"]}},
         });
         assert_eq!(
@@ -345,7 +323,7 @@ mod tests {
             ("kill_terminal", "Kill terminal", Some("term_1")),
         ] {
             let mut item = json!({
-                "name":format!("mcp__paseo__{name}"),
+                "name":format!("mcp__psess__{name}"),
                 "detail":{"type":"unknown","input":{
                     "name":"local shell","terminalId":"term_1","keys":"C-c",
                 }},

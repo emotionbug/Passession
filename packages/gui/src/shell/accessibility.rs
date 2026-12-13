@@ -2,7 +2,7 @@ use makepad_widgets::*;
 
 use crate::common::{accessibility, i18n::with_translation, paint::HitMap};
 
-use super::{PaseoShell, chrome, overlays, ui::HitScope};
+use super::{PsessShell, chrome, overlays, ui::HitScope};
 
 pub(super) fn scroll_actions(offset: f64, max: f64) -> AccessibilityActions {
     let mut actions = AccessibilityActions::NONE;
@@ -42,7 +42,7 @@ pub(super) fn hit(hits: &HitMap<String>, scope: HitScope, id: u64) -> Option<Str
     hits.rect_of(item).map(|_| item.clone())
 }
 
-pub(super) fn publish(shell: &PaseoShell, cx: &mut Cx2d, window: Rect) {
+pub(super) fn publish(shell: &PsessShell, cx: &mut Cx2d, window: Rect) {
     let base = cx.get_current_draw_list_id();
     if !cx.accessibility_enabled() {
         return;

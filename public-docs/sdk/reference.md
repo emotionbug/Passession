@@ -2,19 +2,19 @@
 
 [中文](reference.zh-CN.md) · [Dependency and Tokio setup](quickstart.md)
 
-The Rust public roots are `paseo_client`, `paseo_protocol`, and `paseo_highlight`. See [client source](../../packages/client/src/lib.rs), [operation mappings](../../packages/client/src/operations.rs), and [subscription types](../../packages/client/src/subscriptions.rs). JSON operation arguments and response payloads are `serde_json::Value`, preserving provider/plugin extension fields. There are no implicit agent/workspace facade objects.
+The Rust public roots are `psess_client`, `psess_protocol`, and `psess_highlight`. See [client source](../../packages/client/src/lib.rs), [operation mappings](../../packages/client/src/operations.rs), and [subscription types](../../packages/client/src/subscriptions.rs). JSON operation arguments and response payloads are `serde_json::Value`, preserving provider/plugin extension fields. There are no implicit agent/workspace facade objects.
 
 ## Connection and authentication
 
 ```rust
 use anyhow::Result;
-use paseo_client::{ConnectOptions, DaemonClient, DaemonTarget};
+use psess_client::{ConnectOptions, DaemonClient, DaemonTarget};
 use tokio_util::sync::CancellationToken;
 
 async fn connect_remote() -> Result<DaemonClient> {
-    let host = std::env::var("PASEO_HOST")?;
+    let host = std::env::var("PSESS_HOST")?;
     let mut options = ConnectOptions::new(DaemonTarget::Endpoint { host });
-    options.password = std::env::var("PASEO_PASSWORD").ok();
+    options.password = std::env::var("PSESS_PASSWORD").ok();
     DaemonClient::connect(options, CancellationToken::new()).await
 }
 ```
@@ -31,9 +31,9 @@ async fn connect_remote() -> Result<DaemonClient> {
 | Relay | Daemon-generated `relay://` URL or pairing URL carrying `#connect=` / `#offer=` |
 | Registered host | `hst_…` or `srv_…`, resolved through the local managing daemon |
 
-Use daemon-generated pairing material unchanged; do not invent a public key. Relay URLs carry the daemon key pin. For encrypted direct connections set `ConnectOptions.server_public_key`. `minimum_security: paseo_client::crypto::SecurityMode::Protected` requires protected encrypted records; it does not enable TLS or replace a key pin/password. `wss` authenticates the TLS endpoint. Never send a daemon password over untrusted plaintext `ws`.
+Use daemon-generated pairing material unchanged; do not invent a public key. Relay URLs carry the daemon key pin. For encrypted direct connections set `ConnectOptions.server_public_key`. `minimum_security: psess_client::crypto::SecurityMode::Protected` requires protected encrypted records; it does not enable TLS or replace a key pin/password. `wss` authenticates the TLS endpoint. Never send a daemon password over untrusted plaintext `ws`.
 
-`ConnectOptions::new(target)` defaults to a 15-second connection timeout, `client_type: "cli"`, and `SecurityMode::Legacy`. Optional `password` overrides URL authentication; otherwise `PASEO_PASSWORD` can supply it. `local_credential` is an explicit local credential. Automatic local credentials are used only for the exact endpoint published by the selected local daemon, never arbitrary remote targets. `home` chooses identity/discovery storage for an explicit endpoint; `client_id` overrides the normally persisted SDK identity. Keep passwords, credential files, pairing URLs and keys out of logs.
+`ConnectOptions::new(target)` defaults to a 15-second connection timeout, `client_type: "cli"`, and `SecurityMode::Legacy`. Optional `password` overrides URL authentication; otherwise `PSESS_PASSWORD` can supply it. `local_credential` is an explicit local credential. Automatic local credentials are used only for the exact endpoint published by the selected local daemon, never arbitrary remote targets. `home` chooses identity/discovery storage for an explicit endpoint; `client_id` overrides the normally persisted SDK identity. Keep passwords, credential files, pairing URLs and keys out of logs.
 
 SSH uses the local `ssh` executable, noninteractive batch authentication and `-W` forwarding to remote loopback. Configure keys/agent and trusted host keys beforehand. It does not start a remote daemon. The `password` option is daemon authentication, not an SSH login password. SSH configuration and host verification remain the SSH client's responsibility.
 
@@ -70,7 +70,7 @@ SSH uses the local `ssh` executable, noninteractive batch authentication and `-W
 | Explicit scripts | `list_workspace_scripts`, `start_workspace_script_with_status`, `stop_workspace_script` |
 | Internal labels | `list_workspace_labels`, `set_workspace_label`, `update_workspace_label`, `delete_workspace_label` |
 
-Workspace-named SDK operations and wire types remain for compatibility; they are not public MCP workspace tools or product navigation. Script methods use the session's retained `workspaceId`. `fetch_workspace_setup_status` and `run_workspace_setup` remain SDK mappings, not an automatic setup lifecycle. Paseo does not create/delete Git worktrees or automatically archive an owner when its last session finishes.
+Workspace-named SDK operations and wire types remain for compatibility; they are not public MCP workspace tools or product navigation. Script methods use the session's retained `workspaceId`. `fetch_workspace_setup_status` and `run_workspace_setup` remain SDK mappings, not an automatic setup lifecycle. PSESS does not create/delete Git worktrees or automatically archive an owner when its last session finishes.
 
 Use [Agents](agents.md), [Sessions and directories](workspaces.md), and the [complete request schema](../../packages/protocol/schema/session-inbound.json) for argument shapes. `CursorPages::{agents,workspaces,history}` and fallible `CursorPages::timeline` provide `next(&client, options).await -> Result<Option<Value>>`; repeated cursors are errors. They do not collect all pages unless you do so.
 
@@ -82,7 +82,7 @@ Owned observations require `Arc<DaemonClient>`: `observe_agents`, `observe_works
 
 ## Terminals and files
 
-`create_terminal`, `list_terminals`, `rename_terminal`, `capture_terminal`, `kill_terminal` manage daemon PTYs. Include the session's internal `workspaceId` and actual `cwd` for unambiguous ownership. `observe_terminal(id, restore, options)` returns `TerminalStream`; `recv` yields `TerminalEvent::{Frame,Exit}`, `input` sends bytes, and `resize` takes `paseo_protocol::binary_frames::TerminalResize`. Release `stream.subscription` explicitly. The native client's **Terminal** tabs use these same daemon terminals.
+`create_terminal`, `list_terminals`, `rename_terminal`, `capture_terminal`, `kill_terminal` manage daemon PTYs. Include the session's internal `workspaceId` and actual `cwd` for unambiguous ownership. `observe_terminal(id, restore, options)` returns `TerminalStream`; `recv` yields `TerminalEvent::{Frame,Exit}`, `input` sends bytes, and `resize` takes `psess_protocol::binary_frames::TerminalResize`. Release `stream.subscription` explicitly. The native client's **Terminal** tabs use these same daemon terminals.
 
 `read_file(cwd, path, max_bytes, options)` returns `DownloadedFile { metadata, bytes }` with a byte ceiling. A custom download reader calls `file_transfer_frames(request_id)` before sending its `file_explorer_request`: it receives every file frame of that request in order, while `subscribe_binary` drops frames for a reader that falls behind. `upload_file(file_name, mime, modified_at, bytes, options)` uses bounded binary frames. `list_directory`, `write_file`, `create_file_entry`, `rename_file_entry`, `duplicate_file_entry`, `delete_file_entry` expose file operations; check their exact schema before destructive calls. Upload cancellation does not promise rollback or automatic retry.
 
@@ -92,7 +92,7 @@ Provider methods: `list_available_providers`, `get_providers_snapshot`, `refresh
 
 Configuration methods are `get_daemon_config`, `patch_daemon_config`, `read_project_config`, `write_project_config`; `get_daemon_status` and feature-gated `daemon_status(timeout)` read daemon status. Do not expose secrets in diagnostic output. Management methods such as `restart`, `shutdown`, `update_daemon` and `reload_daemon_config` affect the selected running daemon and require explicit operator intent. When `features.durableDaemonUpdates` is true, `submit_daemon_update` (`operationId` UUID chosen by the caller, official release only) returns the durably admitted `operation`, and `get_daemon_update_status` reads it by `operationId`. Resubmitting the same `operationId` after a lost acknowledgement returns the same operation; disconnecting never cancels it. `phase` `committed`, `rolled_back` or `failed` is the update result, and `continuation.state` reports a requested session resume separately. Legacy `update_daemon` uses the same engine and reports `success: true` only for a committed operation. Such daemons also accept the `daemon.update.maintenance` event in `session.events.set_subscription` (older daemons reject unknown event names, so subscribe only when the feature is advertised). Its payload `{operationId, active}` reports when an update pauses new messages and agent creation; `server_info.daemonUpdate` (`{operationId, active: true}`) carries the current pause on every connection and is absent otherwise. Apply `active: false` only when it names the operation you are showing.
 
-Connected hosts use `list_hosts`, `add_host`, `update_host`, `remove_host`, `open_host_route`, `open_host_link`. Select a registered ID as `DaemonTarget::Endpoint` to use its managed route. Both managing and destination daemons must support the requested host capabilities. Routing is not implicit permission to manage an unrelated daemon. Low-level route metadata/frame codecs are in `paseo_protocol::{routing,binary_frames}`.
+Connected hosts use `list_hosts`, `add_host`, `update_host`, `remove_host`, `open_host_route`, `open_host_link`. Select a registered ID as `DaemonTarget::Endpoint` to use its managed route. Both managing and destination daemons must support the requested host capabilities. Routing is not implicit permission to manage an unrelated daemon. Low-level route metadata/frame codecs are in `psess_protocol::{routing,binary_frames}`.
 
 The operations module also exposes checkout/forge, schedules, plugins, usage and browser-host registration RPCs. These preserve the wire contract; they are not separate local runtime implementations. `rpc` supports an explicit request/response pair when a named convenience method is unnecessary.
 
@@ -101,7 +101,7 @@ The operations module also exposes checkout/forge, schedules, plugins, usage and
 
 ```rust
 use anyhow::Result;
-use paseo_client::{ClientError, DaemonClient};
+use psess_client::{ClientError, DaemonClient};
 use serde_json::json;
 
 async fn inspect_errors(client: &DaemonClient, id: &str) -> Result<()> {
@@ -125,14 +125,14 @@ RPC payloads with a string `error`, `accepted: false`, or `success: false` are g
 
 ## Protocol APIs
 
-`paseo_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` validates native JSON schemas. `Inbound` means **to the daemon**, `Outbound` means **from the daemon**. `SessionMessage::parse` validates without stripping unknown extension fields; `new` and ordinary deserialization are not full schema validation. Protocol crypto handles transport encryption, not application password authorization. See [protocol validation](../../docs/protocol-validation.md) for authoritative schema ownership and examples.
+`psess_protocol::wire::{Direction,SessionMessage,Envelope,parse_envelope,encode_envelope,validate_session}` validates native JSON schemas. `Inbound` means **to the daemon**, `Outbound` means **from the daemon**. `SessionMessage::parse` validates without stripping unknown extension fields; `new` and ordinary deserialization are not full schema validation. Protocol crypto handles transport encryption, not application password authorization. See [protocol validation](../../docs/protocol-validation.md) for authoritative schema ownership and examples.
 
 ## Syntax highlighting
 
-Add `paseo-highlight = { path = "../paseo/packages/highlight" }` to the quickstart application's dependencies. Native grammars require a platform C compiler in addition to Rust/Cargo. A standalone synchronous example:
+Add `psess-highlight = { path = "../psess/packages/highlight" }` to the quickstart application's dependencies. Native grammars require a platform C compiler in addition to Rust/Cargo. A standalone synchronous example:
 
 ```rust
-use paseo_highlight::{ColorScheme, SyntaxThemeId, highlight_code, resolve_syntax_colors};
+use psess_highlight::{ColorScheme, SyntaxThemeId, highlight_code, resolve_syntax_colors};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = "fn main() { println!(\"hello\"); }";

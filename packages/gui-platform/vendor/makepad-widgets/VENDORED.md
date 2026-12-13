@@ -49,7 +49,7 @@ it finishes. A non-overflowing bar cancels both the timeout and fade.
 Its index-based scroll position can stay unchanged during such a scroll, so
 position updates alone cannot reveal the thumb.
 
-Paseo's runtime theme calls `set_desktop_scroll_bar_color` with its foreground
+PSESS's runtime theme calls `set_desktop_scroll_bar_color` with its foreground
 color on palette updates. Each scrollbar applies it on draw only when changed,
 using 54% alpha normally, 72% on hover and 90% while dragging. Without this
 bridge, the stock dark-theme translucent white thumb disappears on light
@@ -174,7 +174,7 @@ composition at the caret at the text's size.
 
 `src/text_selection_handles.rs` paints insertion/range handles and delegates
 gesture ownership to the platform registry. `TextInput` uses the same helper as
-Paseo's manual source, Markdown, chat and log owners. It preserves endpoint
+PSESS's manual source, Markdown, chat and log owners. It preserves endpoint
 identity through crossing, publishes IME selection through existing edit history,
 and suppresses native actions during a handle drag. The Live shader requires an
 explicit reachable import and `new_local`, not bare Rust-field initialization.
@@ -197,7 +197,7 @@ and exponential inertia, bounds and animation scheduling. Its first animation
 frame establishes the render-clock epoch independently of Android touch uptime.
 New touches, wheel input, long presses, pause and focus loss cancel motion.
 
-`FlingSpec` supplies decay and stop speed at controller construction. Paseo
+`FlingSpec` supplies decay and stop speed at controller construction. PSESS
 sets the per-OS spec and shared frame-request callback before constructing
 widgets; Makepad's internal scroll controllers pick these up through
 `TouchScroll::default()`. The standalone vendor defaults preserve its previous
@@ -280,7 +280,7 @@ the app's pagination latch is evaluated after layout.
 `src/portal_list.rs` adds `end_overflow` and `PortalListRef::end_overflow()`:
 how far the range's last row extends below the viewport at its final position,
 `None` while that row is not laid out. `is_at_end()` is exact, so one pixel
-short of the end read as "not at the end"; Paseo's jump-to-latest button hides
+short of the end read as "not at the end"; PSESS's jump-to-latest button hides
 within the original app's 32px of the newest edge instead. One
 `scroll_anchor_tests` case covers the distance, end padding and the unknown case.
 

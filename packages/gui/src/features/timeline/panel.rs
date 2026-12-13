@@ -79,7 +79,7 @@ live_design! {
         modal_kit: <ChatKit> {}
         track_composite: <DrawLayerTexture> {}
         track_scrim: <DrawLayerScrim> {}
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         provider_icon: {
             fn get_color(self) -> vec4 {
                 return self.color;
@@ -117,7 +117,7 @@ struct MenuFacts {
     expanded_tools: bool,
     archived: bool,
     outline_enabled: bool,
-    /// Only a Paseo child agent has a parent to detach from.
+    /// Only a PSESS child agent has a parent to detach from.
     detachable: bool,
 }
 
@@ -442,7 +442,7 @@ struct HostFacts {
     agents: Vec<(String, Arc<Value>)>,
     /// This conversation's own directory row.
     agent_row: Option<Arc<Value>>,
-    /// Titles of this host's agents by id (Paseo tool targets).
+    /// Titles of this host's agents by id (PSESS tool targets).
     agent_titles: Rc<HashMap<String, String>>,
     preferences: Value,
     server_info: Value,
@@ -1027,7 +1027,7 @@ pub struct ChatPanel {
     input_parent: Option<u64>,
     /// The core handle retained when the view attaches (draws without a UiContext).
     #[rust]
-    core: Option<paseo_gui_core::CoreHandle>,
+    core: Option<psess_gui_core::CoreHandle>,
     #[rust]
     window_modal: Option<WindowModal>,
     #[rust]
@@ -1614,8 +1614,8 @@ impl ChatPanel {
             compact: crate::common::is_compact_width(width),
             mobile: MOBILE,
             list_inset: if width < 720.0 { 12.0 } else { 16.0 },
-            syntax: paseo_highlight::SyntaxThemeId::from_name(syntax)
-                .unwrap_or(paseo_highlight::SyntaxThemeId::One),
+            syntax: psess_highlight::SyntaxThemeId::from_name(syntax)
+                .unwrap_or(psess_highlight::SyntaxThemeId::One),
         }
     }
 
@@ -1646,7 +1646,7 @@ impl ChatPanel {
                     continue;
                 }
                 rows.push(SubagentRow {
-                    paseo: true,
+                    psess: true,
                     id,
                     server_id: server_id.clone(),
                     provider: str_of(get(child, "provider")).to_owned(),
@@ -1682,7 +1682,7 @@ impl ChatPanel {
             }
             let id = id.to_owned();
             rows.push(SubagentRow {
-                paseo: false,
+                psess: false,
                 id,
                 server_id: target.host_id.clone(),
                 provider: str_or(get(child, "provider"), str_of(get(&snap.agent, "provider")))
@@ -2146,7 +2146,7 @@ impl ChatPanel {
             && !self.footer_at_end
     }
 
-    fn row_context(&mut self, look: Look, core: &paseo_gui_core::CoreHandle) -> Rc<RowContext> {
+    fn row_context(&mut self, look: Look, core: &psess_gui_core::CoreHandle) -> Rc<RowContext> {
         let target = self.target.clone().unwrap_or_default();
         let snap = self.snap.clone();
         let agent = snap.as_ref().map(|s| s.agent.clone()).unwrap_or_default();
@@ -2990,7 +2990,7 @@ impl ChatPanel {
         let title = row
             .label()
             .unwrap_or_else(|| t("agentPanel.conversation.subagent"));
-        if row.paseo {
+        if row.psess {
             PanelTarget::new(
                 "agent",
                 &row.server_id,
@@ -3014,7 +3014,7 @@ impl ChatPanel {
 
     fn cross_workspace(&self, row: &SubagentRow) -> bool {
         let chat = self.target.clone().unwrap_or_default();
-        row.paseo
+        row.psess
             && (row.server_id != chat.host_id
                 || row
                     .workspace_id
@@ -3188,11 +3188,11 @@ impl ChatPanel {
             return;
         }
         let total = eligible.len();
-        let (provider, paseo): (Vec<SubagentRow>, Vec<SubagentRow>) =
-            eligible.into_iter().partition(|row| !row.paseo);
+        let (provider, psess): (Vec<SubagentRow>, Vec<SubagentRow>) =
+            eligible.into_iter().partition(|row| !row.psess);
         let mut run = DeleteRun {
             total,
-            queue: paseo.into_iter().rev().collect(),
+            queue: psess.into_iter().rev().collect(),
             ..DeleteRun::default()
         };
         if !provider.is_empty() {
@@ -6146,13 +6146,13 @@ impl ChatPanel {
         let mut reload_providers = false;
         for core_event in ui.events.iter() {
             match core_event {
-                paseo_gui_core::CoreEvent::Response {
+                psess_gui_core::CoreEvent::Response {
                     request_id, result, ..
                 } if self.providers_request.as_ref() == Some(request_id) => {
                     self.providers_request = None;
                     match result {
                         Ok(body) => {
-                            if let Some(error) = paseo_gui_core::response_error(
+                            if let Some(error) = psess_gui_core::response_error(
                                 body,
                                 "get_providers_snapshot_request",
                             ) {
@@ -6168,8 +6168,8 @@ impl ChatPanel {
                         self.redraw_modal(cx);
                     }
                 }
-                paseo_gui_core::CoreEvent::Connected { host_id, .. }
-                | paseo_gui_core::CoreEvent::Disconnected { host_id, .. }
+                psess_gui_core::CoreEvent::Connected { host_id, .. }
+                | psess_gui_core::CoreEvent::Disconnected { host_id, .. }
                     if host_id == &target.host_id =>
                 {
                     self.providers_request = None;
@@ -6314,7 +6314,7 @@ impl ChatPanel {
         if self.modal.is_none()
             && !self.track_anchors[TrackPanel::Subagents as usize].is_empty()
             && !self.providers_requested
-            && self.subagent_rows().iter().any(|r| r.paseo)
+            && self.subagent_rows().iter().any(|r| r.psess)
         {
             self.ensure_providers(cx, ui);
         }
@@ -7646,9 +7646,9 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     fn with_native_panel(run: impl FnOnce(Cx, ChatPanel, UiContext)) {
-        use paseo_gui_core::{CoreConfig, GuiCore};
+        use psess_gui_core::{CoreConfig, GuiCore};
 
-        let dir = std::env::temp_dir().join(format!("paseo-chat-handoff-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-chat-handoff-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.join("state"),
@@ -7706,7 +7706,7 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     fn check_handoff(mut cx: Cx, mut panel: ChatPanel, mut ui: UiContext) {
-        use paseo_gui_core::{CoreEvent, CoreState};
+        use psess_gui_core::{CoreEvent, CoreState};
 
         let host_state = |status| {
             Arc::new(CoreState::new(

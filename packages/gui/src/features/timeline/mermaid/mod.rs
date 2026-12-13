@@ -10,7 +10,7 @@ use super::markdown::view::MdOpts;
 use super::paint::{Draw, RowState};
 use super::scrollbar;
 use makepad_widgets::*;
-use paseo_gui_platform::{PlatformAction, PlatformValue};
+use psess_gui_platform::{PlatformAction, PlatformValue};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
@@ -307,7 +307,7 @@ impl Worker {
             let done = receiver.sender();
             let (sender, jobs) = sync_channel::<Work>(1);
             let spawned = std::thread::Builder::new()
-                .name("paseo-mermaid".into())
+                .name("psess-mermaid".into())
                 .spawn(move || {
                     let session = uuid::Uuid::new_v4().simple().to_string();
                     while let Ok(job) = jobs.recv() {
@@ -343,7 +343,7 @@ impl Worker {
         #[cfg(target_arch = "wasm32")]
         {
             let done = self.receiver.sender();
-            crate::common::background::spawn("paseo-mermaid", move || {
+            crate::common::background::spawn("psess-mermaid", move || {
                 let _ = done.send(run_work(work));
             })
             .is_ok()
@@ -516,7 +516,7 @@ impl Worker {
                         #[cfg(not(target_arch = "wasm32"))]
                         Ok(Some(path)) => {
                             if export_is_current(&owner, revision) {
-                                if let Some(platform) = paseo_gui_platform::platform() {
+                                if let Some(platform) = psess_gui_platform::platform() {
                                     // A PNG goes to the photo library on phones; SVG is a
                                     // document and keeps the document save.
                                     let request = if format == ExportFormat::Png
@@ -559,7 +559,7 @@ impl Worker {
                                     revision,
                                     ExportStatus::Cancelled,
                                 ));
-                            } else if let Some(platform) = paseo_gui_platform::platform() {
+                            } else if let Some(platform) = psess_gui_platform::platform() {
                                 let request = platform.download_file(
                                     format.name(),
                                     format.mime(),
@@ -606,7 +606,7 @@ impl Worker {
     fn platform_result(
         &mut self,
         request: u64,
-        result: &Result<PlatformValue, paseo_gui_platform::PlatformError>,
+        result: &Result<PlatformValue, psess_gui_platform::PlatformError>,
     ) {
         let Some(pending) = self.platform.remove(&request) else {
             return;
@@ -657,7 +657,7 @@ impl Worker {
 }
 
 /// Cancellation is not an export error.
-fn platform_status(error: &paseo_gui_platform::PlatformError) -> ExportStatus {
+fn platform_status(error: &psess_gui_platform::PlatformError) -> ExportStatus {
     if error.code == "cancelled" {
         ExportStatus::Cancelled
     } else {
@@ -861,7 +861,7 @@ pub fn tap(state: &mut RowState, target: &HitTarget) -> bool {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let Some(platform) = paseo_gui_platform::platform() else {
+        let Some(platform) = psess_gui_platform::platform() else {
             slot.export_status = Some(ExportStatus::Failed(Failure::new(
                 FailureKind::Platform,
                 "Platform services are unavailable.",
@@ -935,7 +935,7 @@ pub fn draw(
     let p = d.look.palette;
     let width = w.max(1.0);
     let font_size = d.look.ui(12.0);
-    // PaseoButton secondary/sm; phones get 44px touch rows.
+    // PsessButton secondary/sm; phones get 44px touch rows.
     let button_h = if d.look.compact { 44.0 } else { 32.0 };
     let mut bx = x;
     let mut by = y;
@@ -1204,9 +1204,9 @@ fn export_file(job: &ExportWork, session: &str) -> Result<Option<PathBuf>, Failu
         save_atomic(destination, bytes).map_err(write_failed)?;
         return Ok(Some(destination.clone()));
     }
-    let root = paseo_gui_platform::paths::app_paths()
+    let root = psess_gui_platform::paths::app_paths()
         .temp_dir
-        .join("paseo-mermaid");
+        .join("psess-mermaid");
     std::fs::create_dir_all(&root).map_err(write_failed)?;
     let (count, size) = retained_exports(&root, session).map_err(write_failed)?;
     if count >= MAX_EXPORT_FILES || size.saturating_add(bytes.len() as u64) > MAX_EXPORT_BYTES {
@@ -1233,7 +1233,7 @@ fn save_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("No destination directory"))?;
     let staging = parent.join(format!(
-        ".paseo-diagram-{}.tmp",
+        ".psess-diagram-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
     let result = (|| {

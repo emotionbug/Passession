@@ -5,12 +5,17 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// The SharedPreferences draft payload as the core publishes it (`state.prefs[key]`,
-/// a JSON string in the Flutter convention). Null until the core state is initialized.
-pub fn drafts_payload(state: &paseo_gui_core::CoreState) -> Option<&Value> {
-    if state.get("initialized") == Some(&Value::Bool(false)) {
+/// a JSON string in the Flutter convention). Loading an empty payload authorizes
+/// collection of unreferenced image blobs, so wait for an actual preferences load.
+pub fn drafts_payload(state: &psess_gui_core::CoreState) -> Option<&Value> {
+    if state.get("initialized") != Some(&Value::Bool(true)) {
         return None;
     }
-    Some(state.prefs.get(DRAFTS_STORAGE_KEY).unwrap_or(&Value::Null))
+    match state.prefs.get(DRAFTS_STORAGE_KEY) {
+        Some(payload) => Some(payload),
+        None if !state["storage"]["error"].is_null() => None,
+        None => Some(&Value::Null),
+    }
 }
 
 /// `save_state` key that writes the draft payload.
@@ -35,9 +40,9 @@ pub fn storage_error(state: &Value) -> Option<String> {
 /// support directory (never the daemon home).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blob_dir() -> PathBuf {
-    paseo_gui_platform::paths::app_paths()
+    psess_gui_platform::paths::app_paths()
         .support_dir
-        .join("paseo-native")
+        .join(psess_client::migration::NATIVE_DIR)
         .join("composer-blobs")
 }
 
@@ -46,4 +51,22 @@ pub fn blob_dir() -> PathBuf {
 #[cfg(target_arch = "wasm32")]
 pub fn blob_dir() -> PathBuf {
     PathBuf::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use psess_gui_core::CoreState;
+    use serde_json::json;
+
+    #[test]
+    fn no_empty_draft_collection_before_preferences_load() {
+        assert_eq!(drafts_payload(&CoreState::default()), None);
+        let mut state = CoreState::new(json!({"initialized": false}));
+        assert_eq!(drafts_payload(&state), None);
+        *state.value_mut() = json!({"initialized":true,"storage":{"error":"unreadable"}});
+        assert_eq!(drafts_payload(&state), None);
+        *state.value_mut() = json!({"initialized":true,"storage":{"error":null}});
+        assert_eq!(drafts_payload(&state), Some(&Value::Null));
+    }
 }

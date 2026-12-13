@@ -63,7 +63,7 @@ pub(crate) fn new_layer() -> RcObjcId {
 }
 
 static ORACLE: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("PASEO_DAMAGE_ORACLE").is_some_and(|value| value == "1")
+    std::env::var_os("PSESS_DAMAGE_ORACLE").is_some_and(|value| value == "1")
 });
 
 struct Surface {
@@ -218,7 +218,7 @@ impl SurfacePresenter {
 
     pub(crate) fn retry_frame(&mut self, key: SurfaceKey, reason: &'static str) {
         if self.retry.is_none() {
-            eprintln!("paseo_metal_surface retry: {reason}");
+            eprintln!("psess_metal_surface retry: {reason}");
         }
         self.retry = Some((key, Instant::now() + Duration::from_millis(16)));
         if let Some(ring) = &mut self.ring {
@@ -235,7 +235,7 @@ impl SurfacePresenter {
 
     fn disable_partial(&mut self, reason: &'static str) {
         if !std::mem::replace(&mut self.partial_failure, true) {
-            eprintln!("paseo_metal_surface full repair: {reason}");
+            eprintln!("psess_metal_surface full repair: {reason}");
         }
     }
 
@@ -392,7 +392,7 @@ impl SurfacePresenter {
                 return Err(reason);
             }
         } else if *ORACLE {
-            eprintln!("paseo_metal_damage frame={} result=full age={} size={:?}", ring.presented + 1, frame.age, ring.key.size);
+            eprintln!("psess_metal_damage frame={} result=full age={} size={:?}", ring.presented + 1, frame.age, ring.key.size);
         }
         let surface = ring.surfaces[frame.slot].as_mut().unwrap();
         transaction(|| unsafe {
@@ -650,7 +650,7 @@ impl Oracle {
             }
         }
         let result = if mismatches == 0 { "equal" } else { "mismatch" };
-        eprintln!("paseo_metal_damage frame={frame} result={result} age={} size={size:?} logical={:?} repair={:?} mismatched_pixels={mismatches} first_top_left={first:?}",
+        eprintln!("psess_metal_damage frame={frame} result={result} age={} size={size:?} logical={:?} repair={:?} mismatched_pixels={mismatches} first_top_left={first:?}",
             pending.age, pending.logical.egl(), pending.repair.egl());
         if mismatches == 0 { Ok(()) } else { Err("Metal damage oracle mismatch") }
     }

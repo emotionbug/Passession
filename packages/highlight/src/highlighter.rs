@@ -110,7 +110,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             &format!(
                 "{}\n{}",
                 *arborium::lang_vue::HIGHLIGHTS_QUERY,
-                "\"{{\" @paseo.interpolation",
+                "\"{{\" @psess.interpolation",
             ),
             arborium::lang_vue::INJECTIONS_QUERY,
             arborium::lang_vue::LOCALS_QUERY,
@@ -141,7 +141,7 @@ fn store() -> Result<Arc<arborium::GrammarStore>, Error> {
             tree_sitter_md::INJECTION_QUERY_INLINE,
             "",
         )?;
-        // Keep CSS selectors distinct from property declarations, as in Paseo.
+        // Keep CSS selectors distinct from property declarations, as in PSESS.
         register(
             &store,
             "css",
@@ -563,7 +563,7 @@ pub fn highlight_code_in_steps(
     {
         let (sender, receiver) = mpsc::sync_channel(2);
         std::thread::Builder::new()
-            .name("paseo-highlight".into())
+            .name("psess-highlight".into())
             .spawn(move || {
                 if let Err(error) = run_steps(&code, &filename, options, &sender) {
                     let _ = sender.send(Err(error));

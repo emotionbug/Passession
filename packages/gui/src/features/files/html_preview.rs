@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreHandle;
+use psess_gui_core::CoreHandle;
 
 use super::path::{Style, remote_absolute};
 
@@ -89,7 +89,7 @@ impl HtmlPreview {
         let host_id = host_id.to_owned();
         let cwd = cwd.to_owned();
         std::thread::Builder::new()
-            .name("paseo-html-preview".into())
+            .name("psess-html-preview".into())
             .spawn(move || {
                 let listener = match TcpListener::bind(("127.0.0.1", 0)) {
                     Ok(listener) => listener,
@@ -126,7 +126,7 @@ impl HtmlPreview {
                         errors: error_sender.clone(),
                     };
                     std::thread::Builder::new()
-                        .name("paseo-html-request".into())
+                        .name("psess-html-request".into())
                         .spawn(move || context.serve(stream))
                         .ok();
                 }
@@ -292,7 +292,7 @@ impl Request {
         let cwd = self.cwd.clone();
         self.core
             .operation(&self.host_id, move |client| async move {
-                let options = paseo_client::RequestOptions {
+                let options = psess_client::RequestOptions {
                     timeout: Duration::from_secs(60),
                     ..Default::default()
                 };

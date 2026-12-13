@@ -1,12 +1,14 @@
-//! Async Paseo SDK. Requests are never replayed after uncertain disconnects.
+//! Async PSESS SDK. Requests are never replayed after uncertain disconnects.
 //! Operation methods accept wire-shaped JSON fields so optional provider/plugin extensions
 //! remain lossless. Use owned subscriptions for streaming and explicit cursor pagination.
-pub use paseo_protocol::crypto;
+pub use psess_protocol::crypto;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod desktop_app_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 mod discovery;
 mod files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod migration;
 mod operations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process;
@@ -73,8 +75,8 @@ impl DaemonTarget {
             home,
             host,
             local_only,
-            std::env::var("PASEO_HOME").ok().as_deref(),
-            std::env::var("PASEO_HOST").ok().as_deref(),
+            std::env::var("PSESS_HOME").ok().as_deref(),
+            std::env::var("PSESS_HOST").ok().as_deref(),
         )
     }
     pub fn select_with_env(
@@ -123,7 +125,7 @@ impl DaemonTarget {
         if env_home.is_some_and(|s| !s.is_empty()) && env_host.is_some_and(|s| !s.is_empty()) {
             return Err(ClientError::new(
                 "TARGET_AMBIGUOUS",
-                "PASEO_HOME and PASEO_HOST are both set. Choose --home or --host explicitly.",
+                "PSESS_HOME and PSESS_HOST are both set. Choose --home or --host explicitly.",
             )
             .into());
         }
@@ -156,13 +158,22 @@ impl DaemonTarget {
         #[cfg(not(target_arch = "wasm32"))]
         match self {
             Self::Instance { home } => Ok(home.clone()),
-            _ => resolve_home(std::env::var("PASEO_HOME").ok().as_deref()),
+            _ => resolve_home(std::env::var("PSESS_HOME").ok().as_deref()),
         }
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_home(value: Option<&str>) -> Result<PathBuf> {
-    let value = value.unwrap_or("~/.paseo");
+    let Some(value) = value.filter(|s| !s.is_empty()) else {
+        let user = dirs::home_dir().ok_or_else(|| anyhow!("User home unavailable"))?;
+        let destination = user.join(".psess");
+        migration::import_once(
+            &user.join(".paseo"),
+            &destination,
+            migration::Profile::Daemon,
+        )?;
+        return Ok(destination);
+    };
     let path = if value == "~" {
         dirs::home_dir().ok_or_else(|| anyhow!("User home unavailable"))?
     } else if let Some(rest) = value.strip_prefix("~/") {
@@ -405,7 +416,7 @@ impl DaemonClient {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if target.password.is_none() {
-            target.password = std::env::var("PASEO_PASSWORD")
+            target.password = std::env::var("PSESS_PASSWORD")
                 .ok()
                 .filter(|v| !v.is_empty());
         }
@@ -593,10 +604,10 @@ impl DaemonClient {
         let local = Self::connect_direct(
             ConnectOptions {
                 target: DaemonTarget::Instance {
-                    home: options
-                        .home
-                        .clone()
-                        .unwrap_or(resolve_home(std::env::var("PASEO_HOME").ok().as_deref())?),
+                    home: match &options.home {
+                        Some(home) => home.clone(),
+                        None => resolve_home(std::env::var("PSESS_HOME").ok().as_deref())?,
+                    },
                 },
                 home: options.home.clone(),
                 timeout: options.timeout,
@@ -982,7 +993,7 @@ async fn client_id(home: &Path) -> Result<String> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn read_local_credential_for_target(home: &Path, host: &str) -> Result<Option<String>> {
-    let lock = match tokio::fs::read(home.join("paseo.pid")).await {
+    let lock = match tokio::fs::read(home.join("psess.pid")).await {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(lock) => lock,
             Err(_) => return Ok(None),
@@ -1134,7 +1145,7 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(
-            home.path().join("paseo.pid"),
+            home.path().join("psess.pid"),
             br#"{"listen":"0.0.0.0:6767"}"#,
         )
         .await
@@ -1158,7 +1169,7 @@ mod tests {
                 None
             );
         }
-        tokio::fs::write(home.path().join("paseo.pid"), b"{partial")
+        tokio::fs::write(home.path().join("psess.pid"), b"{partial")
             .await
             .unwrap();
         assert_eq!(
@@ -1318,8 +1329,16 @@ mod tests {
         .unwrap();
         let timeout = Duration::from_secs(1);
         let (bad, good) = tokio::join!(
-            client.request(json!({"type":"request","requestId":"bad"}), "expected", timeout),
-            client.request(json!({"type":"request","requestId":"good"}), "expected", timeout),
+            client.request(
+                json!({"type":"request","requestId":"bad"}),
+                "expected",
+                timeout
+            ),
+            client.request(
+                json!({"type":"request","requestId":"good"}),
+                "expected",
+                timeout
+            ),
         );
         assert_eq!(
             bad.unwrap_err().downcast_ref::<ClientError>().unwrap().code,
@@ -1399,7 +1418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fast_download_is_not_lost_behind_its_own_frames() {
-        use paseo_protocol::binary_frames::{
+        use psess_protocol::binary_frames::{
             FileBeginMetadata, FileEncoding, FileTransferFrame, encode_file_transfer_frame,
         };
         let cancel = CancellationToken::new();

@@ -72,7 +72,7 @@ pub(super) fn workspace_section(projects: Result<Vec<Value>>, workspaces: Result
 
 pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
     let mut sections = vec![section(
-        "Paseo diagnostics",
+        "PSESS diagnostics",
         entries([
             ("Collected at", chrono::Utc::now().to_rfc3339()),
             (
@@ -111,7 +111,7 @@ pub async fn collect(app: &AppState, started: Instant) -> Result<String> {
                         .unwrap_or_else(|_| "unset".into()),
                 ),
                 ("Uptime", format!("{}s", started.elapsed().as_secs())),
-                ("Paseo home", home.display().to_string()),
+                ("PSESS home", home.display().to_string()),
                 ("RSS", bytes(process.memory())),
                 ("Virtual memory", bytes(process.virtual_memory())),
             ]),
@@ -348,7 +348,7 @@ pub(super) fn redact(value: &str, sensitive: &[&str]) -> String {
     use std::sync::LazyLock;
     static PATTERNS: LazyLock<[regex::Regex; 3]> = LazyLock::new(|| {
         [
-        regex::Regex::new(r"(?i)paseo://\S+").unwrap(),
+        regex::Regex::new(r"(?i)(?:psess|paseo)://\S+").unwrap(),
         regex::Regex::new(r#"(?i)([?&](?:password|token|secret|key|publicKey|daemonPublicKeyB64)=)[^&\s\"']+"#).unwrap(),
         regex::Regex::new(r#"(?i)((?:password|token|secret|authorization|api[_-]?key|daemonPublicKeyB64|relayKey)[\"']?\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|[^\s,}]+)"#).unwrap(),
     ]
@@ -358,7 +358,7 @@ pub(super) fn redact(value: &str, sensitive: &[&str]) -> String {
         value = value.replace(secret, "[redacted]");
     }
     value = PATTERNS[0]
-        .replace_all(&value, "paseo://[redacted]")
+        .replace_all(&value, "psess://[redacted]")
         .into_owned();
     for pattern in &PATTERNS[1..] {
         value = pattern.replace_all(&value, "${1}[redacted]").into_owned();

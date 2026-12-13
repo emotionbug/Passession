@@ -1,8 +1,8 @@
-> Passession is a fork of [Paseo](https://github.com/getpaseo/paseo).
+> Passession is a fork of [the upstream project](https://github.com/getpaseo/paseo).
 
 # Passession
 
-Passession is a native environment for running and reviewing coding-agent work. The client is native Rust (Makepad) on **Linux, macOS, Windows, Android, and iOS**. The daemon and `paseo` CLI are Rust. Desktop clients can manage a local daemon; Android and iOS connect to a daemon on another machine.
+Passession is a native environment for running and reviewing coding-agent work. The client is native Rust (Makepad) on **Linux, macOS, Windows, Android, and iOS**. The daemon and `psess` CLI are Rust. Desktop clients can manage a local daemon; Android and iOS connect to a daemon on another machine.
 
 This checkout is version **0.13.68**. See [release requirements](docs/release.md) for native artifacts, signing and distribution.
 
@@ -12,7 +12,7 @@ The sidebar is **host → directory → session**. Every host has its own expand
 
 Search matches hosts, directory names and paths, session titles, and providers. Matching ancestors expand without replacing saved collapse preferences. A directory's plus action creates a session in that checkout on that host. Add Project includes a host-side folder browser: a remote host's path is never selected with a local OS file dialog.
 
-Sessions run in existing local directories on the selected host. There is no separate Workspace product surface or managed Git worktree lifecycle. Existing external worktrees remain usable as directories; Paseo does not delete or migrate them. Session IDs, history, files, configuration, and internal ownership records remain in place. Closing a chat tab does not archive the session.
+Sessions run in existing local directories on the selected host. There is no separate Workspace product surface or managed Git worktree lifecycle. Existing external worktrees remain usable as directories; PSESS does not delete or migrate them. Session IDs, history, files, configuration, and internal ownership records remain in place. Closing a chat tab does not archive the session.
 
 ## Session tools
 
@@ -60,9 +60,9 @@ Open **Work home** from a project session to pin tools, arrange sections, save s
 - Native desktop integration and local-daemon lifecycle, with remote-only mobile clients.
 - Generic effect-sound playback; no speech recognition, voice conversation or TTS.
 
-There is **no Electron or Chromium runtime, embedded browser, browser automation, or executable React UI-plugin compatibility**. External links open outside the app. The same Rust client also runs in a browser as WebAssembly when a daemon enables its web UI (Host settings → **Enable web UI**, off by default); see [architecture](docs/architecture.md#browser-client). The unused website has been removed; documentation remains in this repository. Paseo's runtime, SDKs and build tools do not require Node or TypeScript. Agent CLIs are external programs and may have their own runtime requirements.
+There is **no Electron or Chromium runtime, embedded browser, browser automation, or executable React UI-plugin compatibility**. External links open outside the app. The same Rust client also runs in a browser as WebAssembly when a daemon enables its web UI (Host settings → **Enable web UI**, off by default); see [architecture](docs/architecture.md#browser-client). The unused website has been removed; documentation remains in this repository. PSESS's runtime, SDKs and build tools do not require Node or TypeScript. Agent CLIs are external programs and may have their own runtime requirements.
 
-Built-in provider and usage integrations execute in Rust. Backend plugins use native executables and the Rust `paseo-plugin` SDK; existing JavaScript/TypeScript plugins must be ported to that contract. See [plugins](docs/plugins.md).
+Built-in provider and usage integrations execute in Rust. Backend plugins use native executables and the Rust `psess-plugin` SDK; existing JavaScript/TypeScript plugins must be ported to that contract. See [plugins](docs/plugins.md).
 
 ## Build and run from this checkout
 
@@ -82,7 +82,7 @@ cargo xtask dev daemon
 cargo xtask dev app
 ```
 
-Both development commands target the checkout's `.dev/paseo-home` and port `6768`; keep the installed daemon's home and port separate. Build and release commands run through the Rust `paseo-xtask` crate.
+Both development commands target the checkout's `.dev/psess-home` and port `6768`; keep the installed daemon's home and port separate. Build and release commands run through the Rust `psess-xtask` crate.
 
 Build a client on a suitable host:
 
@@ -96,15 +96,17 @@ cargo xtask build-gui ios
 
 Desktop builds require their target OS; iOS requires macOS/Xcode. Android/iOS builds contain no daemon. Artifacts and build descriptors are written under `artifacts/native/`. Android uses **Passession**, package `sh.paseo.sessions`; unsigned/debug-signed output is not a store-ready release. See [Android](docs/android.md) and [release](docs/release.md) for signing and packaging.
 
-For a headless host, the native build produces `target/debug/paseo` (`paseo.exe` on Windows), or the corresponding directory under `CARGO_TARGET_DIR`. Keep its generated runtime assets alongside it:
+For a headless host, the native build produces `target/debug/psess` (`psess.exe` on Windows), or the corresponding directory under `CARGO_TARGET_DIR`. Keep its generated runtime assets alongside it:
 
 ```sh
-./target/debug/paseo onboard
-./target/debug/paseo daemon start
-./target/debug/paseo daemon status
+./target/debug/psess onboard
+./target/debug/psess daemon start
+./target/debug/psess daemon status
 ```
 
-`paseo onboard` is explicit setup. Bare `paseo` opens CLI chat; it is not an installer or onboarding command. The normal runtime home is `~/.paseo`, overridable with `PASEO_HOME` or `--home`; `config.json`, agent history, project/workspace metadata, and connection credentials keep their existing persistence contracts. Use `--host` for a remote daemon and `PASEO_PASSWORD` when required. SSH transport connects to an existing daemon; it does not install one.
+`psess onboard` is explicit setup. Bare `psess` opens CLI chat; it is not an installer or onboarding command. The normal runtime home is `~/.psess`, overridable with `PSESS_HOME` or `--home`; `config.json`, agent history, project/workspace metadata, and connection credentials keep their existing persistence contracts. Use `--host` for a remote daemon and `PSESS_PASSWORD` when required. SSH transport connects to an existing daemon; it does not install one.
+
+**Upgrading to PSESS:** stop the previous daemon and its automatic service before installing the complete desktop package or replacing the standalone runtime. The previous component updater cannot switch executable names. On first start without a home override, PSESS copies `~/.paseo` into an empty `~/.psess` and keeps the original. It never merges two profiles. Do not run both copies of the same server identity. Use `PSESS_HOME` for custom locations and update scripts to invoke `psess`. See [storage and recovery](docs/data-model.md#directory-layout).
 
 The [Docker guide](docs/docker.md) builds a native daemon-only container. It does not serve an app at the HTTP root.
 
@@ -113,17 +115,17 @@ The [Docker guide](docs/docker.md) builds a native daemon-only container. It doe
 Choose **Use for CLI** on an agent profile in host settings to set the default provider, model, mode, and thinking level. Explicit CLI options take priority. Conflicting provider/model arguments fail before connecting.
 
 ```sh
-paseo
-paseo --resume <session-id>
-paseo run --provider codex "review this checkout"
-paseo ls
-paseo attach <session-id>
-paseo send <session-id> "also add tests"
-paseo import --provider pi <native-session-id>
-paseo run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
+psess
+psess --resume <session-id>
+psess run --provider codex "review this checkout"
+psess ls
+psess attach <session-id>
+psess send <session-id> "also add tests"
+psess import --provider pi <native-session-id>
+psess run --host workstation.local:6767 --cwd /workspace --provider codex "review the diff"
 ```
 
-The Rust `paseo-client` SDK lives in `packages/client`. Shared wire types and relay cryptography live in `packages/protocol` (`paseo-protocol`); the daemon and the native client use the same crates. The former TypeScript SDK is replaced rather than wrapped.
+The Rust `psess-client` SDK lives in `packages/client`. Shared wire types and relay cryptography live in `packages/protocol` (`psess-protocol`); the daemon and the native client use the same crates. The former TypeScript SDK is replaced rather than wrapped.
 
 ## Development map
 
@@ -145,4 +147,4 @@ Linux daemon and desktop-host lifecycle execution is recorded; the native Rust c
 
 ## License and distribution
 
-Paseo source is Apache-2.0; dependency licenses remain their own. Packaging generates Cargo and bundled-asset attributions. Preserve those notices with the distributed artifacts; they are not a compliance certification or corresponding-source offer. See [release](docs/release.md#distribution-requirements).
+PSESS source is Apache-2.0; dependency licenses remain their own. Packaging generates Cargo and bundled-asset attributions. Preserve those notices with the distributed artifacts; they are not a compliance certification or corresponding-source offer. See [release](docs/release.md#distribution-requirements).

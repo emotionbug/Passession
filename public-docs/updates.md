@@ -12,7 +12,7 @@ The checkout version is **0.13.1**. Use [this repository's releases](https://git
 
 ## Native build identity
 
-The product client is native Rust on Linux, macOS, Windows, Android, and iOS. Desktop/server hosts run the Rust daemon and Rust `paseo` CLI; mobile clients connect remotely and do not run a daemon.
+The product client is native Rust on Linux, macOS, Windows, Android, and iOS. Desktop/server hosts run the Rust daemon and Rust `psess` CLI; mobile clients connect remotely and do not run a daemon.
 
 For a local source build, use Rust/Cargo and the target platform's native tools:
 
@@ -24,13 +24,13 @@ cargo xtask build-daemon --release
 cargo xtask build-gui linux
 ```
 
-Choose `linux`, `macos`, or `windows` on the matching desktop host. Client outputs are under `artifacts/native/`. The daemon is `target/debug/paseo` or `target/release/paseo` (`paseo.exe` on Windows), unless `CARGO_TARGET_DIR` overrides the root. Keep generated adjacent assets with the executable.
+Choose `linux`, `macos`, or `windows` on the matching desktop host. Client outputs are under `artifacts/native/`. The daemon is `target/debug/psess` or `target/release/psess` (`psess.exe` on Windows), unless `CARGO_TARGET_DIR` overrides the root. Keep generated adjacent assets with the executable.
 
 ## Updating a local installation
 
-Back up your Paseo home before replacing a runtime. The default remains `~/.paseo`, including existing configuration and history. Stop the managed daemon with `paseo daemon stop`, replace the complete runtime with a build from the intended revision, then run `paseo daemon start` and `paseo daemon status`. A worker restart is not a replacement of the supervisor executable.
+Back up your PSESS home before replacing a runtime. The default remains `~/.psess`, including existing configuration and history. Stop the managed daemon with `psess daemon stop`, replace the complete runtime with a build from the intended revision, then run `psess daemon start` and `psess daemon status`. A worker restart is not a replacement of the supervisor executable.
 
-Bare `paseo` opens CLI chat. Use `paseo onboard` for explicit setup, not as an update command.
+Bare `psess` opens CLI chat. Use `psess onboard` for explicit setup, not as an update command.
 
 ## Channels and publication
 

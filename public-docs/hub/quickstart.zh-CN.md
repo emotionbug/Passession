@@ -6,9 +6,9 @@ nav: 快速开始
 
 # Hub 快速开始 {#hub-quickstart}
 
-在你的机器上运行 Hub，无需公开服务器即可连接 Slack，并用仓库中的 Agent 回复一次提及。Hub 的浏览器设置流程会把你引导到终端，`paseo hub init` 会为你编写并部署一个起步触发器。
+在你的机器上运行 Hub，无需公开服务器即可连接 Slack，并用仓库中的 Agent 回复一次提及。Hub 的浏览器设置流程会把你引导到终端，`psess hub init` 会为你编写并部署一个起步触发器。
 
-你需要[已构建/安装并运行的原生 Rust Paseo daemon](/docs)、用于下方单独安装的 **Hub 服务**的 Node.js，以及可创建应用的 Slack 工作区。Hub 的网页界面和 Node 运行时独立于原生客户端，不随 Paseo 默认安装运行时捆绑。
+你需要[已构建/安装并运行的原生 Rust PSESS daemon](/docs)、用于下方单独安装的 **Hub 服务**的 Node.js，以及可创建应用的 Slack 工作区。Hub 的网页界面和 Node 运行时独立于原生客户端，不随 PSESS 默认安装运行时捆绑。
 
 ## 1. 启动 Hub {#1-start-hub}
 
@@ -29,7 +29,7 @@ Hub 会打开 **Home**，这是一份清单，列出了提及能够启动 Agent 
 把 App-level token 和 Bot token 粘贴回 Hub，然后选择 **Connect Slack**。把机器人邀请到你要使用它的频道：
 
 ```text
-/invite @Paseo
+/invite @PSESS
 ```
 
 GitHub 和 Discord 可以稍后再配置。它们的设置一直在 **Apps** 下可用。
@@ -39,7 +39,7 @@ GitHub 和 Discord 可以稍后再配置。它们的设置一直在 **Apps** 下
 **Connect a daemon** 会显示一条已经填好此 Hub 地址的命令：
 
 ```sh
-paseo hub login http://localhost:3000
+psess hub login http://localhost:3000
 ```
 
 在代码所在的机器上、Agent 要工作的仓库中运行它。之后也请在该目录中运行下面的初始化命令，这样它就会成为触发器的工作目录。
@@ -48,12 +48,12 @@ paseo hub login http://localhost:3000
 
 ## 4. 创建起步触发器 {#4-create-the-starter-trigger}
 
-批准登录后，对 **Connect this daemon to Paseo Hub?** 和 **Allow Hub automations to run agents on this daemon?** 都回答 **Yes**。执行权限默认为否，因此请为本次设置显式开启。如果你回答了否，Home 会显示 daemon 已连接但无法运行 Agent，并给出修复命令：`paseo hub permissions grant hub.execute`。
+批准登录后，对 **Connect this daemon to PSESS Hub?** 和 **Allow Hub automations to run agents on this daemon?** 都回答 **Yes**。执行权限默认为否，因此请为本次设置显式开启。如果你回答了否，Home 会显示 daemon 已连接但无法运行 Agent，并给出修复命令：`psess hub permissions grant hub.execute`。
 
 然后运行：
 
 ```sh
-paseo hub init
+psess hub init
 ```
 
 选择 **Custom endpoint** 并确认 `http://localhost:3000`。设置流程会复用你的登录和 daemon 连接，然后列出可用于此触发器的应用连接。如果只连接了一个 Slack 工作区，它会自动选择该连接。如果有多个可用连接，请选择 **Trigger connection**。如果没有任何连接就绪，设置流程会把你引导到 **Hub → Apps**，并在选择 Agent 或写入文件之前停止。
@@ -76,14 +76,14 @@ Provider 必须提供可选择的模型和执行模式。如果没有默认模�
     └── slack-help.yml
 ```
 
-如果 `slack-help.yml` 已经存在，设置流程会在替换该文件之前询问你。其他文件保持不变。如果你拒绝部署，准备好后请在这个仓库中运行 `paseo hub deploy`。
+如果 `slack-help.yml` 已经存在，设置流程会在替换该文件之前询问你。其他文件保持不变。如果你拒绝部署，准备好后请在这个仓库中运行 `psess hub deploy`。
 
 ## 5. 提及机器人 {#5-mention-the-bot}
 
 在你邀请了机器人的频道中：
 
 ```text
-@Paseo have a look
+@PSESS have a look
 ```
 
 Hub 会在你的 daemon 上启动 Agent，并把它的回复发布在 Slack 子区中。终端会给出 **Triggers** 的链接，你可以在那里管理触发器并查看它的运行记录。如果什么都没运行，[活动](/docs/hub/activity)会告诉你这次提及是被过滤掉了，还是根本没有匹配到任何触发器。
@@ -95,4 +95,4 @@ Hub 会在你的 daemon 上启动 Agent，并把它的回复发布在 Slack 子�
 - [Workflow](/docs/hub/workflows)：路由、提示词和 Provider 回复。
 - [Hub 安全](/docs/hub/security)：在扩大 `from_users` 或授予 Agent GitHub 权限之前请先阅读。
 
-Hub 把本地状态保存在你的用户数据目录中，通常是 `~/.local/share/paseo-hub`。当本地运行不再满足需求时，[自托管](/docs/hub/self-hosting)介绍了部署和高级配置。
+Hub 把本地状态保存在你的用户数据目录中，通常是 `~/.local/share/psess-hub`。当本地运行不再满足需求时，[自托管](/docs/hub/self-hosting)介绍了部署和高级配置。

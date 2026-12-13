@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{state::AppState, transport::hosts::HostClient};
-use paseo_client::transport::HostError;
+use psess_client::transport::HostError;
 
 #[path = "remote_models.rs"]
 mod remote_models;
@@ -330,12 +330,12 @@ async fn execute_remote(
                 require_feature(
                     client,
                     "agentMessageProvenance",
-                    "Update the Paseo host to send messages with agent provenance.",
+                    "Update the PSESS host to send messages with agent provenance.",
                 )?;
                 require_feature(
                     client,
                     "agentMessageBatching",
-                    "Update the Paseo host to send messages with a qualified agent address.",
+                    "Update the PSESS host to send messages with a qualified agent address.",
                 )?;
                 message["sourceAgentId"] = json!(caller);
                 message["sourceAgentServerId"] = json!(origin);

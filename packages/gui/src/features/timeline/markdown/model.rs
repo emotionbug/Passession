@@ -1,4 +1,4 @@
-//! Markdown source → native block model (chat_markdown.dart PaseoMarkdown):
+//! Markdown source → native block model (chat_markdown.dart PsessMarkdown):
 //! GitHub-flavored Markdown without footnotes, GitHub alerts, linkified
 //! http(s) URLs and file paths in prose, inline-code file links. Rendering is
 //! `widget.rs`; this module never touches the GPU.
@@ -262,7 +262,7 @@ fn linkify(inlines: Vec<Inline>, _workspace_root: Option<&str>) -> Vec<Inline> {
 }
 
 /// Parses assistant/plan Markdown. `linkify_files`: chat messages recognize
-/// file links (PaseoMarkdown with onTapFileLink); other surfaces only follow
+/// file links (PsessMarkdown with onTapFileLink); other surfaces only follow
 /// authored links.
 pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) -> Vec<Block> {
     let normalized = normalize_markdown_html(source);

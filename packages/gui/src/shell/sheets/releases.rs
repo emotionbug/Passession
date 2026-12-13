@@ -5,16 +5,16 @@ mod view;
 use std::collections::BTreeSet;
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 use super::handoff::reviewed_draft;
 use super::inbox::open_destination;
 use super::{ConfirmSheet, Field, FieldEvent, Sheet, SheetFlow, SheetOps, apply_ops, desk};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
-use crate::shell::{PaseoShell, ui::Ui};
+use crate::shell::{PsessShell, ui::Ui};
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;
@@ -412,7 +412,7 @@ impl Releases {
 }
 
 impl Sheet for Releases {
-    fn sync(&mut self, _: &PaseoShell, state: &paseo_gui_core::CoreState) {
+    fn sync(&mut self, _: &PsessShell, state: &psess_gui_core::CoreState) {
         self.studio = super::impact::available(state, &self.target);
     }
 

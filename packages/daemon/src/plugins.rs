@@ -88,7 +88,7 @@ struct LoadedPlugin {
     generation: String,
     providers: Vec<Value>,
     usage: Vec<Value>,
-    ui: Option<Arc<paseo_protocol::plugin_ui::Contribution>>,
+    ui: Option<Arc<psess_protocol::plugin_ui::Contribution>>,
 }
 #[derive(Default)]
 struct LogTail {
@@ -232,7 +232,7 @@ impl PluginService {
         drop(app);
         let manifest = manifest::read(&directory).await?;
         manifest::check_compatibility(&manifest)?;
-        self.append_log(id, "stdout", "[paseo] Loading plugin");
+        self.append_log(id, "stdout", "[psess] Loading plugin");
         let worker = PluginWorker::start(self.app.clone(), id, &directory, &settings, env).await?;
         let metadata = worker.metadata.read().unwrap().clone();
         Ok(PreparedPlugin {
@@ -253,7 +253,7 @@ impl PluginService {
             return Err(error);
         }
         self.errors.write().unwrap().remove(id);
-        self.append_log(id, "stdout", "[paseo] Plugin ready");
+        self.append_log(id, "stdout", "[psess] Plugin ready");
         Ok(())
     }
     async fn publish(&self, id: &str, prepared: PreparedPlugin) -> Result<()> {
@@ -310,7 +310,7 @@ impl PluginService {
             }
         }
         let ui = ui::registration(&metadata)?.map(Arc::new);
-        if ui.is_some() && !paseo_protocol::plugin_ui::valid_id(id) {
+        if ui.is_some() && !psess_protocol::plugin_ui::valid_id(id) {
             bail!("Plugin UI requires an installation ID of at most 80 bytes");
         }
         if worker.as_ref().is_some_and(|worker| !worker.is_live()) {
@@ -622,7 +622,7 @@ impl PluginService {
         self.append_log(
             id,
             "stderr",
-            &format!("[paseo] Plugin failed to load: {error}"),
+            &format!("[psess] Plugin failed to load: {error}"),
         );
         self.errors.write().unwrap().insert(id.to_owned(), error);
     }

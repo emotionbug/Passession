@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use paseo_gui_core::CoreEvent;
-use paseo_gui_platform::{PlatformAction, PlatformValue};
+use psess_gui_core::CoreEvent;
+use psess_gui_platform::{PlatformAction, PlatformValue};
 use serde_json::{Value, json};
 
 use super::explorer::{Entry, ExplorerCmd, ExplorerPreferences, ExplorerState, Listing};
@@ -1057,7 +1057,7 @@ impl Store {
         column: usize,
     ) {
         if let Some(platform) = host::platform() {
-            let request = platform.open_editor(paseo_gui_platform::OpenEditorRequest {
+            let request = platform.open_editor(psess_gui_platform::OpenEditorRequest {
                 editor_id: editor_id.to_owned(),
                 workspace_path: cwd.into(),
                 file_path: Some(remote_absolute(cwd, path).into()),
@@ -1077,7 +1077,7 @@ impl Store {
         &mut self,
         ui: &mut UiContext,
         request: u64,
-        result: Result<PlatformValue, paseo_gui_platform::PlatformError>,
+        result: Result<PlatformValue, psess_gui_platform::PlatformError>,
     ) {
         let Some(pending) = self.platform_pending.remove(&request) else {
             return;

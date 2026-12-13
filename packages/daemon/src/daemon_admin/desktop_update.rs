@@ -3,9 +3,9 @@
 use super::rpc_error;
 use crate::transport::RequestContext;
 use anyhow::{Result, ensure};
-use paseo_client::ClientError;
-use paseo_client::desktop_app_bridge::{self, Method};
-use paseo_protocol::wire::{Direction, validate_session};
+use psess_client::ClientError;
+use psess_client::desktop_app_bridge::{self, Method};
+use psess_protocol::wire::{Direction, validate_session};
 use serde_json::{Value, json};
 use std::path::Path;
 

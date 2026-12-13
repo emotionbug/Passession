@@ -1,5 +1,5 @@
 [package]
-name = "paseo-gui-web"
+name = "psess-gui-web"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 
 # Native builds compile this crate empty; only the browser build links the GUI.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-paseo-gui = { path = "../gui" }
+psess-gui = { path = "../gui" }

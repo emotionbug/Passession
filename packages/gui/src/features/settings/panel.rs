@@ -166,7 +166,7 @@ live_design! {
         empty_text: "",
         // Colours and radius come from the palette in `FieldHost::draw`.
         draw_text: {
-            text_style: <PASEO_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.3 }
+            text_style: <PSESS_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.3 }
             // Flutter hints keep the hint colour while focused or hovered.
             fn get_color(self) -> vec4 {
                 return mix(mix(self.color, self.color_empty, self.empty), self.color_disabled, self.disabled);
@@ -187,13 +187,13 @@ live_design! {
         }
     }
     pub SettingsSelectableRegular = <SettingsSelectable> {
-        draw_text: { text_style: <PASEO_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.3 } }
+        draw_text: { text_style: <PSESS_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.3 } }
     }
     pub SettingsSelectableMedium = <SettingsSelectable> {
-        draw_text: { text_style: <PASEO_FONT_MEDIUM> { font_size: 10.5, line_spacing: 1.3 } }
+        draw_text: { text_style: <PSESS_FONT_MEDIUM> { font_size: 10.5, line_spacing: 1.3 } }
     }
     pub SettingsSelectableCode = <SettingsSelectable> {
-        draw_text: { text_style: <PASEO_FONT_MONO> { font_size: 9.0, line_spacing: 1.4 } }
+        draw_text: { text_style: <PSESS_FONT_MONO> { font_size: 9.0, line_spacing: 1.4 } }
     }
 
     pub SettingsPanel = {{SettingsPanel}} {
@@ -459,7 +459,7 @@ impl SettingsPanel {
         let hosts = host::hosts(&ui.state);
         for event in &events {
             match event {
-                paseo_gui_core::CoreEvent::Response {
+                psess_gui_core::CoreEvent::Response {
                     request_id, result, ..
                 } if self.st.owns_request(request_id) => {
                     let result = result.clone().map_err(|e| ReqError::from_core(&e));
@@ -467,7 +467,7 @@ impl SettingsPanel {
                     self.with_env(cx, ui, |s, env| s.on_response(env, &id, result));
                     dirty |= !closed_editor || self.overlay_open();
                 }
-                paseo_gui_core::CoreEvent::HostEvent { host_id, event }
+                psess_gui_core::CoreEvent::HostEvent { host_id, event }
                     if !closed_editor
                         && matches!(
                             event.get("type").and_then(Value::as_str),
@@ -486,7 +486,7 @@ impl SettingsPanel {
                 }
                 // Events during a reconnect are not replayed: every admitted
                 // connection re-reads config, provider snapshot, usage, plugins.
-                paseo_gui_core::CoreEvent::Connected { host_id, .. } if !closed_editor => {
+                psess_gui_core::CoreEvent::Connected { host_id, .. } if !closed_editor => {
                     let id = host_id.clone();
                     #[cfg(not(target_arch = "wasm32"))]
                     let local = self.st.local_daemon.loaded
@@ -622,9 +622,9 @@ impl Widget for SettingsPanel {
             && let Event::Actions(actions) = event
         {
             for action in actions {
-                if let Some(paseo_gui_platform::PlatformAction::Event(
-                    paseo_gui_platform::PlatformEvent::LocalDaemonStatus { status },
-                )) = action.downcast_ref::<paseo_gui_platform::PlatformAction>()
+                if let Some(psess_gui_platform::PlatformAction::Event(
+                    psess_gui_platform::PlatformEvent::LocalDaemonStatus { status },
+                )) = action.downcast_ref::<psess_gui_platform::PlatformAction>()
                     && self.st.local_daemon.daemon != *status
                 {
                     self.st.local_daemon.daemon = status.clone();
@@ -1721,13 +1721,13 @@ impl SettingsPanelRef {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
-    use paseo_gui_core::{CoreConfig, GuiCore};
-    use paseo_gui_platform::{PlatformAction, PlatformValue};
+    use psess_gui_core::{CoreConfig, GuiCore};
+    use psess_gui_platform::{PlatformAction, PlatformValue};
     use std::sync::Arc;
 
     #[test]
     fn platform_completion_redraws_only_owning_settings_or_composer_editor() {
-        let dir = std::env::temp_dir().join(format!("paseo-platform-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("psess-platform-{}", uuid::Uuid::new_v4()));
         let core = GuiCore::start(
             CoreConfig {
                 state_dir: dir.clone(),

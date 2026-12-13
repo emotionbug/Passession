@@ -4,28 +4,28 @@ use serde_json::{Value, json};
 use std::{fs, io::Write};
 
 fn release() -> (Value, Value) {
-    let artifact = "Paseo-Daemon-2.0.0-linux-x64.tar.gz";
-    let url = format!("https://github.com/example/paseo/releases/download/v2.0.0/{artifact}");
+    let artifact = "PSESS-Daemon-2.0.0-linux-x64.tar.gz";
+    let url = format!("https://github.com/example/psess/releases/download/v2.0.0/{artifact}");
     (
         json!({"schemaVersion":1,"channel":"stable","version":"2.0.0","sourceSha":"a".repeat(40),
             "targets":{"linux-x64":{"components":{"daemon":{"id":"daemon","target":"linux-x64",
                 "identity":{"version":"2.0.0","sourceSha":"a".repeat(40),"inputHash":"b".repeat(64),"abiVersion":1},
                 "artifact":{"url":url,"originTag":"v2.0.0","format":"tar.gz","size":123,"sha256":"c".repeat(64)},
-                "executable":"paseo","executableSha256":"d".repeat(64),"requires":{}}},
+                "executable":"psess","executableSha256":"d".repeat(64),"requires":{}}},
                 "packages":[],"atomicGroups":[]}}}),
         json!({"tag_name":"v2.0.0","author":{"login":"github-actions[bot]"},"assets":[{"name":artifact,"size":123,"browser_download_url":url,"uploader":{"login":"github-actions[bot]"}}]}),
     )
 }
 fn selected(manifest: &Value, release: &Value) -> anyhow::Result<updater::Release> {
     updater::validate_component_release(
-        &serde_json::from_value(manifest.clone())?, release, "example/paseo",
+        &serde_json::from_value(manifest.clone())?, release, "example/psess",
         "stable", "linux", "x64", STANDARD.encode([1u8; 64]),
     )
 }
 fn admitted(manifest: &Value, release: &Value) -> bool {
     let Ok(selected) = selected(manifest, release) else { return false };
     updater::require_origin_component(&selected, &serde_json::from_value(manifest.clone()).unwrap(),
-        release, "example/paseo").is_ok()
+        release, "example/psess").is_ok()
 }
 #[test]
 fn update_admission_binds_component_origin_target_repository_size_and_digest() {
@@ -47,7 +47,7 @@ fn update_admission_binds_component_origin_target_repository_size_and_digest() {
     }
     let mut redirected = published.clone();
     redirected["assets"][0]["browser_download_url"] = json!(
-        "https://github.com/other/paseo/releases/download/v2.0.0/Paseo-Daemon-2.0.0-linux-x64.tar.gz"
+        "https://github.com/other/psess/releases/download/v2.0.0/PSESS-Daemon-2.0.0-linux-x64.tar.gz"
     );
     assert!(!admitted(&manifest, &redirected));
     let mut duplicate = published.clone();
@@ -67,7 +67,7 @@ fn reused_daemon_preserves_original_identity_and_requires_exact_origin_ref() {
     assert_eq!(selected.version, "2.0.0");
     assert_eq!(selected.identity().version, "3.0.0");
     let origin = serde_json::from_value(original.clone()).unwrap();
-    updater::require_origin_component(&selected, &origin, &published, "example/paseo").unwrap();
+    updater::require_origin_component(&selected, &origin, &published, "example/psess").unwrap();
     for pointer in [
         "/targets/linux-x64/components/daemon/identity/inputHash",
         "/targets/linux-x64/components/daemon/executableSha256",
@@ -76,10 +76,10 @@ fn reused_daemon_preserves_original_identity_and_requires_exact_origin_ref() {
         let mut wrong = original.clone();
         *wrong.pointer_mut(pointer).unwrap() = json!("f".repeat(64));
         assert!(updater::require_origin_component(&selected, &serde_json::from_value(wrong).unwrap(),
-            &published, "example/paseo").is_err(), "{pointer}");
+            &published, "example/psess").is_err(), "{pointer}");
     }
     assert!(updater::require_origin_component(&selected, &serde_json::from_value(collection).unwrap(),
-        &newer, "example/paseo").is_err());
+        &newer, "example/psess").is_err());
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn collection_publication_binds_publisher_source_workflow_and_inventory_bytes() 
             &asset,
             &provenance,
             &bytes,
-            "example/paseo"
+            "example/psess"
         )
         .unwrap(),
         123
@@ -132,15 +132,15 @@ fn collection_publication_binds_publisher_source_workflow_and_inventory_bytes() 
         let mut changed = provenance.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
         assert!(updater::validate_publication(&inventory, &published, &asset, &asset,
-            &changed, &bytes, "example/paseo").is_err(), "{pointer}");
+            &changed, &bytes, "example/psess").is_err(), "{pointer}");
     }
     let mut wrong = asset.clone();
     wrong["uploader"]["login"] = json!("untrusted");
     assert!(updater::validate_publication(&inventory, &published, &wrong, &asset,
-        &provenance, &bytes, "example/paseo").is_err());
+        &provenance, &bytes, "example/psess").is_err());
     published["target_commitish"] = json!("main");
     assert!(updater::validate_publication(&inventory, &published, &asset, &asset,
-        &provenance, &bytes, "example/paseo").is_err());
+        &provenance, &bytes, "example/psess").is_err());
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn original_component_requires_exact_target_proof_and_archive_hash() {
     let proof = json!({"schemaVersion":2,"workflow":".github/workflows/desktop-release.yml",
         "sha":manifest["sourceSha"],"sourceTag":"v2.0.0","version":"2.0.0","channel":"stable",
         "runId":"123","target":"linux-x64","components":manifest["targets"]["linux-x64"]["components"],
-        "packages":[],"files":[{"name":"Paseo-Daemon-2.0.0-linux-x64.tar.gz","size":123,"sha256":"c".repeat(64)}]});
+        "packages":[],"files":[{"name":"PSESS-Daemon-2.0.0-linux-x64.tar.gz","size":123,"sha256":"c".repeat(64)}]});
     assert_eq!(updater::validate_target_proof(&inventory, &component, &proof).unwrap(), 123);
     let mut platform_tag = proof.clone();
     platform_tag["sourceTag"] = json!("refs/tags/desktop-linux-v2.0.0");
@@ -227,7 +227,7 @@ fn archive_extraction_preserves_executable_and_runtime_assets() {
     );
     let mut tar = tar::Builder::new(encoder);
     for (name, content, mode) in [
-        ("paseo", b"binary".as_slice(), 0o755),
+        ("psess", b"binary".as_slice(), 0o755),
         ("lib/runtime", b"library".as_slice(), 0o644),
         ("skills/rule", b"skill".as_slice(), 0o644),
     ] {
@@ -246,7 +246,7 @@ fn archive_extraction_preserves_executable_and_runtime_assets() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_ne!(
-            fs::metadata(root.join("paseo"))
+            fs::metadata(root.join("psess"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -290,7 +290,7 @@ async fn diagnostics_tail_is_bounded_and_redacts_secrets() {
     assert!(tail.contains("line 199"));
     assert!(!tail.contains("line 119"));
     let text = diagnostics::redact(
-        "paseo://pairing-secret https://relay.internal/?token=abc&key=xyz {\"password\":\"hidden\"} authorization=secret",
+        "psess://pairing-secret https://relay.internal/?token=abc&key=xyz {\"password\":\"hidden\"} authorization=secret",
         &["https://relay.internal/"],
     );
     for secret in [
@@ -319,7 +319,7 @@ fn tar_runtime_rejects_duplicate_asset_paths() {
         header.set_mode(0o755);
         header.set_size(content.len() as u64);
         header.set_cksum();
-        tar.append_data(&mut header, "paseo", content).unwrap();
+        tar.append_data(&mut header, "psess", content).unwrap();
     }
     tar.into_inner().unwrap().finish().unwrap();
     assert!(updater::extract(&archive, &temp.path().join("runtime"), "tar.gz").is_err());

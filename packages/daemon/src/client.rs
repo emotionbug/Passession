@@ -1,7 +1,7 @@
-//! CLI-local process identity checks; wire transport and requests live in paseo-client.
+//! CLI-local process identity checks; wire transport and requests live in psess-client.
 use crate::daemon_control::{self, DaemonInstance};
 use anyhow::Result;
-use paseo_client::{ClientError, DaemonClient, DaemonTarget};
+use psess_client::{ClientError, DaemonClient, DaemonTarget};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +22,7 @@ impl ConnectOptions {
     }
 }
 pub async fn connect(options: ConnectOptions, cancel: CancellationToken) -> Result<DaemonClient> {
-    let mut shared = paseo_client::ConnectOptions::new(options.target.clone());
+    let mut shared = psess_client::ConnectOptions::new(options.target.clone());
     shared.timeout = options.timeout;
     shared.client_type = options.client_type;
     if let DaemonTarget::Instance { home } = &options.target {

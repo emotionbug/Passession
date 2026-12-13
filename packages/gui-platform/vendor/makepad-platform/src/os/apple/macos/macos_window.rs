@@ -103,7 +103,7 @@ impl MacosWindow {
             };
             let ns_size = NSSize {width: size.x as f64, height: size.y as f64};
             let window_frame = NSRect {origin: left_top, size: ns_size};
-            // Paseo: a standard titled window; the content view starts below the native title
+            // PSESS: a standard titled window; the content view starts below the native title
             // bar. Upstream extended the content under a transparent, untitled bar, so the
             // traffic lights covered the app's own header.
             let window_masks = NSWindowStyleMask::NSClosableWindowMask as u64
@@ -227,7 +227,7 @@ impl MacosWindow {
     pub fn deminiaturize(&mut self) {
         unsafe {
             let () = msg_send![self.window, deminiaturize: nil];
-            // Paseo: also brings back a window hidden with `orderOut:` (CxOsOp::HideWindow).
+            // PSESS: also brings back a window hidden with `orderOut:` (CxOsOp::HideWindow).
             let () = msg_send![self.window, makeKeyAndOrderFront: nil];
         }
     }

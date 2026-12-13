@@ -233,7 +233,7 @@ pub(super) fn set_version(args: &[String]) -> Result<()> {
     println!("{current} -> {next}; metadata updated without committing or tagging");
     Ok(())
 }
-/// `PASEO_BUILD_NUMBER`/`ANDROID_VERSION_CODE`, else the recorded versionCode.
+/// `PSESS_BUILD_NUMBER`/`ANDROID_VERSION_CODE`, else the recorded versionCode.
 fn build_number() -> Result<u64> {
     let number = common::build_number("android")?;
     ensure!(

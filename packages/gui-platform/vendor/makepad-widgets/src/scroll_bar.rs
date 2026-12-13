@@ -699,7 +699,7 @@ impl ScrollBar {
 }
 
 #[cfg(test)]
-mod paseo_scrollbar_tests {
+mod psess_scrollbar_tests {
     use super::{ScrollbarStyle, StyleFamily};
 
     #[test]

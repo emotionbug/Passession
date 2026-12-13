@@ -649,7 +649,7 @@ mod tests {
             // Reuse the Router's transport harness to capture the actual wire
             // catalog and results; all registration and dispatch run normally.
             let (runtime, mut events) = Transport::spawn(
-                paseo_client::process::CommandSpec {
+                psess_client::process::CommandSpec {
                     program: "cat".into(),
                     args: Vec::new(),
                     cwd: None,
@@ -836,7 +836,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let _cleanup = cancel.clone().drop_guard();
         let (runtime, mut events) = Transport::spawn(
-            paseo_client::process::CommandSpec {
+            psess_client::process::CommandSpec {
                 program: "cat".into(),
                 args: Vec::new(),
                 cwd: None,
@@ -921,7 +921,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let _cleanup = cancel.clone().drop_guard();
         let (runtime, mut events) = Transport::spawn(
-            paseo_client::process::CommandSpec {
+            psess_client::process::CommandSpec {
                 program: "cat".into(),
                 args: Vec::new(),
                 cwd: None,

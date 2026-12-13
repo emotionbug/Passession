@@ -1,4 +1,4 @@
-use paseo_plugin::{Plugin, Result, SettingsDefinition, UsageSource, ensure};
+use psess_plugin::{Plugin, Result, SettingsDefinition, UsageSource, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -87,7 +87,7 @@ impl Host {
 async fn concurrent_completion_preserves_partial_input_and_cancellation_runs_cleanup() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let dropped = paseo_plugin::CancellationToken::new();
+    let dropped = psess_plugin::CancellationToken::new();
     let cleaned = Arc::new(AtomicBool::new(false));
     let mut plugin = Plugin::new();
     let (started, unblock) = (entered.clone(), release.clone());
@@ -267,9 +267,9 @@ async fn usage_discovery_fetch_and_daemon_handshake_reconnect_cross_real_ipc() {
             },
             |input, _| async move {
                 Ok(serde_json::to_value(
-                    paseo_plugin::usage::Report::Available {
+                    psess_plugin::usage::Report::Available {
                         plan_label: Some("Local".into()),
-                        windows: vec![paseo_plugin::usage::window_from_used_pct(
+                        windows: vec![psess_plugin::usage::window_from_used_pct(
                             "daily",
                             "Daily",
                             input["used"].as_f64(),
@@ -297,17 +297,17 @@ async fn usage_discovery_fetch_and_daemon_handshake_reconnect_cross_real_ipc() {
     for id in ["first", "reconnected"] {
         host.send(json!({"type":"invoke","requestId":id,"method":"daemon.info"}))
             .await;
-        let hello = host.take(|m| m["type"] == "paseo_frame").await;
+        let hello = host.take(|m| m["type"] == "psess_frame").await;
         assert_eq!(hello["isBinary"], false);
         let hello: Value = serde_json::from_str(hello["data"].as_str().unwrap()).unwrap();
         assert!(hello.to_string().contains("plugin:integration"));
         let wire = json!({"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"marker":id}}});
-        host.send(json!({"type":"paseo_frame","isBinary":false,"data":wire.to_string()}))
+        host.send(json!({"type":"psess_frame","isBinary":false,"data":wire.to_string()}))
             .await;
         let response = host.take(|m| m["requestId"] == id).await;
         assert_eq!(response["type"], "result", "{response}");
         assert_eq!(response["output"]["marker"], id);
-        host.send(json!({"type":"paseo_close"})).await;
+        host.send(json!({"type":"psess_close"})).await;
     }
     host.stop().await;
 }

@@ -64,7 +64,7 @@ live_design! {
         }
         draw_text: {
             // Flutter `height: 1.4` over the family's natural 1.3 line.
-            text_style: <PASEO_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.077 }
+            text_style: <PSESS_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.077 }
             fn get_color(self) -> vec4 {
                 return mix(self.color, self.color_empty, self.empty);
             }

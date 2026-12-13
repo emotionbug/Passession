@@ -174,14 +174,14 @@ impl WebView {
         RUNTIME.as_ref().map_err(Clone::clone)?;
         let parent = parent_handle(window).ok_or("No Makepad window for WebView2")?;
         let state_override =
-            std::env::var_os("PASEO_GUI_STATE_DIR").is_some_and(|dir| !dir.is_empty());
+            std::env::var_os("PSESS_GUI_STATE_DIR").is_some_and(|dir| !dir.is_empty());
         let app_data = if state_override {
             crate::paths::app_paths().support_dir.clone()
         } else {
             dirs::data_local_dir()
                 .ok_or("No local app data directory for WebView2")?
-                .join("Paseo")
-                .join("Paseo Sessions")
+                .join("PSESS")
+                .join("PSESS Sessions")
         };
         let user_data = Wide::new(app_data.join("WebView2"));
         let clip = unsafe {

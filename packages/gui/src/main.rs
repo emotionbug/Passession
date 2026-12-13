@@ -4,20 +4,29 @@
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    if let Err(error) = paseo_gui_platform::desktop::component_store::bootstrap_process(&argv) {
-        if argv
-            .get(1)
-            .is_some_and(|arg| arg == "--component-tailnet-probe")
-        {
-            eprintln!("Component probe failed: {error:#}");
-        } else {
-            paseo_gui_platform::desktop::component_store::report_startup_error(&error);
+    {
+        use psess_gui_platform::{desktop::component_store, paths};
+
+        let probe = matches!(
+            argv.get(1).map(String::as_str),
+            Some("--component-identity" | "--component-tailnet-probe")
+        );
+        if !probe && let Err(error) = paths::prepare_desktop_support() {
+            paths::report_migration_error(&error);
+            std::process::exit(1);
         }
-        std::process::exit(1);
+        if let Err(error) = component_store::bootstrap_process(&argv) {
+            if probe {
+                eprintln!("Component probe failed: {error:#}");
+            } else {
+                component_store::report_startup_error(&error);
+            }
+            std::process::exit(1);
+        }
     }
     // Makepad 1.0 opens packaged `makepad/<crate>/resources` relative to the working
-    // directory; launchers (desktop entries, `paseo://` handlers, shortcuts, updater
-    // relaunches) do not set one. Relative path arguments (`paseo-sessions ./project`) are
+    // directory; launchers (desktop entries, `psess://` handlers, shortcuts, updater
+    // relaunches) do not set one. Relative path arguments (`psess-sessions ./project`) are
     // made absolute against the original directory first.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut argv = argv;
@@ -43,11 +52,11 @@ fn main() {
     }
     // A second launch forwards its argv (deep links, project paths) to the running primary
     // instance and exits with the code the primary reports.
-    if let paseo_gui_platform::Bootstrap::Forwarded { exit_code } =
-        paseo_gui_platform::bootstrap_process(&argv)
+    if let psess_gui_platform::Bootstrap::Forwarded { exit_code } =
+        psess_gui_platform::bootstrap_process(&argv)
     {
         std::process::exit(exit_code);
     }
-    paseo_gui::app::set_launch_args(argv);
-    paseo_gui::app::app_main();
+    psess_gui::app::set_launch_args(argv);
+    psess_gui::app::app_main();
 }

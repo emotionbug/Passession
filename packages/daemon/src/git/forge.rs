@@ -1,7 +1,7 @@
 //! Native forge adapters. Commands remain injectable; no daemon/transport state is retained.
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use paseo_client::process::{CommandOutput, CommandSpec};
+use psess_client::process::{CommandOutput, CommandSpec};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -75,7 +75,7 @@ impl ForgeIo for NativeForgeIo {
             return crate::git::command::run(cwd, &spec.args, &spec.env, cancel, limit, timeout)
                 .await;
         }
-        paseo_client::process::run(spec, limit, timeout, cancel).await
+        psess_client::process::run(spec, limit, timeout, cancel).await
     }
     async fn http(
         &self,

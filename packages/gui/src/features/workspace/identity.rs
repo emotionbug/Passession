@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn initial_uses_last_segment() {
-        assert_eq!(project_initial("~/code/paseo"), "P");
+        assert_eq!(project_initial("~/code/psess"), "P");
         assert_eq!(project_initial("  "), "?");
         assert_eq!(project_initial("한글"), "한");
     }

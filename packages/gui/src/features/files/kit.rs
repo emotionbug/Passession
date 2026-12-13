@@ -22,7 +22,7 @@ use crate::theme::Typography;
 live_design! {
     use link::theme::*;
     use link::shaders::*;
-    use crate::common::paint::PaseoPainter;
+    use crate::common::paint::PsessPainter;
 
     pub DrawFilesImage = {{DrawFilesImage}} {
         texture image: texture2d
@@ -41,7 +41,7 @@ live_design! {
     }
 
     pub FilesKit = {{Kit}} {
-        painter: <PaseoPainter> {}
+        painter: <PsessPainter> {}
         image: <DrawFilesImage> {}
         text_bold: { text_style: <THEME_FONT_BOLD> { line_spacing: 1.2 } }
         text_italic: { text_style: <THEME_FONT_ITALIC> { line_spacing: 1.2 } }

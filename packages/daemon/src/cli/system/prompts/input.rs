@@ -18,7 +18,7 @@ impl Input {
     pub fn open() -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel(1);
         std::thread::Builder::new()
-            .name("paseo-cli-stdin".into())
+            .name("psess-cli-stdin".into())
             .spawn(move || {
                 let stdin = io::stdin();
                 let mut stdin = stdin.lock();

@@ -4,16 +4,16 @@ use super::{
     hint, separator,
 };
 use crate::common::{PanelTarget, TabPlacement, UiContext, json as j, paint::rect, tr, tr_args};
-use crate::shell::{PaseoShell, commands, ui::Ui};
+use crate::shell::{PsessShell, commands, ui::Ui};
 use makepad_widgets::*;
-use paseo_gui_core::CoreError;
+use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 
 const PAGE_SIZE: usize = 8;
 const SCOPES: [&str; 3] = ["session", "project", "host"];
 const MODES: [&str; 2] = ["relevant", "pinned"];
 
-pub(crate) fn open(shell: &mut PaseoShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
+pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some(owner) = desk::binding::Session::new(&ui.state, &target) else {
         ui.toast(tr("work.unavailable"), true);
         return;

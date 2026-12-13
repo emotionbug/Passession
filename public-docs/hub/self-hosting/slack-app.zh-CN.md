@@ -28,7 +28,7 @@ Slack 可以通过两种方式连接 Hub：
 把机器人邀请到每个它需要关注的频道：
 
 ```text
-/invite @Paseo
+/invite @PSESS
 ```
 
 现在编写一个 [Slack 触发器](/docs/hub/triggers/slack)。
@@ -45,8 +45,8 @@ Slack 调用：
 
 | Provider 设置 | Hub URL                                               |
 | ------------- | ----------------------------------------------------- |
-| Redirect URL  | `<PASEO_HUB_APP_URL>/api/integrations/slack/callback` |
-| Request URL   | `<PASEO_HUB_APP_URL>/api/integrations/slack/events`   |
+| Redirect URL  | `<PSESS_HUB_APP_URL>/api/integrations/slack/callback` |
+| Request URL   | `<PSESS_HUB_APP_URL>/api/integrations/slack/events`   |
 
 请从 Hub 发起安装。只从 Slack 发起的安装不会绑定到任何 Hub 组织。
 

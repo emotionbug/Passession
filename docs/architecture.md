@@ -1,6 +1,6 @@
 # Architecture
 
-Paseo is a native client/server system. **Rust owns the daemon, the CLI and the Linux, macOS, Windows, Android and iOS clients** (Makepad 1.0.0 widgets). Desktop can start an independent local daemon. Mobile clients connect to a desktop/server daemon and do not ship or start one.
+PSESS is a native client/server system. **Rust owns the daemon, the CLI and the Linux, macOS, Windows, Android and iOS clients** (Makepad 1.0.0 widgets). Desktop can start an independent local daemon. Mobile clients connect to a desktop/server daemon and do not ship or start one.
 
 ```text
 Rust desktop client ── optional `daemon ensure` ── Rust lifecycle/supervisor
@@ -14,7 +14,7 @@ Rust CLI / external Rust SDK ─────────────────
                                                   └─ optional native plugin executables
 ```
 
-Paseo's runtime, SDKs and build tools require neither Node, Electron, nor Chromium. Optional backend plugins run as native executables with bounded JSONL IPC. External provider programs retain their own installation and runtime requirements.
+PSESS's runtime, SDKs and build tools require neither Node, Electron, nor Chromium. Optional backend plugins run as native executables with bounded JSONL IPC. External provider programs retain their own installation and runtime requirements.
 
 ## Ownership
 
@@ -36,17 +36,17 @@ Paseo's runtime, SDKs and build tools require neither Node, Electron, nor Chromi
 | Terminal emulation          | `packages/terminal`                                                                    | Ghostty VT engine shared by daemon screens, terminal tabs and logs                        |
 | Packaging                   | `xtask/src`, `packaging/`                                                              | Native runtime assets, installers, provenance, updates, attributions                      |
 
-Paths in the daemon rows are relative to `packages/daemon/src` unless otherwise shown. The client (`paseo-client`), shared protocol (`paseo-protocol`), relay (`paseo-relay`), plugin SDK (`paseo-plugin`), highlighting (`paseo-highlight`) and terminal emulation (`paseo-terminal`, wrapping Ghostty's `libghostty-vt`) are Rust workspace crates. `paseo-xtask` owns development and release commands. The unused website source is removed; Markdown documentation remains in the repository.
+Paths in the daemon rows are relative to `packages/daemon/src` unless otherwise shown. The client (`psess-client`), shared protocol (`psess-protocol`), relay (`psess-relay`), plugin SDK (`psess-plugin`), highlighting (`psess-highlight`) and terminal emulation (`psess-terminal`, wrapping Ghostty's `libghostty-vt`) are Rust workspace crates. `psess-xtask` owns development and release commands. The unused website source is removed; Markdown documentation remains in the repository.
 
 ## Protocol and persistence
 
-The existing JSON request/response and event contracts, binary stream framing, request IDs, session IDs, provider-native session identity, and configuration formats are preserved. `packages/protocol` supplies Rust wire types, validation and shared cryptography for the daemon and, through `paseo-client`, for the native client. Compatibility work must still exercise the wire boundary against older daemons and clients, not just compile one side.
+The existing JSON request/response and event contracts, binary stream framing, request IDs, session IDs, provider-native session identity, and configuration formats are preserved. `packages/protocol` supplies Rust wire types, validation and shared cryptography for the daemon and, through `psess-client`, for the native client. Compatibility work must still exercise the wire boundary against older daemons and clients, not just compile one side.
 
-The default daemon home is `~/.paseo`. `PASEO_HOME` and CLI `--home` select another instance. State remains in that home: `config.json`, agent/session records and history, project/workspace records, schedules, plugin configuration, credentials and runtime bookkeeping. A UI cutover is not permission to delete, reset, or relocate a user's state. Checkout development defaults to `.dev/paseo-home` and `127.0.0.1:6768`, separate from the ordinary `6767` endpoint.
+The default daemon home is `~/.psess`. `PSESS_HOME` and CLI `--home` select another instance. State remains in that home: `config.json`, agent/session records and history, project/workspace records, schedules, plugin configuration, credentials and runtime bookkeeping. A UI cutover is not permission to delete, reset, or relocate a user's state. Checkout development defaults to `.dev/psess-home` and `127.0.0.1:6768`, separate from the ordinary `6767` endpoint.
 
 A client disconnect does not end a provider turn or archive a session. Daemon-owned operations must survive socket replacement. Request failures, persistence failures, and unsupported capabilities are visible; the client must not acknowledge a durable mutation before it succeeds.
 
-Embedded Tailscale is a client transport, not an OS VPN or a replacement daemon. One app-owned node is shared across windows; `gui-platform` supplies its OS-backed encryption key, `paseo-tailnet` owns encrypted state and the pinned native engine, and `gui-core` owns host admission and lifecycle. Explicitly selected tailnet hosts cannot fall back to saved Normal/relay alternatives. Normal hosts and unrelated public HTTP remain usable at the same time. Host HTTP uses the same network boundary; daemon credentials are restricted to the admitted origin and never follow externally initiated redirect/icon chains.
+Embedded Tailscale is a client transport, not an OS VPN or a replacement daemon. One app-owned node is shared across windows; `gui-platform` supplies its OS-backed encryption key, `psess-tailnet` owns encrypted state and the pinned native engine, and `gui-core` owns host admission and lifecycle. Explicitly selected tailnet hosts cannot fall back to saved Normal/relay alternatives. Normal hosts and unrelated public HTTP remain usable at the same time. Host HTTP uses the same network boundary; daemon credentials are restricted to the admitted origin and never follow externally initiated redirect/icon chains.
 
 The node outlives focus changes: regaining focus keeps a responsive node and starts one only when none is running, and the 5 s status poll drops tailnet routes only after three consecutive transient failures (`Starting` during a network rebind, a stalled native call) or at once for a terminal state (sign-in, approval, stopped). A slow native close is waited out, and the next start waits for any drain still holding the state lease, so it never fails as "in use" or creates a second Go node. The lease is a non-blocking `flock` on Unix and `File::try_lock` elsewhere: Rust 1.93's `File::try_lock` and `File::lock` return `Unsupported` on Android, which would fail every start there. Only contention is reported as "in use"; any other lock failure is its own error. Pause disconnects the node until Resume without changing the saved setting, so a restarted app is not paused; Stop is Settings' disconnect and persists Embedded Tailscale off. Android offers these controls in its foreground-service notification. Desktop and iOS expose them in Settings; quitting the desktop app ends its embedded node, not the local daemon. On iOS, entering the background begins one UIKit background task, ended on reactivation or expiration, so the node and host links survive the system-granted grace (about 30 s). iOS suspends the app after that grace; on return the foreground `ensure` starts a node if none is running.
 
@@ -56,7 +56,7 @@ The node outlives focus changes: regaining focus keeps a responsive node and sta
 
 The primary navigation tree is **host → directory → session**. Keys include host identity: equal paths on two machines must not merge. Empty directories remain visible. Search temporarily reveals ancestors without overwriting saved collapse state. Sessions open directly as tabs without an intermediate workspace or nested session tab bar. Internal `workspaceId` records remain durable directory owners for protocol, history and runtime state; they are not exposed as a product creation or selection concept.
 
-File operations use the selected host. New Session and Add Project browse host-side directories through the daemon, never client-device paths. New work reuses an existing directory, including a user-managed Git worktree; Paseo does not create, restore or remove worktrees. Markdown and source editing are native views. Git Log reads commit history, while Commit reviews and submits selected changes; patch bodies load on demand.
+File operations use the selected host. New Session and Add Project browse host-side directories through the daemon, never client-device paths. New work reuses an existing directory, including a user-managed Git worktree; PSESS does not create, restore or remove worktrees. Markdown and source editing are native views. Git Log reads commit history, while Commit reviews and submits selected changes; patch bodies load on demand.
 
 ## Rendering
 
@@ -95,9 +95,9 @@ A notification click or agent link raises the app and routes into the first wind
 
 ## Browser client
 
-Host Overview → Host Configuration → **Enable web UI** sets `daemon.web.enabled` (off by default). The daemon applies changes without restarting. `PASEO_WEB_ENABLED` overrides the persisted setting for the lifetime of the process.
+Host Overview → Host Configuration → **Enable web UI** sets `daemon.web.enabled` (off by default). The daemon applies changes without restarting. `PSESS_WEB_ENABLED` overrides the persisted setting for the lifetime of the process.
 
-The daemon serves the Makepad WebAssembly client at `/` on its existing HTTP listener. `cargo xtask build-web` builds the release bundle in `.dev/build/web` and records its version, source commit and digest in `.dev/build/web-build.json`; daemon runtime staging copies the bundle to `web/` beside the executable. Release runtimes (the desktop apps' bundled daemon and the standalone daemon packages) accept only a bundle built from their own release source; the Docker image ships none. Set `PASEO_WEB_DIR` to an absolute bundle path for development. A daemon runtime without those assets still works; its web entry point returns 404 even if enabled.
+The daemon serves the Makepad WebAssembly client at `/` on its existing HTTP listener. `cargo xtask build-web` builds the release bundle in `.dev/build/web` and records its version, source commit and digest in `.dev/build/web-build.json`; daemon runtime staging copies the bundle to `web/` beside the executable. Release runtimes (the desktop apps' bundled daemon and the standalone daemon packages) accept only a bundle built from their own release source; the Docker image ships none. Set `PSESS_WEB_DIR` to an absolute bundle path for development. A daemon runtime without those assets still works; its web entry point returns 404 even if enabled.
 
 The static bundle is public on allowed hosts. All browser control goes through the same-origin `/ws` connection with the existing `hello` authentication. For password-protected access, use TLS or a trusted network. See the [security policy](../SECURITY.md#browser-ui).
 
@@ -111,7 +111,7 @@ OMP's `ask` tool can send an HTML form. The daemon shows it as a question card (
 
 OMP flags rules such as required fields, patterns and number ranges without refusing the answer. The card lets every field be left as it is; the request sets `metadata.formRulesAdvisory` so clients showing the HTML do not block submission on those rules. Dismiss still cancels the form.
 
-Where an OS web view is available, the card shows that HTML (`paseo_gui_platform::webview`, one backend per platform behind the same `WebView` API and the shared `bridge.js`). The view is clipped by a container sized to the visible part of the card, with the page positioned inside it:
+Where an OS web view is available, the card shows that HTML (`psess_gui_platform::webview`, one backend per platform behind the same `WebView` API and the shared `bridge.js`). The view is clipped by a container sized to the visible part of the card, with the page positioned inside it:
 
 - Linux: WebKitGTK 4.1, loaded at run time so the app starts without it, in a GTK window reparented into a child of the Makepad X11 window; GLib runs from the row's 16 ms timer.
 - Windows: WebView2 (Evergreen Runtime) in a child window of Makepad's window; the loader is linked statically.

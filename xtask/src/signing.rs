@@ -726,12 +726,12 @@ pub fn nsis_inventory(payload: &Path, directory: &Path) -> Result<(PathBuf, Path
         }
     }
     files.extend(["Uninstall.exe".to_owned(), INVENTORY.to_owned()]);
-    let mut source = String::from("!macro PaseoCheckOwnedFiles\n");
+    let mut source = String::from("!macro PsessCheckOwnedFiles\n");
     for member in &files {
         let escaped = nsis_quote(member);
-        source.push_str(&format!("  IfFileExists \"$INSTDIR\\{escaped}\" 0 +3\n    Push \"{escaped}\"\n    Call PaseoCheckOwnedFile\n"));
+        source.push_str(&format!("  IfFileExists \"$INSTDIR\\{escaped}\" 0 +3\n    Push \"{escaped}\"\n    Call PsessCheckOwnedFile\n"));
     }
-    source.push_str("!macroend\n\n!macro PaseoRemoveOwnedFiles\n");
+    source.push_str("!macroend\n\n!macro PsessRemoveOwnedFiles\n");
     for member in &files {
         source.push_str(&format!("  Delete \"$INSTDIR\\{}\"\n", nsis_quote(member)));
     }
@@ -865,7 +865,7 @@ mod tests {
         let crt = arm64_crt(temp.path());
         let payload = temp.path().join("payload");
         image(
-            &payload.join("paseo_sessions.exe"),
+            &payload.join("psess-sessions.exe"),
             0xaa64,
             &["VCRUNTIME140.dll"],
             &["MSVCP140.dll"],

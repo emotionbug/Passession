@@ -14,13 +14,13 @@ nav: 会话与目录
 
 选择 **New Session**，选择主机和项目，或浏览到主机上的现有目录，然后选择模型并输入任务。Chat 直接启动会话。需要交互式 shell 时，选择 **Launch → Terminal**。
 
-多个会话可以使用同一目录，并共享其中的文件。并行运行 Agent 时应协调编辑范围。Paseo 不会为会话创建、切换、清理或删除 Git worktree。已有的 Git worktree 可以像其他本地目录一样使用；其分支和目录由你自己的 Git 工作流管理。
+多个会话可以使用同一目录，并共享其中的文件。并行运行 Agent 时应协调编辑范围。PSESS 不会为会话创建、切换、清理或删除 Git worktree。已有的 Git worktree 可以像其他本地目录一样使用；其分支和目录由你自己的 Git 工作流管理。
 
 从终端启动：
 
 ```bash
-paseo run --cwd ~/dev/my-app "implement authentication"
-paseo run --cwd ~/dev/my-app "review the changes"
+psess run --cwd ~/dev/my-app "implement authentication"
+psess run --cwd ~/dev/my-app "review the changes"
 ```
 
 Agent 创建另一个 Agent 时，父子关系与目录选择相互独立。参见[并行任务](/docs/parallel-development)和 [MCP](/docs/mcp#mental-model)。
@@ -40,12 +40,12 @@ Agent 创建另一个 Agent 时，父子关系与目录选择相互独立。参�
 使用 [CLI 项目命令](/docs/cli#projects)注册、列出或重命名项目：
 
 ```bash
-paseo project create ~/dev/my-app
-paseo project ls
+psess project create ~/dev/my-app
+psess project ls
 ```
 
 ## 历史与文件
 
 关闭标签页只关闭视图，不会归档会话、停止服务或删除文件。历史记录重新打开同一段对话。现有的会话 ID、草稿和历史继续保留，包括目录位于 Git worktree 中的会话。
 
-使用 **Git Log** 查看提交，用 **Commit** 审查并提交选定改动。源码和 Markdown 文件可在会话旁打开。具名命令和开发服务配置在 [`paseo.json`](/docs/worktrees#scripts-and-services) 中，其输出为只读日志。网页项目使用外部浏览器；原生客户端没有内嵌浏览器。
+使用 **Git Log** 查看提交，用 **Commit** 审查并提交选定改动。源码和 Markdown 文件可在会话旁打开。具名命令和开发服务配置在 [`psess.json`](/docs/worktrees#scripts-and-services) 中，其输出为只读日志。网页项目使用外部浏览器；原生客户端没有内嵌浏览器。

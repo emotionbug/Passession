@@ -43,7 +43,7 @@ pub(super) fn check_noninteractive(command: &str, m: &ArgMatches) -> Result<()> 
     if command == "chat" && std::io::stdin().is_terminal() {
         return Err(error(
             "INTERACTIVE_REQUIRED",
-            "Interactive terminal chat is not included. Pipe newline-separated prompts to paseo chat, or use paseo run/send and Paseo Desktop.",
+            "Interactive terminal chat is not included. Pipe newline-separated prompts to psess chat, or use psess run/send and PSESS Desktop.",
         ));
     }
     if command == "import" && string(m, "id").is_none() {
@@ -129,7 +129,7 @@ async fn launch_config(m: &ArgMatches, context: &Context, client: &DaemonClient)
     Ok(launch)
 }
 async fn caller(client: &DaemonClient, context: &Context) -> Result<Option<String>> {
-    let Some(id) = std::env::var("PASEO_AGENT_ID")
+    let Some(id) = std::env::var("PSESS_AGENT_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
     else {
@@ -465,7 +465,7 @@ pub(super) async fn import(
         .ok_or_else(|| {
             error(
                 "MISSING_PROVIDER",
-                "Provider is required. Use paseo import --provider <provider> <id>",
+                "Provider is required. Use psess import --provider <provider> <id>",
             )
         })?
         .trim();
@@ -574,7 +574,7 @@ pub(super) async fn chat(
         let subscription_id = subscription["subscriptionId"]
             .as_str()
             .ok_or_else(|| anyhow!("Host did not assign timeline ownership"))?;
-        let turn:Result<()>=async{send_turn(client,context,id,message).await?;let waiting=wait(client,context,id,Duration::ZERO);tokio::pin!(waiting);loop{tokio::select!{state=&mut waiting=>{let state=state?;if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&state)?)?;}else{if let Some(message)=state["lastMessage"].as_str(){super::super::output::stdout(&format!("{}: {message}",text(current,"provider")))?;}match text(&state,"status"){"error"=>eprintln!("{}",state["error"].as_str().unwrap_or("Agent failed")),"permission"=>super::super::output::stdout("Respond to the permission request in Paseo.")?,"timeout"=>super::super::output::stdout("Agent is still running; follow it in Paseo.")?,_=>{}}}break;},event=events.recv()=>{let event=event?;if event["payload"]["subscriptionId"]!=subscription_id{continue;}let update=&event["payload"]["event"];if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&event)?)?;}else if update["type"]=="timeline"&&update["item"]["type"]=="tool_call"{super::super::output::stdout(&format!("[{}] {}",text(&update["item"],"name"),update["item"]["status"].as_str().unwrap_or("started")))?;}else if update["type"]=="permission_requested"{super::super::output::stdout(&format!("Permission needed: {}. Respond in Paseo.",text(&update["request"],"name")))?;}}}}Ok(())}.await;
+        let turn:Result<()>=async{send_turn(client,context,id,message).await?;let waiting=wait(client,context,id,Duration::ZERO);tokio::pin!(waiting);loop{tokio::select!{state=&mut waiting=>{let state=state?;if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&state)?)?;}else{if let Some(message)=state["lastMessage"].as_str(){super::super::output::stdout(&format!("{}: {message}",text(current,"provider")))?;}match text(&state,"status"){"error"=>eprintln!("{}",state["error"].as_str().unwrap_or("Agent failed")),"permission"=>super::super::output::stdout("Respond to the permission request in PSESS.")?,"timeout"=>super::super::output::stdout("Agent is still running; follow it in PSESS.")?,_=>{}}}break;},event=events.recv()=>{let event=event?;if event["payload"]["subscriptionId"]!=subscription_id{continue;}let update=&event["payload"]["event"];if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&event)?)?;}else if update["type"]=="timeline"&&update["item"]["type"]=="tool_call"{super::super::output::stdout(&format!("[{}] {}",text(&update["item"],"name"),update["item"]["status"].as_str().unwrap_or("started")))?;}else if update["type"]=="permission_requested"{super::super::output::stdout(&format!("Permission needed: {}. Respond in PSESS.",text(&update["request"],"name")))?;}}}}Ok(())}.await;
         let released = client.release_subscription(subscription_id).await;
         if context.cancel.is_cancelled() {
             break;

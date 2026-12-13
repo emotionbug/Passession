@@ -1,4 +1,4 @@
-//! Native lifecycle ownership. paseo.pid is shared with older Node supervisors.
+//! Native lifecycle ownership. Only psess.pid grants lifecycle authority.
 mod identity;
 mod lock;
 pub(crate) mod managed;
@@ -96,7 +96,7 @@ fn not_ready(home: &Path, instance: &DaemonInstance) -> anyhow::Error {
     error(
         "DAEMON_NOT_READY",
         format!(
-            "Daemon PID {} remains running but is not ready for {}.\nLogs: {}\nStatus: paseo daemon status --home {:?}\nStop: paseo daemon stop --home {:?}",
+            "Daemon PID {} remains running but is not ready for {}.\nLogs: {}\nStatus: psess daemon status --home {:?}\nStop: psess daemon stop --home {:?}",
             instance.pid,
             home.display(),
             daemon_log_path(home).display(),
@@ -124,7 +124,7 @@ pub async fn wait_for_daemon_ready(
             error(
                 "DAEMON_NOT_RUNNING",
                 format!(
-                    "Daemon is not running for {}. Start with: paseo daemon start --home {:?}",
+                    "Daemon is not running for {}. Start with: psess daemon start --home {:?}",
                     home.display(),
                     home
                 ),
@@ -193,19 +193,20 @@ pub async fn start_daemon_instance(
             exit_code: None,
         });
     }
+    managed::check_launch(&options.home).await?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("__supervisor")
         .arg("--home")
         .arg(&options.home)
-        .env("PASEO_HOME", &options.home)
+        .env("PSESS_HOME", &options.home)
         .env(
-            "PASEO_NATIVE_OPTIONS",
+            "PSESS_NATIVE_OPTIONS",
             serde_json::to_string(&options.options)?,
         )
-        .env_remove("PASEO_HOST")
-        .env_remove("PASEO_NATIVE_SUPERVISOR")
-        .env_remove("PASEO_NATIVE_TOKEN");
+        .env_remove("PSESS_HOST")
+        .env_remove("PSESS_NATIVE_SUPERVISOR")
+        .env_remove("PSESS_NATIVE_TOKEN");
     if !options.deployment && !options.foreground {
         for key in MANAGED_SETTING_KEYS {
             command.env_remove(key);
@@ -462,7 +463,7 @@ pub async fn stop_daemon_instance(
     let verified = identity::verified(&instance)?;
     if instance.listen.is_some() && (!verified || cfg!(windows)) {
         let mut connect =
-            crate::client::ConnectOptions::new(paseo_client::DaemonTarget::Instance {
+            crate::client::ConnectOptions::new(psess_client::DaemonTarget::Instance {
                 home: home.to_owned(),
             });
         connect.instance = Some(instance.clone());
@@ -553,32 +554,32 @@ pub async fn stop_daemon_instance(
 }
 
 const MANAGED_SETTING_KEYS: &[&str] = &[
-    "PASEO_APP_BASE_URL",
-    "PASEO_CORS_ORIGINS",
-    "PASEO_GIT_MAX_PROCESSES_PER_SECOND",
-    "PASEO_GIT_MAX_PROCESS_CONCURRENCY",
-    "PASEO_HOSTNAMES",
-    "PASEO_LISTEN",
-    "PASEO_LOG_CONSOLE_FORMAT",
-    "PASEO_LOG_CONSOLE_LEVEL",
-    "PASEO_LOG_FILE_ROTATE_COUNT",
-    "PASEO_LOG_FILE_ROTATE_SIZE",
-    "PASEO_LOG_FORMAT",
-    "PASEO_LOG_LEVEL",
-    "PASEO_PASSWORD",
-    "PASEO_PLUGIN_REGISTRY",
-    "PASEO_RELAY_ENABLED",
-    "PASEO_RELAY_ENDPOINT",
-    "PASEO_RELAY_PUBLIC_ENDPOINT",
-    "PASEO_RELAY_PUBLIC_USE_TLS",
-    "PASEO_RELAY_USE_TLS",
-    "PASEO_SERVICE_PROXY_ENABLED",
-    "PASEO_SERVICE_PROXY_LISTEN",
-    "PASEO_SERVICE_PROXY_PUBLIC_BASE_URL",
-    "PASEO_TRUSTED_PROXIES",
-    "PASEO_WEB_DIR",
-    "PASEO_WEB_ENABLED",
-    "PASEO_WEB_UI_DIST_DIR",
-    "PASEO_WEB_UI_ENABLED",
+    "PSESS_APP_BASE_URL",
+    "PSESS_CORS_ORIGINS",
+    "PSESS_GIT_MAX_PROCESSES_PER_SECOND",
+    "PSESS_GIT_MAX_PROCESS_CONCURRENCY",
+    "PSESS_HOSTNAMES",
+    "PSESS_LISTEN",
+    "PSESS_LOG_CONSOLE_FORMAT",
+    "PSESS_LOG_CONSOLE_LEVEL",
+    "PSESS_LOG_FILE_ROTATE_COUNT",
+    "PSESS_LOG_FILE_ROTATE_SIZE",
+    "PSESS_LOG_FORMAT",
+    "PSESS_LOG_LEVEL",
+    "PSESS_PASSWORD",
+    "PSESS_PLUGIN_REGISTRY",
+    "PSESS_RELAY_ENABLED",
+    "PSESS_RELAY_ENDPOINT",
+    "PSESS_RELAY_PUBLIC_ENDPOINT",
+    "PSESS_RELAY_PUBLIC_USE_TLS",
+    "PSESS_RELAY_USE_TLS",
+    "PSESS_SERVICE_PROXY_ENABLED",
+    "PSESS_SERVICE_PROXY_LISTEN",
+    "PSESS_SERVICE_PROXY_PUBLIC_BASE_URL",
+    "PSESS_TRUSTED_PROXIES",
+    "PSESS_WEB_DIR",
+    "PSESS_WEB_ENABLED",
+    "PSESS_WEB_UI_DIST_DIR",
+    "PSESS_WEB_UI_ENABLED",
     "PORT",
 ];

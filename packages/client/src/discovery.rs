@@ -14,7 +14,7 @@ pub(crate) async fn listen(
     loop {
         let bytes = tokio::select! {
             _ = cancel.cancelled() => return Err(ClientError::new("DAEMON_REQUEST_CANCELLED", "Connection cancelled").into()),
-            result = tokio::fs::read(home.join("paseo.pid")) => result.map_err(|error| ClientError::new("DAEMON_NOT_RUNNING", format!("Cannot discover daemon in {}: {error}", home.display())))?,
+            result = tokio::fs::read(home.join("psess.pid")) => result.map_err(|error| ClientError::new("DAEMON_NOT_RUNNING", format!("Cannot discover daemon in {}: {error}", home.display())))?,
         };
         let record: Value = serde_json::from_slice(&bytes)?;
         if let Some(listen) = record["listen"].as_str().filter(|s| !s.is_empty()) {
