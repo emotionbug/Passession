@@ -255,6 +255,11 @@ impl Cx {
     
     fn inner_key_focus_change(&mut self) {
         if let Some((prev, focus)) = self.keyboard.cycle_key_focus_changed(){
+            #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+            {
+                self.os.focus_generation = self.os.focus_generation.wrapping_add(1);
+                self.linux_clear_text_input(prev);
+            }
             self.clear_text_selection(prev);
             self.inner_call_event_handler(&Event::KeyFocus(KeyFocusEvent {
                 prev,
@@ -589,6 +594,54 @@ mod window_keyboard_tests {
         assert!(!cx.has_key_focus(remapped));
         type_text(&mut cx, first.window_id(), "closed-editor");
         assert_eq!(editors.borrow()[0].1, "ac");
+    }
+
+    #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+    #[test]
+    fn linux_preedit_survives_redraw_but_never_crosses_window_focus() {
+        use crate::ime_composer::CompositionUpdate;
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        let seen = edits.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            if let Event::TextIme(edit) = event {
+                seen.borrow_mut().push((cx.keyboard_event_window, edit.text.clone(), edit.composing));
+                let (anchor, caret) = edit.selection_utf8();
+                cx.update_text_input(cx.keyboard.key_focus, 13, &edit.text, anchor, caret, false, false, false);
+            }
+        }));
+        let a = window(&mut cx);
+        let b = window(&mut cx);
+        let (_pass, list, area) = editor(&mut cx, a.window_id());
+        let (_other, _list, field) = editor(&mut cx, b.window_id());
+        cx.set_window_keyboard_focus(a.window_id(), true);
+        cx.set_key_focus(area);
+        cx.call_event_handler(&Event::Signal);
+        cx.update_text_input(area, 13, "one:", 4, 4, false, false, false);
+        let preedit = |text: &str| CompositionUpdate {
+            composition: Some(text.to_owned()), ..Default::default()
+        };
+        cx.linux_compose(a.window_id(), preedit("ㅎ"));
+        cx.draw_lists[list.id()].redraw_id = 2;
+        let remapped = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: 2 });
+        cx.update_area_refs(area, remapped);
+        cx.linux_compose(a.window_id(), preedit("하"));
+        cx.linux_compose(b.window_id(), preedit("wrong"));
+        cx.linux_compose(a.window_id(), CompositionUpdate {
+            result: Some("한".into()), ..preedit("ㄱ")
+        });
+        cx.set_window_keyboard_focus(b.window_id(), true);
+        cx.set_key_focus(field);
+        cx.call_event_handler(&Event::Signal);
+        cx.update_text_input(field, 14, "two:", 4, 4, false, false, false);
+        cx.linux_compose(a.window_id(), CompositionUpdate {
+            result: Some("글".into()), ..Default::default()
+        });
+        assert_eq!(edits.borrow().as_slice(), &[
+            (Some(a.window_id()), "one:ㅎ".into(), Some((4, 5))),
+            (Some(a.window_id()), "one:하".into(), Some((4, 5))),
+            (Some(a.window_id()), "one:한".into(), None),
+            (Some(a.window_id()), "one:한ㄱ".into(), Some((5, 6))),
+        ]);
     }
 
     #[test]

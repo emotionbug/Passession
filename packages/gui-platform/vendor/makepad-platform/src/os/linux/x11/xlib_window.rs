@@ -3,7 +3,7 @@ use {
         mem,
         cell::Cell,
         rc::Rc,
-        os::raw::{c_ulong, c_long, c_void, c_char},
+        os::raw::{c_ulong, c_long, c_char},
         ptr,
         ffi::{CStr, OsStr},
     },
@@ -25,6 +25,7 @@ use {
 pub struct XlibWindow {
     pub window: Option<c_ulong>,
     pub xic: Option<x11_sys::XIC>,
+    pub(super) ime: super::xim::InputContext,
     pub attributes: Option<x11_sys::XSetWindowAttributes>,
     pub visual_info: Option<x11_sys::XVisualInfo>,
     //pub child_windows: Vec<XlibChildWindow>,
@@ -55,6 +56,7 @@ impl XlibWindow {
         XlibWindow {
             window: None,
             xic: None,
+            ime: Default::default(),
             attributes: None,
             visual_info: None,
             //child_windows: Vec::new(),
@@ -187,23 +189,6 @@ impl XlibWindow {
                 x11_sys::XFlush(display);
             }
             
-            let xim = get_xlib_app_global().xim;
-            let xic = if xim.is_null() {
-                ptr::null_mut()
-            } else {
-                x11_sys::XCreateIC(
-                    xim,
-                    x11_sys::XNInputStyle.as_ptr(),
-                    (x11_sys::XIMPreeditNothing | x11_sys::XIMStatusNothing) as i32,
-                    x11_sys::XNClientWindow.as_ptr(),
-                    window,
-                    x11_sys::XNFocusWindow.as_ptr(),
-                    window,
-                    ptr::null_mut() as *mut c_void
-                )
-            };
-            
-            // Create a window
             get_xlib_app_global().window_map.insert(window, self);
             
             self.attributes = Some(attributes);
@@ -211,7 +196,6 @@ impl XlibWindow {
             self.window = Some(window);
             // PSESS: the next pointer motion defines the current shape on this window too.
             get_xlib_app_global().shown_cursor = None;
-            self.xic = (!xic.is_null()).then_some(xic);
             self.last_window_geom = self.get_window_geom();
             
             let new_geom = self.get_window_geom();
@@ -263,14 +247,12 @@ impl XlibWindow {
     }
     
     pub fn close_window(&mut self) {
-        unsafe {
-            if let Some(ic) = self.xic.take() {
-                x11_sys::XDestroyIC(ic);
-            }
-            x11_sys::XDestroyWindow(get_xlib_app_global().display, self.window.unwrap());
-            self.window = None;
-            // lets remove us from the mapping
-            
+        self.release_ime();
+        if let Some(window) = self.window.take() {
+            let app = get_xlib_app_global();
+            // A programmatic close drops the boxed window before DestroyNotify arrives.
+            app.window_map.remove(&window);
+            unsafe { x11_sys::XDestroyWindow(app.display, window); }
         }
     }
     
@@ -389,7 +371,10 @@ impl XlibWindow {
     }
     
     pub fn set_ime_spot(&mut self, spot: DVec2) {
-        self.ime_spot = spot;
+        if self.ime_spot != spot {
+            self.ime_spot = spot;
+            self.apply_ime_spot();
+        }
     }
     
     pub fn get_position(&self) -> DVec2 {

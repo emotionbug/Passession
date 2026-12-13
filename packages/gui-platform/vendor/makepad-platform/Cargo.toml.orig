@@ -43,7 +43,13 @@ makepad-objc-sys = { path = "../libs/objc-sys", version = "1.0.0" }
 [target.aarch64-apple-tvos.dependencies]
 makepad-objc-sys = { path = "../libs/objc-sys", version = "1.0.0" }
 
-[target.aarch64-unknown-linux-gnu.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+rustix = { version = "1", features = ["event", "fs", "pipe"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ## Note: we must not use local 'path' dependencies on `makepad-jni-sys` or `makepad-android-state`

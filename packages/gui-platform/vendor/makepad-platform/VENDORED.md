@@ -114,6 +114,24 @@ Missing text formats and failed locks do not dereference null or unwind through
 the window procedure. `GlobalUnlock` returning zero on the final successful
 unlock is not a Rust error to unwrap.
 
+## Linux display and input methods
+
+`os/linux/wayland` uses Winit's Wayland-only backend for xdg-shell windows,
+scaling, input, frame callbacks and text-input-v3. It shares the desktop EGL
+renderer, damage tracking, timers and input routing with X11. Clipboard
+transfers and URI drops use a separate Wayland queue on the same display;
+pipe reads and writes never block the UI. A delayed paste belongs to the
+requesting window and focus generation. `PSESS_LINUX_BACKEND=x11` bypasses
+native Wayland. The Studio stdin transport continues to use X11.
+
+Both Wayland preedit and `x11/xim.rs` callbacks publish `TextImeEvent` to
+the focused editor. `ime_composer` mirrors UTF-8 editor offsets and emits
+UTF-16 snapshots. Wayland preedit cursor offsets count bytes; XIM draw
+ranges count characters. Winit's empty preedit immediately before Commit
+does not delete and reinsert a syllable. A change of focused editor retires
+the native composition. XIM servers without callback styles still support
+committed text through the regular input path.
+
 ## macOS input-method composition
 
 `NSTextInputClient` previously retained `setMarkedText` without notifying the

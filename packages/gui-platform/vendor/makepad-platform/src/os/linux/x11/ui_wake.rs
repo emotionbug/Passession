@@ -24,7 +24,9 @@ pub(crate) fn ui_wake() -> &'static UiWake {
 }
 
 pub(crate) fn wake_ui() {
-    ui_wake().notify();
+    if !super::super::wayland::wake() {
+        ui_wake().notify();
+    }
 }
 
 impl UiWake {

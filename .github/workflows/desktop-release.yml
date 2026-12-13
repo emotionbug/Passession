@@ -418,7 +418,7 @@ jobs:
         if: matrix.platform == 'linux' && (matrix.package || contains(matrix.components, 'app') || contains(matrix.components, 'daemon'))
         run: |
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null update
-          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libglx-dev libgl-dev libegl-dev libasound2-dev libpulse-dev libwayland-dev libxss1 libsm6 libice6 dpkg-dev xdg-utils patchelf
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libglx-dev libgl-dev libegl-dev libasound2-dev libpulse-dev libwayland-dev libwayland-egl1 libxkbcommon0 libxss1 libsm6 libice6 dpkg-dev xdg-utils patchelf
       - name: Provision pinned AppImage tools
         if: matrix.package && matrix.platform == 'linux'
         run: cargo xtask appimage-tools

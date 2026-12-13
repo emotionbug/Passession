@@ -113,7 +113,7 @@ OMP flags rules such as required fields, patterns and number ranges without refu
 
 Where an OS web view is available, the card shows that HTML (`psess_gui_platform::webview`, one backend per platform behind the same `WebView` API and the shared `bridge.js`). The view is clipped by a container sized to the visible part of the card, with the page positioned inside it:
 
-- Linux: WebKitGTK 4.1, loaded at run time so the app starts without it, in a GTK window reparented into a child of the Makepad X11 window; GLib runs from the row's 16 ms timer.
+- Linux X11: WebKitGTK 4.1, loaded at run time so the app starts without it, in a GTK window reparented into a child of the Makepad X11 window; GLib runs from the row's 16 ms timer. Native Wayland has no X11 parent and uses the plain question controls instead.
 - Windows: WebView2 (Evergreen Runtime) in a child window of Makepad's window; the loader is linked statically.
 - macOS and iOS: WKWebView in a clipping subview of Makepad's view; page JavaScript is off and the bridge runs in a client content world. AppKit delivers keys and wheel turns aimed at the web view to WebKit instead of Makepad. On iOS a vertical pan over the page scrolls the transcript.
 - Android: the system WebView over Makepad's surface, driven through JNI on the UI thread; JavaScript stays on for the bridge and the CSP blocks the page's own scripts.

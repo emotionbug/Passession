@@ -36,11 +36,13 @@ impl Cx {
         });
         cx.borrow_mut().gpu_info.performance = GpuPerformance::Tier1;
 
-        let opengl_windows = Rc::new(RefCell::new(Vec::new()));
-        let is_stdin_loop = std::env::args().find(|v| v=="--stdin-loop").is_some();
+        let is_stdin_loop = std::env::args().any(|v| v == "--stdin-loop");
         if is_stdin_loop {
             cx.borrow_mut().in_makepad_studio = true;
+        } else if super::super::wayland::run(&cx) {
+            return;
         }
+        let opengl_windows = Rc::new(RefCell::new(Vec::new()));
         init_xlib_app_global(Box::new({
             let cx = cx.clone();
             move | xlib_app,
@@ -50,7 +52,16 @@ impl Cx {
                 }
                 let mut cx = cx.borrow_mut();
                 let mut opengl_windows = opengl_windows.borrow_mut();
-                cx.xlib_event_callback(xlib_app, events, &mut *opengl_windows)
+                let flow = cx.xlib_event_callback(xlib_app, events, &mut opengl_windows);
+                // XFilterEvent runs before the next callback. Activate or retire
+                // its XIC here, including after a focus change in Draw.
+                if !matches!(flow, EventFlow::Exit) {
+                    let (target, reset) = cx.linux_ime_target();
+                    for window in opengl_windows.iter_mut() {
+                        window.xlib_window.set_ime_target(target == Some(window.window_id), reset);
+                    }
+                }
+                flow
             }
         }));
         
@@ -58,7 +69,7 @@ impl Cx {
             OpenglCx::from_egl_platform_display(
                 egl_sys::EGL_PLATFORM_X11_EXT,
                 get_xlib_app_global().display,
-            )
+            ).expect("initializing EGL for X11")
         });
         
         if is_stdin_loop {
@@ -164,7 +175,12 @@ impl Cx {
                 }
                 // ok here we send out to all our childprocesses
                 
-                self.handle_repaint(opengl_windows);
+                self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
+                    if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id) {
+                        window.resize_buffers();
+                        cx.draw_pass_to_window(pass_id, window);
+                    }
+                });
                 // PSESS: upstream polls again after every paint, so an idle window spins the
                 // GUI thread at ~100% CPU. With no next frame, redraw, repaint or platform op
                 // pending, wait in `select` on the X connection and the timers instead.
@@ -176,6 +192,17 @@ impl Cx {
                     return EventFlow::Wait;
                 }
             }
+            input => self.linux_input(input),
+        }
+        EventFlow::Poll
+    }
+
+    // Both desktop transports share Makepad's capture, keyboard and drag routing.
+    pub(in crate::os::linux) fn linux_input(&mut self, event: XlibEvent) {
+        match event {
+            XlibEvent::AppGotFocus(_) | XlibEvent::AppLostFocus(_)
+            | XlibEvent::WindowGeomChange(_) | XlibEvent::Expose(_)
+            | XlibEvent::WindowClosed(_) | XlibEvent::Paint => unreachable!("native window event"),
             XlibEvent::MouseDown(e) => {
                 self.fingers.process_tap_count(
                     e.abs,
@@ -220,6 +247,9 @@ impl Cx {
             }
             XlibEvent::TextInput(window_id, e) => {
                 self.call_window_event_handler(window_id, &Event::TextInput(e))
+            }
+            XlibEvent::TextComposition(window_id, update) => {
+                self.linux_compose(window_id, update);
             }
             // PSESS: a drag has one target window and its position is in that window's
             // space; `drag_hits` state cycles after every drag event as on macOS/Windows.
@@ -266,39 +296,27 @@ impl Cx {
             }
         }
         
-        //if self.any_passes_dirty() || self.need_redrawing() || paint_dirty {
-            EventFlow::Poll
-        //} else {
-        //    EventFlow::Wait
-        // }
-        
     }
 
     pub(crate) fn handle_networking_events(&mut self) {
     }
     
-    pub (crate) fn handle_repaint(&mut self, opengl_windows: &mut Vec<OpenglWindow>) {
+    pub(in crate::os::linux) fn linux_repaint(
+        &mut self,
+        now: f64,
+        mut draw_window: impl FnMut(&mut Self, crate::pass::PassId, crate::window::WindowId),
+    ) {
         let trace_start = self.frame_trace.as_ref().map(|_| std::time::Instant::now());
         self.os.opengl_cx.as_ref().unwrap().make_current();
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;
         for pass_id in &passes_todo {
-            self.passes[*pass_id].set_time(get_xlib_app_global().time_now() as f32);
+            self.passes[*pass_id].set_time(now as f32);
             match self.passes[*pass_id].parent.clone() {
                 CxPassParent::Xr => {}
-                CxPassParent::Window(window_id) => {
-                    if let Some(window) = opengl_windows.iter_mut().find( | w | w.window_id == window_id) {
-                        //let dpi_factor = window.window_geom.dpi_factor;
-                        window.resize_buffers();
-                        self.draw_pass_to_window(*pass_id, window);
-                    }
-                }
-                CxPassParent::Pass(_) => {
-                    //let dpi_factor = self.get_delegated_dpi_factor(parent_pass_id);
-                    self.draw_pass_to_texture(*pass_id, None);
-                },
-                CxPassParent::None => {
+                CxPassParent::Window(window_id) => draw_window(self, *pass_id, window_id),
+                CxPassParent::Pass(_) | CxPassParent::None => {
                     self.draw_pass_to_texture(*pass_id, None);
                 }
             }
@@ -310,6 +328,7 @@ impl Cx {
     
     fn handle_platform_ops(&mut self, opengl_windows: &mut Vec<OpenglWindow>, xlib_app: &mut XlibApp) -> EventFlow {
         let mut ret = EventFlow::Poll;
+        let mut ime_positioned = false;
         while let Some(op) = self.platform_ops.pop() {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
@@ -404,16 +423,15 @@ impl Cx {
                     xlib_app.stop_timer(timer_id);
                 },
                 CxOsOp::ShowTextIME(area, pos) => {
-                    let pos = area.clipped_rect(self).pos + pos;
-                    opengl_windows.iter_mut().for_each(|w| {
-                        w.xlib_window.set_ime_spot(pos);
-                    });
-                },
-                CxOsOp::HideTextIME => {
-                    opengl_windows.iter_mut().for_each(|w| {
-                        w.xlib_window.set_ime_spot(dvec2(0.0,0.0));
-                    });
-                },
+                    let target = self.linux_ime_window();
+                    if !ime_positioned && area.is_valid(self) && self.area_window_id(area) == target {
+                        if let Some(window) = opengl_windows.iter_mut().find(|w| Some(w.window_id) == target) {
+                            window.xlib_window.set_ime_spot(area.clipped_rect(self).pos + pos);
+                            ime_positioned = true;
+                        }
+                    }
+                }
+                CxOsOp::HideTextIME => ime_positioned = true,
                 e=>{
                     crate::error!("Not implemented on this platform: CxOsOp::{:?}", e);
                 }
@@ -455,8 +473,10 @@ pub struct CxOs {
     pub(crate) media: CxLinuxMedia,
     pub (crate) stdin_timers: PollTimers,
     pub (crate) start_time: Option<Instant>,
-    // HACK(eddyb) generalize this to EGL, properly.
-    pub(super) opengl_cx: Option<OpenglCx>,
+    pub(in crate::os::linux) opengl_cx: Option<OpenglCx>,
+    pub(in crate::os::linux) ime: super::super::ime::LinuxIme,
+    pub(crate) focus_generation: u64,
+    pub(crate) dark_appearance: Option<bool>,
 }
 
 impl CxOs{

@@ -33,29 +33,40 @@ impl Cx {
         pass_id: PassId,
         opengl_window: &mut OpenglWindow,
     ) {
-        let opengl_cx = self.os.opengl_cx.as_ref().unwrap();
-        let surface = opengl_window.egl_surface;
-        let current = unsafe {
-            (opengl_cx.libegl.eglMakeCurrent.unwrap())(opengl_cx.egl_display, surface, surface, opengl_cx.egl_context)
-        } != 0;
-        if !current {
-            opengl_window.damage.invalidate();
-            self.passes[pass_id].paint_dirty = false;
-            return;
-        }
-        if self.setup_render_pass(pass_id).is_none() {
-            opengl_window.damage.invalidate();
-            return;
-        }
         let geom = &opengl_window.window_geom;
         let size = [
             (geom.inner_size.x * geom.dpi_factor).floor() as i32,
             (geom.inner_size.y * geom.dpi_factor).floor() as i32,
         ];
+        self.draw_egl_pass(pass_id, opengl_window.egl_surface, &mut opengl_window.damage, size, || {});
+    }
+
+    pub(in crate::os::linux) fn draw_egl_pass(
+        &mut self,
+        pass_id: PassId,
+        surface: egl_sys::EGLSurface,
+        damage: &mut EglWindowDamage,
+        size: [i32; 2],
+        before_swap: impl FnOnce(),
+    ) {
+        let opengl_cx = self.os.opengl_cx.as_ref().unwrap();
+        let current = unsafe {
+            (opengl_cx.libegl.eglMakeCurrent.unwrap())(opengl_cx.egl_display, surface, surface, opengl_cx.egl_context)
+        } != 0;
+        if !current {
+            damage.invalidate();
+            self.passes[pass_id].paint_dirty = false;
+            return;
+        }
+        if self.setup_render_pass(pass_id).is_none() {
+            damage.invalidate();
+            return;
+        }
         let clear = self.gl_window_clear(pass_id);
-        let mut frame = opengl_window.damage.prepare(&self.os.opengl_cx.as_ref().unwrap().surface(surface), self, pass_id, size, clear);
-        opengl_window.damage.render(self, pass_id, clear, &mut frame);
-        opengl_window.damage.present(&self.os.opengl_cx.as_ref().unwrap().surface(surface), frame);
+        let mut frame = damage.prepare(&self.os.opengl_cx.as_ref().unwrap().surface(surface), self, pass_id, size, clear);
+        damage.render(self, pass_id, clear, &mut frame);
+        before_swap();
+        damage.present(&self.os.opengl_cx.as_ref().unwrap().surface(surface), frame);
     }
 
     pub fn share_texture_for_presentable_image(
@@ -268,31 +279,37 @@ impl OpenglCx {
     pub unsafe fn from_egl_platform_display<T>(
         egl_platform: egl_sys::EGLenum,
         egl_platform_display: *mut T,
-    ) -> OpenglCx {
+    ) -> Result<OpenglCx, &'static str> {
         let egl_platform_display = egl_platform_display as *mut c_void;
-
-        // Load EGL function pointers.
-        let libegl = LibEgl::try_load().expect("can't load LibEGL");
+        let libegl = LibEgl::try_load().ok_or("libEGL unavailable")?;
 
         let mut major = 0;
         let mut minor = 0;
 
-        let egl_display = (libegl.eglGetPlatformDisplayEXT.unwrap())(
+        let egl_display = (libegl.eglGetPlatformDisplayEXT.ok_or("EGL platform displays unavailable")?)(
             egl_platform,
             egl_platform_display,
             std::ptr::null(),
         );
-        assert!(!egl_display.is_null(), "can't get EGL platform display");
+        if egl_display.is_null() || (libegl.eglInitialize.unwrap())(egl_display, &mut major, &mut minor) == 0 {
+            return Err("can't initialize EGL display");
+        }
 
-        assert!(
-            (libegl.eglInitialize.unwrap())(egl_display, &mut major, &mut minor) != 0,
-            "can't initialize EGL",
-        );
+        let result = Self::create_context(&libegl, egl_display);
+        if result.is_err() {
+            (libegl.eglTerminate.unwrap())(egl_display);
+        }
+        let (libgl, egl_config, egl_context) = result?;
+        Ok(OpenglCx { libegl, libgl, egl_display, egl_config, egl_context, egl_platform, egl_platform_display })
+    }
 
-        assert!(
-            (libegl.eglBindAPI.unwrap())(egl_sys::EGL_OPENGL_ES_API) != 0,
-            "can't bind EGL_OPENGL_ES_API",
-        );
+    unsafe fn create_context(
+        libegl: &LibEgl,
+        egl_display: egl_sys::EGLDisplay,
+    ) -> Result<(LibGl, egl_sys::EGLConfig, egl_sys::EGLContext), &'static str> {
+        if (libegl.eglBindAPI.unwrap())(egl_sys::EGL_OPENGL_ES_API) == 0 {
+            return Err("can't bind EGL_OPENGL_ES_API");
+        }
 
         // Choose framebuffer configuration.
         let cfg_attribs = [
@@ -315,16 +332,15 @@ impl OpenglCx {
 
         let mut egl_config = 0 as egl_sys::EGLConfig;
         let mut matched_egl_configs = 0;
-        assert!(
-            (libegl.eglChooseConfig.unwrap())(
-                egl_display,
-                cfg_attribs.as_ptr() as _,
-                &mut egl_config,
-                1,
-                &mut matched_egl_configs
-            ) != 0 && matched_egl_configs == 1,
-            "eglChooseConfig failed",
-        );
+        if (libegl.eglChooseConfig.unwrap())(
+            egl_display,
+            cfg_attribs.as_ptr() as _,
+            &mut egl_config,
+            1,
+            &mut matched_egl_configs
+        ) == 0 || matched_egl_configs != 1 {
+            return Err("eglChooseConfig failed");
+        }
 
         // Create EGL context.
         let ctx_attribs = [
@@ -342,7 +358,9 @@ impl OpenglCx {
             egl_sys::EGL_NO_CONTEXT,
             ctx_attribs.as_ptr() as _,
         );
-        assert!(!egl_context.is_null(), "eglCreateContext failed");
+        if egl_context.is_null() {
+            return Err("eglCreateContext failed");
+        }
         
         let libgl = LibGl::try_load(| s | {
             for s in s{
@@ -353,17 +371,38 @@ impl OpenglCx {
                 }
             }
             0 as * const _
-        }).expect("Cant load openGL functions");
-        
-        OpenglCx {
-            libegl,
-            libgl,
-            egl_display,
-            egl_config,
-            egl_context,
+        }).map_err(|_| "can't load OpenGL functions")?;
+        Ok((libgl, egl_config, egl_context))
+    }
 
-            egl_platform,
-            egl_platform_display,
+    pub(in crate::os::linux) fn wayland_surface(&self, window: &wayland_egl::WlEglSurface) -> egl_sys::EGLSurface {
+        unsafe {
+            let surface = (self.libegl.eglCreateWindowSurface.unwrap())(
+                self.egl_display, self.egl_config, window.ptr() as _, std::ptr::null(),
+            );
+            assert!(!surface.is_null(), "eglCreateWindowSurface failed on Wayland");
+            assert_ne!((self.libegl.eglMakeCurrent.unwrap())(
+                self.egl_display, surface, surface, self.egl_context,
+            ), 0, "eglMakeCurrent failed on Wayland");
+            // Winit schedules frames via wl_surface.frame. Blocking a second time
+            // in eglSwapBuffers can stall all windows behind an occluded one.
+            (self.libegl.eglSwapInterval.unwrap())(self.egl_display, 0);
+            surface
+        }
+    }
+
+    pub(in crate::os::linux) fn destroy_surface(&self, surface: egl_sys::EGLSurface) {
+        self.make_current();
+        unsafe { (self.libegl.eglDestroySurface.unwrap())(self.egl_display, surface); }
+    }
+
+    pub(in crate::os::linux) fn terminate(self) {
+        unsafe {
+            (self.libegl.eglMakeCurrent.unwrap())(
+                self.egl_display, egl_sys::EGL_NO_SURFACE, egl_sys::EGL_NO_SURFACE, egl_sys::EGL_NO_CONTEXT,
+            );
+            (self.libegl.eglDestroyContext.unwrap())(self.egl_display, self.egl_context);
+            (self.libegl.eglTerminate.unwrap())(self.egl_display);
         }
     }
 

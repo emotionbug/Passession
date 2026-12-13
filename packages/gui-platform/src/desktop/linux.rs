@@ -880,7 +880,12 @@ pub(crate) fn idle_milliseconds() -> Result<u64, PlatformError> {
 // ----- native window activation -----
 
 pub(crate) fn show_windows() {
-    WindowActivation::show_all();
+    use makepad_widgets::makepad_platform::os::linux::wayland;
+    if wayland::active() {
+        wayland::activate(ACTIVATION_TOKEN.lock().unwrap().take());
+    } else {
+        WindowActivation::show_all();
+    }
 }
 
 struct WindowActivation;

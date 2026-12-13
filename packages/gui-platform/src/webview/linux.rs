@@ -149,6 +149,11 @@ static GTK: LazyLock<Loaded> = LazyLock::new(|| {
 });
 
 fn gtk() -> Result<&'static Gtk, String> {
+    // This popup is reparented into an XID. A native Wayland window has none,
+    // even when XWayland is installed and GTK could open DISPLAY.
+    if makepad_widgets::makepad_platform::os::linux::wayland::active() {
+        return Err("Embedded WebKit forms require the X11 backend".into());
+    }
     GTK.0.as_ref().map_err(Clone::clone)
 }
 

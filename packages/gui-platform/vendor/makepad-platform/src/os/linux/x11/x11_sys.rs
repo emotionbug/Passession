@@ -96,8 +96,65 @@ pub const VisibilityUnobscured: i32 = 0;
 pub const VisibilityPartiallyObscured: i32 = 1;
 pub const VisibilityFullyObscured: i32 = 2;
 
+pub const XLookupChars: c_int = 2;
+pub const XLookupBoth: c_int = 4;
+pub const XIMPreeditCallbacks: u32 = 2;
 pub const XIMPreeditNothing: u32 = 8;
+pub const XIMPreeditNone: u32 = 16;
 pub const XIMStatusNothing: u32 = 1024;
+pub const XIMStatusNone: u32 = 2048;
+
+#[repr(C)]
+pub struct XIMStyles {
+    pub count_styles: u16,
+    pub supported_styles: *const c_ulong,
+}
+
+#[repr(C)]
+pub struct XIMCallback {
+    pub client_data: XPointer,
+    pub callback: unsafe extern "C" fn(XIM, XPointer, XPointer),
+}
+
+pub type XICProc = unsafe extern "C" fn(XIC, XPointer, XPointer) -> c_int;
+
+#[repr(C)]
+pub struct XICCallback {
+    pub client_data: XPointer,
+    pub callback: XICProc,
+}
+
+#[repr(C)]
+pub struct XIMText {
+    pub length: u16,
+    pub feedback: *const c_ulong,
+    pub encoding_is_wchar: c_int,
+    // Xlib's union is a char* or a Linux wchar_t*.
+    pub string: *const c_void,
+}
+
+#[repr(C)]
+pub struct XIMPreeditDrawCallbackStruct {
+    pub caret: c_int,
+    pub chg_first: c_int,
+    pub chg_length: c_int,
+    pub text: *const XIMText,
+}
+
+#[repr(C)]
+pub struct XIMPreeditCaretCallbackStruct {
+    pub position: c_int,
+    pub direction: c_int,
+    pub style: c_int,
+}
+
+pub const XIMForwardChar: c_int = 0;
+pub const XIMBackwardChar: c_int = 1;
+pub const XIMForwardWord: c_int = 2;
+pub const XIMBackwardWord: c_int = 3;
+pub const XIMLineStart: c_int = 8;
+pub const XIMLineEnd: c_int = 9;
+pub const XIMAbsolutePosition: c_int = 10;
 
 pub const XNInputStyle: &'static [u8; 11usize] = b"inputStyle\0";
 pub const XNClientWindow: &'static [u8; 13usize] = b"clientWindow\0";
@@ -409,6 +466,11 @@ extern "C" {
         arg3: *const c_char,
     ) -> c_int;
     
+    pub fn XGetIMValues(im: XIM, ...) -> *mut c_char;
+    pub fn XSetIMValues(im: XIM, ...) -> *mut c_char;
+    pub fn XVaCreateNestedList(unused: c_int, ...) -> *mut c_void;
+    pub fn XSetICValues(ic: XIC, ...) -> *mut c_char;
+    pub fn Xutf8ResetIC(ic: XIC) -> *mut c_char;
     pub fn XCreateIC(arg1: XIM, ...) -> XIC;
     pub fn XDestroyIC(ic: XIC);
     pub fn XSetICFocus(ic: XIC);

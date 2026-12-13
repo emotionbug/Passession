@@ -271,9 +271,13 @@ pub fn component_app(root: &Path) -> Result<()> {
 /// Libraries the desktop client opens with `dlopen` (psess-gui-platform): native
 /// window activation and idle time (`libX11`, `libXss`) and XSMP logout
 /// without a GNOME SessionManager (`libSM`, `libICE`), plus system-font discovery
-/// (`libfontconfig`). The Debian package declares the same set in `package.rs`. WebKitGTK
+/// (`libfontconfig`) and the native Wayland display, EGL windows and keymaps.
+/// The Debian package declares the same set in `package.rs`. WebKitGTK
 /// (HTML forms) is only recommended there: an AppImage uses the system's copy, if any.
-pub const LINUX_DLOPENED: [&str; 5] = [
+pub const LINUX_DLOPENED: [&str; 8] = [
+    "libwayland-client.so.0",
+    "libwayland-egl.so.1",
+    "libxkbcommon.so.0",
     "libX11.so.6",
     "libXss.so.1",
     "libSM.so.6",

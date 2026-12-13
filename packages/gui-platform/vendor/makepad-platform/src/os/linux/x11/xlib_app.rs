@@ -78,6 +78,7 @@ pub struct XlibApp {
     pub display: *mut x11_sys::Display,
     event_loop_running: bool,
     pub xim: x11_sys::XIM,
+    pub(super) xim_events: Rc<super::xim::Events>,
     pub clipboard: String,
     pub display_fd: c_int,
     pub window_map: HashMap<c_ulong, *mut XlibWindow>,
@@ -116,14 +117,17 @@ impl XlibApp {
             libc_sys::setlocale(libc_sys::LC_CTYPE, c"".as_ptr());
             x11_sys::XSetLocaleModifiers(c"".as_ptr());
             let display = x11_sys::XOpenDisplay(ptr::null());
+            assert!(!display.is_null(), "X11: cannot open the display; check DISPLAY and X server access");
             let display_fd = x11_sys::XConnectionNumber(display);
-            let xim = x11_sys::XOpenIM(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            let xim_events = Rc::new(super::xim::Events::default());
+            let xim = xim_events.open(display);
             x11_sys::XrmInitialize();
             XlibApp {
                 event_loop_running: true,
                 event_callback: Some(event_callback),
                 atoms: XlibAtoms::new(display),
                 xim,
+                xim_events,
                 display,
                 display_fd,
                 clipboard: String::new(),
@@ -202,8 +206,21 @@ impl XlibApp {
             let mut event = mem::MaybeUninit::uninit();
             x11_sys::XNextEvent(self.display, event.as_mut_ptr());
             let mut event = event.assume_init();
-            // IME-owned keys must not also reach shortcuts or submit the editor.
-            if x11_sys::XFilterEvent(&mut event, 0) != 0 {
+            let key_window = if event.type_ as u32 == x11_sys::KeyPress && event.xkey.keycode != 0 {
+                self.window_map.get(&event.xkey.window).copied()
+            } else {
+                None
+            };
+            let composing = key_window.is_some_and(|window| (*window).ime.composing());
+            let filtered = x11_sys::XFilterEvent(&mut event, 0) != 0;
+            if filtered {
+                if let Some(window) = key_window {
+                    (*window).ime.filtered_press(&event.xkey, composing);
+                }
+            }
+            // The preedit often arrives on a consumed ClientMessage, not a key.
+            self.drain_xim(false);
+            if filtered || self.display.is_null() {
                 continue;
             }
             match event.type_ as u32 {
@@ -215,13 +232,7 @@ impl XlibApp {
                     if let Some(window_ptr) = self.window_map.get(&focus.window) {
                         let window = &mut **window_ptr;
                         let gained = event.type_ as u32 == x11_sys::FocusIn;
-                        if let Some(ic) = window.xic {
-                            if gained {
-                                x11_sys::XSetICFocus(ic);
-                            } else {
-                                x11_sys::XUnsetICFocus(ic);
-                            }
-                        }
+                        window.set_ime_focus(gained);
                         self.do_callback(if gained {
                             XlibEvent::AppGotFocus(window.window_id)
                         } else {
@@ -344,9 +355,11 @@ impl XlibApp {
                 },
                 x11_sys::DestroyNotify => { // our window got destroyed
                     let destroy_window = event.xdestroywindow;
-                    if let Some(window_ptr) = self.window_map.get(&destroy_window.window) {
-                        let window = &mut (**window_ptr);
-                        window.do_callback(XlibEvent::WindowClosed(WindowClosedEvent {
+                    if let Some(window_ptr) = self.window_map.remove(&destroy_window.window) {
+                        let window = &mut *window_ptr;
+                        window.release_ime();
+                        window.window = None;
+                        self.do_callback(XlibEvent::WindowClosed(WindowClosedEvent {
                             window_id: window.window_id,
                         }));
                     }
@@ -565,104 +578,84 @@ impl XlibApp {
                     }
                 },
                 x11_sys::KeyPress => {
-                    if let Some(window_ptr) = self.window_map.get(&event.xkey.window) {
-                        let window = &mut (**window_ptr);
-                        let block_text = if event.xkey.keycode != 0 {
-                            let key_code = self.xkeyevent_to_keycode(&mut event.xkey);
-                            let modifiers = self.xkeystate_to_modifiers(event.xkey.state);
-                            
-                            if modifiers.control || modifiers.logo {
-                                match key_code {
-                                    KeyCode::KeyV => { // paste
-                                        let request = crate::event::TextPasteShortcutEvent::new(modifiers);
-                                        self.do_callback(XlibEvent::TextPasteShortcut(window.window_id, request.clone()));
-                                        if request.allowed.get() {
-                                            x11_sys::XConvertSelection(
-                                                self.display,
-                                                self.atoms.clipboard,
-                                                self.atoms.utf8_string,
-                                                self.atoms.clipboard,
-                                                window.window.unwrap(),
-                                                event.xkey.time
-                                            );
-                                        }
+                    let key = &mut event.xkey;
+                    let Some(&window_ptr) = self.window_map.get(&key.window) else { continue };
+                    let window = &*window_ptr;
+                    let id = window.window_id;
+                    let modifiers = self.xkeystate_to_modifiers(key.state);
+                    let shortcut = modifiers.control || modifiers.logo || modifiers.alt;
+                    let physical = key.keycode != 0;
+                    let input = if physical && shortcut { None } else { window.lookup(key) };
+                    let key_code = physical.then(|| self.xkeyevent_to_keycode(key));
+                    let owned = key_code.as_ref().is_some_and(|code| window.ime.owns_press(key, code, shortcut));
+                    self.drain_xim(true);
+                    if self.display.is_null() || !self.window_map.contains_key(&key.window) {
+                        continue;
+                    }
+                    if let Some(key_code) = key_code {
+                        let is_repeat = mem::take(&mut self.next_keypress_is_repeat);
+                        if owned {
+                            continue;
+                        }
+                        if modifiers.control || modifiers.logo {
+                            match key_code {
+                                KeyCode::KeyV => {
+                                    let request = crate::event::TextPasteShortcutEvent::new(modifiers);
+                                    self.do_callback(XlibEvent::TextPasteShortcut(id, request.clone()));
+                                    if self.display.is_null() || !self.window_map.contains_key(&key.window) {
+                                        continue;
                                     }
-                                    KeyCode::KeyC => {
-                                        let response = Rc::new(RefCell::new(None));
-                                        self.do_callback(XlibEvent::TextCopy(window.window_id, TextClipboardEvent {
-                                            response: response.clone()
-                                        }));
-                                        let response = response.borrow();
-                                        if let Some(response) = response.as_ref() {
-                                            self.copy_to_clipboard(response, window.window.unwrap(), event.xkey.time);
-                                        }
+                                    if request.allowed.get() {
+                                        x11_sys::XConvertSelection(
+                                            self.display,
+                                            self.atoms.clipboard,
+                                            self.atoms.utf8_string,
+                                            self.atoms.clipboard,
+                                            key.window,
+                                            key.time,
+                                        );
                                     }
-                                    KeyCode::KeyX => {
-                                        let response = Rc::new(RefCell::new(None));
-                                        self.do_callback(XlibEvent::TextCut(window.window_id, TextClipboardEvent {
-                                            response: response.clone()
-                                        }));
-                                        let response = response.borrow();
-                                        if let Some(response) = response.as_ref() {
-                                            self.copy_to_clipboard(response, window.window.unwrap(), event.xkey.time);
-                                        }
-                                    }
-                                    _ => ()
                                 }
-                            }
-                            
-                            let block_text = modifiers.control || modifiers.logo || modifiers.alt;
-                            self.do_callback(XlibEvent::KeyDown(window.window_id, KeyEvent {
-                                key_code: key_code,
-                                is_repeat: self.next_keypress_is_repeat,
-                                modifiers: modifiers,
-                                time: self.time_now()
-                            }));
-                            self.next_keypress_is_repeat = false;
-                            block_text
-                        }else {false};
-                        
-                        if !block_text {
-                            // decode the character
-                            let mut buffer = [0u8; 32];
-                            let mut keysym = mem::MaybeUninit::uninit();
-                            let mut status = x11_sys::XBufferOverflow;
-                            let count = if let Some(ic) = window.xic {
-                                x11_sys::Xutf8LookupString(
-                                    ic,
-                                    &mut event.xkey,
-                                    buffer.as_mut_ptr() as *mut c_char,
-                                    buffer.len() as c_int,
-                                    keysym.as_mut_ptr(),
-                                    &mut status,
-                                )
-                            } else {
-                                // An unavailable external IM must not disable ordinary keys.
-                                status = 0;
-                                x11_sys::XLookupString(
-                                    &mut event.xkey,
-                                    buffer.as_mut_ptr() as *mut c_char,
-                                    buffer.len() as c_int,
-                                    keysym.as_mut_ptr(),
-                                    ptr::null_mut(),
-                                )
-                            };
-                            //let keysym = keysym.assume_init();
-                            if status != x11_sys::XBufferOverflow {
-                                let utf8 = std::str::from_utf8(&buffer[..count as usize]).unwrap_or("").to_string();
-                                let char_code = utf8.chars().next().unwrap_or('\0');
-                                if char_code >= ' ' && char_code != 127 as char {
-                                    self.do_callback(XlibEvent::TextInput(window.window_id, TextInputEvent {
-                                        input: utf8,
-                                        was_paste: false,
-                                        replace_last: false
-                                    }));
+                                KeyCode::KeyC | KeyCode::KeyX => {
+                                    let response = Rc::new(RefCell::new(None));
+                                    let clipboard = TextClipboardEvent { response: response.clone() };
+                                    self.do_callback(if key_code == KeyCode::KeyC {
+                                        XlibEvent::TextCopy(id, clipboard)
+                                    } else {
+                                        XlibEvent::TextCut(id, clipboard)
+                                    });
+                                    if self.display.is_null() || !self.window_map.contains_key(&key.window) {
+                                        continue;
+                                    }
+                                    let response = response.borrow();
+                                    if let Some(text) = response.as_ref() {
+                                        self.copy_to_clipboard(text, key.window, key.time);
+                                    }
                                 }
+                                _ => ()
                             }
                         }
+                        self.do_callback(XlibEvent::KeyDown(id, KeyEvent {
+                            key_code,
+                            is_repeat,
+                            modifiers,
+                            time: self.time_now(),
+                        }));
+                    }
+                    if let Some(input) = input {
+                        self.do_callback(XlibEvent::TextInput(id, TextInputEvent {
+                            input,
+                            was_paste: false,
+                            replace_last: false,
+                        }));
                     }
                 },
                 x11_sys::KeyRelease => {
+                    if let Some(window) = self.window_map.get(&event.xkey.window) {
+                        if (**window).ime.owns_release(&event.xkey) {
+                            continue;
+                        }
+                    }
                     // if the next event is a keypress, this comes from a repeat
                     // Therefore, forget both this event and the next
                     if x11_sys::XEventsQueued(self.display, x11_sys::QueuedAfterReading) > 0 {
@@ -724,10 +717,13 @@ impl XlibApp {
                         && event.format == 32
                         && event.data.l[0] as x11_sys::Atom == self.atoms.wm_delete_window
                     {
-                        if let Some(window_ptr) = self.window_map.get(&event.window) {
-                            let window = &mut (**window_ptr);
-                            if window.send_close_requested_event() {
-                                window.close_window();
+                        if let Some(&window_ptr) = self.window_map.get(&event.window) {
+                            if (*window_ptr).send_close_requested_event() && !self.display.is_null() {
+                                if let Some(&window_ptr) = self.window_map.get(&event.window) {
+                                    let window_id = (*window_ptr).window_id;
+                                    (*window_ptr).close_window();
+                                    self.do_callback(XlibEvent::WindowClosed(WindowClosedEvent { window_id }));
+                                }
                             }
                         }
                     }
@@ -756,8 +752,8 @@ impl XlibApp {
                     let event = event.xvisibility;
                     if event.state != x11_sys::VisibilityFullyObscured {
                         if let Some(window_ptr) = self.window_map.get(&event.window) {
-                            let window = &mut (**window_ptr);
-                            window.send_focus_event();
+                            // Becoming visible doesn't give a background window keyboard focus.
+                            self.do_callback(XlibEvent::Expose((**window_ptr).window_id));
                         }
                     }
                 }
@@ -765,9 +761,12 @@ impl XlibApp {
                 _ => {}
             }
         }
-        self.do_callback(XlibEvent::Paint);
+        self.drain_xim(true);
+        if self.event_loop_running {
+            self.do_callback(XlibEvent::Paint);
+        }
     }
-    
+
     pub fn event_loop(&mut self) {
         unsafe {
             let wake = super::ui_wake::ui_wake();
@@ -787,6 +786,7 @@ impl XlibApp {
                 if wake.drain() {
                     self.do_callback(XlibEvent::Wake);
                 }
+                self.drain_xim(true);
                 match self.event_flow {
                     EventFlow::Exit => break,
                     EventFlow::Wait => {
@@ -877,6 +877,9 @@ impl XlibApp {
     pub fn terminate_event_loop(&mut self) {
         self.event_loop_running = false;
         if !self.xim.is_null() {
+            for &window in self.window_map.values() {
+                unsafe { (*window).release_ime(); }
+            }
             unsafe {x11_sys::XCloseIM(self.xim)};
             self.xim = ptr::null_mut();
         }

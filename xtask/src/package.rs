@@ -127,7 +127,14 @@ fn debian_depends(payload: &Path) -> Result<String> {
         .split(',')
         .map(|field| field.trim().to_owned())
         .collect();
-    for package in ["libegl1", "libx11-6", "xdg-utils"] {
+    for package in [
+        "libegl1",
+        "libx11-6",
+        "libwayland-client0",
+        "libwayland-egl1",
+        "libxkbcommon0",
+        "xdg-utils",
+    ] {
         let listed = fields
             .iter()
             .any(|field| field.split([' ', '(']).next() == Some(package));

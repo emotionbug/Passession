@@ -12,7 +12,7 @@ mod live_prims;
 mod cx;
 mod cx_api;
 mod frame_trace;
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(linux_direct), not(target_env = "ohos")), test))]
 mod ime_composer;
 #[cfg(all(test, not(target_os = "ios")))]
 #[path = "os/apple/ios/ios_state.rs"]

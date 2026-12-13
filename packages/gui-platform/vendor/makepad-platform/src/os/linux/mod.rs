@@ -1,5 +1,9 @@
 #[cfg(not(any(linux_direct, target_env="ohos", target_os="android")))]
 pub mod x11; 
+#[cfg(not(any(linux_direct, target_env="ohos", target_os="android")))]
+pub mod wayland;
+#[cfg(not(any(linux_direct, target_env="ohos", target_os="android")))]
+mod ime;
 
 #[cfg(linux_direct)]
 pub mod direct;

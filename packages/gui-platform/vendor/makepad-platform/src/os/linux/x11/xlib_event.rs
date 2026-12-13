@@ -40,6 +40,7 @@ pub enum XlibEvent {
     WindowDragQuery(WindowDragQueryEvent),
     WindowCloseRequested(WindowCloseRequestedEvent),
     TextInput(WindowId, TextInputEvent),
+    TextComposition(WindowId, crate::ime_composer::CompositionUpdate),
     TextPasteShortcut(WindowId, crate::event::TextPasteShortcutEvent),
     Drag(WindowId, DragEvent),
     Drop(WindowId, DropEvent),

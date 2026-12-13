@@ -10,10 +10,9 @@
 
 use crate::{area::Area, event::TextImeEvent};
 
-/// One composition message, already read from the input method. Public only because the
-/// public `Win32Event` carries it; the module itself is private.
+/// One composition message from IMM32, XIM or Wayland text-input.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 pub struct CompositionUpdate {
     /// Text the input method committed (`GCS_RESULTSTR`).
     pub result: Option<String>,
@@ -55,6 +54,13 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
 
     pub fn has_editor(&self) -> bool {
         self.editor.is_some()
+    }
+
+    #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+    pub(crate) fn update_area(&mut self, old: A, new: A) {
+        if self.area == old {
+            self.area = new;
+        }
     }
 
     /// Cocoa replaces either an explicit document range, the marked text, or the
@@ -134,7 +140,7 @@ impl<A: Copy + PartialEq + Default> ImeComposer<A> {
 
     /// Applies one composition message to the mirror and returns the snapshots to deliver,
     /// in order.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub fn compose(&mut self, update: CompositionUpdate) -> Vec<TextImeEvent> {
         let mut events = Vec::new();
         if self.editor.is_none() {

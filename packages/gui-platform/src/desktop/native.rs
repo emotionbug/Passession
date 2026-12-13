@@ -8,6 +8,8 @@ use crate::{
     platform::{Capabilities, Completion, PickFilesOptions, Shared},
 };
 use makepad_widgets::Cx;
+#[cfg(target_os = "linux")]
+use makepad_widgets::makepad_platform::os::linux::wayland::data as wayland;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -256,21 +258,58 @@ fn with_clipboard<R>(
 
 pub(crate) fn copy_text(shared: &Arc<Shared>, text: String, done: Completion) {
     shared.complete_blocking(done, move || {
+        #[cfg(target_os = "linux")]
+        if wayland::active() {
+            wayland::copy_text(text).map_err(PlatformError::native)?;
+            return Ok(PlatformValue::None);
+        }
         with_clipboard(|c| c.set_text(text)).map(|()| PlatformValue::None)
     });
 }
 
+fn clipboard_png() -> Result<Option<Vec<u8>>, PlatformError> {
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        let bytes = wayland::read_png().map_err(PlatformError::native)?;
+        if bytes
+            .as_deref()
+            .is_some_and(|b| sniff_image_mime(b) != Some("image/png"))
+        {
+            return Err(PlatformError::invalid("Invalid PNG in the clipboard."));
+        }
+        return Ok(bytes);
+    }
+    let image = with_clipboard(|c| match c.get_image() {
+        Ok(image) => Ok(Some(image)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    })?;
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    // arboard exposes decoded pixels, not PNG bytes.
+    Ok(Some(encode_rgba_png(
+        image.width as u32,
+        image.height as u32,
+        &image.bytes,
+    )?))
+}
+
+fn clipboard_text() -> Result<Option<String>, PlatformError> {
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        return wayland::read_text().map_err(PlatformError::native);
+    }
+    with_clipboard(|c| match c.get_text() {
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    })
+}
+
 pub(crate) fn read_clipboard(shared: &Arc<Shared>, images_only: bool, done: Completion) {
     shared.complete_blocking(done, move || {
-        let image = with_clipboard(|c| match c.get_image() {
-            Ok(image) => Ok(Some(image)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(error) => Err(error),
-        })?;
-        if let Some(image) = image {
-            // Platform clipboards expose decoded pixels: encode real PNG bytes
-            // instead of mislabeling the data.
-            let bytes = encode_rgba_png(image.width as u32, image.height as u32, &image.bytes)?;
+        if let Some(bytes) = clipboard_png()? {
             return Ok(PlatformValue::Clipboard(ClipboardContent {
                 images: vec![ClipboardImage {
                     bytes: Arc::new(bytes),
@@ -285,11 +324,7 @@ pub(crate) fn read_clipboard(shared: &Arc<Shared>, images_only: bool, done: Comp
                 "No image in the current clipboard.",
             ));
         }
-        let text = with_clipboard(|c| match c.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(error) => Err(error),
-        })?;
+        let text = clipboard_text()?;
         Ok(PlatformValue::Clipboard(ClipboardContent {
             images: Vec::new(),
             text,
@@ -308,6 +343,11 @@ pub(crate) fn copy_image(
             return Err(PlatformError::invalid(format!(
                 "Only PNG images can be copied (got {mime_type})."
             )));
+        }
+        #[cfg(target_os = "linux")]
+        if wayland::active() {
+            wayland::copy_png(bytes).map_err(PlatformError::native)?;
+            return Ok(PlatformValue::None);
         }
         let (width, height, rgba) = decode_png_rgba(&bytes)?;
         with_clipboard(|c| {

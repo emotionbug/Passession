@@ -65,6 +65,14 @@ impl SelectTimers {
         )};  
     }
     
+    #[cfg(not(any(linux_direct, target_env = "ohos", target_os = "android")))]
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        let next = self.timers.front()?;
+        self.time_start.checked_add(std::time::Duration::from_secs_f64(
+            (self.select_time + next.delta_timeout).max(0.0),
+        ))
+    }
+
     pub fn time_now(&self) -> f64 {
         let time_now = Instant::now(); //unsafe {mach_absolute_time()};
         (time_now.duration_since(self.time_start)).as_secs_f64() 

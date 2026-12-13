@@ -319,6 +319,12 @@ impl Cx {
         _end: usize, _password: bool, _numeric: bool, _single_line: bool) {
         #[cfg(target_os = "android")]
         self.android_update_text_input(_area, _editor, _text, _start, _end, _password, _numeric, false, _single_line);
+        #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+        self.linux_update_text_input(_area, _editor, _text, _start, _end, if _password {
+            winit::window::ImePurpose::Password
+        } else {
+            winit::window::ImePurpose::Normal
+        });
         #[cfg(target_os = "windows")]
         self.windows_update_text_input(_area, _editor, _text, _start, _end);
         #[cfg(target_os = "macos")]
@@ -333,6 +339,8 @@ impl Cx {
         _end: usize) {
         #[cfg(target_os = "android")]
         self.android_update_text_input(_area, _editor, _text, _start, _end, false, false, true, false);
+        #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+        self.linux_update_text_input(_area, _editor, _text, _start, _end, winit::window::ImePurpose::Terminal);
         #[cfg(target_os = "windows")]
         self.windows_update_text_input(_area, _editor, _text, _start, _end);
         #[cfg(target_os = "macos")]
@@ -345,6 +353,8 @@ impl Cx {
         // Android defers blur hiding until the next editor can publish on draw.
         #[cfg(target_os = "android")]
         self.android_clear_text_input(_area);
+        #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+        self.linux_clear_text_input(_area);
         #[cfg(target_os = "windows")]
         self.windows_clear_text_input(_area);
         #[cfg(target_os = "macos")]
@@ -559,7 +569,11 @@ impl Cx {
         #[cfg(target_os = "macos")]
         crate::os::apple::macos::macos_app::set_dark_appearance(dark);
         #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
-        crate::os::linux::x11::xlib_app::set_dark_appearance(dark);
+        if crate::os::linux::wayland::active() {
+            self.os.dark_appearance = Some(dark);
+        } else {
+            crate::os::linux::x11::xlib_app::set_dark_appearance(dark);
+        }
         let _ = dark;
     }
 
@@ -803,6 +817,8 @@ impl Cx {
         self.drag_drop.update_area(old_area, new_area);
         self.keyboard.update_area(old_area, new_area);
         self.windows.update_keyboard_focus_area(old_area, new_area);
+        #[cfg(all(target_os = "linux", not(linux_direct), not(target_env = "ohos")))]
+        self.linux_remap_text_input(old_area, new_area);
         #[cfg(target_os = "android")]
         if self.os.text_input.area == old_area {
             self.os.text_input.area = new_area;
