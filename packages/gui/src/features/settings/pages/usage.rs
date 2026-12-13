@@ -16,8 +16,9 @@ use crate::features::settings::model::preferences::sidebar_nav_preferences;
 use crate::features::settings::model::time::relative;
 use crate::features::settings::model::usage::{
     UsageView, display_percent, effective_pins, estimate, legacy_reports, measured_points,
-    next_reset, ordered_windows, problem_summary, replace, reset_label, resolve_view, settle,
-    stale_snapshot, supports_usage, toggle_pin, upsert, usage_label, window_notice,
+    next_reset, ordered_windows, problem_summary, replace, report_labels, reset_label,
+    resolve_view, settle, stale_snapshot, supports_usage, toggle_pin, upsert, usage_label,
+    window_notice,
 };
 use crate::features::settings::rpc::check_response;
 use crate::features::settings::rpc::{Env, ReqError, handler};
@@ -488,7 +489,7 @@ fn draw_card(
     let now = chrono::Utc::now().timestamp_millis();
     let stale = stale_snapshot(entry, now);
     let id = str_of(entry, "id").to_string();
-    let title = str_or(entry, "sourceLabel", &id).to_string();
+    let (title, account) = report_labels(entry);
     let status = str_of(report, "status");
     let remaining = str_of(prefs, "displayAs") == "remaining";
     let retained = snapshot.is_some();
@@ -543,7 +544,7 @@ fn draw_card(
         ));
     }
     header.push(Ctl::Label {
-        text: title,
+        text: title.into_owned(),
         color: pal.foreground,
         size: 14.0,
         font: Font::Regular,
@@ -660,7 +661,6 @@ fn draw_card(
         ui.y += s.y + 4.0;
     }
     draw_capacity(ui, entry, stale);
-    let account = str_of(get(entry, "account"), "label");
     if !account.is_empty() {
         ui.selectable_para(
             &format!("usage.{host}.{id}.account"),

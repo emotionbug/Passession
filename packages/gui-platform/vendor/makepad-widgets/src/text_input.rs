@@ -1672,6 +1672,29 @@ impl TextInput {
         self.history.force_new_edit_group();
     }
 
+    /// Replace the selection as a user edit. The caller propagates the change
+    /// to its owner; programmatic `set_text` would erase the editor's undo stack.
+    pub fn insert_text(&mut self, cx: &mut Cx, mut input: String, paste: bool) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        if self.is_numeric_only {
+            input = self.filter_input(&input, false);
+        }
+        if input.is_empty() {
+            return false;
+        }
+        self.create_or_extend_edit_group(if paste { EditKind::Other } else { EditKind::Insert });
+        self.apply_edit(cx, Edit {
+            start: self.selection.start().index,
+            end: self.selection.end().index,
+            replace_with: input,
+        });
+        self.animator_play(cx, id!(empty.off));
+        self.draw_bg.redraw(cx);
+        true
+    }
+
     fn ceil_word_boundary(&self, index: usize) -> usize {
         let mut prev_word_boundary_index = 0;
         for (word_boundary_index, _) in self.text.split_word_bound_indices() {
@@ -2187,29 +2210,10 @@ impl Widget for TextInput {
                 replace_last,
                 was_paste,
                 ..
-            }) if !self.is_read_only => {
-                let input = self.filter_input(&input, false);
-                if input.is_empty() {
-                    return;
+            }) => {
+                if self.insert_text(cx, input, replace_last || was_paste) {
+                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
                 }
-                self.create_or_extend_edit_group(
-                    if replace_last || was_paste {
-                        EditKind::Other
-                    } else {
-                        EditKind::Insert
-                    }
-                );
-                self.apply_edit(
-                    cx,
-                    Edit {
-                        start: self.selection.start().index,
-                        end: self.selection.end().index,
-                        replace_with: input
-                    }
-                );
-                self.animator_play(cx, id!(empty.off));
-                self.draw_bg.redraw(cx);
-                cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
             }
             Hit::TextCopy(event) if !self.is_password => {
                 *event.response.borrow_mut() = Some(self.selected_text().to_string());

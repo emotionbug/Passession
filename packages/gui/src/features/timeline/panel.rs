@@ -4775,8 +4775,10 @@ impl Widget for ChatPanel {
                 .composer
                 .as_composer_panel()
                 .accepts_file_drop(composer_visible);
-        if let Some(paths) = self.file_drop.handle_event(cx, event, drop_ready) {
-            self.composer.as_composer_panel().drop_files(cx, paths);
+        if let Some(paths) = self.file_drop.handle_event(cx, event, drop_ready)
+            && let Some(ui) = scope.data.get_mut::<UiContext>()
+        {
+            self.composer.as_composer_panel().drop_files(cx, ui, paths);
         }
         let effects_before = scope
             .data
@@ -6995,9 +6997,19 @@ fn usage_sheet(cx: &mut Cx2d, d: &mut Draw, agent: &Value, rect: Rect, bottom_in
     d.kit.rect(cx, rect, rgba(0x73000000), 0.0);
     d.canvas.add_hit(rect, HitTarget::Chrome("scrim".into()));
     let usage = get(agent, "lastUsage");
+    let model = get(agent, "model");
+    let provider = get(agent, "provider");
+    let omp_label;
+    let provider = if provider == "omp" || get(agent, "providerFamily") == "omp" {
+        let id = str_of(model).split_once('/').map_or("", |(id, _)| id);
+        omp_label = Value::String(psess_protocol::providers::omp_usage_label(id));
+        &omp_label
+    } else {
+        provider
+    };
     let pairs: Vec<(String, &Value)> = vec![
-        (t("agentPanel.usage.provider"), get(agent, "provider")),
-        (t("agentPanel.usage.model"), get(agent, "model")),
+        (t("agentPanel.usage.provider"), provider),
+        (t("agentPanel.usage.model"), model),
         (t("agentPanel.usage.status"), get(agent, "status")),
         (t("agentPanel.usage.created"), get(agent, "createdAt")),
         (t("agentPanel.usage.updated"), get(agent, "updatedAt")),

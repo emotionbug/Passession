@@ -70,6 +70,11 @@ The `agents/{sanitized-cwd}/` directory name is derived from the agent's `cwd` b
 
 ### Uploaded files
 
+On the desktop, choosing a file or dropping files into a local session inserts their absolute
+paths into the prompt, one per line. No copy is made; moving or deleting the original breaks
+the reference. **Add image** and clipboard images still attach inline. Remote file uploads
+accept up to 1 GiB per file.
+
 Uploading creates a host path. Sending that path to an agent pins the upload for the life of the
 session, including while the agent is closed or archived. Permanently deleting the last owning agent
 makes the file eligible for cleanup. Files with no registered owner, including paths pasted into a

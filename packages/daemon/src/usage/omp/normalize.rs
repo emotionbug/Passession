@@ -399,7 +399,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
         let merged_ids = report.as_object_mut().and_then(|report| report.remove("credentialIds"));
         let row = rows.entry(key).or_insert_with(|| Row {
             provider: provider.to_owned(),
-            label: format!("OMP · {provider} · {label}"),
+            label,
             report,
             credentials: Vec::new(),
             identity,
@@ -582,7 +582,7 @@ pub(super) fn project(usage: Usage, accounts: Option<Accounts>, namespace: &str)
                 .unwrap_or_else(|| format!("OAuth account {ordinal}"));
             rows.entry(key).or_insert_with(|| Row {
                 provider: account.provider.clone(),
-                label: format!("OMP · {} · {label}", account.provider),
+                label,
                 report: no_quota(NO_QUOTA),
                 credentials: Vec::new(),
                 identity: identity.map(str::to_lowercase),

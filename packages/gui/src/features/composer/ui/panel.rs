@@ -16,6 +16,7 @@ use super::sheet::SheetState;
 use crate::common::overlay::{self, MenuEntry, MenuItem};
 use crate::common::paint::{HitMap, Painter};
 use crate::common::{UiCommand, UiContext, UiEffect, accessibility};
+use crate::features::composer::attachments;
 use crate::features::composer::controller::*;
 use crate::features::composer::i18n::t;
 use crate::features::composer::json::*;
@@ -764,8 +765,8 @@ impl ComposerPanel {
             self.st.last_cursor = caret;
             self.st.input_scroll = f64::MAX;
         }
-        if let Some(text) = out.insert {
-            self.insert_text(cx, ui, &text);
+        if let Some(insert) = out.insert {
+            self.insert_text(cx, ui, insert);
         }
         if out.focus && !self.st.hidden {
             self.input.set_key_focus(cx);
@@ -796,27 +797,26 @@ impl ComposerPanel {
     }
 
     /// Insert at the caret (replacing the selection), as one user edit.
-    fn insert_text(&mut self, cx: &mut Cx, ui: &mut UiContext, insert: &str) {
-        let text = self.input.text();
-        let selection = self.input.selection();
-        let start = selection.start().index.min(text.len());
-        let end = selection.end().index.min(text.len()).max(start);
-        let next = format!("{}{}{}", &text[..start], insert, &text[end..]);
-        let caret = start + insert.len();
-        self.input.set_text(cx, &next);
-        self.input.set_cursor(
-            cx,
-            Cursor {
-                index: caret,
-                prefer_next_row: false,
-            },
-            false,
-        );
+    fn insert_text(&mut self, cx: &mut Cx, ui: &mut UiContext, insert: EditorInsert) {
+        let changed = match insert {
+            EditorInsert::Text(text) => self.input.insert_text(cx, text, true),
+            #[cfg(not(target_arch = "wasm32"))]
+            EditorInsert::FilePaths(paths) => super::insert_paths(cx, &mut self.input, paths),
+        };
+        if !changed {
+            return;
+        }
         if !self.st.hidden {
             self.input.set_key_focus(cx);
         }
+        let caret = self.input.cursor().index;
         self.st.last_cursor = caret;
-        let out = self.ctl().editor_changed(&next, caret);
+        let out = self
+            .st
+            .ctl
+            .as_mut()
+            .unwrap()
+            .editor_changed(self.input.text_ref(), caret);
         let path = HeapLiveIdPath::default();
         let uid = self.widget_uid();
         self.apply(cx, ui, &path, uid, out);
@@ -1251,7 +1251,7 @@ impl ComposerPanel {
         self.st.menus.insert(id, menu);
     }
 
-    /// index.tsx attachment menu: Add image, Paste image (native), Add issue or PR, Upload file.
+    /// File selection uses the target host, independently of the explicit image action.
     pub(super) fn open_attach_menu(&mut self, ui: &mut UiContext, native: bool) {
         self.ctl().ensure_forge(ui);
         let forge_label = if self.ctl_ref().forge == "gitlab" {
@@ -1278,7 +1278,7 @@ impl ComposerPanel {
         };
         entries.push(forge.entry());
         entries.push(
-            MenuItem::new("file", t("composer.attachments.addFile"))
+            MenuItem::new("file", attachments::file_action(ui, self.ctl_ref().host()))
                 .icon("paperclip")
                 .entry(),
         );
@@ -1932,16 +1932,27 @@ impl ComposerPanelRef {
         })
     }
 
-    /// Files dropped on the host's `FileDropZone` (useFileDrop `onFiles`/`onGenericFiles`).
-    pub fn drop_files(&self, cx: &mut Cx, paths: Vec<std::path::PathBuf>) {
+    pub fn drop_files(&self, cx: &mut Cx, ui: &mut UiContext, paths: Vec<std::path::PathBuf>) {
         #[cfg(target_arch = "wasm32")]
-        let _ = (cx, paths);
+        let _ = (cx, ui, paths);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut inner) = self.borrow_mut()
-            && inner.st.ctl.is_some()
+            && inner
+                .st
+                .ctl
+                .as_ref()
+                .is_some_and(Controller::accepts_file_drop)
         {
-            inner.ctl().drop_paths(paths);
-            inner.draw_bg.redraw(cx);
+            if let Some(text) = attachments::local_paths(
+                ui,
+                inner.ctl_ref().host(),
+                paths.iter().map(|path| path.as_path()),
+            ) {
+                inner.insert_text(cx, ui, EditorInsert::FilePaths(text));
+            } else {
+                inner.ctl().drop_paths(paths);
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 

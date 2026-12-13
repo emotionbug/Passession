@@ -15,8 +15,70 @@ pub(crate) type ImageBytes = Vec<u8>;
 pub(crate) type ImageBytes = std::sync::Arc<Vec<u8>>;
 use serde_json::{Map, Value, json};
 
-/// attachments/upload-limit.ts FILE_UPLOAD_MAX_BYTES.
-pub const FILE_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Inline images travel as base64 in one message, not in the file transfer stream.
+pub(crate) const INLINE_IMAGE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+fn uses_local_paths(ui: &crate::common::UiContext, host_id: &str) -> bool {
+    use crate::features::workspace::host;
+    !cfg!(target_arch = "wasm32")
+        && !host::is_mobile()
+        && host::host(&ui.state, host_id).is_some_and(|host| host.is_local())
+}
+
+pub(crate) fn file_action(ui: &crate::common::UiContext, host_id: &str) -> String {
+    super::i18n::t(if uses_local_paths(ui, host_id) {
+        "composer.attachments.insertFilePath"
+    } else {
+        "composer.attachments.addFile"
+    })
+}
+
+/// Match the terminal's host identity check, but insert plain text, not shell quoting.
+/// Do not open, canonicalize or size-check a local reference. Preserve symlinks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn local_paths<'a>(
+    ui: &mut crate::common::UiContext,
+    host_id: &str,
+    paths: impl Iterator<Item = &'a std::path::Path>,
+) -> Option<String> {
+    if !uses_local_paths(ui, host_id) {
+        return None;
+    }
+    let mut text = String::new();
+    for path in paths {
+        let absolute;
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::path::absolute(path) {
+                Ok(value) => {
+                    absolute = value;
+                    &absolute
+                }
+                Err(error) => {
+                    ui.toast(error.to_string(), true);
+                    continue;
+                }
+            }
+        };
+        let Some(path) = path.to_str() else {
+            ui.toast(super::i18n::t("composer.errors.invalidFilePath"), true);
+            continue;
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(path);
+    }
+    Some(text)
+}
+
+pub(crate) fn file_too_large(name: &str) -> String {
+    super::i18n::t_args(
+        "composer.errors.fileTooLarge",
+        &[("size", "1GiB"), ("fileName", name)],
+    )
+}
 
 /// attachments/file-types.ts RASTER_IMAGE_MIME_TYPE_BY_EXTENSION.
 const RASTER_IMAGE_MIME_TYPES: &[(&str, &str)] = &[

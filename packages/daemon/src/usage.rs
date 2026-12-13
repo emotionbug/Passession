@@ -1083,7 +1083,17 @@ fn report_entry(
         account["label"] = json!(label);
     }
     let fetched_at = outcome.measured_at.as_deref().unwrap_or(&started_at);
-    let mut entry = json!({"id":id,"sourceId":known.source.id(),"sourceLabel":known.source.label(),
+    // Discovery knows the provider even for failed refreshes without analytics.
+    let omp_label = (known.source == Source::Omp).then(|| {
+        let provider = known
+            .logins
+            .first()
+            .and_then(|login| login.input["provider"].as_str())
+            .unwrap_or_default();
+        psess_protocol::providers::omp_usage_label(provider)
+    });
+    let source_label = omp_label.as_deref().unwrap_or_else(|| known.source.label());
+    let mut entry = json!({"id":id,"sourceId":known.source.id(),"sourceLabel":source_label,
         "account":account,"fetchedAt":fetched_at,"observedAt":started_at,"report":outcome.report});
     if let Some(analytics) = outcome.analytics {
         entry["analytics"] = analytics;

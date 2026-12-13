@@ -185,7 +185,7 @@ impl FileService {
         }
         retention
     }
-    pub fn handle_binary(&self, context: &RequestContext, bytes: Bytes) -> Result<bool> {
+    pub async fn handle_binary(&self, context: &RequestContext, bytes: Bytes) -> Result<bool> {
         ensure!(
             context.allows("workspace.write"),
             "File upload is not permitted"
@@ -194,7 +194,8 @@ impl FileService {
             .transfers
             .get()
             .ok_or_else(|| anyhow!("File service is not initialized"))?
-            .receive(context, bytes))
+            .receive(context, bytes)
+            .await)
     }
     pub async fn open_download(&self, token: &str) -> Result<Option<FileDownload>> {
         self.downloads

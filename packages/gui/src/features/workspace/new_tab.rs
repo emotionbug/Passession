@@ -844,6 +844,7 @@ impl WaNewTabView {
     fn reset_transient(&mut self) {
         let stale = |req: &Req| matches!(req, Req::AddProject(_) | Req::Prepare | Req::SearchRepos);
         self.pending.forget(stale);
+        self.platform_requests.clear();
         self.busy = false;
         self.error = None;
         self.added_project = None;
@@ -2281,7 +2282,9 @@ impl WaNewTabView {
             })
     }
 
-    fn handle_platform(&mut self, ctx: &mut UiContext, actions: &Actions) {
+    fn handle_platform(&mut self, cx: &mut Cx, ctx: &mut UiContext, actions: &Actions) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
         for action in actions.iter() {
             let Some(PlatformAction::Completed { request, result }) =
                 action.downcast_ref::<PlatformAction>()
@@ -2298,10 +2301,20 @@ impl WaNewTabView {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 (PlatformReq::PickFiles, Ok(PlatformValue::Files(files))) if !files.is_empty() => {
-                    self.upload_files(
-                        ctx,
-                        files.iter().cloned().map(ops::UploadFile::from).collect(),
-                    );
+                    if files.iter().all(|file| !file.temporary)
+                        && let Some(paths) = attachments::local_paths(
+                            ctx,
+                            &self.target.host_id,
+                            files.iter().map(|file| file.path.as_path()),
+                        )
+                    {
+                        self.insert_paths(cx, ctx, paths);
+                    } else {
+                        self.upload_files(
+                            ctx,
+                            files.iter().cloned().map(ops::UploadFile::from).collect(),
+                        );
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 (PlatformReq::PickImages, Ok(PlatformValue::FileBytes(files)))
@@ -2392,9 +2405,33 @@ impl WaNewTabView {
             && self.upload_name.is_none()
     }
 
-    /// Files dropped anywhere on the screen: inspected off the GUI thread, then attached.
     #[cfg(not(target_arch = "wasm32"))]
-    fn drop_files(&mut self, ctx: &mut UiContext, paths: Vec<std::path::PathBuf>) {
+    fn insert_paths(&mut self, cx: &mut Cx, ctx: &mut UiContext, paths: String) {
+        let prompt = self.root().wa_input(id!(prompt)).input();
+        {
+            let Some(mut input) = prompt.borrow_mut() else {
+                return;
+            };
+            if !crate::features::composer::ui::insert_paths(cx, &mut input, paths) {
+                return;
+            }
+            self.prompt = input.text();
+        }
+        prompt.set_key_focus(cx);
+        self.prompt_reveal = true;
+        self.sync_forge(cx, ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drop_files(&mut self, cx: &mut Cx, ctx: &mut UiContext, paths: Vec<std::path::PathBuf>) {
+        if let Some(text) = attachments::local_paths(
+            ctx,
+            &self.target.host_id,
+            paths.iter().map(|path| path.as_path()),
+        ) {
+            self.insert_paths(cx, ctx, text);
+            return;
+        }
         self.drop_pending = true;
         let id = ctx
             .core
@@ -2453,7 +2490,7 @@ impl WaNewTabView {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, ctx: &mut UiContext) {
-        self.handle_platform(ctx, actions);
+        self.handle_platform(cx, ctx, actions);
         let view = self.root();
         let pending_intent = self.intent.is_some();
         let locked = self.busy || pending_intent;
@@ -2567,7 +2604,7 @@ impl WaNewTabView {
             };
             entries.push(forge.entry());
             entries.push(
-                MenuItem::new("file", t("composer.attachments.addFile"))
+                MenuItem::new("file", attachments::file_action(ctx, &self.target.host_id))
                     .icon("paperclip")
                     .entry(),
             );
@@ -2930,13 +2967,16 @@ impl WaNewTabView {
                     })
                 }),
                 "paste" => self.platform_call(PlatformReq::Paste, |p| p.read_clipboard(true)),
-                "file" => self.platform_call(PlatformReq::PickFiles, |p| {
-                    p.pick_files(PickFilesOptions {
-                        multiple: true,
-                        images_only: false,
-                        title: Some(t("composer.attachments.addFile")),
-                    })
-                }),
+                "file" => {
+                    let title = attachments::file_action(ctx, &self.target.host_id);
+                    self.platform_call(PlatformReq::PickFiles, |p| {
+                        p.pick_files(PickFilesOptions {
+                            multiple: true,
+                            images_only: false,
+                            title: Some(title),
+                        })
+                    });
+                }
                 "forge" => {
                     self.busy = true;
                     let (message, response) =
@@ -3850,7 +3890,7 @@ impl Widget for WaNewTabView {
             {
                 let drop_ready = self.accepts_file_drop();
                 if let Some(paths) = self.file_drop.handle_event(cx, event, drop_ready) {
-                    self.drop_files(ctx, paths);
+                    self.drop_files(cx, ctx, paths);
                     self.presentation_dirty = true;
                 }
             }
@@ -4150,7 +4190,7 @@ mod completion_tests {
         let mut h = Harness::new(false, false);
         h.view.connected = true;
         let files = [
-            ("large.txt", attachments::FILE_UPLOAD_MAX_BYTES + 1),
+            ("large.txt", psess_protocol::FILE_UPLOAD_MAX_BYTES + 1),
             ("small.txt", 5),
         ]
         .into_iter()

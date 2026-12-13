@@ -2,10 +2,35 @@
 //! `usage/card.tsx`): report ordering, pins, legacy mapping and labels.
 
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 
 use super::time::{is_after, parse_iso, relative};
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{arr, get, obj, str_of};
+
+/// Older daemons put the OMP provider in the account label instead of the heading.
+pub(crate) fn report_labels(entry: &Value) -> (Cow<'_, str>, &str) {
+    let source = entry["sourceLabel"]
+        .as_str()
+        .unwrap_or_else(|| str_of(entry, "id"));
+    let account = str_of(&entry["account"], "label");
+    if entry["sourceId"] == "omp" && source == "OMP" {
+        let (legacy_provider, account) = account
+            .strip_prefix("OMP · ")
+            .and_then(|rest| rest.split_once(" · "))
+            .unwrap_or(("", account));
+        let provider = entry["analytics"]["provider"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(legacy_provider);
+        (
+            Cow::Owned(psess_protocol::providers::omp_usage_label(provider)),
+            account,
+        )
+    } else {
+        (Cow::Borrowed(source), account)
+    }
+}
 
 /// Original `supportsUsageReports`.
 pub fn supports_usage(server_info: &Value) -> bool {

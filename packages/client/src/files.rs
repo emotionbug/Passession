@@ -7,6 +7,7 @@ use psess_protocol::binary_frames::{
     encode_file_transfer_frame,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::oneshot;
 
 #[derive(Debug)]
@@ -76,6 +77,30 @@ impl DaemonClient {
         bytes: &[u8],
         options: RequestOptions,
     ) -> Result<Value> {
+        self.upload_reader(
+            file_name,
+            mime,
+            modified_at,
+            bytes.len() as u64,
+            bytes,
+            options,
+        )
+        .await
+    }
+
+    /// Stream a sized source under the same cancellation and response guard as byte uploads.
+    pub async fn upload_reader(
+        &self,
+        file_name: &str,
+        mime: &str,
+        modified_at: &str,
+        size: u64,
+        mut reader: impl AsyncBufRead + Unpin,
+        options: RequestOptions,
+    ) -> Result<Value> {
+        if size > psess_protocol::FILE_UPLOAD_MAX_BYTES {
+            return Err(ClientError::new("FILE_TOO_LARGE", file_name).into());
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let (reply, mut response) = oneshot::channel();
         self.shared.pending.lock().unwrap().insert(
@@ -90,10 +115,10 @@ impl DaemonClient {
             id: id.clone(),
         };
         let transfer = async {
-            self.send(json!({"type":"file.upload.request","requestId":id,"fileName":file_name,"mimeType":mime,"size":bytes.len(),"modifiedAt":modified_at})).await?;
+            self.send(json!({"type":"file.upload.request","requestId":id,"fileName":file_name,"mimeType":mime,"size":size,"modifiedAt":modified_at})).await?;
             let metadata = FileBeginMetadata {
                 mime: mime.into(),
-                size: bytes.len() as u64,
+                size,
                 encoding: FileEncoding::Binary,
                 modified_at: modified_at.into(),
                 revision: None,
@@ -107,15 +132,22 @@ impl DaemonClient {
                 .into(),
             )
             .await?;
-            for payload in bytes.chunks(128 * 1024) {
-                self.send_binary(
-                    encode_file_transfer_frame(&FileTransferFrame::Chunk {
-                        request_id: &id,
-                        payload,
-                    })?
-                    .into(),
-                )
-                .await?;
+            let mut remaining = size;
+            loop {
+                let buf = reader.fill_buf().await?;
+                if buf.is_empty() {
+                    // End also lets the daemon discard a file truncated mid-transfer.
+                    break;
+                }
+                let len = buf.len().min(psess_protocol::FILE_UPLOAD_CHUNK_BYTES);
+                ensure!(len as u64 <= remaining, "File grew during upload");
+                let frame = encode_file_transfer_frame(&FileTransferFrame::Chunk {
+                    request_id: &id,
+                    payload: &buf[..len],
+                })?;
+                reader.consume(len);
+                remaining -= len as u64;
+                self.send_binary(frame.into()).await?;
             }
             self.send_binary(
                 encode_file_transfer_frame(&FileTransferFrame::End { request_id: &id })?.into(),

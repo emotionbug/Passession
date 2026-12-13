@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::attachments::{FILE_UPLOAD_MAX_BYTES, SelectedFile, mime_type_for_path};
+use super::attachments::{SelectedFile, file_too_large, mime_type_for_path};
 use crate::common::UiContext;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,13 +62,10 @@ impl UploadFile {
 pub(crate) fn keep_uploadable_files(ui: &mut UiContext, files: &mut Vec<UploadFile>) {
     let mut rejected = Vec::new();
     files.retain(|file| {
-        if file.size <= FILE_UPLOAD_MAX_BYTES {
+        if file.size <= psess_protocol::FILE_UPLOAD_MAX_BYTES {
             return true;
         }
-        rejected.push(super::i18n::t_args(
-            "composer.errors.fileTooLarge",
-            &[("size", "50MB"), ("fileName", &file.name)],
-        ));
+        rejected.push(file_too_large(&file.name));
         false
     });
     if !rejected.is_empty() {
@@ -229,35 +226,34 @@ async fn upload_one(
     name: &str,
     mime: &str,
 ) -> Result<Value, Value> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let (bytes, modified) = {
-        let read = tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(&source)?;
-            let modified = std::fs::metadata(&source)
-                .and_then(|m| m.modified())
-                .ok()
-                .map(chrono_like_rfc3339);
-            Ok::<_, std::io::Error>((bytes, modified))
-        })
-        .await;
-        match read {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => return Err(local_failure(error.to_string())),
-            Err(error) => return Err(local_failure(error.to_string())),
-        }
-    };
-    #[cfg(target_arch = "wasm32")]
-    let (bytes, modified) = (source, None);
-    let modified = modified.unwrap_or_else(now_rfc3339);
-    // cancel_request drops this upload, as before for a single selection.
     let options = RequestOptions {
         timeout: std::time::Duration::ZERO,
         ..RequestOptions::default()
     };
-    match client
-        .upload_file(name, mime, &modified, &bytes, options)
-        .await
-    {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = {
+        // A selection can wait in the queue. Measure the open file, not the old picker path.
+        let io_error = |err: std::io::Error| local_failure(err.to_string());
+        let file = tokio::fs::File::open(source).await.map_err(io_error)?;
+        let metadata = file.metadata().await.map_err(io_error)?;
+        if metadata.len() > psess_protocol::FILE_UPLOAD_MAX_BYTES {
+            return Err(json!({"code": "FILE_TOO_LARGE", "message": name}));
+        }
+        let modified = metadata
+            .modified()
+            .map(chrono_like_rfc3339)
+            .unwrap_or_else(|_| now_rfc3339());
+        let reader =
+            tokio::io::BufReader::with_capacity(psess_protocol::FILE_UPLOAD_CHUNK_BYTES, file);
+        client
+            .upload_reader(name, mime, &modified, metadata.len(), reader, options)
+            .await
+    };
+    #[cfg(target_arch = "wasm32")]
+    let result = client
+        .upload_file(name, mime, &now_rfc3339(), &source, options)
+        .await;
+    match result {
         Ok(mut response) => {
             let file = response
                 .get_mut("file")

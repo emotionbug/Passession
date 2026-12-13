@@ -155,13 +155,19 @@ pub enum PlatformTag {
     OpenUrl,
 }
 
+pub enum EditorInsert {
+    Text(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    FilePaths(String),
+}
+
 /// UI effects the widget applies after a controller call.
 #[derive(Default)]
 pub struct Outputs {
     /// Replace the editor text and put the caret at this byte offset.
     pub set_editor: Option<(String, usize)>,
     /// Insert text at the caret.
-    pub insert: Option<String>,
+    pub insert: Option<EditorInsert>,
     pub focus: bool,
     pub prompt_submitted: Option<String>,
     pub reload_agent: Option<String>,
@@ -526,6 +532,9 @@ impl Controller {
         self.usage_error = None;
         self.usage_refresh_failed.clear();
         self.usage_refreshing.clear();
+        // A picker or pending drop must never deliver client paths to another host.
+        self.platform_requests.clear();
+        self.blob_tokens.clear();
         // An upload belongs to the previous draft; stop it rather than attach elsewhere.
         if let Some(id) = self.upload_request.take() {
             ui.core.cancel_request(&id);
@@ -1377,7 +1386,7 @@ impl Controller {
             && !self.blob_tokens.values().any(|dropped| *dropped)
     }
 
-    /// Dropped paths: raster images join the tray, everything else uploads (useFileDrop).
+    /// Remote drops need inspection before routing to the image tray or upload.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         if paths.is_empty() || !self.accepts_file_drop() {
@@ -2383,7 +2392,7 @@ impl Controller {
                 } else if silent {
                     // Ctrl/Cmd+V: the platform already pasted any text into the editor.
                 } else if let (Some(text), false) = (content.text, images_only) {
-                    out.insert = Some(text);
+                    out.insert = Some(EditorInsert::Text(text));
                 } else if images_only {
                     ui.toast(t("composer.errors.noClipboardImage"), true);
                 }
@@ -2406,7 +2415,18 @@ impl Controller {
             }
             #[cfg(not(target_arch = "wasm32"))]
             (PlatformTag::Pick { images }, Ok(PlatformValue::Files(files))) => {
-                self.picked_files(ui, files, images)
+                if !images
+                    && files.iter().all(|file| !file.temporary)
+                    && let Some(paths) = local_paths(
+                        ui,
+                        self.host(),
+                        files.iter().map(|file| file.path.as_path()),
+                    )
+                {
+                    out.insert = Some(EditorInsert::FilePaths(paths));
+                } else {
+                    self.picked_files(ui, files, images);
+                }
             }
             #[cfg(target_arch = "wasm32")]
             (PlatformTag::Pick { images }, Ok(PlatformValue::FileBytes(files))) => {

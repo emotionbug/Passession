@@ -44,6 +44,14 @@ pub fn get_provider_definition(id: &str) -> Option<&'static ProviderDefinition> 
         .chain(&DEFINITIONS.development)
         .find(|p| p.id == id)
 }
+/// OMP routes multiple providers; the runtime alone does not identify a quota.
+pub fn omp_usage_label(provider: &str) -> String {
+    match provider.trim() {
+        "" | "omp" => "Oh My Pi".to_owned(),
+        id => format!("{id} (Oh My Pi)"),
+    }
+}
+
 pub fn is_builtin_provider(id: &str) -> bool {
     DEFINITIONS.builtins.iter().any(|p| p.id == id)
 }

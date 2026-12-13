@@ -531,11 +531,10 @@ impl ComposerPanel {
             let targets = list_ref(&entry["analytics"]["switchTargets"]);
             let selected = pinned.is_some_and(|id| targets.iter().any(|target| target == id));
             let active = entry["analytics"]["active"] == true;
-            let label = s(get(get(entry, "account"), "label"));
-            let source = s_or(get(entry, "sourceLabel"), s(get(entry, "id")));
+            let (source, label) = usage_model::report_labels(entry);
             let name = if label.is_empty() {
-                source.to_string()
-            } else if label.starts_with(source) {
+                source.into_owned()
+            } else if label.starts_with(source.as_ref()) {
                 label.to_owned()
             } else {
                 format!("{source} · {label}")
@@ -546,7 +545,7 @@ impl ComposerPanel {
                 } else {
                     "usageAnalytics.pinned"
                 };
-                format!("{} · {name}", t(key))
+                format!("{name} · {}", t(key))
             } else {
                 name
             };

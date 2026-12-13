@@ -54,8 +54,14 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
         "fixture",
     );
     assert_eq!(rows.len(), 8);
-    let get = |label: &str| &rows.values().find(|row| row.label == label).unwrap().report;
-    let anthropic = get("OMP · anthropic · dev@example.test · Work");
+    let get = |provider: &str, label: &str| {
+        &rows
+            .values()
+            .find(|row| row.provider == provider && row.label == label)
+            .unwrap()
+            .report
+    };
+    let anthropic = get("anthropic", "dev@example.test · Work");
     assert_eq!(anthropic["planLabel"], "Max 20x");
     assert_eq!(anthropic["windows"][0]["usedPct"], 50.0);
     assert_eq!(
@@ -63,22 +69,19 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
         "2025-06-15T15:06:50.000Z"
     );
     assert_eq!(
-        get("OMP · openai-codex · dev@example.test · chat")["planLabel"],
+        get("openai-codex", "dev@example.test · chat")["planLabel"],
         "plus"
     );
-    let kiro = get("OMP · kiro · native-account");
+    let kiro = get("kiro", "native-account");
     assert_eq!(kiro["windows"][0]["usedPct"], 12.5);
     assert_eq!(kiro["balances"][0]["used"], 12.5);
     assert_eq!(kiro["balances"][0]["limit"], 100.0);
     assert_eq!(kiro["balances"][0]["remaining"], 87.5);
     assert_eq!(kiro["balances"][1]["remaining"], 15.75);
-    assert_eq!(
-        get("OMP · github-models · octocat")["status"],
-        "unavailable"
-    );
-    assert_eq!(get("OMP · openrouter · API key")["status"], "unavailable");
+    assert_eq!(get("github-models", "octocat")["status"], "unavailable");
+    assert_eq!(get("openrouter", "API key")["status"], "unavailable");
     assert!(
-        get("OMP · anthropic · expired@example.test")["problem"]["detail"]
+        get("anthropic", "expired@example.test")["problem"]["detail"]
             .as_str()
             .unwrap()
             .contains("Sign in again")
@@ -141,7 +144,7 @@ fn omp_org_policy_rejection_outranks_the_login_quota() {
     assert_eq!(rows.len(), baseline);
     let report = &rows
         .values()
-        .find(|row| row.label == "OMP · anthropic · dev@example.test · Work")
+        .find(|row| row.provider == "anthropic" && row.label == "dev@example.test · Work")
         .unwrap()
         .report;
     assert_eq!(report["status"], "unavailable");
@@ -169,7 +172,8 @@ fn omp_org_policy_rejection_without_identity_is_still_reported() {
     );
     assert_eq!(rows.len(), 1);
     let row = rows.values().next().unwrap();
-    assert_eq!(row.label, "OMP · anthropic · Account 1");
+    assert_eq!(row.provider, "anthropic");
+    assert_eq!(row.label, "Account 1");
     assert_eq!(row.report["status"], "unavailable");
     assert!(
         row.report["problem"]["detail"]
@@ -321,10 +325,8 @@ printf '%s\n' "$kind" >> calls
     let entries = entries.as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["sourceId"], "omp");
-    assert_eq!(
-        entries[0]["account"]["label"],
-        "OMP · kiro · native-account"
-    );
+    assert_eq!(entries[0]["sourceLabel"], "kiro (Oh My Pi)");
+    assert_eq!(entries[0]["account"]["label"], "native-account");
     assert_eq!(entries[0]["report"]["planLabel"], "Kiro Pro");
     assert_eq!(entries[0]["fetchedAt"], "2025-06-15T15:06:40.000Z");
     assert_eq!(entries[0]["successfulAt"], entries[0]["fetchedAt"]);
@@ -340,10 +342,8 @@ printf '%s\n' "$kind" >> calls
         .list_reports(&request, &context, CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(
-        refreshed[0]["account"]["label"],
-        "OMP · kiro · other-account"
-    );
+    assert_eq!(refreshed[0]["sourceLabel"], "kiro (Oh My Pi)");
+    assert_eq!(refreshed[0]["account"]["label"], "other-account");
     assert_eq!(
         std::fs::read_to_string(agent_home.join("calls"))
             .unwrap()
@@ -409,9 +409,9 @@ printf '%s\n' "$kind" >> calls
     assert_eq!(
         labels,
         HashMap::from([
-            ("OMP · anthropic · dev@example.test · personal", "unavailable"),
-            ("OMP · anthropic · dev@example.test · Work", "available"),
-            ("OMP · anthropic · expired@example.test", "unavailable"),
+            ("dev@example.test · personal", "unavailable"),
+            ("dev@example.test · Work", "available"),
+            ("expired@example.test", "unavailable"),
         ])
     );
     let calls = std::fs::read_to_string(agent_home.join("calls")).unwrap();
@@ -665,13 +665,15 @@ async fn omp_global_discovers_distinct_custom_stores_once_and_keeps_partial_resu
     let rows = reports.entries.as_array().unwrap();
     assert_eq!(
         rows.iter()
-            .filter(|row| row["account"]["label"] == "OMP · openrouter · API key")
+            .filter(|row| row["sourceLabel"] == "openrouter (Oh My Pi)"
+                && row["account"]["label"] == "API key")
             .count(),
         2
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row["account"]["label"] == "OMP · kiro · native-account")
+            .filter(|row| row["sourceLabel"] == "kiro (Oh My Pi)"
+                && row["account"]["label"] == "native-account")
             .count(),
         1
     );
@@ -757,19 +759,16 @@ fn omp_anonymous_inventory_preserves_logins_with_no_usage_rows_without_duplicate
     );
     let labels: HashMap<_, _> = rows
         .values()
-        .map(|row| (row.label.as_str(), &row.report))
+        .map(|row| ((row.provider.as_str(), row.label.as_str()), &row.report))
         .collect();
     assert_eq!(
-        labels["OMP · github-copilot · known-account"]["status"],
+        labels[&("github-copilot", "known-account")]["status"],
         "available"
     );
-    assert!(!labels.contains_key("OMP · github-copilot · OAuth account 1"));
-    assert!(!labels.contains_key("OMP · github-copilot · Account 1"));
-    for label in [
-        "OMP · ambiguous · OAuth account 1",
-        "OMP · ambiguous · OAuth account 2",
-    ] {
-        assert_eq!(labels[label]["problem"]["kind"], "no_quota");
+    assert!(!labels.contains_key(&("github-copilot", "OAuth account 1")));
+    assert!(!labels.contains_key(&("github-copilot", "Account 1")));
+    for label in ["OAuth account 1", "OAuth account 2"] {
+        assert_eq!(labels[&("ambiguous", label)]["problem"]["kind"], "no_quota");
     }
 }
 
@@ -846,12 +845,7 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| {
-            row["account"]["label"]
-                .as_str()
-                .unwrap()
-                .starts_with("OMP · anthropic · ")
-        })
+        .filter(|row| row["sourceLabel"] == "anthropic (Oh My Pi)")
         .map(|row| &row["id"])
         .collect();
     let mut changed = usage();
@@ -870,7 +864,7 @@ async fn omp_concurrent_scoped_and_global_reads_share_batch_but_force_refreshes_
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["account"]["label"] == "OMP · anthropic · dev@example.test · Work")
+            .find(|row| row["account"]["label"] == "dev@example.test · Work")
             .unwrap()["successfulAt"]
             .clone()
     };
@@ -904,7 +898,7 @@ fn omp_usage_authorization_rejection_overrides_cached_quota_until_recovery() {
     let rows = project(rejected);
     let (key, login) = rows
         .iter()
-        .find(|(_, row)| row.label == "OMP · kiro · native-account")
+        .find(|(_, row)| row.provider == "kiro" && row.label == "native-account")
         .unwrap();
     assert_eq!(
         validate_report(login.report.clone()).unwrap(),
@@ -1056,7 +1050,7 @@ async fn omp_partial_inventory_failure_keeps_quota_and_retries_inventory() {
             .unwrap()["report"]
             .clone()
     };
-    let inventory_only = "OMP · github-models · octocat";
+    let inventory_only = "octocat";
     let first = only_omp(&service, &context, false).await;
     assert_eq!(account(first, inventory_only)["problem"]["kind"], "no_quota");
     std::fs::write(home.join("no-inventory"), "").unwrap();
@@ -1066,7 +1060,7 @@ async fn omp_partial_inventory_failure_keeps_quota_and_retries_inventory() {
     assert_eq!(account(partial, inventory_only)["status"], "error");
     let still_partial = only_omp(&service, &context, false).await;
     assert_eq!(
-        account(still_partial, "OMP · kiro · native-account")["status"],
+        account(still_partial, "native-account")["status"],
         "available"
     );
 

@@ -468,10 +468,7 @@ impl TerminalPanel {
                     .unwrap_or_default();
                 Err(
                     if error.get("code").and_then(Value::as_str) == Some(FILE_TOO_LARGE) {
-                        ta(
-                            "composer.errors.fileTooLarge",
-                            &[("size", "50MB"), ("fileName", message)],
-                        )
+                        crate::features::composer::attachments::file_too_large(message)
                     } else {
                         message.to_owned()
                     },

@@ -801,7 +801,7 @@ impl Activity {
                         title,
                         body: Some(format!(
                             "{} · {label} · {notice}",
-                            j::text(entry, "sourceId")
+                            usage_model::report_labels(entry).0
                         )),
                         data,
                         event_key: Some(key),

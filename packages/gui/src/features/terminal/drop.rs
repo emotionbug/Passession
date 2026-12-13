@@ -13,7 +13,7 @@ use std::sync::Arc;
 use psess_client::DaemonClient;
 use serde_json::{Value, json};
 
-use crate::features::composer::attachments::{FILE_UPLOAD_MAX_BYTES, mime_type_for_path};
+use crate::features::composer::attachments::mime_type_for_path;
 use crate::features::composer::ops;
 
 /// The envelope error code of a file over the upload limit; its message is the file name
@@ -150,7 +150,9 @@ pub async fn upload_dropped_file(
         Ok(json!({"ok": false, "error": {"code": code, "message": message}}))
     };
     let size = match size {
-        Ok(Ok(size)) if size > FILE_UPLOAD_MAX_BYTES => return error(FILE_TOO_LARGE, name),
+        Ok(Ok(size)) if size > psess_protocol::FILE_UPLOAD_MAX_BYTES => {
+            return error(FILE_TOO_LARGE, name);
+        }
         Ok(Ok(size)) => size,
         Ok(Err(io)) => return error("LOCAL_ERROR", format!("{name}: {io}")),
         Err(join) => return error("LOCAL_ERROR", join.to_string()),

@@ -565,8 +565,8 @@ conversation unchanged. Unsaved sessions do not offer rewind.
 OMP account usage comes from OMP itself. For each enabled, installed OMP
 provider (the built-in `omp` and custom profiles that extend it), the daemon runs
 its command with `usage --json` (12 s limit) and `usage accounts --json` (4 s
-limit) once per OMP store, and lists every OMP login as
-`OMP · <provider> · <account>` with its plan, windows, resets, balances and the
+limit) once per OMP store. Usage shows the provider first, for example
+`openai-codex (Oh My Pi)`, then the account, plan, windows, resets, balances and the
 time OMP measured them. Results are reused for up to five minutes unless a
 refresh is forced. Manual refresh asks OMP to refresh its own cached quota as
 well. An agent's usage is narrowed to its current model's provider and uses

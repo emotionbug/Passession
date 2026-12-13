@@ -179,8 +179,10 @@ impl StatFile {
         let error = |error: std::io::Error| format!("{name}: {error}");
         let metadata = std::fs::metadata(&path).map_err(error)?;
         let size = metadata.len();
-        let mut is_image = raster_image_mime_type(&name).is_some();
-        if !is_image
+        let inline = size <= super::attachments::INLINE_IMAGE_MAX_BYTES;
+        let mut is_image = inline && raster_image_mime_type(&name).is_some();
+        if inline
+            && !is_image
             && metadata.is_file()
             && let Ok(len) = usize::try_from(size)
         {

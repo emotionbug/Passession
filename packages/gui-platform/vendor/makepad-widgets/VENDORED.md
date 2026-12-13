@@ -16,6 +16,9 @@ unsuffixed values can otherwise select `f64` during macro expansion.
 
 ## Window input ownership
 
+`TextInput::insert_text` gives picker and drop results the same selection replacement
+and undo grouping as typing or pasting, without routing input through the clipboard.
+
 `src/window.rs` applies the platform's native window-input scope before dispatching
 to navigation, overlays or content. A key sent to one OS window must not dismiss a
 different window's sheet or move its keyboard focus. Pointer routing and lifecycle

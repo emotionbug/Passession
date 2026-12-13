@@ -8,11 +8,12 @@ use std::{
 
 use anyhow::{Result, anyhow, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
+use psess_protocol::FILE_UPLOAD_MAX_BYTES;
 use serde_json::{Value, json};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::AsyncWriteExt,
-    sync::{mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::Instant,
 };
@@ -24,15 +25,14 @@ pub const FILE_BEGIN: u8 = 0x10;
 pub const FILE_CHUNK: u8 = 0x11;
 pub const FILE_END: u8 = 0x12;
 
-const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024; // GUI composer attachment limit.
 const SOURCE_UPLOADS: usize = 8;
 const DAEMON_UPLOADS: usize = 32;
-const SOURCE_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
-const DAEMON_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
-// The wire has no chunk acknowledgements. A full SDK upload (128 KiB chunks)
-// fits even when its writer has not run; pathological fragmentation fails
-// this transfer rather than stalling all traffic on the socket.
-const UPLOAD_QUEUE: usize = MAX_UPLOAD_BYTES as usize / (128 * 1024) + 2;
+const SOURCE_UPLOAD_BYTES: u64 = 2 * FILE_UPLOAD_MAX_BYTES;
+const DAEMON_UPLOAD_BYTES: u64 = 2 * SOURCE_UPLOAD_BYTES;
+// Declared sizes reserve disk capacity, not RAM. Backpressure normal frames
+// at 8 MiB per writer; bound tiny fragments independently by command count.
+const BUFFERED_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+const UPLOAD_QUEUE: usize = 512;
 pub(super) const UPLOAD_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Begin payloads are UTF-8 JSON, preceded by a big-endian u16 byte length.
@@ -118,7 +118,7 @@ fn decode_frame(bytes: &[u8]) -> Option<Frame<'_>> {
 
 enum Command {
     Begin,
-    Chunk(Bytes),
+    Chunk(Bytes, OwnedSemaphorePermit),
     End,
 }
 
@@ -138,6 +138,7 @@ struct Ingress {
 struct Slot {
     id: String,
     sender: mpsc::Sender<Command>,
+    buffer: Arc<Semaphore>,
     deadline: watch::Sender<Instant>,
     cancel: CancellationToken,
     failed: CancellationToken,
@@ -249,7 +250,7 @@ impl Transfers {
                 result?;
             }
             let source = context.source_id();
-            let rejection = if size > MAX_UPLOAD_BYTES {
+            let rejection = if size > FILE_UPLOAD_MAX_BYTES {
                 // Terminal drop wording uses the file name from the error message.
                 Some(("FILE_TOO_LARGE", file_name))
             } else if mime_type.len() > u16::MAX as usize {
@@ -301,6 +302,7 @@ impl Transfers {
                 let slot = Arc::new(Slot {
                     id,
                     sender,
+                    buffer: Arc::new(Semaphore::new(BUFFERED_UPLOAD_BYTES)),
                     deadline,
                     cancel: self.cancel.child_token(),
                     failed: CancellationToken::new(),
@@ -339,13 +341,30 @@ impl Transfers {
         Ok(())
     }
 
-    pub fn receive(&self, context: &RequestContext, bytes: Bytes) -> bool {
+    pub async fn receive(&self, context: &RequestContext, bytes: Bytes) -> bool {
         let Some(frame) = decode_frame(&bytes) else {
             return false;
         };
-        let registry = self.registry.lock().unwrap();
-        let Some(slot) = registry.slot(context.source_id(), &frame.id) else {
-            return context.discarding_file_transfer(&frame.id);
+        let slot = {
+            let registry = self.registry.lock().unwrap();
+            let Some(slot) = registry.slot(context.source_id(), &frame.id) else {
+                return context.discarding_file_transfer(&frame.id);
+            };
+            slot.clone()
+        };
+        // No mutex may span disk backpressure. An older peer's single larger
+        // frame occupies the whole budget rather than waiting for impossible credit.
+        let command = if frame.opcode == FILE_CHUNK {
+            let weight = bytes.len().min(BUFFERED_UPLOAD_BYTES) as u32;
+            let permit = tokio::select! {
+                biased;
+                _ = slot.cancel.cancelled() => return true,
+                _ = slot.failed.cancelled() => return true,
+                permit = slot.buffer.clone().acquire_many_owned(weight) => permit.unwrap(),
+            };
+            Some(Command::Chunk(bytes.slice(frame.payload_offset..), permit))
+        } else {
+            None
         };
         let mut ingress = slot.ingress.lock().unwrap();
         if ingress.failure.is_some() || slot.cancel.is_cancelled() {
@@ -365,7 +384,7 @@ impl Transfers {
                 }
                 if len as u64 <= ingress.remaining {
                     next_remaining -= len as u64;
-                    Ok(Command::Chunk(bytes.slice(frame.payload_offset..)))
+                    Ok(command.unwrap())
                 } else {
                     Err("Upload exceeded its declared size")
                 }
@@ -528,7 +547,7 @@ impl Upload {
                             .await?,
                     );
                 }
-                Some(Command::Chunk(bytes)) => {
+                Some(Command::Chunk(bytes, _permit)) => {
                     #[cfg(test)]
                     if let Some(gate) = &self.write_gate {
                         tokio::select! { biased;
@@ -600,8 +619,8 @@ async fn run_upload(
     }
     let (current, complete) = {
         let mut registry = registry.lock().unwrap();
-        // Finalize while ingress is locked out so a late failure cannot race
-        // a success response.
+        // The ordered reader closes ingress at End. Honor any framing failure
+        // recorded before finalization.
         if let Some(failure) = slot.ingress.lock().unwrap().failure {
             result = Err(anyhow!(failure));
         }
@@ -989,8 +1008,18 @@ mod tests {
         requesting.finish_request();
     }
 
-    fn receive(transfers: &Transfers, source: &RequestContext, opcode: u8, id: &str, bytes: &[u8]) {
-        assert!(transfers.receive(source, encode_frame(opcode, id, bytes).unwrap()));
+    async fn receive(
+        transfers: &Transfers,
+        source: &RequestContext,
+        opcode: u8,
+        id: &str,
+        bytes: &[u8],
+    ) {
+        assert!(
+            transfers
+                .receive(source, encode_frame(opcode, id, bytes).unwrap())
+                .await
+        );
     }
 
     fn slot(transfers: &Transfers, context: &RequestContext, request: &str) -> Arc<Slot> {
@@ -1123,10 +1152,14 @@ mod tests {
         let requesting = a.for_request(message.clone());
         transfers.begin(&requesting, &message).await.unwrap();
         requesting.finish_request();
-        assert!(!transfers.receive(&b, encode_frame(FILE_CHUNK, "same", b"bad").unwrap()));
-        receive(&transfers, &a, FILE_BEGIN, "same", &metadata());
-        receive(&transfers, &a, FILE_CHUNK, "same", b"abc");
-        receive(&transfers, &a, FILE_END, "same", b"");
+        assert!(
+            !transfers
+                .receive(&b, encode_frame(FILE_CHUNK, "same", b"bad").unwrap())
+                .await
+        );
+        receive(&transfers, &a, FILE_BEGIN, "same", &metadata()).await;
+        receive(&transfers, &a, FILE_CHUNK, "same", b"abc").await;
+        receive(&transfers, &a, FILE_END, "same", b"").await;
         let response = response(&outbound.recv().await.unwrap().frame);
         let file = &response["payload"]["file"];
         let path = PathBuf::from(file["path"].as_str().unwrap());
@@ -1152,7 +1185,7 @@ mod tests {
         let message = request("old.txt", 3);
         let requesting = context.for_request(message.clone());
         transfers.begin(&requesting, &message).await.unwrap();
-        receive(&transfers, &context, FILE_BEGIN, "same", &metadata());
+        receive(&transfers, &context, FILE_BEGIN, "same", &metadata()).await;
         let old = slot(&transfers, &context, "same");
         let old_directory = home.path().join("uploads").join(&old.id);
         wait_for_file(&old_directory.join("old.txt")).await;
@@ -1161,7 +1194,7 @@ mod tests {
             .begin(&context.for_request(message.clone()), &message)
             .await
             .unwrap();
-        receive(&transfers, &context, FILE_BEGIN, "same", &metadata());
+        receive(&transfers, &context, FILE_BEGIN, "same", &metadata()).await;
         let replacement = slot(&transfers, &context, "same");
         assert_ne!(replacement.id, old.id);
         let replacement_directory = home.path().join("uploads").join(&replacement.id);
@@ -1175,13 +1208,13 @@ mod tests {
             .begin(&context.for_request(message.clone()), &message)
             .await
             .unwrap();
-        receive(&transfers, &context, FILE_BEGIN, "same", &metadata());
+        receive(&transfers, &context, FILE_BEGIN, "same", &metadata()).await;
         let detached = home
             .path()
             .join("uploads")
             .join(&slot(&transfers, &context, "same").id);
         wait_for_file(&detached.join("new.txt")).await;
-        receive(&transfers, &context, FILE_CHUNK, "same", b"ab");
+        receive(&transfers, &context, FILE_CHUNK, "same", b"ab").await;
         source_cancel.cancel();
         join_tasks(&transfers).await;
         assert!(!detached.exists());
@@ -1206,11 +1239,11 @@ mod tests {
                 .join("uploads")
                 .join(&slot(&transfers, &source, "id").id);
             if started {
-                receive(&transfers, &source, FILE_BEGIN, "id", &metadata());
+                receive(&transfers, &source, FILE_BEGIN, "id", &metadata()).await;
                 wait_for_file(&directory.join("test.txt")).await;
-                receive(&transfers, &source, FILE_CHUNK, "id", b"ab");
+                receive(&transfers, &source, FILE_CHUNK, "id", b"ab").await;
             }
-            receive(&transfers, &source, opcode, "id", bytes);
+            receive(&transfers, &source, opcode, "id", bytes).await;
             let response = response(&outbound.recv().await.unwrap().frame);
             assert!(
                 response["payload"]["error"]
@@ -1233,19 +1266,19 @@ mod tests {
         transfers.write_gate = Some(gate.clone());
         let (source, mut outbound) = RequestContext::attach(source("source"));
         begin_request(&transfers, &source, "slow", 3).await;
-        receive(&transfers, &source, FILE_BEGIN, "slow", &metadata());
+        receive(&transfers, &source, FILE_BEGIN, "slow", &metadata()).await;
         let directory = home
             .path()
             .join("uploads")
             .join(&slot(&transfers, &source, "slow").id);
         wait_for_file(&directory.join("test.txt")).await;
         for bytes in [b"b", b"a", b"c"] {
-            receive(&transfers, &source, FILE_CHUNK, "slow", bytes);
+            receive(&transfers, &source, FILE_CHUNK, "slow", bytes).await;
         }
-        receive(&transfers, &source, FILE_END, "slow", b"");
+        receive(&transfers, &source, FILE_END, "slow", b"").await;
         begin_request(&transfers, &source, "fast", 0).await;
-        receive(&transfers, &source, FILE_BEGIN, "fast", &metadata());
-        receive(&transfers, &source, FILE_END, "fast", b"");
+        receive(&transfers, &source, FILE_BEGIN, "fast", &metadata()).await;
+        receive(&transfers, &source, FILE_END, "fast", b"").await;
         let frame = tokio::time::timeout(Duration::from_secs(5), outbound.recv())
             .await
             .unwrap()
@@ -1270,17 +1303,17 @@ mod tests {
         let mut transfers = Transfers::new(home.path().to_owned(), Duration::from_secs(60));
         transfers.write_gate = Some(Arc::new(tokio::sync::Semaphore::new(0)));
         let (source, mut outbound) = RequestContext::attach(source("source"));
-        begin_request(&transfers, &source, "slow", MAX_UPLOAD_BYTES).await;
-        receive(&transfers, &source, FILE_BEGIN, "slow", &metadata());
+        begin_request(&transfers, &source, "slow", FILE_UPLOAD_MAX_BYTES).await;
+        receive(&transfers, &source, FILE_BEGIN, "slow", &metadata()).await;
         let directory = home
             .path()
             .join("uploads")
             .join(&slot(&transfers, &source, "slow").id);
         wait_for_file(&directory.join("test.txt")).await;
         for _ in 0..UPLOAD_QUEUE + 2 {
-            receive(&transfers, &source, FILE_CHUNK, "slow", b"x");
+            receive(&transfers, &source, FILE_CHUNK, "slow", b"x").await;
         }
-        receive(&transfers, &source, FILE_END, "slow", b"");
+        receive(&transfers, &source, FILE_END, "slow", b"").await;
         let frame = tokio::time::timeout(Duration::from_secs(5), outbound.recv())
             .await
             .unwrap()
@@ -1297,21 +1330,16 @@ mod tests {
     async fn quotas_limit_declared_bytes_and_count_per_source_and_daemon() {
         let home = tempfile::tempdir().unwrap();
         for (plan, probe, probe_bytes, error) in [
-            (vec![vec![]], 0, MAX_UPLOAD_BYTES + 1, "FILE_TOO_LARGE"),
+            (vec![vec![]], 0, FILE_UPLOAD_MAX_BYTES + 1, "FILE_TOO_LARGE"),
             (vec![vec![0; SOURCE_UPLOADS]], 0, 0, "connection"),
-            (vec![vec![MAX_UPLOAD_BYTES; 2]], 0, 1, "connection"),
+            (vec![vec![FILE_UPLOAD_MAX_BYTES; 2]], 0, 1, "connection"),
             (
                 vec![vec![0; SOURCE_UPLOADS]; DAEMON_UPLOADS / SOURCE_UPLOADS],
                 4,
                 0,
                 "daemon",
             ),
-            (
-                vec![vec![MAX_UPLOAD_BYTES; 2]; 5],
-                5,
-                DAEMON_UPLOAD_BYTES - 10 * MAX_UPLOAD_BYTES + 1,
-                "daemon",
-            ),
+            (vec![vec![FILE_UPLOAD_MAX_BYTES; 2]; 2], 2, 1, "daemon"),
         ] {
             let transfers = Transfers::new(home.path().into(), Duration::from_secs(60));
             let mut sources: Vec<_> = (0..plan.len().max(probe + 1))
@@ -1358,7 +1386,7 @@ mod tests {
             }
             let frame = encode_frame(FILE_CHUNK, "rejected", b"already queued").unwrap();
             assert!(context.validate_binary(&frame, true).is_ok());
-            assert!(transfers.receive(context, frame));
+            assert!(transfers.receive(context, frame).await);
             assert!(
                 transfers
                     .registry
