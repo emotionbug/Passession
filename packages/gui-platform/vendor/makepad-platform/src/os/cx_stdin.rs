@@ -541,6 +541,12 @@ pub struct PollTimer {
 }
 
 impl PollTimer {
+    fn remaining(&self, now: Instant) -> Duration {
+        let due = self.interval.as_nanos() * (self.step as u128 + 1);
+        Duration::from_nanos(due.min(u64::MAX as u128) as u64)
+            .saturating_sub(now.duration_since(self.start_time))
+    }
+
     pub fn new(interval_s: f64, repeats: bool) -> Self {
         Self {
             start_time: Instant::now(),
@@ -572,31 +578,62 @@ impl PollTimers{
         (time_now.duration_since(self.time_start)).as_secs_f64()
     }
 
-    pub fn get_dispatch(&mut self)->Vec<Event>{
-        let mut to_be_dispatched = Vec::with_capacity(self.timers.len());
-        let mut to_be_removed = Vec::with_capacity(self.timers.len());
-        let now = Instant::now();
-        let time = self.time_now();
-        for (id, timer) in self.timers.iter_mut() {
-            let elapsed_time = now - timer.start_time;
-            let next_due_time = Duration::from_nanos(timer.interval.as_nanos() as u64 * (timer.step + 1));
-            
-            if elapsed_time > next_due_time {
-                
-                to_be_dispatched.push(Event::Timer(TimerEvent {timer_id: *id, time:Some(time)}));
-                if timer.repeats {
-                    timer.step += 1;
-                } else {
-                    to_be_removed.push(*id);
-                }
-            }
-        }
-        
-        for id in to_be_removed {
-            self.timers.remove(&id);
-        }
+    pub(crate) fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.timers.values().map(|timer| timer.remaining(now)).min()
+    }
 
+    pub fn get_dispatch(&mut self) -> Vec<Event> {
+        self.dispatch_at(Instant::now())
+    }
+
+    fn dispatch_at(&mut self, now: Instant) -> Vec<Event> {
+        let mut events = Vec::new();
+        let time = now.duration_since(self.time_start).as_secs_f64();
+        self.timers.retain(|id, timer| {
+            if !timer.remaining(now).is_zero() {
+                return true;
+            }
+            events.push(Event::Timer(TimerEvent { timer_id: *id, time: Some(time) }));
+            if !timer.repeats {
+                return false;
+            }
+            // A suspended client should observe one current tick, not replay
+            // each missed interval on successive frames after resuming.
+            if !timer.interval.is_zero() {
+                timer.step = (now.duration_since(timer.start_time).as_nanos()
+                    / timer.interval.as_nanos()) as u64;
+            }
+            true
+        });
         self.last_time = now;
-        to_be_dispatched
+        events
+    }
+}
+
+#[cfg(test)]
+mod poll_timer_tests {
+    use super::*;
+
+    #[test]
+    fn resume_coalesces_intervals_but_preserves_one_shots_and_phase() {
+        let mut timers = PollTimers::default();
+        let start = timers.time_start;
+        for (id, repeats, ms) in [(1, true, 100), (2, false, 30000), (3, false, 3600100)] {
+            timers.timers.insert(id, PollTimer {
+                start_time: start, interval: Duration::from_millis(ms), repeats, step: 0,
+            });
+        }
+        let now = start + Duration::from_millis(3600050);
+        let mut ids: Vec<_> = timers.dispatch_at(now).into_iter().map(|event| match event {
+            Event::Timer(e) => e.timer_id,
+            _ => unreachable!(),
+        }).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(timers.next_delay(now), Some(Duration::from_millis(50)));
+        assert!(timers.dispatch_at(now + Duration::from_millis(49)).is_empty());
+        let due = now + Duration::from_millis(50);
+        assert_eq!(timers.dispatch_at(due).len(), 2);
+        assert_eq!(timers.next_delay(due), Some(Duration::from_millis(100)));
     }
 }

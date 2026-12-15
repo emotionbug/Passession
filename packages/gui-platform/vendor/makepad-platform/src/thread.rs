@@ -26,15 +26,21 @@ pub (crate) static ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 impl SignalToUI {
     pub fn set_ui_signal() {
-        UI_SIGNAL.store(true, Ordering::SeqCst);
-        #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
-        crate::os::linux::x11::ui_wake::wake_ui();
-        #[cfg(target_os = "ios")]
-        crate::os::apple::ios::ios_wake::post();
+        Self::raise(&UI_SIGNAL);
     }
-    
+
     pub fn set_action_signal() {
-        ACTION_SIGNAL.store(true, Ordering::SeqCst);
+        Self::raise(&ACTION_SIGNAL);
+    }
+
+    fn raise(signal: &AtomicBool) {
+        #[cfg(target_os = "android")]
+        if !signal.swap(true, Ordering::SeqCst) {
+            use crate::os::linux::android::android_jni::{send_from_java_message, FromJavaMessage};
+            send_from_java_message(FromJavaMessage::Wake);
+        }
+        #[cfg(not(target_os = "android"))]
+        signal.store(true, Ordering::SeqCst);
         #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
         crate::os::linux::x11::ui_wake::wake_ui();
         #[cfg(target_os = "ios")]

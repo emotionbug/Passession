@@ -1,5 +1,7 @@
 use makepad_jni_sys as jni_sys;
+#[cfg(not(no_android_choreographer))]
 use crate::module_loader::ModuleLoader;
+use std::time::Duration;
 
 use {
     std::sync::Mutex,
@@ -44,7 +46,9 @@ pub enum FromJavaMessage {
         window: *mut ndk_sys::ANativeWindow,
     },
     SurfaceDestroyed,
+    FrameSource(FrameSource),
     RenderLoop,
+    Wake,
     LongClick {
         abs: DVec2,
         pointer_id: u64,
@@ -194,18 +198,62 @@ unsafe fn create_native_window(surface: jni_sys::jobject) -> *mut ndk_sys::ANati
     ndk_sys::ANativeWindow_fromSurface(env, surface)
 }
 
-#[cfg(not(no_android_choreographer))]
-static mut CHOREOGRAPHER: *mut ndk_sys::AChoreographer = std::ptr::null_mut();
+#[derive(Debug)]
+pub enum FrameSource {
+    #[cfg(not(no_android_choreographer))]
+    Vsync(*mut ndk_sys::AChoreographer, ndk_sys::AChoreographerPostCallbackFn<*mut ndk_sys::AChoreographerFrameCallbackData>),
+    #[cfg(not(no_android_choreographer))]
+    Frame64(*mut ndk_sys::AChoreographer, ndk_sys::AChoreographerPostCallbackFn<i64>),
+    Paced(Duration),
+}
+
+impl FrameSource {
+    pub fn interval(&self) -> Option<Duration> {
+        match self {
+            Self::Paced(period) => Some(*period),
+            #[cfg(not(no_android_choreographer))]
+            _ => None,
+        }
+    }
+
+    pub fn request_vsync(&self) {
+        #[cfg(not(no_android_choreographer))]
+        unsafe extern "C" fn tick<T>(_: T, _: *mut std::ffi::c_void) {
+            // Only the render thread can request the next frame. A callback
+            // already in flight when the app goes Home cannot rearm itself.
+            send_from_java_message(FromJavaMessage::RenderLoop);
+        }
+        // The Android main looper owns this Choreographer for the life of
+        // the process. Posting is thread-safe; the callback runs on its looper.
+        match *self {
+            #[cfg(not(no_android_choreographer))]
+            Self::Vsync(clock, post) => unsafe { post(clock, tick, std::ptr::null_mut()) },
+            #[cfg(not(no_android_choreographer))]
+            Self::Frame64(clock, post) => unsafe { post(clock, tick, std::ptr::null_mut()) },
+            Self::Paced(_) => unreachable!("paced frames use the receiver deadline"),
+        }
+    }
+}
 
 #[cfg(not(no_android_choreographer))]
-static mut CHOREOGRAPHER_POST_CALLBACK_FN: Option<unsafe extern "C" fn(*mut ndk_sys::AChoreographer, Option<unsafe extern "C" fn(*mut ndk_sys::AChoreographerFrameCallbackData, *mut std::ffi::c_void)>, *mut std::ffi::c_void) -> i32> = None;
+unsafe fn choreographer(sdk_version: i32) -> Option<FrameSource> {
+    if sdk_version < 29 {
+        return None;
+    }
+    let clock = ndk_sys::AChoreographer_getInstance();
+    if clock.is_null() {
+        return None;
+    }
+    // libandroid is also a linked dependency. Resolve newer symbols without
+    // requiring them in the API 24 sysroot.
+    let lib = ModuleLoader::load("libandroid.so").ok()?;
+    if sdk_version >= 33 {
+        Some(FrameSource::Vsync(clock, lib.get_symbol("AChoreographer_postVsyncCallback").ok()?))
+    } else {
+        Some(FrameSource::Frame64(clock, lib.get_symbol("AChoreographer_postFrameCallback64").ok()?))
+    }
+}
 
-static RENDER_LOOP_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Initializes the render loop which used the Android Choreographer when available to ensure proper vsync.
-/// If `no_android_choreographer` is present (e.g. OHOS with non-compatiblity), we fallback to a simple loop with frame pacing.
-/// This will be replaced by proper a vsync mechanism once we firgure it out for that OHOS.
-#[allow(unused)]
 #[no_mangle]
 pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_initChoreographer(
     _: *mut jni_sys::JNIEnv,
@@ -213,90 +261,14 @@ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_initChoreographe
     device_refresh_rate: jni_sys::jfloat,
     sdk_version: jni_sys::jint,
 ) {
-    // PSESS: a later activity instance attaching to the running app calls this
-    // again; one frame source already drives the loop, a second would double it.
-    if RENDER_LOOP_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // If the Choreographer is not available (e.g. OHOS), use a manual render loop
-    #[cfg(no_android_choreographer)]
-    {
-        init_simple_render_loop(device_refresh_rate);
-        return;
-    }
-    #[allow(unused)]
     #[cfg(not(no_android_choreographer))]
-    {
-        // Otherwise use the actual Choreographer
-        CHOREOGRAPHER = ndk_sys::AChoreographer_getInstance();
-        // PSESS: both newer entry points are resolved at runtime so the library
-        // links against the API 24 sysroot; API 24-28 keep the paced loop.
-        let symbol = if sdk_version >= 33 {
-            Some("AChoreographer_postVsyncCallback")
-        } else if sdk_version >= 29 {
-            Some("AChoreographer_postFrameCallback64")
-        } else {
-            None
-        };
-        if let Some(symbol) = symbol {
-            let lib = ModuleLoader::load("libandroid.so").expect("Failed to load libandroid.so");
-            let func: Option<ndk_sys::AChoreographerPostCallbackFn> = lib.get_symbol(symbol).ok();
-            CHOREOGRAPHER_POST_CALLBACK_FN = func;
-        }
-        let resolved = CHOREOGRAPHER_POST_CALLBACK_FN;
-        if resolved.is_none() {
-            init_simple_render_loop(device_refresh_rate);
-        }
-        post_vsync_callback();
-    }
-}
-
-#[cfg(not(no_android_choreographer))]
-unsafe extern "C" fn vsync_callback(
-    _data: *mut ndk_sys::AChoreographerFrameCallbackData,
-    _user_data: *mut std::ffi::c_void,
-) {
-    send_from_java_message(FromJavaMessage::RenderLoop);
-    post_vsync_callback();
-}
-
-#[cfg(not(no_android_choreographer))]
-pub unsafe fn post_vsync_callback() {
-    if let Some(post_callback) = CHOREOGRAPHER_POST_CALLBACK_FN {
-        if !CHOREOGRAPHER.is_null() && from_java_messages_already_set() {
-            post_callback(
-                CHOREOGRAPHER,
-                Some(vsync_callback),
-                std::ptr::null_mut(),
-            );
-        }
-    }
-}
-
-fn init_simple_render_loop(device_refresh_rate: f32) {
-    std::thread::spawn(move || {
-        let mut last_frame_time = std::time::Instant::now();
-        let target_frame_time = std::time::Duration::from_secs_f32(1.0 / device_refresh_rate);
-        loop {
-            let now = std::time::Instant::now();
-            let elapsed = now - last_frame_time;
-            
-            if elapsed >= target_frame_time {
-                let frame_start = std::time::Instant::now();
-                send_from_java_message(FromJavaMessage::RenderLoop);
-                let frame_duration = frame_start.elapsed();
-                
-                // Adaptive sleep: sleep less if the last frame took longer to process
-                if frame_duration < target_frame_time {
-                    std::thread::sleep(target_frame_time - frame_duration);
-                }
-                
-                last_frame_time = now;
-            } else {
-                std::thread::sleep(target_frame_time - elapsed);
-            }
-        }
+    let source = choreographer(sdk_version);
+    #[cfg(no_android_choreographer)]
+    let source = None;
+    let source = source.unwrap_or_else(|| {
+        FrameSource::Paced(Duration::from_secs_f32(1.0 / device_refresh_rate))
     });
+    send_from_java_message(FromJavaMessage::FrameSource(source));
 }
 
 #[no_mangle]
@@ -708,14 +680,6 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnResizeTextIME(
         keyboard_height: keyboard_height as u32,
         is_open: is_open != 0
     });
-}
-
-#[no_mangle]
-extern "C" fn Java_dev_makepad_android_MakepadNative_onRenderLoop(
-    _: *mut jni_sys::JNIEnv,
-    _: jni_sys::jobject,
-) {
-    send_from_java_message(FromJavaMessage::RenderLoop);
 }
 
 #[no_mangle]

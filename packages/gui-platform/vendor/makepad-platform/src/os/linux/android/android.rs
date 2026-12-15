@@ -8,7 +8,8 @@ use {
     std::rc::Rc,
     std::ffi::CString,
     //std::os::raw::{c_void},
-    std::time::{Instant},
+    std::time::{Duration, Instant},
+    super::super::android_frame::{FrameClock, Wait},
     std::sync::{mpsc},
     std::collections::HashMap,
     jni_sys::jobject,
@@ -86,10 +87,8 @@ fn android_debug_log(msg:&str){
 
 impl Cx {
 
-    /// Main event loop for the Android platform.
-    /// This method waits for messages from the Java side, particularly the RenderLoop message,
-    /// which is sent on Android Choreographer callbacks to sync with vsync.
-    /// It handles all incoming messages, processes other events, and manages drawing operations.
+    /// A visible Surface owns one vsync request (or a paced receiver deadline).
+    /// Without it, block on real messages and the next model timer.
     pub fn main_loop(&mut self, from_java_rx: mpsc::Receiver<FromJavaMessage>) {
         self.gpu_info.performance = GpuPerformance::Tier1;
 
@@ -103,23 +102,54 @@ impl Cx {
                 if self.openxr_render_loop(&from_java_rx){continue};
             }
             
-            // Wait for the next message, blocking until one is received.
-            // This ensures we're in sync with the Android Choreographer when we receive a RenderLoop message.
-            match from_java_rx.recv() {
-                Ok(FromJavaMessage::RenderLoop) => {
-                    while let Ok(msg) = from_java_rx.try_recv() {
-                        self.handle_message(msg);
-                    }
-                    self.handle_other_events();
-                    self.handle_drawing();
-                },
-                Ok(message) => {
-                    self.handle_message(message);
-                },
-                Err(e) => {
-                    crate::error!("Error receiving message: {:?}", e);
-                    break;
+            let now = Instant::now();
+            let drawable = self.android_drawable();
+            let interval = self.os.frame_source.as_ref().and_then(FrameSource::interval);
+            let wait = self.os.frame_clock.wait(now, drawable, interval, || {
+                use crate::thread::{ACTION_SIGNAL, UI_SIGNAL};
+                use std::sync::atomic::Ordering;
+                if !self.platform_ops.is_empty() || UI_SIGNAL.load(Ordering::SeqCst)
+                    || ACTION_SIGNAL.load(Ordering::SeqCst) {
+                    Some(Duration::ZERO)
+                } else {
+                    self.os.timers.next_delay(now)
                 }
+            });
+            let message = match wait {
+                Wait::Timeout(delay) if delay.is_zero() => None,
+                Wait::Timeout(delay) => match from_java_rx.recv_timeout(delay) {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                Wait::PostVsync | Wait::Message => {
+                    if wait == Wait::PostVsync {
+                        self.os.frame_source.as_ref().unwrap().request_vsync();
+                    }
+                    let Ok(msg) = from_java_rx.recv() else { break };
+                    Some(msg)
+                }
+            };
+            match message {
+                Some(FromJavaMessage::RenderLoop) => self.os.frame_clock.vsync_arrived(),
+                Some(msg) => {
+                    self.handle_message(msg);
+                    continue;
+                }
+                None => {}
+            }
+            // Lifecycle messages queued behind the final vsync take priority
+            // over painting. A paused window may still have a valid EGL surface.
+            while let Ok(msg) = from_java_rx.try_recv() {
+                self.handle_message(msg);
+            }
+            if self.os.quit {
+                break;
+            }
+            self.os.frame_clock.serviced(Instant::now());
+            self.handle_other_events();
+            if self.os.frame_clock.resumed && self.android_drawable() {
+                self.handle_drawing();
             }
         }
         self.os.openxr.destroy_instance(
@@ -128,9 +158,15 @@ impl Cx {
         from_java_messages_clear()
     }
     
+    fn android_drawable(&self) -> bool {
+        self.os.frame_source.is_some()
+            && self.os.display.as_ref().is_some_and(|d| !d.surface.is_null())
+    }
+
     pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
         match msg {
             FromJavaMessage::SwitchedActivity(activity_handle, activity_thread_id)=>{
+                self.os.frame_clock.resumed = false;
                 self.os.activity_thread_id = Some(activity_thread_id);
                 self.os.accessibility_sent = None;
                 if self.os.in_xr_mode{
@@ -139,9 +175,9 @@ impl Cx {
                     }
                 }
             },
-            FromJavaMessage::RenderLoop => {
-                // This should not happen here, as it's handled in the main loop
-            },
+            FromJavaMessage::FrameSource(source) => self.os.frame_source = Some(source),
+            FromJavaMessage::RenderLoop => self.os.frame_clock.vsync_arrived(),
+            FromJavaMessage::Wake => {}
             FromJavaMessage::BackPressed => {
                 self.call_event_handler(&Event::BackPressed { handled: Cell::new(false)});
             }
@@ -445,9 +481,11 @@ impl Cx {
                 self.call_event_handler(&e);
             },
             FromJavaMessage::Pause => {
+                self.os.frame_clock.resumed = false;
                 self.call_event_handler(&Event::Pause);
             }
             FromJavaMessage::Resume => {
+                self.os.frame_clock.resumed = true;
                 if self.os.fullscreen {
                     unsafe {
                         let env = attach_jni_env();
@@ -464,6 +502,7 @@ impl Cx {
                 
             }
             FromJavaMessage::Stop => {
+                self.os.frame_clock.resumed = false;
                 self.call_event_handler(&Event::Background);
             }
             FromJavaMessage::Destroy => {
@@ -666,8 +705,8 @@ impl Cx {
     }
 
     fn get_video_updates(&mut self) -> Vec<LiveId> {
-        // SurfaceTexture.updateTexImage also requires the current EGL context.
-        if !self.os.display.as_ref().is_some_and(|display| !display.surface.is_null()) {
+        // A paused activity can retain its surface. Do not touch video textures.
+        if !self.os.frame_clock.resumed || !self.android_drawable() {
             return Vec::new();
         }
         let mut videos_to_update = Vec::new();
@@ -730,6 +769,11 @@ impl Cx {
                     Ok(FromJavaMessage::AccessibilityEnabled(enabled)) => {
                         cx.set_accessibility_enabled(enabled);
                     }
+                    // onResume and clock initialization normally precede the
+                    // very first SurfaceChanged, before the app has started.
+                    Ok(FromJavaMessage::FrameSource(source)) => cx.os.frame_source = Some(source),
+                    Ok(FromJavaMessage::Resume) => cx.os.frame_clock.resumed = true,
+                    Ok(FromJavaMessage::Pause | FromJavaMessage::Stop) => cx.os.frame_clock.resumed = false,
                     Ok(FromJavaMessage::SurfaceCreated { window }) if !window.is_null() => unsafe {
                         // Startup waits for SurfaceChanged (the first dimensions).
                         ndk_sys::ANativeWindow_release(window);
@@ -1332,6 +1376,8 @@ impl Default for CxOs {
             quit: false,
             fullscreen: false,
             timers: Default::default(),
+            frame_clock: FrameClock::default(),
+            frame_source: None,
             video_surfaces: HashMap::new(),
             websocket_parsers: HashMap::new(),
             openxr: CxOpenXr::default(),
@@ -1373,6 +1419,8 @@ pub struct CxOs {
     pub fullscreen: bool,
     pub (crate) start_time: Instant,
     pub (crate) timers: PollTimers,
+    frame_clock: FrameClock,
+    frame_source: Option<FrameSource>,
     pub (crate) display: Option<CxAndroidDisplay>,
     pub (crate) media: CxAndroidMedia,
     pub (crate) video_surfaces: HashMap<LiveId, jobject>,

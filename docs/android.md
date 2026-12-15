@@ -53,9 +53,11 @@ Android resizes the native surface for the keyboard. The shell uses a plain root
 bottom occlusion as a union rather than adding overlapping insets. Composer and
 modal geometry share that allocation.
 
-When Android destroys the window Surface, rendering and video texture updates
-wait for a replacement Surface and current EGL context. Background events may
-still update the model; pending redraws remain queued. See the vendored
+Pressing Home or losing the window Surface stops the display clock, including
+on Android 7–9. Pending redraws wait for both a resumed activity and a usable
+Surface. Notifications, connection events and model timers can still wake the
+app without running a rendering loop. On return, repeating timers skip missed
+ticks instead of replaying them. See the vendored
 [Surface lifetime constraint](../packages/gui-platform/vendor/makepad-platform/VENDORED.md#android-surface-lifetime).
 
 ## Verify screen-reader support

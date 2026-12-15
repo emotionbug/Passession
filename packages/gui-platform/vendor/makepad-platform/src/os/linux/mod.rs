@@ -54,6 +54,9 @@ pub mod pulse_sys;
 #[cfg(not(target_os="android"))]
 mod web_socket;
 
+#[cfg(any(target_os = "android", test))]
+mod android_frame;
+
 #[cfg(target_os="android")]
 pub mod android;
 

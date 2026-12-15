@@ -56,17 +56,13 @@ extern "C" {
 pub type AChoreographer = c_void;
 pub type AChoreographerFrameCallbackData = c_void;
 
-pub type AChoreographer_vsyncCallback = unsafe extern "C" fn(
-    callbackData: *mut AChoreographerFrameCallbackData,
-    data: *mut c_void,
-);
-
-/// The function type for posting callbacks to the AChoreographer
-pub type AChoreographerPostCallbackFn = unsafe extern "C" fn(
+// API 29 passes an int64_t frame time; API 33 passes a frame data pointer.
+// Both post functions return void.
+pub type AChoreographerPostCallbackFn<T> = unsafe extern "C" fn(
     *mut AChoreographer,
-    Option<unsafe extern "C" fn(*mut AChoreographerFrameCallbackData, *mut std::ffi::c_void)>,
-    *mut std::ffi::c_void,
-) -> i32;
+    unsafe extern "C" fn(T, *mut c_void),
+    *mut c_void,
+);
 
 #[cfg(not(no_android_choreographer))]
 extern "C" {

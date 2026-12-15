@@ -47,8 +47,8 @@ does not provide, so the Android library could not link with `minSdk 24`:
 `src/os/linux/android/ndk_dynamic.rs` generates wrappers with the original
 signatures. When a library is missing the wrapper returns the library's own
 "unavailable" error (`AAUDIO_ERROR_UNAVAILABLE`, `AMEDIA_ERROR_UNSUPPORTED`), so
-callers follow their existing error paths. On API 24–28 the render loop uses
-the existing paced loop instead of the Choreographer.
+callers follow their existing error paths. On API 24–28 the render thread uses
+a display-rate receive deadline instead of the Choreographer.
 
 PSESS's own audio output on Android uses `android.media.AudioTrack` through
 `psess-gui-platform` on every Android version, so app audio does not depend on
@@ -225,8 +225,11 @@ normally relies on swap backpressure. Software EGL (for example, llvmpipe on
 Xvfb) or a rejected swap interval uses a display-rate deadline in the existing
 X11/timer `select` wait. The fallback uses the XRandR screen rate when available,
 otherwise 60 Hz. The optional XRandR library stays loaded until after
-`XCloseDisplay`, which invokes registered extension callbacks. Android
-also keeps its existing Choreographer (or timer) wake.
+`XCloseDisplay`, which invokes registered extension callbacks. Android posts at
+most one Choreographer request at a time. Pause, Stop or loss of the Surface
+removes the frame deadline. A pending callback can drain but cannot reschedule
+itself. Model signals and actions wake the receiver directly; hidden work is
+batched without polling or consuming queued redraws.
 
 Windows queues sync-interval-1 presentation with a maximum frame latency of
 one where supported. The next animation tick inherits the swap's backpressure;
