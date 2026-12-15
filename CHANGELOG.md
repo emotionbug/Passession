@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.72 - 2026-12-15
+## 0.13.73 - 2026-12-15
 
 ### Added
 
@@ -8,7 +8,8 @@
 
 ### Fixed
 
-- Chats no longer go blank when history refreshes after a tab switch or a long pause. If the message you were reading is still available, it stays in place.
+- Android stops requesting frames when you go Home. Returning to the app skips missed animation ticks.
+- Chats no longer go blank after a tab switch or a long pause. If the message you were reading is still available, it stays in place.
 
 ## 0.13.71 - 2026-12-14
 
