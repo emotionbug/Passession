@@ -1034,6 +1034,7 @@ fn entry_message<'a>(family: &str, entry: &'a Value) -> Option<Cow<'a, Value>> {
                 | "custom"
                 | "system_prompt"
                 | "model_change"
+                | "model_preset"
                 | "thinking_level_change"
                 | "service_tier_change"
                 | "sampling_change"
@@ -1094,6 +1095,7 @@ enum EntryKind {
     UserMessage,
     Message,
     Setting,
+    Preset,
     Other,
 }
 
@@ -1215,6 +1217,7 @@ impl OmpJournal {
                     Some("message") if role.as_deref() == Some("user") => EntryKind::UserMessage,
                     Some("message") => EntryKind::Message,
                     Some("model_change" | "thinking_level_change") => EntryKind::Setting,
+                    Some("model_preset") => EntryKind::Preset,
                     _ => EntryKind::Other,
                 },
             });
@@ -1291,7 +1294,7 @@ impl OmpJournal {
             "sessionId":header["id"],"sessionFile":path,"cwd":header["cwd"],
             "title":title,"firstUserMessage":branch.first,"lastUserMessage":branch.last,
             "lastActivityAt":iso(activity),"activeBranchEntryId":leaf,
-            "model":model,"thinkingOptionId":thinking,"importConfig":config,"header":header
+            "model":model,"thinkingOptionId":thinking,"modelPreset":branch.preset,"importConfig":config,"header":header
         }))
     }
 }
@@ -1387,6 +1390,40 @@ pub(crate) async fn omp_worker_usage(
     )
 }
 
+/// Absence inherits the startup preset; an explicit null leaves the preset.
+pub(crate) async fn recorded_model_preset(
+    file: fs::File,
+    session_id: &str,
+) -> Result<Option<Value>> {
+    let stat = file.metadata().await?;
+    let mut journal = OmpJournal::index(file, stat, None).await?;
+    ensure!(
+        journal.complete
+            && journal
+                .header
+                .as_ref()
+                .is_some_and(|header| header["id"] == session_id),
+        "Cannot resolve OMP preset for an incomplete or different session"
+    );
+    for i in (0..journal.chain.len()).rev() {
+        if journal.locations[journal.chain[i]].kind != EntryKind::Preset {
+            continue;
+        }
+        let mut value = journal.entry(i).await?;
+        match value.get("preset") {
+            Some(Value::Null) => return Ok(Some(json!({"preset":null}))),
+            Some(Value::String(_)) => {
+                value.as_object_mut().unwrap().retain(|key, _| {
+                    matches!(key.as_str(), "preset" | "roles" | "defaultThinkingLevel")
+                });
+                return Ok(Some(value));
+            }
+            _ => continue,
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve a live prompt locator only against the verified active branch. A
 /// prompt on an abandoned branch or a colliding locator cannot be rewound.
 pub(super) async fn omp_rewind_entry(path: &Path, locator: &str) -> Result<String> {
@@ -1419,6 +1456,7 @@ struct BranchMetadata {
     last_timestamp: Option<i64>,
     default_model: Option<String>,
     role_model: Option<String>,
+    preset: Option<String>,
     explicit_default: bool,
     thinking: Option<String>,
     pre_fallback_thinking: Option<String>,
@@ -1438,6 +1476,14 @@ impl BranchMetadata {
         self.last_timestamp = timestamp.or(self.last_timestamp);
         let fallback = entry["type"] == "model_change" && entry["resolvedModelIsFallback"] == true;
         match entry["type"].as_str() {
+            Some("model_preset") => match entry.get("preset") {
+                Some(Value::Null) => self.preset = None,
+                Some(Value::String(name)) => {
+                    self.preset =
+                        psess_protocol::providers::valid_omp_effort(name).then(|| name.clone());
+                }
+                _ => {}
+            },
             Some("model_change") => {
                 if fallback {
                     if self.pre_fallback_thinking.is_none() {
@@ -1810,6 +1856,14 @@ fn replay_entry<'a>(
             event["timestamp"] = json!(timestamp);
         }
         return (vec![event], None);
+    }
+    if family == "omp" && entry["type"] == "custom" && entry["customType"] == "job_result" {
+        let frame = &entry["data"];
+        let mut event = mapper.job_result(frame, &frame["result"]);
+        if let (Some(event), Some(timestamp)) = (&mut event, timestamp) {
+            event["timestamp"] = Value::String(timestamp);
+        }
+        return (event.into_iter().collect(), None);
     }
     let Some(message) = entry_message(family, entry) else {
         return (Vec::new(), None);
@@ -2411,6 +2465,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn omp_preset_follows_the_active_branch_and_retains_an_explicit_clear() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("preset.jsonl");
+        let mut log = format!("{}\n", json!({"type":"session","id":"s","cwd":root.path()}));
+        fs::write(&path, &log).await?;
+        assert!(
+            recorded_model_preset(fs::File::open(&path).await?, "s")
+                .await?
+                .is_none()
+        );
+        for row in [
+            json!({"id":"a","parentId":null,"type":"model_preset","preset":"Work","roles":{"task":null}}),
+            json!({"id":"b","parentId":"a","type":"model_preset","preset":"Other"}),
+            json!({"id":"c","parentId":"a","type":"thinking_level_change","thinkingLevel":"persistent"}),
+        ] {
+            log.push_str(&format!("{row}\n"));
+        }
+        fs::write(&path, &log).await?;
+        let record = recorded_model_preset(fs::File::open(&path).await?, "s").await?;
+        assert_eq!(record, Some(json!({"preset":"Work","roles":{"task":null}})));
+        assert!(
+            recorded_model_preset(fs::File::open(&path).await?, "wrong")
+                .await
+                .is_err()
+        );
+        let descriptor = describe("omp", &path).await?.unwrap();
+        assert_eq!(descriptor["modelPreset"], "Work");
+        assert_eq!(descriptor["thinkingOptionId"], "persistent");
+        log.push_str(&format!(
+            "{}\n",
+            json!({"type":"model_preset","id":"d","parentId":"c","preset":null})
+        ));
+        fs::write(&path, &log).await?;
+        assert_eq!(
+            recorded_model_preset(fs::File::open(&path).await?, "s").await?,
+            Some(json!({"preset":null}))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn omp_import_restores_the_selector_instead_of_the_last_resolved_effort() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
@@ -2761,6 +2856,66 @@ mod tests {
         assert_replayed_branch("omp", &entries, None, None, &[]).await;
     }
 
+    #[test]
+    fn omp_job_changes_follow_the_originating_call_live_and_on_replay() {
+        let args = json!({"command":"mv old new"});
+        let start = json!({"content":[],"details":{"async":{"jobId":"job","state":"running"}}});
+        let result = json!({"content":[{"type":"text","text":"later step failed"}],"details":{
+        "async":{"jobId":"job","state":"failed"},"exitCode":3,"changes":[
+            {"tool":"edit","mode":"execute","args":{"path":"old","rename":"new"},
+             "inner":{"path":"new","sourcePath":"old","move":"new","diff":""}}
+        ]}});
+        let update = json!({"type":"tool_execution_update","toolCallId":"c","toolName":"bash",
+            "partialResult":result});
+        let end = json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash",
+            "result":start,"isError":false});
+        let mut live = Mapper::new("omp", "omp");
+        live.map(
+            &json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash","args":args}),
+        );
+        live.map(&end);
+        live.end_turn();
+        let mut wrong = update.clone();
+        wrong["partialResult"]["details"]["async"]["jobId"] = json!("other");
+        assert!(live.map(&wrong).is_empty());
+        let settled = live.map(&update);
+        let item = &settled[0]["item"];
+        assert_eq!(item["callId"], "c");
+        assert_eq!(item["status"], "failed");
+        assert_eq!(item["detail"]["command"], "mv old new");
+        assert_eq!(
+            item["metadata"]["ompFileChanges"][0]["metadata"]["ompSourcePath"],
+            "old"
+        );
+        assert!(live.map(&update).is_empty());
+
+        let mut fast = Mapper::new("omp", "omp");
+        fast.map(
+            &json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash","args":args}),
+        );
+        fast.map(&update);
+        assert_eq!(&fast.map(&end)[0]["item"], item);
+
+        let mut replay = Mapper::new("omp", "omp");
+        replay.replay_message(
+            &json!({"role":"assistant","content":[
+                {"type":"toolCall","id":"c","name":"bash","arguments":args}
+            ]}),
+            None,
+        );
+        replay.replay_message(
+            &json!({"role":"toolResult","toolCallId":"c","toolName":"bash",
+            "content":[],"details":start["details"]}),
+            None,
+        );
+        let custom = json!({"type":"custom","customType":"job_result",
+            "data":{"toolCallId":"c","toolName":"bash","result":result}});
+        assert_eq!(
+            &replay_entry(&mut replay, "omp", "omp", &custom).0[0]["item"],
+            item
+        );
+    }
+
     /// OMP 19.5 compacts idle conversations by default and marks each pass, and a shake keeps
     /// the transcript and stores its marker with the edits. Each pass is one divider: the
     /// marker of a compaction entry repeats it, and a marker alone stands for the pass.
@@ -2853,6 +3008,71 @@ mod tests {
                 .to_string()
                 .contains("[later_record] Unsupported history record")
         );
+    }
+
+    #[tokio::test]
+    async fn omp_request_live_and_journal_keep_one_host_per_request() {
+        use crate::agent::timeline::Timeline;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let [header, root, _, mut answer] = branched_session();
+        let calls = json!({"role":"assistant","stopReason":"toolUse",
+            "content":[{"type":"toolCall","name":"read","id":"one","arguments":{"path":"a"}},
+                       {"type":"toolCall","name":"read","id":"two","arguments":{"path":"b"}}],
+            "usage":{"totalTokens":32,"cost":{"total":0.03}}});
+        answer["parentId"] = json!("recap");
+        answer["message"]["usage"] = json!({"totalTokens":99});
+        answer["message"]["duration"] = json!(1500);
+        fs::write(
+            &path,
+            lines(&[
+                header,
+                root,
+                json!({"type":"message","id":"tools","parentId":"root","message":calls}),
+                usage_entry("recap", "tools", None),
+                answer.clone(),
+            ]),
+        )
+        .await
+        .unwrap();
+        let history = load_with_metadata("omp", "custom", &path, None, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(history.timeline.len(), 4);
+        let mut live = Mapper::new("omp", "custom");
+        live.begin_turn("turn");
+        let mut timeline = Timeline::new();
+        for frame in [
+            json!({"type":"message_end","message":calls}),
+            json!({"type":"tool_execution_start","toolName":"read","toolCallId":"one","args":{"path":"a"}}),
+            json!({"type":"tool_execution_start","toolName":"read","toolCallId":"two","args":{"path":"b"}}),
+            json!({"type":"tool_execution_end","toolName":"read","toolCallId":"one","result":{"content":text("a")}}),
+            json!({"type":"message_update","messageId":"rpc","assistantMessageEvent":{
+                "type":"text_delta","contentIndex":0,"delta":"new answer"}}),
+            json!({"type":"message_end","messageId":"rpc","message":answer["message"]}),
+        ] {
+            for event in live.map(&frame) {
+                if event["type"] == "timeline" {
+                    timeline.append(event["item"].clone(), &event);
+                }
+            }
+        }
+        let items = timeline.items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items[0]["ompRequest"],
+            json!({"totalTokens":32,"totalCostUsd":0.03})
+        );
+        assert!(items[1].get("ompRequest").is_none());
+        assert_eq!(items[2]["text"], "new answer");
+        assert_eq!(
+            items[2]["ompRequest"],
+            json!({"totalTokens":99,"durationMs":1500.0})
+        );
+        for (item, replayed) in items.iter().zip(&history.timeline[1..]) {
+            assert_eq!(item.get("ompRequest"), replayed.get("ompRequest"));
+        }
     }
 
     #[tokio::test]

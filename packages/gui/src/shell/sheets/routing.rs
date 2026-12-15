@@ -197,7 +197,7 @@ fn routed_team(team: &Value, data: &Value) -> Result<(Team, String), String> {
             advisory(data, role, id)
         );
         if reset {
-            assignment.effort = Effort::Default;
+            assignment.effort = Effort::default();
             change.push('\n');
             change.push_str(&tr("routing.effortReset"));
         }
@@ -226,7 +226,7 @@ impl Routing {
         self.pending = true;
         ops.request(
             &self.target.server_id,
-            json!({"type":"agent.team.get_config.request", "agentId":self.target.id}),
+            json!({"type":"agent.team.get_config.request", "agentId":self.target.id, "providerEfforts":true}),
             "agent.team.get_config.response",
             "team",
         );
@@ -818,13 +818,14 @@ mod tests {
         let mut team = Team::default();
         team.review.model = "p/pinned".into();
         team.implement.instructions = "Do not publish".into();
+        team.explore.effort = Effort("deep-v2".into());
         let report = json!({"routes":{"implement":{"model":"p/a"},"explore":{"model":"p/b"}},
-            "catalog":[{"id":"p/a","efforts":["high"]},{"id":"p/b","efforts":["low"]}]});
+            "catalog":[{"id":"p/a","efforts":["high"]},{"id":"p/b","efforts":["deep-v2"]}]});
         let (next, _) = routed_team(&json!({"team":team}), &report).unwrap();
         assert_eq!(next.review, team.review);
         assert_eq!(next.implement.model, "p/a");
         assert_eq!(next.implement.instructions, "Do not publish");
-        assert_eq!(next.implement.effort, Effort::Default);
-        assert_eq!(next.explore.effort, Effort::Low);
+        assert_eq!(next.implement.effort, Effort::default());
+        assert_eq!(next.explore.effort, team.explore.effort);
     }
 }

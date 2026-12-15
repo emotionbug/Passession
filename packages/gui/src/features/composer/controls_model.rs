@@ -102,19 +102,26 @@ impl<'a> ControlsModel<'a> {
             .unwrap_or_else(|| labels.select_model.to_owned())
     }
 
-    pub fn thinking_options(&self) -> Vec<Value> {
+    pub fn thinking_options(&self) -> &'a [Value] {
+        if let Some(options) = self.config["_ompThinkingOptions"].as_array() {
+            return options;
+        }
         self.selected_model()
-            .map(|m| maps(get(m, "thinkingOptions")))
+            .map(|m| list_ref(get(m, "thinkingOptions")))
             .unwrap_or_default()
     }
 
-    pub fn thinking_label(&self, labels: &ModelLabels) -> String {
-        let options = self.thinking_options();
-        let selected = options
+    pub fn selected_thinking(&self, options: &'a [Value]) -> Option<&'a Value> {
+        let selected = &self.config["thinkingOptionId"];
+        options
             .iter()
-            .find(|o| get(o, "id") == get(self.config, "thinkingOptionId"))
-            .or_else(|| options.first());
-        match selected {
+            .find(|o| &o["id"] == selected)
+            .or_else(|| options.iter().find(|o| o["isDefault"] == true))
+            .or_else(|| options.first())
+    }
+
+    pub fn thinking_label(&self, labels: &ModelLabels) -> String {
+        match self.selected_thinking(self.thinking_options()) {
             None => labels.thinking_unknown.to_owned(),
             Some(option) => format_thinking_option_label(option, labels.extra_high),
         }
@@ -127,11 +134,11 @@ impl<'a> ControlsModel<'a> {
             .or_else(|| self.modes.first())
     }
 
-    pub fn feature_value(&self, feature: &Value) -> Value {
+    pub fn feature_value<'b>(&'b self, feature: &'b Value) -> &'b Value {
         let id = s(get(feature, "id"));
         match get(get(self.config, "featureValues"), id) {
-            Value::Null => get(feature, "value").clone(),
-            value => value.clone(),
+            Value::Null => get(feature, "value"),
+            value => value,
         }
     }
 
@@ -139,12 +146,15 @@ impl<'a> ControlsModel<'a> {
         let mut next = obj(self.config);
         next.insert("provider".into(), json!(provider_id));
         next.insert("model".into(), json!(model_id));
-        if s(get(self.config, "provider")) != provider_id {
+        let switched = s(get(self.config, "provider")) != provider_id;
+        if switched {
             next.remove("modeId");
-            next.remove("thinkingOptionId");
             next.remove("featureValues");
-        } else if s(get(self.config, "model")) != model_id {
+            next.remove("_ompModelPreset");
+        }
+        if switched || s(get(self.config, "model")) != model_id {
             next.remove("thinkingOptionId");
+            next.remove("_ompThinkingOptions");
         }
         Value::Object(next)
     }
@@ -264,36 +274,37 @@ pub fn feature_icon(feature: &Value) -> &'static str {
     match s(get(feature, "icon")) {
         "list-todo" => "list-todo",
         "shield-check" => "shield-check",
+        "crosshair" => "crosshair",
+        "activity" => "activity",
         "zap" => "zap",
         _ => "settings-2",
     }
 }
 
-/// The tint of an active feature glyph (RGBA), None for the muted default.
-pub fn feature_icon_tint(feature: &Value, value: &Value) -> Option<[f32; 4]> {
-    let active = if s(get(feature, "type")) == "toggle" {
-        value == &Value::Bool(true)
+pub fn feature_active(feature: &Value, value: &Value) -> bool {
+    if s(get(feature, "type")) == "toggle" {
+        value == true
     } else {
-        maps(get(feature, "options"))
+        list_ref(get(feature, "options"))
             .iter()
-            .filter(|o| get(o, "id") == value)
-            .any(|o| get(o, "isDefault") != &Value::Bool(true))
-    };
-    if !active {
-        return None;
+            .any(|o| o.is_object() && get(o, "id") == value && get(o, "isDefault") != true)
     }
-    let hex: u32 = match s(get(feature, "id")) {
-        "fast_mode" | "service_tier" => 0xfacc15,
-        "auto_accept" => 0x4ade80,
-        "plan_mode" => 0x60a5fa,
-        _ => return None,
-    };
-    Some([
-        ((hex >> 16) & 0xff) as f32 / 255.0,
-        ((hex >> 8) & 0xff) as f32 / 255.0,
-        (hex & 0xff) as f32 / 255.0,
-        1.0,
-    ])
+}
+
+pub fn toggle_hint(feature: &Value, active: bool) -> String {
+    let name = s_or(get(feature, "label"), s(get(feature, "id")));
+    let state = super::i18n::t(if active {
+        "agentControls.features.on"
+    } else {
+        "agentControls.features.off"
+    });
+    let mut hint = format!("{name}: {state}");
+    let detail = s(get(feature, "tooltip"));
+    if !detail.is_empty() && detail != name {
+        hint.push_str(" · ");
+        hint.push_str(detail);
+    }
+    hint
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -419,5 +430,29 @@ pub fn presentation(density: Density) -> Presentation {
             show_mode_label: false,
             aggregate_features: true,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_state_distinguishes_explicit_off_defaults_and_unknown_choices() {
+        let offered = json!({"type":"toggle", "id":"native_feature", "value":true});
+        let config = json!({"featureValues":{"native_feature":false}});
+        let model = ControlsModel {
+            config: &config,
+            providers: &[],
+            modes: &[],
+            features: &[],
+        };
+        assert!(!feature_active(&offered, model.feature_value(&offered)));
+        let select = json!({"type":"select","id":"new_tier","options":[
+            {"id":"baseline","isDefault":true},{"id":"quicker"}
+        ]});
+        assert!(feature_active(&select, &json!("quicker")));
+        assert!(!feature_active(&select, &json!("baseline")));
+        assert!(!feature_active(&select, &json!("removed")));
     }
 }

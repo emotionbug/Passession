@@ -1367,9 +1367,6 @@ pub struct WaInput {
     trailing_space: f64,
     #[live]
     field_size: WaFieldSize,
-    /// The composer prompt's surface4 hint instead of muted.
-    #[live(false)]
-    faint_hint: bool,
     /// Typed content (the composer prompt) uses the content font size, not the 14px UI size.
     #[live(false)]
     content: bool,
@@ -1455,6 +1452,10 @@ impl Widget for WaInput {
 }
 
 impl WaInput {
+    fn hint_color(&self, p: &Palette) -> Vec4 {
+        if self.content { p.extra_muted } else { p.muted }
+    }
+
     /// The muted placeholder (`hintStyle`). Makepad's TextInput only reaches `color_empty`
     /// through its animator, which starts in the non-empty state, so the base colour follows
     /// the emptiness instead.
@@ -1470,7 +1471,7 @@ impl WaInput {
         // The shader mixes `color_focus` over the empty colour, so a focused empty field
         // would show its hint in the text colour.
         let color = if empty {
-            if self.faint_hint { p.surface4 } else { p.muted }
+            self.hint_color(&p)
         } else {
             p.foreground
         };
@@ -1519,6 +1520,7 @@ impl WaInput {
             t.ui_pt(if self.mono { 12.0 } else { 14.0 })
         });
         let clear = Vec4::default();
+        let hint = self.hint_color(&p);
         // `Sdf2d::box` (the TextInput shader) draws twice the radius it is given.
         let (fill, border, active, radius) = match self.look {
             // Focus border on the surface2 fill: muted (border_accent is ~1.1:1 against it).
@@ -1543,7 +1545,7 @@ impl WaInput {
                 draw_text: {
                     color: (p.foreground), color_hover: (p.foreground), color_focus: (p.foreground),
                     color_down: (p.foreground), color_disabled: (fade(p.foreground, 0.5)),
-                    color_empty: (p.muted), color_empty_hover: (p.muted), color_empty_focus: (p.muted),
+                    color_empty: (hint), color_empty_hover: (hint), color_empty_focus: (hint),
                     text_style: { font_size: (font_size) }
                 }
                 draw_cursor: { color: (p.foreground) }

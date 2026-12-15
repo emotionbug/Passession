@@ -35,7 +35,7 @@ use crate::common::file_drop::FileDropZone;
 use crate::common::overlay::{self, MenuItem};
 use crate::common::paint::{Font, Painter, TextSpec, rect};
 use crate::common::provider_icon::ProviderIconWidgetRefExt;
-use crate::common::widgets::{PSegmentedWidgetRefExt, Segment, SurfaceWidgetRefExt};
+use crate::common::widgets::{BorderRole, PSegmentedWidgetRefExt, Segment, SurfaceWidgetRefExt};
 use crate::common::{PanelTarget, UiContext, UiEffect};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::features::composer::blobs::StatFile;
@@ -85,7 +85,11 @@ live_design! {
         wa_root = <Surface> {
             width: Fill, height: Fill, flow: Overlay
             role: Surface0
+            // The scroll view aligns the whole column after measuring it. Retain it
+            // as a unit: cached child lists miss that shift when the prompt grows
+            // or the form switches between centered and bottom-docked layouts.
             scroll = <ScrollYView> {
+                optimize: DrawList
                 width: Fill, height: Fill, flow: Down
                 align: { x: 0.5, y: 0.5 }
                 padding: { top: 0., bottom: 60. }
@@ -95,7 +99,6 @@ live_design! {
                     // which takes the submit row's place, never shifts the form above it.
                     add_top = <View> { width: Fill, height: 48., visible: false }
                     pending = <View> {
-                        optimize: DrawList
                         width: Fill, height: Fit, flow: Down, visible: false, padding: { left: 16., right: 16., bottom: 16. }
                         card = <WaCard> {
                             row = <WaRow> {}
@@ -107,10 +110,9 @@ live_design! {
                             }
                         }
                     }
-                    notice = <View> { optimize: DrawList, width: Fill, height: Fit, visible: false, padding: { left: 16., right: 16., bottom: 12. }, text = <WaMuted> {} }
-                    heading = <View> { optimize: DrawList, width: Fill, height: Fit, padding: { left: 24., right: 16., bottom: 32. }, text = <WaText> { size: 20. } }
+                    notice = <View> { width: Fill, height: Fit, visible: false, padding: { left: 16., right: 16., bottom: 12. }, text = <WaMuted> {} }
+                    heading = <View> { width: Fill, height: Fit, padding: { left: 24., right: 16., bottom: 32. }, text = <WaText> { size: 20. } }
                     fields = <View> {
-                        optimize: DrawList
                         width: Fill, height: Fit, flow: Right, spacing: 8., align: { y: 0.5 }
                         padding: { left: 16., right: 16., bottom: 16. }
                         project_field = <WaTrigger> {}
@@ -120,13 +122,11 @@ live_design! {
                     }
                     composer = <View> {
                         width: Fill, height: Fit, padding: { left: 16., right: 16., bottom: 16. }
-                        // Original `inputWrapper`: surface1, 1px borderAccent, 16px radius.
                         card = <Surface> {
                             width: Fill, height: Fit, flow: Down, spacing: 12.
                             padding: { bottom: 12. }
                             role: Surface1, border_role: BorderAccent, radius: 16.
                             tray = <View> {
-                                optimize: DrawList
                                 width: Fill, height: Fit, flow: RightWrap, visible: false
                                 padding: { left: 8., right: 16., top: 8. }
                                 images = <WaRepeat> { width: Fit, flow: Right, template: <WaAttachmentPill> {} }
@@ -134,10 +134,9 @@ live_design! {
                                 uploading = <WaAttachmentPill> { visible: false }
                             }
                             prompt_box = <View> {
-                                optimize: DrawList
                                 width: Fill, height: Fit, flow: Down, padding: { left: 16., right: 16., top: 16. }
                                 prompt = <WaBareInput> {
-                                    faint_hint: true, content: true, multiline: true
+                                    content: true, multiline: true
                                     input = {
                                         padding: 0.
                                         return_key_submits: true
@@ -146,7 +145,6 @@ live_design! {
                                 }
                             }
                             toolbar = <View> {
-                                optimize: DrawList
                                 width: Fill, height: Fit, flow: Right, spacing: 0., align: { y: 1.0 }
                                 padding: { left: 10., right: 10. }
                                 // `Expanded(agent controls or SizedBox.shrink)`: submit stays at the end.
@@ -176,13 +174,11 @@ live_design! {
                     }
                     // A Terminal launch opens a blank shell: no composer, one action.
                     terminal_launch = <View> {
-                        optimize: DrawList
                         width: Fill, height: Fit, visible: false, padding: { left: 16., right: 16., bottom: 16. }
                         open_terminal = <WaButtonPrimary> { width: Fill, size: Lg, icon: "square-terminal" }
                     }
-                    error = <View> { optimize: DrawList, width: Fill, height: Fit, visible: false, padding: { left: 16., right: 16., bottom: 16. }, text = <WaDangerText> {} }
+                    error = <View> { width: Fill, height: Fit, visible: false, padding: { left: 16., right: 16., bottom: 16. }, text = <WaDangerText> {} }
                     bottom = <View> {
-                        optimize: DrawList
                         width: Fill, height: Fit, flow: RightWrap, spacing: 8., padding: { left: 16., right: 16. }
                         import_session = <WaButtonGhost> { icon: "import" }
                     }
@@ -190,33 +186,29 @@ live_design! {
                     add_form = <View> {
                         width: Fill, height: Fit, flow: Down, spacing: 16., visible: false
                         padding: { left: 16., right: 16., bottom: 16. }
-                        source_field = <WaField> { optimize: DrawList, source = <WaFieldButton> {} }
+                        source_field = <WaField> { source = <WaFieldButton> {} }
                         directory_field = <WaField> {
-                            optimize: DrawList
                             row = <View> {
                                 width: Fill, height: Fit, flow: Right, spacing: 8., align: { y: 0.5 }
                                 path = <WaInput> {}
                                 browse = <WaButtonOutline> { size: Md, icon: "folder-open" }
                             }
                         }
-                        repo_field = <WaField> { optimize: DrawList, row = <WaSearchInput> {} }
-                        protocol_field = <WaField> { optimize: DrawList, protocol = <PSegmented> {} }
-                        dirname_field = <WaField> { optimize: DrawList, dirname_input = <WaInput> {} }
-                        unknown = <View> { optimize: DrawList, width: Fill, height: Fit, visible: false, text = <WaMuted> {} }
+                        repo_field = <WaField> { row = <WaSearchInput> {} }
+                        protocol_field = <WaField> { protocol = <PSegmented> {} }
+                        dirname_field = <WaField> { dirname_input = <WaInput> {} }
+                        unknown = <View> { width: Fill, height: Fit, visible: false, text = <WaMuted> {} }
                         prepare_row = <View> {
-                            optimize: DrawList
                             width: Fill, height: Fit, flow: RightWrap, spacing: 8.
                             prepare = <WaButtonPrimary> { icon: "folder-plus" }
                             inspect_prepared = <WaButtonGhost> {}
                         }
-                        field_error = <View> { optimize: DrawList, width: Fill, height: Fit, visible: false, text = <WaError> {} }
+                        field_error = <View> { width: Fill, height: Fit, visible: false, text = <WaError> {} }
                         add_row = <View> {
-                            optimize: DrawList
                             width: Fill, height: Fit, align: { x: 1.0 }, padding: { top: 8. }
                             add_submit = <WaButtonPrimary> { size: Md, icon: "folder-plus" }
                         }
                         added = <WaSuccessAlert> {
-                            optimize: DrawList
                             visible: false
                             body = { actions = {
                                 new_session = <WaButtonPrimary> { size: Md, icon: "message-square-plus" }
@@ -3403,37 +3395,31 @@ impl WaNewTabView {
         features.set_count(cx, visible_features.len());
         for (index, feature) in visible_features.iter().enumerate() {
             let button = features.item(cx, index).as_wa_button();
-            let label = str_or(feature, "label", str_of(feature, "id")).to_owned();
+            let label = str_or(feature, "label", str_of(feature, "id"));
             let value = model::feature_value(&self.config, feature);
-            let tint = controls_model::feature_icon_tint(feature, value)
-                .map(|[r, g, b, a]| vec4(r, g, b, a));
+            let active = controls_model::feature_active(feature, value);
             button.set_icon(cx, controls_model::feature_icon(feature));
-            button.set_icon_color(cx, tint);
-            let tooltip = str_or(feature, "tooltip", &label).to_owned();
-            if str_of(feature, "type") == "toggle" || str_of(feature, "desktopTrigger") == "icon" {
+            button.set_selected(cx, active);
+            button.set_icon_color(cx, active.then(|| theme::palette(ctx).accent));
+            if str_of(feature, "type") == "toggle" {
                 button.set_text(cx, "");
-                let option = array_of(feature, "options")
-                    .iter()
-                    .find(|o| Some(str_of(o, "id")) == value.as_str());
-                let hint = match option {
-                    Some(option) if str_of(feature, "type") != "toggle" => {
-                        format!("{label}: {}", str_or(option, "label", str_of(option, "id")))
-                    }
-                    _ => tooltip,
-                };
-                button.set_tooltip(cx, &hint);
-            } else {
-                let option = array_of(feature, "options")
-                    .iter()
-                    .find(|o| Some(str_of(o, "id")) == value.as_str());
-                button.set_text(
-                    cx,
-                    option
-                        .map(|o| str_or(o, "label", str_of(o, "id")))
-                        .unwrap_or(&label),
-                );
-                button.set_tooltip(cx, &tooltip);
+                button.set_tooltip(cx, &controls_model::toggle_hint(feature, active));
+                continue;
             }
+            let option = array_of(feature, "options")
+                .iter()
+                .find(|o| Some(str_of(o, "id")) == value.as_str())
+                .map(|o| str_or(o, "label", str_of(o, "id")));
+            if str_of(feature, "desktopTrigger") == "icon" {
+                button.set_text(cx, "");
+                if let Some(selected) = option {
+                    button.set_tooltip(cx, &format!("{label}: {selected}"));
+                    continue;
+                }
+            } else {
+                button.set_text(cx, option.unwrap_or(label));
+            }
+            button.set_tooltip(cx, str_or(feature, "tooltip", label));
         }
         let submit = view.wa_button(id!(submit));
         let creating = self.busy || (pending_intent && !self.opened);
@@ -3910,6 +3896,15 @@ impl Widget for WaNewTabView {
             }
         }
         self.view.handle_event(cx, event, scope);
+        if matches!(event, Event::KeyFocus(_) | Event::KeyFocusLost(_)) {
+            let view = self.root();
+            let border = if view.wa_input(id!(prompt)).key_focus(cx) {
+                BorderRole::Accent
+            } else {
+                BorderRole::BorderAccent
+            };
+            view.surface(id!(composer.card)).set_border_role(cx, border);
+        }
         if let Event::Actions(actions) = event
             && let Some(ctx) = scope.data.get_mut::<UiContext>()
         {

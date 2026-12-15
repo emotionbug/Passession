@@ -50,6 +50,7 @@ mod regression;
 mod releases;
 mod routing;
 mod rules;
+pub(crate) use rules::reviewed_omp_roles;
 mod runtime;
 mod selection;
 pub(crate) mod signals;

@@ -702,8 +702,20 @@ fn collect_blocks(
             Block::Paragraph(inlines) | Block::Heading { inlines, .. } => {
                 collect_inlines(inlines, paragraphs)
             }
-            Block::Quote(blocks) | Block::Alert { blocks, .. } => {
-                collect_blocks(blocks, paragraphs, codes)
+            Block::Quote(blocks) => collect_blocks(blocks, paragraphs, codes),
+            Block::Section { title, blocks, .. } => {
+                if !title.is_empty() {
+                    collect_inlines(title, paragraphs);
+                }
+                collect_blocks(blocks, paragraphs, codes);
+            }
+            Block::Panels { panels, .. } => {
+                for panel in panels {
+                    if !panel.title.is_empty() {
+                        collect_inlines(&panel.title, paragraphs);
+                    }
+                    collect_blocks(&panel.blocks, paragraphs, codes);
+                }
             }
             Block::List { items, .. } => {
                 for item in items {
@@ -1122,6 +1134,7 @@ mod tests {
         let code = vec![Block::Code {
             lang: String::new(),
             text: text.clone(),
+            diff: None,
         }];
         collect_blocks(&code, &mut paragraphs, &mut codes);
         let Block::Code { text: source, .. } = &code[0] else {
@@ -1131,6 +1144,55 @@ mod tests {
         assert_eq!(&*prepared.text, text);
         assert_eq!(prepared.spans[0].len, text.len());
         assert!(prepared.spans[0].code);
+    }
+
+    #[test]
+    fn rich_reply_worker_indexes_hidden_bodies_and_keeps_multifile_patch_copy_exact() {
+        use super::super::directives::LineKind;
+        let patch = "--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-안녕\n--- a/a.rs\n+++ b/new.rs\n@@ -3 +3 @@\n+added  \n";
+        let source = format!(":::fold See **patch**\n```patch\n{patch}\n```\n:::\n");
+        let find = Regex::new("patch|added").unwrap();
+        let part = parse_part(
+            &source,
+            &ParseOptions {
+                find: Some(&find),
+                ..OPTIONS
+            },
+        );
+        let [Block::Section { title, blocks, .. }] = part.blocks.as_slice() else {
+            panic!("expected fold")
+        };
+        assert_eq!(
+            &*part.paragraphs[&ParagraphKey::of(title)].find_matches,
+            &[(4, 9)]
+        );
+        let [
+            Block::Code {
+                text,
+                diff: Some(diff),
+                ..
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("expected patch")
+        };
+        assert_eq!(
+            diff.files,
+            [Some("old.rs".to_owned()), Some("new.rs".to_owned())]
+        );
+        let line = diff
+            .lines
+            .iter()
+            .find(|line| line.kind == LineKind::Added)
+            .unwrap();
+        assert_eq!(&text[line.bytes.clone()], "+added  \n");
+        let code = &part.codes[&(text.as_ptr() as usize)];
+        assert_eq!(&code.text[..code.copy_end], patch);
+        assert_eq!(code.find_matches.len(), 1);
+        assert!(
+            matches!(model::parse("```diff explicit.rs\n+++ b/other.rs\n```", None, false).as_slice(),
+            [Block::Code { diff: Some(diff), .. }] if diff.files[0].as_deref() == Some("explicit.rs"))
+        );
     }
 
     #[test]
@@ -1184,8 +1246,12 @@ mod tests {
 
         let new_owner = ("recycled", "host", "agent");
         let replacement = message("Different completed row");
-        worker.update(new_owner, replacement.clone(), false, OPTIONS, 1.0, |_| true);
-        let next = worker.candidate().expect("recycled row uses its own source");
+        worker.update(new_owner, replacement.clone(), false, OPTIONS, 1.0, |_| {
+            true
+        });
+        let next = worker
+            .candidate()
+            .expect("recycled row uses its own source");
         assert_ne!(next.epoch, first.epoch);
         assert!(Rc::ptr_eq(&next.source, &replacement));
         assert!(worker.published().is_none());
@@ -1238,10 +1304,24 @@ mod tests {
         worker.update(OWNER, message("a"), true, OPTIONS, 0.0, |_| false);
         // Hidden: no preparation pass ran while the text arrived.
         worker.release_backlog();
-        worker.update(OWNER, message(&"a".repeat(50_000)), true, OPTIONS, 60.0, |_| false);
+        worker.update(
+            OWNER,
+            message(&"a".repeat(50_000)),
+            true,
+            OPTIONS,
+            60.0,
+            |_| false,
+        );
         assert_eq!(worker.latest.as_ref().unwrap().bytes, 50_000);
         // Growth the reader watches is paced again.
-        worker.update(OWNER, message(&"a".repeat(60_000)), true, OPTIONS, 60.02, |_| false);
+        worker.update(
+            OWNER,
+            message(&"a".repeat(60_000)),
+            true,
+            OPTIONS,
+            60.02,
+            |_| false,
+        );
         let bytes = worker.latest.as_ref().unwrap().bytes;
         assert!(bytes > 50_000 && bytes < 60_000, "{bytes}");
     }

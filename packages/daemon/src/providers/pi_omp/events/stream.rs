@@ -9,6 +9,8 @@ pub(super) struct Streams {
     messages: HashMap<String, Message>,
     // Older OMP sends no RPC message ID and has only one foreground message.
     anonymous: Option<Message>,
+    // A tool-only response ends before dispatch; just one of its calls owns the request.
+    tool_requests: HashMap<String, Value>,
 }
 
 struct Message {
@@ -273,10 +275,118 @@ impl Block {
     }
 }
 
+/// OMP's final AssistantMessage, not session_stats, task rollups or auxiliary model_usage.
+fn request_usage(message: &Value) -> Option<Value> {
+    if message["model"] == "<synthetic>" {
+        return None;
+    }
+    let mut facts = serde_json::Map::new();
+    let number = |v: &Value| v.as_f64().filter(|n| *n >= 0.0);
+    let duration = number(&message["duration"]);
+    let usage = &message["usage"];
+    let measured = usage.is_object() && usage["tokensMissing"] != true;
+    for (key, value) in [
+        ("durationMs", duration),
+        ("ttftMs", number(&message["ttft"])),
+        (
+            "totalCostUsd",
+            number(&usage["cost"]["total"]).filter(|_| measured),
+        ),
+    ] {
+        if let Some(value) = value {
+            facts.insert(key.into(), value.into());
+        }
+    }
+    if measured {
+        let input = usage["input"].as_u64();
+        let output = usage["output"].as_u64();
+        let read = usage["cacheRead"].as_u64();
+        let write = usage["cacheWrite"].as_u64();
+        // Keep cache writes separate from fresh input. Provider orchestration is
+        // billed to this request, but is not part of the model's prompt or rate.
+        let billed = |tokens: Option<u64>, key: &str| {
+            let extra = match usage["orchestration"].get(key) {
+                None => 0,
+                Some(v) => v.as_u64()?,
+            };
+            tokens?.checked_add(extra)
+        };
+        let fresh = billed(input, "input");
+        let generated = billed(output, "output");
+        let cached = billed(read, "cacheRead");
+        let total = usage["totalTokens"].as_u64().or_else(|| {
+            fresh?
+                .checked_add(generated?)?
+                .checked_add(cached?)?
+                .checked_add(write?)
+        });
+        for (key, count) in [
+            ("inputTokens", fresh),
+            ("outputTokens", generated),
+            ("cacheReadTokens", cached),
+            ("cacheWriteTokens", write),
+            ("totalTokens", total),
+        ] {
+            if let Some(count) = count {
+                facts.insert(key.into(), count.into());
+            }
+        }
+        if let (Some(input), Some(read), Some(write)) = (input, read, write)
+            && let Some(prompt) = input.checked_add(read).and_then(|n| n.checked_add(write))
+            && prompt > 0
+        {
+            facts.insert("cacheHitRatio".into(), (read as f64 / prompt as f64).into());
+        }
+        // OMP utils/token-rate.ts outputRate uses the whole request, including TTFT.
+        if let (Some(tokens), Some(ms)) = (output, duration)
+            && tokens > 0
+            && ms >= 100.0
+        {
+            facts.insert(
+                "tokensPerSecond".into(),
+                (tokens as f64 * 1000.0 / ms).into(),
+            );
+        }
+    }
+    (!facts.is_empty()).then_some(Value::Object(facts))
+}
+
 impl Streams {
     pub(super) fn clear(&mut self) {
         self.messages.clear();
         self.anonymous = None;
+        self.tool_requests.clear();
+    }
+
+    pub(super) fn take_tool_request(&mut self, id: &str) -> Option<Value> {
+        self.tool_requests.remove(id)
+    }
+
+    /// Live and replay choose the same host: the final text/thought, otherwise
+    /// the first visible call. A todo is hidden and poll cards can be reused.
+    pub(super) fn request(&mut self, message: &Value) -> Option<Value> {
+        let facts = request_usage(message)?;
+        let content = array(&message["content"]);
+        if !content.iter().any(|block| match string(&block["type"]) {
+            "text" => !string(&block["text"]).is_empty(),
+            "thinking" => !string(&block["thinking"]).is_empty(),
+            _ => false,
+        }) && !matches!(
+            string(&message["stopReason"]),
+            "error" | "aborted" | "length"
+        ) && let Some(id) = content.iter().find_map(|block| {
+            if block["type"] != "toolCall"
+                || block["name"] == "todo"
+                || (block["name"] == "subagent" && block["arguments"]["poll"].is_array())
+            {
+                return None;
+            }
+            first(&[&block["id"]])
+        }) {
+            self.tool_requests.insert(id.into(), facts);
+            return None;
+        }
+        Some(facts)
     }
 
     fn message(&mut self, frame: &Value) -> &mut Message {
@@ -347,6 +457,7 @@ impl Streams {
     }
 
     pub(super) fn finish(&mut self, frame: &Value) -> Vec<Value> {
+        let mut request = self.request(&frame["message"]);
         let message = self.message(frame);
         let mut items = message.snapshot(&frame["message"], true);
         if !message.conflicts.is_empty() {
@@ -359,7 +470,7 @@ impl Streams {
                 })
             });
             if valid {
-                let authoritative: Vec<Value> = content
+                let mut authoritative: Vec<Value> = content
                     .unwrap()
                     .iter()
                     .filter_map(|block| {
@@ -371,6 +482,11 @@ impl Streams {
                         (!text.is_empty()).then(|| text_item(&message.id, thinking, text))
                     })
                     .collect();
+                if let Some(last) = authoritative.last_mut()
+                    && let Some(facts) = request.take()
+                {
+                    last["ompRequest"] = facts;
+                }
                 let conflicts: Vec<_> = message.conflicts.values().take(8).collect();
                 items.push(json!({
                     "type":"omp_authoritative_message", "messageId":message.id,
@@ -383,6 +499,21 @@ impl Streams {
                     "message":"OMP final content is unavailable or invalid; retained streamed content requires native-history recovery.",
                     "metadata":{"ompStreamMessageId":message.id,"reason":"invalid_authoritative_message"}}));
             }
+        }
+        if let Some(facts) = request {
+            // Often every byte has streamed already. Close the same run with
+            // an empty suffix; never repeat the answer to deliver its usage.
+            if items.is_empty()
+                || items
+                    .last()
+                    .is_some_and(|item| item["type"] == "omp_authoritative_message")
+            {
+                let thinking = message
+                    .last_emitted
+                    .is_none_or(|index| message.blocks[&index].thinking);
+                items.push(text_item(&message.id, thinking, ""));
+            }
+            items.last_mut().unwrap()["ompRequest"] = facts;
         }
         if let Some(id) = frame["messageId"].as_str() {
             self.messages.remove(id);
@@ -421,6 +552,81 @@ mod tests {
     }
 
     #[test]
+    fn omp_request_counts_only_reported_buckets_and_full_duration() {
+        let mut message = json!({"duration":2000,"ttft":500,
+            "usage":{"input":10,"output":60,"cacheRead":75,"cacheWrite":15,
+                "reasoningTokens":50,"cost":{"total":0.0123},
+                "orchestration":{"input":2,"output":3,"cacheRead":4}}});
+        assert_eq!(
+            super::request_usage(&message).unwrap(),
+            json!({
+                "durationMs":2000.0,"ttftMs":500.0,"totalCostUsd":0.0123,
+                "inputTokens":12,"outputTokens":63,"cacheReadTokens":79,
+                "cacheWriteTokens":15,"totalTokens":169,"cacheHitRatio":0.75,
+                "tokensPerSecond":30.0
+            })
+        );
+        message["usage"]["totalTokens"] = json!(200);
+        message["duration"] = json!(99);
+        let facts = super::request_usage(&message).unwrap();
+        assert_eq!(facts["totalTokens"], 200);
+        assert!(facts.get("tokensPerSecond").is_none());
+        message["usage"]["tokensMissing"] = json!(true);
+        assert_eq!(
+            super::request_usage(&message).unwrap(),
+            json!({"durationMs":99.0,"ttftMs":500.0})
+        );
+    }
+
+    #[test]
+    fn omp_request_distinguishes_zero_missing_and_undefined_rates() {
+        for message in [
+            json!({}),
+            json!({"usage":{"tokensMissing":true,"input":0}}),
+            json!({"model":"<synthetic>","usage":{"totalTokens":0}}),
+            json!({"usage":{"input":-1,"output":"10","cost":{"total":-5}}}),
+        ] {
+            assert!(super::request_usage(&message).is_none());
+        }
+        assert_eq!(
+            super::request_usage(&json!({"usage":{"output":2,"cacheRead":0}})).unwrap(),
+            json!({"outputTokens":2,"cacheReadTokens":0})
+        );
+        let mut message = json!({"duration":0,"ttft":0,
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}});
+        assert_eq!(
+            super::request_usage(&message).unwrap(),
+            json!({
+                "inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,
+                "totalTokens":0,"totalCostUsd":0.0,"durationMs":0.0,"ttftMs":0.0
+            })
+        );
+        message["usage"]["input"] = json!(20);
+        assert_eq!(
+            super::request_usage(&message).unwrap()["cacheHitRatio"],
+            0.0
+        );
+    }
+
+    #[test]
+    fn omp_request_survives_authoritative_repair_and_stays_in_child() {
+        let mut mapper = Mapper::new("omp", "custom");
+        mapper.map(&update("id", 0, "text_delta", "old"));
+        let mut frame = end("id", json!([{"type":"text","text":"revised"}]));
+        frame["message"]["usage"] = json!({"totalTokens":12});
+        let repaired = mapper.map(&frame);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0]["items"][0]["ompRequest"]["totalTokens"], 12);
+        let events =
+            mapper.map(&json!({"type":"subagent_event","payload":{"id":"child","event":frame}}));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"]["id"], "child");
+        assert_eq!(events[0]["event"]["item"]["ompRequest"]["totalTokens"], 12);
+        let next = mapper.map(&end("id", json!([{"type":"text","text":"parent"}])));
+        assert!(next[0]["item"].get("ompRequest").is_none());
+    }
+
+    #[test]
     #[ignore = "explicit OMP stream timing"]
     fn perf_omp_pending_separators() {
         let separator = " \t\n\u{2003}".repeat(12);
@@ -437,7 +643,8 @@ mod tests {
             let flush = mapper.map(&update("s", 0, "thinking_delta", "x"));
             eprintln!("OMP 512 pending separators: {:?}", start.elapsed());
             assert_eq!(rendered(&flush, "reasoning"), expected);
-            let final_events = mapper.map(&end("s", json!([{"type":"thinking","thinking":expected}])));
+            let final_events =
+                mapper.map(&end("s", json!([{"type":"thinking","thinking":expected}])));
             assert!(rendered(&final_events, "reasoning").is_empty());
         }
     }
@@ -532,11 +739,7 @@ mod tests {
         assert_eq!(events.len(), 3);
 
         // An empty late start can still insert an unfinished block into a hole.
-        assert!(
-            mapper
-                .map(&update(id, 1, "text_start", ""))
-                .is_empty()
-        );
+        assert!(mapper.map(&update(id, 1, "text_start", "")).is_empty());
         assert!(mapper.map(&update(id, 3, "text_delta", " more")).is_empty());
         assert!(
             mapper

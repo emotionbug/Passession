@@ -1,6 +1,9 @@
 //! Project OMP profiles. Import opens an inactive draft; only a separate, confirmed
 //! activation changes launches. The clipboard never includes host configuration.
-use super::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, workflows::Body};
+use super::{
+    ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, teams::EffortCatalog,
+    workflows::Body,
+};
 use crate::common::{PanelTarget, UiContext, json as j, tr, tr_args};
 use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
@@ -16,9 +19,6 @@ const ROLES: &[&str] = &[
     "autonomous",
     "custom",
 ];
-const EFFORTS: &[&str] = &[
-    "", "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
 const LOADS: &[&str] = &["history", "essential", "discoverable", "disabled"];
 
 fn label(id: &str) -> String {
@@ -26,8 +26,90 @@ fn label(id: &str) -> String {
 }
 
 fn option(group: &str, value: &str) -> String {
+    if group == "effort" && !value.is_empty() {
+        let key = format!("ompProfiles.effort.{value}");
+        return crate::common::i18n::with_translation(&key, |text| {
+            if text == key || value == "default" {
+                value
+            } else {
+                text
+            }
+            .to_owned()
+        });
+    }
     let value = if value.is_empty() { "default" } else { value };
     label(&format!("{group}.{value}"))
+}
+
+// One immutable set per open picker. Neither loading nor choosing a different
+// catalog model is permission to overwrite an existing profile or rule.
+#[derive(Default)]
+pub(super) struct EffortPicker {
+    ids: Vec<String>,
+    unavailable: bool,
+}
+
+impl EffortPicker {
+    pub(super) fn request(ops: &mut SheetOps, target: &PanelTarget) {
+        ops.request(
+            &target.server_id,
+            json!({"type":"get_providers_snapshot_request","cwd":target.cwd}),
+            "get_providers_snapshot_response",
+            "efforts",
+        );
+    }
+
+    pub(super) fn new(
+        payload: Option<&Value>,
+        provider: &str,
+        model: &str,
+        selected: &str,
+    ) -> Self {
+        let catalog = payload.and_then(|p| EffortCatalog::from_snapshot(p, provider));
+        let mut ids = vec![String::new()];
+        if let Some(catalog) = &catalog {
+            ids.extend(catalog.ids(model.trim()).map(str::to_owned));
+        }
+        if psess_protocol::providers::valid_omp_effort(selected)
+            && !ids.iter().any(|id| id == selected)
+        {
+            ids.push(selected.to_owned());
+        }
+        Self {
+            ids,
+            unavailable: catalog.is_none() && !provider.is_empty(),
+        }
+    }
+
+    pub(super) fn draw(&self, body: &mut Body, selected: &str, inherit: &str) {
+        if self.unavailable {
+            body.note(&tr("handoff.noModels"), true);
+            body.action("efforts", "refresh-cw", &tr("teams.retry"));
+        }
+        for (i, value) in self.ids.iter().enumerate() {
+            let name;
+            let title = if value.is_empty() {
+                inherit
+            } else {
+                name = option("effort", value);
+                &name
+            };
+            body.action(
+                &format!("effort:{i}"),
+                if selected == value {
+                    "check"
+                } else {
+                    "chevron-right"
+                },
+                title,
+            );
+        }
+    }
+
+    pub(super) fn pick(&self, id: &str) -> Option<&str> {
+        let i = id.strip_prefix("effort:")?.parse::<usize>().ok()?;
+        self.ids.get(i).map(String::as_str)
+    }
 }
 
 fn lines(text: &str) -> Vec<&str> {
@@ -58,6 +140,7 @@ pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, targ
         error: None,
         note: None,
         draft: None,
+        efforts: EffortPicker::default(),
         transfer: Field::new("", &tr("teams.paste")).multiline(),
     };
     let mut ops = SheetOps::new(ui);
@@ -230,21 +313,16 @@ impl Draft {
                 body.note(&label("restrictions"), false);
                 body.action("done", "check", &label("done"));
             }
-            Page::Role | Page::Effort => {
-                let (group, choices, current) = if page == Page::Role {
-                    ("roles", ROLES, &self.role)
-                } else {
-                    ("effort", EFFORTS, &self.effort)
-                };
-                for (index, choice) in choices.iter().enumerate() {
+            Page::Role => {
+                for (index, choice) in ROLES.iter().enumerate() {
                     body.action(
                         &format!("pick:{index}"),
-                        if current == *choice {
+                        if self.role == *choice {
                             "check"
                         } else {
                             "chevron-right"
                         },
-                        &option(group, choice),
+                        &option("roles", choice),
                     );
                 }
             }
@@ -263,6 +341,7 @@ struct Profiles {
     note: Option<String>,
     transfer: Field,
     draft: Option<Draft>,
+    efforts: EffortPicker,
 }
 
 impl Profiles {
@@ -507,6 +586,12 @@ impl Sheet for Profiles {
                     body.field(scope, &mut self.transfer, &label("importHint"), true);
                     body.action("preview", "check", &label("preview"));
                 }
+                Page::Effort => {
+                    if let Some(draft) = &self.draft {
+                        self.efforts
+                            .draw(&mut body, &draft.effort, &label("effort.default"));
+                    }
+                }
                 page => {
                     if let Some(draft) = &mut self.draft {
                         draft.draw(&mut body, scope, page);
@@ -554,6 +639,19 @@ impl Sheet for Profiles {
             }
             "disable" => return self.confirm(ops, id, j::text(&self.data, "active")),
             "save" => return self.save(ops, false),
+            "effort" | "efforts" => {
+                if !self.owns(ops, &self.data) {
+                    self.error = Some(tr("work.unavailable"));
+                } else if let Some(draft) = &self.draft {
+                    self.page = Page::Effort;
+                    if self.data["supported"] == true || self.data["omp"] == true {
+                        self.pending = true;
+                        EffortPicker::request(ops, &self.target);
+                    } else {
+                        self.efforts = EffortPicker::new(None, "", "", &draft.effort);
+                    }
+                }
+            }
             "teams" | "routing" | "library" | "templates" => {
                 let area = match id {
                     "teams" => "teams",
@@ -591,28 +689,28 @@ impl Sheet for Profiles {
                     if let Some(draft) = &mut self.draft {
                         match id {
                             "role" => self.page = Page::Role,
-                            "effort" => self.page = Page::Effort,
                             "tools" => self.page = Page::Tools,
                             "limits" => self.page = Page::Limits,
                             "skills" => draft.skills = !draft.skills,
                             "mcp" => draft.inherit_mcp = !draft.inherit_mcp,
                             mode if LOADS.contains(&mode) => draft.tools = mode.into(),
-                            _ => {
-                                if let Some(i) = id
+                            _ if self.page == Page::Role => {
+                                if let Some(choice) = id
                                     .strip_prefix("pick:")
                                     .and_then(|s| s.parse::<usize>().ok())
+                                    .and_then(|i| ROLES.get(i))
                                 {
-                                    let (choices, selected) = if self.page == Page::Role {
-                                        (ROLES, &mut draft.role)
-                                    } else {
-                                        (EFFORTS, &mut draft.effort)
-                                    };
-                                    if let Some(choice) = choices.get(i) {
-                                        *selected = (*choice).into();
-                                        self.page = Page::Edit;
-                                    }
+                                    draft.role = (*choice).into();
+                                    self.page = Page::Edit;
                                 }
                             }
+                            _ if self.page == Page::Effort => {
+                                if let Some(choice) = self.efforts.pick(id) {
+                                    choice.clone_into(&mut draft.effort);
+                                    self.page = Page::Edit;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -697,6 +795,20 @@ impl Sheet for Profiles {
         ops: &mut SheetOps,
     ) -> SheetFlow {
         self.pending = false;
+        if tag == "efforts" {
+            if !self.owns(ops, &self.data) {
+                self.error = Some(tr("work.unavailable"));
+                self.page = Page::Edit;
+            } else if let Some(draft) = &self.draft {
+                self.efforts = EffortPicker::new(
+                    result.as_ref().ok(),
+                    j::text(&self.data, "provider"),
+                    &draft.model.text(),
+                    &draft.effort,
+                );
+            }
+            return SheetFlow::Stay;
+        }
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
             Ok(_) if tag != "list" && !self.owns(ops, &self.data) => {
@@ -729,6 +841,36 @@ impl Sheet for Profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_picker_scopes_catalog_to_provider_and_model_but_keeps_saved_choices() {
+        let snapshot = json!({"compactSnapshot":{
+            "entries":[
+                {"provider":"omp","status":"ready","models":[{"id":"router/vendor/a:free","thinkingSet":1}]},
+                {"provider":"work","status":"ready","models":[
+                    {"id":"router/vendor/a:free","thinkingSet":0},
+                    {"id":"router/vendor/b","thinkingSet":1}
+                ]}
+            ],
+            "thinkingSets":[
+                {"options":[{"id":"adaptive-v2"},{"id":"--bad"}]},
+                {"options":[{"id":"deep_plus"}]}
+            ]
+        }});
+        let selected = EffortPicker::new(Some(&snapshot), "work", "router/vendor/a:free", "legacy");
+        assert_eq!(selected.ids, ["", "adaptive-v2", "legacy"]);
+        assert_eq!(selected.pick("effort:1"), Some("adaptive-v2"));
+        assert_eq!(selected.pick("effort:0"), Some(""));
+        let unbound = EffortPicker::new(Some(&snapshot), "work", "@plan", "adaptive-v2");
+        assert!(unbound.ids.iter().any(|id| id == "deep_plus"));
+        assert_eq!(
+            unbound.ids.iter().filter(|id| *id == "adaptive-v2").count(),
+            1
+        );
+        let offline = EffortPicker::new(None, "work", "", "legacy");
+        assert!(offline.unavailable);
+        assert_eq!(offline.ids, ["", "legacy"]);
+    }
 
     #[test]
     fn import_preserves_explicit_empty_mcp_and_never_targets_an_existing_profile() {

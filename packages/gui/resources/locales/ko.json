@@ -697,6 +697,15 @@
     "previewHint": "저장되지 않은 프로필입니다. 중복되지 않는 이름을 지정하고 설정을 검토하세요."
   },
   "agentControls": {
+    "omp": {
+      "precise": "정밀 모드",
+      "preciseHint": "누락된 작업을 재시도합니다. 토큰이 더 들 수 있습니다.",
+      "watchdog": "작업 정체 알림",
+      "watchdogHint": "5분간 진행이 없으면 작업을 중단하지 않고 알립니다.",
+      "quiet": "5분 이상 진행 소식 없음: {{jobs}}",
+      "compaction": "모델 전환 · 다음 메시지 전송 시 압축 예정: {{details}}",
+      "preset": "모델 프리셋: {{name}}"
+    },
     "provider": { "fallback": "프로바이더", "select": "에이전트 프로바이더 선택" },
     "thinking": {
       "title": "추론",
@@ -722,6 +731,15 @@
     "withdrawnTruncated": "일부 대기 메시지는 복구하지 못했습니다.",
     "thought": "생각 과정",
     "turnSummary": { "details": "세부 정보" },
+    "markdown": {
+      "note": "참고",
+      "tip": "팁",
+      "important": "중요",
+      "warning": "경고",
+      "caution": "주의",
+      "insight": "인사이트",
+      "tab": "탭 {{number}}"
+    },
     "empty": "이 에이전트와 대화를 시작하세요...",
     "scrollToBottom": "맨 아래로 스크롤",
     "historyLoadFailed": "에이전트 기록을 로드할 수 없습니다.",
@@ -1069,6 +1087,7 @@
       "responseFailed": "응답을 보내지 못했습니다. 다시 시도해 주세요.",
       "submit": "제출",
       "next": "다음",
+      "filterOptions": "불러온 옵션 필터링...",
       "answerPlaceholder": "답변을 입력하세요...",
       "otherPlaceholder": "기타..."
     },
@@ -1086,6 +1105,17 @@
     "turnFooter": {
       "workedFor": "작업 시간 {{duration}}",
       "awaitingBackgroundWork": "답변 완료 · 백그라운드 작업 대기 중"
+    },
+    "requestUsage": {
+      "title": "요청 사용량",
+      "tokens_other": "{{count}}토큰",
+      "total": "전체 토큰",
+      "cacheWrite": "캐시 쓰기",
+      "cacheHit": "캐시 적중률",
+      "rate": "생성 속도",
+      "rateUnit": "토큰/초",
+      "duration": "요청 소요 시간",
+      "ttft": "첫 토큰까지 걸린 시간(TTFT)"
     },
     "compaction": {
       "loading": "압축하는 중...",
@@ -4553,6 +4583,7 @@
       "verify": "관련 항목을 검증하고 통과, 실패 및 미확인 사항을 보고합니다."
     },
     "effortTitle": "추론 강도",
+    "effortError": "{{role}}: 올바른 추론 강도 ID를 입력하거나 제공자 기본값을 선택하세요.",
     "effort": {
       "default": "제공자 기본값",
       "low": "낮음",
@@ -4877,6 +4908,12 @@
     }
   },
   "toolCallDetails": {
+    "moveFile": "이동",
+    "deleteFile": "삭제",
+    "createFile": "생성",
+    "diffOmitted": "변경 내용이 차이 미리보기 한도를 초과했습니다.",
+    "canceled": "취소됨",
+    "changesOmitted": "미리보기가 생략된 파일 {{count}}개",
     "error": "오류",
     "empty": "추가 세부 정보가 없습니다",
     "subAgentActivity": "서브에이전트 활동",
@@ -4885,6 +4922,7 @@
     "exitCode": "종료 코드 {{code}}"
   },
   "toolCallGroup": {
+    "waits": { "one": "대기 {{count}}회", "other": "대기 {{count}}회" },
     "editedFiles": { "one": "파일 {{count}}개 편집함", "other": "파일 {{count}}개 편집함" },
     "commands": { "one": "명령 {{count}}개 실행함", "other": "명령 {{count}}개 실행함" },
     "readFiles": { "one": "파일 {{count}}개 읽음", "other": "파일 {{count}}개 읽음" },

@@ -283,7 +283,9 @@ impl ChatRow {
             return;
         };
         self.close_form(cx);
+        self.pressed = None;
         if self.answer_field.take().is_some() {
+            self.answer.as_ptext_field().release_focus(cx);
             self.answer.set_text(cx, "");
         }
         if self.bar_drag.is_some() {
@@ -307,10 +309,32 @@ impl ChatRow {
             self.release_model(cx);
             self.selection_source = model.state.borrow().selection_source;
         }
-        let unchanged = same_owner
-            && self.model.as_ref().is_some_and(|old| {
-                old.item.same_content(&model.item) && old.ctx.same_for(&model.ctx, &model.item)
-            });
+        let same_item = same_owner
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|old| old.item.same_content(&model.item));
+        // A refreshed select can reuse its row key. Never apply old filtered
+        // indices, a captured press or a text edit to a different option list.
+        if same_owner && !same_item && matches!(&model.item.kind, RowKind::Permission { .. }) {
+            let mut state = model.state.borrow_mut();
+            if state
+                .permission
+                .as_ref()
+                .is_some_and(permission::CardState::is_select)
+            {
+                state.permission = None;
+                self.pressed = None;
+                self.answer.as_ptext_field().release_focus(cx);
+                self.answer.set_text(cx, "");
+                self.answer_field = None;
+            }
+        }
+        let unchanged = same_item
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|old| old.ctx.same_for(&model.ctx, &model.item));
         if !unchanged {
             self.cache.invalidate();
         }
@@ -655,10 +679,25 @@ impl ChatRow {
                 }
                 true
             }
+            HitTarget::MarkdownTab { key, index } => {
+                model.state.borrow_mut().select_markdown_tab(key, *index);
+                true
+            }
             HitTarget::QuestionTab { index, .. } => {
                 if let Some(card) = model.state.borrow_mut().permission.as_mut() {
                     card.active_question = *index;
                 }
+                true
+            }
+            HitTarget::QuestionPage { forward, .. } => {
+                if let Some(card) = model.state.borrow_mut().permission.as_mut() {
+                    card.navigate_select(if *forward {
+                        KeyCode::PageDown
+                    } else {
+                        KeyCode::PageUp
+                    });
+                }
+                self.post(cx, RowEventKind::RevealTop);
                 true
             }
             HitTarget::QuestionOption { index, .. } => {
@@ -924,8 +963,24 @@ impl Widget for ChatRow {
         if let Some(delta) = self.touch_scroll.frame(cx, event) {
             self.pan(cx, delta);
         }
-        // The question answer field (a native text field).
+        // The answer or local option filter owns these keys only while its
+        // native editor has focus. Other visible cards must not react.
         if self.answer_field.is_some() {
+            if let Event::KeyDown(key) = event
+                && key.modifiers == KeyModifiers::default()
+                && matches!(
+                    key.key_code,
+                    KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::PageUp | KeyCode::PageDown
+                )
+                && cx.has_key_focus(self.answer.widget(id!(input)).area())
+                && let Some(model) = &self.model
+                && let Some(card) = model.state.borrow_mut().permission.as_mut()
+                && card.is_select()
+            {
+                card.navigate_select(key.key_code);
+                self.area.redraw(cx);
+                return;
+            }
             self.answer.handle_event(cx, event, scope);
             if let Event::Actions(actions) = event {
                 if let Some(text) = self.answer.as_ptext_field().changed(actions)
@@ -942,13 +997,32 @@ impl Widget for ChatRow {
                     }
                     self.area.redraw(cx);
                 }
-                // Enter on the answer acts as the primary button.
-                if self.answer.as_ptext_field().returned(actions).is_some()
-                    && let Some(model) = self.model.clone()
+                let field = self.answer.as_ptext_field();
+                if field.returned(actions).is_some()
+                    && let Some(model) = &self.model
                     && let RowKind::Permission { key, request } = &model.item.kind
                     && !permission::is_elicitation(request)
                 {
-                    let target = HitTarget::QuestionPrimary { key: key.clone() };
+                    let accepted = model
+                        .state
+                        .borrow_mut()
+                        .permission
+                        .as_mut()
+                        .is_some_and(permission::CardState::accept_field);
+                    if accepted {
+                        let target = HitTarget::QuestionPrimary { key: key.clone() };
+                        self.tap_local(cx, scope, &target);
+                    }
+                } else if field.escaped(actions)
+                    && let Some(model) = &self.model
+                    && let RowKind::Permission { key, request } = &model.item.kind
+                    && request["metadata"]["ompExtensionUi"] == true
+                    && matches!(
+                        request["metadata"]["extensionUiMethod"].as_str(),
+                        Some("select" | "input")
+                    )
+                {
+                    let target = HitTarget::QuestionDismiss { key: key.clone() };
                     self.tap_local(cx, scope, &target);
                 }
             }

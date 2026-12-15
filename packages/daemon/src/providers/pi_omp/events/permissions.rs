@@ -401,10 +401,25 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
     q.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let mut request =
-        json!({"id":event["id"],"provider":provider,"name":format!("{label} {method}"),"kind":"question","title":title,"input":{"questions":[q]},"metadata":{"extensionUiMethod":method,"answerHeader":"Response"}});
+    let mut request = json!({"id":event["id"],"provider":provider,"name":format!("{label} {method}"),"kind":"question","title":title,"input":{"questions":[q]},"metadata":{"extensionUiMethod":method,"answerHeader":"Response"}});
     if label == "OMP" {
-        request["metadata"]["ompExtensionUi"] = json!(true);
+        let metadata = &mut request["metadata"];
+        metadata["ompExtensionUi"] = json!(true);
+        if method == "select" {
+            // These describe the cursor and markers, not answers. Even a checkbox
+            // select returns one exact label; OMP sends a fresh dialog after each toggle.
+            for field in [
+                "initialIndex",
+                "selectionMarker",
+                "checkedIndices",
+                "markableCount",
+                "approval",
+            ] {
+                if let Some(value) = event.get(field) {
+                    metadata[field] = value.clone();
+                }
+            }
+        }
     }
     Some(request)
 }
@@ -472,8 +487,10 @@ fn approval(e: &Value, provider: &str) -> Option<Value> {
         // Text clients show only the description. A first-line summary can
         // omit the actual operation after a reason, or an entire safety check.
         let text = body.trim();
-        let summary = if text.starts_with("Reason:") || text.starts_with("Origin:")
-            || text.contains("Provider safety checks:") || !footer.is_empty()
+        let summary = if text.starts_with("Reason:")
+            || text.starts_with("Origin:")
+            || text.contains("Provider safety checks:")
+            || !footer.is_empty()
         {
             text
         } else {
@@ -531,7 +548,11 @@ fn approval(e: &Value, provider: &str) -> Option<Value> {
                     } else {
                         body.trim().to_owned()
                     };
-                    (json!({}), json!({"type":"plain_text","label":name,"text":body.trim()}), summary)
+                    (
+                        json!({}),
+                        json!({"type":"plain_text","label":name,"text":body.trim()}),
+                        summary,
+                    )
                 }
             }
         }
@@ -575,7 +596,9 @@ fn approval(e: &Value, provider: &str) -> Option<Value> {
         actions.push(json!({"id":format!("approve_grant_{index}"),"label":choice,"behavior":"allow","variant":"secondary"}));
     }
     if let Some(choice) = session {
-        actions.push(json!({"id":"approve_session","label":choice,"behavior":"allow","variant":"secondary"}));
+        actions.push(
+            json!({"id":"approve_session","label":choice,"behavior":"allow","variant":"secondary"}),
+        );
     }
     Some(
         json!({"id":e["id"],"provider":provider,"name":name,"kind":"tool","title":format!("Allow tool: {name}"),"description":description,"detail":detail,"actions":actions,"metadata":{"extensionUiMethod":"select","toolApproval":"omp_rpc_ui_tool_approval","toolName":name,"toolArgs":args}}),

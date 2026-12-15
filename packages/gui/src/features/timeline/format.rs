@@ -5,6 +5,8 @@
 use super::i18n::{t, ta};
 use super::tools::OverviewSummary;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
+use serde_json::Value;
+use std::fmt::Write as _;
 
 fn korean() -> bool {
     crate::common::locale_tag() == "ko"
@@ -141,6 +143,75 @@ pub fn duration(millis: i64) -> String {
     }
 }
 
+// OMP reports fractional milliseconds from a monotonic clock. Discard the
+// floating-point noise of subtracting timestamps, not the raw request facts.
+fn request_millis(value: &Value) -> Option<f64> {
+    value.as_f64().map(|ms| (ms * 1000.0).round() / 1000.0)
+}
+
+/// The summary may be ellipsized. The expanded text always repeats the exact
+/// counts and cost so narrow screens never lose a fact.
+pub(super) fn request_summary(facts: &Value) -> String {
+    let mut title = t("message.requestUsage.title");
+    if let Some(total) = facts["totalTokens"].as_u64() {
+        title.push_str(" · ");
+        title.push_str(&ta(
+            "message.requestUsage.tokens",
+            &[("count", &total.to_string())],
+        ));
+    }
+    if let Some(cost) = facts["totalCostUsd"].as_f64() {
+        write!(title, " · ${cost}").unwrap();
+    }
+    if let Some(ms) = request_millis(&facts["durationMs"]) {
+        write!(title, " · {ms} ms").unwrap();
+    }
+    title
+}
+
+/// Emit only reported metrics. A missing value is distinct from a measured zero.
+pub(super) fn request_details(
+    facts: &Value,
+    mut add: impl FnMut(&'static str, std::fmt::Arguments<'_>),
+) {
+    if let Some(total) = facts["totalTokens"].as_u64() {
+        add("message.requestUsage.total", format_args!("{total}"));
+    }
+    if let Some(cost) = facts["totalCostUsd"].as_f64() {
+        add("agentPanel.usage.cost", format_args!("${cost}"));
+    }
+    for (field, label) in [
+        ("inputTokens", "agentPanel.usage.inputTokens"),
+        ("outputTokens", "agentPanel.usage.outputTokens"),
+        ("cacheReadTokens", "agentPanel.usage.cachedInput"),
+        ("cacheWriteTokens", "message.requestUsage.cacheWrite"),
+    ] {
+        if let Some(count) = facts[field].as_u64() {
+            add(label, format_args!("{count}"));
+        }
+    }
+    if let Some(ratio) = facts["cacheHitRatio"].as_f64() {
+        add(
+            "message.requestUsage.cacheHit",
+            format_args!("{:.2}%", ratio * 100.0),
+        );
+    }
+    if let Some(rate) = facts["tokensPerSecond"].as_f64() {
+        add(
+            "message.requestUsage.rate",
+            format_args!("{rate:.1} {}", t("message.requestUsage.rateUnit")),
+        );
+    }
+    for (field, label) in [
+        ("durationMs", "message.requestUsage.duration"),
+        ("ttftMs", "message.requestUsage.ttft"),
+    ] {
+        if let Some(ms) = request_millis(&facts[field]) {
+            add(label, format_args!("{ms} ms"));
+        }
+    }
+}
+
 /// _OverviewGroup.summaryLabel ("Edited 2 files and ran 3 commands").
 pub fn overview_summary(summary: &OverviewSummary) -> String {
     let mut parts = Vec::new();
@@ -149,6 +220,7 @@ pub fn overview_summary(summary: &OverviewSummary) -> String {
         (summary.command_count, "toolCallGroup.commands"),
         (summary.read_file_count, "toolCallGroup.readFiles"),
         (summary.search_count, "toolCallGroup.searches"),
+        (summary.wait_count, "toolCallGroup.waits"),
         (summary.other_tool_count, "toolCallGroup.otherTools"),
         (summary.psess_call_count, "toolCallGroup.psessCalls"),
     ] {
@@ -204,6 +276,44 @@ pub fn compaction_label(status: &str, trigger: Option<&str>, pre_tokens: Option<
 #[cfg(test)]
 mod tests {
     use super::date_label;
+
+    #[test]
+    fn omp_request_details_retain_small_costs_zero_counts_and_exact_timing() {
+        let facts = serde_json::json!({"totalTokens":10201,"inputTokens":0,
+            "cacheReadTokens":10000,"cacheWriteTokens":100,"outputTokens":101,
+            "totalCostUsd":0.000008,"durationMs":2123,"ttftMs":37.5,
+            "cacheHitRatio":0.990099,"tokensPerSecond":47.574});
+        let metrics = |facts: &serde_json::Value| {
+            let mut result = std::collections::HashMap::new();
+            super::request_details(facts, |label, value| {
+                result.insert(label, value.to_string());
+            });
+            result
+        };
+        let summary = super::request_summary(&facts);
+        for value in ["10201", "$0.000008", "2123 ms"] {
+            assert!(summary.contains(value));
+        }
+        let detail = metrics(&facts);
+        assert_eq!(detail["message.requestUsage.total"], "10201");
+        assert_eq!(detail["agentPanel.usage.cost"], "$0.000008");
+        assert_eq!(detail["agentPanel.usage.inputTokens"], "0");
+        assert_eq!(detail["agentPanel.usage.outputTokens"], "101");
+        assert_eq!(detail["agentPanel.usage.cachedInput"], "10000");
+        assert_eq!(detail["message.requestUsage.cacheWrite"], "100");
+        assert_eq!(detail["message.requestUsage.cacheHit"], "99.01%");
+        assert_eq!(detail["message.requestUsage.duration"], "2123 ms");
+        assert_eq!(detail["message.requestUsage.ttft"], "37.5 ms");
+        assert!(detail["message.requestUsage.rate"].starts_with("47.6 "));
+        let clock = serde_json::json!({"durationMs":24.698243000000048,"ttftMs":23.78516300000001});
+        assert!(super::request_summary(&clock).ends_with("24.698 ms"));
+        let timing = metrics(&clock);
+        assert_eq!(timing["message.requestUsage.duration"], "24.698 ms");
+        assert_eq!(timing["message.requestUsage.ttft"], "23.785 ms");
+        let partial = metrics(&serde_json::json!({"totalCostUsd":0}));
+        assert_eq!(partial["agentPanel.usage.cost"], "$0");
+        assert_eq!(partial.len(), 1);
+    }
 
     #[test]
     fn older_dates_follow_the_locale() {

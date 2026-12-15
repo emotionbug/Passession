@@ -3,7 +3,10 @@
 //! http(s) URLs and file paths in prose, inline-code file links. Rendering is
 //! `widget.rs`; this module never touches the GPU.
 
-use super::super::links::{FileLinkSourceType, is_inline_code_file_link, linkify_ranges};
+use super::super::links::{
+    FileLinkSourceType, is_inline_code_file_link, linkify_ranges, parse_inline_path_token,
+};
+use super::directives::{self, Boundary, Directive};
 use super::html::normalize_markdown_html;
 use super::parser::{Markdown, StyleDepth};
 use pulldown_cmark::{
@@ -56,6 +59,37 @@ pub enum AlertKind {
     Important,
     Warning,
     Caution,
+    Insight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Tabs,
+    Columns,
+    Cards,
+    Stats,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Panel {
+    pub title: Vec<Inline>,
+    pub blocks: Vec<Block>,
+    pub delta: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Done,
+    Failed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Alert(AlertKind),
+    Details,
+    Step { number: usize, status: Step },
+    Branch { directory: bool, last: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,13 +104,19 @@ pub enum Block {
         items: Vec<ListItem>,
     },
     Quote(Vec<Block>),
-    Alert {
-        kind: AlertKind,
+    Section {
+        kind: Section,
+        title: Vec<Inline>,
         blocks: Vec<Block>,
+    },
+    Panels {
+        kind: Group,
+        panels: Vec<Panel>,
     },
     Code {
         lang: String,
         text: String,
+        diff: Option<Box<directives::Diff>>,
     },
     Table {
         aligns: Vec<Alignment>,
@@ -95,6 +135,7 @@ struct Builder {
     links: Vec<(String, FileLinkSourceType, Vec<Inline>)>,
     image: Option<(String, String)>,
     workspace_root: Option<String>,
+    linkify_files: bool,
 }
 
 enum Frame {
@@ -102,6 +143,7 @@ enum Frame {
     Paragraph(Vec<Inline>),
     Heading(u8, Vec<Inline>),
     Quote(Option<AlertKind>, Vec<Block>),
+    Directive(Directive, Vec<Block>),
     List(Option<u64>, Vec<ListItem>),
     Item(Option<bool>, Vec<Block>, Vec<Inline>),
     Code(String, String),
@@ -120,14 +162,20 @@ impl Builder {
         // A list item's loose text becomes its own paragraph first.
         if let Some(Frame::Item(_, blocks, inlines)) = self.stack.last_mut() {
             if !inlines.is_empty() {
-                blocks.push(Block::Paragraph(std::mem::take(inlines)));
+                let label = std::mem::take(inlines);
+                blocks.push(Block::Paragraph(if self.linkify_files {
+                    linkify(label, self.workspace_root.as_deref())
+                } else {
+                    label
+                }));
             }
             blocks.push(block);
             return;
         }
-        match self.stack.last_mut() {
-            Some(Frame::Root(blocks)) | Some(Frame::Quote(_, blocks)) => blocks.push(block),
-            _ => {}
+        if let Some(Frame::Root(blocks) | Frame::Quote(_, blocks) | Frame::Directive(_, blocks)) =
+            self.stack.last_mut()
+        {
+            blocks.push(block);
         }
     }
 
@@ -207,7 +255,8 @@ fn code_block(lang: String, mut text: String) -> Block {
             text.pop();
         }
     }
-    Block::Code { lang, text }
+    let diff = directives::diff(&lang, &text);
+    Block::Code { lang, text, diff }
 }
 
 fn alert_kind(kind: BlockQuoteKind) -> AlertKind {
@@ -240,11 +289,36 @@ fn linkify(inlines: Vec<Inline>, _workspace_root: Option<&str>) -> Vec<Inline> {
                             style,
                         });
                     }
-                    let token = text[start..end].to_owned();
+                    let token = &text[start..end];
+                    let location = !token.contains("://")
+                        && token
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .is_some_and(|name| name.contains(':'));
+                    if location && parse_inline_path_token(token).is_none() {
+                        out.push(Inline::Text {
+                            text: token.to_owned(),
+                            style,
+                        });
+                        cursor = end;
+                        continue;
+                    }
+                    let href = token.to_owned();
+                    let child = if location {
+                        Inline::Code {
+                            text: token.to_owned(),
+                            style,
+                        }
+                    } else {
+                        Inline::Text {
+                            text: token.to_owned(),
+                            style,
+                        }
+                    };
                     out.push(Inline::Link {
-                        href: token.clone(),
+                        href,
                         kind: FileLinkSourceType::Linkify,
-                        children: vec![Inline::Text { text: token, style }],
+                        children: vec![child],
                     });
                     cursor = end;
                 }
@@ -265,7 +339,23 @@ fn linkify(inlines: Vec<Inline>, _workspace_root: Option<&str>) -> Vec<Inline> {
 /// file links (PsessMarkdown with onTapFileLink); other surfaces only follow
 /// authored links.
 pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) -> Vec<Block> {
-    let normalized = normalize_markdown_html(source);
+    if let Some((prepared, boundaries)) = directives::prepare(source)
+        && let Some(blocks) = parse_markdown(&prepared, boundaries, workspace_root, linkify_files)
+    {
+        return blocks;
+    }
+    let plain = normalize_markdown_html(source);
+    parse_markdown(&plain, Vec::new(), workspace_root, linkify_files)
+        .expect("ordinary Markdown has no directive boundaries")
+}
+
+fn parse_markdown(
+    normalized: &str,
+    boundaries: Vec<(usize, Boundary)>,
+    workspace_root: Option<&str>,
+    linkify_files: bool,
+) -> Option<Vec<Block>> {
+    let mut boundaries = boundaries.into_iter().peekable();
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -274,11 +364,32 @@ pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) ->
     let mut b = Builder {
         stack: vec![Frame::Root(Vec::new())],
         workspace_root: workspace_root.map(str::to_owned),
+        linkify_files,
         ..Default::default()
     };
-    let markdown = Markdown::new(&normalized, options);
+    let markdown = Markdown::new(normalized, options);
     let mut depth = StyleDepth::default();
-    for event in markdown.events() {
+    for (offset, event) in markdown.offset_events() {
+        if matches!(event, Event::Rule)
+            && let Some((_, boundary)) = boundaries.next_if(|(at, _)| *at == offset)
+        {
+            match boundary {
+                Boundary::Open(directive) => {
+                    b.stack.push(Frame::Directive(directive, Vec::new()));
+                }
+                Boundary::Close => {
+                    let Frame::Directive(directive, blocks) = b.stack.pop()? else {
+                        return None;
+                    };
+                    let (Frame::Root(parent) | Frame::Directive(_, parent)) = b.stack.last_mut()?
+                    else {
+                        return None;
+                    };
+                    directive.finish(blocks, parent);
+                }
+            }
+            continue;
+        }
         match &event {
             Event::Start(tag) => depth.start(tag),
             Event::End(tag) => depth.end(*tag),
@@ -305,7 +416,12 @@ pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) ->
                 Tag::CodeBlock(kind) => {
                     let lang = match kind {
                         CodeBlockKind::Fenced(info) => {
-                            info.split_whitespace().next().unwrap_or("").to_owned()
+                            let language = info.split_whitespace().next().unwrap_or("");
+                            if matches!(language, "diff" | "patch") {
+                                info.to_string()
+                            } else {
+                                language.to_owned()
+                            }
                         }
                         CodeBlockKind::Indented => String::new(),
                     };
@@ -356,10 +472,7 @@ pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) ->
                 }
                 TagEnd::BlockQuote(_) => {
                     if let Some(Frame::Quote(kind, blocks)) = b.stack.pop() {
-                        b.push_block(match kind {
-                            Some(kind) => Block::Alert { kind, blocks },
-                            None => Block::Quote(blocks),
-                        });
+                        b.push_block(directives::quote(kind, blocks));
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -482,13 +595,24 @@ pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) ->
             }
             Event::Rule => b.push_block(Block::Rule),
             Event::TaskListMarker(checked) => {
-                if let Some(Frame::Item(task, _, _)) = b.stack.last_mut() {
+                // Loose task lists have a paragraph frame above their item.
+                if let Some(Frame::Item(task, _, _)) = b
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|f| matches!(f, Frame::Item(..)))
+                {
                     *task = Some(checked);
                 }
             }
             Event::InlineMath(math) => b.text(&format!("${math}$")),
             Event::DisplayMath(math) => b.text(&format!("$${math}$$")),
         }
+    }
+    if boundaries.next().is_some() {
+        // A Markdown construct swallowed a delimiter: don't substitute the
+        // synthetic rules for authored text.
+        return None;
     }
     while b.stack.len() > 1 {
         // Unterminated containers (streaming text) close in order.
@@ -499,8 +623,8 @@ pub fn parse(source: &str, workspace_root: Option<&str>, linkify_files: bool) ->
         }
     }
     match b.stack.pop() {
-        Some(Frame::Root(blocks)) => blocks,
-        _ => Vec::new(),
+        Some(Frame::Root(blocks)) => Some(blocks),
+        _ => Some(Vec::new()),
     }
 }
 
@@ -517,7 +641,12 @@ static LIST_MARKER_LINE: LazyLock<Regex> =
 /// Where the last top-level block of `source` starts, when the text before it
 /// parses into exactly the blocks it forms in the whole text.
 pub fn markdown_stable_split(source: &str) -> Option<usize> {
-    if HTML_BLOCK_LINE.is_match(source) || REFERENCE_DEFINITION.is_match(source) {
+    // A later closer can reparent paragraphs; adjacent members can still
+    // coalesce into a single tab set or grid across a blank line.
+    if source.contains(":::")
+        || HTML_BLOCK_LINE.is_match(source)
+        || REFERENCE_DEFINITION.is_match(source)
+    {
         return None;
     }
     let mut split = None;
@@ -587,7 +716,21 @@ pub fn text_blocks(blocks: &[Block], out: &mut Vec<String>) {
                     text_blocks(&item.blocks, out);
                 }
             }
-            Block::Quote(blocks) | Block::Alert { blocks, .. } => text_blocks(blocks, out),
+            Block::Quote(blocks) => text_blocks(blocks, out),
+            Block::Section { title, blocks, .. } => {
+                if !title.is_empty() {
+                    out.push(inline_text(title));
+                }
+                text_blocks(blocks, out);
+            }
+            Block::Panels { panels, .. } => {
+                for panel in panels {
+                    if !panel.title.is_empty() {
+                        out.push(inline_text(&panel.title));
+                    }
+                    text_blocks(&panel.blocks, out);
+                }
+            }
             Block::Code { text, .. } => out.push(text.clone()),
             Block::Table { head, rows, .. } => {
                 for cell in head.iter().chain(rows.iter().flatten()) {
@@ -769,6 +912,197 @@ mod tests {
         );
         assert!(matches!(&inlines[2], Inline::Link { href, children, .. }
             if href == "guide.md" && inline_text(children) == " after"));
+    }
+
+    #[test]
+    fn rich_reply_nested_panels_keep_references_titles_and_find_order() {
+        let source = "Intro\n:::::tabs\n::::tab [First]\n:::hint **Read** this\n[open][ref]\n:::\n::::\n::::tab Other\n<details>\n<summary>Evidence</summary>\n\nMore evidence\n</details>\n::::\n:::::\n\n[ref]: src/main.rs#L5";
+        let blocks = parse(source, Some("/repo"), true);
+        let [
+            Block::Paragraph(_),
+            Block::Panels {
+                kind: Group::Tabs,
+                panels,
+            },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected reply {blocks:?}");
+        };
+        assert_eq!(panels.len(), 2);
+        let [
+            Block::Section {
+                kind: Section::Alert(AlertKind::Tip),
+                title,
+                blocks: body,
+            },
+        ] = panels[0].blocks.as_slice()
+        else {
+            panic!("expected a callout");
+        };
+        assert_eq!(styled_text(title, true, false), "Read");
+        assert!(
+            matches!(body.as_slice(), [Block::Paragraph(p)] if matches!(p.as_slice(),
+            [Inline::Link { href, .. }] if href == "src/main.rs#L5"))
+        );
+        assert!(matches!(
+            panels[1].blocks.as_slice(),
+            [Block::Section {
+                kind: Section::Details,
+                ..
+            }]
+        ));
+        let mut text = Vec::new();
+        text_blocks(&blocks, &mut text);
+        assert_eq!(
+            text,
+            [
+                "Intro",
+                "First",
+                "Read this",
+                "open",
+                "Other",
+                "Evidence",
+                "More evidence"
+            ]
+        );
+        assert_eq!(find_match_count(source, "evidence"), 2);
+    }
+
+    #[test]
+    fn rich_reply_streaming_and_literal_delimiters_do_not_hide_source() {
+        let open = ":::details Pending\n\nStill writing\n\n```text\n:::\n:::tip\n```";
+        assert_eq!(markdown_stable_split(open), None);
+        let partial = parse(open, None, false);
+        assert!(
+            matches!(partial.first(), Some(Block::Paragraph(p)) if inline_text(p).contains(":::details"))
+        );
+        let closed = parse(&format!("{open}\n:::"), None, false);
+        let [
+            Block::Section {
+                kind: Section::Details,
+                blocks,
+                ..
+            },
+        ] = closed.as_slice()
+        else {
+            panic!("expected a complete fold");
+        };
+        assert!(matches!(blocks.last(), Some(Block::Code { text, .. }) if text == ":::\n:::tip"));
+        let source = "~~~md\n:::card Example\nchild\n:::\n~~~\n\n:::mystery\nplain\n:::";
+        let plain = parse(source, None, false);
+        assert!(
+            matches!(plain.as_slice(), [Block::Code { text, .. }, Block::Paragraph(p)]
+            if text == ":::card Example\nchild\n:::" && inline_text(p).contains(":::mystery"))
+        );
+        let deep = ":::details\n".repeat(100) + "visible\n" + &":::\n".repeat(100);
+        assert_eq!(find_match_count(&deep, "visible"), 1);
+    }
+
+    #[test]
+    fn rich_reply_lists_preserve_nested_markdown_and_meaningful_deltas() {
+        let source = ":::timeline\n- ✓ **built**\n- [!] failed\n- [ ] waiting\n:::\n:::tree\n- src/\n  - app.rs:7\n:::\n:::metrics\n- 8 ms → **4 ms** · latency\n- 0 -> 4 · count\n- 8 MB → 2 GB · storage\n:::";
+        let blocks = parse(source, Some("/repo"), true);
+        for (i, expected) in [Step::Done, Step::Failed, Step::Pending].iter().enumerate() {
+            assert!(
+                matches!(&blocks[i], Block::Section { kind: Section::Step { number, status }, .. }
+                if *number == i + 1 && status == expected)
+            );
+        }
+        let Block::Section {
+            kind: Section::Branch {
+                directory: true, ..
+            },
+            blocks: children,
+            ..
+        } = &blocks[3]
+        else {
+            panic!("expected a directory");
+        };
+        assert!(
+            matches!(children.as_slice(), [Block::Section { kind: Section::Branch { last: true, .. }, title, .. }]
+            if matches!(title.as_slice(), [Inline::Link { href, .. }] if href == "app.rs:7"))
+        );
+        let Block::Panels {
+            kind: Group::Stats,
+            panels,
+        } = &blocks[4]
+        else {
+            panic!("expected tiles")
+        };
+        assert_eq!(panels[0].delta.as_deref(), Some("-50%"));
+        assert_eq!(inline_text(&panels[0].title), "8 ms → 4 ms");
+        assert!(panels[1].delta.is_none() && panels[2].delta.is_none());
+        assert_eq!(find_match_count(source, "latency"), 1);
+    }
+
+    #[test]
+    fn rich_reply_implicit_groups_and_quote_aliases() {
+        let source = ":::column A\nOne\n:::\n\n:::column B\nTwo\n:::\n\n> [!insight] Why\n> Because\n\n:::grid\n:::card First\nA\n:::\n:::card Second\nB\n:::\n:::";
+        let blocks = parse(source, None, false);
+        assert!(
+            matches!(&blocks[0], Block::Panels { kind: Group::Columns, panels } if panels.len() == 2)
+        );
+        assert!(
+            matches!(&blocks[1], Block::Section { kind: Section::Alert(AlertKind::Insight), title, .. }
+            if inline_text(title) == "Why")
+        );
+        assert!(
+            matches!(&blocks[2], Block::Panels { kind: Group::Cards, panels } if panels.len() == 2)
+        );
+    }
+
+    #[test]
+    fn rich_reply_locations_route_first_range_without_absorbing_links_or_urls() {
+        use crate::features::timeline::links::{
+            AssistantFileLinkSource, Resolution, classify_for_resolution,
+        };
+
+        let inlines = parse(
+            "See src/BUILD:3–7,11 or `src/example.xyz:12:4` and [app.rs:1](guide.md), https://example.org:443",
+            Some("/repo"),
+            true,
+        );
+        let [Block::Paragraph(p)] = inlines.as_slice() else {
+            panic!("expected prose")
+        };
+        let links = p
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Link {
+                    href,
+                    kind,
+                    children,
+                } => Some((href, kind, children)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(links.len(), 4);
+        for (index, (path, first, end)) in [
+            ("/repo/src/BUILD", 3, Some(7)),
+            ("/repo/src/example.xyz", 12, None),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (href, kind, children) = links[index];
+            assert!(matches!(children.as_slice(), [Inline::Code { .. }]));
+            let source = AssistantFileLinkSource {
+                href: href.clone(),
+                text: Some(inline_text(children)),
+                kind: *kind,
+            };
+            let target = match classify_for_resolution(&source, Some("/repo")) {
+                Resolution::File(target) | Resolution::NeedsLookup { target, .. } => target,
+                other => panic!("location lost its workspace target: {other:?}"),
+            };
+            assert_eq!(target.path, *path);
+            assert_eq!((target.line_start, target.line_end), (Some(*first), *end));
+        }
+        assert_eq!(links[2].0, "guide.md");
+        assert_eq!(links[3].0, "https://example.org:443");
+        let invalid = parse("src/foo.rs:0", Some("/repo"), true);
+        assert!(matches!(invalid.as_slice(), [Block::Paragraph(p)]
+            if matches!(p.as_slice(), [Inline::Text { text, .. }] if text == "src/foo.rs:0")));
     }
 
     #[test]

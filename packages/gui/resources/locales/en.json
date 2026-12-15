@@ -698,6 +698,15 @@
     "previewHint": "Unsaved import · choose a unique name and review settings."
   },
   "agentControls": {
+    "omp": {
+      "precise": "Precise",
+      "preciseHint": "Retry incomplete work. This may use more tokens.",
+      "watchdog": "Quiet job alerts",
+      "watchdogHint": "Alert after 5 quiet minutes. Jobs keep running.",
+      "quiet": "No progress for 5+ min: {{jobs}}",
+      "compaction": "Model switched · compaction on next prompt: {{details}}",
+      "preset": "Model preset: {{name}}"
+    },
     "provider": { "fallback": "Provider", "select": "Select agent provider" },
     "thinking": {
       "title": "Thinking",
@@ -723,6 +732,15 @@
     "withdrawnTruncated": "OMP could not return all of the withdrawn messages.",
     "thought": "Thought",
     "turnSummary": { "details": "Details" },
+    "markdown": {
+      "note": "Note",
+      "tip": "Tip",
+      "important": "Important",
+      "warning": "Warning",
+      "caution": "Caution",
+      "insight": "Insight",
+      "tab": "Tab {{number}}"
+    },
     "empty": "Start chatting with this agent...",
     "scrollToBottom": "Scroll to bottom",
     "historyLoadFailed": "Couldn't load agent history",
@@ -1070,6 +1088,7 @@
       "responseFailed": "Could not send your response. Try again.",
       "submit": "Submit",
       "next": "Next",
+      "filterOptions": "Filter loaded options...",
       "answerPlaceholder": "Type your answer...",
       "otherPlaceholder": "Other..."
     },
@@ -1087,6 +1106,18 @@
     "turnFooter": {
       "workedFor": "Worked for {{duration}}",
       "awaitingBackgroundWork": "Reply finished · waiting on background work"
+    },
+    "requestUsage": {
+      "title": "Request usage",
+      "tokens_one": "{{count}} token",
+      "tokens_other": "{{count}} tokens",
+      "total": "Total tokens",
+      "cacheWrite": "Cache writes",
+      "cacheHit": "Cache hit rate",
+      "rate": "Generation speed",
+      "rateUnit": "tokens/s",
+      "duration": "Request duration",
+      "ttft": "Time to first token (TTFT)"
     },
     "compaction": {
       "loading": "Compacting...",
@@ -4550,6 +4581,7 @@
       "verify": "Run focused verification and report what passed, failed, or was not checked."
     },
     "effortTitle": "Effort",
+    "effortError": "{{role}}: Enter a valid effort ID or select provider default.",
     "effort": {
       "default": "Provider default",
       "low": "Low",
@@ -4874,6 +4906,12 @@
     }
   },
   "toolCallDetails": {
+    "moveFile": "Move",
+    "deleteFile": "Delete",
+    "createFile": "Create",
+    "diffOmitted": "Change exceeds the diff preview limit.",
+    "canceled": "Canceled",
+    "changesOmitted": "Additional files without previews: {{count}}",
     "error": "Error",
     "empty": "No additional details available",
     "subAgentActivity": "Sub-agent activity",
@@ -4882,6 +4920,7 @@
     "exitCode": "exit {{code}}"
   },
   "toolCallGroup": {
+    "waits": { "one": "{{count}} wait", "other": "{{count}} waits" },
     "editedFiles": { "one": "edited {{count}} file", "other": "edited {{count}} files" },
     "commands": { "one": "ran {{count}} command", "other": "ran {{count}} commands" },
     "readFiles": { "one": "read {{count}} file", "other": "read {{count}} files" },

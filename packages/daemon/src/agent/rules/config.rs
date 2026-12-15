@@ -1,12 +1,16 @@
-//! Read the host's configured OMP profile, never session/workspace variables.
-//! Only validated projections cross the wire. Backup contents remain local.
+//! The editor targets only the host's configured OMP profile. Recovery reads
+//! session-specific layers separately; neither raw settings nor backups leave the host.
 mod yaml;
 
 use super::{
     AgentManager, BTreeMap, Context, Digest, Path, PathBuf, Result, Sha256, Value, bail, ensure,
     json, required, token,
 };
-use crate::agent::library;
+use crate::{
+    agent::{desk, library, memory},
+    providers::pi_omp,
+};
+use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
@@ -53,6 +57,104 @@ pub(super) fn files(manager: &AgentManager, agent: &Value) -> Result<Option<File
         dir,
         backups: app.home.join("agent-rules"),
     }))
+}
+
+pub(super) fn reviewed(roles: &Value) -> Option<impl Iterator<Item = (&'static str, &str)>> {
+    let roles = roles.as_object()?;
+    Some(CHAT_ROLES.iter().chain(KIND_ROLES).filter_map(move |&key| {
+        let selector = roles.get(key)?.as_str()?;
+        yaml::role(selector).then_some((key, selector))
+    }))
+}
+
+/// For sessions without the OMP settings extension, use the same profile,
+/// journal and launch inputs as the native command. Never use these paths for edits.
+pub(super) async fn session_roles(
+    manager: &AgentManager,
+    agent: &Value,
+    workspace: &Value,
+) -> Result<BTreeMap<String, String>> {
+    let app = manager.app()?;
+    let entry = app.providers.entry(required(agent, "provider")?)?;
+    if entry.spec.family != "omp" {
+        return Ok(BTreeMap::new());
+    }
+    let cwd = required(agent, "cwd")?;
+    ensure!(
+        desk::in_directory(workspace, cwd).await,
+        "Session directory changed"
+    );
+    let cwd = PathBuf::from(cwd);
+    let live = manager
+        .session(required(agent, "id")?)
+        .await?
+        .and_then(|s| s.usage_session());
+    let (env, command) = if let Some(live) = &live {
+        (
+            BTreeMap::deserialize(&live["env"])?,
+            Vec::deserialize(&live["command"])?,
+        )
+    } else {
+        let mut env = app.config.environment();
+        env.extend(entry.spec.env.clone());
+        let overrides = &agent["config"]["env"];
+        env.extend(memory::prompt::instruction_env(overrides));
+        for key in [
+            "PI_CONFIG_FILES",
+            "PI_SMOL_MODEL",
+            "PI_SLOW_MODEL",
+            "PI_PLAN_MODEL",
+        ] {
+            if let Some(value) = overrides[key].as_str() {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        (env, entry.spec.command.clone())
+    };
+    let journal = agent["persistence"]["nativeHandle"]
+        .as_str()
+        .or_else(|| live.as_ref()?["sessionFile"].as_str());
+    let home = env
+        .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app.user_home.clone());
+    ensure!(
+        home.is_absolute() && cwd.is_absolute(),
+        "Invalid OMP directory"
+    );
+    let files = Files {
+        dir: library::agent_dir(&cwd, &home, &env, &command, journal)?,
+        backups: app.home.join("agent-rules"),
+    };
+    let journal = journal.map(PathBuf::from);
+    let draft = agent["persistence"]["metadata"]["ompDraft"] == true;
+    let (layers, file) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let layers = files.role_layers(&cwd, &home, &env, &command)?;
+        let file = if layers.requested.is_none()
+            && let Some(path) = journal
+        {
+            ensure!(
+                path.extension().is_some_and(|s| s == "jsonl"),
+                "Invalid OMP journal"
+            );
+            directory(path.parent().context("Invalid OMP journal")?, false)?;
+            let file = open(&path, false)?.map(|(file, _)| file);
+            ensure!(file.is_some() || draft, "OMP journal unavailable");
+            file
+        } else {
+            None
+        };
+        Ok((layers, file))
+    })
+    .await??;
+    let recorded = if let Some(file) = file {
+        let id = required(&agent["persistence"], "sessionId")?;
+        pi_omp::recorded_model_preset(tokio::fs::File::from_std(file), id).await?
+    } else {
+        None
+    };
+    Ok(layers.resolve(recorded.as_ref()))
 }
 
 pub(super) struct Request {
@@ -146,7 +248,7 @@ fn directory(dir: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, backup: bool) -> Result<Option<String>> {
+fn open(path: &Path, backup: bool) -> Result<Option<(fs::File, u64)>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -184,9 +286,16 @@ fn read(path: &Path, backup: bool) -> Result<Option<String>> {
             "Expected a regular OMP configuration file"
         );
     }
+    Ok(Some((file, meta.len())))
+}
+
+fn read(path: &Path, backup: bool) -> Result<Option<String>> {
+    let Some((file, len)) = open(path, backup)? else {
+        return Ok(None);
+    };
     let limit = LIMIT + if backup { 128 } else { 0 };
-    ensure!(meta.len() <= limit as u64, "OMP settings exceed 256 KiB");
-    let mut raw = String::with_capacity(meta.len() as usize);
+    ensure!(len <= limit as u64, "OMP settings exceed 256 KiB");
+    let mut raw = String::with_capacity(len as usize);
     file.take(limit as u64 + 1).read_to_string(&mut raw)?;
     ensure!(raw.len() <= limit, "OMP settings exceed 256 KiB");
     Ok(Some(raw))
@@ -250,9 +359,85 @@ impl Files {
         })
     }
 
-    pub(super) fn roles(&self) -> Result<BTreeMap<String, String>> {
-        let current = self.snapshot()?;
-        yaml::roles(current.raw.as_deref().unwrap_or_default())
+    fn role_layers(
+        &self,
+        cwd: &Path,
+        home: &Path,
+        env: &BTreeMap<String, String>,
+        command: &[String],
+    ) -> Result<yaml::RoleLayers> {
+        let mut layers = yaml::RoleLayers::default();
+        if let Some(raw) = self.snapshot()?.raw {
+            layers.global.add(&raw)?;
+        }
+        let project = cwd.join(".omp");
+        directory(&project, false)?;
+        for name in ["settings.json", "config.yml"] {
+            if let Some(raw) = read(&project.join(name), false)? {
+                layers.project.add(&raw)?;
+            }
+        }
+        let mut overlays = env
+            .get("PI_CONFIG_FILES")
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect::<Vec<_>>();
+        for (role, key) in [
+            ("smol", "PI_SMOL_MODEL"),
+            ("slow", "PI_SLOW_MODEL"),
+            ("plan", "PI_PLAN_MODEL"),
+        ] {
+            if let Some(value) = env.get(key).filter(|s| !s.is_empty()) {
+                layers.overrides.insert(role, value.clone());
+            }
+        }
+        let mut args = command.iter().skip(1).map(String::as_str);
+        while let Some(arg) = args.next() {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let mut next = || {
+                inline
+                    .or_else(|| args.next())
+                    .context("Missing OMP option value")
+            };
+            match flag {
+                "--" => break,
+                "--preset" => layers.requested = Some(next()?.to_owned()),
+                "--config" => overlays.push(PathBuf::from(next()?)),
+                "--smol" => {
+                    layers.overrides.insert("smol", next()?.to_owned());
+                }
+                "--slow" => {
+                    layers.overrides.insert("slow", next()?.to_owned());
+                }
+                "--plan" => {
+                    layers.overrides.insert("plan", next()?.to_owned());
+                }
+                "--system-prompt"
+                | "--append-system-prompt"
+                | "--system-prompt-template"
+                | "--session-dir"
+                | "--profile"
+                | "--api-key" => {
+                    next()?;
+                }
+                _ => {}
+            }
+        }
+        ensure!(overlays.len() <= 32, "Too many OMP config overlays");
+        for overlay in overlays {
+            let path = match overlay.strip_prefix("~") {
+                Ok(relative) => home.join(relative),
+                Err(_) => cwd.join(overlay),
+            };
+            let path = pi_omp::lexical_path(&path);
+            directory(path.parent().context("Invalid OMP config overlay")?, false)?;
+            let raw = read(&path, false)?.context("OMP config overlay unavailable")?;
+            layers.overlay.add(&raw)?;
+        }
+        Ok(layers)
     }
 
     pub(super) fn operate(
@@ -350,6 +535,54 @@ mod tests {
     fn run(files: &Files, input: Value) -> Result<Value> {
         files.operate(Request::parse(&input)?, "owner", || true)
     }
+    #[test]
+    fn launch_overlays_override_session_edits_without_changing_host_settings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let cwd = home.join("workspace");
+        let files = Files {
+            dir: home.join("agent"),
+            backups: home.join("backups"),
+        };
+        fs::create_dir(&files.dir)?;
+        fs::create_dir_all(cwd.join(".omp"))?;
+        let raw = "modelRoles: {default: p/global, task: p/worker}\n";
+        fs::write(files.dir.join("config.yml"), raw)?;
+        fs::write(cwd.join(".omp/config.yml"), "modelRoles: {task: p/project}")?;
+        fs::write(
+            home.join("user.yml"),
+            "modelRoles: {plan: p/env, smol: p/small}",
+        )?;
+        fs::write(
+            cwd.join("override.yml"),
+            "modelRoles: {plan: p/overlay, default: null}",
+        )?;
+        let env = BTreeMap::from([("PI_CONFIG_FILES".into(), "~/user.yml".into())]);
+        let command = [
+            "omp",
+            "--config=override.yml",
+            "--slow",
+            "p/large",
+            "--",
+            "--config",
+            "missing",
+        ]
+        .map(str::to_owned);
+        let layers = files.role_layers(&cwd, &home, &env, &command)?;
+        let recorded =
+            json!({"preset":"removed","roles":{"default":"p/main","plan":"p/session","smol":null}});
+        let roles = layers.resolve(Some(&recorded));
+        assert_eq!(roles["task"], "p/project");
+        assert_eq!(roles["plan"], "p/overlay");
+        assert_eq!(roles["smol"], "p/small");
+        assert_eq!(roles["slow"], "p/large");
+        assert!(!roles.contains_key("default"));
+        assert_eq!(files.snapshot()?.raw.as_deref(), Some(raw));
+        let missing = ["omp", "--config", "missing"].map(str::to_owned);
+        assert!(files.role_layers(&cwd, &home, &env, &missing).is_err());
+        Ok(())
+    }
+
     #[test]
     fn backup_restores_exact_bytes_only_at_reviewed_revision() -> Result<()> {
         let root = tempfile::tempdir()?;

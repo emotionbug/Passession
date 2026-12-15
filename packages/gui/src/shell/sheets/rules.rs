@@ -1,5 +1,8 @@
 //! Session-bound project defaults and the separate, host-wide native OMP editor.
-use super::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, workflows::Body};
+use super::{
+    ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, apply_ops, desk, profiles::EffortPicker,
+    workflows::Body,
+};
 use crate::common::{PanelTarget, UiContext, json as j, tr};
 use crate::shell::{PsessShell, ui::Ui};
 use makepad_widgets::*;
@@ -7,20 +10,23 @@ use psess_gui_core::CoreError;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const EFFORTS: &[&str] = &[
-    "", "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
 const TOGGLES: &[&str] = &["", "true", "false"];
 
 fn label(key: &str) -> String {
     tr(&format!("rules.{key}"))
 }
 fn display(value: &str) -> String {
-    match value {
-        "" => label("inherit"),
-        "true" => label("on"),
-        "false" => label("off"),
-        other => other.to_owned(),
+    if value.is_empty() {
+        label("inherit")
+    } else {
+        value.to_owned()
+    }
+}
+fn field_display(field: &Value, value: &str) -> String {
+    match (j::text(field, "kind"), value) {
+        ("toggle", "true") => label("on"),
+        ("toggle", "false") => label("off"),
+        _ => display(value),
     }
 }
 fn field_name(field: &Value) -> String {
@@ -49,6 +55,7 @@ pub(super) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, targ
         preview: Value::Null,
         suggestions: Value::Null,
         draft: None,
+        efforts: EffortPicker::default(),
         editor: Field::new("", ""),
         changes: BTreeMap::new(),
     };
@@ -165,22 +172,9 @@ struct Rules {
     preview: Value,
     suggestions: Value,
     draft: Option<Draft>,
+    efforts: EffortPicker,
     editor: Field,
     changes: BTreeMap<String, String>,
-}
-
-fn choices(body: &mut Body, values: &[&str], selected: &str) {
-    for (i, value) in values.iter().enumerate() {
-        body.action(
-            &format!("choose:{i}"),
-            if selected == *value {
-                "check"
-            } else {
-                "chevron-right"
-            },
-            &display(value),
-        );
-    }
 }
 
 fn summary(rules: &Value) -> String {
@@ -242,7 +236,7 @@ impl Rules {
             .map(String::as_str)
             .unwrap_or_else(|| j::text(field, "value"))
     }
-    fn stage(&mut self, i: usize, value: &str) {
+    fn stage(&mut self, i: usize, value: String) {
         let field = &self.config["fields"][i];
         if field["locked"] == true {
             return;
@@ -251,7 +245,7 @@ impl Rules {
         if field["value"] == value {
             self.changes.remove(key);
         } else {
-            self.changes.insert(key.into(), value.into());
+            self.changes.insert(key.into(), value);
         }
         self.page = Page::Group(field["kind"] == "role");
     }
@@ -259,8 +253,22 @@ impl Rules {
         let field = &self.config["fields"][i];
         body.note(j::text(field, "id"), false);
         match j::text(field, "kind") {
-            "effort" => choices(body, EFFORTS, self.selected(field)),
-            "toggle" => choices(body, TOGGLES, self.selected(field)),
+            "effort" => self
+                .efforts
+                .draw(body, self.selected(field), &label("inherit")),
+            "toggle" => {
+                for (i, value) in TOGGLES.iter().enumerate() {
+                    body.action(
+                        &format!("choose:{i}"),
+                        if self.selected(field) == *value {
+                            "check"
+                        } else {
+                            "chevron-right"
+                        },
+                        &field_display(field, value),
+                    );
+                }
+            }
             kind => {
                 let hint = if kind == "role" {
                     label("roleHint")
@@ -298,12 +306,21 @@ impl Rules {
                 if before["value"] == after["value"] {
                     continue;
                 }
-                let old = display(j::text(before, "value"));
-                let new = display(j::text(after, "value"));
+                let old = field_display(before, j::text(before, "value"));
+                let new = field_display(after, j::text(after, "value"));
                 body.note(&format!("{}\n{old} → {new}", field_name(before)), false);
             }
         }
         body.action("confirm", "check", &label(change.action()));
+    }
+    fn load_efforts(&mut self, ops: &mut SheetOps) {
+        if self.owns(ops, &self.project) {
+            self.pending = true;
+            EffortPicker::request(ops, &self.target);
+        } else {
+            self.back();
+            self.error = Some(tr("work.unavailable"));
+        }
     }
     fn back(&mut self) {
         self.page = match self.page {
@@ -402,7 +419,8 @@ impl Sheet for Rules {
                 }
                 Page::Effort => {
                     if let Some(draft) = &self.draft {
-                        choices(&mut body, EFFORTS, &draft.effort);
+                        self.efforts
+                            .draw(&mut body, &draft.effort, &label("inherit"));
                     }
                 }
                 Page::Suggestions => {
@@ -460,7 +478,8 @@ impl Sheet for Rules {
                             continue;
                         }
                         let changed = self.changes.contains_key(j::text(field, "id"));
-                        let title = format!("{name} · {}", display(self.selected(field)));
+                        let title =
+                            format!("{name} · {}", field_display(field, self.selected(field)));
                         body.action(
                             &format!("edit:{i}"),
                             if changed { "check" } else { "chevron-right" },
@@ -493,7 +512,11 @@ impl Sheet for Rules {
                     .get_or_insert_with(|| Draft::new(&self.project["rules"]));
                 self.page = Page::Project;
             }
-            "effort" => self.page = Page::Effort,
+            "effort" => {
+                self.page = Page::Effort;
+                self.load_efforts(ops);
+            }
+            "efforts" => self.load_efforts(ops),
             "suggest" => self.send(ops, "suggest", json!({})),
             "config" if !self.config.is_null() => self.page = Page::Config,
             "config" | "reloadConfig" => self.send(ops, "config", json!({})),
@@ -560,10 +583,10 @@ impl Sheet for Rules {
             }
             _ => match self.page {
                 Page::Effort => {
-                    if let Some(choice) = index("choose:").and_then(|i| EFFORTS.get(i))
+                    if let Some(choice) = self.efforts.pick(id)
                         && let Some(draft) = &mut self.draft
                     {
-                        draft.effort = (*choice).to_owned();
+                        choice.clone_into(&mut draft.effort);
                         self.page = Page::Project;
                     }
                 }
@@ -589,23 +612,28 @@ impl Sheet for Rules {
                         && let Some(field) = j::array(&self.config, "fields").get(i)
                         && field["locked"] != true
                     {
-                        self.editor = Field::new(self.selected(field), &label("inherit"));
                         self.page = Page::Setting(i);
+                        if field["kind"] == "effort" {
+                            self.load_efforts(ops);
+                        } else {
+                            self.editor = Field::new(self.selected(field), &label("inherit"));
+                        }
                     }
                 }
                 Page::Setting(i) => match id {
-                    "stage" => self.stage(i, self.editor.text().trim()),
-                    "unset" => self.stage(i, ""),
-                    _ => {
-                        let values = if self.config["fields"][i]["kind"] == "toggle" {
-                            TOGGLES
-                        } else {
-                            EFFORTS
-                        };
-                        if let Some(value) = index("choose:").and_then(|n| values.get(n)) {
-                            self.stage(i, value);
+                    "stage" => self.stage(i, self.editor.text().trim().to_owned()),
+                    "unset" => self.stage(i, String::new()),
+                    _ if self.config["fields"][i]["kind"] == "toggle" => {
+                        if let Some(value) = index("choose:").and_then(|n| TOGGLES.get(n)) {
+                            self.stage(i, (*value).into());
                         }
                     }
+                    _ if self.config["fields"][i]["kind"] == "effort" => {
+                        if let Some(value) = self.efforts.pick(id) {
+                            self.stage(i, value.to_owned());
+                        }
+                    }
+                    _ => {}
                 },
                 _ => {}
             },
@@ -672,6 +700,23 @@ impl Sheet for Rules {
         ops: &mut SheetOps,
     ) -> SheetFlow {
         self.pending = false;
+        if tag == "efforts" {
+            if !self.owns(ops, &self.project) {
+                self.back();
+                self.error = Some(tr("work.unavailable"));
+            } else {
+                let payload = result.as_ref().ok();
+                let provider = j::text(&self.project, "provider");
+                if let Page::Setting(i) = self.page {
+                    let selected = self.selected(&self.config["fields"][i]);
+                    self.efforts = EffortPicker::new(payload, provider, "", selected);
+                } else if let Some(draft) = &self.draft {
+                    self.efforts =
+                        EffortPicker::new(payload, provider, &draft.model.text(), &draft.effort);
+                }
+            }
+            return SheetFlow::Stay;
+        }
         match desk::result(ops, &self.target, result) {
             Err(error) => self.error = Some(error),
             Ok(data)

@@ -977,6 +977,9 @@ impl AgentManager {
             .update_snapshot(cell, |snapshot| {
                 snapshot["currentModeId"] = json!(observed);
                 snapshot["config"]["modeId"] = json!(observed);
+                if let Some(features) = info.get("features").filter(|v| v.is_array()) {
+                    snapshot["features"] = features.clone();
+                }
                 snapshot["runtimeInfo"] = info;
                 if let Some(handle) = session.describe_persistence() {
                     snapshot["persistence"] = with_cwd(handle, &snapshot["cwd"]);

@@ -53,6 +53,7 @@ fn fake_native_omp() {
         })
         .filter(|_| std::env::var_os("PSESS_FAKE_OMP_NO_ACCOUNTS").is_none());
     let model_switch = args.lines().any(|arg| arg == MODEL_SWITCH_FIXTURE);
+    let session_controls = args.lines().any(|arg| arg == "--psess-session-controls");
     let catalog_bridge = model_switch.then(|| std::env::var(launch::CATALOG_COMMAND_ENV).unwrap());
     let mut cached_model_loaded = false;
     let mut absent_model_requests = 0;
@@ -82,7 +83,14 @@ fn fake_native_omp() {
         std::fs::write(file.with_extension("").join("1.log"), "whole spill").unwrap();
     }
     let mut provider = if model_switch { "kiro-http" } else { "kiro" };
-    let mut level = arg("--thinking").unwrap_or("low");
+    let mut level = arg("--thinking").unwrap_or_else(|| {
+        if secondary && root.join("selector-auto").exists() {
+            "auto"
+        } else {
+            "low"
+        }
+    });
+    let mut controls = json!({"precise_mode":false,"wait_watchdog":false,"preset":"Work"});
     let mut context_tokens = None::<u32>;
     let mut previous_prompt = Value::Null;
     let mut queue_prompt = false;
@@ -126,11 +134,11 @@ fn fake_native_omp() {
     }
     if let Some(path) = arg("--session").filter(|path| path.ends_with("imported-fork.jsonl")) {
         assert_eq!(arg("--approval-mode"), Some("always-ask"));
-        assert_eq!(arg("--thinking"), Some("low"));
+        assert_eq!(arg("--thinking"), None);
         native_id = "imported-fork";
         file = path.into();
         provider = "initial";
-        level = arg("--thinking").unwrap();
+        level = "high";
     }
     let mut account = Some(22);
     let mut signed_out = false;
@@ -227,7 +235,7 @@ fn fake_native_omp() {
                 };
                 let effective = if level == "auto" { "high" } else { level };
                 let mut state = json!({"sessionId":native_id,"sessionFile":file,"model":{"provider":provider,"id":"one","reasoning":true},"isStreaming":false,"isCompacting":false,"thinkingLevel":effective,
-                    "configuredThinkingLevel":level,"thinkingLevels":["off","auto","low","high"],
+                    "configuredThinkingLevel":level,"thinkingLevels":["off","auto","low","high","persistent","deep-next"],
                     "steeringMode":"all","followUpMode":"one-at-a-time","queuedMessages":{"steering":steering,"followUp":follow_up,"liveSteered":1},"todoPhases":todo_phases});
                 if let Some(settled) = is_settled {
                     state["isSettled"] = json!(settled);
@@ -858,8 +866,18 @@ fn fake_native_omp() {
                         );
                         continue;
                     }
-                    assert_eq!(payload["provider"], provider);
                     assert_eq!(payload["sessionId"], native_id);
+                    if let Some(name) = payload["control"].as_str() {
+                        assert!(controls[name].is_boolean());
+                        controls[name] = payload["enabled"].clone();
+                        let result = json!({"requestId":payload["requestId"],"controls":controls});
+                        println!(
+                            "{}",
+                            notice("session", format!("PSESS_COMMAND_RESULT {result}"))
+                        );
+                        continue;
+                    }
+                    assert_eq!(payload["provider"], provider);
                     if let Some(selected) = payload.get("credentialId") {
                         account = selected.as_u64();
                     }
@@ -870,7 +888,13 @@ fn fake_native_omp() {
                         "openai-codex" => json!([{"id":31,"label":"Codex account"}]),
                         _ => json!([]),
                     };
-                    let result = json!({"requestId":payload["requestId"],"result":{"explicit":account,"accounts":accounts}});
+                    let mut result = json!({"requestId":payload["requestId"],"result":{"explicit":account,"accounts":accounts}});
+                    if session_controls {
+                        if payload["initial"]["wait_watchdog"] == true {
+                            controls["wait_watchdog"] = json!(true);
+                        }
+                        result["controls"] = controls.clone();
+                    }
                     // A command's own output precedes the reply that ends it.
                     println!(
                         "{}",
@@ -1103,11 +1127,18 @@ fn fake_native_omp() {
                 level = match q["level"].as_str() {
                     Some("auto") => "auto",
                     Some("high") => "high",
+                    Some("low") => "low",
+                    Some("persistent") => "persistent",
+                    Some("deep-next") => "deep-next",
                     _ => panic!("unexpected thinking selector: {q}"),
                 };
-                let mut change = json!({"type":"thinking_level_changed","thinkingLevel":"high"});
+                let mut change = json!({"type":"thinking_level_changed","thinkingLevel":level});
                 if level == "auto" {
+                    std::fs::write(root.join("selector-auto"), "").unwrap();
+                    change["thinkingLevel"] = json!("high");
                     change["configured"] = json!("auto");
+                } else {
+                    let _ = std::fs::remove_file(root.join("selector-auto"));
                 }
                 println!("{change}");
                 respond(&q, Value::Null);
@@ -2664,6 +2695,62 @@ async fn omp_native_controls_cycle_updates_model_thinking_and_account_options() 
     })
     .await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_session_controls_and_efforts_follow_the_native_session() -> Result<()> {
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &["--psess-session-controls"]).await;
+    let info = session.runtime_info().await?;
+    assert_eq!(info["extra"]["ompModelPreset"], "Work");
+    let options = info["extra"]["ompThinkingOptions"].as_array().unwrap();
+    for level in ["persistent", "deep-next"] {
+        assert!(options.iter().any(|o| o["id"] == level));
+        session.set_thinking_option(Some(level)).await?;
+        let event = until(&mut events, |e| e["type"] == "thinking_option_changed").await;
+        assert_eq!(event["thinkingOptionId"], level);
+        assert_eq!(
+            session.describe_persistence().unwrap()["metadata"]["thinkingOptionId"],
+            level
+        );
+    }
+    assert!(
+        session
+            .set_thinking_option(Some("not-offered"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        session.runtime_info().await?["thinkingOptionId"],
+        "deep-next"
+    );
+    for id in ["precise_mode", "wait_watchdog"] {
+        assert!(session.set_feature(id, json!("true")).await.is_err());
+        session.set_feature(id, json!(true)).await?;
+        assert!(
+            session
+                .features()
+                .iter()
+                .any(|f| f["id"] == id && f["value"] == true)
+        );
+    }
+    session.set_feature("precise_mode", json!(false)).await?;
+    session.set_mode("ask").await?;
+    assert!(
+        session
+            .features()
+            .iter()
+            .any(|f| f["id"] == "wait_watchdog" && f["value"] == true)
+    );
+    session.close().await?;
+    let (_root, other, _events) = open_fixture(true).await;
+    assert!(
+        other
+            .set_feature("precise_mode", json!(true))
+            .await
+            .is_err()
+    );
+    other.close().await
 }
 
 #[tokio::test]

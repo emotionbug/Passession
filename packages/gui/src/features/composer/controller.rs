@@ -705,16 +705,31 @@ impl Controller {
         let mut out = serde_json::Map::new();
         out.insert("provider".into(), get(agent, "provider").clone());
         out.insert("cwd".into(), json!(self.target.cwd));
-        if !get(agent, "model").is_null() {
-            out.insert("model".into(), get(agent, "model").clone());
+        let runtime = &agent["runtimeInfo"];
+        let live = &runtime["extra"]["ompThinkingOptions"];
+        let known_session = live.is_array()
+            && !self.model_recovery()
+            && (agent["model"].is_null() || runtime["model"] == agent["model"]);
+        let source = if known_session { runtime } else { agent };
+        if source["model"].is_string() {
+            out.insert("model".into(), source["model"].clone());
+        }
+        if known_session {
+            out.insert("_ompThinkingOptions".into(), live.clone());
+        }
+        if runtime["extra"]["ompModelPreset"].is_string() {
+            out.insert(
+                "_ompModelPreset".into(),
+                runtime["extra"]["ompModelPreset"].clone(),
+            );
         }
         if !get(agent, "currentModeId").is_null() {
             out.insert("modeId".into(), get(agent, "currentModeId").clone());
         }
-        if !get(agent, "thinkingOptionId").is_null() {
+        if source["thinkingOptionId"].is_string() {
             out.insert(
                 "thinkingOptionId".into(),
-                get(agent, "thinkingOptionId").clone(),
+                source["thinkingOptionId"].clone(),
             );
         }
         let mut features = serde_json::Map::new();
@@ -739,7 +754,22 @@ impl Controller {
         if self.is_draft() {
             self.draft_features.clone()
         } else {
-            maps(get(&self.agent.agent, "features"))
+            let mut features = maps(get(&self.agent.agent, "features"));
+            for feature in &mut features {
+                let (label, tip) = match s(&feature["id"]) {
+                    "precise_mode" => {
+                        ("agentControls.omp.precise", "agentControls.omp.preciseHint")
+                    }
+                    "wait_watchdog" => (
+                        "agentControls.omp.watchdog",
+                        "agentControls.omp.watchdogHint",
+                    ),
+                    _ => continue,
+                };
+                feature["label"] = json!(t(label));
+                feature["tooltip"] = json!(t(tip));
+            }
+            features
         }
     }
 
@@ -873,7 +903,15 @@ impl Controller {
             );
             requests.push(("set_agent_mode", json!({"modeId": mode})));
         }
-        if !recovery && get(&value, "thinkingOptionId") != get(&previous, "thinkingOptionId") {
+        // Model selection itself reapplies the native selector (including
+        // auto). Don't race it with a separate reset from the old model.
+        let native_switch = previous["_ompThinkingOptions"].is_array()
+            && value["model"] != previous["model"]
+            && value["thinkingOptionId"].is_null();
+        if !recovery
+            && !native_switch
+            && get(&value, "thinkingOptionId") != get(&previous, "thinkingOptionId")
+        {
             let thinking = owned(get(&value, "thinkingOptionId"));
             let runtime_model = owned(get(get(&self.agent.agent, "runtimeInfo"), "model"));
             let active_model = s_or(get(&value, "model"), &runtime_model).to_owned();
@@ -904,16 +942,18 @@ impl Controller {
                 if before.get(id) == Some(feature_value) {
                     continue;
                 }
-                let mut map = serde_json::Map::new();
-                map.insert(id.clone(), feature_value.clone());
-                remembered = merge_provider_preferences(
-                    &remembered,
-                    &provider,
-                    ProviderPrefsUpdate {
-                        feature_values: Some(map),
-                        ..Default::default()
-                    },
-                );
+                if !matches!(id.as_str(), "precise_mode" | "wait_watchdog") {
+                    let mut map = serde_json::Map::new();
+                    map.insert(id.clone(), feature_value.clone());
+                    remembered = merge_provider_preferences(
+                        &remembered,
+                        &provider,
+                        ProviderPrefsUpdate {
+                            feature_values: Some(map),
+                            ..Default::default()
+                        },
+                    );
+                }
                 requests.push((
                     "set_agent_feature",
                     json!({"featureId": id, "value": feature_value}),

@@ -567,7 +567,7 @@ fn draw_block(
                 p.muted,
                 dvec2(x + 12.0, y + 8.0),
                 title,
-                None,
+                Some((w - 24.0).max(1.0)),
             );
             let h = size.y + 16.0;
             d.kit

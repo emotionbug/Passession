@@ -123,14 +123,142 @@ pub fn tool_item(
     }
     let mut metadata = Value::Null;
     let detail = detail(
-        family, name, &display_name, args, result, status == "failed", &mut metadata,
+        family,
+        name,
+        &display_name,
+        args,
+        result,
+        status == "failed",
+        &mut metadata,
     );
-    let mut item = json!({"type":"tool_call","callId":call_id,"name":display_name,"status":status,"detail":detail,"error":if status == "failed" {error.clone()} else {Value::Null}});
+    let mut item = json!({"type":"tool_call","callId":call_id,"name":display_name,"status":status,"error":if status == "failed" {error} else {&Value::Null}});
+    item["detail"] = detail;
     if !metadata.is_null() {
         item["metadata"] = metadata;
     }
     item
 }
+
+/// OMP has already paired moves and bounded these previews. Keep them on the
+/// originating call so a parallel tool or a later job frame cannot split the run.
+fn file_changes(details: &Value, metadata: &mut Value) {
+    let mut changes = Vec::new();
+    for change in array(&details["changes"]) {
+        let args = &change["args"];
+        let inner = &change["inner"];
+        if !args.is_object() {
+            continue;
+        }
+        let mut facts = Value::Null;
+        let detail = match string(&change["tool"]) {
+            "edit" => {
+                let Some(edit) = edit_detail(true, args, inner, &mut facts) else {
+                    continue;
+                };
+                edit
+            }
+            "write" => {
+                let Some(path) = first(&[&inner["resolvedPath"], &args["path"]]) else {
+                    continue;
+                };
+                let Some(content) = args["content"].as_str() else {
+                    continue;
+                };
+                json!({"type":"write","filePath":path,"content":content})
+            }
+            _ => continue,
+        };
+        let mut card = json!({"name":change["tool"]});
+        card["detail"] = detail;
+        if !facts.is_null() {
+            card["metadata"] = facts;
+        }
+        changes.push(card);
+    }
+    if !changes.is_empty() {
+        metadata["ompFileChanges"] = Value::Array(changes);
+    }
+    if let Some(count) = details["changesOmitted"].as_u64().filter(|n| *n > 0) {
+        metadata["ompChangesOmitted"] = Value::from(count);
+    }
+}
+
+fn wait_detail(details: &Value, output: Option<&str>, metadata: &mut Value) -> Value {
+    use std::fmt::Write as _;
+
+    let jobs = array(&details["jobs"]);
+    // A poll carrying new lines, cancellation or a settled result closes the run.
+    // An interrupted poll can still be followed by the notice that woke it.
+    if !jobs.is_empty()
+        || details["interrupted"] == true
+        || details["hasNewOutput"] == true
+        || !array(&details["cancelled"]).is_empty()
+    {
+        let open = details["interrupted"] == true
+            || (!jobs.is_empty()
+                && details["hasNewOutput"] != true
+                && array(&details["cancelled"]).is_empty()
+                && jobs.iter().all(|job| job["status"] == "running"));
+        metadata["ompWaitOpen"] = Value::Bool(open);
+    }
+    if jobs.iter().any(|job| job["status"] == "failed") {
+        metadata["ompWaitFailed"] = Value::Bool(true);
+    }
+    let mut label = None;
+    let mut body = String::new();
+    for job in jobs {
+        let (Some(kind), Some(status), Some(step)) = (
+            first(&[&job["type"]]),
+            first(&[&job["status"]]),
+            first(&[&job["step"], &job["label"], &job["id"]]),
+        ) else {
+            continue;
+        };
+        let title = format!("{kind} {status}: {step}");
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&title);
+        if let Some(id) = first(&[&job["id"]]).filter(|id| *id != step) {
+            write!(body, " ({id})").unwrap();
+        }
+        for extra in [&job["intent"], &job["stage"], &job["label"]] {
+            if let Some(text) = first(&[extra]).filter(|text| *text != step) {
+                write!(body, "\n{text}").unwrap();
+            }
+        }
+        if label.is_none() || status == "failed" {
+            label = Some(title);
+        }
+        for text in [&job["resultText"], &job["errorText"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+        {
+            if !text.is_empty() {
+                body.push('\n');
+                body.push_str(text);
+            }
+        }
+    }
+    let output = output.map(str::trim).unwrap_or("");
+    let label = label.unwrap_or_else(|| {
+        output
+            .lines()
+            .next()
+            .unwrap_or("Waiting for background work")
+            .to_owned()
+    });
+    if output.contains(&body) {
+        return plain(&label, Some(output));
+    }
+    if !output.is_empty() && !body.contains(output) {
+        write!(body, "\n\n{output}").unwrap();
+    }
+    let mut detail = plain(&label, None);
+    detail["text"] = Value::String(body);
+    detail
+}
+
 /// `failed`: the result's text is the row's error, which the client shows beside the detail.
 fn detail(
     family: &str,
@@ -143,8 +271,42 @@ fn detail(
 ) -> Value {
     let omp = family == "omp";
     let details = &result["details"];
-    if name == "edit" && let Some(edit) = edit_detail(omp, args, details, metadata) {
+    if name == "edit"
+        && let Some(edit) = edit_detail(omp, args, details, metadata)
+    {
         return edit;
+    }
+    if omp && matches!(name, "bash" | "eval") {
+        file_changes(details, metadata);
+    }
+    if omp && name == "eval" {
+        let mut d = json!({"type":"unknown","input":args});
+        // Preserve every other result field without copying the previews into
+        // the JSON output a second time.
+        if !metadata["ompFileChanges"].is_null()
+            && array(&metadata["ompFileChanges"]).len() == array(&details["changes"]).len()
+        {
+            let mut output = Value::Object(serde_json::Map::new());
+            for (key, value) in result.as_object().expect("result has details") {
+                if key != "details" {
+                    output[key] = value.clone();
+                    continue;
+                }
+                output[key] = Value::Object(
+                    value
+                        .as_object()
+                        .expect("details has changes")
+                        .iter()
+                        .filter(|(key, _)| !matches!(key.as_str(), "changes" | "changesOmitted"))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                );
+            }
+            d["output"] = output;
+        } else {
+            d["output"] = result.clone();
+        }
+        return d;
     }
     let output = text(result);
     if omp {
@@ -154,7 +316,15 @@ fn detail(
         {
             let decoded =
                 serde_json::from_str::<Value>(string(&args["content"])).unwrap_or(Value::Null);
-            return detail(family, display_name, display_name, &decoded, result, failed, metadata);
+            return detail(
+                family,
+                display_name,
+                display_name,
+                &decoded,
+                result,
+                failed,
+                metadata,
+            );
         }
         match name {
             "task" => {
@@ -211,33 +381,7 @@ fn detail(
                 return d;
             }
             "yield" => return plain("Submitted subagent result", output.as_deref()),
-            "wait" => {
-                let job = array(&details["jobs"])
-                    .iter()
-                    .find(|v| v.is_object())
-                    .unwrap_or(&Value::Null);
-                // A shell job's `label` is its whole command line; OMP 19.5 also names the
-                // step that is running, or the last one of a settled command.
-                let label = if let (Some(t), Some(s), Some(l)) = (
-                    first(&[&job["type"]]),
-                    first(&[&job["status"]]),
-                    first(&[&job["step"], &job["label"], &job["id"]]),
-                ) {
-                    format!("{t} {s}: {l}")
-                } else {
-                    output
-                        .as_deref()
-                        .map(str::trim)
-                        .and_then(|s| s.lines().next())
-                        .unwrap_or("Waiting for background work")
-                        .to_owned()
-                };
-                return plain(
-                    &label,
-                    first(&[&job["resultText"], &job["errorText"]])
-                        .or(output.as_deref().map(str::trim)),
-                );
-            }
+            "wait" => return wait_detail(details, output.as_deref(), metadata),
             "web_search" | "glob" | "ast_grep" => {
                 let mut d = json!({"type":"search","query":first(&[&args["query"],&args["pattern"],&args["pat"]]).unwrap_or(if name == "web_search" {"Web search"} else {name})});
                 if name != "ast_grep" {
@@ -323,7 +467,6 @@ fn detail(
                 asked.extend(reply);
                 return plain(label, Some(&asked.join("\n\n")));
             }
-            "eval" => return json!({"type":"unknown","input":args,"output":result}),
             _ if opaque(name) => {
                 let label = [
                     first(&[
@@ -375,7 +518,11 @@ fn detail(
                 return d;
             }
             if omp {
-                put(metadata, "readRevision", first(&[&details["rev"], &args["rev"]]));
+                put(
+                    metadata,
+                    "readRevision",
+                    first(&[&details["rev"], &args["rev"]]),
+                );
             }
             let mut d = json!({"type":"read","filePath":path});
             put(
@@ -407,7 +554,18 @@ fn detail(
             if omp && string(&args["path"]).starts_with("xd://") {
                 return plain(display_name, output.as_deref());
             }
-            json!({"type":"write","filePath":args["path"],"content":args["content"]})
+            if omp && details["touchesNoFiles"] == true {
+                return plain(
+                    string(&args["path"]),
+                    output.as_deref().or(args["content"].as_str()),
+                );
+            }
+            let path = if omp {
+                first(&[&details["resolvedPath"], &args["path"]]).unwrap_or("")
+            } else {
+                string(&args["path"])
+            };
+            json!({"type":"write","filePath":path,"content":args["content"]})
         }
         "find" | "grep" if args["pattern"].is_string() => {
             let mut d = json!({"type":"search","query":args["pattern"],"toolName":if name=="grep"{"grep"}else{"search"}});
@@ -475,7 +633,10 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
     use std::fmt::Write as _;
 
     let (files, result_path) = if omp {
-        (array(&details["perFileResults"]), first(&[&details["path"], &details["filePath"]]))
+        (
+            array(&details["perFileResults"]),
+            first(&[&details["path"], &details["filePath"]]),
+        )
     } else {
         (&[][..], None)
     };
@@ -490,15 +651,45 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
         .iter()
         .filter(|file| file["isError"] != true)
         .filter_map(|file| first(&[&file["path"]]));
-    let override_path = applied.next().or(result_path)
-        .or_else(|| input_paths.first().map(String::as_str));
     let first_edit = &args["edits"][0];
-    let old = first_edit["oldText"].as_str()
-        .or(args["old_string"].as_str()).or(args["oldString"].as_str());
-    let new = first_edit["newText"].as_str()
-        .or(args["new_string"].as_str()).or(args["newString"].as_str());
+    let single = if files.len() == 1 { &files[0] } else { details };
+    let input_move = if input_paths.is_empty() {
+        None
+    } else {
+        edit_move_target(string(&args["input"]), &input_paths)
+    };
+    let source = first(&[&args["path"], &args["file_path"], &first_edit["path"]])
+        .or_else(|| input_paths.first().map(String::as_str));
+    let rename = if omp && files.len() <= 1 {
+        first(&[
+            &single["move"],
+            &args["rename"],
+            &first_edit["rename"],
+            &first_edit["move"],
+        ])
+        .or(input_move)
+    } else {
+        None
+    };
+    let override_path = applied
+        .next()
+        .or(result_path)
+        .or(rename)
+        .or_else(|| input_paths.first().map(String::as_str))
+        .or_else(|| files.iter().find_map(|file| first(&[&file["path"]])));
+    let old = first_edit["oldText"]
+        .as_str()
+        .or(args["old_string"].as_str())
+        .or(args["oldString"].as_str());
+    let new = first_edit["newText"]
+        .as_str()
+        .or(args["new_string"].as_str())
+        .or(args["newString"].as_str());
     let path = override_path.or_else(|| {
-        if args["edits"].is_array() || (old.is_some_and(|s| !s.is_empty()) && new.is_some()) {
+        if omp {
+            source
+        } else if args["edits"].is_array() || (old.is_some_and(|s| !s.is_empty()) && new.is_some())
+        {
             args["path"].as_str()
         } else {
             None
@@ -506,13 +697,36 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
     })?;
     let mut d = json!({"type":"edit","filePath":path});
     if override_path.is_some() {
-        put(&mut d, "oldString", first(&[&details["oldText"], &details["old_string"]]));
-        put(&mut d, "newString", first(&[&details["newText"], &details["new_string"]]));
+        put(
+            &mut d,
+            "oldString",
+            first(&[&details["oldText"], &details["old_string"]]),
+        );
+        put(
+            &mut d,
+            "newString",
+            first(&[&details["newText"], &details["new_string"]]),
+        );
     } else {
         put(&mut d, "oldString", old);
         put(&mut d, "newString", new);
     }
-    if input_paths.len() > 1 {
+    if omp && files.len() <= 1 {
+        let from = first(&[&single["sourcePath"]]).or(rename.and(source));
+        put(metadata, "ompSourcePath", from.filter(|from| *from != path));
+        put(
+            metadata,
+            "ompFileOp",
+            first(&[&single["op"], &args["op"], &first_edit["op"]]),
+        );
+        if single["diffOmitted"] == true {
+            metadata["ompDiffOmitted"] = Value::Bool(true);
+        }
+    }
+    if files.iter().any(|file| file["isError"] == true) {
+        metadata["ompPartialFailure"] = Value::Bool(true);
+    }
+    if input_paths.len() > 1 && input_move.is_none() {
         metadata["additionalEditPaths"] = input_paths.into_iter().skip(1).collect::<Value>();
     } else if let Some(next) = applied.next() {
         let mut seen = std::collections::HashSet::from([path]);
@@ -525,26 +739,70 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
             metadata["additionalEditPaths"] = Value::Array(extra);
         }
     }
+    // Metadata merges through the call lifecycle. Clear requested extra paths
+    // when just one file of the request could be applied.
+    if !files.is_empty() && metadata["additionalEditPaths"].is_null() {
+        metadata["additionalEditPaths"] = Value::Null;
+    }
     let mut sections = String::new();
-    if files.len() > 1 {
+    if files.len() > 1 || files.first().is_some_and(|file| file["isError"] == true) {
         for file in files {
-            let Some(path) = first(&[&file["path"]]) else { continue };
+            let Some(path) = first(&[&file["path"]]) else {
+                continue;
+            };
             let failed = file["isError"] == true;
-            let key = if failed { "errorText" } else { "diff" };
-            let Some(body) = file[key].as_str().filter(|s| !s.is_empty()) else { continue };
             if !sections.is_empty() {
                 sections.push('\n');
             }
-            let prefix = if failed { "Not applied: " } else { "" };
-            write!(sections, "@@ {path} @@\n{prefix}{body}").unwrap();
+            sections.push_str("@@ ");
+            if let Some(from) = first(&[&file["sourcePath"]]) {
+                write!(sections, "{from} → ").unwrap();
+            }
+            write!(sections, "{path} @@").unwrap();
+            if failed {
+                let reason = first(&[&file["displayErrorText"], &file["errorText"]]).unwrap_or("");
+                write!(sections, "\nNot applied: {reason}").unwrap();
+            } else if let Some(diff) = first(&[&file["diff"]]) {
+                write!(sections, "\n{diff}").unwrap();
+            } else if let Some(op) = first(&[&file["op"]]) {
+                write!(sections, "\n{op}").unwrap();
+            }
         }
     }
     if sections.is_empty() {
-        put(&mut d, "unifiedDiff", details["diff"].as_str());
+        put(
+            &mut d,
+            "unifiedDiff",
+            single["diff"].as_str().or(details["diff"].as_str()),
+        );
     } else {
         d["unifiedDiff"] = Value::String(sections);
     }
     Some(d)
+}
+
+/// A single requested move is one file, not two edits. Only read directives in
+/// their own dialect; the same words inside a replacement are ordinary text.
+fn edit_move_target<'a>(input: &'a str, paths: &[String]) -> Option<&'a str> {
+    let mut lines = input.lines().filter(|line| !line.trim().is_empty());
+    let mut header = lines.next()?;
+    if header.eq_ignore_ascii_case("*** Begin Patch") {
+        header = lines.next()?;
+    }
+    if paths.len() == 2 && header.starts_with("*** Update File:") {
+        return lines
+            .next()?
+            .strip_prefix("*** Move to:")
+            .map(str::trim)
+            .filter(|target| *target == paths[1]);
+    }
+    if paths.len() == 1 && header.starts_with('[') {
+        return lines
+            .find_map(|line| line.strip_prefix("MV "))
+            .map(str::trim)
+            .filter(|target| !target.is_empty());
+    }
+    None
 }
 
 /// The files an OMP `edit` payload names, in order. Its first section selects the syntax:
@@ -571,8 +829,9 @@ pub(super) fn edit_input_paths(input: &str) -> Vec<String> {
             .split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line))
     };
-    let starred =
-        cached_regex!(r"(?i)^\*{3}[ \t]+(?:(Edit|Add|Update|Delete)[ \t]+File:|Move[ \t]+to:)[ \t]*(.*)$");
+    let starred = cached_regex!(
+        r"(?i)^\*{3}[ \t]+(?:(Edit|Add|Update|Delete)[ \t]+File:|Move[ \t]+to:)[ \t]*(.*)$"
+    );
     let mut head = lines().filter(|line| !line.trim_matches([' ', '\t']).is_empty());
     let mut first_line = head.next().unwrap_or("");
     if cached_regex!(r"(?i)^\*{3}[ \t]+Begin Patch[ \t]*$").is_match(first_line) {

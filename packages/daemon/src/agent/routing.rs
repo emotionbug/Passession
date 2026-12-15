@@ -853,13 +853,7 @@ pub(super) async fn execute(
             {
                 return None;
             }
-            let efforts = m["thinkingOptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| text(row, "id"))
-                .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
-                .collect();
+            let efforts = teams::model_efforts(m).collect();
             Some(Candidate {
                 id,
                 left: active.and_then(|a| quota(a, Some(id))).map(|v| v.0),

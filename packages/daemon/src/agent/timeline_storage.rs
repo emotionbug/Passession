@@ -237,17 +237,22 @@ const SPAN: &str = "json_extract(row_json,'$.seqEnd') - json_extract(row_json,'$
 const INVALID_ITEM: &str = "json_type(row_json,'$.seq') IS NOT 'integer'
     OR typeof(json_extract(row_json,'$.seq')) != 'integer' OR json_extract(row_json,'$.seq') <= 0
     OR json_type(row_json,'$.timestamp') IS NOT 'text' OR json_type(row_json,'$.item') IS NOT 'object'";
-static PROJECTION_INDEXES: LazyLock<String> = LazyLock::new(|| format!(
+static PROJECTION_INDEXES: LazyLock<String> = LazyLock::new(|| {
+    format!(
     "CREATE INDEX IF NOT EXISTS timeline_wide_spans ON timeline_rows(({SPAN})) WHERE ({SPAN}) > 0;
      CREATE INDEX IF NOT EXISTS timeline_invalid_items ON timeline_rows(position) WHERE {INVALID_ITEM};"
-));
+)
+});
 // Handle up to eight exceptional spans separately so one long-lived tool
 // cannot force every subsequent two-row page to examine the entire history.
-static REGULAR_SPAN: LazyLock<String> = LazyLock::new(|| format!(
-    "SELECT COALESCE((SELECT ({SPAN}) FROM timeline_rows WHERE ({SPAN}) > 0
+static REGULAR_SPAN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT COALESCE((SELECT ({SPAN}) FROM timeline_rows WHERE ({SPAN}) > 0
      ORDER BY ({SPAN}) DESC LIMIT 1 OFFSET 8), 0)"
-));
-static EXCEPTIONAL_AFTER: LazyLock<String> = LazyLock::new(|| format!(
+    )
+});
+static EXCEPTIONAL_AFTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
     "SELECT p.position, json_extract(p.row_json,'$.seqStart'), json_extract(p.row_json,'$.seqEnd'),
             json_extract(p.row_json,'$.sourceSeqRanges')
      FROM (SELECT position FROM timeline_rows INDEXED BY timeline_wide_spans
@@ -255,16 +260,21 @@ static EXCEPTIONAL_AFTER: LazyLock<String> = LazyLock::new(|| format!(
      CROSS JOIN timeline_rows AS p INDEXED BY timeline_rows_page ON p.position=e.position
      WHERE p.position < ?2 AND json_extract(p.row_json,'$.seqEnd') >= ?3
            AND json_extract(p.row_json,'$.seqStart') <= ?4"
-));
-static HAS_INVALID_ITEM: LazyLock<String> = LazyLock::new(|| format!(
-    "SELECT EXISTS(SELECT 1 FROM timeline_rows INDEXED BY timeline_invalid_items
+)
+});
+static HAS_INVALID_ITEM: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM timeline_rows INDEXED BY timeline_invalid_items
      WHERE position < ?1 AND ({INVALID_ITEM}))"
-));
+    )
+});
 
 fn has_projection_indexes(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'index'
-         AND name IN ('timeline_wide_spans','timeline_invalid_items')", [], |row| row.get(0),
+         AND name IN ('timeline_wide_spans','timeline_invalid_items')",
+        [],
+        |row| row.get(0),
     )?)
 }
 
@@ -1098,32 +1108,40 @@ impl Timeline {
         }
 
         let mut selected = BinaryHeap::<AfterCandidate>::new();
-        let consider = |heap: &mut BinaryHeap<AfterCandidate>, row: &rusqlite::Row<'_>| -> Result<()> {
-            let position = row.get(0)?;
-            let metadata = read_page_metadata(row)?;
-            let Some(first) = super::after_key(&metadata.2, start, max) else { return Ok(()) };
-            let candidate = AfterCandidate {
-                key: (first, position),
-                metadata,
+        let consider =
+            |heap: &mut BinaryHeap<AfterCandidate>, row: &rusqlite::Row<'_>| -> Result<()> {
+                let position = row.get(0)?;
+                let metadata = read_page_metadata(row)?;
+                let Some(first) = super::after_key(&metadata.2, start, max) else {
+                    return Ok(());
+                };
+                let candidate = AfterCandidate {
+                    key: (first, position),
+                    metadata,
+                };
+                if heap.len() < request.limit {
+                    heap.push(candidate);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && candidate < *worst
+                {
+                    *worst = candidate;
+                }
+                Ok(())
             };
-            if heap.len() < request.limit {
-                heap.push(candidate);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && candidate < *worst
-            {
-                *worst = candidate;
-            }
-            Ok(())
-        };
         let span: Option<i64> = if store.projection_indexed {
-            let width = store.connection.prepare_cached(&REGULAR_SPAN)?.query_row([], |r| r.get(0))?;
+            let width = store
+                .connection
+                .prepare_cached(&REGULAR_SPAN)?
+                .query_row([], |r| r.get(0))?;
             let mut statement = store.connection.prepare_cached(&EXCEPTIONAL_AFTER)?;
             let mut rows = statement.query(params![width, self.base as i64, start, max])?;
             while let Some(row) = rows.next()? {
                 consider(&mut selected, row)?;
             }
             Some(width)
-        } else { None };
+        } else {
+            None
+        };
         let mut statement = store.connection.prepare_cached(STORED_AFTER_CANDIDATES)?;
         let mut candidates = statement.query(params![start, self.base as i64, max])?;
         while let Some(row) = candidates.next()? {
@@ -1258,7 +1276,9 @@ impl Timeline {
             let store = self.store()?;
             if store.projection_indexed && store.page_indexed {
                 self.check_saved_page_metadata(store)?;
-                let invalid: bool = store.connection.prepare_cached(&HAS_INVALID_ITEM)?
+                let invalid: bool = store
+                    .connection
+                    .prepare_cached(&HAS_INVALID_ITEM)?
                     .query_row([self.base as i64], |row| row.get(0))?;
                 ensure!(!invalid, "Invalid timeline row");
             } else {
@@ -1331,7 +1351,10 @@ impl Timeline {
         self.last_assistant_message_from(0)
     }
 
-    pub(in crate::agent) fn last_assistant_message_from(&self, start: usize) -> Result<Option<String>> {
+    pub(in crate::agent) fn last_assistant_message_from(
+        &self,
+        start: usize,
+    ) -> Result<Option<String>> {
         let resident = self
             .rows
             .get(start.saturating_sub(self.base)..)
@@ -1341,10 +1364,10 @@ impl Timeline {
             .find(|row| row["item"]["type"] == "assistant_message");
         let row = match resident {
             Some(row) => Cow::Borrowed(row),
-            None if start < self.base => match self
-                .store()?
-                .find(LAST_OF_KIND, params![self.base as i64, "assistant_message", start as i64])?
-            {
+            None if start < self.base => match self.store()?.find(
+                LAST_OF_KIND,
+                params![self.base as i64, "assistant_message", start as i64],
+            )? {
                 Some((_, row)) => Cow::Owned(row),
                 None => return Ok(None),
             },
@@ -1503,6 +1526,11 @@ impl TextUndo {
         {
             text.truncate(len);
         }
+        // A completed request closes its run, so the pre-merge row never had one.
+        row["item"]
+            .as_object_mut()
+            .expect("text item")
+            .remove("ompRequest");
         row["timestamp"] = self.timestamp;
         row["seq"] = self.seq;
         row["seqEnd"] = self.seq_end;
@@ -1975,7 +2003,7 @@ mod batch_tests {
         let mut hook = CommitHook::install(&mut timeline, true);
         let entries = [
             json!({"type":"assistant_message","text":" changed"}),
-            json!({"type":"assistant_message","text":" 계속"}),
+            json!({"type":"assistant_message","text":" 계속","ompRequest":{"totalTokens":77}}),
             json!({"type":"tool_call","callId":"old","status":"completed"}),
             json!({"type":"tool_call","callId":"new","status":"running"}),
             json!({"type":"tool_call","callId":"new","status":"completed"}),

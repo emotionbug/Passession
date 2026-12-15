@@ -83,7 +83,10 @@ pub fn normalize_markdown_html(source: &str) -> String {
         while ranges.peek().is_some_and(|&(_, end)| end <= found.start()) {
             ranges.next();
         }
-        if ranges.peek().is_some_and(|&(start, _)| start <= found.start()) {
+        if ranges
+            .peek()
+            .is_some_and(|&(start, _)| start <= found.start())
+        {
             continue;
         }
         result.push_str(&source[cursor..found.start()]);
@@ -191,7 +194,7 @@ pub(super) fn is_inline_break(raw: &str) -> bool {
 /// Use CommonMark's source ranges rather than a second fence/backtick grammar.
 /// This also covers indented code, list-contained fences, escaped backticks,
 /// reference definitions and balanced parentheses in link destinations.
-fn protected_ranges(source: &str) -> Vec<(usize, usize)> {
+pub(super) fn protected_ranges(source: &str) -> Vec<(usize, usize)> {
     let parser = Parser::new_ext(source, Options::ENABLE_TABLES);
     let mut ranges: Vec<_> = parser
         .reference_definitions()
@@ -469,9 +472,15 @@ mod tests {
     fn mixed_html_skips_only_commonmark_protected_ranges() {
         let source = "`<b>literal</b>` <i>한글</i> [see](<path>) <b>after</b>\n\n";
         let expected = "`<b>literal</b>` *한글* [see](<path>) **after**\n\n";
-        assert_eq!(normalize_markdown_html(&source.repeat(128)), expected.repeat(128));
+        assert_eq!(
+            normalize_markdown_html(&source.repeat(128)),
+            expected.repeat(128)
+        );
         let broken = "&한".repeat(256);
-        assert_eq!(decode_entities(&format!("{broken}&amp;")), format!("{broken}&"));
+        assert_eq!(
+            decode_entities(&format!("{broken}&amp;")),
+            format!("{broken}&")
+        );
     }
 
     #[test]

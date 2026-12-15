@@ -1,14 +1,13 @@
 //! Local exchange of portable definitions. Never import a host identity, run or activation.
 use super::inbox::session_owner;
+use super::teams::{EffortCatalog, effort_label, error_message as invalid_team};
 use super::workflows::{self, Body, Editor};
 use super::{ConfirmSheet, Field, Sheet, SheetFlow, SheetOps, desk};
 use crate::common::{PanelTarget, UiContext, json as j, paint::rect, tr, tr_args};
 use crate::shell::{PsessShell, ShellRegion, response_message, ui::Ui};
 use makepad_widgets::*;
 use psess_gui_core::{CoreError, CoreState};
-use psess_protocol::agent_team::{
-    Effort, InvalidTeam, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team,
-};
+use psess_protocol::agent_team::{Effort, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team};
 use psess_protocol::workflows::{
     FEATURE, MAX_STEPS, MAX_WORKFLOWS, WorkflowDefinition, WorkflowStep,
 };
@@ -166,10 +165,9 @@ fn validate_profile(profile: &Value) -> Result<(), String> {
             "instructions" => value
                 .as_str()
                 .is_some_and(|s| s.len() <= 4096 && !s.contains('\0')),
-            "effort" => matches!(
-                value.as_str(),
-                Some("" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto")
-            ),
+            "effort" => value
+                .as_str()
+                .is_some_and(|id| id.is_empty() || psess_protocol::providers::valid_omp_effort(id)),
             "tools" => matches!(
                 value.as_str(),
                 Some("history" | "essential" | "discoverable" | "disabled")
@@ -188,27 +186,24 @@ fn validate_profile(profile: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn invalid_team(error: InvalidTeam) -> String {
-    let (key, role) = match error {
-        InvalidTeam::Version => return tr("teams.versionError"),
-        InvalidTeam::Concurrency => return tr("teams.limitError"),
-        InvalidTeam::Instructions(role) => ("teams.instructionsError", role),
-        InvalidTeam::Model(role) => ("teams.modelError", role),
-    };
-    tr_args(key, &[("role", &tr(&format!("teams.roles.{}", role.id())))])
-}
-
 struct TeamDraft {
     team: Team,
     role: Role,
     model: Field,
     instructions: Field,
+    catalog: Option<EffortCatalog>,
+    manual_effort: Field,
 }
 
 impl TeamDraft {
     fn new(team: Team) -> Self {
         Self {
             model: Field::new(&team.lead.model, &tr("teams.defaultModel")),
+            catalog: None,
+            manual_effort: Field::new(
+                team.lead.effort.selection().unwrap_or_default(),
+                &tr("teams.effort.default"),
+            ),
             instructions: Field::new(&team.lead.instructions, &tr("teams.instructions"))
                 .multiline(),
             team,
@@ -220,6 +215,14 @@ impl TeamDraft {
         let role = self.team.role_mut(self.role);
         role.model = self.model.text().trim().to_owned();
         role.instructions = self.instructions.text();
+        if self.catalog.is_none() {
+            let id = self.manual_effort.text();
+            role.effort = if id.is_empty() {
+                Effort::default()
+            } else {
+                Effort(id)
+            };
+        }
     }
 
     fn validate(&mut self) -> Result<(), String> {
@@ -232,8 +235,16 @@ impl TeamDraft {
             "less" if self.team.max_concurrent > 1 => self.team.max_concurrent -= 1,
             "more" if self.team.max_concurrent < MAX_CONCURRENT => self.team.max_concurrent += 1,
             "effort" => {
-                let effort = &mut self.team.role_mut(self.role).effort;
-                *effort = Effort::ALL[(*effort as usize + 1) % Effort::ALL.len()];
+                self.capture();
+                if let Some(catalog) = &self.catalog {
+                    let assignment = self.team.role_mut(self.role);
+                    let mut ids = catalog.team_ids(&assignment.model);
+                    let next = match assignment.effort.selection() {
+                        Some(current) => ids.skip_while(|id| *id != current).nth(1),
+                        None => ids.next(),
+                    };
+                    assignment.effort = next.map(|id| Effort(id.to_owned())).unwrap_or_default();
+                }
             }
             _ => {
                 if let Some(role) = Role::ALL.into_iter().find(|role| role.id() == id) {
@@ -242,6 +253,8 @@ impl TeamDraft {
                     let assignment = self.team.role(role);
                     self.model.set_text(cx, &assignment.model);
                     self.instructions.set_text(cx, &assignment.instructions);
+                    self.manual_effort
+                        .set_text(cx, assignment.effort.selection().unwrap_or_default());
                 }
             }
         }
@@ -264,10 +277,7 @@ impl TeamDraft {
         body.divider();
         for role in Role::ALL {
             let name = tr(&format!("teams.roles.{}", role.id()));
-            let effort = tr(&format!(
-                "teams.effort.{}",
-                self.team.role(role).effort.id()
-            ));
+            let effort = effort_label(&self.team.role(role).effort.0);
             let icon = if self.role == role {
                 "check"
             } else {
@@ -284,7 +294,17 @@ impl TeamDraft {
             &tr("teams.instructions"),
             true,
         );
-        body.action("effort", "rotate-ccw", &tr("templates.effort"));
+        if self.catalog.is_some() {
+            body.action("effort", "rotate-ccw", &tr("templates.effort"));
+        } else {
+            body.field(
+                scope,
+                &mut self.manual_effort,
+                &tr("teams.effortTitle"),
+                false,
+            );
+            body.action("team.retry", "refresh-cw", &tr("teams.retry"));
+        }
         body.note(&tr("templates.teamHint"), false);
     }
 }
@@ -441,6 +461,9 @@ impl Draft {
             Self::Team(editor) => {
                 editor.model.handle_event(cx, event, scope);
                 editor.instructions.handle_event(cx, event, scope);
+                if editor.catalog.is_none() {
+                    editor.manual_effort.handle_event(cx, event, scope);
+                }
             }
             Self::Profile(editor) => {
                 editor.name.handle_event(cx, event, scope);
@@ -583,7 +606,7 @@ impl Marketplace {
                 let tag = if saving { "team.prepare" } else { "team.list" };
                 ops.request(
                     &target.server_id,
-                    json!({"type":"agent.team.get_config.request", "agentId":target.id}),
+                    json!({"type":"agent.team.get_config.request", "agentId":target.id, "providerEfforts":true}),
                     "agent.team.get_config.response",
                     tag,
                 );
@@ -605,7 +628,11 @@ impl Marketplace {
         Ok(())
     }
 
-    fn review(&mut self, draft: Draft) {
+    fn review(&mut self, draft: Draft, ops: &mut SheetOps) {
+        if matches!(draft, Draft::Team(_)) && self.owner.check(&ops.state, Kind::Team).is_ok() {
+            EffortCatalog::request(ops, &self.owner.target);
+            self.pending = Some("team.catalog");
+        }
         self.draft = Some(draft);
         self.page = Page::Review;
     }
@@ -634,7 +661,7 @@ impl Marketplace {
                             break;
                         }
                         if keys.contains(&id) {
-                            self.review(Draft::load(starter(kind, id))?);
+                            self.review(Draft::load(starter(kind, id))?, ops);
                             break;
                         }
                     }
@@ -650,12 +677,12 @@ impl Marketplace {
                     if draft.kind() != *kind {
                         return Err(invalid());
                     }
-                    self.review(draft);
+                    self.review(draft, ops);
                 }
             }
             Page::Transfer if id == "parse" => {
                 let draft = Draft::parse(&self.transfer.text())?;
-                self.review(draft);
+                self.review(draft, ops);
             }
             Page::Review => {
                 let draft = self.draft.as_mut().ok_or_else(invalid)?;
@@ -689,6 +716,12 @@ impl Marketplace {
                     }
                     _ => match draft {
                         Draft::Workflow(editor) => editor.change(cx, id),
+                        Draft::Team(editor) if id == "team.retry" => {
+                            self.owner.check(&ops.state, Kind::Team)?;
+                            editor.capture();
+                            EffortCatalog::request(ops, &self.owner.target);
+                            self.pending = Some("team.catalog");
+                        }
                         Draft::Team(editor) => editor.change(cx, id),
                         Draft::Profile(_) => {}
                     },
@@ -713,11 +746,23 @@ impl Marketplace {
         let target = &self.owner.target;
         let kind = match tag {
             "workflow.list" | "workflow.save" => Kind::Workflow,
-            "team.list" | "team.prepare" | "team.save" => Kind::Team,
+            "team.list" | "team.prepare" | "team.save" | "team.catalog" => Kind::Team,
             "profile.list" | "profile.prepare" | "profile.save" => Kind::Profile,
             _ => return Err(unavailable()),
         };
         self.owner.check(&ops.state, kind)?;
+        if tag == "team.catalog" {
+            let Some(Draft::Team(editor)) = &mut self.draft else {
+                return Err(unavailable());
+            };
+            editor.catalog = Some(EffortCatalog::for_session(
+                result,
+                &ops.state,
+                target,
+                &self.owner.provider,
+            )?);
+            return Ok(SheetFlow::Stay);
+        }
         let body = if kind == Kind::Profile {
             let data = desk::result(ops, target, result)?;
             if data["projectId"] != self.owner.project || data["provider"] != self.owner.provider {
@@ -1079,6 +1124,41 @@ mod tests {
             provider: "omp".into(),
             directory: "/repo".into(),
         }
+    }
+
+    #[test]
+    fn team_template_cycles_only_the_selected_models_reported_efforts() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut editor = TeamDraft::new(Team::default());
+        let snapshot = json!({"entries":[{"provider":"custom","status":"ready","models":[
+            {"id":"p/a","thinkingOptions":[{"id":"deep-v2"},{"id":"auto"}]},
+            {"id":"p/b","thinkingOptions":[{"id":"minimal"}]}
+        ]}]});
+        editor.catalog = EffortCatalog::from_snapshot(&snapshot, "custom");
+        editor.model.set_text(&mut cx, "p/a");
+        editor.change(&mut cx, "effort");
+        assert_eq!(editor.team.lead.effort.selection(), Some("deep-v2"));
+        editor.change(&mut cx, "effort");
+        assert_eq!(editor.team.lead.effort.selection(), Some("auto"));
+        editor.model.set_text(&mut cx, "p/b");
+        editor.change(&mut cx, "effort");
+        assert_eq!(editor.team.lead.effort.selection(), None);
+        editor.change(&mut cx, "effort");
+        assert_eq!(editor.team.lead.effort.selection(), Some("minimal"));
+    }
+
+    #[test]
+    fn offline_team_template_preserves_manual_ids_but_refuses_injected_options() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut editor = TeamDraft::new(Team::default());
+        editor.manual_effort.set_text(&mut cx, "deep-v2");
+        editor.change(&mut cx, "review");
+        editor.manual_effort.set_text(&mut cx, "--config");
+        assert!(editor.validate().is_err());
+        editor.manual_effort.set_text(&mut cx, "");
+        editor.validate().unwrap();
+        assert_eq!(editor.team.lead.effort.selection(), Some("deep-v2"));
+        assert_eq!(editor.team.review.effort.selection(), None);
     }
 
     #[test]

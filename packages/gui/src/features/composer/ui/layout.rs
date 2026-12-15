@@ -813,8 +813,12 @@ impl ComposerPanel {
             self.painter
                 .fill(cx, shadow, crate::theme::argb(0x40000000), 16.0);
         }
-        self.painter
-            .outline(cx, r, p.surface1, p.border_accent, 1.0, 16.0);
+        let border = if self.st.input_focused {
+            p.accent
+        } else {
+            p.border_accent
+        };
+        self.painter.outline(cx, r, p.surface1, border, 1.0, 16.0);
         let mut y = r.pos.y + top;
         if self.has_tray(draft) {
             let tray_top = y - OVERHANG;
@@ -992,9 +996,9 @@ impl ComposerPanel {
         let Some(combo) = crate::common::shortcut_label(ui, "focus-message-input") else {
             return;
         };
-        let first = combo.split(' ').next().unwrap_or("").to_owned();
-        let text = t_args("composer.input.focusHint", &[("shortcut", first.as_str())]);
-        let spec = TextSpec::new(Font::Regular, look.small(), fade(look.p.muted, 0.5));
+        let first = combo.split(' ').next().unwrap_or("");
+        let text = t_args("composer.input.focusHint", &[("shortcut", first)]);
+        let spec = TextSpec::new(Font::Regular, look.small(), look.p.extra_muted);
         let w = self.painter.measure(cx, spec, &text).x;
         // The hint shares the placeholder's first line; a pane too narrow for both keeps the placeholder.
         let placeholder = self.input.empty_text().to_owned();
@@ -1409,7 +1413,7 @@ impl ComposerPanel {
                 trigger,
                 Trigger {
                     icon: "bot",
-                    tint: None,
+                    active: false,
                     label: Some(&label),
                     caret: !look.compact && w >= MODEL_MIN_WIDTH,
                 },
@@ -1493,6 +1497,8 @@ impl ComposerPanel {
         let caret_w = if caret { 18.0 } else { 0.0 };
         let text_w = self.painter.measure(cx, body, &model_text).x;
         let mut reserved_right = 0.0;
+        let mut feature_triggers = Vec::new();
+        let mut toggle_extra = 0.0;
         if !look.compact {
             if !thinking.is_empty() {
                 reserved_right += 4.0
@@ -1516,15 +1522,44 @@ impl ComposerPanel {
                         caret,
                     );
             }
-            if !features.is_empty() {
-                reserved_right += if presentation.aggregate_features {
-                    4.0 + 28.0
-                } else {
-                    features
-                        .iter()
-                        .map(|f| 4.0 + self.feature_width(cx, body, &model, f, glyph))
-                        .sum::<f64>()
-                };
+            if !features.is_empty() && presentation.aggregate_features {
+                reserved_right += 4.0 + 28.0;
+            } else if !features.is_empty() {
+                feature_triggers.reserve(features.len());
+                for feature in &features {
+                    let value = model.feature_value(feature);
+                    let name = s_or(get(feature, "label"), s(get(feature, "id")));
+                    let toggle = s(get(feature, "type")) == "toggle";
+                    let label = if s(get(feature, "desktopTrigger")) == "icon" {
+                        None
+                    } else if toggle {
+                        Some(name)
+                    } else {
+                        Some(
+                            list_ref(get(feature, "options"))
+                                .iter()
+                                .find(|o| get(o, "id") == value)
+                                .map_or(name, |o| s_or(get(o, "label"), name)),
+                        )
+                    };
+                    let width = self.trigger_width(cx, body, label, glyph, false);
+                    // Never shorten the model or hide a control to show toggle names.
+                    if toggle {
+                        reserved_right += 4.0 + 28.0;
+                        toggle_extra += width - 28.0;
+                    } else {
+                        reserved_right += 4.0 + width;
+                    }
+                    feature_triggers.push((
+                        Trigger {
+                            icon: feature_icon(feature),
+                            active: feature_active(feature, value),
+                            label,
+                            caret: false,
+                        },
+                        width,
+                    ));
+                }
             }
         }
         // The whole group stays inside its slot (the meter and Send sit right of it). When this
@@ -1616,26 +1651,9 @@ impl ComposerPanel {
             );
             x += model_w + 4.0;
         }
-        if look.compact {
-            return;
-        }
-        if collapsed {
-            if x + 28.0 <= max_x + 0.5 {
-                let fr = rect(x, r.pos.y, 28.0, 28.0);
-                self.icon_trigger(
-                    cx,
-                    look,
-                    fr,
-                    Trigger {
-                        icon: "settings-2",
-                        tint: None,
-                        label: None,
-                        caret: false,
-                    },
-                    Item::Features,
-                    disabled,
-                );
-                self.tip(fr, t("agentControls.features.open"));
+        if look.compact || collapsed {
+            if (collapsed || !features.is_empty()) && x + 28.0 <= max_x + 0.5 {
+                self.feature_menu_trigger(cx, look, &model, rect(x, r.pos.y, 28.0, 28.0), disabled);
             }
             return;
         }
@@ -1651,7 +1669,7 @@ impl ComposerPanel {
                 tr,
                 Trigger {
                     icon: "brain",
-                    tint: None,
+                    active: false,
                     label,
                     caret,
                 },
@@ -1671,7 +1689,7 @@ impl ComposerPanel {
                 mr,
                 Trigger {
                     icon: mode_icon(model.selected_mode()),
-                    tint: None,
+                    active: false,
                     label,
                     caret,
                 },
@@ -1686,78 +1704,62 @@ impl ComposerPanel {
             return;
         }
         if presentation.aggregate_features {
-            let fr = rect(x, r.pos.y, 28.0, 28.0);
-            self.icon_trigger(
-                cx,
-                look,
-                fr,
-                Trigger {
-                    icon: "settings-2",
-                    tint: None,
-                    label: None,
-                    caret: false,
-                },
-                Item::Features,
-                disabled,
-            );
-            self.tip(fr, t("agentControls.features.open"));
+            self.feature_menu_trigger(cx, look, &model, rect(x, r.pos.y, 28.0, 28.0), disabled);
             return;
         }
-        for (index, feature) in features.iter().enumerate() {
-            let w = self.feature_width(cx, body, &model, feature, glyph);
-            if x + w > max_x + 0.5 {
-                break;
-            }
-            let value = model.feature_value(feature);
-            let tint = feature_icon_tint(feature, &value).map(|c| vec4(c[0], c[1], c[2], c[3]));
-            let label = s_or(get(feature, "label"), s(get(feature, "id"))).to_owned();
-            let fr = rect(x, r.pos.y, w, 28.0);
-            if s(get(feature, "type")) == "toggle" {
-                self.icon_trigger(
-                    cx,
-                    look,
-                    fr,
-                    Trigger {
-                        icon: feature_icon(feature),
-                        tint,
-                        label: None,
-                        caret: false,
-                    },
-                    Item::Feature(index),
-                    disabled,
-                );
-                self.tip(fr, s_or(get(feature, "tooltip"), &label).to_owned());
-            } else {
-                let options = maps(get(feature, "options"));
-                let selected = options
+        let show_toggle_names = model_natural + reserved_right + toggle_extra <= room;
+        for (index, (mut trigger, mut width)) in feature_triggers.into_iter().enumerate() {
+            let feature = &features[index];
+            let name = s_or(get(feature, "label"), s(get(feature, "id")));
+            let hint = if s(get(feature, "type")) == "toggle" {
+                if !show_toggle_names {
+                    trigger.label = None;
+                    width = 28.0;
+                }
+                toggle_hint(feature, trigger.active)
+            } else if trigger.label.is_none() {
+                let value = model.feature_value(feature);
+                let selected = list_ref(get(feature, "options"))
                     .iter()
-                    .find(|o| get(o, "id") == &value)
-                    .map(|o| s_or(get(o, "label"), &label).to_owned())
-                    .unwrap_or(label.clone());
-                let icon_only = s(get(feature, "desktopTrigger")) == "icon";
-                let shown = (!icon_only).then_some(selected.as_str());
-                self.icon_trigger(
-                    cx,
-                    look,
-                    fr,
-                    Trigger {
-                        icon: feature_icon(feature),
-                        tint,
-                        label: shown,
-                        caret: false,
-                    },
-                    Item::Feature(index),
-                    disabled,
-                );
-                let hint = if icon_only {
-                    format!("{label}: {selected}")
-                } else {
-                    s_or(get(feature, "tooltip"), &label).to_owned()
-                };
-                self.tip(fr, hint);
-            }
-            x += w + 4.0;
+                    .find(|o| get(o, "id") == value)
+                    .map_or(name, |o| s_or(get(o, "label"), name));
+                format!("{name}: {selected}")
+            } else {
+                s_or(get(feature, "tooltip"), name).to_owned()
+            };
+            let fr = rect(x, r.pos.y, width, 28.0);
+            self.icon_trigger(cx, look, fr, trigger, Item::Feature(index), disabled);
+            self.tip(fr, hint);
+            x += width + 4.0;
         }
+    }
+
+    fn feature_menu_trigger(
+        &mut self,
+        cx: &mut Cx2d,
+        look: &Look,
+        model: &ControlsModel,
+        r: Rect,
+        disabled: bool,
+    ) {
+        let active = model
+            .features
+            .iter()
+            .any(|f| feature_active(f, model.feature_value(f)));
+        self.icon_trigger(
+            cx,
+            look,
+            r,
+            Trigger {
+                icon: "settings-2",
+                active,
+                label: None,
+                caret: false,
+            },
+            Item::Features,
+            disabled,
+        );
+        self.tip(r, t("agentControls.features.open"));
     }
 
     fn trigger_width(
@@ -1780,26 +1782,6 @@ impl ComposerPanel {
         }
     }
 
-    fn feature_width(
-        &mut self,
-        cx: &mut Cx2d,
-        body: TextSpec,
-        model: &ControlsModel,
-        feature: &Value,
-        glyph: f64,
-    ) -> f64 {
-        if s(get(feature, "type")) == "toggle" || s(get(feature, "desktopTrigger")) == "icon" {
-            return 28.0;
-        }
-        let value = model.feature_value(feature);
-        let label = maps(get(feature, "options"))
-            .iter()
-            .find(|o| get(o, "id") == &value)
-            .map(|o| owned(get(o, "label")))
-            .unwrap_or_else(|| owned(get(feature, "label")));
-        self.trigger_width(cx, body, Some(&label), glyph, false)
-    }
-
     fn trigger_bg(&mut self, cx: &mut Cx2d, look: &Look, r: Rect, item: Item, disabled: bool) {
         if !disabled {
             if self.st.hover.as_ref() == Some(&item) {
@@ -1820,20 +1802,41 @@ impl ComposerPanel {
     ) {
         let Trigger {
             icon,
-            tint,
+            active,
             label,
             caret,
         } = trigger;
         let alpha = if disabled { 0.5 } else { 1.0 };
         let glyph = look.glyph();
         self.trigger_bg(cx, look, r, item, disabled);
-        let color = fade(tint.unwrap_or(look.p.muted), alpha);
+        if active {
+            self.painter.outline(
+                cx,
+                r,
+                fade(look.p.accent, 0.09 * alpha),
+                fade(look.p.accent, 0.6 * alpha),
+                1.0,
+                14.0,
+            );
+        }
+        let color = fade(if active { look.p.accent } else { look.p.muted }, alpha);
         match label {
             None => self.painter.icon(cx, r, icon, glyph, color),
             Some(label) => {
                 let icon_rect = rect(r.pos.x + 8.0, r.pos.y + (28.0 - glyph) * 0.5, glyph, glyph);
                 self.painter.icon(cx, icon_rect, icon, glyph, color);
-                let body = TextSpec::new(Font::Regular, look.body(), fade(look.p.muted, alpha));
+                let body = TextSpec::new(
+                    Font::Regular,
+                    look.body(),
+                    fade(
+                        if active {
+                            look.p.foreground
+                        } else {
+                            look.p.muted
+                        },
+                        alpha,
+                    ),
+                );
                 let end = r.pos.x + r.size.x - 8.0 - if caret { 18.0 } else { 0.0 };
                 let tx = icon_rect.pos.x + glyph + 4.0;
                 self.painter.text_in(
@@ -1899,10 +1902,9 @@ pub fn spec_small(look: &Look) -> TextSpec {
     TextSpec::new(Font::Regular, look.small(), look.p.muted)
 }
 
-/// A toolbar trigger's glyph, optional tint, optional label and dropdown caret.
 struct Trigger<'a> {
     icon: &'a str,
-    tint: Option<Vec4>,
+    active: bool,
     label: Option<&'a str>,
     caret: bool,
 }

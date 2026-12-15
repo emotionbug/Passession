@@ -447,7 +447,13 @@ pub fn draw_row(
             gap_below,
         } => {
             let row = &rows[*index];
-            (
+            let source = &row.entry["item"];
+            // A group paints each request with its own call, not again with its host.
+            let request = source.get("ompRequest").filter(|_| row.group.is_none());
+            let facts_only = request.is_some() && source["text"] == "";
+            let mut h = if facts_only {
+                *gap_below
+            } else {
                 entry(
                     cx,
                     d,
@@ -455,16 +461,20 @@ pub fn draw_row(
                     &item.id,
                     row,
                     previous_tasks.as_deref(),
-                    *footer_below,
+                    *footer_below || request.is_some(),
                     *streaming,
                     *live,
                     *gap_below,
                     x,
                     y,
                     w,
-                ),
-                None,
-            )
+                )
+            };
+            if let Some(facts) = request {
+                let (left, width) = content_box(&look, x, w, false);
+                h += request_usage(cx, d, &item.id, facts, left, y + h - gap_below, width);
+            }
+            (h, None)
         }
     }
 }
@@ -715,18 +725,14 @@ fn entry(
                 tap: None,
                 note: presentation.failure_note(),
             };
-            let tool_name = presentation.tool_name;
-            let error = presentation.error_text;
-            let skeleton = presentation.is_loading_details;
-            let detail = presentation.detail;
+            let blocks = std::cell::LazyCell::new(|| presentation.blocks());
             draw_badge(cx, d, ctx, &badge, cx0, y, cw, |cx, d, x, y, w| {
-                let blocks = detail_blocks(&detail, Some(&tool_name), error.as_deref(), &|k| t(k));
                 draw_details(
                     cx,
                     d,
                     &blocks,
-                    detail_is_full_bleed(&detail),
-                    skeleton,
+                    detail_is_full_bleed(&presentation.detail),
+                    presentation.is_loading_details,
                     &format!("{id}:detail"),
                     x,
                     y,
@@ -1825,13 +1831,11 @@ fn turn_summary(
     y: f64,
     w: f64,
 ) -> f64 {
-    let calls: Vec<Rc<Value>> = fold
+    let calls = fold
         .entries
         .iter()
-        .filter(|entry| super::layout::stream_kind(Some(entry)) == "tool_call")
-        .cloned()
-        .collect();
-    let (summary, _) = tools::build_overview_summary(&calls);
+        .filter(|entry| super::layout::stream_kind(Some(entry)) == "tool_call");
+    let (summary, loading) = tools::build_overview_summary(calls);
     let label = format::overview_summary(&summary);
     let label = if label.is_empty() {
         t("agentStream.turnSummary.details")
@@ -1845,8 +1849,8 @@ fn turn_summary(
         glyph: ToolGlyph::Summary,
         label,
         secondary: None,
-        loading: false,
-        error: false,
+        loading,
+        error: summary.failed,
         can_open: true,
         initially_expanded: fold.open,
         force_inline: true,
@@ -1877,15 +1881,30 @@ fn overview_group(
     let label = format::overview_summary(&summary);
     let group_id = calls
         .first()
-        .map(|c| str_of(get(get(c, "item"), "callId")).to_owned())
+        .map(|c| str_of(&c["item"]["callId"]))
         .unwrap_or_default();
+    let secondary = if summary.wait_count > 0 || summary.edited_file_count > 0 {
+        calls
+            .iter()
+            .rev()
+            .find(|call| call["item"]["metadata"]["customType"] != "async-notify")
+            .and_then(|call| {
+                build_tool_call_presentation(&call["item"], ctx.cwd.as_deref(), None).summary
+            })
+    } else {
+        None
+    };
     let badge = Badge {
         key: format!("group:{group_id}"),
-        glyph: ToolGlyph::Wrench,
+        glyph: if summary.edited_file_count > 0 {
+            ToolGlyph::Pencil
+        } else {
+            ToolGlyph::Wrench
+        },
         label,
-        secondary: None,
+        secondary,
         loading,
-        error: false,
+        error: summary.failed,
         can_open: true,
         initially_expanded: false,
         force_inline: false,
@@ -1894,7 +1913,7 @@ fn overview_group(
         borderless: true,
         sheet: format!("group:{id}"),
         tap: None,
-        note: None,
+        note: summary.canceled.then(|| t("toolCallDetails.canceled")),
     };
     draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
         // 400px scroll pinned to the latest call, 4 top.
@@ -1991,18 +2010,14 @@ pub fn embedded_calls(
             tap: None,
             note: presentation.failure_note(),
         };
-        let detail = presentation.detail;
-        let tool = presentation.tool_name;
-        let error = presentation.error_text;
-        let skeleton = presentation.is_loading_details;
+        let blocks = std::cell::LazyCell::new(|| presentation.blocks());
         cy += draw_badge(cx, d, ctx, &badge, x, cy, w, |cx, d, x, y, w| {
-            let blocks = detail_blocks(&detail, Some(&tool), error.as_deref(), &|k| t(k));
             draw_details(
                 cx,
                 d,
                 &blocks,
-                detail_is_full_bleed(&detail),
-                skeleton,
+                detail_is_full_bleed(&presentation.detail),
+                presentation.is_loading_details,
                 &format!("{id}:{call_id}"),
                 x,
                 y,
@@ -2011,9 +2026,189 @@ pub fn embedded_calls(
                 None,
             )
         });
+        if let Some(facts) = item.get("ompRequest") {
+            cy += request_usage(cx, d, &call_id, facts, x + 8.0, cy, (w - 16.0).max(1.0));
+        }
         cy += if i + 1 == calls.len() { 16.0 } else { 4.0 };
     }
     cy - y
+}
+
+/// A persistent disclosure, not a hover tooltip: identical facts on touch and desktop.
+fn request_usage(
+    cx: &mut Cx2d,
+    d: &mut Draw,
+    id: &str,
+    facts: &Value,
+    x: f64,
+    y: f64,
+    w: f64,
+) -> f64 {
+    let key = format!("request:{id}");
+    let expanded = d.state.is_expanded(&key, false);
+    let target = HitTarget::Toggle(key);
+    let hovered = d
+        .state
+        .hover_hit
+        .as_deref()
+        .is_some_and(|hit| hit == permission::hit_key(&target));
+    let p = d.look.palette;
+    let color = if hovered || expanded {
+        p.foreground
+    } else {
+        p.muted
+    };
+    let size = d.look.ui(STREAM_METADATA_SIZE);
+    let left = x + 20.0;
+    let width = (w - 20.0).max(1.0);
+    let summary = format::request_summary(facts);
+    let font = if expanded {
+        Font::Medium
+    } else {
+        Font::Regular
+    };
+    let label = d
+        .kit
+        .layout_clamped(cx, font, size, 1.3, &summary, width, 1);
+    let label_h = laidout_size(&label).y;
+    let header = (label_h + 10.0).max(if d.look.mobile || d.look.compact {
+        36.0
+    } else {
+        28.0
+    });
+    let bounds = rect_xywh(x, y, w, header);
+    if hovered {
+        d.kit.rect(cx, bounds, p.interaction_highlight, 6.0);
+    }
+    d.kit.icon(
+        cx,
+        if expanded {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        },
+        rect_xywh(x, y, 16.0, header),
+        14.0,
+        color,
+    );
+    d.kit.draw_laidout(
+        cx,
+        font,
+        color,
+        dvec2(left, y + (header - label_h) * 0.5),
+        &label,
+    );
+    d.canvas.add_hit(bounds, target);
+    if !expanded {
+        return header;
+    }
+    header + request_grid(cx, d, facts, x, y + header, w)
+}
+
+/// Pair related figures when both columns fit. Measure translated labels and
+/// exact values, not a window breakpoint: a wide window can have narrow panes.
+fn request_grid(cx: &mut Cx2d, d: &mut Draw, facts: &Value, x: f64, y: f64, w: f64) -> f64 {
+    use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
+    use std::fmt::Write;
+
+    struct Metric {
+        label: Rc<LaidoutText>,
+        value: Rc<LaidoutText>,
+        baseline: InlineMetrics,
+        stacked: bool,
+        height: f64,
+    }
+
+    let p = d.look.palette;
+    let size = d.look.ui(STREAM_METADATA_SIZE);
+    let inset = 12.0_f64.min(w * 0.08);
+    let inner = (w - inset * 2.0).max(1.0);
+    let gap = 28.0;
+    let mut cells = Vec::with_capacity(10);
+    let mut text = String::new();
+    let mut widest = 0.0_f64;
+    format::request_details(facts, |key, value| {
+        text.clear();
+        text.write_fmt(value).unwrap();
+        let label = d
+            .kit
+            .layout(cx, Font::Regular, size, 1.3, &t(key), Some(inner), 0.0);
+        let value = d
+            .kit
+            .layout(cx, Font::Medium, size, 1.3, &text, Some(inner), 0.0);
+        let needed = laidout_size(&label).x + 12.0 + laidout_size(&value).x;
+        widest = widest.max(needed);
+        let metrics = InlineMetrics::from_layout(&label).union(InlineMetrics::from_layout(&value));
+        let stacked = needed > inner;
+        let height = if stacked {
+            laidout_size(&label).y + 2.0 + laidout_size(&value).y
+        } else {
+            metrics.height()
+        };
+        cells.push(Metric {
+            label,
+            value,
+            baseline: metrics,
+            stacked,
+            height: height + 8.0,
+        });
+    });
+    if cells.is_empty() {
+        return 0.0;
+    }
+    let columns = if cells.len() > 1 && 2.0 * widest + gap <= inner {
+        2
+    } else {
+        1
+    };
+    let col_width = if columns == 2 {
+        (inner - gap) * 0.5
+    } else {
+        inner
+    };
+    let row_height = |row: &[Metric]| row.iter().map(|cell| cell.height).fold(0.0, f64::max);
+    let height = cells.chunks(columns).map(row_height).sum::<f64>() + 10.0;
+    d.kit.bordered(
+        cx,
+        rect_xywh(x, y, w, height),
+        p.surface1,
+        8.0,
+        p.border,
+        1.0,
+    );
+    if columns == 2 {
+        d.kit.rect(
+            cx,
+            rect_xywh(x + w * 0.5, y + 9.0, 1.0, height - 18.0),
+            p.border,
+            0.0,
+        );
+    }
+    let mut top = y + 5.0;
+    for row in cells.chunks(columns) {
+        let h = row_height(row);
+        for (index, cell) in row.iter().enumerate() {
+            let (label, value) = (&cell.label, &cell.value);
+            let left = x + inset + index as f64 * (col_width + gap);
+            let (label_y, value_pos) = if cell.stacked {
+                (top + 4.0, dvec2(left, top + 6.0 + laidout_size(label).y))
+            } else {
+                let bounds = rect_xywh(left, top, col_width, h);
+                let label_y = cell.baseline.top(bounds, InlineMetrics::from_layout(label));
+                let value_y = cell.baseline.top(bounds, InlineMetrics::from_layout(value));
+                (
+                    label_y,
+                    dvec2(left + col_width - laidout_size(value).x, value_y),
+                )
+            };
+            d.kit
+                .draw_laidout(cx, Font::Regular, p.muted, dvec2(left, label_y), label);
+            d.kit
+                .draw_laidout(cx, Font::Medium, p.foreground, value_pos, value);
+        }
+        top += h;
+    }
+    height + 6.0
 }
 
 // ---- Turn footers ----
@@ -2284,7 +2479,11 @@ pub fn sheet_header(ctx: &RowContext, item: &RowItem, kind: &str) -> Option<Shee
             let calls = row.group.as_deref()?;
             let (summary, _) = tools::build_overview_summary(calls);
             Some(SheetHeader {
-                glyph: ToolGlyph::Wrench,
+                glyph: if summary.edited_file_count > 0 {
+                    ToolGlyph::Pencil
+                } else {
+                    ToolGlyph::Wrench
+                },
                 title: format::overview_summary(&summary),
                 max_lines: 2,
                 semibold: false,
@@ -2302,12 +2501,7 @@ pub fn sheet_header(ctx: &RowContext, item: &RowItem, kind: &str) -> Option<Shee
                 ctx.cwd.as_deref(),
                 target_title.as_deref(),
             );
-            let copy = tools::detail_copy_text(&detail_blocks(
-                &presentation.detail,
-                Some(&presentation.tool_name),
-                presentation.error_text.as_deref(),
-                &|k| t(k),
-            ));
+            let copy = tools::detail_copy_text(&presentation.blocks());
             Some(SheetHeader {
                 glyph: presentation.icon,
                 title: presentation.display_name,
@@ -2382,16 +2576,10 @@ pub fn sheet_body(
         }
         _ => {
             let presentation = build_tool_call_presentation(entry_item, ctx.cwd.as_deref(), None);
-            let blocks = detail_blocks(
-                &presentation.detail,
-                Some(&presentation.tool_name),
-                presentation.error_text.as_deref(),
-                &|k| t(k),
-            );
             draw_details(
                 cx,
                 d,
-                &blocks,
+                &presentation.blocks(),
                 detail_is_full_bleed(&presentation.detail),
                 presentation.is_loading_details,
                 &format!("{id}:sheet:detail"),

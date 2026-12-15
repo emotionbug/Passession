@@ -580,6 +580,25 @@ database directly; Claude and Codex rows come only from those tools' own logins.
 
 ##### Accounts and controls in OMP agents
 
+The model picker shows the thinking levels OMP reports for each model. An
+open session uses its own list, so a project or worker ceiling can make it
+shorter. **Persistent** is available only when OMP offers it. Reopening a
+conversation uses its saved branch and model preset rather than the last
+selection from a different agent. After switching to a smaller model, OMP
+can schedule a compaction for your next message; the composer shows this
+only when OMP reports a pending pass.
+
+The feature menu can also offer two session controls:
+
+- **Precise** lets OMP check for unfinished work and continue before ending
+  a turn. This can use extra tokens. Exit plan, vibe or goal mode first.
+- **Quiet job alerts** displays background jobs with no observed progress
+  for at least five minutes. This is a PSESS indicator, not a timeout: a
+  quiet job can still be working. It never cancels jobs or sends messages.
+
+These controls require the bundled extension. A control is hidden if the
+running OMP version doesn't provide the necessary session or job APIs.
+
 When OMP has stored OAuth logins for the current model's provider (for example
 two Anthropic accounts, or several logins of OMP's own `kiro` provider), the
 agent's feature menu shows an **Account** picker. Picking an

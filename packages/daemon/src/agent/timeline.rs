@@ -5,8 +5,8 @@ use std::path::Path;
 
 #[path = "timeline_stream.rs"]
 mod stream;
-pub use stream::{StreamCoalescer, SubagentStorageUnavailable, SubagentStore, public_subagent};
 pub(crate) use stream::SubagentReplay;
+pub use stream::{StreamCoalescer, SubagentStorageUnavailable, SubagentStore, public_subagent};
 #[path = "timeline_history.rs"]
 mod history;
 #[path = "timeline_reconcile.rs"]
@@ -35,7 +35,11 @@ fn after_key(ranges: &Value, start: i64, max: i64) -> Option<i64> {
         (first <= num(range, "endSeq").min(max)).then_some(first)
     })
 }
-fn after_end<'a>(selected: impl IntoIterator<Item = &'a Value>, start: i64, max: i64) -> Option<i64> {
+fn after_end<'a>(
+    selected: impl IntoIterator<Item = &'a Value>,
+    start: i64,
+    max: i64,
+) -> Option<i64> {
     let mut ranges: Vec<(i64, i64)> = selected
         .into_iter()
         .flat_map(|row| row["sourceSeqRanges"].as_array().into_iter().flatten())
@@ -174,6 +178,7 @@ fn merge_text_with(previous: &mut Value, next: &Value, before_merge: impl FnOnce
     let ty = kind(&previous["item"]);
     if !matches!(ty, "assistant_message" | "reasoning")
         || ty != kind(&next["item"])
+        || previous["item"].get("ompRequest").is_some()
         || num(previous, "seqEnd") + 1 != num(next, "seqStart")
         || previous.get("turnId") != next.get("turnId")
         || previous["item"]["metadata"].get("ompStreamMessageId")
@@ -196,6 +201,9 @@ fn merge_text_with(previous: &mut Value, next: &Value, before_merge: impl FnOnce
     let text = next["item"]["text"].as_str().unwrap_or("");
     if let Some(Value::String(previous_text)) = previous["item"].get_mut("text") {
         previous_text.push_str(text);
+    }
+    if let Some(request) = next["item"].get("ompRequest") {
+        previous["item"]["ompRequest"] = request.clone();
     }
     previous["timestamp"] = next["timestamp"].clone();
     previous["seqEnd"] = next["seqEnd"].clone();
@@ -612,7 +620,9 @@ impl Timeline {
                 .rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| after_key(&row["sourceSeqRanges"], start, max).map(|s| (i, s)))
+                .filter_map(|(i, row)| {
+                    after_key(&row["sourceSeqRanges"], start, max).map(|s| (i, s))
+                })
                 .collect();
             eligible.sort_unstable_by_key(|&(i, s)| (s, i));
             if limit > 0 {

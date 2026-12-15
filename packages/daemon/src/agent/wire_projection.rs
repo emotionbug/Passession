@@ -33,6 +33,11 @@ fn project_snapshot(agent: &Value, session: bool) -> Value {
             "extra",
         ],
     );
+    if (!session || stored)
+        && let Some(extra) = runtime.get_mut("extra").and_then(Value::as_object_mut)
+    {
+        extra.remove("ompThinkingOptions");
+    }
     // Use the existing optional provider extension map. History/saved snapshots
     // cannot grant live chrome, and older clients can ignore this extra key.
     if session

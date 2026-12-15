@@ -7,12 +7,15 @@
 //! bordered tables with a surface2 header, rules and images. Every text run is
 //! selectable and copied with its exact source spelling.
 
+mod layouts;
+
 use super::super::canvas::*;
 use super::super::highlight;
 use super::super::images::{self, ImageState};
 use super::super::links::FileLinkSourceType;
 use super::super::paint::{Draw, Look};
-use super::model::{AlertKind, Block, Inline, ListItem, Style};
+use super::directives::Diff;
+use super::model::{AlertKind, Block, Inline, ListItem, Section, Style};
 use super::worker::{
     INTERACTIVE_SOURCE_BYTES, InlinePreparation, ParagraphKey, ParsedChunk, ParsedSnapshot,
     SemanticParagraph,
@@ -516,7 +519,7 @@ fn draw_document(
                 }
             }
             height += gap;
-            gap = block_gap(d.look.compact);
+            gap = after_block(block, d.look.compact);
             height += draw_block(
                 cx,
                 d,
@@ -1375,19 +1378,28 @@ pub fn draw_blocks(
     color: Vec4,
     tight: bool,
 ) -> f64 {
-    let gap = if tight {
-        4.0
-    } else {
-        block_gap(d.look.compact)
-    };
+    let mut gap = 0.0;
     let mut cursor = y;
-    for (index, block) in blocks.iter().enumerate() {
-        if index > 0 {
-            cursor += gap;
-        }
+    for block in blocks {
+        cursor += gap;
         cursor += draw_block(cx, d, opts, block, x, cursor, w, color, 0, None);
+        gap = if tight {
+            4.0
+        } else {
+            after_block(block, d.look.compact)
+        };
     }
     cursor - y
+}
+
+fn after_block(block: &Block, compact: bool) -> f64 {
+    match block {
+        Block::Section {
+            kind: Section::Branch { .. } | Section::Step { .. },
+            ..
+        } => 4.0,
+        _ => block_gap(compact),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1472,7 +1484,9 @@ fn draw_block(
             d.kit.rect(cx, rect_xywh(x, y + 8.0, w, 1.0), p.border, 0.0);
             17.0
         }
-        Block::Code { lang, text } => code_block(cx, d, opts, lang, text, x, y, w),
+        Block::Code { lang, text, diff } => {
+            code_block(cx, d, opts, lang, text, diff.as_deref(), x, y, w)
+        }
         Block::Quote(blocks) => {
             let inner_x = x + 23.0;
             let inner_w = (w - 35.0).max(1.0);
@@ -1501,57 +1515,13 @@ fn draw_block(
             body(cx, d, opts);
             h
         }
-        Block::Alert { kind, blocks } => {
-            let (tint, icon, title) = match kind {
-                AlertKind::Note => (p.accent_bright, "info", "Note"),
-                AlertKind::Tip => (p.success, "lightbulb", "Tip"),
-                AlertKind::Important => (p.merged, "message-square-warning", "Important"),
-                AlertKind::Warning => (p.warning, "triangle-alert", "Warning"),
-                AlertKind::Caution => (p.danger, "octagon-alert", "Caution"),
-            };
-            let icon_size = fs.ceil();
-            let band = (icon_size.max(fs * 1.2)).ceil();
-            let body_y = y + 12.0 + band + (fs * 0.4).round();
-            let inner_w = (w - 35.0).max(1.0);
-            let quote_color = with_alpha(p.foreground, p.foreground.w * 0.8);
-            let body = |cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts| {
-                draw_blocks(
-                    cx,
-                    d,
-                    opts,
-                    blocks,
-                    x + 23.0,
-                    body_y,
-                    inner_w,
-                    quote_color,
-                    false,
-                )
-            };
-            if d.dry() {
-                return body(cx, d, opts) + (body_y - y) + 12.0;
-            }
-            let h = measured(cx, d, opts, body) + (body_y - y) + 12.0;
-            d.kit.rect(cx, rect_xywh(x, y, w, h), p.surface2, 0.0);
-            d.kit.rect(cx, rect_xywh(x, y, 3.0, h), tint, 0.0);
-            d.kit.icon(
-                cx,
-                icon,
-                rect_xywh(x + 23.0, y + 12.0, icon_size, band),
-                icon_size,
-                tint,
-            );
-            d.kit.label(
-                cx,
-                Font::Bold,
-                fs,
-                1.2,
-                tint,
-                dvec2(x + 23.0 + icon_size + (icon_size * 0.4).round(), y + 12.0),
-                title,
-                None,
-            );
-            body(cx, d, opts);
-            h
+        Block::Section {
+            kind,
+            title,
+            blocks,
+        } => layouts::section(cx, d, opts, *kind, title, blocks, x, y, w, color),
+        Block::Panels { kind, panels } => {
+            layouts::panels(cx, d, opts, *kind, panels, x, y, w, color)
         }
         Block::List { start, items } => {
             list(cx, d, opts, *start, items, x, y, w, color, depth, parent)
@@ -2027,6 +1997,7 @@ fn code_block(
     opts: &mut MdOpts,
     lang: &str,
     text: &str,
+    diff: Option<&Diff>,
     x: f64,
     y: f64,
     w: f64,
@@ -2034,13 +2005,14 @@ fn code_block(
     if lang.trim().eq_ignore_ascii_case("mermaid") {
         let diagram = super::super::mermaid::draw(cx, d, opts, text, x, y, w);
         if diagram.show_source {
-            return diagram.height + code_source(cx, d, opts, lang, text, x, y + diagram.height, w);
+            return diagram.height
+                + code_source(cx, d, opts, lang, text, None, x, y + diagram.height, w);
         }
         // Toggling source must not change keys of later code blocks or tables.
         opts.counter += 1;
         return diagram.height;
     }
-    code_source(cx, d, opts, lang, text, x, y, w)
+    code_source(cx, d, opts, lang, text, diff, x, y, w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2050,6 +2022,7 @@ fn code_source(
     opts: &mut MdOpts,
     lang: &str,
     text: &str,
+    diff: Option<&Diff>,
     x: f64,
     y: f64,
     w: f64,
@@ -2065,6 +2038,8 @@ fn code_source(
     };
     let layout_width = if mobile {
         f64::INFINITY
+    } else if diff.is_some() {
+        (w - 26.0).max(1.0)
     } else {
         (w - 24.0).max(1.0)
     };
@@ -2148,7 +2123,7 @@ fn code_source(
         );
         (laid, found, Substr::from(text))
     };
-    if mobile {
+    if mobile || diff.is_some() {
         // CodeBlockContainerView: bordered header (language, copy), divider,
         // horizontally scrolling non-wrapping pane at the paragraph line height.
         let inset = 13.0;
@@ -2156,7 +2131,7 @@ fn code_source(
         let header = inset + (label * 1.171875).ceil();
         let divider = header + inset / 2.0 - 1.5;
         let size = laidout_size(&laid);
-        let pane_w = w - 2.0;
+        let pane_w = (w - 2.0).max(1.0);
         let max_scroll = (size.x + 2.0 * (inset - 1.0) - pane_w).max(0.0);
         // A pane that scrolls sideways keeps the scroll bar's strip below its last line.
         let bar_h = if max_scroll > 0.0 {
@@ -2172,16 +2147,26 @@ fn code_source(
         d.kit
             .bordered(cx, rect_xywh(x, y, w, h), p.surface2, 8.0, p.border, 1.0);
         let secondary = with_alpha(p.foreground, 0x99 as f32 / 255.0);
-        d.kit.label(
+        let path = diff.and_then(|diff| diff.files[0].as_deref());
+        let language = highlight::display_language_name(lang);
+        let width = (w - 2.0 * inset - header).max(1.0);
+        d.kit.label_line(
             cx,
             Font::Medium,
             label,
             1.171875,
-            secondary,
+            if path.is_some() {
+                p.accent_bright
+            } else {
+                secondary
+            },
             dvec2(x + inset - 1.0, y + (divider - label * 1.17) * 0.5),
-            &highlight::display_language_name(lang),
-            Some((w - 2.0 * inset - header).max(1.0)),
+            path.unwrap_or(&language),
+            width,
         );
+        if let Some(path) = path {
+            layouts::file_hit(d, rect_xywh(x + inset - 1.0, y, width, divider), path);
+        }
         let copy = rect_xywh(x + w - inset + 1.0 - header, y, header, divider);
         d.copy_icon(cx, &key, copy, (code_size * 1.08).ceil(), secondary);
         d.canvas.add_hit(
@@ -2217,6 +2202,9 @@ fn code_source(
         );
         d.canvas.push_clip(pane);
         let origin = dvec2(x + inset - 1.0 - scroll, pane_top);
+        if let Some(diff) = diff {
+            layouts::diff_rows(cx, d, diff, &laid, origin, pane);
+        }
         paint_find(cx, d, &laid, origin, found);
         d.kit.draw_rich(cx, origin, &laid);
         d.canvas.add_run(laid, origin, Some('\n'));
@@ -2483,6 +2471,56 @@ mod font_epoch_tests {
         draw.end_pass_sized_turtle();
         root.end(&mut draw);
         draw.end_pass(&pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rich_reply_controls_reflow_preserve_copy_and_survive_eviction() {
+        use crate::features::timeline::markdown;
+
+        with_native_draw(|draw, d, opts| {
+            let source = "::::tabs\n:::tab Rust\nfirst\n:::\n:::tab 한국어\n:::details More evidence\nsrc/lib.rs:42\n:::\n:::\n::::\n\n:::card A\nOne\n:::\n:::card B\nTwo\n:::";
+            let mut paint = |d: &mut Draw, width| {
+                opts.counter = 0;
+                d.canvas.begin(dvec2(0.0, 0.0));
+                let height = markdown::draw(draw, d, opts, source, 0.0, 0.0, width, true, false);
+                d.canvas.selection = Some((0, d.canvas.source_len()));
+                (height, d.canvas.selected_text().unwrap())
+            };
+            let (_, first) = paint(d, 205.0);
+            assert!(first.contains("first") && !first.contains("More evidence"));
+            let (rect, key) = d
+                .canvas
+                .hits
+                .iter()
+                .find_map(|(r, hit)| match hit {
+                    HitTarget::MarkdownTab { key, index: 1 } => Some((*r, key.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(rect.pos.x >= 0.0 && rect.pos.x + rect.size.x <= 205.0 && rect.size.y >= 40.0);
+            d.state.select_markdown_tab(&key, 1);
+            let (_, folded) = paint(d, 205.0);
+            assert!(folded.contains("More evidence") && !folded.contains("src/lib"));
+            let toggle = d
+                .canvas
+                .hits
+                .iter()
+                .find_map(|(_, hit)| match hit {
+                    HitTarget::Toggle(key) => Some(key.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            d.state.toggle(&toggle);
+            let (narrow, expanded) = paint(d, 205.0);
+            assert!(expanded.contains("src/lib.rs:42") && !expanded.contains("first"));
+            assert!(d.canvas.hits.iter().any(|(_, hit)| matches!(hit,
+                HitTarget::Link { href, .. } if href.as_ref() == "src/lib.rs:42")));
+            d.state.evict_presentation();
+            let (wide, restored) = paint(d, 680.0);
+            assert!(wide < narrow);
+            assert_eq!(restored, expanded);
+        });
     }
 
     #[cfg(target_os = "linux")]

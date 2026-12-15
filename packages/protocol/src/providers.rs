@@ -44,6 +44,16 @@ pub fn get_provider_definition(id: &str) -> Option<&'static ProviderDefinition> 
         .chain(&DEFINITIONS.development)
         .find(|p| p.id == id)
 }
+/// Syntax only: the host OMP catalog/session, not the client version, owns
+/// membership. Selectors also travel as argv values and model suffixes.
+pub fn valid_omp_effort(id: &str) -> bool {
+    id.len() <= 64
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 /// OMP routes multiple providers; the runtime alone does not identify a quota.
 pub fn omp_usage_label(provider: &str) -> String {
     match provider.trim() {

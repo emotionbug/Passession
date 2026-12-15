@@ -21,6 +21,11 @@ fn stream_identity(item: &Value) -> Option<&Value> {
 fn identity_field(item: &Value, key: &str) -> bool {
     matches!(key, "messageId" | "clientMessageId")
         || (key == "metadata" && stream_identity(item).is_some())
+        // A journal can enrich an existing checkpoint (or lack live timing).
+        // Accounting is not message content and cannot disambiguate repeated text.
+        || (key == "ompRequest"
+            && matches!(item["type"].as_str(), Some("assistant_message" | "reasoning"))
+            && item["text"].as_str().is_some_and(|text| !text.is_empty()))
 }
 
 fn content_digest(item: &Value) -> String {
@@ -252,6 +257,9 @@ impl Timeline {
                     if let Some(metadata) = stream_identity(item) {
                         restore["streamIdentity"] = metadata.clone();
                     }
+                    if let Some(request) = item.get("ompRequest") {
+                        restore["ompRequest"] = request.clone();
+                    }
                     for key in ["messageId", "clientMessageId", "images", "attachments"] {
                         if let Some(value) = row["item"].get(key).filter(|value| !value.is_null()) {
                             restore["item"][key] = value.clone();
@@ -322,6 +330,15 @@ impl Timeline {
                 {
                     row["item"]["metadata"] = metadata.clone();
                 }
+                if let Some(request) = restore.get("ompRequest").and_then(Value::as_object) {
+                    // Some journals retain counts but omit the live timing, or vice versa.
+                    // A recorded value, including zero, always wins over the checkpoint.
+                    for (key, value) in request {
+                        if row["item"]["ompRequest"].get(key).is_none() {
+                            row["item"]["ompRequest"][key] = value.clone();
+                        }
+                    }
+                }
                 for (key, value) in restore["item"].as_object().unwrap() {
                     row["item"][key] = value.clone();
                 }
@@ -369,6 +386,44 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_request_replay_enriches_old_checkpoints_and_keeps_live_only_usage() -> Result<()> {
+        let mut previous = Timeline::new();
+        previous.append(
+            json!({"type":"assistant_message","text":"answer","messageId":"live",
+                "metadata":{"ompStreamMessageId":"live"}}),
+            &json!({"turnId":"turn"}),
+        );
+        let mut journal = json!({"type":"assistant_message","text":"answer","messageId":"native"});
+        let mut enriched = Timeline::new();
+        journal["ompRequest"] = json!({"totalTokens":50,"durationMs":123});
+        enriched.append(journal.clone(), &json!({}));
+        assert!(enriched.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        let rows = enriched.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["item"]["messageId"], "live");
+        assert_eq!(rows[0]["item"]["ompRequest"]["totalTokens"], 50);
+
+        let mut replay = Timeline::new();
+        journal.as_object_mut().unwrap().remove("ompRequest");
+        replay.append(journal.clone(), &json!({}));
+        assert!(replay.reconcile_history(&enriched, HistoryCoverage::Complete, false)?);
+        let restored = replay.rows();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0]["item"], rows[0]["item"]);
+        assert_eq!(restored[0]["turnId"], "turn");
+
+        let mut partial = Timeline::new();
+        journal["ompRequest"] = json!({"durationMs":0});
+        partial.append(journal, &json!({}));
+        assert!(partial.reconcile_history(&replay, HistoryCoverage::Complete, false)?);
+        assert_eq!(
+            partial.items()[0]["ompRequest"],
+            json!({"totalTokens":50,"durationMs":0})
+        );
+        Ok(())
+    }
 
     #[test]
     fn omp_restart_retains_checkpoint_for_ambiguous_or_conflicting_replay() -> Result<()> {

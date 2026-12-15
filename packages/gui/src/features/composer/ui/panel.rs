@@ -1764,18 +1764,14 @@ impl ComposerPanel {
         match item {
             Item::Thinking => {
                 let options = model.thinking_options();
-                let selected = s_or(
-                    get(&config, "thinkingOptionId"),
-                    options.first().map(|o| s(get(o, "id"))).unwrap_or(""),
-                )
-                .to_owned();
+                let selected = model.selected_thinking(options).map(|o| &o["id"]);
                 let extra = t("agentControls.thinking.extraHigh");
                 let entries = options
                     .iter()
                     .map(|o| {
                         MenuItem::new(owned(get(o, "id")), format_thinking_option_label(o, &extra))
                             .icon("brain")
-                            .checked(s(get(o, "id")) == selected)
+                            .checked(Some(&o["id"]) == selected)
                             .entry()
                     })
                     .collect();
@@ -1820,10 +1816,8 @@ impl ComposerPanel {
                 };
                 let value = model.feature_value(&feature);
                 if s(get(&feature, "type")) == "toggle" {
-                    let next = model.with_feature(
-                        s(get(&feature, "id")),
-                        Value::Bool(value != Value::Bool(true)),
-                    );
+                    let next =
+                        model.with_feature(s(get(&feature, "id")), Value::Bool(value != true));
                     let out = self.ctl().save_config(ui, next);
                     let _ = out;
                     return;
@@ -1835,7 +1829,7 @@ impl ComposerPanel {
                             owned(get(o, "id")),
                             s_or(get(o, "label"), s(get(o, "id"))).to_owned(),
                         )
-                        .checked(get(o, "id") == &value)
+                        .checked(get(o, "id") == value)
                         .entry()
                     })
                     .collect();
@@ -1885,7 +1879,7 @@ impl ComposerPanel {
                     draw_text: {
                         color: (p.foreground), color_hover: (p.foreground), color_focus: (p.foreground),
                         color_down: (p.foreground), color_disabled: (crate::theme::fade(p.foreground, 0.5)),
-                        color_empty: (p.surface4), color_empty_hover: (p.surface4), color_empty_focus: (p.surface4),
+                        color_empty: (p.extra_muted), color_empty_hover: (p.extra_muted), color_empty_focus: (p.extra_muted),
                         text_style: { font_size: (size) }
                     }
                     draw_cursor: { color: (p.foreground) }

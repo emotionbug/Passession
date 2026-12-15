@@ -787,6 +787,10 @@ pub enum HitTarget {
         index: usize,
     },
     Toggle(String),
+    MarkdownTab {
+        key: String,
+        index: usize,
+    },
     /// Show or fold the work of the finished turn under the prompt with this key.
     FoldTurn(String),
     /// Export the exact currently rendered Mermaid revision.
@@ -812,6 +816,10 @@ pub enum HitTarget {
     QuestionOption {
         key: String,
         index: usize,
+    },
+    QuestionPage {
+        key: String,
+        forward: bool,
     },
     QuestionDismiss {
         key: String,

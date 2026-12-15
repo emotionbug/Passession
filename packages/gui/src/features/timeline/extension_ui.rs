@@ -1,5 +1,6 @@
 //! Read-only OMP extension text around the native compose box, outside history.
 use super::canvas::{ChatKit, Font};
+use super::i18n::ta;
 use super::paint::Look;
 use makepad_widgets::*;
 use serde_json::Value;
@@ -18,14 +19,14 @@ enum Band {
     Below = 2,
 }
 
-fn lines(ui: &Value, band: Band) -> impl Iterator<Item = &str> {
+fn lines(ui: &Value, band: Band) -> impl Iterator<Item = (&str, &str)> {
     let statuses = ui["statuses"]
         .as_object()
         .filter(|_| matches!(band, Band::Status))
         .into_iter()
-        .flat_map(|entries| entries.values())
-        .filter_map(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+        .flat_map(|entries| entries.iter())
+        .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+        .filter(|(_, s)| !s.trim().is_empty());
     let widgets = ui["widgets"]
         .as_object()
         .into_iter()
@@ -36,7 +37,8 @@ fn lines(ui: &Value, band: Band) -> impl Iterator<Item = &str> {
             Band::Below => widget["placement"] == "belowEditor",
         })
         .flat_map(|widget| widget["lines"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str);
+        .filter_map(Value::as_str)
+        .map(|line| ("", line));
     statuses.chain(widgets)
 }
 
@@ -104,7 +106,7 @@ impl<'a> ExtensionDock<'a> {
             Band::Status => (Font::Regular, look.palette.muted),
             _ => (Font::Mono, look.palette.foreground),
         };
-        for (index, line) in lines(self.ui, band).take(visible).enumerate() {
+        for (index, (key, line)) in lines(self.ui, band).take(visible).enumerate() {
             let pos = dvec2(x, rect.pos.y + index as f64 * self.line_height);
             let room = if overflow && index + 1 == visible && width >= 20.0 {
                 kit.label_line(
@@ -122,7 +124,25 @@ impl<'a> ExtensionDock<'a> {
                 width
             };
             if room > 0.0 {
-                kit.label_line(cx, font, look.ui(13.0), 1.3, color, pos, line, room);
+                let localized = match key {
+                    "psess-watchdog" => line
+                        .strip_prefix("Quiet for 5+ min: ")
+                        .map(|ids| ta("agentControls.omp.quiet", &[("jobs", ids)])),
+                    "psess-compaction" => line
+                        .strip_prefix("Compaction on next prompt: ")
+                        .map(|details| ta("agentControls.omp.compaction", &[("details", details)])),
+                    _ => None,
+                };
+                kit.label_line(
+                    cx,
+                    font,
+                    look.ui(13.0),
+                    1.3,
+                    color,
+                    pos,
+                    localized.as_deref().unwrap_or(line),
+                    room,
+                );
             }
         }
     }
@@ -139,9 +159,18 @@ mod tests {
             "same":{"placement":"aboveEditor","lines":["top one","top two"]},
             "other":{"placement":"belowEditor","lines":["bottom"]}
         }});
-        assert_eq!(lines(&ui, Band::Status).collect::<Vec<_>>(), ["ready"]);
-        assert_eq!(lines(&ui, Band::Above).collect::<Vec<_>>(), ["top one", "top two"]);
-        assert_eq!(lines(&ui, Band::Below).collect::<Vec<_>>(), ["bottom"]);
+        assert_eq!(
+            lines(&ui, Band::Status).collect::<Vec<_>>(),
+            [("same", "ready")]
+        );
+        assert_eq!(
+            lines(&ui, Band::Above).collect::<Vec<_>>(),
+            [("", "top one"), ("", "top two")]
+        );
+        assert_eq!(
+            lines(&ui, Band::Below).collect::<Vec<_>>(),
+            [("", "bottom")]
+        );
         assert_eq!(distribute([1, 2, 1], 3), [1, 1, 1]);
         assert_eq!(distribute([0, 10, 0], 4), [0, 4, 0]);
         assert_eq!(distribute([1, 2, 1], 8), [1, 2, 1]);

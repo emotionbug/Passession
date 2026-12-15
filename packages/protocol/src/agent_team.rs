@@ -1,6 +1,7 @@
 //! The versioned, portable part of a project team. Host/project identity and
 //! runtime activation are deliberately not importable.
 
+use crate::providers::valid_omp_effort;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -53,38 +54,20 @@ impl Role {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Effort {
-    #[default]
-    Default,
-    Low,
-    Medium,
-    High,
-    Xhigh,
+/// Version 1 stores the provider's ID verbatim, reserving "default" for no override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Effort(pub String);
+
+impl Default for Effort {
+    fn default() -> Self {
+        Self("default".into())
+    }
 }
 
 impl Effort {
-    pub const ALL: [Self; 5] = [
-        Self::Default,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::Xhigh,
-    ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-        }
-    }
-
-    pub fn selection(self) -> Option<&'static str> {
-        (self != Self::Default).then(|| self.id())
+    pub fn selection(&self) -> Option<&str> {
+        (self.0 != "default").then_some(self.0.as_str())
     }
 }
 
@@ -123,6 +106,8 @@ pub enum InvalidTeam {
     Concurrency,
     #[error("Invalid model selector for {0:?}")]
     Model(Role),
+    #[error("Invalid effort ID for {0:?}")]
+    Effort(Role),
     #[error("Instructions for {0:?} are too large or contain a control character")]
     Instructions(Role),
 }
@@ -166,15 +151,14 @@ impl Team {
 
     /// Presets change effort and fan-out; they never discard instructions or a model choice.
     pub fn preset(&mut self, preset: Preset) {
-        use Effort::*;
         let (limit, efforts) = match preset {
-            Preset::Economy => (1, [Default, Low, Low, Low, Low]),
-            Preset::Balanced => (2, [Default, Low, Medium, Medium, Low]),
-            Preset::Quality => (4, [High, Medium, High, High, High]),
+            Preset::Economy => (1, ["default", "low", "low", "low", "low"]),
+            Preset::Balanced => (2, ["default", "low", "medium", "medium", "low"]),
+            Preset::Quality => (4, ["high", "medium", "high", "high", "high"]),
         };
         self.max_concurrent = limit;
         for (role, effort) in Role::ALL.into_iter().zip(efforts) {
-            self.role_mut(role).effort = effort;
+            effort.clone_into(&mut self.role_mut(role).effort.0);
         }
     }
 
@@ -195,6 +179,11 @@ impl Team {
             {
                 return Err(InvalidTeam::Model(role));
             }
+            if let Some(id) = assignment.effort.selection()
+                && !valid_omp_effort(id)
+            {
+                return Err(InvalidTeam::Effort(role));
+            }
             if assignment.instructions.len() > MAX_INSTRUCTIONS
                 || assignment
                     .instructions
@@ -205,5 +194,29 @@ impl Team {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn team_v1_keeps_provider_efforts_and_rejects_non_identifiers() {
+        let mut doc = json!(Team::default());
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["lead"]["effort"], "default");
+        doc["review"]["effort"] = json!("deep-v2");
+        let team: Team = serde_json::from_value(doc.clone()).unwrap();
+        team.validate().unwrap();
+        assert_eq!(team.lead.effort.selection(), None);
+        assert_eq!(team.review.effort.selection(), Some("deep-v2"));
+        assert_eq!(json!(team), doc);
+        for id in ["", "--config", "high\nmodel: evil", "high medium"] {
+            doc["review"]["effort"] = json!(id);
+            let team: Team = serde_json::from_value(doc.clone()).unwrap();
+            assert_eq!(team.validate(), Err(InvalidTeam::Effort(Role::Review)));
+        }
     }
 }

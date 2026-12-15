@@ -26,14 +26,20 @@ const CLEANUP: &str = r#"<form><p>현재 여유 공간은 <strong>3.1GiB</strong
 fn form_card_unchecks_defaults_that_the_user_cleared() {
     let mut mapper = Mapper::new("omp", "omp");
     let card = form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap();
+    let reply = mapper
+        .permission_response("form-1", &cleanup_selection(&card))
+        .unwrap();
     assert_eq!(
         reply,
         json!({"type":"extension_ui_response","id":"form-1","data":{"wine":"target","items":["latest_backup"]}})
     );
     assert!(mapper.pending_permissions().is_empty());
     assert!(mapper.drain_responses().is_empty());
-    assert!(mapper.permission_response("form-1", &cleanup_selection(&card)).is_err());
+    assert!(
+        mapper
+            .permission_response("form-1", &cleanup_selection(&card))
+            .is_err()
+    );
 
     let items = &card["input"]["questions"][1];
     assert_eq!(items["multiSelect"], true);
@@ -70,19 +76,27 @@ fn cleanup_selection(card: &Value) -> Value {
 fn untouched_form_keeps_its_defaults_but_explicitly_empty_choices_do_not() {
     let mut mapper = Mapper::new("omp", "omp");
     form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response("form-1",
-        &json!({"behavior":"allow","updatedInput":{"answers":{}}})).unwrap();
+    let reply = mapper
+        .permission_response(
+            "form-1",
+            &json!({"behavior":"allow","updatedInput":{"answers":{}}}),
+        )
+        .unwrap();
     assert_eq!(
         reply["data"],
         json!({"wine":"all","items":["codex_old","pkg_caches","old_daemon","review"]})
     );
 
     let card = form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response("form-1",
-        &json!({"behavior":"allow","updatedInput":{"selections":{
-            header(&card, 0): {"options":[]},
-            header(&card, 1): {"options":[]}
-        }}})).unwrap();
+    let reply = mapper
+        .permission_response(
+            "form-1",
+            &json!({"behavior":"allow","updatedInput":{"selections":{
+                header(&card, 0): {"options":[]},
+                header(&card, 1): {"options":[]}
+            }}}),
+        )
+        .unwrap();
     assert_eq!(reply["data"], json!({"items":[]}));
 }
 
@@ -97,8 +111,14 @@ fn ui_updates_preserve_the_form_before_during_and_after_submission() {
         let card = form_card(&mut mapper, CLEANUP);
         mapper.map(&update);
         assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
-        let reply = mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap();
-        assert_eq!(reply["data"], json!({"wine":"target","items":["latest_backup"]}), "{method}");
+        let reply = mapper
+            .permission_response("form-1", &cleanup_selection(&card))
+            .unwrap();
+        assert_eq!(
+            reply["data"],
+            json!({"wine":"target","items":["latest_backup"]}),
+            "{method}"
+        );
         mapper.map(&update);
         assert!(mapper.pending_permissions().is_empty());
         assert!(mapper.drain_responses().is_empty());
@@ -127,9 +147,14 @@ fn joined_answer(card: &Value) -> Value {
 fn joined_answers_keep_comma_labels_custom_text_and_numeric_values() {
     let mut mapper = Mapper::new("omp", "omp");
     let card = form_card(&mut mapper, JOINED);
-    let reply = mapper.permission_response("form-1", &joined_answer(&card)).unwrap();
+    let reply = mapper
+        .permission_response("form-1", &joined_answer(&card))
+        .unwrap();
     // The RPC host accepts numeric fields as strings and coerces them itself.
-    assert_eq!(reply["data"], json!({"store":"Postgres, managed","extras":["ab","extra, text"],"days":"45"}));
+    assert_eq!(
+        reply["data"],
+        json!({"store":"Postgres, managed","extras":["ab","extra, text"],"days":"45"})
+    );
     assert_eq!(card["input"]["questions"][2]["defaultText"], "30");
 }
 
@@ -142,12 +167,18 @@ fn aborted_omp_turn_withdraws_dialogs_even_without_a_cancel_frame() {
         "messages":[{"role":"assistant","stopReason":"aborted"}]}));
     assert_eq!(events.last().unwrap()["type"], "turn_canceled");
     assert!(!mapper.has_pending_permissions());
-    assert!(mapper.permission_response("form-1", &json!({"behavior":"allow"})).is_err());
+    assert!(
+        mapper
+            .permission_response("form-1", &json!({"behavior":"allow"}))
+            .is_err()
+    );
     mapper.begin_turn("next");
     let mut dialog = form_dialog("<form><textarea name='notes'></textarea></form>");
     dialog["id"] = json!("form-1");
     mapper.map(&dialog);
-    let reply = mapper.permission_response("form-1", &json!({"behavior":"allow"})).unwrap();
+    let reply = mapper
+        .permission_response("form-1", &json!({"behavior":"allow"}))
+        .unwrap();
     assert_eq!(reply["data"], json!({"notes":""}));
 }
 
@@ -163,10 +194,19 @@ fn agent_cancel_withdraws_only_its_form_card() {
     );
     assert_eq!(events[0]["type"], "permission_resolved");
     assert_eq!(events[0]["requestId"], "form-1");
-    assert!(mapper.permission_response("form-1", &json!({"behavior":"allow"})).is_err());
+    assert!(
+        mapper
+            .permission_response("form-1", &json!({"behavior":"allow"}))
+            .is_err()
+    );
     assert_eq!(mapper.pending_permissions()[0]["id"], "form-2");
-    let reply = mapper.permission_response("form-2", &json!({"behavior":"allow"})).unwrap();
-    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-2","data":{"notes":""}}));
+    let reply = mapper
+        .permission_response("form-2", &json!({"behavior":"allow"}))
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response","id":"form-2","data":{"notes":""}})
+    );
     assert!(mapper.pending_permissions().is_empty());
     assert!(mapper.drain_responses().is_empty());
 }
@@ -202,12 +242,28 @@ fn omp_booldeck_answers_are_explicit_booleans_and_skips_are_absent() {
     assert_eq!(questions.len(), 3);
     assert!(card["input"]["html"].is_null());
     assert_eq!(questions[0]["name"], "refactor");
-    assert_eq!(questions[0]["question"], "Review changes\n\nInclude the refactor?\n\nNo behavior change.");
-    assert_eq!(questions[1]["options"], json!([{"label":"Keep"},{"label":"Later"}]));
+    assert_eq!(
+        questions[0]["question"],
+        "Review changes\n\nInclude the refactor?\n\nNo behavior change."
+    );
+    assert_eq!(
+        questions[1]["options"],
+        json!([{"label":"Keep"},{"label":"Later"}])
+    );
     assert_eq!(questions[2]["header"], "Include the fixture?");
-    assert!(questions.iter().all(|q| q["allowEmpty"] == true
-        && q["options"].as_array().unwrap().iter().all(|option| option["default"].is_null())));
-    for options in [json!(["Unexpected"]), json!([true]), json!(["Keep", "Drop"])] {
+    assert!(questions.iter().all(|q| {
+        q["allowEmpty"] == true
+            && q["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|option| option["default"].is_null())
+    }));
+    for options in [
+        json!(["Unexpected"]),
+        json!([true]),
+        json!(["Keep", "Drop"]),
+    ] {
         let invalid = json!({"behavior":"allow","updatedInput":{
             "selections":{header(&card, 0):{"options":options}}
         }});
@@ -219,11 +275,17 @@ fn omp_booldeck_answers_are_explicit_booleans_and_skips_are_absent() {
         header(&card, 1): {"options":["Later"]},
         header(&card, 2): {"options":[]}
     }}});
-    assert_eq!(mapper.permission_response("form-1", &answer).unwrap(),
-        json!({"type":"extension_ui_response","id":"form-1","data":{"refactor":true,"docs":false}}));
+    assert_eq!(
+        mapper.permission_response("form-1", &answer).unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","data":{"refactor":true,"docs":false}})
+    );
     form_card(&mut mapper, HTML);
-    assert_eq!(mapper.permission_response("form-1", &json!({"behavior":"deny"})).unwrap(),
-        json!({"type":"extension_ui_response","id":"form-1","cancelled":true}));
+    assert_eq!(
+        mapper
+            .permission_response("form-1", &json!({"behavior":"deny"}))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","cancelled":true})
+    );
     let (_, record) = super::record(HTML, &[json!({"name":"refactor","answer":"Keep"})]).unwrap();
     assert!(record.contains("No behavior change.\nKeep"));
 }
@@ -243,16 +305,34 @@ fn omp_form_dialogs_keep_their_ids_across_parallel_tool_events() {
     next["id"] = json!("form-2");
     mapper.map(&next);
     assert_eq!(mapper.pending_permissions().len(), 3);
-    assert_eq!(mapper.permission_response("form-1",
-        &json!({"behavior":"allow","updatedInput":{"answers":{"Team":"Platform"}}})).unwrap(),
-        json!({"type":"extension_ui_response","id":"form-1","data":{"team":"Platform"}}));
-    mapper.map(&json!({"type":"tool_execution_end","toolCallId":"ask-1","toolName":"ask",
-        "result":{"content":[],"details":{"answers":[]}},"isError":false}));
-    assert_eq!(mapper.permission_response("form-2",
-        &json!({"behavior":"allow","updatedInput":{"answers":{"Project":"Passession"}}})).unwrap(),
-        json!({"type":"extension_ui_response","id":"form-2","data":{"project":"Passession"}}));
-    assert_eq!(mapper.permission_response("approval", &json!({"behavior":"deny"})).unwrap(),
-        json!({"type":"extension_ui_response","id":"approval","value":"Deny"}));
+    assert_eq!(
+        mapper
+            .permission_response(
+                "form-1",
+                &json!({"behavior":"allow","updatedInput":{"answers":{"Team":"Platform"}}})
+            )
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"form-1","data":{"team":"Platform"}})
+    );
+    mapper.map(
+        &json!({"type":"tool_execution_end","toolCallId":"ask-1","toolName":"ask",
+        "result":{"content":[],"details":{"answers":[]}},"isError":false}),
+    );
+    assert_eq!(
+        mapper
+            .permission_response(
+                "form-2",
+                &json!({"behavior":"allow","updatedInput":{"answers":{"Project":"Passession"}}})
+            )
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"form-2","data":{"project":"Passession"}})
+    );
+    assert_eq!(
+        mapper
+            .permission_response("approval", &json!({"behavior":"deny"}))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"approval","value":"Deny"})
+    );
     assert!(mapper.pending_permissions().is_empty());
 }
 
@@ -266,9 +346,10 @@ fn omp_malformed_forms_are_cancelled_without_guessing_answers() {
     ] {
         let mut mapper = Mapper::new("omp", "omp");
         assert!(mapper.map(&form_dialog(html)).is_empty());
-        assert_eq!(mapper.drain_responses(), vec![
-            json!({"type":"extension_ui_response","id":"form-1","cancelled":true})
-        ]);
+        assert_eq!(
+            mapper.drain_responses(),
+            vec![json!({"type":"extension_ui_response","id":"form-1","cancelled":true})]
+        );
     }
 }
 
@@ -280,13 +361,19 @@ fn omp_legacy_question_arguments_still_arrive_as_one_native_form() {
         "options":[{"label":"A, B","description":"local"},{"label":"C"}],"recommended":0}]});
     const HTML: &str = r#"<form><fieldset><legend>Pick</legend><label><input type="checkbox" name="pick" value="A, B" checked> A, B — local</label><label><input type="checkbox" name="pick" value="C"> C</label></fieldset></form>"#;
     let mut mapper = Mapper::new("omp", "omp");
-    mapper.map(&json!({"type":"message_end","message":{"role":"assistant","content":[
-        {"type":"toolCall","id":"ask-1","name":"ask","arguments":args}
-    ]}}));
+    mapper.map(
+        &json!({"type":"message_end","message":{"role":"assistant","content":[
+            {"type":"toolCall","id":"ask-1","name":"ask","arguments":args}
+        ]}}),
+    );
     let card = form_card(&mut mapper, HTML);
-    mapper.map(&json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":args}));
-    assert_eq!(card["input"]["questions"][0]["options"][0],
-        json!({"label":"A, B — local","default":true}));
+    mapper.map(
+        &json!({"type":"tool_execution_start","toolCallId":"ask-1","toolName":"ask","args":args}),
+    );
+    assert_eq!(
+        card["input"]["questions"][0]["options"][0],
+        json!({"label":"A, B — local","default":true})
+    );
     // An extension's ordinary select can independently use the same title and labels.
     let events = mapper.map(&json!({"type":"extension_ui_request","id":"select-1",
         "method":"select","title":"Pick","options":["A, B","Other (type your own)"]}));
@@ -296,7 +383,10 @@ fn omp_legacy_question_arguments_still_arrive_as_one_native_form() {
         json!({"type":"extension_ui_response","id":"select-1","value":"Other (type your own)"}));
     let reply = mapper.permission_response("form-1", &json!({"behavior":"allow",
         "updatedInput":{"selections":{"Pick":{"options":["A, B — local","C"],"other":"my choice"}}}})).unwrap();
-    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-1","data":{"pick":["A, B","C","my choice"]}}));
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response","id":"form-1","data":{"pick":["A, B","C","my choice"]}})
+    );
     assert!(mapper.drain_responses().is_empty());
 }
 
@@ -404,12 +494,18 @@ fn html_form_data_answers_the_form_dialog() {
 fn html_form_data_accepts_radio_other_and_omits_cleared_defaults() {
     let mut mapper = Mapper::new("omp", "omp");
     form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response("form-1",
-        &html_answer(json!({"items":[]}), json!({"wine":"Only logs"}))).unwrap();
+    let reply = mapper
+        .permission_response(
+            "form-1",
+            &html_answer(json!({"items":[]}), json!({"wine":"Only logs"})),
+        )
+        .unwrap();
     assert_eq!(reply["data"], json!({"wine":"Only logs","items":[]}));
 
     form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response("form-1", &html_answer(json!({}), json!({}))).unwrap();
+    let reply = mapper
+        .permission_response("form-1", &html_answer(json!({}), json!({})))
+        .unwrap();
     assert_eq!(reply["data"], json!({"items":[]}));
 }
 
@@ -464,12 +560,17 @@ fn omp_forms_with_same_name_choices_accept_answers_by_question() {
         assert!(card["input"].get("html").is_none());
         let ambiguous = html_answer(json!({"mode":["  custom mode","write"]}), json!({}));
         assert!(mapper.permission_response("form-1", &ambiguous).is_err());
-        let reply = mapper.permission_response("form-1", &json!({"behavior":"allow",
-            "updatedInput":{"selections":{
-                header(&card, 0):{"options":[],"other":"  custom mode"},
-                header(&card, 1):{"options":options}
-            }}
-        })).unwrap();
+        let reply = mapper
+            .permission_response(
+                "form-1",
+                &json!({"behavior":"allow",
+                    "updatedInput":{"selections":{
+                        header(&card, 0):{"options":[],"other":"  custom mode"},
+                        header(&card, 1):{"options":options}
+                    }}
+                }),
+            )
+            .unwrap();
         assert_eq!(reply["data"], json!({"mode":expected}));
     }
 }
@@ -515,7 +616,10 @@ fn omp_forms_refuse_bad_value_shapes_and_allow_a_corrected_reply() {
         json!({"behavior":"allow","updatedInput":{"selections":{"Mode":{"options":["Read"],"other":"custom"}}}}),
         json!({"behavior":"allow","updatedInput":{"selections":{"Notes":{"options":["stray"]}}}}),
     ] {
-        assert!(mapper.permission_response("form-1", &wrong).is_err(), "{wrong}");
+        assert!(
+            mapper.permission_response("form-1", &wrong).is_err(),
+            "{wrong}"
+        );
         assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
         assert!(mapper.drain_responses().is_empty());
     }
@@ -524,7 +628,99 @@ fn omp_forms_refuse_bad_value_shapes_and_allow_a_corrected_reply() {
             "selections":{"Mode":{"options":["Write"]},"Notes":{"options":[],"other":"  indent\n\n"}}
         }}))
         .unwrap();
-    assert_eq!(reply["data"], json!({"mode":"write","notes":"  indent\n\n"}));
+    assert_eq!(
+        reply["data"],
+        json!({"mode":"write","notes":"  indent\n\n"})
+    );
+}
+
+#[test]
+fn omp_search_select_round_trips_each_rpc_page_and_query_by_its_own_id() {
+    let mut mapper = Mapper::new("omp", "omp");
+    let select = |id: &str, options: &[&str]| {
+        json!({"type":"extension_ui_request","method":"select","id":id,
+            "title":"Open pull requests","options":options})
+    };
+    let pick = |label: &str| json!({"behavior":"allow","updatedInput":{"selections":{"Response":{"options":[label]}}}});
+    let search = "Search open pull requests…";
+    mapper.map(&select("first", &["#1", "Load more…", search]));
+    assert!(mapper.permission_response("first", &pick("#2")).is_err());
+    assert_eq!(
+        mapper
+            .permission_response("first", &pick("Load more…"))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"first","value":"Load more…"})
+    );
+    assert!(mapper.pending_permissions().is_empty());
+
+    mapper.map(&select("more", &["#1", "#2", search]));
+    assert!(mapper.permission_response("first", &pick("#1")).is_err());
+    assert_eq!(
+        mapper.permission_response("more", &pick(search)).unwrap(),
+        json!({"type":"extension_ui_response","id":"more","value":search})
+    );
+    mapper
+        .map(&json!({"type":"extension_ui_request","method":"input","id":"query","title":search}));
+    assert_eq!(
+        mapper
+            .permission_response(
+                "query",
+                &json!({"behavior":"allow",
+            "updatedInput":{"selections":{"Response":{"other":" #42 "}}}})
+            )
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"query","value":" #42 "})
+    );
+    let label = "  #42, Fix spacing  ";
+    mapper.map(&select("filtered", &[label, search]));
+    assert_eq!(
+        mapper
+            .permission_response("filtered", &pick(label))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"filtered","value":label})
+    );
+    mapper.map(&select("cancel", &[search]));
+    assert_eq!(
+        mapper
+            .permission_response("cancel", &json!({"behavior":"deny"}))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"cancel","cancelled":true})
+    );
+    assert!(mapper.drain_responses().is_empty());
+}
+
+#[test]
+fn omp_search_select_preserves_positional_hints_but_only_accepts_one_label() {
+    let mut mapper = Mapper::new("omp", "omp");
+    let events = mapper.map(
+        &json!({"type":"extension_ui_request","method":"select","id":"choices",
+        "title":"Pick","options":["First","Second","Done selecting"],
+        "optionDetails":[{},{"description":"Second description"},{}],
+        "initialIndex":1,"selectionMarker":"checkbox","checkedIndices":[0,1],"markableCount":2}),
+    );
+    let request = &events[0]["request"];
+    assert_eq!(request["metadata"]["initialIndex"], 1);
+    assert_eq!(request["metadata"]["selectionMarker"], "checkbox");
+    assert_eq!(request["metadata"]["checkedIndices"], json!([0, 1]));
+    assert_eq!(request["metadata"]["markableCount"], 2);
+    let question = &request["input"]["questions"][0];
+    assert_eq!(question["multiSelect"], false);
+    assert_eq!(
+        question["options"][1],
+        json!({"label":"Second","description":"Second description"})
+    );
+    let answer = |options: Value| json!({"behavior":"allow","updatedInput":{"selections":{"Response":{"options":options}}}});
+    assert!(
+        mapper
+            .permission_response("choices", &answer(json!(["First", "Second"])))
+            .is_err()
+    );
+    assert_eq!(
+        mapper
+            .permission_response("choices", &answer(json!(["Second"])))
+            .unwrap(),
+        json!({"type":"extension_ui_response","id":"choices","value":"Second"})
+    );
 }
 
 #[test]
@@ -545,10 +741,22 @@ fn omp_extension_dialog_retries_do_not_consume_parallel_requests() {
     assert_eq!(pending.len(), 5);
     for (id, invalid) in [
         ("select", json!({"behavior":"allow"})),
-        ("select", json!({"behavior":"allow","updatedInput":{"answers":{"Other header":"C"}}})),
-        ("select", json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Not an option"}}})),
-        ("confirm", json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Maybe"}}})),
-        ("editor", json!({"behavior":"allow","updatedInput":{"answers":{"Response":false}}})),
+        (
+            "select",
+            json!({"behavior":"allow","updatedInput":{"answers":{"Other header":"C"}}}),
+        ),
+        (
+            "select",
+            json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Not an option"}}}),
+        ),
+        (
+            "confirm",
+            json!({"behavior":"allow","updatedInput":{"answers":{"Response":"Maybe"}}}),
+        ),
+        (
+            "editor",
+            json!({"behavior":"allow","updatedInput":{"answers":{"Response":false}}}),
+        ),
     ] {
         assert!(mapper.permission_response(id, &invalid).is_err());
         assert_eq!(mapper.pending_permissions(), pending);
@@ -578,8 +786,13 @@ fn omp_extension_dialog_retries_do_not_consume_parallel_requests() {
         assert_eq!(mapper.permission_response(id, &response).unwrap(), expected);
     }
     assert_eq!(mapper.pending_permissions(), vec![pending[0].clone()]);
-    let reply = mapper.permission_response("form-1", &cleanup_selection(&pending[0])).unwrap();
-    assert_eq!(reply["data"], json!({"wine":"target","items":["latest_backup"]}));
+    let reply = mapper
+        .permission_response("form-1", &cleanup_selection(&pending[0]))
+        .unwrap();
+    assert_eq!(
+        reply["data"],
+        json!({"wine":"target","items":["latest_backup"]})
+    );
     assert!(mapper.pending_permissions().is_empty());
 }
 
@@ -589,20 +802,34 @@ fn omp_secret_extension_input_is_cancelled_without_exposing_its_prompt() {
     let card = form_card(&mut mapper, CLEANUP);
     let events = mapper.map(&json!({"type":"extension_ui_request","id":"secret","method":"input",
         "title":"Private title","placeholder":"Private hint","prefill":"Private value","secret":true}));
-    assert_eq!(events[0]["item"], json!({"type":"notification","level":"warning",
-        "message":"Passession cannot collect this secret. Enter it in standalone OMP."}));
+    assert_eq!(
+        events[0]["item"],
+        json!({"type":"notification","level":"warning",
+        "message":"Passession cannot collect this secret. Enter it in standalone OMP."})
+    );
     assert_eq!(mapper.pending_permissions(), vec![card]);
-    assert_eq!(mapper.drain_responses(), vec![
-        json!({"type":"extension_ui_response","id":"secret","cancelled":true})
-    ]);
-    let oauth = mapper.map(&json!({"type":"extension_ui_request","id":"oauth","method":"input",
-        "title":"Paste the redirect URL","secret":false}));
+    assert_eq!(
+        mapper.drain_responses(),
+        vec![json!({"type":"extension_ui_response","id":"secret","cancelled":true})]
+    );
+    let oauth = mapper.map(
+        &json!({"type":"extension_ui_request","id":"oauth","method":"input",
+        "title":"Paste the redirect URL","secret":false}),
+    );
     assert_eq!(oauth[0]["type"], "permission_requested");
-    let reply = mapper.permission_response("oauth", &json!({"behavior":"allow","updatedInput":{
-        "answers":{"Response":"http://127.0.0.1/callback?code=example"}
-    }})).unwrap();
-    assert_eq!(reply, json!({"type":"extension_ui_response","id":"oauth",
-        "value":"http://127.0.0.1/callback?code=example"}));
+    let reply = mapper
+        .permission_response(
+            "oauth",
+            &json!({"behavior":"allow","updatedInput":{
+                "answers":{"Response":"http://127.0.0.1/callback?code=example"}
+            }}),
+        )
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response","id":"oauth",
+        "value":"http://127.0.0.1/callback?code=example"})
+    );
 }
 
 #[test]
@@ -632,10 +859,16 @@ fn form_images_named_by_path_reach_the_card_inline() {
 fn dismissed_form_cancels_the_ask() {
     let mut mapper = Mapper::new("omp", "omp");
     form_card(&mut mapper, CLEANUP);
-    let reply = mapper.permission_response(
-        "form-1", &json!({"behavior":"deny","message":"Dismissed by user"})
-    ).unwrap();
-    assert_eq!(reply, json!({"type":"extension_ui_response","id":"form-1","cancelled":true}));
+    let reply = mapper
+        .permission_response(
+            "form-1",
+            &json!({"behavior":"deny","message":"Dismissed by user"}),
+        )
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"type":"extension_ui_response","id":"form-1","cancelled":true})
+    );
     assert!(mapper.pending_permissions().is_empty());
 }
 
@@ -647,7 +880,12 @@ fn invalid_answer_keeps_the_card_pending() {
     assert!(mapper.permission_response("form-1", &wrong).is_err());
     assert_eq!(mapper.pending_permissions(), vec![card.clone()]);
     assert!(mapper.drain_responses().is_empty());
-    assert_eq!(mapper.permission_response("form-1", &cleanup_selection(&card)).unwrap()["data"]["wine"], "target");
+    assert_eq!(
+        mapper
+            .permission_response("form-1", &cleanup_selection(&card))
+            .unwrap()["data"]["wine"],
+        "target"
+    );
 }
 
 const ADVISORY: &str = "<form><fieldset><legend>Channel</legend>\
@@ -659,13 +897,25 @@ const ADVISORY: &str = "<form><fieldset><legend>Channel</legend>\
 #[test]
 fn form_rules_are_advisory_from_the_first_dialog() {
     for (answer, expected) in [
-        (json!({"behavior":"allow","updatedInput":{"answers":{}}}), json!({"name":"","hours":"36"})),
-        (html_answer(json!({"name":["UPPER 7"],"hours":["72"]}), json!({})), json!({"name":"UPPER 7","hours":"72"})),
+        (
+            json!({"behavior":"allow","updatedInput":{"answers":{}}}),
+            json!({"name":"","hours":"36"}),
+        ),
+        (
+            html_answer(json!({"name":["UPPER 7"],"hours":["72"]}), json!({})),
+            json!({"name":"UPPER 7","hours":"72"}),
+        ),
     ] {
         let mut mapper = Mapper::new("omp", "omp");
         let card = form_card(&mut mapper, ADVISORY);
         assert_eq!(card["metadata"]["formRulesAdvisory"], true);
-        assert!(card["input"]["questions"].as_array().unwrap().iter().all(|q| q["allowEmpty"] == true));
+        assert!(
+            card["input"]["questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|q| q["allowEmpty"] == true)
+        );
         assert_eq!(
             mapper.permission_response("form-1", &answer).unwrap(),
             json!({"type":"extension_ui_response","id":"form-1","data":expected})
@@ -697,15 +947,36 @@ line</textarea>
     let mut mapper = Mapper::new("omp", "omp");
     let card = form_card(&mut mapper, HTML);
     let questions = card["input"]["questions"].as_array().unwrap();
-    let headers: Vec<_> = questions.iter().map(|q| q["header"].as_str().unwrap()).collect();
-    assert_eq!(headers, ["Display name", "email address", "By aria", "Size", "Choose colours", "Qty", "notes", "I agree"]);
+    let headers: Vec<_> = questions
+        .iter()
+        .map(|q| q["header"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            "Display name",
+            "email address",
+            "By aria",
+            "Size",
+            "Choose colours",
+            "Qty",
+            "notes",
+            "I agree"
+        ]
+    );
     assert_eq!(questions[0]["question"], "Intro text.\n\nDisplay name");
     assert_eq!(questions[1]["placeholder"], "a@b");
     assert_eq!(questions[6]["defaultText"], "line");
     assert_eq!(questions[3]["allowOther"], false);
-    assert_eq!(questions[3]["options"], json!([{"label":"Small","default":true},{"label":"Large"}]));
+    assert_eq!(
+        questions[3]["options"],
+        json!([{"label":"Small","default":true},{"label":"Large"}])
+    );
     assert_eq!(questions[4]["allowOther"], false);
-    assert_eq!(questions[4]["options"], json!([{"label":"Red"},{"label":"Red (2)"},{"label":"Other colour"}]));
+    assert_eq!(
+        questions[4]["options"],
+        json!([{"label":"Red"},{"label":"Red (2)"},{"label":"Other colour"}])
+    );
 }
 
 #[test]
@@ -799,20 +1070,32 @@ fn installed_omp_accepts_psess_answers() {
     use std::process::{Command, Stdio};
     type FormCase = (&'static str, fn(&Value) -> Value, Value);
     let cases: [FormCase; 3] = [
-        (CLEANUP, cleanup_selection, json!([
-            {"name":"wine","question":"Passession Wine 범위","answer":"빌드 결과 target만"},
-            {"name":"items","question":"추가 정리 항목","answer":"최신 롤백 백업"}
-        ])),
-        (JOINED, joined_answer, json!([
-            {"name":"store","question":"Store","answer":"Other: Postgres, managed"},
-            {"name":"extras","question":"Extras","answer":"A, B, Other: extra, text"},
-            {"name":"days","question":"Days","answer":"45"}
-        ])),
-        (ADVISORY, |_| json!({"behavior":"allow"}), json!([
-            {"name":"channel","question":"Channel","answer":""},
-            {"name":"name","question":"Release name","answer":""},
-            {"name":"hours","question":"Rollout hours","answer":"36"}
-        ])),
+        (
+            CLEANUP,
+            cleanup_selection,
+            json!([
+                {"name":"wine","question":"Passession Wine 범위","answer":"빌드 결과 target만"},
+                {"name":"items","question":"추가 정리 항목","answer":"최신 롤백 백업"}
+            ]),
+        ),
+        (
+            JOINED,
+            joined_answer,
+            json!([
+                {"name":"store","question":"Store","answer":"Other: Postgres, managed"},
+                {"name":"extras","question":"Extras","answer":"A, B, Other: extra, text"},
+                {"name":"days","question":"Days","answer":"45"}
+            ]),
+        ),
+        (
+            ADVISORY,
+            |_| json!({"behavior":"allow"}),
+            json!([
+                {"name":"channel","question":"Channel","answer":""},
+                {"name":"name","question":"Release name","answer":""},
+                {"name":"hours","question":"Rollout hours","answer":"36"}
+            ]),
+        ),
     ];
     for (html, response, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -847,10 +1130,7 @@ fn installed_omp_accepts_psess_answers() {
                 continue;
             };
             if frame["type"] == "tool_execution_start" && frame["toolName"] == "ask" {
-                assert_eq!(
-                    frame["args"]["html"], html,
-                    "the model changed the form"
-                );
+                assert_eq!(frame["args"]["html"], html, "the model changed the form");
             }
             if frame["type"] == "tool_execution_end" && frame["toolName"] == "ask" {
                 answers = Some(frame["result"]["details"]["answers"].clone());

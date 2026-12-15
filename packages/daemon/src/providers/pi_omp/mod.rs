@@ -5,7 +5,9 @@ mod events;
 pub(crate) use events::Mapper;
 pub(crate) mod extension_ui;
 mod history;
-pub(crate) use history::{config_root, lexical_path, omp_worker_usage, session_profile_flag};
+pub(crate) use history::{
+    config_root, lexical_path, omp_worker_usage, recorded_model_preset, session_profile_flag,
+};
 mod host_tools;
 mod launch;
 mod prompt;
@@ -276,27 +278,27 @@ impl AgentProvider for JsonlProvider {
                 runtime.request_with_timeout(json!({"type":"get_available_models"}), None),
             )
             .await?;
-            let state = if self.spec.family == "pi" {
-                refresh_activity("get_state", runtime.request(json!({"type":"get_state"}))).await?
-            } else {
-                Value::Null
-            };
-            let models = available["models"]
+            let rows = available["models"]
                 .as_array()
-                .ok_or_else(|| anyhow!("Provider returned no model list"))?
-                .iter()
-                .map(|model| {
-                    let mut mapped =
-                        catalog::model(model, &self.spec.id, self.spec.family == "omp");
-                    if self.spec.family == "pi"
-                        && model["id"] == state["model"]["id"]
-                        && model["provider"] == state["model"]["provider"]
-                    {
-                        mapped["isDefault"] = json!(true);
-                    }
-                    mapped
-                })
-                .collect::<Vec<_>>();
+                .ok_or_else(|| anyhow!("Provider returned no model list"))?;
+            let models = if self.spec.family == "omp" {
+                catalog::omp_models(&runtime, &self.spec.id, rows, true).await?
+            } else {
+                let state =
+                    refresh_activity("get_state", runtime.request(json!({"type":"get_state"})))
+                        .await?;
+                rows.iter()
+                    .map(|model| {
+                        let mut mapped = catalog::model(model, &self.spec.id, false, None);
+                        if model["id"] == state["model"]["id"]
+                            && model["provider"] == state["model"]["provider"]
+                        {
+                            mapped["isDefault"] = json!(true);
+                        }
+                        mapped
+                    })
+                    .collect()
+            };
             Ok(json!({"models":models,"modes":catalog::modes(self.spec.family=="omp")}))
         }
         .await;
@@ -398,8 +400,20 @@ impl AgentProvider for JsonlProvider {
                 .ok_or_else(|| anyhow!("Import requires cwd"))?,
             &stored_config,
         );
+        // A fork before the first model setting can have no recorded effort.
+        // Only that import inherits an explicit selection from its source.
+        let inherit_effort = self.spec.family == "omp"
+            && input["labels"]["passession.fork-of"].is_string()
+            && descriptor["thinkingOptionId"].is_null()
+            && descriptor["modelPreset"].is_null();
         let session = self
-            .resume_session(persistence.clone(), config, context, json!({}), sink)
+            .resume_session(
+                persistence.clone(),
+                config,
+                context,
+                json!({"inheritForkEffort":inherit_effort}),
+                sink,
+            )
             .await?;
         let cancel = CancellationToken::new();
         let (history_sink, mut receiver) = EventSink::channel(256, cancel.clone());

@@ -216,6 +216,9 @@ fn append_text(previous: &mut Rc<Value>, row: &Value, chunk: &str) {
         .get_mut("item")
         .and_then(Value::as_object_mut)
         .expect("text item");
+    if let Some(request) = row["item"].get("ompRequest") {
+        item.insert("ompRequest".into(), request.clone());
+    }
     match item.get_mut("text") {
         Some(Value::String(text)) => text.push_str(chunk),
         _ => {
@@ -377,10 +380,13 @@ impl TimelineFold {
                 ) =>
             {
                 // Any outcome settles the pending compaction marker.
-                let pending = self.entries[self.compaction_from..].iter().position(|entry| {
-                    let existing = get(entry, "item");
-                    get(existing, "type") == "compaction" && get(existing, "status") == "loading"
-                });
+                let pending = self.entries[self.compaction_from..]
+                    .iter()
+                    .position(|entry| {
+                        let existing = get(entry, "item");
+                        get(existing, "type") == "compaction"
+                            && get(existing, "status") == "loading"
+                    });
                 if let Some(offset) = pending {
                     let index = self.compaction_from + offset;
                     self.compaction_from = index + 1;
@@ -405,19 +411,23 @@ impl TimelineFold {
                 self.compaction_from = self.entries.len();
             }
             "assistant_message" | "reasoning" => {
-                // normalizeChunk: carriage returns dropped; an empty chunk adds nothing.
+                // A terminal OMP chunk can carry just the request facts.
+                let closes_request = item.get("ompRequest").is_some();
                 let text = str_of(get(item, "text"));
                 let chunk = if text.contains('\r') {
                     Cow::Owned(text.replace('\r', ""))
                 } else {
                     Cow::Borrowed(text)
                 };
-                if chunk.is_empty() {
+                if chunk.is_empty() && !closes_request {
                     return;
                 }
                 if let Some(previous) = self.entries.last_mut() {
                     let old = get(previous, "item");
                     let extend = get(old, "type") == kind
+                        && old.get("ompRequest").is_none()
+                        && old["metadata"].get("ompStreamMessageId")
+                            == item["metadata"].get("ompStreamMessageId")
                         && (kind == "reasoning"
                             || get(item, "messageId").is_null()
                             || get(item, "messageId") == get(old, "messageId"));
@@ -426,8 +436,7 @@ impl TimelineFold {
                         return;
                     }
                 }
-                // A whitespace-only chunk never starts a message.
-                if chunk.trim().is_empty() {
+                if chunk.trim().is_empty() && !closes_request {
                     return;
                 }
                 let mut m = map(item).clone();
@@ -497,6 +506,28 @@ mod streaming_fold_tests {
     }
 
     #[test]
+    fn omp_request_closes_streamed_reply_without_repeating_text_or_merging_thoughts() {
+        let mut fold = TimelineFold::default();
+        fold.add("host", "agent", &chunk(1, "already visible", "id"));
+        let mut end = chunk(2, "", "id");
+        end["item"]["ompRequest"] = json!({"totalTokens":22});
+        fold.add("host", "agent", &end);
+        assert_eq!(fold.entries.len(), 1);
+        assert_eq!(fold.entries[0]["seqEnd"], 2);
+        assert_eq!(fold.entries[0]["item"]["text"], "already visible");
+        assert_eq!(fold.entries[0]["item"]["ompRequest"]["totalTokens"], 22);
+        for seq in [3, 4] {
+            let mut row = chunk(seq, "", "");
+            row["item"] =
+                json!({"type":"reasoning","text":"thought","ompRequest":{"totalTokens":seq}});
+            fold.add("host", "agent", &row);
+        }
+        assert_eq!(fold.entries.len(), 3);
+        assert_eq!(fold.entries[1]["item"]["ompRequest"]["totalTokens"], 3);
+        assert_eq!(fold.entries[2]["item"]["ompRequest"]["totalTokens"], 4);
+    }
+
+    #[test]
     fn streaming_append_preserves_published_snapshot_and_source_ranges() {
         let mut fold = TimelineFold::default();
         fold.add("host", "agent", &chunk(1, "한", "message"));
@@ -543,16 +574,26 @@ mod streaming_fold_tests {
         assert_eq!(after["item"]["status"], "completed");
         assert_eq!(after["item"]["detail"]["input"]["seq"], 9);
         assert_eq!(after["turnId"], "turn");
-        assert_eq!(after["sourceSeqRanges"][5], json!({"startSeq":11,"endSeq":11}));
+        assert_eq!(
+            after["sourceSeqRanges"][5],
+            json!({"startSeq":11,"endSeq":11})
+        );
     }
 
     #[test]
     fn compaction_outcomes_settle_in_order_across_history_cuts_and_replay() {
         let mut fold = TimelineFold::default();
-        let marker = |seq, status| json!({
-            "seqStart":seq, "seqEnd":seq, "item":{"type":"compaction", "status":status}
-        });
-        for (seq, status) in [(1, "completed"), (2, "loading"), (3, "loading"), (4, "failed")] {
+        let marker = |seq, status| {
+            json!({
+                "seqStart":seq, "seqEnd":seq, "item":{"type":"compaction", "status":status}
+            })
+        };
+        for (seq, status) in [
+            (1, "completed"),
+            (2, "loading"),
+            (3, "loading"),
+            (4, "failed"),
+        ] {
             fold.add("host", "agent", &marker(seq, status));
         }
         assert_eq!(fold.entries[1]["item"]["status"], "failed");

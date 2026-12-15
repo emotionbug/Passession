@@ -6,6 +6,8 @@
 //! deadline; a failed response re-enables the card (the question form also
 //! shows its alert).
 
+mod select;
+
 use super::canvas::*;
 use super::details::draw_details;
 use super::i18n::t;
@@ -15,17 +17,18 @@ use super::paint::Draw;
 use super::tools::{detail_blocks, detail_is_full_bleed};
 use makepad_widgets::*;
 use psess_gui_platform::webview::{WebTheme, WebView, WebViewOptions};
+use select::{Marker, Select};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 
 /// question-form-card-core.ts QuestionFormQuestion.
 #[derive(Clone, Debug)]
-pub struct Question {
+pub struct Question<'a> {
     pub question: String,
     pub header: String,
     answer_key: Option<String>,
     verbatim: bool,
-    pub options: Vec<Value>,
+    pub options: &'a [Value],
     pub multi_select: bool,
     pub allow_other: bool,
     pub allow_empty: bool,
@@ -37,7 +40,7 @@ pub struct Question {
     pub default_text: Option<String>,
 }
 
-impl Question {
+impl Question<'_> {
     fn answer_text<'a>(&self, text: &'a str) -> &'a str {
         if self.verbatim { text } else { text.trim() }
     }
@@ -101,7 +104,7 @@ fn rules_advisory(request: &Value) -> bool {
 }
 
 /// parseQuestionFormQuestions: None unless every question is well formed.
-pub fn questions(request: &Value) -> Option<Vec<Question>> {
+pub fn questions(request: &Value) -> Option<Vec<Question<'_>>> {
     let raw = get(get(request, "input"), "questions").as_array()?;
     if raw.is_empty() {
         return None;
@@ -140,7 +143,7 @@ pub fn questions(request: &Value) -> Option<Vec<Question>> {
             header: header.to_owned(),
             answer_key,
             verbatim: elicitation || (omp && options.is_empty()),
-            options: options.clone(),
+            options,
             multi_select,
             allow_other: is_true(get(q, "allowOther")) || is_true(get(q, "isOther")),
             allow_empty: is_true(get(q, "allowEmpty")),
@@ -158,6 +161,7 @@ pub fn questions(request: &Value) -> Option<Vec<Question>> {
 #[derive(Clone, Debug, Default)]
 pub struct CardState {
     pub request_id: String,
+    select: Option<Select>,
     pub selections: HashMap<usize, BTreeSet<usize>>,
     pub other_texts: HashMap<usize, String>,
     pub active_question: usize,
@@ -180,6 +184,9 @@ impl CardState {
             ..Default::default()
         };
         for (index, q) in questions(request).into_iter().flatten().enumerate() {
+            if index == 0 {
+                state.select = Select::new(get(request, "metadata"), q.options);
+            }
             if !q.default_options.is_empty() {
                 state.selections.insert(index, q.default_options);
             }
@@ -188,6 +195,37 @@ impl CardState {
             }
         }
         state
+    }
+
+    pub(super) fn is_select(&self) -> bool {
+        self.select.is_some()
+    }
+
+    pub(super) fn navigate_select(&mut self, key: KeyCode) {
+        if !self.pending
+            && let Some(select) = &mut self.select
+        {
+            let before = select.focus;
+            select.navigate(key);
+            if select.focus != before {
+                self.selections.remove(&0);
+            }
+        }
+    }
+
+    /// Enter in the filter accepts the focused option. A filter with no results
+    /// never submits the query, a now-hidden choice or a pinned action by default.
+    pub(super) fn accept_field(&mut self) -> bool {
+        if self.pending {
+            return false;
+        }
+        if let Some(select) = &self.select {
+            let Some(index) = select.focus else {
+                return false;
+            };
+            self.selections.insert(0, BTreeSet::from([index]));
+        }
+        true
     }
 
     pub fn is_answered(&self, q: &Question, index: usize) -> bool {
@@ -283,11 +321,24 @@ impl CardState {
 
     /// Option toggle; single-select advances to the next question.
     pub fn toggle(&mut self, q: &Question, index: usize, option: usize, count: usize) -> bool {
+        if self.pending {
+            return false;
+        }
+        if let Some(select) = &mut self.select {
+            if !select.visible().any(|i| i == option) {
+                return false;
+            }
+            select.focus = Some(option);
+        }
         let selected = self.selections.entry(index).or_default();
         if q.multi_select {
             if !selected.remove(&option) {
                 if q.answer_key.is_some() {
-                    let exclusive = |index| q.options.get(index).is_some_and(|o| is_true(get(o, "exclusive")));
+                    let exclusive = |index| {
+                        q.options
+                            .get(index)
+                            .is_some_and(|o| is_true(get(o, "exclusive")))
+                    };
                     if exclusive(option) {
                         selected.clear();
                     } else {
@@ -315,6 +366,14 @@ impl CardState {
     }
 
     pub fn set_other(&mut self, q: &Question, index: usize, text: &str) {
+        if self.pending {
+            return;
+        }
+        if let Some(select) = &mut self.select {
+            select.filter(q.options, text);
+            self.selections.remove(&index);
+            return;
+        }
         self.other_texts.insert(index, text.to_owned());
         if !q.multi_select && !text.is_empty() {
             self.selections.insert(index, BTreeSet::new());
@@ -380,7 +439,7 @@ pub enum CardField {
     Form(FormField),
 }
 
-/// The answer field the row draws (a native TextInput) for the active question.
+/// The native TextInput for the active question's answer or local option filter.
 pub struct AnswerField {
     pub rect: Rect,
     pub placeholder: String,
@@ -738,10 +797,23 @@ fn permission_card(
 
 fn elicitation_text(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, width: f64) -> f64 {
     let base = d.look.ui(14.0);
-    let laid = d.kit.layout(cx, Font::Regular, base,
-        d.look.typo.system_size(22.0) / base, text, Some(width), 0.0);
+    let laid = d.kit.layout(
+        cx,
+        Font::Regular,
+        base,
+        d.look.typo.system_size(22.0) / base,
+        text,
+        Some(width),
+        0.0,
+    );
     let height = laidout_size(&laid).y + 8.0;
-    d.kit.draw_laidout(cx, Font::Regular, d.look.palette.foreground, dvec2(x, y), &laid);
+    d.kit.draw_laidout(
+        cx,
+        Font::Regular,
+        d.look.palette.foreground,
+        dvec2(x, y),
+        &laid,
+    );
     d.canvas.add_run(laid, dvec2(x, y), Some('\n'));
     height
 }
@@ -952,58 +1024,115 @@ fn question_form(
         d.canvas
             .add_run(laid.clone(), dvec2(x + 24.0, cy), Some('\n'));
         cy += laidout_size(&laid).y + 4.0 + 12.0;
-        for (j, option) in q.options.iter().enumerate() {
-            if j > 0 {
+        let mut text_field =
+            |cx: &mut Cx2d, d: &mut Draw, y: f64, text: String, placeholder: String| {
+                let fh = base * 1.4 + 26.0;
+                let rect = rect_xywh(x + 12.0, y, inner, fh);
+                let highlighted = !text.is_empty();
+                d.kit.bordered(
+                    cx,
+                    rect,
+                    p.surface2,
+                    8.0,
+                    if highlighted {
+                        p.border_accent
+                    } else {
+                        p.border
+                    },
+                    1.0,
+                );
+                *field = Some(CardField::Answer(AnswerField {
+                    rect,
+                    placeholder,
+                    text,
+                    enabled: !state.pending,
+                    highlighted,
+                }));
+                fh
+            };
+        if let Some(select) = &state.select {
+            cy += text_field(
+                cx,
+                d,
+                cy,
+                select.query.clone(),
+                t("message.question.filterOptions"),
+            ) + 8.0;
+            cy += select.draw_pager(
+                cx,
+                d,
+                key,
+                state.pending,
+                rect_xywh(x + 12.0, cy, inner, 0.0),
+            );
+            if select.count() == 0 {
+                let empty = if select.query.trim().is_empty() {
+                    "common.empty.noOptions"
+                } else {
+                    "common.empty.noOptionsMatchSearch"
+                };
+                cy += d
+                    .kit
+                    .label(
+                        cx,
+                        Font::Regular,
+                        base,
+                        1.4,
+                        p.muted,
+                        dvec2(x + 24.0, cy),
+                        &t(empty),
+                        Some(inner - 24.0),
+                    )
+                    .y
+                    + 8.0;
+            }
+        }
+        let draw_option = |(row, j): (usize, usize)| {
+            if row > 0 {
                 cy += 4.0;
             }
+            let chosen = selected.contains(&j);
+            let marker = match &state.select {
+                Some(select) => select.marker(get(request, "metadata"), j, chosen),
+                None if q.multi_select => Marker::Checkbox(chosen),
+                None => Marker::Radio(chosen),
+            };
+            let focused = state
+                .select
+                .as_ref()
+                .is_some_and(|list| list.focus == Some(j));
             cy += question_option(
                 cx,
                 d,
                 key,
-                option,
+                &q.options[j],
                 j,
-                selected.contains(&j),
-                q.multi_select,
+                chosen,
+                marker,
+                focused,
                 state.pending,
                 x + 12.0,
                 cy,
                 inner,
             );
+        };
+        match &state.select {
+            Some(select) => select.visible().enumerate().for_each(draw_option),
+            None => (0..q.options.len()).enumerate().for_each(draw_option),
         }
-        if q.shows_text_input() {
+        if state.select.is_none() && q.shows_text_input() {
             if !q.options.is_empty() {
                 cy += 8.0;
             }
             let other = state.other_texts.get(&index).cloned().unwrap_or_default();
-            let fh = base * 1.4 + 26.0;
-            let rect = rect_xywh(x + 12.0, cy, inner, fh);
-            let highlighted = !other.is_empty();
-            d.kit.bordered(
-                cx,
-                rect,
-                p.surface2,
-                8.0,
-                if highlighted {
-                    p.border_accent
+            let placeholder = q.placeholder.clone().unwrap_or_else(|| {
+                t(if q.options.is_empty() {
+                    "message.question.answerPlaceholder"
                 } else {
-                    p.border
-                },
-                1.0,
-            );
-            *field = Some(CardField::Answer(AnswerField {
-                rect,
-                placeholder: q.placeholder.clone().unwrap_or_else(|| {
-                    t(if q.options.is_empty() {
-                        "message.question.answerPlaceholder"
-                    } else {
-                        "message.question.otherPlaceholder"
-                    })
-                }),
-                text: other,
-                enabled: !state.pending,
-                highlighted,
-            }));
-            cy += fh;
+                    "message.question.otherPlaceholder"
+                })
+            });
+            cy += text_field(cx, d, cy, other, placeholder);
         }
         cy += 12.0;
         if state.failed {
@@ -1074,24 +1203,73 @@ fn answer_buttons(
     let primary_responding = state.pending && state.responding_action.as_deref() == Some("submit");
     let decline = decline_label.map(|label| {
         let responding = state.responding_action.as_deref() == Some("decline") && state.pending;
-        (label, "x", p.muted, None, p.border_accent, responding, state.pending && !responding,
-            HitTarget::PermissionAction { key: key.to_owned(), action: "decline".into() })
+        (
+            label,
+            "x",
+            p.muted,
+            None,
+            p.border_accent,
+            responding,
+            state.pending && !responding,
+            HitTarget::PermissionAction {
+                key: key.to_owned(),
+                action: "decline".into(),
+            },
+        )
     });
     let buttons = [
-        Some((dismiss_label, "x", p.muted, None, p.border_accent, dismiss_responding,
-            state.pending && !dismiss_responding, dismiss_target)),
+        Some((
+            dismiss_label,
+            "x",
+            p.muted,
+            None,
+            p.border_accent,
+            dismiss_responding,
+            state.pending && !dismiss_responding,
+            dismiss_target,
+        )),
         decline,
-        Some((primary_label, "check", p.on_tertiary, Some(p.accent), p.accent,
-            primary_responding, primary_disabled, primary_target)),
+        Some((
+            primary_label,
+            "check",
+            p.on_tertiary,
+            Some(p.accent),
+            p.accent,
+            primary_responding,
+            primary_disabled,
+            primary_target,
+        )),
     ];
-    let stacked = d.look.compact || buttons.iter().flatten().map(|(label, ..)| {
-        button_width(d.kit.measure(cx, Font::Regular, base, 1.4, label, None).x) + 8.0
-    }).sum::<f64>() - 8.0 > inner;
+    let stacked = d.look.compact
+        || buttons
+            .iter()
+            .flatten()
+            .map(|(label, ..)| {
+                button_width(d.kit.measure(cx, Font::Regular, base, 1.4, label, None).x) + 8.0
+            })
+            .sum::<f64>()
+            - 8.0
+            > inner;
     let mut bx = x + 12.0;
     let mut row_h: f64 = 0.0;
-    for (label, icon, fg, bg, border, responding, disabled, target) in buttons.into_iter().flatten() {
-        let size = card_button(cx, d, bx, cy, stacked.then_some(inner),
-            x + w - 12.0 - bx, label, icon, fg, bg, border, responding, disabled, target);
+    for (label, icon, fg, bg, border, responding, disabled, target) in buttons.into_iter().flatten()
+    {
+        let size = card_button(
+            cx,
+            d,
+            bx,
+            cy,
+            stacked.then_some(inner),
+            x + w - 12.0 - bx,
+            label,
+            icon,
+            fg,
+            bg,
+            border,
+            responding,
+            disabled,
+            target,
+        );
         if stacked {
             cy += size.y + 8.0;
         } else {
@@ -1140,7 +1318,12 @@ fn form_card(
         if state.form_height.is_none() {
             d.spinner(
                 cx,
-                rect_xywh(x + 12.0 + inner * 0.5 - 9.0, cy + height * 0.5 - 9.0, 18.0, 18.0),
+                rect_xywh(
+                    x + 12.0 + inner * 0.5 - 9.0,
+                    cy + height * 0.5 - 9.0,
+                    18.0,
+                    18.0,
+                ),
                 p.muted,
             );
         }
@@ -1192,7 +1375,8 @@ fn question_option(
     option: &Value,
     j: usize,
     selected: bool,
-    multi: bool,
+    marker: Marker,
+    focused: bool,
     pending: bool,
     x: f64,
     y: f64,
@@ -1247,11 +1431,13 @@ fn question_option(
     }
     let total = h + 16.0;
     let r = rect_xywh(x, y, w, total);
-    if hovered || selected {
+    if focused {
+        d.kit.bordered(cx, r, p.surface2, 6.0, p.border_accent, 1.0);
+    } else if hovered || selected {
         d.kit.rect(cx, r, p.surface2, 6.0);
     }
     let control = rect_xywh(x + 12.0, y + 10.0, 18.0, 18.0);
-    if multi {
+    if let Marker::Checkbox(selected) = marker {
         d.kit.bordered(
             cx,
             control,
@@ -1263,7 +1449,7 @@ fn question_option(
         if selected {
             d.kit.icon(cx, "check", control, 12.0, p.on_tertiary);
         }
-    } else {
+    } else if let Marker::Radio(selected) = marker {
         d.kit.bordered(
             cx,
             control,
@@ -1280,13 +1466,19 @@ fn question_option(
                 4.0,
             );
         }
+    } else {
+        d.kit.icon(cx, "chevron-right", control, 14.0, p.muted);
     }
     let tx = x + 12.0 + 26.0;
     let mut cy = y + 8.0;
     d.kit.draw_laidout(
         cx,
         Font::Regular,
-        if selected { p.foreground } else { p.muted },
+        if selected || focused {
+            p.foreground
+        } else {
+            p.muted
+        },
         dvec2(tx, cy),
         &label,
     );
@@ -1337,9 +1529,6 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
     if !dismiss && let Some(data) = &state.form_data {
         return json!({"behavior": "allow", "formData": data});
     }
-    let mut input = map(get(r, "input")).clone();
-    // The answer names its fields; the form's HTML need not travel back.
-    input.remove("html");
     if dismiss {
         let submit_empty = !rules_advisory(r)
             && get(get(r, "metadata"), "ompExtensionUi") != true
@@ -1348,6 +1537,15 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
             return json!({"behavior": "deny", "message": "Dismissed by user"});
         }
     }
+    // The daemon validates against its pending options. Never echo a potentially
+    // large result set (or the local filter) alongside the selected label.
+    let mut input = if state.is_select() {
+        JsonMap::new()
+    } else {
+        let mut input = map(get(r, "input")).clone();
+        input.remove("html");
+        input
+    };
     input.insert("answers".into(), state.build_answers(qs));
     input.insert("selections".into(), state.build_selections(qs));
     json!({"behavior": "allow", "updatedInput": Value::Object(input)})
@@ -1357,9 +1555,148 @@ pub fn question_response(r: &Value, qs: &[Question], state: &CardState, dismiss:
 mod tests {
     use super::*;
 
+    fn omp_select(options: Value) -> Value {
+        json!({"id":"page","kind":"question",
+            "metadata":{"ompExtensionUi":true,"extensionUiMethod":"select"},
+            "input":{"questions":[{"question":"Pick","header":"Response",
+                "multiSelect":false,"options":options}]}})
+    }
+
+    #[test]
+    fn omp_search_select_pages_filtered_descriptions_and_submits_the_original_label() {
+        let options: Vec<_> = (0..51)
+            .map(|i| {
+                let description = if i % 2 == 0 { "Team BLÜE" } else { "Other" };
+                json!({"label":format!("  PR, {i}  "), "description":description})
+            })
+            .collect();
+        let mut request = omp_select(json!(options));
+        request["metadata"]["initialIndex"] = json!(49);
+        let qs = questions(&request).unwrap();
+        let mut state = CardState::for_request(&request);
+        let list = state.select.as_ref().unwrap();
+        assert_eq!(list.focus, Some(49));
+        assert!(list.visible().any(|i| i == 49));
+        assert!(
+            !state.is_answered(&qs[0], 0),
+            "focus alone is not an answer"
+        );
+
+        state.set_other(&qs[0], 0, " blüe ");
+        let first: Vec<_> = state.select.as_ref().unwrap().visible().collect();
+        assert_eq!(first[0], 0);
+        assert!(first.iter().all(|i| i % 2 == 0));
+        state.navigate_select(KeyCode::PageDown);
+        let next = state.select.as_ref().unwrap().focus.unwrap();
+        assert_eq!(next, first.last().unwrap() + 2);
+        state.navigate_select(KeyCode::ArrowUp);
+        assert_eq!(state.select.as_ref().unwrap().focus, first.last().copied());
+        state.navigate_select(KeyCode::ArrowDown);
+        state.navigate_select(KeyCode::ArrowDown);
+        assert!(state.accept_field());
+        let label = format!("  PR, {}  ", next + 2);
+        assert_eq!(
+            question_response(&request, &qs, &state, false),
+            json!({
+                "behavior":"allow","updatedInput":{
+                    "answers":{"Response":label},"selections":{"Response":{"options":[label]}}
+                }
+            })
+        );
+        state.navigate_select(KeyCode::PageUp);
+        assert!(!state.is_answered(&qs[0], 0));
+        assert_eq!(
+            state.select.as_ref().unwrap().visible().collect::<Vec<_>>(),
+            first
+        );
+        state.set_other(&qs[0], 0, "PR, 50");
+        assert_eq!(state.select.as_ref().unwrap().focus, Some(50));
+        state.set_other(&qs[0], 0, "no result");
+        assert!(!state.accept_field());
+        assert!(state.other_texts.is_empty());
+        assert_eq!(
+            question_response(&request, &qs, &state, true)["behavior"],
+            "deny"
+        );
+    }
+
+    #[test]
+    fn omp_search_select_keeps_rpc_actions_reachable_without_filtering_the_next_dialog() {
+        let mut options: Vec<_> = (0..35).map(|i| json!({"label":format!("#{i}")})).collect();
+        options.push(json!({"label":"Load more…"}));
+        options.push(json!({"label":"Search open pull requests…"}));
+        let request = omp_select(json!(options));
+        let qs = questions(&request).unwrap();
+        let mut state = CardState::for_request(&request);
+        state.toggle(&qs[0], 0, 1, 1);
+        state.set_other(&qs[0], 0, "missing");
+        assert_eq!(
+            state.select.as_ref().unwrap().visible().collect::<Vec<_>>(),
+            [35, 36]
+        );
+        state.toggle(&qs[0], 0, 1, 1);
+        assert!(!state.is_answered(&qs[0], 0));
+        assert!(!state.accept_field());
+        state.toggle(&qs[0], 0, 35, 1);
+        assert_eq!(state.build_answers(&qs)["Response"], "Load more…");
+        state.navigate_select(KeyCode::ArrowDown);
+        assert!(state.accept_field());
+        assert_eq!(
+            state.build_answers(&qs)["Response"],
+            "Search open pull requests…"
+        );
+        state.pending = true;
+        state.set_other(&qs[0], 0, "");
+        state.navigate_select(KeyCode::ArrowUp);
+        assert!(!state.accept_field());
+        assert_eq!(
+            state.build_answers(&qs)["Response"],
+            "Search open pull requests…"
+        );
+
+        let mut next = omp_select(json!([{"label":"#42"}]));
+        next["id"] = json!("next");
+        let next = CardState::for_request(&next);
+        assert!(next.selections.is_empty());
+        let list = next.select.unwrap();
+        assert!(list.query.is_empty());
+        assert_eq!(list.focus, Some(0));
+    }
+
+    #[test]
+    fn omp_search_select_checks_are_not_answers_and_approvals_are_not_filters() {
+        let mut request = omp_select(json!([{"label":"a"},{"label":"b"},{"label":"Done"}]));
+        let metadata = &mut request["metadata"];
+        metadata["selectionMarker"] = json!("checkbox");
+        metadata["checkedIndices"] = json!([0, 1]);
+        metadata["markableCount"] = json!(2);
+        metadata["initialIndex"] = json!(99);
+        let mut state = CardState::for_request(&request);
+        let list = state.select.as_ref().unwrap();
+        assert_eq!(
+            list.marker(&request["metadata"], 1, false),
+            Marker::Checkbox(true)
+        );
+        assert_eq!(list.marker(&request["metadata"], 2, false), Marker::Action);
+        assert!(state.selections.is_empty());
+        state.navigate_select(KeyCode::ArrowDown);
+        assert!(state.accept_field());
+        assert_eq!(
+            state.build_selections(&questions(&request).unwrap()),
+            json!({"Response":{"options":["b"]}})
+        );
+        request["metadata"]["approval"] = json!(true);
+        assert!(!CardState::for_request(&request).is_select());
+        request["metadata"] = json!({"extensionUiMethod":"select"});
+        assert!(!CardState::for_request(&request).is_select());
+    }
+
     #[test]
     fn omp_dismiss_cancels_even_an_edited_optional_field_and_submit_keeps_whitespace() {
-        for metadata in [json!({"ompAskForm":true,"formRulesAdvisory":true}), json!({"ompExtensionUi":true})] {
+        for metadata in [
+            json!({"ompAskForm":true,"formRulesAdvisory":true}),
+            json!({"ompExtensionUi":true}),
+        ] {
             let request = json!({"id":"q","kind":"question","metadata":metadata,"input":{"questions":[
                 {"question":"Edit","header":"Text","options":[],"allowEmpty":true,"defaultText":"initial"}
             ]}});
@@ -1369,7 +1706,10 @@ mod tests {
                 state.set_other(&qs[0], 0, value);
                 let input = &question_response(&request, &qs, &state, false)["updatedInput"];
                 assert_eq!(input["answers"]["Text"], value);
-                assert_eq!(input["selections"]["Text"]["other"].as_str().unwrap_or(""), value);
+                assert_eq!(
+                    input["selections"]["Text"]["other"].as_str().unwrap_or(""),
+                    value
+                );
                 let cancel = question_response(&request, &qs, &state, true);
                 assert_eq!(cancel["behavior"], "deny");
                 assert!(cancel.get("updatedInput").is_none());
@@ -1412,7 +1752,10 @@ mod tests {
         let qs = questions(&request).unwrap();
         let mut state = CardState::for_request(&request);
         assert!(qs.iter().enumerate().all(|(i, q)| state.is_answered(q, i)));
-        assert_eq!(question_response(&request, &qs, &state, false)["updatedInput"]["selections"], json!({}));
+        assert_eq!(
+            question_response(&request, &qs, &state, false)["updatedInput"]["selections"],
+            json!({})
+        );
         state.toggle(&qs[0], 0, 0, qs.len());
         state.toggle(&qs[0], 0, 1, qs.len());
         assert_eq!(state.selections[&0], BTreeSet::from([1]));
@@ -1426,16 +1769,25 @@ mod tests {
                 "text":{"options":[],"other":" exact text "}
             }}})
         );
-        assert_eq!(question_response(&request, &qs, &state, true),
-            json!({"behavior":"deny","selectedActionId":"cancel","interrupt":true}));
+        assert_eq!(
+            question_response(&request, &qs, &state, true),
+            json!({"behavior":"deny","selectedActionId":"cancel","interrupt":true})
+        );
     }
 
     #[test]
     fn mcp_url_open_action_is_separate_from_provider_choices() {
         let mut request = json!({"metadata":{"mcpElicitation":true},"input":{"url":"https://example.test/path?complete=yes#step"},
             "actions":[{"id":"decline","behavior":"deny"},{"id":"cancel","behavior":"deny"},{"id":"accept","behavior":"allow"}]});
-        assert_eq!(elicitation_url(&request).as_deref(), request["input"]["url"].as_str());
-        assert!(actions(&request).iter().all(|a| a["id"] != OPEN_ELICITATION_URL));
+        assert_eq!(
+            elicitation_url(&request).as_deref(),
+            request["input"]["url"].as_str()
+        );
+        assert!(
+            actions(&request)
+                .iter()
+                .all(|a| a["id"] != OPEN_ELICITATION_URL)
+        );
         request["input"]["url"] = json!("javascript:alert(1)");
         assert!(elicitation_url(&request).is_none());
     }

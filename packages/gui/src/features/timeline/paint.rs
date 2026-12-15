@@ -63,6 +63,7 @@ pub struct RowState {
     pub(super) presented: bool,
     /// Expanded badges / cards by key (tool, thinking, plan, group…).
     pub expanded: HashMap<String, bool>,
+    pub markdown_tabs: HashMap<String, usize>,
     /// Horizontal / vertical scroll offsets of code panes and capped details.
     pub scroll_x: HashMap<String, f64>,
     pub scroll_y: HashMap<String, f64>,
@@ -164,6 +165,15 @@ impl RowState {
     pub fn toggle(&mut self, key: &str) {
         let next = !self.expanded.get(key).copied().unwrap_or(false);
         self.expanded.insert(key.to_owned(), next);
+        self.invalidate_expansion();
+    }
+
+    pub fn select_markdown_tab(&mut self, key: &str, index: usize) {
+        self.markdown_tabs.insert(key.to_owned(), index);
+        self.invalidate_expansion();
+    }
+
+    fn invalidate_expansion(&mut self) {
         if let Some(presentation) = self.presentation.get_mut() {
             presentation.markdown_presentation.invalidate_interaction();
         }

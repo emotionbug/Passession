@@ -53,7 +53,8 @@ static INLINE_LINE_FRAGMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^L([0-9]+)(?:C[0-9]+)?(?:-L?([0-9]+)(?:C[0-9]+)?)?$").unwrap()
 });
 static COLON_LINE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(.+?):([0-9]+)(?::[0-9]+)?(?:-([0-9]+)(?::[0-9]+)?)?$").unwrap()
+    // A list opens at its first range; retain every position in the displayed token.
+    Regex::new(r"^(.+?):([0-9]+)(?::[0-9]+)?(?:[-–]([0-9]+)(?::[0-9]+)?)?(?:,[0-9]{1,7}(?:[-–][0-9]{1,7})?)*$").unwrap()
 });
 static PAREN_LINE_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?)\(([0-9]+)(?:,[0-9]+)?(?:-([0-9]+)(?:,[0-9]+)?)?\)$").unwrap()
@@ -432,7 +433,7 @@ fn parse_local_path_parts(
         } else {
             inline.path.clone()
         };
-        if !explicit_link && !is_plausible_local_path(&path) {
+        if !explicit_link && !is_plausible_local_path(&path) && !LOCATION_PATH.is_match(&path) {
             return None;
         }
         return Some((path, (inline.line_start, inline.line_end)));
@@ -692,13 +693,20 @@ fn normalize_path_for_compare(value: &str) -> String {
 
 // ---- Linkification (components/markdown/source.ts) ----
 
+// OMP's file:line spelling admits extensionless children and uncommon
+// extensions. Keep the broader grammar scoped to tokens with a position.
+const LOCATION: &str = r"(?:(?:/|~/)?[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)+|(?:/|~/)[A-Za-z0-9_.@+-]+|[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*\.[A-Za-z][A-Za-z0-9]{0,11})";
+static LOCATION_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{LOCATION}$")).unwrap());
+
 /// source.ts FILE_PATTERN: http(s) URLs and file paths (with an optional
 /// `:line[:col][-line[:col]]` suffix) that stand alone in prose.
 pub static ASSISTANT_LINKIFY_PATTERN: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
     let path_character = r"[a-zA-Z0-9\x{80}-\x{FFFF}_@.%+-]";
     let path_letter = r"[a-zA-Z]";
     let path_segment = format!(r"{path_character}*[a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+-]");
-    let line_suffix = r"(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?)?";
+    let position =
+        r":[0-9]+(?::[0-9]+)?(?:[-–][0-9]+(?::[0-9]+)?)?(?:,[0-9]{1,7}(?:[-–][0-9]{1,7})?)*";
     let extensions = ASSISTANT_FILE_EXTENSIONS
         .iter()
         .map(|e| {
@@ -722,7 +730,7 @@ pub static ASSISTANT_LINKIFY_PATTERN: LazyLock<fancy_regex::Regex> = LazyLock::n
         r"(?:{path_prefix}{has_path_letter}{separated_path}|{has_path_letter}(?:{path_segment}(?:[\\/]{path_segment})*[\\/]{file_name}|{path_segment}(?:[\\/]{path_segment}){{2,}}|{separated_path}(?=:)))"
     );
     let pattern = format!(
-        r"(?:https?://[^\s<>]+|(?<![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@.%+~:/\\-])(?:{prose_path}|{file_name}){line_suffix}(?![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+:/\\-]|\.{path_character}))"
+        r"(?:https?://[^\s<>]+|(?<![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@.%+~:/\\-])(?!(?i:www\.))(?:(?:{prose_path}|{file_name})(?:{position})?|{LOCATION}{position})(?![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+:/\\-]|\.{path_character}))"
     );
     fancy_regex::Regex::new(&pattern).expect("linkify pattern")
 });

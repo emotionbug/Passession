@@ -441,6 +441,7 @@ pub enum BorderRole {
     None,
     Border,
     BorderAccent,
+    Accent,
     Danger,
 }
 
@@ -450,6 +451,7 @@ impl BorderRole {
             Self::None => None,
             Self::Border => Some(p.border),
             Self::BorderAccent => Some(p.border_accent),
+            Self::Accent => Some(p.accent),
             Self::Danger => Some(p.destructive),
         }
     }
@@ -710,6 +712,15 @@ impl SurfaceRef {
             && s.role != role
         {
             s.role = role;
+            s.redraw(cx);
+        }
+    }
+
+    pub fn set_border_role(&self, cx: &mut Cx, role: BorderRole) {
+        if let Some(mut s) = self.borrow_mut()
+            && s.border_role != role
+        {
+            s.border_role = role;
             s.redraw(cx);
         }
     }

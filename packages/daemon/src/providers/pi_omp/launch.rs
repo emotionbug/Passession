@@ -9,7 +9,7 @@ use crate::providers::{
     api::{LaunchContext, ProviderSpec},
     registry::catalog::memo::{self, Loaded, Memo},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use psess_client::process::{self, CommandSpec};
 use psess_protocol::agent_team::Role;
 use serde_json::{Value, json};
@@ -257,17 +257,24 @@ pub(super) fn command(
     if let Some(model) = model {
         argv.extend(["--model".into(), model.into()]);
     }
-    if let Some(level) = config["thinkingOptionId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            policy
-                .as_ref()
-                .filter(|p| session.is_none() && p.worker.is_none())
-                .map(|p| p.profile.effort.as_str())
-        })
-        .filter(|s| valid_thinking(s, omp))
+    // An explicit --thinking outranks a journal selection *and* the bound
+    // model preset. A cached value is only a launch choice for an empty session.
+    if !(omp && matches!(session, Some(Source::Resume(..) | Source::Fork(..))))
+        && let Some(level) = config["thinkingOptionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                policy
+                    .as_ref()
+                    .filter(|p| session.is_none() && p.worker.is_none())
+                    .map(|p| p.profile.effort.as_str())
+            })
+            .filter(|s| !s.is_empty())
     {
+        ensure!(
+            super::catalog::valid_thinking(level, omp),
+            "Invalid thinking selector"
+        );
         argv.extend(["--thinking".into(), level.into()]);
     }
     if config["internal"] == true || config["persistSession"] == false {
@@ -411,12 +418,6 @@ pub fn omp_assets() -> Result<Assets> {
         mcp: false,
         account_command: Some(account_command),
     })
-}
-pub fn valid_thinking(level: &str, omp: bool) -> bool {
-    matches!(
-        level,
-        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    ) || (omp && level == "auto")
 }
 pub fn system_prompt(config: &Value) -> String {
     let system = config["systemPrompt"].as_str().unwrap_or_default().trim();
@@ -983,12 +984,11 @@ mod tests {
             Some(Source::Resume("existing.jsonl", None)),
             Some(&assets),
         )?;
-        assert!(!resume.args.iter().any(|arg| arg == "--model"));
         assert!(
-            resume
+            !resume
                 .args
-                .windows(2)
-                .any(|args| args == ["--thinking", "low"])
+                .iter()
+                .any(|arg| arg == "--model" || arg == "--thinking")
         );
         let mut bound: Value = serde_json::from_str(&context.env[super::PROFILE_CONTEXT])?;
         bound["worker"] = json!("implement");

@@ -38,6 +38,12 @@ const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
 const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
 const OMP_CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 
+// A checkpoint from the text-only projection needs one fresh native replay
+// before it certifies request usage and terminal background-job facts too.
+fn omp_revision(native: Value) -> Value {
+    json!({"native":native, "projectionVersion":2})
+}
+
 fn next_settle_retry(delay: Duration) -> Duration {
     (delay * 2).min(RPC_POLL_INTERVAL)
 }
@@ -154,6 +160,7 @@ struct State {
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
     omp_compaction: Option<oneshot::Sender<Result<()>>>,
     features: Arc<[Value]>,
+    controls: omp_controls::SessionControls,
     account: Option<(String, Value)>,
     usage_analytics: Option<(String, String, Value)>,
     account_command_available: bool,
@@ -199,6 +206,7 @@ impl State {
         {
             features.push(feature.clone());
         }
+        self.controls.add_features(&mut features);
         if self.features.as_ref() != features.as_slice() {
             self.features = features.into();
         }
@@ -216,13 +224,26 @@ impl State {
     fn set_native(&mut self, native: Value) {
         if self.native["sessionId"] != native["sessionId"] {
             self.account = None;
+            self.controls = Default::default();
         }
         self.native = native;
         self.update_features();
     }
 
     fn info(&self, provider: &str) -> Value {
-        json!({"provider":provider,"sessionId":self.native["sessionId"],"model":catalog::model_id(&self.native["model"]).or_else(||self.config["model"].as_str().map(str::to_owned)),"thinkingOptionId":thinking_selector(&self.native),"modeId":self.mode,"features":self.features.as_ref()})
+        let mut info = json!({"provider":provider,"sessionId":self.native["sessionId"],
+            "model":catalog::model_id(&self.native["model"]).or_else(||self.config["model"].as_str().map(str::to_owned)),
+            "thinkingOptionId":thinking_selector(&self.native),"modeId":self.mode,"features":self.features.as_ref()});
+        // get_state is scoped to this session (including its effort ceiling).
+        // An empty list must override a less restrictive workspace catalog.
+        if let Some(levels) = self.native["thinkingLevels"].as_array() {
+            info["extra"]["ompThinkingOptions"] = Value::Array(catalog::thinking_options(
+                levels.iter().filter_map(Value::as_str),
+                self.native["model"]["thinking"]["defaultLevel"].as_str(),
+            ));
+        }
+        self.controls.add_info(&mut info);
+        info
     }
 }
 struct Inner {
@@ -1095,6 +1116,8 @@ impl Inner {
                 state.live = true;
             } else if self.spec.family == "omp"
                 && !state.live
+                && !(frame["type"] == "tool_execution_update"
+                    && state.mapper.has_background_tool(&frame))
                 && matches!(
                     frame["type"].as_str(),
                     Some(
@@ -2031,6 +2054,7 @@ impl Inner {
             data.native = state;
             data.resumed_file = path.map(str::to_owned);
             data.account = None;
+            data.controls = Default::default();
             data.account_command_available = false;
             data.catalog_command_available = false;
             data.auto_retry = None;
@@ -2281,6 +2305,17 @@ async fn initialized_state(
     let mut state = read_state().await?;
     if omp && !resume {
         verify_omp_selection(&state, config)?;
+        if let Some(requested) = config["thinkingOptionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            && let Some(levels) = state["thinkingLevels"].as_array()
+        {
+            ensure!(
+                levels.iter().any(|level| level == requested)
+                    && thinking_selector(&state) == requested,
+                "OMP did not select the requested thinking level. Refresh the model list and choose a supported level."
+            );
+        }
     }
     if let Some(model) = omp_resume.and_then(|resume| resume.model.as_ref()) {
         // --model bypasses restoration but does not record a model_change on an
@@ -2392,7 +2427,7 @@ impl Session {
             if let Some(path) = path.as_deref() {
                 crate::providers::api::native_file_revision(Path::new(path))
                     .await
-                    .map(|native| json!({"native":native}))
+                    .map(omp_revision)
             } else {
                 None
             }
@@ -2464,7 +2499,7 @@ impl Session {
             let after = if let Some(path) = path.as_deref() {
                 crate::providers::api::native_file_revision(Path::new(path))
                     .await
-                    .map(|native| json!({"native":native}))
+                    .map(omp_revision)
             } else {
                 None
             };
@@ -2481,6 +2516,15 @@ impl Session {
                 .is_none_or(|s| s.trim().is_empty())
             && let Some(history) = loaded.as_ref().filter(|h| h.complete)
         {
+            if history.descriptor["modelPreset"].is_string()
+                && history.descriptor["model"].is_null()
+                && config["model"].is_string()
+            {
+                // No recorded model: resolve the bound preset in OMP, not a
+                // stale cached model from before the session changed branch.
+                config["model"] = Value::Null;
+                restored_selection = true;
+            }
             for key in ["model", "thinkingOptionId"] {
                 let selected = &history.descriptor[key];
                 if selected.is_string() && config[key] != *selected {
@@ -2639,6 +2683,7 @@ impl Session {
                 extension_results: HashMap::new(),
                 omp_compaction: None,
                 features: Arc::from([]),
+                controls: omp_controls::SessionControls::from_history(&history_descriptor),
                 account: None,
                 usage_analytics: None,
                 account_command_available: false,
@@ -2726,7 +2771,7 @@ impl Session {
                 if omp {
                     runtime.negotiate(launch::ready_timeout(&inner.spec, &config)).await?;
                 }
-                let (native, notice) = initialized_state(
+                let (mut native, notice) = initialized_state(
                     &runtime,
                     &config,
                     persistence.is_some() && !draft,
@@ -2734,6 +2779,18 @@ impl Session {
                     omp_resume.as_ref(),
                 )
                 .await?;
+                if omp && options["inheritForkEffort"] == true
+                    && let Some(level) = config["thinkingOptionId"].as_str()
+                    && thinking_selector(&native) != level
+                    && native["thinkingLevels"].as_array().is_some_and(|levels| levels.iter().any(|v| v == level))
+                {
+                    runtime.request(json!({"type":"set_thinking_level","level":level})).await?;
+                    native = runtime.request(json!({"type":"get_state"})).await?;
+                    if let Some(expected) = &omp_resume {
+                        expected.verify(&native)?;
+                    }
+                    ensure!(thinking_selector(&native) == level, "OMP did not restore the fork's thinking level");
+                }
                 // OMP assigns a path at creation but writes the journal only on first use.
                 if omp && (draft || persistence.is_none()) && native["messageCount"] == 0
                     && let Some(file) = native["sessionFile"].as_str()
@@ -2797,7 +2854,8 @@ impl Session {
                     let event = {
                         let state = inner.state.lock().unwrap();
                         let changed = restored_selection || (config["model"].is_string()
-                            && config["model"] != state.config["model"]);
+                            && config["model"] != state.config["model"])
+                            || (persistence.is_some() && config["thinkingOptionId"] != *thinking_selector(&state.native));
                         changed.then(|| json!({"type":"model_changed","provider":inner.spec.id,
                             "model":state.config["model"],"thinkingOptionId":thinking_selector(&state.native),
                             "runtimeInfo":state.info(&inner.spec.id)}))
@@ -3334,7 +3392,7 @@ impl AgentSession for Session {
             state.native["sessionFile"].as_str()?.to_owned()
         };
         let native = crate::providers::api::native_file_revision(Path::new(&path)).await?;
-        Some(json!({"native":native}))
+        Some(omp_revision(native))
     }
     async fn stream_history(&self, sink: EventSink) -> Result<HistoryCoverage> {
         let revision = self.replay_revision.lock().unwrap().take();
@@ -3751,26 +3809,48 @@ impl AgentSession for Session {
         Ok(())
     }
     async fn set_thinking_option(&self, option: Option<&str>) -> Result<Option<Value>> {
-        let level = option
-            .filter(|s| launch::valid_thinking(s, self.inner.spec.family == "omp"))
-            .unwrap_or("medium");
         let _gate = self.inner.lock_operation().await?;
+        let omp = self.inner.spec.family == "omp";
+        let level = if omp {
+            if let Some(requested) = option {
+                let state = self.inner.state.lock().unwrap();
+                ensure!(
+                    catalog::valid_thinking(requested, true)
+                        && state.native["thinkingLevels"]
+                            .as_array()
+                            .is_some_and(|levels| levels.iter().any(|v| v == requested)),
+                    "The current OMP session does not offer that thinking level"
+                );
+            }
+            option.unwrap_or("inherit")
+        } else {
+            option
+                .filter(|s| catalog::valid_thinking(s, false))
+                .unwrap_or("medium")
+        };
         self.inner
             .runtime()?
             .request(json!({"type":"set_thinking_level","level":level}))
             .await?;
         let native = self.inner.refresh().await?;
-        self.inner.state.lock().unwrap().config["thinkingOptionId"] =
-            if self.inner.spec.family == "omp" {
-                thinking_selector(&native).clone()
-            } else {
-                json!(level)
-            };
+        let selected = if omp {
+            thinking_selector(&native).clone()
+        } else {
+            json!(level)
+        };
+        if omp && option.is_some() && selected != level {
+            self.inner.publish_control_state(&native).await?;
+            bail!("OMP applied a different thinking level. Review the current session options.");
+        }
+        self.inner.state.lock().unwrap().config["thinkingOptionId"] = selected;
         Ok(None)
     }
     async fn set_feature(&self, feature: &str, value: Value) -> Result<()> {
         if self.inner.spec.family == "omp" && feature == "oauth_account" {
             return self.inner.set_oauth_account(&value).await;
+        }
+        if self.inner.spec.family == "omp" && matches!(feature, "precise_mode" | "wait_watchdog") {
+            return self.inner.set_session_control(feature, &value).await;
         }
         if self.inner.spec.family != "omp" || feature != "fast_mode" {
             bail!("Unknown provider feature: {feature}");

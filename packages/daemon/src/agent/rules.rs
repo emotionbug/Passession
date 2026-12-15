@@ -50,11 +50,8 @@ impl Default for ProjectRules {
     }
 }
 
-fn effort(value: &str) -> bool {
-    matches!(
-        value,
-        "auto" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    )
+pub(super) fn effort(value: &str) -> bool {
+    psess_protocol::providers::valid_omp_effort(value) && !memory::sensitive(value)
 }
 
 fn model_id(value: &str) -> bool {
@@ -99,7 +96,7 @@ impl ProjectRules {
         );
         ensure!(
             self.effort.is_empty() || effort(&self.effort),
-            "Unknown OMP reasoning level"
+            "Invalid OMP reasoning level"
         );
         ensure!(
             self.model.is_empty()
@@ -166,16 +163,31 @@ pub(super) async fn load(home: &Path, project: &str) -> Result<ProjectRules> {
     Ok(read(&path(home, project)).await?.rules)
 }
 
+/// Absence means this runtime cannot report its settings. An empty report is
+/// authoritative: a preset or a session edit can explicitly unset every role.
+pub(crate) fn reviewed_omp_roles(roles: &Value) -> Value {
+    let Some(selectors) = config::reviewed(roles) else {
+        return Value::Null;
+    };
+    Value::Object(
+        selectors
+            .map(|(key, id)| (key.to_owned(), json!(id)))
+            .collect(),
+    )
+}
+
 /// Only reviewed selectors, never provider settings, environment or credentials.
 pub(super) async fn model_roles(
     manager: &AgentManager,
     agent: &Value,
-    _workspace: &Value,
+    workspace: &Value,
 ) -> Result<BTreeMap<String, String>> {
-    let Some(files) = config::files(manager, agent)? else {
-        return Ok(BTreeMap::new());
-    };
-    tokio::task::spawn_blocking(move || files.roles()).await?
+    if let Some(selectors) = config::reviewed(&agent["runtimeInfo"]["_ompRoles"]) {
+        return Ok(selectors
+            .map(|(key, id)| (key.to_owned(), id.to_owned()))
+            .collect());
+    }
+    config::session_roles(manager, agent, workspace).await
 }
 
 fn token(owner: &str, revision: &str, next: &[u8]) -> String {
@@ -296,6 +308,43 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_roles_are_authoritative_even_when_empty_and_never_project_private_fields() {
+        assert_eq!(reviewed_omp_roles(&Value::Null), Value::Null);
+        assert_eq!(reviewed_omp_roles(&json!({})), json!({}));
+        assert_eq!(
+            reviewed_omp_roles(&json!({
+                "default":null, "smol":"router/vendor/chat:free:adaptive-v2, p/b",
+                "task":"p/not-a-secret", "plan":"p/chat:token", "vision":"p/a\n",
+                "env":{"FOO":"private"}, "custom":"p/custom", "commit":["p/other"]
+            })),
+            json!({"smol":"router/vendor/chat:free:adaptive-v2, p/b"})
+        );
+    }
+
+    #[test]
+    fn project_reasoning_allows_provider_ids_but_not_commands_or_credentials() -> Result<()> {
+        let mut rules = ProjectRules {
+            enabled: true,
+            effort: "adaptive-v2".into(),
+            model: "router/vendor/chat:free".into(),
+            ..Default::default()
+        };
+        rules.validate()?;
+        for invalid in [
+            "--preset",
+            "a b",
+            "a/b",
+            "a:b",
+            "secret-value",
+            "sk-abcdefghij",
+        ] {
+            rules.effort = invalid.into();
+            assert!(rules.validate().is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn inactive_projects_do_not_inherit_sibling_defaults() -> Result<()> {
         let home = tempfile::tempdir()?;

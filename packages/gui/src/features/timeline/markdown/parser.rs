@@ -148,6 +148,10 @@ impl<'a> Markdown<'a> {
     }
 
     pub fn events(&self) -> impl Iterator<Item = Event<'_>> {
+        self.offset_events().map(|(_, event)| event)
+    }
+
+    pub(super) fn offset_events(&self) -> impl Iterator<Item = (usize, Event<'_>)> {
         let resolve = |link: BrokenLink<'_>| {
             self.link_at(&link.span).map(|tag| match tag {
                 Tag::Link {
@@ -164,45 +168,52 @@ impl<'a> Markdown<'a> {
         };
         Parser::new_with_broken_link_callback(&self.classified, self.options, Some(resolve))
             .into_offset_iter()
-            .map(|(event, range)| match event {
-                Event::InlineHtml(html) if super::html::is_inline_break(&html) => Event::HardBreak,
-                Event::Text(text)
-                    if matches!(&self.classified, Cow::Owned(_))
-                        && text.as_ref() == &self.classified[range.clone()] =>
-                {
-                    Event::Text(self.original[range].into())
-                }
-                Event::Start(tag @ (Tag::Link { .. } | Tag::Image { .. })) => {
-                    // A changed shortcut/collapsed label may either stop matching
-                    // or collide with a different definition. The baseline span,
-                    // not the classification spelling, owns its target and id.
-                    Event::Start(match self.link_at(&range) {
-                        Some(Tag::Link {
-                            link_type,
-                            dest_url,
-                            title,
-                            id,
-                        }) => Tag::Link {
-                            link_type: *link_type,
-                            dest_url: dest_url.as_ref().into(),
-                            title: title.as_ref().into(),
-                            id: id.as_ref().into(),
-                        },
-                        Some(Tag::Image {
-                            link_type,
-                            dest_url,
-                            title,
-                            id,
-                        }) => Tag::Image {
-                            link_type: *link_type,
-                            dest_url: dest_url.as_ref().into(),
-                            title: title.as_ref().into(),
-                            id: id.as_ref().into(),
-                        },
-                        _ => tag,
-                    })
-                }
-                other => other,
+            .map(|(event, range)| {
+                (
+                    range.start,
+                    match event {
+                        Event::InlineHtml(html) if super::html::is_inline_break(&html) => {
+                            Event::HardBreak
+                        }
+                        Event::Text(text)
+                            if matches!(&self.classified, Cow::Owned(_))
+                                && text.as_ref() == &self.classified[range.clone()] =>
+                        {
+                            Event::Text(self.original[range].into())
+                        }
+                        Event::Start(tag @ (Tag::Link { .. } | Tag::Image { .. })) => {
+                            // A changed shortcut/collapsed label may either stop matching
+                            // or collide with a different definition. The baseline span,
+                            // not the classification spelling, owns its target and id.
+                            Event::Start(match self.link_at(&range) {
+                                Some(Tag::Link {
+                                    link_type,
+                                    dest_url,
+                                    title,
+                                    id,
+                                }) => Tag::Link {
+                                    link_type: *link_type,
+                                    dest_url: dest_url.as_ref().into(),
+                                    title: title.as_ref().into(),
+                                    id: id.as_ref().into(),
+                                },
+                                Some(Tag::Image {
+                                    link_type,
+                                    dest_url,
+                                    title,
+                                    id,
+                                }) => Tag::Image {
+                                    link_type: *link_type,
+                                    dest_url: dest_url.as_ref().into(),
+                                    title: title.as_ref().into(),
+                                    id: id.as_ref().into(),
+                                },
+                                _ => tag,
+                            })
+                        }
+                        other => other,
+                    },
+                )
             })
     }
 

@@ -1,4 +1,6 @@
+use psess_protocol::providers::valid_omp_effort;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 pub fn capabilities(omp: bool, mcp: bool) -> Value {
     let mut result = json!({"supportsStreaming":true,"supportsSessionPersistence":true,"supportsSessionListing":true,"supportsDynamicModes":true,"supportsMcpServers":mcp,"supportsReasoningStream":true,"supportsToolInvocations":true,"supportsRewindConversation":true,"supportsRewindFiles":false,"supportsRewindBoth":false});
     if omp {
@@ -44,7 +46,83 @@ pub fn model_id(model: &Value) -> Option<String> {
         model["id"].as_str()?
     ))
 }
-pub fn model(model: &Value, provider: &str, omp: bool) -> Value {
+// Pi has a fixed ladder and an optional per-level map. OMP publishes its
+// own sliders: never cap them at the last level known to this build.
+const PI_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub(super) fn valid_thinking(level: &str, omp: bool) -> bool {
+    if omp {
+        valid_omp_effort(level)
+    } else {
+        PI_LEVELS.contains(&level)
+    }
+}
+
+pub(super) fn thinking_options<'a>(
+    levels: impl Iterator<Item = &'a str>,
+    default: Option<&str>,
+) -> Vec<Value> {
+    let mut options = Vec::new();
+    for id in levels.filter(|id| valid_omp_effort(id)) {
+        if options.iter().any(|row: &Value| row["id"] == id) {
+            continue;
+        }
+        let mut label = id.replace(['-', '_'], " ");
+        label[..1].make_ascii_uppercase();
+        let mut option = json!({"id":id,"label":label});
+        if Some(id) == default {
+            option["isDefault"] = json!(true);
+        }
+        options.push(option);
+    }
+    options
+}
+
+pub(super) async fn omp_models(
+    runtime: &super::transport::Transport,
+    provider: &str,
+    models: &[Value],
+    probe: bool,
+) -> anyhow::Result<Vec<Value>> {
+    let mut picker = if models.iter().any(|m| m["reasoning"] == true) {
+        runtime
+            .request(json!({"type":"get_model_picker","limit":models.len()}))
+            .await?
+    } else {
+        Value::Null
+    };
+    fn key(model: &Value) -> Option<(&str, &str)> {
+        Some((model["provider"].as_str()?, model["id"].as_str()?))
+    }
+    if !probe {
+        // A live account refresh updates the workspace catalog, not other
+        // agents' defaults. The slider value is projected from this session.
+        for row in picker["rows"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            row.remove("current");
+            row.remove("thinkingLevel");
+        }
+    }
+    let sliders: HashMap<_, _> = picker["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some((key(row)?, row)))
+        .collect();
+    Ok(models
+        .iter()
+        .filter_map(|m| {
+            let row = sliders.get(&key(m)?).copied();
+            Some(model(m, provider, true, row))
+        })
+        .collect())
+}
+
+pub(super) fn model(model: &Value, provider: &str, omp: bool, slider: Option<&Value>) -> Value {
     let native = model["provider"].as_str().unwrap_or("");
     let id = model["id"].as_str().unwrap_or("");
     let name = model["name"]
@@ -63,95 +141,70 @@ pub fn model(model: &Value, provider: &str, omp: bool) -> Value {
         .map_or(label.as_str(), |(_, label)| label)
         .trim();
     let mut result = json!({"provider":provider,"id":format!("{native}/{id}"),"label":label,"description":format!("{native}/{id}"),"metadata":{"provider":native,"modelId":id}});
+    if omp && slider.is_some_and(|row| row["current"] == true) {
+        result["isDefault"] = json!(true);
+    }
     if model["reasoning"] != true {
         return result;
     }
-    let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    let efforts = model.pointer("/thinking/efforts").and_then(Value::as_array);
-    let reported: Vec<&str> = if omp {
-        efforts
-            .map(|efforts| {
-                levels[1..]
-                    .iter()
-                    .copied()
-                    .filter(|level| efforts.iter().any(|v| v == *level))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let has_reported = !reported.is_empty();
-    let mut supported: Vec<&str> = if omp {
-        if has_reported {
-            reported
-        } else {
-            levels.to_vec()
-        }
-    } else {
-        levels
-            .iter()
-            .copied()
-            .filter(|level| {
-                let mapped = model["thinkingLevelMap"].get(*level);
-                mapped != Some(&Value::Null)
-                    && (!matches!(*level, "xhigh" | "max") || mapped.is_some())
-            })
-            .collect()
-    };
-    let default = if omp && has_reported {
-        model
-            .pointer("/thinking/defaultLevel")
-            .and_then(Value::as_str)
-            .filter(|v| supported.contains(v))
-            .unwrap_or_else(|| supported.first().copied().unwrap_or("medium"))
-    } else {
-        supported
-            .iter()
-            .copied()
-            .find(|v| matches!(*v, "medium" | "high" | "xhigh" | "max"))
-            .or_else(|| supported.last().copied())
-            .unwrap_or("off")
-    }
-    .to_string();
     if omp {
-        // OMP's model record lists concrete efforts only. Off and Auto
-        // are selectors, not efforts, and neither changes the model default.
-        if has_reported {
-            supported.insert(0, "off");
+        let thinking = &model["thinking"];
+        let default = slider
+            .and_then(|row| row["thinkingLevel"].as_str())
+            .or_else(|| thinking["defaultLevel"].as_str());
+        let options = if let Some(row) = slider {
+            // A disabled slider has no `thinking`, not a default ladder.
+            thinking_options(
+                row["thinking"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+                default,
+            )
+        } else if let Some(efforts) = thinking["efforts"].as_array().filter(|v| !v.is_empty()) {
+            // A scoped picker can omit a model. Only expose the efforts
+            // actually declared for it until the live selector list arrives.
+            thinking_options(efforts.iter().filter_map(Value::as_str), default)
+        } else {
+            return result;
+        };
+        if let Some(selected) = options.iter().find(|o| o["isDefault"] == true) {
+            result["defaultThinkingOptionId"] = selected["id"].clone();
         }
-        supported.insert(0, "auto");
+        if !options.is_empty() {
+            result["thinkingOptions"] = Value::Array(options);
+        }
+        return result;
     }
+    let supported: Vec<&str> = PI_LEVELS
+        .into_iter()
+        .filter(|level| {
+            let mapped = model["thinkingLevelMap"].get(*level);
+            mapped != Some(&Value::Null) && (!matches!(*level, "xhigh" | "max") || mapped.is_some())
+        })
+        .collect();
+    let default = supported
+        .iter()
+        .copied()
+        .find(|v| matches!(*v, "medium" | "high" | "xhigh" | "max"))
+        .or_else(|| supported.last().copied())
+        .unwrap_or("off");
     result["thinkingOptions"] = json!(
         supported
-            .iter()
+            .into_iter()
             .map(|level| {
-                let (label, description) = match *level {
-                    "auto" => ("Auto", "OMP picks the effort each turn"),
+                let (label, description) = match level {
                     "off" => ("Off", "No extra reasoning"),
                     "minimal" => ("Minimal", "Light reasoning"),
                     "low" => ("Low", "Faster reasoning"),
                     "medium" => ("Medium", "Balanced reasoning"),
                     "high" => ("High", "Deeper reasoning"),
-                    "xhigh" => (
-                        "XHigh",
-                        if omp {
-                            "Extra-high reasoning"
-                        } else {
-                            "Very deep reasoning"
-                        },
-                    ),
-                    _ => (
-                        "Max",
-                        if omp {
-                            "Maximum reasoning"
-                        } else {
-                            "Extreme reasoning"
-                        },
-                    ),
+                    "xhigh" => ("XHigh", "Very deep reasoning"),
+                    _ => ("Max", "Extreme reasoning"),
                 };
                 let mut option = json!({"id":level,"label":label,"description":description});
-                if *level == default {
+                if level == default {
                     option["isDefault"] = json!(true);
                 }
                 option
@@ -209,16 +262,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omp_effort_lists_do_not_hide_off_or_change_the_model_default() {
-        let entry = model(&json!({
-            "id":"one","provider":"local","reasoning":true,
-            "thinking":{"mode":"effort","efforts":["low","high"],"defaultLevel":"high"}
-        }), "omp", true);
+    fn omp_scoped_out_models_use_only_their_declared_efforts_and_default() {
+        let entry = model(
+            &json!({
+                "id":"one","provider":"local","reasoning":true,
+                "thinking":{"mode":"effort","efforts":["low","high"],"defaultLevel":"high"}
+            }),
+            "omp",
+            true,
+            None,
+        );
         let options = entry["thinkingOptions"].as_array().unwrap();
-        for level in ["off", "auto", "low", "high"] {
-            assert!(options.iter().any(|option| option["id"] == level));
-        }
-        assert!(!options.iter().any(|option| option["id"] == "medium"));
+        assert_eq!(
+            options
+                .iter()
+                .map(|o| o["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["low", "high"]
+        );
         assert_eq!(entry["defaultThinkingOptionId"], "high");
+    }
+
+    #[test]
+    fn omp_slider_owns_the_order_and_default_even_for_new_efforts() {
+        let native = json!({"id":"one","provider":"local","reasoning":true,
+            "thinking":{"efforts":["low","high"],"defaultLevel":"high"}});
+        let slider = json!({"thinking":["auto","off","persistent","deep-focus","off","--bad",""],
+            "thinkingLevel":"deep-focus","current":true});
+        let entry = model(&native, "custom", true, Some(&slider));
+        let ids: Vec<_> = entry["thinkingOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["auto", "off", "persistent", "deep-focus"]);
+        assert_eq!(entry["defaultThinkingOptionId"], "deep-focus");
+        assert_eq!(entry["thinkingOptions"][3]["label"], "Deep focus");
+        assert!(
+            model(&native, "custom", true, Some(&json!({})))
+                .get("thinkingOptions")
+                .is_none()
+        );
     }
 }

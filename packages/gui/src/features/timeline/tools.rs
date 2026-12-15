@@ -751,6 +751,46 @@ fn additional_edit_paths(metadata: &Value) -> impl Iterator<Item = &str> {
         .filter_map(non_empty_str)
 }
 
+fn edit_label(metadata: &Value) -> String {
+    if non_empty_str(&metadata["ompSourcePath"]).is_some() {
+        return t("toolCallDetails.moveFile");
+    }
+    match str_of(&metadata["ompFileOp"]) {
+        "create" => t("toolCallDetails.createFile"),
+        "delete" => t("toolCallDetails.deleteFile"),
+        _ => "Edit".into(),
+    }
+}
+
+fn file_title(card: &Value, cwd: Option<&str>) -> String {
+    let (label, paths) = canonical_display(&card["detail"], &card["metadata"], cwd);
+    format!("{label} {}", paths.unwrap_or_default())
+}
+
+fn changes_omitted(metadata: &Value) -> Option<String> {
+    let count = metadata["ompChangesOmitted"].as_u64().filter(|n| *n > 0)?;
+    Some(ta(
+        "toolCallDetails.changesOmitted",
+        &[("count", &count.to_string())],
+    ))
+}
+
+fn file_summary(metadata: &Value, cwd: Option<&str>) -> Option<String> {
+    let changes = list(&metadata["ompFileChanges"]);
+    let Some(first) = changes.first() else {
+        return changes_omitted(metadata);
+    };
+    let mut text = file_title(first, cwd);
+    if changes.len() > 1 {
+        text.push_str(&format!(" +{}", changes.len() - 1));
+    }
+    Some(text)
+}
+
+fn tool_failed(status: &str, metadata: &Value) -> bool {
+    status == "failed" || metadata["ompWaitFailed"] == true || metadata["ompPartialFailure"] == true
+}
+
 fn canonical_display(
     detail: &Value,
     metadata: &Value,
@@ -769,11 +809,14 @@ fn canonical_display(
         }
         "edit" => {
             let mut paths = strip_cwd_prefix(str_of(get(detail, "filePath")), cwd);
+            if let Some(from) = non_empty_str(&metadata["ompSourcePath"]) {
+                paths = format!("{} → {paths}", strip_cwd_prefix(from, cwd));
+            }
             for path in additional_edit_paths(metadata) {
                 paths.push_str(", ");
                 paths.push_str(&strip_cwd_prefix(path, cwd));
             }
-            ("Edit".into(), Some(paths))
+            (edit_label(metadata), Some(paths))
         }
         "write" => (
             "Write".into(),
@@ -924,7 +967,13 @@ fn path_from_shell_command(command: &str) -> Option<String> {
 fn extract_tool_call_file_path(detail: &Value, metadata: &Value) -> Option<String> {
     match str_of(get(detail, "type")) {
         "read" if non_empty_str(get(metadata, "readRevision")).is_some() => None,
-        "edit" if additional_edit_paths(metadata).next().is_some() => None,
+        "edit"
+            if metadata["ompFileOp"] == "delete"
+                || additional_edit_paths(metadata).next().is_some() =>
+        {
+            None
+        }
+        "shell" if !list(&metadata["ompFileChanges"]).is_empty() => None,
         "read" | "edit" | "write" => read_string(get(detail, "filePath")),
         "shell" => path_from_shell_command(str_of(get(detail, "command"))),
         _ => None,
@@ -1007,6 +1056,7 @@ fn non_empty_error(error: &Value) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct ToolCallPresentation<'a> {
+    metadata: &'a Value,
     pub tool_name: String,
     pub detail: Cow<'a, Value>,
     pub display_name: String,
@@ -1045,11 +1095,56 @@ impl ToolCallPresentation<'_> {
         self.status == "running" || self.status == "executing"
     }
     pub fn is_error(&self) -> bool {
-        self.status == "failed"
+        tool_failed(&self.status, self.metadata)
+    }
+
+    /// Only expanded rows and detail sheets materialize source and diff text.
+    pub fn blocks(&self) -> Vec<DetailBlock> {
+        let mut blocks = detail_blocks(&self.detail, Some(&self.tool_name), None, &t);
+        if self.detail["type"] == "edit"
+            && (self.metadata["ompSourcePath"].is_string()
+                || matches!(
+                    self.metadata["ompFileOp"].as_str(),
+                    Some("create" | "delete")
+                )
+                || self.metadata["ompDiffOmitted"] == true)
+        {
+            let (label, paths) = canonical_display(&self.detail, self.metadata, None);
+            blocks.insert(
+                0,
+                DetailBlock::GroupHeader(format!("{label} {}", paths.unwrap_or_default())),
+            );
+            if self.metadata["ompDiffOmitted"] == true {
+                blocks.push(DetailBlock::PlainText(t("toolCallDetails.diffOmitted")));
+            }
+        }
+        for card in list(&self.metadata["ompFileChanges"]) {
+            blocks.push(DetailBlock::GroupHeader(file_title(card, None)));
+            if card["metadata"]["ompDiffOmitted"] == true {
+                blocks.push(DetailBlock::PlainText(t("toolCallDetails.diffOmitted")));
+            } else {
+                blocks.extend(detail_blocks(
+                    &card["detail"],
+                    card["name"].as_str(),
+                    None,
+                    &t,
+                ));
+            }
+        }
+        if let Some(omitted) = changes_omitted(self.metadata) {
+            blocks.push(DetailBlock::PlainText(omitted));
+        }
+        if let Some(error) = self.error_text.as_ref().filter(|e| !e.is_empty()) {
+            blocks.push(DetailBlock::Error(error.clone()));
+        }
+        blocks
     }
     /// Why a failed call failed, in a few words: a command's exit status when the provider
     /// reports one, else nothing (the row's colour already says it failed).
     pub fn failure_note(&self) -> Option<String> {
+        if self.status == "canceled" {
+            return Some(t("toolCallDetails.canceled"));
+        }
         if !self.is_error() || get(&self.detail, "type") != "shell" {
             return None;
         }
@@ -1150,8 +1245,16 @@ pub fn build_tool_call_presentation<'a>(
     {
         summary = Some(progress);
     }
-    let loading_details = is_pending_tool_call_detail(&detail, &status, error);
-    let has_details = non_empty_error(error) || has_meaningful_tool_call_detail(&detail);
+    let changes = file_summary(metadata, cwd);
+    let loading_details = changes.is_none() && is_pending_tool_call_detail(&detail, &status, error);
+    let has_details =
+        changes.is_some() || non_empty_error(error) || has_meaningful_tool_call_detail(&detail);
+    if let Some(changes) = changes {
+        summary = Some(match summary {
+            Some(title) => format!("{changes} · {title}"),
+            None => changes,
+        });
+    }
     let plan_outcome = if get(raw, "type") != "plan" {
         None
     } else if status == "canceled" {
@@ -1166,6 +1269,7 @@ pub fn build_tool_call_presentation<'a>(
         None
     };
     ToolCallPresentation {
+        metadata,
         icon: resolve_tool_call_icon(&name, Some(&detail), agent_message.is_object()),
         open_file_path: extract_tool_call_file_path(&detail, metadata),
         tool_name: name,
@@ -1184,6 +1288,9 @@ pub fn build_tool_call_presentation<'a>(
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OverviewSummary {
+    pub wait_count: usize,
+    pub failed: bool,
+    pub canceled: bool,
     pub edited_file_count: usize,
     pub command_count: usize,
     pub read_file_count: usize,
@@ -1203,7 +1310,9 @@ fn is_search_tool_name(normalized: &str) -> bool {
     false
 }
 
-pub fn build_overview_summary(calls: &[std::rc::Rc<Value>]) -> (OverviewSummary, bool) {
+pub fn build_overview_summary<'a>(
+    calls: impl IntoIterator<Item = &'a std::rc::Rc<Value>>,
+) -> (OverviewSummary, bool) {
     let mut edited = std::collections::HashSet::new();
     let mut read = std::collections::HashSet::new();
     let mut summary = OverviewSummary::default();
@@ -1216,9 +1325,27 @@ pub fn build_overview_summary(calls: &[std::rc::Rc<Value>]) -> (OverviewSummary,
         let status = str_of(get(item, "status"));
         loading = loading || status == "running" || status == "executing";
         let kind = str_of(get(detail, "type"));
-        if is_psess_tool_name(name) || normalized.starts_with("psess_") {
+        summary.failed |= tool_failed(status, &item["metadata"]);
+        summary.canceled |= status == "canceled";
+        for card in list(&item["metadata"]["ompFileChanges"]) {
+            if let Some(from) = non_empty_str(&card["metadata"]["ompSourcePath"]) {
+                edited.remove(from);
+            }
+            if let Some(path) = non_empty_str(&card["detail"]["filePath"]) {
+                edited.insert(path);
+            }
+            edited.extend(additional_edit_paths(&card["metadata"]));
+        }
+        if name == "wait" && kind == "plain_text" {
+            summary.wait_count += 1;
+        } else if summary.wait_count > 0 && item["metadata"]["customType"] == "async-notify" {
+            continue;
+        } else if is_psess_tool_name(name) || normalized.starts_with("psess_") {
             summary.psess_call_count += 1;
         } else if kind == "edit" || kind == "write" {
+            if let Some(from) = non_empty_str(&item["metadata"]["ompSourcePath"]) {
+                edited.remove(from);
+            }
             edited.insert(str_of(get(detail, "filePath")));
             if kind == "edit" {
                 edited.extend(additional_edit_paths(get(item, "metadata")));
@@ -1454,7 +1581,9 @@ pub fn detail_blocks(
             } else {
                 build_line_diff(str_of(d("oldString")), str_of(d("newString")))
             };
-            blocks.push(DetailBlock::Diff(lines));
+            if !lines.is_empty() {
+                blocks.push(DetailBlock::Diff(lines));
+            }
         }
         "write" => {
             if present(d("content")) {
@@ -1643,6 +1772,78 @@ mod eval_tests {
         let padded = format!(" \t답\n변{}hidden", " ".repeat(480));
         assert_eq!(to_summary_text(&padded).as_deref(), Some("답 변…"));
         assert_eq!(to_summary_text(&format!("{}hidden", " ".repeat(480))), None);
+    }
+
+    #[test]
+    fn omp_changes_keep_the_command_move_diff_content_omissions_and_failure_together() {
+        let changes = json!([
+            {"name":"edit","detail":{"type":"edit","filePath":"/w/b","unifiedDiff":""},
+                "metadata":{"ompSourcePath":"/w/a"}},
+            {"name":"edit","detail":{"type":"edit","filePath":"/w/b","unifiedDiff":"-old\n+new"}},
+            {"name":"write","detail":{"type":"write","filePath":"/w/c","content":"copied text"}},
+            {"name":"edit","detail":{"type":"edit","filePath":"/w/d","unifiedDiff":""},
+                "metadata":{"ompFileOp":"delete","ompDiffOmitted":true}}
+        ]);
+        for (name, detail, title) in [
+            (
+                "bash",
+                json!({"type":"shell","command":"run script","output":"script output"}),
+                "run script",
+            ),
+            (
+                "eval",
+                json!({"type":"unknown","input":{"title":"run cell"},"output":{"text":"script output"}}),
+                "run cell",
+            ),
+        ] {
+            let item = json!({"name":name,"status":"failed","error":"script failed","detail":detail,
+                "metadata":{"ompFileChanges":changes,"ompChangesOmitted":4}});
+            let view = build_tool_call_presentation(&item, Some("/w"), None);
+            let summary = view.summary.as_deref().unwrap();
+            assert!(summary.contains("a → b") && summary.contains(title));
+            let blocks = view.blocks();
+            let copy = detail_copy_text(&blocks).unwrap();
+            for fragment in [
+                title,
+                "script output",
+                "/w/a → /w/b",
+                "-old\n+new",
+                "/w/c",
+                "copied text",
+                "/w/d",
+                "4",
+                "script failed",
+            ] {
+                assert!(copy.contains(fragment), "{fragment}: {copy}");
+            }
+            assert!(matches!(blocks.last(), Some(DetailBlock::Error(_))));
+            let more = json!({"name":"write","status":"running","detail":{"type":"write","filePath":"/w/c"}});
+            let calls = [item, more].map(|item| std::rc::Rc::new(json!({"item":item})));
+            let (summary, loading) = build_overview_summary(&calls);
+            assert!(summary.failed && loading);
+            assert_eq!(summary.edited_file_count, 3);
+        }
+    }
+
+    #[test]
+    fn omp_only_a_move_destination_can_be_opened() {
+        let item = json!({"name":"edit","status":"completed","detail":{"type":"edit","filePath":"/work/to"},
+            "metadata":{"ompSourcePath":"/work/from"}});
+        let view = build_tool_call_presentation(&item, Some("/work"), None);
+        assert_eq!(view.open_file_path.as_deref(), Some("/work/to"));
+        assert_eq!(view.summary.as_deref(), Some("from → to"));
+        assert!(
+            detail_copy_text(&view.blocks())
+                .unwrap()
+                .contains("/work/from → /work/to")
+        );
+        let deleted = json!({"name":"edit","status":"completed","detail":{"type":"edit","filePath":"removed"},
+            "metadata":{"ompFileOp":"delete"}});
+        assert!(
+            build_tool_call_presentation(&deleted, None, None)
+                .open_file_path
+                .is_none()
+        );
     }
 
     #[test]

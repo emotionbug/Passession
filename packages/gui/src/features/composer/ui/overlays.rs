@@ -933,20 +933,6 @@ impl ComposerPanel {
         let body_h = self.painter.line_height(cx, body);
         let small_h = self.painter.line_height(cx, small);
         let row_base = (if look.compact { 44.0_f64 } else { 36.0 }).max(body_h + 12.0);
-        let heights: Vec<f64> = rows
-            .iter()
-            .map(|row| {
-                if row.divider {
-                    9.0
-                } else if row.heading {
-                    28.0_f64.max(small_h + 12.0)
-                } else if !row.description.is_empty() {
-                    (row_base + 16.0).max(body_h + small_h + 12.0)
-                } else {
-                    row_base
-                }
-            })
-            .collect();
         // The trigger names the dropdown's root; child pages keep their Back control and title.
         let header_h = if anchor.is_none() || view.back {
             self.sheet_header_height(cx, look)
@@ -974,6 +960,34 @@ impl ComposerPanel {
         } else {
             (viewport, viewport.size.x)
         };
+        // Feature explanations can include cost or scope warnings. They get the
+        // full width below the setting, not the space left beside its value.
+        let inset = if look.compact { 16.0 } else { 12.0 };
+        let feature_help = |row: &super::sheet::Row| {
+            !row.description.is_empty() && matches!(row.action, Some(RowAction::OpenFeature(_)))
+        };
+        let help_width = (sheet_width - 2.0 * inset - 24.0).max(1.0);
+        let feature_head = (body_h + 4.0).max(small_h + 8.0);
+        let heights: Vec<f64> = rows
+            .iter()
+            .map(|row| {
+                if row.divider {
+                    9.0
+                } else if row.heading {
+                    28.0_f64.max(small_h + 12.0)
+                } else if feature_help(row) {
+                    feature_head
+                        + self
+                            .painter
+                            .paragraph_height(cx, help_width, small, &row.description)
+                        + 14.0
+                } else if !row.description.is_empty() {
+                    (row_base + 16.0).max(body_h + small_h + 12.0)
+                } else {
+                    row_base
+                }
+            })
+            .collect();
         let error_h = error
             .as_ref()
             .map(|text| {
@@ -1044,7 +1058,6 @@ impl ComposerPanel {
         );
         self.st.ohits.set_clip(Some(list));
         let mut ry = list.pos.y - scroll;
-        let inset = if look.compact { 16.0 } else { 12.0 };
         if view.loading {
             self.spinner(
                 cx,
@@ -1125,16 +1138,28 @@ impl ComposerPanel {
                     6.0,
                 );
             }
+            let wrapped = feature_help(row);
+            let r = if wrapped {
+                let head = rect(r.pos.x, r.pos.y + 6.0, r.size.x, feature_head);
+                self.painter.paragraph(
+                    cx,
+                    dvec2(head.pos.x + inset + 24.0, head.pos.y + feature_head),
+                    help_width,
+                    small,
+                    &row.description,
+                );
+                head
+            } else {
+                r
+            };
             let glyph = if row.disabled { p.extra_muted } else { p.muted };
             let mut x = r.pos.x + inset;
             let mid = r.pos.y + r.size.y * 0.5;
+            let active = !row.disabled && matches!(row.leading, Leading::ActiveIcon(_));
             match &row.leading {
                 Leading::None => {}
-                Leading::Icon(icon, tint) => {
-                    let color = tint
-                        .filter(|_| !row.disabled)
-                        .map(|c| vec4(c[0], c[1], c[2], c[3]))
-                        .unwrap_or(glyph);
+                Leading::Icon(icon) | Leading::ActiveIcon(icon) => {
+                    let color = if active { p.accent } else { glyph };
                     self.painter
                         .icon(cx, rect(x, mid - 8.0, 16.0, 16.0), icon, 16.0, color);
                     x += 24.0;
@@ -1196,15 +1221,32 @@ impl ComposerPanel {
                 right -= button_w + 4.0;
             }
             if !row.value.is_empty() {
-                let w = self
-                    .painter
-                    .measure(cx, small, &row.value)
-                    .x
-                    .min((right - x) * 0.5);
+                let spec = if active {
+                    TextSpec::new(Font::Medium, look.small(), p.accent)
+                } else {
+                    small
+                };
+                let measured = self.painter.measure(cx, spec, &row.value);
+                let available = ((right - x) * 0.5).max(0.0);
+                let pad = if active && measured.x + 14.0 <= available {
+                    7.0
+                } else {
+                    0.0
+                };
+                let w = (measured.x + pad * 2.0).min(available);
+                if pad > 0.0 {
+                    let h = (measured.y + 6.0).min(r.size.y);
+                    self.painter.fill(
+                        cx,
+                        rect(right - w, mid - h * 0.5, w, h),
+                        crate::theme::fade(p.accent, 0.1),
+                        h * 0.5,
+                    );
+                }
                 self.painter.text_in(
                     cx,
-                    rect(right - w, r.pos.y, w, r.size.y),
-                    small,
+                    rect(right - w + pad, r.pos.y, w - pad * 2.0, r.size.y),
+                    spec,
                     &row.value,
                     1.0,
                 );
@@ -1237,7 +1279,7 @@ impl ComposerPanel {
                     p.foreground
                 },
             );
-            if row.description.is_empty() {
+            if row.description.is_empty() || wrapped {
                 self.painter.text_in(
                     cx,
                     rect(x, r.pos.y, (right - x).max(0.0), r.size.y),

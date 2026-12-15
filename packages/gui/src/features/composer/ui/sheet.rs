@@ -42,7 +42,8 @@ pub struct SheetState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Leading {
     None,
-    Icon(&'static str, Option<[f32; 4]>),
+    Icon(&'static str),
+    ActiveIcon(&'static str),
     Provider(String, String),
 }
 
@@ -216,7 +217,24 @@ impl SheetState {
         if ctl.is_draft() {
             return ctl.config();
         }
-        self.config.clone().unwrap_or_else(|| ctl.config())
+        let Some(pending) = &self.config else {
+            return ctl.config();
+        };
+        let runtime = &ctl.agent.agent["runtimeInfo"];
+        let mut config = pending.clone();
+        if runtime["model"] == pending["model"]
+            && let Some(levels) = runtime
+                .pointer("/extra/ompThinkingOptions")
+                .filter(|v| v.is_array())
+        {
+            // An open sheet can outlive the model-change RPC. Refresh the
+            // options once the new model is confirmed, not before.
+            config["_ompThinkingOptions"] = levels.clone();
+            if config["thinkingOptionId"].is_null() {
+                config["thinkingOptionId"] = runtime["thinkingOptionId"].clone();
+            }
+        }
+        config
     }
 
     fn modes(&self, ctl: &Controller, config: &Value) -> Vec<Value> {
@@ -358,7 +376,7 @@ impl SheetState {
                 if profiles == 0 && profiles_supported {
                     rows.push(Row::divider());
                     let mut row = Row::new(t("modelSelector.createProfile"));
-                    row.leading = Leading::Icon("plus", None);
+                    row.leading = Leading::Icon("plus");
                     row.label_muted = true;
                     row.action = Some(RowAction::OpenProfiles);
                     rows.push(row);
@@ -400,15 +418,11 @@ impl SheetState {
             }
             Page::Thinking => {
                 let options = model.thinking_options();
-                let selected = s_or(
-                    get(&config, "thinkingOptionId"),
-                    options.first().map(|o| s(get(o, "id"))).unwrap_or(""),
-                )
-                .to_owned();
+                let selected = model.selected_thinking(options).map(|o| &o["id"]);
                 for option in options {
-                    let mut row = Row::new(format_thinking_option_label(&option, &extra_high));
-                    row.selected = s(get(&option, "id")) == selected;
-                    row.action = Some(RowAction::Choose(owned(get(&option, "id"))));
+                    let mut row = Row::new(format_thinking_option_label(option, &extra_high));
+                    row.selected = Some(&option["id"]) == selected;
+                    row.action = Some(RowAction::Choose(owned(get(option, "id"))));
                     rows.push(row);
                 }
             }
@@ -420,7 +434,7 @@ impl SheetState {
                 for mode in &modes {
                     let mut row = Row::new(format_agent_mode_label(mode));
                     if let Some(icon) = mode_option_icon(Some(mode)) {
-                        row.leading = Leading::Icon(icon, None);
+                        row.leading = Leading::Icon(icon);
                     }
                     row.selected = s(get(mode, "id")) == selected;
                     row.action = Some(RowAction::Choose(owned(get(mode, "id"))));
@@ -429,7 +443,7 @@ impl SheetState {
             }
             Page::Feature => {
                 let feature = self.feature.clone().unwrap_or_default();
-                let current = display(&model.feature_value(&feature));
+                let current = display(model.feature_value(&feature));
                 if s(get(&feature, "type")) == "toggle" {
                     for (id, label) in [
                         ("true", t("agentControls.features.on")),
@@ -563,7 +577,7 @@ impl SheetState {
             // The daemon's reason stays secondary to a named condition.
             let mut row = Row::new(t("modelSelector.providerFailed"));
             row.disabled = true;
-            row.leading = Leading::Icon("triangle-alert", None);
+            row.leading = Leading::Icon("triangle-alert");
             row.description = display(get(group.provider, "error"));
             rows.push(row);
         }
@@ -598,12 +612,15 @@ fn settings_rows(
             .unwrap_or_default(),
     );
     row.value = model.selected_model_label(labels);
+    if let Some(name) = model.config["_ompModelPreset"].as_str() {
+        row.description = t_args("agentControls.omp.preset", &[("name", name)]);
+    }
     row.chevron = true;
     row.action = Some(RowAction::OpenModels);
     rows.push(row);
     if !model.thinking_options().is_empty() {
         let mut row = Row::new(t("agentControls.thinking.title"));
-        row.leading = Leading::Icon("brain", None);
+        row.leading = Leading::Icon("brain");
         row.value = model.thinking_label(labels);
         row.chevron = true;
         row.action = Some(RowAction::Push(Page::Thinking));
@@ -611,7 +628,7 @@ fn settings_rows(
     }
     if !model.modes.is_empty() {
         let mut row = Row::new(t("agentControls.mode.title"));
-        row.leading = Leading::Icon(mode_icon(model.selected_mode()), None);
+        row.leading = Leading::Icon(mode_icon(model.selected_mode()));
         row.value = format_agent_mode_label(model.selected_mode().unwrap_or(&Value::Null));
         row.chevron = true;
         row.action = Some(RowAction::Push(Page::Mode));
@@ -624,17 +641,23 @@ fn settings_rows(
         }
         let value = model.feature_value(feature);
         let mut row = Row::new(s_or(get(feature, "label"), s(get(feature, "id"))).to_owned());
-        row.leading = Leading::Icon(feature_icon(feature), feature_icon_tint(feature, &value));
+        let active = feature_active(feature, value);
+        row.leading = if active {
+            Leading::ActiveIcon(feature_icon(feature))
+        } else {
+            Leading::Icon(feature_icon(feature))
+        };
+        row.description = owned(get(feature, "tooltip"));
         row.value = if kind == "toggle" {
-            if value == Value::Bool(true) {
+            if active {
                 t("agentControls.features.on")
             } else {
                 t("agentControls.features.off")
             }
         } else {
-            maps(get(feature, "options"))
+            list_ref(get(feature, "options"))
                 .iter()
-                .find(|o| get(o, "id") == &value)
+                .find(|o| get(o, "id") == value)
                 .map(|o| owned(get(o, "label")))
                 .unwrap_or_else(|| owned(get(feature, "label")))
         };
@@ -757,6 +780,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::rc::Rc;
+
+    #[test]
+    fn omp_session_chooser_uses_the_current_ceiling_even_while_the_catalog_is_stale() {
+        let mut ctl = Controller::new(0);
+        ctl.agent.agent = json!({"provider":"custom","thinkingOptionId":"low",
+            "runtimeInfo":{"model":"local/one","thinkingOptionId":"deep-next",
+                "extra":{"ompThinkingOptions":[{"id":"auto"},{"id":"deep-next"}]}}})
+        .into();
+        ctl.providers = Rc::from([json!({"provider":"custom","models":[
+            {"id":"local/one","thinkingOptions":[{"id":"low"}]},
+            {"id":"local/two","thinkingOptions":[{"id":"off"},{"id":"new","isDefault":true}]}
+        ]})]);
+        let mut sheet = SheetState::new(&ctl);
+        sheet.push(Page::Thinking);
+        let picks = ModelPicks::default();
+        sheet.build(&ctl, "", true, &picks);
+        let selected = |s: &SheetState| {
+            s.rows
+                .iter()
+                .filter_map(|row| match &row.action {
+                    Some(RowAction::Choose(id)) if row.selected => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&sheet), ["deep-next"]);
+        let config = ctl.config();
+        let model = ControlsModel {
+            providers: &ctl.providers,
+            config: &config,
+            modes: &[],
+            features: &[],
+        };
+        sheet.config = Some(model.with_model("custom", "local/two"));
+        sheet.build(&ctl, "", true, &picks);
+        assert_eq!(selected(&sheet), ["new"]);
+        ctl.agent.agent = json!({"provider":"custom","runtimeInfo":{"model":"local/two",
+            "extra":{"ompThinkingOptions":[]}}})
+        .into();
+        sheet.build(&ctl, "", true, &picks);
+        assert!(sheet.rows.is_empty());
+    }
 
     #[test]
     fn model_recovery_lists_only_explicit_replacements_for_the_session_provider() {

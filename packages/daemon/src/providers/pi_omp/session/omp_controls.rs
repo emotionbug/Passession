@@ -6,6 +6,65 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+/// Session-scoped extension capabilities, independent of OAuth availability.
+/// A missing bit means unsupported, never "available but switched off".
+#[derive(Default)]
+pub(super) struct SessionControls {
+    precise: Option<bool>,
+    watchdog: Option<bool>,
+    preset: Option<String>,
+    roles: Value,
+}
+
+impl SessionControls {
+    pub(super) fn from_history(descriptor: &Value) -> Self {
+        Self {
+            preset: descriptor["modelPreset"].as_str().map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    fn from_reply(reply: &Value) -> Self {
+        let data = &reply["controls"];
+        Self {
+            precise: data["precise_mode"].as_bool(),
+            watchdog: data["wait_watchdog"].as_bool(),
+            preset: data["preset"]
+                .as_str()
+                .filter(|name| psess_protocol::providers::valid_omp_effort(name))
+                .map(str::to_owned),
+            roles: crate::agent::reviewed_omp_roles(&data["roles"]),
+        }
+    }
+
+    pub(super) fn add_features(&self, features: &mut Vec<Value>) {
+        for (id, label, icon, enabled) in [
+            ("precise_mode", "Precise", "crosshair", self.precise),
+            (
+                "wait_watchdog",
+                "Quiet job alerts",
+                "activity",
+                self.watchdog,
+            ),
+        ] {
+            if let Some(value) = enabled {
+                features
+                    .push(json!({"type":"toggle","id":id,"label":label,"icon":icon,"value":value}));
+            }
+        }
+    }
+
+    pub(super) fn add_info(&self, info: &mut Value) {
+        if let Some(preset) = &self.preset {
+            info["extra"]["ompModelPreset"] = json!(preset);
+        }
+        // Only consumed inside the daemon; not part of the public extra map.
+        if self.roles.is_object() {
+            info["_ompRoles"] = self.roles.clone();
+        }
+    }
+}
+
 pub(in crate::providers::pi_omp) const COMMANDS: &[(&str, &str, &str)] = &[
     ("login", "List OMP OAuth providers or log in", "[provider]"),
     (
@@ -276,11 +335,22 @@ impl Inner {
             }
             let mut state = self.state.lock().unwrap();
             state.account = None;
+            state.controls = Default::default();
             state.usage_analytics = None;
             state.update_features();
             return Ok(());
         };
         let mut payload = json!({"provider":provider,"sessionId":session_id});
+        {
+            let state = self.state.lock().unwrap();
+            if state.controls.watchdog.is_none() {
+                for name in ["wait_watchdog", "precise_mode"] {
+                    if let Some(enabled) = state.config["featureValues"][name].as_bool() {
+                        payload["initial"][name] = json!(enabled);
+                    }
+                }
+            }
+        }
         if let Some(selection) = selection {
             payload["credentialId"] = if selection == "automatic" {
                 Value::Null
@@ -315,8 +385,45 @@ impl Inner {
             state.usage_analytics =
                 analytics.map(|analytics| (provider.clone(), session_id, analytics));
             state.account = feature.map(|value| (provider, value));
+            state.controls = SessionControls::from_reply(&result);
             state.update_features();
         }
+        Ok(())
+    }
+
+    pub(super) async fn set_session_control(&self, name: &str, value: &Value) -> Result<()> {
+        let enabled = value
+            .as_bool()
+            .context("OMP session toggles require a boolean")?;
+        let _gate = self.lock_operation().await?;
+        let native = self.refresh().await?;
+        self.require_idle(&native, "changing OMP session controls")?;
+        let command = self
+            .account_command()
+            .context("OMP session controls unavailable")?;
+        {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                state.account_command_available && state.features.iter().any(|f| f["id"] == name),
+                "This OMP session does not offer that control"
+            );
+        }
+        let result = self
+            .extension(
+                &command,
+                json!({
+                    "sessionId": native["sessionId"], "control":name, "enabled":enabled
+                }),
+            )
+            .await?;
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            state.native["sessionId"] == native["sessionId"] && result["controls"][name] == enabled,
+            "OMP did not confirm the requested session setting"
+        );
+        state.controls = SessionControls::from_reply(&result);
+        state.config["featureValues"][name] = json!(enabled);
+        state.update_features();
         Ok(())
     }
 
@@ -399,15 +506,12 @@ impl Inner {
     }
 
     async fn refresh_models(&self, force: bool) -> Result<()> {
-        let result = self
-            .runtime()?
+        let runtime = self.runtime()?;
+        let result = runtime
             .request(json!({"type":"get_available_models"}))
             .await?;
-        let models = rows(&result, "models")?
-            .iter()
-            .filter(|model| model["provider"].is_string() && model["id"].is_string())
-            .map(|model| catalog::model(model, &self.spec.id, true))
-            .collect::<Vec<_>>();
+        let models =
+            catalog::omp_models(&runtime, &self.spec.id, rows(&result, "models")?, false).await?;
         if !force && self.state.lock().unwrap().models.as_ref() == Some(&models) {
             return Ok(());
         }

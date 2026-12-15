@@ -7,13 +7,16 @@ use super::{
 use crate::common::{
     PanelTarget, TabPlacement, UiContext, UiEffect, json as j, paint::rect, tr, tr_args,
 };
+use crate::features::composer::agent_form;
 use crate::shell::{PsessShell, response_message, ui::Ui};
 use makepad_widgets::*;
 use psess_gui_core::{CoreError, CoreState};
 use psess_protocol::agent_team::{
     Effort, InvalidTeam, MAX_CONCURRENT, MAX_DOCUMENT_BYTES, Preset, Role, Team,
 };
+use psess_protocol::providers::valid_omp_effort;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub(crate) fn open(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, target: PanelTarget) {
     let Some((host, agent)) = session_owner(&ui.state, &target) else {
@@ -50,15 +53,124 @@ fn role_label(role: Role) -> String {
     tr(&format!("teams.roles.{}", role.id()))
 }
 
-fn effort_label(effort: Effort) -> String {
-    tr(&format!("teams.effort.{}", effort.id()))
+pub(super) fn effort_label(id: &str) -> String {
+    let key = format!("teams.effort.{id}");
+    crate::common::i18n::with_translation(&key, |label| {
+        if label == key { id } else { label }.to_owned()
+    })
 }
 
-fn error_message(error: InvalidTeam) -> String {
+/// A selector belongs to one host profile, not to all profiles of the same family.
+pub(super) struct EffortCatalog {
+    models: HashMap<String, Vec<String>>,
+    unbound: Vec<String>,
+    default_model: Option<String>,
+}
+
+impl EffortCatalog {
+    pub(super) fn from_snapshot(payload: &Value, provider: &str) -> Option<Self> {
+        let entry = agent_form::provider_entries(payload)
+            .into_iter()
+            .find(|entry| entry["provider"] == provider)?;
+        if entry["status"] != "ready" || entry["enabled"] == false {
+            return None;
+        }
+        let rows = entry["models"].as_array()?;
+        let mut models = HashMap::with_capacity(rows.len());
+        let mut unbound = Vec::new();
+        let mut default_model = None;
+        for model in rows {
+            let id = j::text(model, "id");
+            if model["isDefault"] == true && default_model.is_none() {
+                default_model = Some(id.to_owned());
+            }
+            if id.is_empty() || id == "default" || model["isSelectable"] == false {
+                continue;
+            }
+            let mut options = Vec::new();
+            for option in j::array(model, "thinkingOptions") {
+                let effort = j::text(option, "id");
+                if !valid_omp_effort(effort) || options.iter().any(|id| id == effort) {
+                    continue;
+                }
+                options.push(effort.to_owned());
+                if !unbound.iter().any(|id| id == effort) {
+                    unbound.push(effort.to_owned());
+                }
+            }
+            models.insert(id.to_owned(), options);
+        }
+        Some(Self {
+            models,
+            unbound,
+            default_model,
+        })
+    }
+
+    /// Only an unbound selector can use the provider-wide union. An unmatched
+    /// explicit model must not inherit the efforts of some other model.
+    pub(super) fn ids<'a>(&'a self, model: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+        let options = if model.is_empty() || model.starts_with('@') {
+            self.unbound.as_slice()
+        } else {
+            self.models.get(model).map_or(&[][..], Vec::as_slice)
+        };
+        options.iter().map(String::as_str)
+    }
+
+    pub(super) fn team_ids(&self, model: &str) -> impl Iterator<Item = &str> {
+        let selector = if model.is_empty() {
+            self.default_model.as_deref().unwrap_or_default()
+        } else {
+            model
+        };
+        self.ids(selector).filter(|id| *id != "default")
+    }
+
+    pub(super) fn request(ops: &mut SheetOps, target: &PanelTarget) {
+        ops.request(
+            &target.server_id,
+            json!({"type":"get_providers_snapshot_request", "cwd":target.cwd}),
+            "get_providers_snapshot_response",
+            "team.catalog",
+        );
+    }
+
+    pub(super) fn for_session(
+        result: &Result<Value, CoreError>,
+        state: &CoreState,
+        target: &PanelTarget,
+        provider: &str,
+    ) -> Result<Self, String> {
+        if let Some(error) = response_message(result) {
+            return Err(error);
+        }
+        let (_, agent) = session_owner(state, target)
+            .filter(|(_, agent)| agent["provider"] == provider)
+            .ok_or_else(|| tr("work.unavailable"))?;
+        let mut catalog = result
+            .as_ref()
+            .ok()
+            .and_then(|body| Self::from_snapshot(body, provider))
+            .ok_or_else(|| tr("handoff.noModels"))?;
+        if catalog.default_model.is_none() {
+            let parent = j::text(&agent["runtimeInfo"], "model");
+            if !parent.is_empty() {
+                catalog.default_model = Some(parent.to_owned());
+            } else if catalog.models.len() == 1 {
+                catalog.default_model = catalog.models.keys().next().cloned();
+            }
+        }
+        Ok(catalog)
+    }
+}
+
+pub(super) fn error_message(error: InvalidTeam) -> String {
     match error {
         InvalidTeam::Version => tr("teams.versionError"),
         InvalidTeam::Concurrency => tr("teams.limitError"),
         InvalidTeam::Model(role) => tr_args("teams.modelError", &[("role", &role_label(role))]),
+        InvalidTeam::Effort(role) => tr_args("teams.effortError", &[("role", &role_label(role))]),
         InvalidTeam::Instructions(role) => {
             tr_args("teams.instructionsError", &[("role", &role_label(role))])
         }
@@ -102,6 +214,7 @@ struct Teams {
     error: Option<String>,
     note: Option<String>,
     page: Page,
+    catalog: Option<EffortCatalog>,
     model: Field,
     instructions: Field,
     assignments: [Option<RoleDraft>; Role::ALL.len()],
@@ -130,6 +243,7 @@ impl Teams {
             error: None,
             note: None,
             page: Page::Team,
+            catalog: None,
             model: Field::new("", &tr("teams.defaultModel")),
             instructions: Field::new("", &tr("teams.instructions")).multiline(),
             assignments: Role::ALL.map(|_| None),
@@ -169,7 +283,7 @@ impl Teams {
         self.busy = true;
         ops.request(
             &self.target.server_id,
-            json!({"type":"agent.team.get_config.request", "agentId":self.target.id}),
+            json!({"type":"agent.team.get_config.request", "agentId":self.target.id, "providerEfforts":true}),
             "agent.team.get_config.response",
             "load",
         );
@@ -252,7 +366,7 @@ impl Teams {
         let mut body = format!(
             "{} · {model} · {}\n{}\n{advisory}\n{}",
             role_label(role),
-            effort_label(settings.effort),
+            effort_label(&settings.effort.0),
             self.target.cwd,
             tr("teams.confirmAssignment")
         );
@@ -426,7 +540,7 @@ impl Sheet for Teams {
                     let label = format!(
                         "{} · {} · {model}",
                         role_label(role),
-                        effort_label(assignment.effort)
+                        effort_label(&assignment.effort.0)
                     );
                     action!(role.id(), &label, "chevron-right");
                 }
@@ -509,7 +623,7 @@ impl Sheet for Teams {
                 }));
                 self.model.draw(cx, scope, rect(x, top, w, 40.0));
                 top += 46.0;
-                let value = effort_label(self.draft.role(role).effort);
+                let value = effort_label(&self.draft.role(role).effort.0);
                 action!(
                     "effort",
                     &format!("{} · {value}", tr("teams.effortTitle")),
@@ -526,13 +640,31 @@ impl Sheet for Teams {
                 }
             }
             Page::Effort(role) => {
-                for effort in Effort::ALL {
-                    let selected = self.draft.role(role).effort == effort;
-                    action!(
-                        effort.id(),
-                        &effort_label(effort),
-                        if selected { "check" } else { "chevron-right" }
-                    );
+                let assignment = self.draft.role(role);
+                let selected = assignment.effort.selection();
+                action!(
+                    "default",
+                    &tr("teams.effort.default"),
+                    if selected.is_none() {
+                        "check"
+                    } else {
+                        "chevron-right"
+                    }
+                );
+                if let Some(catalog) = &self.catalog {
+                    for id in catalog.team_ids(&assignment.model) {
+                        action!(
+                            &format!("effort:{id}"),
+                            &effort_label(id),
+                            if selected == Some(id) {
+                                "check"
+                            } else {
+                                "chevron-right"
+                            }
+                        );
+                    }
+                } else {
+                    action!("retry", &tr("teams.retry"), "refresh-cw");
                 }
             }
             Page::Presets => {
@@ -641,7 +773,11 @@ impl Sheet for Teams {
                 }
             },
             Page::Edit(role) => match id {
-                "effort" => self.page = Page::Effort(role),
+                "effort" if self.can_apply(&ops.state) => {
+                    self.page = Page::Effort(role);
+                    self.busy = true;
+                    EffortCatalog::request(ops, &self.target);
+                }
                 "reports" if !self.reports_pending && self.can_apply(&ops.state) => {
                     self.reports(ops)
                 }
@@ -653,8 +789,19 @@ impl Sheet for Teams {
                 _ => {}
             },
             Page::Effort(role) => {
-                if let Some(effort) = Effort::ALL.into_iter().find(|effort| effort.id() == id) {
-                    self.draft.role_mut(role).effort = effort;
+                if id == "retry" && self.can_apply(&ops.state) {
+                    self.busy = true;
+                    EffortCatalog::request(ops, &self.target);
+                } else if id == "default" {
+                    self.draft.role_mut(role).effort = Effort::default();
+                    self.page = Page::Edit(role);
+                } else if let Some(effort) = id.strip_prefix("effort:")
+                    && let Some(catalog) = &self.catalog
+                    && catalog
+                        .team_ids(&self.draft.role(role).model)
+                        .any(|option| option == effort)
+                {
+                    self.draft.role_mut(role).effort = Effort(effort.to_owned());
                     self.page = Page::Edit(role);
                 }
             }
@@ -816,6 +963,17 @@ impl Sheet for Teams {
         result: &Result<Value, CoreError>,
         ops: &mut SheetOps,
     ) -> SheetFlow {
+        if tag == "team.catalog" {
+            self.busy = false;
+            self.catalog = None;
+            if self.can_apply(&ops.state) {
+                match EffortCatalog::for_session(result, &ops.state, &self.target, &self.provider) {
+                    Ok(catalog) => self.catalog = Some(catalog),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            return SheetFlow::Stay;
+        }
         if tag == "routing" {
             self.busy = false;
             if let Page::Assign(role) = self.page
@@ -903,6 +1061,31 @@ impl Sheet for Teams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn efforts_follow_the_exact_profile_and_model_in_a_compact_catalog() {
+        let snapshot = json!({"compactSnapshot":{
+            "thinkingSets":[{"options":[{"id":"deep-v2"},{"id":"off"},{"id":"--bad"}]},
+                {"options":[{"id":"auto"},{"id":"off"}]}],
+            "entries":[
+                {"provider":"omp","status":"ready","models":[{"id":"p/m","thinkingSet":1}]},
+                {"provider":"custom","status":"ready","models":[
+                    {"id":"p/m","thinkingSet":0,"isDefault":true},
+                    {"id":"p/m:high","thinkingSet":1},
+                    {"id":"p/hidden","isSelectable":false,"thinkingOptions":[{"id":"hidden"}]}
+                ]}
+            ]
+        }});
+        let catalog = EffortCatalog::from_snapshot(&snapshot, "custom").unwrap();
+        assert!(catalog.team_ids("").eq(["deep-v2", "off"]));
+        assert!(catalog.ids("p/m").eq(["deep-v2", "off"]));
+        assert!(catalog.ids("p/m:high").eq(["auto", "off"]));
+        assert!(catalog.ids("@writer").eq(["deep-v2", "off", "auto"]));
+        assert!(catalog.ids("p/hidden").next().is_none());
+        assert!(catalog.ids("p/unknown").next().is_none());
+        assert_eq!(effort_label("deep-v2"), "deep-v2");
+        assert!(EffortCatalog::from_snapshot(&snapshot, "missing").is_none());
+    }
 
     #[test]
     fn switching_roles_does_not_reassign_an_unsent_task_or_a_linked_session() {

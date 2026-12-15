@@ -62,9 +62,10 @@ fn parse(raw: &str) -> Result<Mapping> {
     serde_yaml::from_str::<Mapping>(raw).map_err(|_| anyhow::anyhow!(INVALID))
 }
 
-fn role(value: &str) -> bool {
+pub(super) fn role(value: &str) -> bool {
     let mut seen = Vec::new();
     value.len() <= 1024
+        && !value.chars().any(char::is_control)
         && value.split(',').all(|part| {
             let part = part.trim();
             let id = match part.rsplit_once(':') {
@@ -98,7 +99,7 @@ impl Kind {
                 }
             }
             Self::Effort => {
-                ensure!(effort(text), "Unknown OMP reasoning level");
+                ensure!(effort(text), "Invalid OMP reasoning level");
                 Ok(Yaml::String(text.into()))
             }
             Self::Toggle => match text {
@@ -157,16 +158,123 @@ impl Kind {
     }
 }
 
-pub(super) fn roles(raw: &str) -> Result<BTreeMap<String, String>> {
-    let doc = parse(raw)?;
-    Ok(CHAT_ROLES
-        .iter()
-        .chain(KIND_ROLES)
-        .filter_map(|role| {
-            let value = Kind::Role.project(&doc, &format!("modelRoles.{role}"))?;
-            (!value.is_empty()).then(|| ((*role).to_owned(), value))
-        })
-        .collect())
+/// Files in one layer merge by key. Between layers OMP resolves a named
+/// preset as a whole, not by deep-merging the same name from another layer.
+#[derive(Default)]
+pub(super) struct Layer {
+    preset: Option<Yaml>,
+    presets: Mapping,
+    roles: Mapping,
+}
+
+fn merge(map: &mut Mapping, source: Mapping) {
+    for (key, value) in source {
+        if let Some(target) = map.get_mut(&key).and_then(Yaml::as_mapping_mut)
+            && let Yaml::Mapping(values) = value
+        {
+            merge(target, values);
+        } else {
+            map.insert(key, value);
+        }
+    }
+}
+
+impl Layer {
+    pub(super) fn add(&mut self, raw: &str) -> Result<()> {
+        let mut doc = parse(raw)?;
+        if let Some(preset) = doc.remove("modelPreset") {
+            self.preset = Some(preset);
+        }
+        if let Some(Yaml::Mapping(presets)) = doc.remove("modelPresets") {
+            merge(&mut self.presets, presets);
+        }
+        let mut roles = match doc.remove("modelRoles") {
+            Some(Yaml::Mapping(values)) => values,
+            Some(_) => bail!(INVALID),
+            None => Mapping::new(),
+        };
+        for &key in CHAT_ROLES.iter().chain(KIND_ROLES) {
+            if let Some(value) = doc.remove(format!("modelRoles.{key}").as_str()) {
+                ensure!(
+                    roles.insert(Yaml::String(key.into()), value).is_none(),
+                    INVALID
+                );
+            }
+        }
+        merge(&mut self.roles, roles);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RoleLayers {
+    pub(super) global: Layer,
+    pub(super) project: Layer,
+    pub(super) overlay: Layer,
+    pub(super) requested: Option<String>,
+    pub(super) overrides: BTreeMap<&'static str, String>,
+}
+
+impl RoleLayers {
+    pub(super) fn resolve(&self, recorded: Option<&Value>) -> BTreeMap<String, String> {
+        let Self {
+            global,
+            project,
+            overlay,
+            requested,
+            overrides,
+        } = self;
+        // --preset replaces even a recorded clear. A missing journal entry
+        // inherits modelPreset; a recorded null explicitly leaves it.
+        let name = if let Some(requested) = requested {
+            Some(requested.as_str())
+        } else if let Some(entry) = recorded {
+            entry["preset"].as_str()
+        } else {
+            overlay
+                .preset
+                .as_ref()
+                .or(project.preset.as_ref())
+                .or(global.preset.as_ref())
+                .and_then(Yaml::as_str)
+        };
+        let preset = name.and_then(|name| {
+            overlay
+                .presets
+                .get(name)
+                .or_else(|| project.presets.get(name).filter(|p| !p.is_null()))
+                .or_else(|| global.presets.get(name))?
+                .get("modelRoles")?
+                .as_mapping()
+        });
+        let edits = recorded
+            .filter(|_| requested.is_none() && name.is_some())
+            .and_then(|entry| entry["roles"].as_object());
+        let mut result = BTreeMap::new();
+        for &key in CHAT_ROLES.iter().chain(KIND_ROLES) {
+            // Filter only after resolving precedence. A null or an unsafe
+            // selector in the winning layer must not revive a lower role.
+            let value = if let Some(value) = overrides.get(key) {
+                role(value).then(|| value.clone())
+            } else if overlay.roles.contains_key(key) {
+                Kind::Role.project(&overlay.roles, key)
+            } else if let Some(edit) = edits.and_then(|map| map.get(key))
+                && (edit.is_null() || edit.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                edit.as_str().filter(|id| role(id)).map(str::to_owned)
+            } else if let Some(roles) = preset.filter(|m| m.contains_key(key)) {
+                Kind::Role.project(roles, key)
+            } else if project.roles.get(key).is_some_and(|v| !v.is_null()) {
+                Kind::Role.project(&project.roles, key)
+            } else {
+                Kind::Role.project(&global.roles, key)
+            };
+            if let Some(value) = value.filter(|id| !id.is_empty()) {
+                result.insert(key.to_owned(), value);
+            }
+        }
+        result
+    }
 }
 
 pub(super) fn fields(raw: &str) -> Result<Vec<Value>> {
@@ -373,6 +481,76 @@ pub(super) fn patch(raw: &str, changes: &BTreeMap<String, String>) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roles(raw: &str) -> Result<BTreeMap<String, String>> {
+        let mut layers = RoleLayers::default();
+        layers.global.add(raw)?;
+        Ok(layers.resolve(None))
+    }
+
+    #[test]
+    fn active_preset_layers_keep_null_distinct_from_inheritance() -> Result<()> {
+        let mut layers = RoleLayers::default();
+        layers.global.add(
+            "modelPreset: normal
+modelRoles: {default: p/base, plan: p/plan, task: p/worker}
+modelPresets:
+  normal:
+    modelRoles: {default: p/main, task: null}
+  work:
+    modelRoles: {default: p/obsolete, plan: p/old}",
+        )?;
+        layers.project.add(
+            "modelRoles: {plan: null, smol: p/small}\nmodelPresets:\n  work:\n    modelRoles: {default: p/work}\n",
+        )?;
+        let inherited = layers.resolve(None);
+        assert_eq!(inherited["default"], "p/main");
+        assert_eq!(inherited["plan"], "p/plan");
+        assert!(!inherited.contains_key("task"));
+        let clear = layers.resolve(Some(&json!({"preset":null})));
+        assert_eq!(clear["default"], "p/base");
+        assert_eq!(clear["task"], "p/worker");
+        let session =
+            json!({"preset":"work","roles":{"smol":null,"task":"router/vendor/chat:adaptive-v2"}});
+        let work = layers.resolve(Some(&session));
+        assert_eq!(work["default"], "p/work");
+        assert_eq!(work["plan"], "p/plan");
+        assert!(!work.contains_key("smol"));
+        assert_eq!(work["task"], "router/vendor/chat:adaptive-v2");
+        layers
+            .overlay
+            .add("modelRoles: {default: null, task: p/overlay, plan: p/secret-value}")?;
+        let edited = layers.resolve(Some(&session));
+        assert_eq!(
+            edited,
+            BTreeMap::from([("task".into(), "p/overlay".into())])
+        );
+        layers.requested = Some("normal".into());
+        assert_eq!(layers.resolve(Some(&session))["smol"], "p/small");
+        Ok(())
+    }
+
+    #[test]
+    fn native_effort_is_dynamic_but_sensitive_values_are_locked() -> Result<()> {
+        let edit = [("defaultThinkingLevel".into(), "adaptive-v2".into())].into();
+        let raw = patch("", &edit)?;
+        let field = |raw: &str| -> Result<Value> {
+            Ok(fields(raw)?
+                .into_iter()
+                .find(|f| f["id"] == "defaultThinkingLevel")
+                .unwrap())
+        };
+        assert_eq!(field(&raw)?["value"], "adaptive-v2");
+        for invalid in ["secret-value", "sk-abcdefghijk", "--config", "a/b", "a:b"] {
+            let source = format!("defaultThinkingLevel: '{invalid}'");
+            let locked = field(&source)?;
+            assert_eq!(locked["locked"], true);
+            assert!(locked["value"].is_null());
+            assert!(patch(&source, &edit).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn credentials_comments_and_unknown_roles_stay_verbatim() -> Result<()> {
         let raw = "# global\r\nmodelRoles:\r\n  default: openai/gpt-5 # main\r\n  custom: 'unknown: value'\r\nauth:\r\n  broker: {token: private-data}\r\ngrep.enabled: true\r\n";

@@ -341,7 +341,12 @@ fn nearest_reading_row(items: &[RowItem], old_index: usize, seq: Option<i64>) ->
     items
         .iter()
         .enumerate()
-        .filter(|(_, item)| matches!(item.kind, RowKind::Entry { .. } | RowKind::Permission { .. }))
+        .filter(|(_, item)| {
+            matches!(
+                item.kind,
+                RowKind::Entry { .. } | RowKind::Permission { .. }
+            )
+        })
         .min_by_key(|(index, item)| match seq {
             Some(seq) => item.seq().map_or(u64::MAX, |start| start.abs_diff(seq)),
             None => index.abs_diff(old_index) as u64,
@@ -1888,7 +1893,11 @@ impl ChatPanel {
         };
         let level =
             DetailLevel::from_preference(get(&self.host.preferences, "toolCallDetailLevel"));
-        let provider = str_of(get(&snap.agent, "provider")).to_owned();
+        let provider = if snap.agent["providerFamily"] == "omp" {
+            "omp".to_owned()
+        } else {
+            str_of(get(&snap.agent, "provider")).to_owned()
+        };
         let outgoing = if target.is_subagent() {
             0
         } else {

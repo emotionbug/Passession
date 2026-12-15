@@ -594,8 +594,13 @@ impl Review<'_> {
                     .0
                     == revision
                 && rules::load(&app.home, project).await? == rules
-                && (!context.allows("daemon.manage")
-                    || rules::model_roles(manager, agent, workspace).await? == roles)
+                && (!context.allows("daemon.manage") || {
+                    let fresh = manager.agent_snapshot(id).await?.context(CHANGED)?;
+                    fresh["provider"] == agent["provider"]
+                        && fresh["workspaceId"] == agent["workspaceId"]
+                        && fresh["cwd"] == agent["cwd"]
+                        && rules::model_roles(manager, &fresh, workspace).await? == roles
+                })
                 && app
                     .projects
                     .workspace(directory)

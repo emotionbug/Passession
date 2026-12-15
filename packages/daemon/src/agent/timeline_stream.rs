@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 #[path = "subagent_storage.rs"]
 mod persistence;
-pub use persistence::SubagentStorageUnavailable;
 pub(crate) use persistence::SubagentReplay;
+pub use persistence::SubagentStorageUnavailable;
 
 #[derive(Default)]
 struct Buffer {
@@ -43,7 +43,7 @@ impl StreamCoalescer {
             return None;
         }
         let tool = event["item"]["type"] == "tool_call";
-        if !tool && event["item"]["text"] == "" {
+        if !tool && event["item"]["text"] == "" && event["item"].get("ompRequest").is_none() {
             return Some(vec![]);
         }
         let buffer = self.buffers.entry(agent_id.into()).or_default();
@@ -97,6 +97,7 @@ impl StreamCoalescer {
                 let ty = entry["item"]["type"].as_str();
                 if matches!(ty, Some("assistant_message" | "reasoning"))
                     && ty == previous["item"]["type"].as_str()
+                    && previous["item"].get("ompRequest").is_none()
                     && entry.get("provider") == previous.get("provider")
                     && entry.get("turnId") == previous.get("turnId")
                     && entry["item"]["metadata"].get("ompStreamMessageId")
@@ -106,6 +107,9 @@ impl StreamCoalescer {
                 {
                     if let Some(Value::String(text)) = previous["item"].get_mut("text") {
                         text.push_str(entry["item"]["text"].as_str().unwrap_or(""));
+                    }
+                    if let Some(request) = entry["item"].get_mut("ompRequest") {
+                        previous["item"]["ompRequest"] = request.take();
                     }
                     continue;
                 }
@@ -328,6 +332,36 @@ impl SubagentStore {
 #[cfg(test)]
 mod message_identity_tests {
     use super::*;
+
+    #[test]
+    fn omp_request_empty_suffix_closes_buffered_and_published_text_once() {
+        let event = |text| {
+            json!({"type":"timeline","provider":"omp","turnId":"turn",
+            "item":{"type":"assistant_message","messageId":"one","text":text}})
+        };
+        for buffered in [true, false] {
+            let mut coalescer = StreamCoalescer::default();
+            let mut rows = coalescer.handle("a", &event("first"), 0).unwrap();
+            if buffered {
+                coalescer.handle("a", &event(" second"), 1);
+            }
+            let mut end = event("");
+            end["item"]["ompRequest"] = json!({"totalTokens":10});
+            coalescer.handle("a", &end, 2);
+            rows.extend(coalescer.flush_due(62));
+            let mut timeline = Timeline::new();
+            for row in rows {
+                timeline.append(row["item"].clone(), &row);
+            }
+            let items = timeline.items();
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                items[0]["text"],
+                if buffered { "first second" } else { "first" }
+            );
+            assert_eq!(items[0]["ompRequest"]["totalTokens"], 10);
+        }
+    }
 
     #[test]
     fn coalescer_keeps_distinct_omp_reasoning_messages_repairable() {

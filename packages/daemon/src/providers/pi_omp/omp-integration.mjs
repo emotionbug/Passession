@@ -1,5 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
+import * as omp from "@oh-my-pi/pi-coding-agent";
 
 // Installed only on restricted launches. Role gates narrow calls, not OS access.
 // Check every component on each call; an external rename can still race execution.
@@ -100,6 +101,108 @@ export default function psessOmp(pi) {
           !Object.hasOwn(policy.workers, event.agent)) return blocked;
     });
   }
+  // RPC has no TUI mode controller. Only use the SDK handle for this exact
+  // session, never the registry's first agent (several sessions can coexist).
+  function ownedSession(ctx) {
+    if (ctx.agent.kind !== "main") return;
+    const session = omp.AgentRegistry?.global().get(ctx.agent.id)?.session;
+    if (session?.sessionManager === ctx.sessionManager) return session;
+  }
+
+  function recordedMode(manager) {
+    return manager.getBranch().findLast(entry => entry.type === "mode_change")?.mode;
+  }
+  const supportsPrecise = session => typeof session?.getPreciseModeState === "function" &&
+    typeof session.setPreciseModeState === "function" && typeof session.sessionManager.appendModeChange === "function";
+  const conflictingMode = session => session.getPlanModeState?.()?.enabled ||
+    session.getVibeModeState?.()?.enabled || session.getGoalModeState?.()?.enabled;
+  let restoreMode = true;
+  let initialized;
+  function restorePrecise(ctx, session, initial) {
+    if (!restoreMode || !supportsPrecise(session)) return;
+    restoreMode = false;
+    const mode = recordedMode(ctx.sessionManager);
+    const enabled = mode === "precise" || (mode === undefined && !ctx.sessionManager.getLeafId() &&
+      initial?.precise_mode === true);
+    session.setPreciseModeState(enabled && !conflictingMode(session) ? { enabled: true } : undefined);
+  }
+
+  let compaction;
+  let pendingGeneration = 0;
+  function setCompaction(ctx, pending) {
+    const next = pending?.reason === "model-switch"
+      ? `Compaction on next prompt: ${pending.method} · ${pending.contextTokens} / ${pending.thresholdTokens}`
+      : undefined;
+    if (next === compaction) return;
+    compaction = next;
+    ctx.ui.setStatus("psess-compaction", next);
+  }
+  function refreshCompaction(ctx, session) {
+    const generation = ++pendingGeneration;
+    setCompaction(ctx, session?.getPendingColdCompaction?.());
+    // The access check can change which method is eligible. A later model
+    // selection or a new turn owns the status by the time it completes.
+    session?.spotlightAccessProbe?.()?.then(() => {
+      if (generation === pendingGeneration) setCompaction(ctx, session.getPendingColdCompaction?.());
+    }, () => {});
+  }
+  function clearCompaction(_event, ctx) {
+    if (!ctx.hasUI || ctx.agent.kind !== "main") return;
+    ++pendingGeneration;
+    setCompaction(ctx);
+  }
+
+  // OMP 19.5/19.6 expose job snapshots, not a watchdog switch. This is
+  // observational only: never interrupt a wait, spawn a turn or kill work.
+  const quietMs = 5 * 60_000;
+  const activity = new Map();
+  let watchdog = false;
+  let lastQuiet;
+  let nextCheck = 0;
+  function quietJobs(ctx, running) {
+    if ((!watchdog || !running?.length) && !lastQuiet && !activity.size) return;
+    const now = Date.now();
+    if (now < nextCheck && running?.length) return;
+    nextCheck = now + 10_000;
+    const ids = new Set();
+    const quiet = [];
+    const session = ownedSession(ctx);
+    for (const job of watchdog ? running ?? [] : []) {
+      if (job.status !== "running") continue;
+      const key = identity(job);
+      ids.add(key);
+      const last = activity.get(key);
+      const percent = job.completionPercent;
+      let at = last && last.percent !== percent ? now : last?.at ?? job.startTime;
+      if (job.type === "task" && job.agentId) {
+        const ref = omp.AgentRegistry?.global().get(job.agentId);
+        if (ref?.lastActivity > at) at = ref.lastActivity;
+      } else if (job.type === "bash" && now - at >= quietMs) {
+        const modified = session?.inspectAsyncJob?.(job.id)?.outputModified;
+        if (modified > at) at = modified;
+      }
+      activity.set(key, { at, percent });
+      if (now - at >= quietMs) quiet.push(job.id);
+    }
+    for (const key of activity.keys()) if (!ids.has(key)) activity.delete(key);
+    const message = quiet.length ? `Quiet for 5+ min: ${quiet.join(", ")}` : undefined;
+    if (message === lastQuiet) return;
+    lastQuiet = message;
+    ctx.ui.setStatus("psess-watchdog", message);
+  }
+
+  function sessionControls(ctx, session) {
+    const settings = session?.settings ?? omp.settings;
+    const preset = settings?.sessionModelPreset?.preset;
+    refreshCompaction(ctx, session);
+    return {
+      ...(supportsPrecise(session) ? { precise_mode: !!session.getPreciseModeState()?.enabled } : {}),
+      ...(typeof ctx.getAsyncJobSnapshot === "function" ? { wait_watchdog: watchdog } : {}),
+      ...(typeof preset === "string" ? { preset } : {}),
+      roles: settings?.getModelRoles?.(),
+    };
+  }
+
   // Keep native ids in this process. A recycled id must not inherit a Stop
   // action from an old run, even if the client missed the intervening removal.
   const jobs = new Map();
@@ -131,8 +234,9 @@ export default function psessOmp(pi) {
     return { output, outputTruncated: truncated || text.length > limit };
   }
   function publish(ctx) {
-    if (!ctx.hasUI) return;
+    if (!ctx.hasUI || ctx.agent.kind !== "main") return;
     const snapshot = ctx.getAsyncJobSnapshot?.();
+    if (watchdog) quietJobs(ctx, snapshot?.running);
     const running = new Map();
     for (const job of [...(snapshot?.running ?? []), ...(snapshot?.recent ?? [])]) {
       if (job.type === "task" || (job.status !== "running" && !terminal.has(job.status))) continue;
@@ -173,8 +277,15 @@ export default function psessOmp(pi) {
   }
 
   function watch(_event, ctx) {
-    if (!ctx.hasUI) return;
+    if (!ctx.hasUI || ctx.agent.kind !== "main") return;
     if (timer) ctx.clearTimer(timer);
+    initialized = undefined;
+    restoreMode = true;
+    watchdog = false;
+    activity.clear();
+    nextCheck = 0;
+    quietJobs(ctx);
+    clearCompaction(_event, ctx);
     jobs.clear();
     recent.clear();
     calls.clear();
@@ -227,6 +338,10 @@ export default function psessOmp(pi) {
     if (call.key !== undefined && call.key !== key) return;
     call.id = id;
     call.key = key;
+    if (watchdog && event.partialResult) {
+      activity.set(key, { at: Date.now() });
+      if (lastQuiet) nextCheck = 0;
+    }
     const exactCommand = typeof call.command === "string" && job.command === call.command && call.command.length <= 240 &&
       call.command.trim() === call.command && !/[\x00-\x1f\x7f]/.test(call.command);
     remember(observed, key, {
@@ -314,12 +429,14 @@ export default function psessOmp(pi) {
   const control = {
     description: "Passession internal session control",
     async handler(args, ctx) {
-      const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks } = JSON.parse(
+      const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks,
+        control, enabled, initial } = JSON.parse(
         Buffer.from(args, "base64url").toString("utf8"),
       );
       if (typeof requestId !== "string") return;
+      let controls;
       const reply = (result) =>
-        ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, result }), "info");
+        ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, result, controls }), "info");
       const fail = (error) =>
         ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({ requestId, ok: false, error }), "info");
       if (taskSnapshot || cancelTasks) {
@@ -353,6 +470,40 @@ export default function psessOmp(pi) {
           return reply(null);
         }
       }
+      if (ctx.agent.kind !== "main" || !sessionId || ctx.sessionManager.getSessionId() !== sessionId) {
+        return fail("The current OMP session changed.");
+      }
+      const session = ownedSession(ctx);
+      if (initialized !== sessionId) {
+        initialized = sessionId;
+        watchdog = initial?.wait_watchdog === true;
+        restorePrecise(ctx, session, initial);
+      }
+      if (control !== undefined) {
+        if (typeof enabled !== "boolean" || !ctx.isIdle() || session?.isCompacting) {
+          return fail("Wait for the current OMP turn to end before changing session settings.");
+        }
+        if (control === "precise_mode" && supportsPrecise(session)) {
+          if (enabled && (conflictingMode(session) ||
+              ["plan", "plan_paused", "goal", "goal_paused", "vibe"].includes(recordedMode(ctx.sessionManager)))) {
+            return fail("Exit plan, vibe or goal mode before enabling Precise.");
+          }
+          if (!!session.getPreciseModeState()?.enabled !== enabled) {
+            ctx.sessionManager.appendModeChange(enabled ? "precise" : "none");
+            session.setPreciseModeState(enabled ? { enabled: true } : undefined);
+          }
+        } else if (control === "wait_watchdog" && typeof ctx.getAsyncJobSnapshot === "function") {
+          watchdog = enabled;
+          nextCheck = 0;
+          activity.clear();
+          quietJobs(ctx, ctx.getAsyncJobSnapshot()?.running);
+        } else {
+          return fail("This OMP session does not support that setting.");
+        }
+        controls = sessionControls(ctx, session);
+        return reply(true);
+      }
+      controls = sessionControls(ctx, session);
       const storage = ctx.modelRegistry?.authStorage;
       const sessions = storage?.sessions;
       if (
@@ -401,6 +552,7 @@ export default function psessOmp(pi) {
           }),
         });
       } catch {
+        if (credentialId === undefined) return reply(null);
         fail("OMP could not read or change this session's OAuth account.");
       }
     },
@@ -408,10 +560,27 @@ export default function psessOmp(pi) {
   // The RPC runner binds the real UI (or a no-op context for headless hosts)
   // before session_start. Do not advertise a command that cannot reply.
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.hasUI) pi.registerCommand(command, control);
+    if (ctx.hasUI && ctx.agent.kind === "main") pi.registerCommand(command, control);
     watch(_event, ctx);
   });
   pi.on("session_switch", watch);
+  pi.on("session_branch", watch);
+  pi.on("session_tree", watch);
+  pi.on("auto_compaction_start", clearCompaction);
+  pi.on("session_compact", clearCompaction);
+  pi.on("agent_start", clearCompaction);
+  pi.on("session_shutdown", () => { ++pendingGeneration; });
+  pi.on("before_agent_start", (event, ctx) => {
+    if (ctx.agent.kind !== "main" || !ctx.hasUI) return;
+    restorePrecise(ctx, ownedSession(ctx));
+    // Advertise only the passive Markdown formats this client can render.
+    return { systemPrompt: [...event.systemPrompt,
+      "PSESS renders Markdown, path:line references, and fenced diff or patch blocks with an optional file path. " +
+      "When useful, put :::name Title and ::: on separate lines around a note, tip, important, warning, caution, " +
+      "insight, details, steps, tree or stats block. Use Markdown lists for steps, tree and stats (value · label or " +
+      "before → after · label). Wrap explicitly closed :::tab, :::column or :::card blocks in ::::tabs, ::::columns " +
+      "or ::::cards respectively, ending with :::: on its own line. Prefer ordinary prose for short answers."] };
+  });
   pi.on("tool_execution_start", (event, ctx) => {
     if (!ctx.hasUI || event.toolName !== "bash" || typeof event.args?.command !== "string") return;
     remember(calls, event.toolCallId, {

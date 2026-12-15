@@ -160,6 +160,30 @@ pub(super) fn omp_task_completions(message: &Value) -> impl Iterator<Item = (&st
     })
 }
 
+/// A returned OMP call may still report its final output and file changes, even in
+/// another turn. Keep only its request, never the stream of progress snapshots.
+struct BackgroundTool {
+    name: String,
+    args: Value,
+    job_id: String,
+    turn: Option<String>,
+}
+
+impl BackgroundTool {
+    fn settled(self, provider: &str, id: &str, result: &Value, status: &str) -> Value {
+        let error = if status == "failed" {
+            Value::String(tools::failure(&self.name, result))
+        } else {
+            Value::Null
+        };
+        let item = tool_item("omp", id, &self.name, &self.args, status, result, &error);
+        let mut event = json!({"type":"timeline","provider":provider});
+        event["item"] = item;
+        put(&mut event, "turnId", self.turn.as_deref());
+        event
+    }
+}
+
 pub struct Mapper {
     family: String,
     provider: String,
@@ -168,6 +192,8 @@ pub struct Mapper {
     turn_started: bool,
     assistant: Option<String>,
     tools: HashMap<String, (String, Value)>,
+    background_tools: HashMap<String, BackgroundTool>,
+    early_job_results: HashMap<String, (&'static str, Value)>,
     permissions: permissions::Permissions,
     extensions: extensions::Extensions,
     /// Effective descriptor patches last sent on this runtime's event stream.
@@ -215,6 +241,8 @@ impl Mapper {
             turn_started: false,
             assistant: None,
             tools: HashMap::new(),
+            background_tools: HashMap::new(),
+            early_job_results: HashMap::new(),
             permissions: permissions::Permissions::default(),
             extensions: extensions::Extensions::default(),
             subagent_descriptors: HashMap::new(),
@@ -293,6 +321,7 @@ impl Mapper {
         self.terminal = None;
         self.cost_refusal = None;
         self.tools.clear();
+        self.early_job_results.clear();
         self.clients.clear();
         self.awaiting_prompt_echo = false;
         self.no_turn_output.clear();
@@ -576,6 +605,102 @@ impl Mapper {
         }
         Some(self.timeline(item))
     }
+    pub(super) fn has_background_tool(&self, frame: &Value) -> bool {
+        self.background_tools
+            .get(string(&frame["toolCallId"]))
+            .is_some_and(|tool| {
+                frame["toolName"] == tool.name
+                    && frame["partialResult"]["details"]["async"]["jobId"] == tool.job_id
+            })
+    }
+
+    /// OMP sends the same settled job frame in a live update and a journal
+    /// `custom` entry. A fast job can settle just before its call returns.
+    pub(super) fn job_result(&mut self, frame: &Value, result: &Value) -> Option<Value> {
+        let job = &result["details"]["async"];
+        let status = match string(&job["state"]) {
+            "completed" => "completed",
+            "failed" => "failed",
+            "cancelled" => "canceled",
+            _ => return None,
+        };
+        let name = string(&frame["toolName"]);
+        if self.family != "omp" || !matches!(name, "bash" | "eval") || !result["content"].is_array()
+        {
+            return None;
+        }
+        let id = first(&[&frame["toolCallId"]])?;
+        let job_id = first(&[&job["jobId"]])?;
+        if self.tools.get(id).is_some_and(|(tool, _)| tool == name) {
+            self.early_job_results
+                .insert(id.into(), (status, result.clone()));
+            return None;
+        }
+        let tool = self.background_tools.get(id)?;
+        if tool.name != name || tool.job_id != job_id {
+            return None;
+        }
+        let tool = self.background_tools.remove(id)?;
+        Some(tool.settled(&self.provider, id, result, status))
+    }
+
+    fn returned_tool(
+        &mut self,
+        id: &str,
+        (name, args): (String, Value),
+        result: &Value,
+        failed: bool,
+        error: &Value,
+        replay: bool,
+    ) -> Vec<Value> {
+        let job = &result["details"]["async"];
+        let status = if failed { "failed" } else { "completed" };
+        let early = self.early_job_results.remove(id);
+        if self.family == "omp"
+            && matches!(name.as_str(), "bash" | "eval")
+            && !self.bridged.contains_key(&name)
+            && !failed
+            && job["state"] == "running"
+            && let Some(job_id) = first(&[&job["jobId"]])
+        {
+            let tool = BackgroundTool {
+                name,
+                args,
+                job_id: job_id.into(),
+                turn: self.turn.clone(),
+            };
+            if let Some((status, final_result)) = early
+                && final_result["details"]["async"]["jobId"] == job_id
+            {
+                return vec![tool.settled(&self.provider, id, &final_result, status)];
+            }
+            let events = self.tool_events(
+                ToolCall {
+                    id,
+                    name: &tool.name,
+                    args: &tool.args,
+                },
+                status,
+                result,
+                error,
+                replay,
+            );
+            self.background_tools.insert(id.into(), tool);
+            return events;
+        }
+        self.tool_events(
+            ToolCall {
+                id,
+                name: &name,
+                args: &args,
+            },
+            status,
+            result,
+            error,
+            replay,
+        )
+    }
+
     fn tool_events(
         &mut self,
         call: ToolCall<'_>,
@@ -600,6 +725,9 @@ impl Mapper {
         }
         if self.family == "omp" && !item.is_null() {
             self.extensions.card(id, &mut item["detail"]);
+            if let Some(facts) = self.omp_streams.take_tool_request(id) {
+                item["ompRequest"] = facts;
+            }
             if replay && name == "subagent" {
                 let mut targets: Vec<&str> = array(&args["poll"])
                     .iter()
@@ -733,7 +861,7 @@ impl Mapper {
             "thinking_level_changed" => {
                 let omp = self.family == "omp";
                 let level = if omp { super::thinking_selector(frame) } else { &frame["level"] };
-                if level.as_str().is_some_and(|s| super::launch::valid_thinking(s, omp))
+                if level.as_str().is_some_and(|s| super::catalog::valid_thinking(s, omp))
                     || (omp && level.is_null())
                 {
                     out.push(json!({"type":"thinking_option_changed","provider":self.provider,"thinkingOptionId":level}));
@@ -797,8 +925,35 @@ impl Mapper {
                 }
             }
             "tool_execution_start"=>{let id=string(&frame["toolCallId"]);let name=string(&frame["toolName"]);let args=&frame["args"];self.tools.insert(id.into(),(name.into(),args.clone()));if let Some(req)=self.permissions.start(&self.family,&self.provider,id,name,args){let mut e=self.event("permission_requested");e["request"]=req;out.push(e);}out.extend(self.tool_events(ToolCall { id, name, args },"running",&Value::Null,&Value::Null,false));},
-            "tool_execution_update"=>{let id=string(&frame["toolCallId"]);if let Some((name,args))=self.tools.get(id).cloned(){out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },"running",&frame["partialResult"],&Value::Null,false));}},
-            "tool_execution_end"=>{let id=string(&frame["toolCallId"]);let (name,args)=self.tools.remove(id).unwrap_or_else(||(string(&frame["toolName"]).into(),Value::Null));self.permissions.finish(id,&name);let result=&frame["result"];let failed=frame["isError"]==true||(self.family=="omp"&&name=="web_search"&&result["details"]["error"].is_string());let error=if !failed{Value::Null}else if self.family=="omp"{json!(tools::failure(&name,result))}else{result.clone()};out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },if failed{"failed"}else{"completed"},result,&error,false));if name=="task"{self.extensions.finish_card(id);self.card_updates.remove(id);}},
+            "tool_execution_update" => {
+                let id = string(&frame["toolCallId"]);
+                let partial = &frame["partialResult"];
+                out.extend(self.job_result(frame, partial));
+                if let Some((name, args)) = self.tools.get(id).cloned() {
+                    out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },
+                        "running", partial, &Value::Null, false));
+                }
+            }
+            "tool_execution_end" => {
+                let id = string(&frame["toolCallId"]);
+                let (name, args) = self.tools.remove(id)
+                    .unwrap_or_else(|| (string(&frame["toolName"]).into(), Value::Null));
+                self.permissions.finish(id, &name);
+                let result = &frame["result"];
+                let failed = frame["isError"] == true || (self.family == "omp"
+                    && name == "web_search" && result["details"]["error"].is_string());
+                let error = if !failed { Value::Null } else if self.family == "omp" {
+                    json!(tools::failure(&name, result))
+                } else {
+                    result.clone()
+                };
+                let task = name == "task";
+                out.extend(self.returned_tool(id, (name, args), result, failed, &error, false));
+                if task {
+                    self.extensions.finish_card(id);
+                    self.card_updates.remove(id);
+                }
+            }
             "extension_error" if self.family == "omp" => {
                 let extension = string(&frame["extensionPath"])
                     .rsplit(['/', '\\'])
@@ -1056,8 +1211,27 @@ impl Mapper {
                             self.provider, self.assistant_index
                         )
                     });
+                let request = if self.family == "omp" {
+                    self.omp_streams.request(message)
+                } else {
+                    None
+                };
                 for block in array(&message["content"]) {
                     match string(&block["type"]){"text" if block["text"].as_str().is_some_and(|s|!s.is_empty())=>out.push(self.timeline(json!({"type":"assistant_message","text":block["text"],"messageId":id}))),"thinking" if block["thinking"].as_str().is_some_and(|s|!s.is_empty())=>{let mut reasoning=json!({"type":"reasoning","text":block["thinking"]});if self.native_ids{reasoning["messageId"]=json!(&id);}out.push(self.timeline(reasoning))},"toolCall"=>{let id=string(&block["id"]);let name=string(&block["name"]);self.tools.insert(id.into(),(name.into(),block["arguments"].clone()));out.extend(self.tool_events(ToolCall { id, name, args: &block["arguments"] },"running",&Value::Null,&Value::Null,true));},_=>{}}
+                }
+                if let Some(facts) = request {
+                    if let Some(event) = out.iter_mut().rfind(|event| {
+                        matches!(
+                            string(&event["item"]["type"]),
+                            "assistant_message" | "reasoning"
+                        )
+                    }) {
+                        event["item"]["ompRequest"] = facts;
+                    } else {
+                        out.push(
+                            self.timeline(json!({"type":"reasoning","text":"","ompRequest":facts})),
+                        );
+                    }
                 }
             }
             "toolResult" => {
@@ -1083,17 +1257,7 @@ impl Mapper {
                 } else {
                     Value::Null
                 };
-                out.extend(self.tool_events(
-                    ToolCall {
-                        id,
-                        name: &name,
-                        args: &args,
-                    },
-                    if failed { "failed" } else { "completed" },
-                    &result,
-                    &error,
-                    true,
-                ));
+                out.extend(self.returned_tool(id, (name, args), &result, failed, &error, true));
             }
             "custom" => {
                 if self.family != "omp" {
@@ -1193,6 +1357,148 @@ fn terminal_error(family: &str, message: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_wait_polls_close_on_new_output_and_keep_every_jobs_result() {
+        let running = json!({"type":"bash","id":"a","step":"compile","status":"running"});
+        let failed = json!({"type":"bash","id":"b","label":"test","status":"failed",
+            "resultText":"test output","errorText":"test failed"});
+        let wait = |details| {
+            tool_item(
+                "omp",
+                "w",
+                "wait",
+                &json!({}),
+                "completed",
+                &json!({"details":details,"content":[{"type":"text","text":"wake notice"}]}),
+                &Value::Null,
+            )
+        };
+        let poll = wait(json!({"jobs":[running]}));
+        assert_eq!(poll["metadata"]["ompWaitOpen"], true);
+        assert_eq!(poll["detail"]["label"], "bash running: compile");
+        assert_eq!(
+            wait(json!({"interrupted":true}))["metadata"]["ompWaitOpen"],
+            true
+        );
+        for details in [
+            json!({"jobs":[running],"hasNewOutput":true}),
+            json!({"jobs":[running],"cancelled":[{"id":"c"}]}),
+        ] {
+            assert_eq!(wait(details)["metadata"]["ompWaitOpen"], false);
+        }
+        let final_wait = wait(json!({"jobs":[running,failed]}));
+        assert_eq!(final_wait["metadata"]["ompWaitOpen"], false);
+        assert_eq!(final_wait["metadata"]["ompWaitFailed"], true);
+        let text = string(&final_wait["detail"]["text"]);
+        for part in ["compile", "test output", "test failed", "wake notice"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    #[test]
+    fn omp_file_changes_preserve_moves_copies_deletes_and_omissions() {
+        let result = json!({"content":[{"type":"text","text":"command output"}],"details":{
+        "exitCode":3,"changesOmitted":2,"changes":[
+            {"tool":"edit","mode":"execute","args":{"path":"a","rename":"b"},
+                "inner":{"path":"/w/b","sourcePath":"/w/a","move":"/w/b","diff":""}},
+            {"tool":"write","mode":"execute","args":{"path":"/w/c","content":"copied"},
+                "inner":{"resolvedPath":"/w/c"}},
+            {"tool":"edit","mode":"execute","args":{"path":"/w/d","op":"delete"},
+                "inner":{"path":"/w/d","op":"delete","diffOmitted":true,"diff":""}}
+        ]}});
+        for (name, args) in [
+            ("bash", json!({"command":"run"})),
+            ("eval", json!({"code":"run()"})),
+        ] {
+            let item = tool_item("omp", "c", name, &args, "failed", &result, &json!("failed"));
+            let changes = &item["metadata"]["ompFileChanges"];
+            assert_eq!(item["error"], "failed");
+            assert_eq!(changes[0]["metadata"]["ompSourcePath"], "/w/a");
+            assert_eq!(changes[0]["detail"]["filePath"], "/w/b");
+            assert_eq!(
+                changes[1]["detail"],
+                json!({"type":"write","filePath":"/w/c","content":"copied"})
+            );
+            assert_eq!(changes[2]["metadata"]["ompFileOp"], "delete");
+            assert_eq!(changes[2]["metadata"]["ompDiffOmitted"], true);
+            assert_eq!(item["metadata"]["ompChangesOmitted"], 2);
+            if name == "eval" {
+                assert_eq!(item["detail"]["output"]["details"], json!({"exitCode":3}));
+                assert_eq!(item["detail"]["output"]["content"], result["content"]);
+            } else {
+                assert_eq!(item["detail"]["output"], "command output");
+            }
+        }
+        let pi = tool_item(
+            "pi",
+            "c",
+            "bash",
+            &json!({"command":"run"}),
+            "completed",
+            &result,
+            &Value::Null,
+        );
+        assert!(pi["metadata"]["ompFileChanges"].is_null());
+    }
+
+    #[test]
+    fn omp_multi_file_moves_without_diffs_keep_both_paths_and_failures() {
+        let result = json!({"details":{"perFileResults":[
+            {"sourcePath":"old","path":"new","move":"new","diff":""},
+            {"path":"broken","isError":true,"errorText":"internal","displayErrorText":"no match"}
+        ]}});
+        let item = tool_item(
+            "omp",
+            "m",
+            "edit",
+            &json!({}),
+            "completed",
+            &result,
+            &Value::Null,
+        );
+        assert_eq!(item["detail"]["filePath"], "new");
+        assert_eq!(item["metadata"]["ompPartialFailure"], true);
+        assert_eq!(
+            item["detail"]["unifiedDiff"],
+            "@@ old → new @@\n@@ broken @@\nNot applied: no match"
+        );
+    }
+
+    #[test]
+    fn omp_move_is_one_file_before_and_after_execution() {
+        for args in [
+            json!({"input":"*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** End Patch"}),
+            json!({"input":"[a#12AB]\nMV b"}),
+            json!({"path":"a","rename":"b"}),
+        ] {
+            let pending = tool_item(
+                "omp",
+                "m",
+                "edit",
+                &args,
+                "running",
+                &Value::Null,
+                &Value::Null,
+            );
+            assert_eq!(pending["detail"]["filePath"], "b");
+            assert_eq!(pending["metadata"]["ompSourcePath"], "a");
+            assert!(pending["metadata"]["additionalEditPaths"].is_null());
+            let result =
+                json!({"details":{"path":"/w/b","sourcePath":"/w/a","move":"/w/b","diff":""}});
+            let done = tool_item(
+                "omp",
+                "m",
+                "edit",
+                &args,
+                "completed",
+                &result,
+                &Value::Null,
+            );
+            assert_eq!(done["detail"]["filePath"], "/w/b");
+            assert_eq!(done["metadata"]["ompSourcePath"], "/w/a");
+        }
+    }
 
     #[test]
     fn eval_retains_request_and_results_across_live_updates_and_replay() {
@@ -2516,6 +2822,11 @@ mod native_turn_tests {
             ),
             (json!({"thinkingLevel":"high"}), json!("high")),
             (json!({"thinkingLevel":"max"}), json!("max")),
+            (json!({"thinkingLevel":"persistent"}), json!("persistent")),
+            (
+                json!({"thinkingLevel":"future-effort"}),
+                json!("future-effort"),
+            ),
             (json!({}), Value::Null),
         ] {
             let mut frame = change;

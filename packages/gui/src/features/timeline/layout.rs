@@ -7,15 +7,15 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-/// One rendered stream row: a timeline entry, (overview detail level) a run of
-/// consecutive tool calls hosted by its latest call, or (turns level) the
+/// One rendered stream row: a timeline entry, a run of consecutive tool
+/// calls hosted by its latest call, or (turns level) the
 /// summary of a finished turn's work.
 #[derive(Clone, Debug)]
 pub struct StreamRow {
     /// The rendered entry; for a group, the run's latest call; for a turn
     /// summary, a `turn_summary` item in the turn.
     pub entry: Rc<Value>,
-    /// Overview group: every call of the run, oldest first.
+    /// Every call of the run, oldest first.
     pub group: Option<Vec<Rc<Value>>>,
     /// Turn summary: the work it stands for.
     pub fold: Option<Rc<TurnFold>>,
@@ -36,7 +36,7 @@ pub struct TurnFold {
 /// How the timeline shows the agent's work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetailLevel {
-    /// Every entry on its own row.
+    /// Individual entries, with related OMP activity grouped.
     Detailed,
     /// Consecutive tool calls share one row.
     Overview,
@@ -164,8 +164,42 @@ fn todo_write_as_todo(entry: &Rc<Value>, fallback_provider: &str) -> Option<Rc<V
     Some(Rc::new(Value::Object(next)))
 }
 
-/// Detailed level: visible entries one per row. Overview level: every run of
-/// consecutive groupable calls collapses into one summary row. Turns level:
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolRun {
+    Wait,
+    Files,
+    Overview,
+}
+
+fn tool_run(
+    entry: &Value,
+    omp: bool,
+    overview: bool,
+    previous: Option<ToolRun>,
+) -> Option<ToolRun> {
+    if !is_groupable_tool_call(entry) {
+        return None;
+    }
+    let item = &entry["item"];
+    if omp {
+        let metadata = &item["metadata"];
+        if item["name"] == "wait"
+            || (previous == Some(ToolRun::Wait) && metadata["customType"] == "async-notify")
+        {
+            return Some(ToolRun::Wait);
+        }
+        let detail = &item["detail"];
+        let file = matches!(detail["type"].as_str(), Some("edit" | "write"))
+            && non_empty_str(&detail["filePath"]).is_some_and(|path| !path.contains("://"));
+        if file || !list(&metadata["ompFileChanges"]).is_empty() {
+            return Some(ToolRun::Files);
+        }
+    }
+    overview.then_some(ToolRun::Overview)
+}
+
+/// Detailed level: fold only adjacent OMP waits and file changes. Overview
+/// also folds runs of other groupable calls. Turns level:
 /// detailed rows, with each finished turn folded (`fold_turns`); `open` holds
 /// the keys of turns shown unfolded and `turn_active` keeps the latest turn
 /// unfolded while it runs.
@@ -177,38 +211,43 @@ pub fn build_stream_rows(
     turn_active: bool,
 ) -> Vec<StreamRow> {
     let overview = level == DetailLevel::Overview;
-    let mut rows = Vec::new();
-    let mut pending: Vec<Rc<Value>> = Vec::new();
-    let flush = |rows: &mut Vec<StreamRow>, pending: &mut Vec<Rc<Value>>| {
-        if pending.is_empty() {
-            return;
-        }
-        let group = std::mem::take(pending);
-        rows.push(StreamRow {
-            entry: group.last().expect("non-empty").clone(),
-            group: Some(group),
-            fold: None,
-        });
-    };
+    let mut rows: Vec<StreamRow> = Vec::new();
+    let mut previous = None;
     for source in entries {
         let Some(entry) = todo_write_as_todo(source, provider) else {
+            previous = None;
             continue;
         };
         if !is_visible_stream_entry(&entry) {
+            previous = None;
             continue;
         }
-        if overview && is_groupable_tool_call(&entry) {
-            pending.push(entry);
-            continue;
+        if let Some(row) = rows.last()
+            && (entry["turnId"] != row.entry["turnId"]
+                || str_or(&entry["provider"], provider) != str_or(&row.entry["provider"], provider))
+        {
+            previous = None;
         }
-        flush(&mut rows, &mut pending);
-        rows.push(StreamRow {
-            entry,
-            group: None,
-            fold: None,
-        });
+        let omp = provider == "omp" || entry["provider"] == "omp";
+        let run = tool_run(&entry, omp, overview, previous);
+        let item = &entry["item"];
+        let sealed = run == Some(ToolRun::Wait)
+            && (matches!(item["status"].as_str(), Some("failed" | "canceled"))
+                || item["metadata"]["ompWaitOpen"] == false);
+        if run.is_some() && previous == run {
+            let row = rows.last_mut().expect("previous tool run");
+            let group = row.group.get_or_insert_with(|| vec![row.entry.clone()]);
+            group.push(entry.clone());
+            row.entry = entry;
+        } else {
+            rows.push(StreamRow {
+                group: (overview && run.is_some()).then(|| vec![entry.clone()]),
+                entry,
+                fold: None,
+            });
+        }
+        previous = if sealed { None } else { run };
     }
-    flush(&mut rows, &mut pending);
     if level == DetailLevel::Turns {
         fold_turns(rows, open, turn_active)
     } else {
@@ -301,7 +340,12 @@ fn fold_turns(rows: Vec<StreamRow>, open: &HashSet<String>, turn_active: bool) -
         let entries: Vec<Rc<Value>> = folded
             .iter()
             .filter(|row| !stays(row))
-            .map(|row| row.entry.clone())
+            .flat_map(|row| {
+                row.group
+                    .as_deref()
+                    .unwrap_or(std::slice::from_ref(&row.entry))
+            })
+            .cloned()
             .collect();
         let Some(last) = entries.last() else {
             out.extend(run.iter().cloned());
@@ -629,6 +673,108 @@ mod turn_fold_tests {
     fn build(entries: &[Rc<Value>], open: &[&str], running: bool) -> Vec<StreamRow> {
         let open = open.iter().map(|key| key.to_string()).collect();
         build_stream_rows(entries, DetailLevel::Turns, "omp", &open, running)
+    }
+
+    fn omp_call(id: &str, turn: &str, name: &str, status: &str, metadata: Value) -> Rc<Value> {
+        let kind = match name {
+            "edit" => "edit",
+            "write" => "write",
+            "bash" => "shell",
+            _ => "plain_text",
+        };
+        Rc::new(json!({"turnId":turn,"item":{"type":"tool_call","callId":id,
+            "name":name,"status":status,"metadata":metadata,"detail":{"type":kind,"filePath":id}}}))
+    }
+
+    #[test]
+    fn omp_wait_runs_preserve_polls_notices_failures_and_boundaries() {
+        let poll = |id, turn| omp_call(id, turn, "wait", "completed", json!({"ompWaitOpen":true}));
+        let entries = [
+            poll("a", "1"),
+            omp_call(
+                "n",
+                "1",
+                "async-notify",
+                "completed",
+                json!({"customType":"async-notify"}),
+            ),
+            omp_call("b", "1", "wait", "failed", Value::Null),
+            poll("c", "1"),
+            omp_call("d", "1", "wait", "completed", json!({"ompWaitOpen":false})),
+            poll("e", "1"),
+            poll("f", "2"),
+            omp_call("r", "2", "read", "completed", Value::Null),
+            poll("g", "2"),
+            omp_call("h", "2", "wait", "running", Value::Null),
+        ];
+        for level in [
+            DetailLevel::Detailed,
+            DetailLevel::Turns,
+            DetailLevel::Overview,
+        ] {
+            let rows = build_stream_rows(&entries, level, "omp", &HashSet::new(), true);
+            let members: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    row.group
+                        .as_deref()
+                        .unwrap_or(std::slice::from_ref(&row.entry))
+                        .iter()
+                        .map(|entry| str_of(&entry["item"]["callId"]))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                members,
+                [
+                    vec!["a", "n", "b"],
+                    vec!["c", "d"],
+                    vec!["e"],
+                    vec!["f"],
+                    vec!["r"],
+                    vec!["g", "h"]
+                ]
+            );
+            assert_eq!(rows[0].group_id(), "a");
+            assert_eq!(rows[0].entry["item"]["status"], "failed");
+            let (summary, loading) =
+                super::super::tools::build_overview_summary(rows[0].group.as_deref().unwrap());
+            assert_eq!(summary.wait_count, 2);
+            assert_eq!(summary.other_tool_count, 0);
+            assert!(summary.failed && !loading);
+            let last = rows.last().unwrap();
+            assert_eq!(last.entry["item"]["status"], "running");
+            assert!(super::super::tools::build_overview_summary(last.group.as_deref().unwrap()).1);
+        }
+        let other = build_stream_rows(&entries, DetailLevel::Detailed, "pi", &HashSet::new(), true);
+        assert!(other.iter().all(|row| row.group.is_none()));
+    }
+
+    #[test]
+    fn omp_file_runs_keep_every_source_when_turns_fold_and_reopen() {
+        let entries = [
+            entry(Some(1), "t", "user_message", "go"),
+            omp_call("one", "t", "edit", "completed", Value::Null),
+            omp_call(
+                "two",
+                "t",
+                "bash",
+                "failed",
+                json!({"ompFileChanges":[
+                    {"detail":{"type":"write","filePath":"created"}}
+                ]}),
+            ),
+            omp_call("three", "t", "write", "running", Value::Null),
+            omp_call("other", "t", "bash", "completed", Value::Null),
+            omp_call("four", "t", "edit", "completed", Value::Null),
+            entry(Some(7), "t", "assistant_message", "done"),
+        ];
+        let closed = build(&entries, &[], false);
+        assert_eq!(closed[1].fold.as_ref().unwrap().entries, entries[1..6]);
+        let open = build(&entries, &["seq:1"], false);
+        assert_eq!(open[2].group.as_deref().unwrap(), &entries[1..4]);
+        assert_eq!(open[3].entry, entries[4]);
+        assert_eq!(open[4].entry, entries[5]);
     }
 
     fn finished_turn() -> Vec<Rc<Value>> {

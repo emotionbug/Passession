@@ -150,11 +150,8 @@ impl Profile {
             "Use provider/model or @role for the OMP model"
         );
         ensure!(
-            matches!(
-                self.effort.as_str(),
-                "" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
-            ),
-            "Unknown OMP effort"
+            self.effort.is_empty() || rules::effort(&self.effort),
+            "Invalid OMP effort"
         );
         ensure!(
             self.instructions.len() <= 4096 && !self.instructions.contains('\0'),
@@ -398,6 +395,7 @@ pub(super) async fn execute(
     data["projectId"] = json!(project);
     data["provider"] = agent["provider"].clone();
     data["supported"] = json!(supported);
+    data["omp"] = json!(entry.spec.family == "omp");
     Ok(data)
 }
 
@@ -613,6 +611,25 @@ mod tests {
         saved.change(&input).unwrap();
         assert_eq!(saved.active.as_deref(), Some("Review"));
         assert!(saved.change(&input).is_err());
+    }
+
+    #[test]
+    fn profile_effort_is_a_portable_identifier_not_a_fixed_enum() -> Result<()> {
+        let mut profile: Profile = serde_json::from_value(json!({
+            "name":"Review","role":"review","model":"router/vendor/chat:free","effort":"adaptive-v2"
+        }))?;
+        profile.validate()?;
+        for invalid in [
+            "--config",
+            "bad/level",
+            "extra:arg",
+            "secret-value",
+            "level\n",
+        ] {
+            profile.effort = invalid.into();
+            assert!(profile.validate().is_err(), "{invalid}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
