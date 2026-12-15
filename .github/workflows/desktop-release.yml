@@ -113,7 +113,29 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: cargo xtask release plan >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          if [[ "$RECOVERY_MODE" != publish-only || "$INPUT_PLATFORM" == all ]]; then
+            cargo xtask release plan >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Authenticate the original run before narrowing its publication scope.
+          # Keep its empty build matrices. Never relabel an artifact or drop a
+          # requested target whose build decision differs from the current plan.
+          INPUT_PLATFORM=all cargo xtask release plan > "$RUNNER_TEMP/recovery.outputs"
+          mv artifacts/component-plan.json "$RUNNER_TEMP/original-plan.json"
+          RECOVERY_MODE=build RECOVERY_RUN_ID='' cargo xtask release plan > "$RUNNER_TEMP/selected.outputs"
+          jq -e --slurpfile original "$RUNNER_TEMP/original-plan.json" '
+            .sourceSha == $original[0].sourceSha and .version == $original[0].version and
+            .channel == $original[0].channel and (.targets - $original[0].targets == [])
+          ' artifacts/component-plan.json > /dev/null
+
+          {
+            grep -Ev '^(expected|recovery|noChanges)=' "$RUNNER_TEMP/recovery.outputs"
+            grep -E '^(expected|noChanges)=' "$RUNNER_TEMP/selected.outputs"
+            sed -n 's/^expected=/recovery=/p' "$RUNNER_TEMP/selected.outputs"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: native-component-plan
