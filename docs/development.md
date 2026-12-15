@@ -157,8 +157,8 @@ Workspace setup and services remain daemon-side shell/PTY operations. The client
 Inspect the selected home's `daemon.log` and native CLI status. Keep diagnostic captures free of credentials and unrelated user state. A script or provider process is owned by the host daemon, never the mobile client.
 
 **Settings → Appearance → Graphics** limits repainting to 30 Hz by default
-or 10 Hz on the low-end setting. Both modes paint on demand. The limit does
-not change message delivery or input processing.
+or 10 Hz on Low-end. High performance leaves pacing to the display. All
+three modes paint on demand without limiting message delivery or input.
 
 Local builds do not watch source files by default. Set `PSESS_LIVE_RELOAD=1`
 when running the desktop client from source to reload Makepad live edits.

@@ -692,27 +692,37 @@ pub async fn sessions_dir(
     Ok(agent.join("sessions"))
 }
 
-async fn files(root: &Path) -> Vec<PathBuf> {
+// OMP reserves <session>/changes.jsonl for its file-change log. A user can
+// still name an ordinary session changes.jsonl outside an artifacts folder.
+pub(super) fn change_journal_owner(path: &Path) -> Option<PathBuf> {
+    if path.file_name()? != "changes.jsonl" {
+        return None;
+    }
+    Some(path.parent()?.with_added_extension("jsonl"))
+}
+
+async fn files(root: &Path, omp: bool) -> Vec<PathBuf> {
     let mut pending = vec![root.to_owned()];
     let mut out = Vec::new();
     while let Some(path) = pending.pop() {
         let Ok(mut dir) = fs::read_dir(&path).await else {
             continue;
         };
-        let mut entries = Vec::new();
         while let Ok(Some(entry)) = dir.next_entry().await {
-            entries.push(entry);
-        }
-        entries.sort_by_key(|e| e.file_name());
-        // Reverse stack traversal then sort the final paths to match recursive readdir order.
-        for entry in entries {
             let Ok(kind) = entry.file_type().await else {
                 continue;
             };
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonl") {
-                out.push(entry.path());
+                let file = entry.path();
+                if omp
+                    && let Some(owner) = change_journal_owner(&file)
+                    && fs::metadata(owner).await.is_ok_and(|m| m.is_file())
+                {
+                    continue;
+                }
+                out.push(file);
             }
         }
     }
@@ -743,7 +753,7 @@ pub async fn discover(
 ) -> Result<Vec<Value>> {
     let root = sessions_dir(family, command, env, options).await?;
     let mut ranked = Vec::new();
-    for file in files(&root).await {
+    for file in files(&root, family == "omp").await {
         if let Ok(meta) = fs::metadata(&file).await
             && let Ok(mtime) = meta.modified()
         {
@@ -823,7 +833,7 @@ pub async fn resolve_session_file(
         return Ok(None);
     }
     let root = sessions_dir(family, command, env, options).await?;
-    let mut files = files(&root).await;
+    let mut files = files(&root, true).await;
     let suffix = format!("_{handle}.jsonl");
     files.sort_by_key(|p| {
         !p.file_name()
@@ -2356,6 +2366,33 @@ fn normalize_comparison_path(value: &str, windows: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn omp_change_journal_does_not_consume_the_session_scan_limit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let path = root.join("changes.jsonl");
+        let header = json!({"type":"session","id":"saved","cwd":root});
+        fs::write(&path, format!("{header}\n")).await?;
+        let folder = root.join("changes");
+        fs::create_dir(&folder).await?;
+        let log = folder.join("changes.jsonl");
+        fs::write(&log, "{\"kind\":\"change\"}\n").await?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
+        let options = json!({"providerOptions":{"sessionDir":root},"scanLimit":1});
+        let found = discover("omp", &[], &BTreeMap::new(), &options).await?;
+        assert_eq!(found[0]["providerHandleId"], json!(path));
+        let child = folder.join("worker.jsonl");
+        fs::write(&child, format!("{header}\n")).await?;
+        let sessions = files(root, true).await;
+        assert!(sessions.contains(&child));
+        assert!(!sessions.contains(&log));
+        assert!(files(root, false).await.contains(&log));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn omp_discovery_follows_launchers_profile_and_session_dir() {

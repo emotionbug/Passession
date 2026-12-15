@@ -1062,6 +1062,35 @@ fn record_shows_what_was_asked_with_or_without_an_answer() {
     );
 }
 
+#[test]
+fn omp_option_notes_preserve_multiline_text_without_turning_comments_into_choices() {
+    let result = json!({"details":{
+        "answers":[{"name":"store","question":"Storage","answer":"SQLite"}],
+        "notes":[
+            {"name":"store","question":"Storage","option":"SQLite","text":"Local\n  only","value":"sql"},
+            {"name":"store","question":"Storage","option":"Redis","text":"Later","unchosen":true}
+        ]
+    }});
+    for html in [
+        r#"<form><label>Storage<select name="store"><option value="sql">SQLite</option><option>Redis</option></select></label></form>"#,
+        "<form></form>",
+    ] {
+        let item = tool_item(
+            "omp",
+            "ask",
+            "ask",
+            &json!({"html":html}),
+            "completed",
+            &result,
+            &Value::Null,
+        );
+        let text = item["detail"]["text"].as_str().unwrap();
+        assert!(text.starts_with("Storage\nSQLite\n\n"));
+        assert!(text.contains("Storage · SQLite\nLocal\n  only"));
+        assert!(text.ends_with("Storage · Redis (not selected)\nLater"));
+    }
+}
+
 /// Exercise native forms end to end against an installed OMP and its configured model.
 #[test]
 #[ignore = "drives the installed omp and its configured model"]

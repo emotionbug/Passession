@@ -12,6 +12,7 @@ use std::{
 pub(super) struct SessionControls {
     precise: Option<bool>,
     watchdog: Option<bool>,
+    cancel_compaction: bool,
     preset: Option<String>,
     roles: Value,
 }
@@ -29,11 +30,21 @@ impl SessionControls {
         Self {
             precise: data["precise_mode"].as_bool(),
             watchdog: data["wait_watchdog"].as_bool(),
+            cancel_compaction: data["cancelCompaction"] == true,
             preset: data["preset"]
                 .as_str()
                 .filter(|name| psess_protocol::providers::valid_omp_effort(name))
                 .map(str::to_owned),
             roles: crate::agent::reviewed_omp_roles(&data["roles"]),
+        }
+    }
+
+    pub(super) fn add_commands(&self, commands: &mut Vec<Value>) {
+        if self.cancel_compaction {
+            commands.push(
+                json!({"name":"compact-cancel","kind":"command","argumentHint":"",
+                "description":"Cancel the compaction queued for the next OMP prompt"}),
+            );
         }
     }
 
@@ -165,6 +176,7 @@ pub(super) fn is_control(name: &str, args: &str) -> bool {
         return false;
     }
     identity_block(name, args).is_some()
+        || name == "compact-cancel"
         || COMMANDS.iter().any(|(command, _, _)| *command == name)
         || name == "todo"
             && args
@@ -864,6 +876,33 @@ impl Session {
                             .as_str()
                             .context("OMP did not report the new thinking level")?
                     )
+                }
+            }
+            ("compact-cancel", []) => {
+                let _gate = self.inner.lock_operation().await?;
+                let native = self.inner.refresh().await?;
+                self.inner
+                    .require_idle(&native, "cancelling queued compaction")?;
+                let supported = {
+                    let state = self.inner.state.lock().unwrap();
+                    state.account_command_available && state.controls.cancel_compaction
+                };
+                let command = self
+                    .inner
+                    .account_command()
+                    .filter(|_| supported)
+                    .context("This OMP session cannot cancel queued compaction")?;
+                let reply = self
+                    .inner
+                    .extension(
+                        &command,
+                        json!({"sessionId":native["sessionId"],"cancelCompaction":true}),
+                    )
+                    .await?;
+                match reply["result"].as_bool() {
+                    Some(true) => "Cancelled the compaction queued for the next OMP prompt.".into(),
+                    Some(false) => "No compaction is queued for the next OMP prompt.".into(),
+                    None => bail!("OMP did not confirm whether compaction was cancelled"),
                 }
             }
             ("handoff", _) => return self.native_handoff(&runtime, args).await,

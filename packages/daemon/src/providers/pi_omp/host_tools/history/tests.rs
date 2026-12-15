@@ -60,6 +60,11 @@ async fn bootstrap_counts_failed_calls_and_excludes_schema_reads_and_mentions() 
             {"type":"text","text":"toolCall name mentioned"}
         ]),
     )?;
+    fs::create_dir(sessions.join("native"))?;
+    session(
+        &sessions.join("native/changes.jsonl"),
+        json!([{"type":"toolCall","id":"embedded","name":"functions.unseen","arguments":{}}]),
+    )?;
     let history = History::settled(home.path(), vec![sessions]).await;
     assert!(history.complete);
     let mut catalog = Catalog::default();

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.76 - 2026-12-16
+
+### Added
+
+- Choose **High performance** in **Settings → Appearance → Graphics** to follow the display's refresh rate. Basic stays at 30 Hz and Low-end at 10 Hz. All three redraw only when needed.
+- OMP shows queued compaction when you resume a conversation or change models. Use `/compact-cancel` to skip that pass when available. On OMP 19.7, `/refresh` applies held context changes without a model turn.
+- Imported OMP conversations show multiline notes on choices, including options you didn't pick.
+
+### Fixed
+
+- OMP edit cards show which changes applied and why others failed. Previews recognize indented and heredoc-wrapped patches without treating context lines as files.
+- OMP's file-change logs no longer displace conversations in the import list or count as tool usage.
+
 ## 0.13.75 - 2026-12-16
 
 ### Added

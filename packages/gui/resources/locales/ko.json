@@ -703,7 +703,8 @@
       "watchdog": "작업 정체 알림",
       "watchdogHint": "5분간 진행이 없으면 작업을 중단하지 않고 알립니다.",
       "quiet": "5분 이상 진행 소식 없음: {{jobs}}",
-      "compaction": "모델 전환 · 다음 메시지 전송 시 압축 예정: {{details}}",
+      "compaction": "모델 전환 · 다음 전송 시 압축: {{details}}",
+      "resumeCompaction": "대화 재개 · 다음 전송 시 압축: {{details}}",
       "preset": "모델 프리셋: {{name}}"
     },
     "provider": { "fallback": "프로바이더", "select": "에이전트 프로바이더 선택" },
@@ -5501,10 +5502,11 @@
       },
       "graphics": {
         "label": "그래픽",
-        "hint": "기본은 최대 30Hz, 저사양은 최대 10Hz로 화면에 변화가 있을 때만 다시 그립니다.",
+        "hint": "저사양은 최대 10Hz, 기본은 최대 30Hz, 고성능은 기기 주사율을 따릅니다. 화면에 변화가 있을 때만 다시 그립니다.",
         "options": {
+          "low": "저사양",
           "basic": "기본",
-          "low": "저사양"
+          "high": "고성능"
         }
       },
       "detailLevel": { "title": "세부 수준" },

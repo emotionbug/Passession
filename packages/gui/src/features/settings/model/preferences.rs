@@ -142,6 +142,7 @@ pub const GRAPHICS_MODE: &str = "graphicsMode";
 pub fn graphics_mode(preferences: &Value) -> &'static str {
     match str_of(preferences, GRAPHICS_MODE) {
         "low" => "low",
+        "high" => "high",
         _ => "basic",
     }
 }
@@ -149,6 +150,7 @@ pub fn graphics_mode(preferences: &Value) -> &'static str {
 pub(crate) fn graphics_frame_rate(preferences: &Value) -> u32 {
     match graphics_mode(preferences) {
         "low" => 10,
+        "high" => 0, // Let the display pace updates.
         _ => 30,
     }
 }
@@ -313,7 +315,7 @@ mod tests {
 
         let mut settings = Settings::default();
         let mut prefs = json!({"theme": "dark", "graphicsMode": "basic"});
-        for (mode, hz) in [("low", 10), ("basic", 30)] {
+        for (mode, hz) in [("low", 10), ("high", 0), ("basic", 30)] {
             settings.prefs_pending.insert(GRAPHICS_MODE.into(), Some(json!(mode)));
             settings.settle_prefs(&prefs);
             let pending = settings.prefs(&prefs);

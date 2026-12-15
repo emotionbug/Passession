@@ -129,21 +129,29 @@ export default function psessOmp(pi) {
 
   let compaction;
   let pendingGeneration = 0;
-  function setCompaction(ctx, pending) {
-    const next = pending?.reason === "model-switch"
-      ? `Compaction on next prompt: ${pending.method} · ${pending.contextTokens} / ${pending.thresholdTokens}`
-      : undefined;
+  const canCancelCompaction = session => typeof session?.getPendingColdCompaction === "function" &&
+    typeof session.cancelPendingColdCompaction === "function";
+  function setCompaction(ctx, pending, cancellable) {
+    let next;
+    if (pending) {
+      const label = pending.reason === "model-switch" ? "Compaction on next prompt" : "Compaction on resume";
+      const budget = pending.targetTokens == null
+        ? `${pending.contextTokens} / ${pending.thresholdTokens}`
+        : `${pending.contextTokens} → ${pending.targetTokens}`;
+      next = `${label}: ${pending.method} · ${budget}${cancellable ? " · /compact-cancel" : ""}`;
+    }
     if (next === compaction) return;
     compaction = next;
     ctx.ui.setStatus("psess-compaction", next);
   }
   function refreshCompaction(ctx, session) {
     const generation = ++pendingGeneration;
-    setCompaction(ctx, session?.getPendingColdCompaction?.());
+    const update = () => setCompaction(ctx, session?.getPendingColdCompaction?.(), canCancelCompaction(session));
+    update();
     // The access check can change which method is eligible. A later model
     // selection or a new turn owns the status by the time it completes.
     session?.spotlightAccessProbe?.()?.then(() => {
-      if (generation === pendingGeneration) setCompaction(ctx, session.getPendingColdCompaction?.());
+      if (generation === pendingGeneration) update();
     }, () => {});
   }
   function clearCompaction(_event, ctx) {
@@ -198,6 +206,7 @@ export default function psessOmp(pi) {
     return {
       ...(supportsPrecise(session) ? { precise_mode: !!session.getPreciseModeState()?.enabled } : {}),
       ...(typeof ctx.getAsyncJobSnapshot === "function" ? { wait_watchdog: watchdog } : {}),
+      ...(canCancelCompaction(session) ? { cancelCompaction: true } : {}),
       ...(typeof preset === "string" ? { preset } : {}),
       roles: settings?.getModelRoles?.(),
     };
@@ -430,7 +439,7 @@ export default function psessOmp(pi) {
     description: "Passession internal session control",
     async handler(args, ctx) {
       const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks,
-        control, enabled, initial } = JSON.parse(
+        control, enabled, initial, cancelCompaction } = JSON.parse(
         Buffer.from(args, "base64url").toString("utf8"),
       );
       if (typeof requestId !== "string") return;
@@ -478,6 +487,14 @@ export default function psessOmp(pi) {
         initialized = sessionId;
         watchdog = initial?.wait_watchdog === true;
         restorePrecise(ctx, session, initial);
+      }
+      if (cancelCompaction === true) {
+        if (!canCancelCompaction(session)) return fail("OMP cannot cancel a queued compaction.");
+        if (!ctx.isIdle() || session.isCompacting) return fail("Wait for the current OMP turn to end.");
+        // Cancelling a switch which owes no pass would also clear OMP's model-switch tracking.
+        const cancelled = !!session.getPendingColdCompaction() && session.cancelPendingColdCompaction();
+        refreshCompaction(ctx, session);
+        return reply(cancelled);
       }
       if (control !== undefined) {
         if (typeof enabled !== "boolean" || !ctx.isIdle() || session?.isCompacting) {

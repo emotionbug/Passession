@@ -38,10 +38,9 @@ const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
 const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
 const OMP_CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 
-// A checkpoint from the text-only projection needs one fresh native replay
-// before it certifies request usage and terminal background-job facts too.
+// Older projections omitted option notes and partial edit rejections.
 fn omp_revision(native: Value) -> Value {
-    json!({"native":native, "projectionVersion":2})
+    json!({"native":native, "projectionVersion":3})
 }
 
 fn next_settle_retry(delay: Duration) -> Duration {
@@ -521,22 +520,27 @@ impl Inner {
             .await
             .is_ok_and(|result| result.is_ok())
     }
-    async fn compact_omp(&self, instructions: &str) -> Result<()> {
-        let gate = self.lock_operation().await?;
-        let runtime = self.runtime()?;
-        // OMP 19.5 awaits the `compact` RPC on its serial command queue,
-        // blocking even abort. The built-in runs the same native compactor
-        // in the background and takes the host abort signal. Never issue
-        // slash text to a runtime that could treat it as a model prompt.
+    // A slash command unknown to OMP can be sent to the model as ordinary text.
+    async fn require_omp_builtin(runtime: &Transport, name: &str) -> Result<()> {
         let catalog = runtime
             .request(json!({"type":"get_available_commands"}))
             .await?;
         ensure!(
             catalog["commands"].as_array().is_some_and(|list| list
                 .iter()
-                .any(|c| { c["source"] == "builtin" && c["name"] == "compact" })),
-            "OMP did not advertise its built-in /compact command"
+                .any(|c| c["source"] == "builtin" && c["name"] == name)),
+            "OMP did not advertise its built-in /{name} command"
         );
+        Ok(())
+    }
+
+    async fn compact_omp(&self, instructions: &str) -> Result<()> {
+        let gate = self.lock_operation().await?;
+        let runtime = self.runtime()?;
+        // OMP 19.5 awaits the `compact` RPC on its serial command queue,
+        // blocking even abort. The built-in runs the same native compactor
+        // in the background and takes the host abort signal.
+        Self::require_omp_builtin(&runtime, "compact").await?;
         ensure!(
             !self.bash_active.load(Ordering::Acquire),
             "Wait for the running /bash command to finish or use /bash-stop before compacting."
@@ -2944,12 +2948,34 @@ impl Session {
             .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
         if self.inner.spec.family == "omp"
             && let Some((name, args)) = command["message"].as_str().and_then(omp_controls::slash)
-            && let Some(reason) = omp_controls::identity_block(name, args).or_else(|| {
-                (name.eq_ignore_ascii_case("handoff") && !omp_controls::local_handoff(name, args))
-                    .then_some("Use /handoff as a standalone Passession command.")
-            })
         {
-            return Err(PromptDeliveryError::not_delivered(reason));
+            if let Some(reason) = omp_controls::identity_block(name, args) {
+                return Err(PromptDeliveryError::not_delivered(reason));
+            }
+            if name.eq_ignore_ascii_case("handoff") && !omp_controls::local_handoff(name, args) {
+                return Err(PromptDeliveryError::not_delivered(
+                    "Use /handoff as a standalone Passession command.",
+                ));
+            }
+            if name.eq_ignore_ascii_case("compact-cancel") {
+                return Err(PromptDeliveryError::not_delivered(
+                    "Use /compact-cancel as a standalone Passession command.",
+                ));
+            }
+            if name.eq_ignore_ascii_case("refresh") {
+                if !args.is_empty() || command.get("images").is_some() || behavior.is_some() {
+                    return Err(PromptDeliveryError::not_delivered("Usage: /refresh"));
+                }
+                // Keep OMP's own command_output (applied vs. already current).
+                let runtime = self
+                    .inner
+                    .runtime()
+                    .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
+                Inner::require_omp_builtin(&runtime, "refresh")
+                    .await
+                    .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
+                command["message"] = json!("/refresh");
+            }
         }
         command["type"] = json!("prompt");
         if let Some(behavior) = behavior {
@@ -3752,8 +3778,14 @@ impl AgentSession for Session {
         Ok(())
     }
     async fn list_commands(&self) -> Result<Vec<Value>> {
-        if let Some(commands) = self.inner.state.lock().unwrap().commands.clone() {
-            return Ok(commands);
+        {
+            let state = self.inner.state.lock().unwrap();
+            if let Some(mut commands) = state.commands.clone() {
+                if state.account_command_available {
+                    state.controls.add_commands(&mut commands);
+                }
+                return Ok(commands);
+            }
         }
         let response=self.inner.runtime()?.request(json!({"type":if self.inner.spec.family=="omp"{"get_available_commands"}else{"get_commands"}})).await?;
         Ok(catalog::commands(
@@ -4118,6 +4150,7 @@ impl AgentSession for Session {
                     name.eq_ignore_ascii_case("queue")
                         || if args.is_empty() {
                             name.eq_ignore_ascii_case("clear")
+                                || name.eq_ignore_ascii_case("compact-cancel")
                                 || name.eq_ignore_ascii_case("next-model")
                                 || name.eq_ignore_ascii_case("next-thinking")
                         } else {

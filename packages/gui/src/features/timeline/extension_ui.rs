@@ -130,7 +130,15 @@ impl<'a> ExtensionDock<'a> {
                         .map(|ids| ta("agentControls.omp.quiet", &[("jobs", ids)])),
                     "psess-compaction" => line
                         .strip_prefix("Compaction on next prompt: ")
-                        .map(|details| ta("agentControls.omp.compaction", &[("details", details)])),
+                        .map(|details| ta("agentControls.omp.compaction", &[("details", details)]))
+                        .or_else(|| {
+                            line.strip_prefix("Compaction on resume: ").map(|details| {
+                                ta(
+                                    "agentControls.omp.resumeCompaction",
+                                    &[("details", details)],
+                                )
+                            })
+                        }),
                     _ => None,
                 };
                 kit.label_line(

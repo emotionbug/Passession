@@ -90,7 +90,9 @@ fn fake_native_omp() {
             "low"
         }
     });
-    let mut controls = json!({"precise_mode":false,"wait_watchdog":false,"preset":"Work"});
+    let mut controls =
+        json!({"precise_mode":false,"wait_watchdog":false,"preset":"Work","cancelCompaction":true});
+    let mut queued_compaction = true;
     let mut context_tokens = None::<u32>;
     let mut previous_prompt = Value::Null;
     let mut queue_prompt = false;
@@ -177,6 +179,9 @@ fn fake_native_omp() {
             json!({"name":"kiro-accounts","source":"extension"}),
             json!({"name":"session","source":"builtin"}),
         ];
+        if session_controls {
+            commands.push(json!({"name":"refresh","source":"builtin"}));
+        }
         if !args.lines().any(|arg| arg == "--psess-no-compact") {
             commands.push(json!({"name":"compact","source":"builtin"}));
         }
@@ -579,6 +584,14 @@ fn fake_native_omp() {
                     );
                 }
             }
+            "prompt" if q["message"] == "/refresh" => {
+                assert!(session_controls);
+                println!(
+                    "{}",
+                    json!({"type":"command_output","text":"Applied held changes."})
+                );
+                respond(&q, json!({"agentInvoked":false}));
+            }
             "prompt" if q["message"] == "/handoff --local" => {
                 println!(
                     "{}",
@@ -867,6 +880,17 @@ fn fake_native_omp() {
                         continue;
                     }
                     assert_eq!(payload["sessionId"], native_id);
+                    if payload["cancelCompaction"] == true {
+                        assert!(session_controls);
+                        let result =
+                            json!({"requestId":payload["requestId"],"result":queued_compaction});
+                        queued_compaction = false;
+                        println!(
+                            "{}",
+                            notice("compact", format!("PSESS_COMMAND_RESULT {result}"))
+                        );
+                        continue;
+                    }
                     if let Some(name) = payload["control"].as_str() {
                         assert!(controls[name].is_boolean());
                         controls[name] = payload["enabled"].clone();
@@ -2695,6 +2719,56 @@ async fn omp_native_controls_cycle_updates_model_thinking_and_account_options() 
     })
     .await;
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_context_actions_are_session_scoped_and_do_not_prompt_older_runtimes() -> Result<()> {
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &["--psess-session-controls"]).await;
+    let commands = session.list_commands().await?;
+    for name in ["refresh", "compact-cancel"] {
+        assert!(commands.iter().any(|c| c["name"] == name));
+    }
+    assert!(session.out_of_band_requires_order(&json!("/compact-cancel")));
+    for expected in ["Cancelled the compaction", "No compaction is queued"] {
+        oob(&session, "/compact-cancel").await?;
+        until(&mut events, |event| {
+            event["item"]["message"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(expected))
+        })
+        .await;
+    }
+    assert!(oob(&session, "/compact-cancel now").await.is_err());
+    assert!(
+        session
+            .start_turn(json!("/refresh now"), json!({}))
+            .await
+            .is_err()
+    );
+    session.start_turn(json!("/refresh"), json!({})).await?;
+    until(&mut events, |e| {
+        e["item"]["text"] == "Applied held changes."
+    })
+    .await;
+    until(&mut events, |e| e["type"] == "turn_completed").await;
+    session.close().await?;
+
+    let (_root, older, _events) = open_fixture(false).await;
+    assert!(
+        !older
+            .list_commands()
+            .await?
+            .iter()
+            .any(|c| c["name"] == "compact-cancel")
+    );
+    assert!(oob(&older, "/compact-cancel").await.is_err());
+    let error = older
+        .start_turn(json!("/refresh"), json!({}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("built-in /refresh"));
+    older.close().await
 }
 
 #[tokio::test]

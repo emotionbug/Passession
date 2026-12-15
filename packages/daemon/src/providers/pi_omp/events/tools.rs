@@ -42,6 +42,10 @@ fn exit_code(result: &Value) -> Option<&Value> {
     .find(|code| code.is_number())
 }
 pub(super) fn failure(name: &str, result: &Value) -> String {
+    if name == "edit" && first(&[&result["details"]["rejected"]]).is_some() {
+        // OMP 19.7 puts the applied diff first, not the cause of the failure.
+        return "Edit partially applied".into();
+    }
     if let Some(s) = first(&[
         &result["details"]["error"],
         &result["details"]["error"]["message"],
@@ -181,6 +185,29 @@ fn file_changes(details: &Value, metadata: &mut Value) {
     if let Some(count) = details["changesOmitted"].as_u64().filter(|n| *n > 0) {
         metadata["ompChangesOmitted"] = Value::from(count);
     }
+}
+
+fn ask_record(label: &str, mut text: String, notes: &[Value]) -> Value {
+    use std::fmt::Write as _;
+
+    for note in notes {
+        let (Some(question), Some(option), Some(body)) = (
+            first(&[&note["question"], &note["name"]]),
+            first(&[&note["option"]]),
+            first(&[&note["text"]]),
+        ) else {
+            continue;
+        };
+        let qualifier = if note["unchosen"] == true {
+            " (not selected)"
+        } else {
+            ""
+        };
+        write!(text, "\n\n{question} · {option}{qualifier}\n{body}").unwrap();
+    }
+    let mut detail = plain(label, None);
+    detail["text"] = Value::String(text);
+    detail
 }
 
 fn wait_detail(details: &Value, output: Option<&str>, metadata: &mut Value) -> Value {
@@ -395,17 +422,19 @@ fn detail(
                 // The record shows what was asked even when nothing was answered. A failed
                 // call's text (cancelled, interrupted) is the row's error, not a reply.
                 let reply = output.as_deref().filter(|_| !failed);
+                let notes = array(&details["notes"]);
                 // One HTML form: every field's question, each followed by its answer.
                 if let Some((title, mut text)) = args["html"]
                     .as_str()
                     .and_then(|html| super::ask_form::record(html, array(&details["answers"])))
                 {
                     if array(&details["answers"]).is_empty()
+                        && notes.is_empty()
                         && let Some(reply) = reply
                     {
                         text = format!("{text}\n\n{reply}");
                     }
-                    return plain(&title, Some(&text));
+                    return ask_record(&title, text, notes);
                 }
                 let answers = details["results"]
                     .as_array()
@@ -454,7 +483,7 @@ fn detail(
                 ])
                 .unwrap_or("Question");
                 if !lines.is_empty() {
-                    return plain(label, Some(&lines.join("\n\n")));
+                    return ask_record(label, lines.join("\n\n"), notes);
                 }
                 let mut asked: Vec<&str> = array(&args["questions"])
                     .iter()
@@ -723,7 +752,12 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
             metadata["ompDiffOmitted"] = Value::Bool(true);
         }
     }
-    if files.iter().any(|file| file["isError"] == true) {
+    let rejected = first(&[&details["rejected"]]).filter(|_| omp);
+    if rejected.is_some()
+        || files
+            .iter()
+            .any(|file| file["isError"] == true || first(&[&file["rejected"]]).is_some())
+    {
         metadata["ompPartialFailure"] = Value::Bool(true);
     }
     if input_paths.len() > 1 && input_move.is_none() {
@@ -767,29 +801,56 @@ fn edit_detail(omp: bool, args: &Value, details: &Value, metadata: &mut Value) -
             } else if let Some(op) = first(&[&file["op"]]) {
                 write!(sections, "\n{op}").unwrap();
             }
+            if let Some(reason) = first(&[&file["rejected"]]) {
+                write!(sections, "\nNot applied: {reason}").unwrap();
+            }
         }
     }
     if sections.is_empty() {
-        put(
-            &mut d,
-            "unifiedDiff",
-            single["diff"].as_str().or(details["diff"].as_str()),
-        );
-    } else {
+        let diff = single["diff"].as_str().or(details["diff"].as_str());
+        if omp && let Some(reason) = first(&[&single["rejected"]]).or(rejected) {
+            if let Some(diff) = diff.filter(|d| !d.is_empty()) {
+                writeln!(sections, "{diff}").unwrap();
+            }
+            write!(sections, "Not applied: {reason}").unwrap();
+        } else {
+            put(&mut d, "unifiedDiff", diff);
+        }
+    }
+    if !sections.is_empty() {
         d["unifiedDiff"] = Value::String(sections);
     }
     Some(d)
 }
 
+/// Skip apply_patch's optional heredoc and prologue, including previews
+/// which don't have a closing EOF yet. Payload rows keep their indentation.
+fn edit_lines(input: &str) -> impl Iterator<Item = &str> {
+    let mut lines = input
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| matches!(line.trim(), "<<EOF" | "<<'EOF'" | "<<\"EOF\""))
+    {
+        lines.next();
+    }
+    if lines
+        .peek()
+        .is_some_and(|line| line.trim().eq_ignore_ascii_case("*** Begin Patch"))
+    {
+        lines.next();
+    }
+    lines
+}
+
 /// A single requested move is one file, not two edits. Only read directives in
 /// their own dialect; the same words inside a replacement are ordinary text.
 fn edit_move_target<'a>(input: &'a str, paths: &[String]) -> Option<&'a str> {
-    let mut lines = input.lines().filter(|line| !line.trim().is_empty());
-    let mut header = lines.next()?;
-    if header.eq_ignore_ascii_case("*** Begin Patch") {
-        header = lines.next()?;
-    }
-    if paths.len() == 2 && header.starts_with("*** Update File:") {
+    let mut lines = edit_lines(input);
+    let header = lines.next()?;
+    if paths.len() == 2 && header.trim_start().starts_with("*** Update File:") {
         return lines
             .next()?
             .strip_prefix("*** Move to:")
@@ -824,19 +885,11 @@ pub(super) fn edit_input_paths(input: &str) -> Vec<String> {
             .filter(|(_, last)| last.eq_ignore_ascii_case("all"))
             .map(|(path, _)| path.trim_end())
     }
-    let lines = || {
-        input
-            .split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-    };
     let starred = cached_regex!(
         r"(?i)^\*{3}[ \t]+(?:(Edit|Add|Update|Delete)[ \t]+File:|Move[ \t]+to:)[ \t]*(.*)$"
     );
-    let mut head = lines().filter(|line| !line.trim_matches([' ', '\t']).is_empty());
-    let mut first_line = head.next().unwrap_or("");
-    if cached_regex!(r"(?i)^\*{3}[ \t]+Begin Patch[ \t]*$").is_match(first_line) {
-        first_line = head.next().unwrap_or("");
-    }
+    let mut lines = edit_lines(input).peekable();
+    let first_line = lines.peek().copied().unwrap_or("");
     let mut paths: Vec<String> = Vec::new();
     let mut push = |path: Option<String>| {
         if let Some(path) = path.filter(|path| !paths.contains(path)) {
@@ -844,7 +897,7 @@ pub(super) fn edit_input_paths(input: &str) -> Vec<String> {
         }
     };
     if first_line == "@@:begin" || first_line == "@@:open" || first_line.starts_with("@@:open ") {
-        for line in lines().take_while(|line| *line != "@@:end") {
+        for line in lines.take_while(|line| *line != "@@:end") {
             if let Some(raw) = line.strip_prefix("@@:open ") {
                 let raw = raw.trim();
                 // OMP reads a header ending in `all` as a directive, not as a file.
@@ -853,28 +906,41 @@ pub(super) fn edit_input_paths(input: &str) -> Vec<String> {
                 }
             }
         }
-    } else if let Some(header) = starred.captures(first_line) {
+    } else if let Some(header) = starred.captures(first_line.trim_start()) {
         let sloppy = header
             .get(1)
             .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("edit"));
-        for line in lines() {
-            let Some(found) = starred.captures(line) else {
+        let mut in_update = false;
+        for line in lines {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            let indented = trimmed.len() != line.len();
+            // Indented rows in an update hunk are source context, not directives.
+            if indented && (in_update || sloppy) {
+                continue;
+            }
+            if !sloppy && trimmed == "*** End Patch" {
+                break;
+            }
+            let Some(found) = starred.captures(trimmed) else {
                 continue;
             };
-            let edit = found
-                .get(1)
-                .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("edit"));
+            let kind = found.get(1).map(|m| m.as_str());
+            let edit = kind.is_some_and(|k| k.eq_ignore_ascii_case("edit"));
             let raw = found[2].trim();
             if sloppy && edit {
-                // `path all` replaced every match; the word is not part of the path.
                 push(decode(before_all(raw).unwrap_or(raw)));
             } else if !sloppy && !edit {
+                if let Some(kind) = kind {
+                    in_update = kind.eq_ignore_ascii_case("update");
+                } else if indented {
+                    continue;
+                }
                 push((!raw.is_empty()).then(|| raw.to_owned()));
             }
         }
     } else {
         let hashline = cached_regex!(r"^\[(.+?)#[^\]\n]+\]");
-        for line in lines() {
+        for line in lines {
             push(hashline.captures(line).map(|found| found[1].to_owned()));
         }
     }

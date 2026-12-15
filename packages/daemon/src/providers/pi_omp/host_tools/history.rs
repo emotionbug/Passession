@@ -698,7 +698,13 @@ impl Index {
                 if kind.is_dir() {
                     directory.children.push(entry.path());
                 } else if kind.is_file() {
-                    directory.files.push(entry.path());
+                    let file = entry.path();
+                    if let Some(owner) = super::super::history::change_journal_owner(&file)
+                        && owner.is_file()
+                    {
+                        continue;
+                    }
+                    directory.files.push(file);
                 }
             }
         }

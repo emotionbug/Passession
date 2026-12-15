@@ -70,7 +70,7 @@ mod tests {
     fn display_ticks_do_not_multiply_work_or_lose_phase() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let start = Instant::now();
-        for hz in [10, 30] {
+        for hz in [10, 30, 0] {
             for screen in [60, 90, 120] {
                 cx.set_max_frame_rate(hz);
                 cx.frame_pacer.reset();
@@ -83,7 +83,7 @@ mod tests {
                         frames += 1;
                     }
                 }
-                assert_eq!(frames, hz, "{screen} Hz display");
+                assert_eq!(frames, if hz == 0 { screen } else { hz }, "{screen} Hz display");
             }
         }
     }

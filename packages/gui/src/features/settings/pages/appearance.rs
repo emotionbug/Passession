@@ -239,8 +239,9 @@ pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
         label.clone(),
         graphics_mode(prefs),
         vec![
-            ("basic".into(), t("settings.appearance.graphics.options.basic")),
             ("low".into(), t("settings.appearance.graphics.options.low")),
+            ("basic".into(), t("settings.appearance.graphics.options.basic")),
+            ("high".into(), t("settings.appearance.graphics.options.high")),
         ],
         220.0,
         true,

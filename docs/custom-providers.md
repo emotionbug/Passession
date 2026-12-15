@@ -547,7 +547,9 @@ Passession negotiates lossless RPC v2 when OMP advertises it.
 OMP can send [`ask` decks](https://github.com/can1357/oh-my-pi/blob/v19.5.0/docs/tools/ask.md)
 as well as HTML forms. Passession shows the deck's text and two choices per
 question. Any unanswered question is skipped; dismissing the dialog cancels
-the whole deck.
+the whole deck. Imported conversations show OMP's option notes, including
+comments on choices you didn't select. OMP 19.7 supports writing those notes
+in its own UI, not through its RPC form dialog.
 For text and editor questions, **Submit** preserves whitespace and can send
 an empty response when allowed. **Dismiss** cancels the request. A rejected
 answer leaves the question open for another attempt. Enter secrets only in
@@ -584,9 +586,10 @@ The model picker shows the thinking levels OMP reports for each model. An
 open session uses its own list, so a project or worker ceiling can make it
 shorter. **Persistent** is available only when OMP offers it. Reopening a
 conversation uses its saved branch and model preset rather than the last
-selection from a different agent. After switching to a smaller model, OMP
-can schedule a compaction for your next message; the composer shows this
-only when OMP reports a pending pass.
+selection from a different agent. When OMP schedules compaction on resume
+or after a model switch, the composer shows the method and token counts.
+An arrow points to the target size; a slash separates the current size from
+the trigger threshold when OMP doesn't provide a target.
 
 The feature menu can also offer two session controls:
 
@@ -627,6 +630,8 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/login [provider]` | Without a provider, lists the providers OMP can sign in to; with one, runs OMP's sign-in. Links and questions appear as dialogs. Sign-in steps that OMP does not support over RPC still need OMP's own terminal. |
 | `/logout [provider] [account number]` | Lists stored OMP credentials or removes one. |
 | `/queue`, `/queue remove <n>`, `/queue promote <n>`, `/queue mode <steering\|follow-up> <all\|one>` | Shows OMP's own queue of steering and follow-up messages and changes it. OMP finds queued messages by their text, so a change is refused when two queued messages are identical or the message is already being delivered. |
+| `/refresh` | OMP 19.7 and later: apply deferred changes to instructions, tools, MCP, skills and settings now. This can break the prompt cache once. OMP reports when the context is already current. |
+| `/compact-cancel` | Cancel the next queued compaction in an idle session. This requires the bundled extension and OMP's cancellation API. It doesn't interrupt a running pass or disable future automatic compaction. |
 | `/retry-stop`, `/autoretry [on\|off]` | Stops a pending automatic retry, or shows and sets automatic retry for this session. |
 | `/subagents`, `/subagent-steer <id> <message>`, `/subagent-cancel <id>` | Lists OMP's native subagents, sends one guidance, or cancels one. |
 | `/bash <command>`, `/bash-stop` | Runs a shell command through OMP; the output is shown as a shell row and added to OMP's context. `/bash-stop` cancels it. |

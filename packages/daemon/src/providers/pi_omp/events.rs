@@ -1469,6 +1469,7 @@ mod tests {
     fn omp_move_is_one_file_before_and_after_execution() {
         for args in [
             json!({"input":"*** Begin Patch\n*** Update File: a\n*** Move to: b\n*** End Patch"}),
+            json!({"input":"<<'EOF'\r\n*** Begin Patch\r\n  *** Update File: a\r\n*** Move to: b\r\n*** End Patch\r\nEOF"}),
             json!({"input":"[a#12AB]\nMV b"}),
             json!({"path":"a","rename":"b"}),
         ] {
@@ -1608,6 +1609,18 @@ mod tests {
 
         for (input, paths) in [
             (input, vec!["b.txt", "c.txt"]),
+            (
+                "<<\"EOF\"\n*** Begin Patch\n  *** Add File: one\n+text\n  *** Move to: not-a-move\n  *** Update File: two\n@@\n *** Delete File: context\n*** Delete File: three\n*** End Patch\nEOF",
+                vec!["one", "two", "three"],
+            ),
+            (
+                "<<EOF\n*** Begin Patch\n  *** Add File: preview\n+text",
+                vec!["preview"],
+            ),
+            (
+                "@@:open \"first file\"\n@@:find\n\\@@:open literal\n@@:rep\nx\n*** End Patch",
+                vec!["first file"],
+            ),
             // Rows of another syntax inside a section are file content.
             (
                 "@@:begin\n@@:open docs/a b.md\n@@:find\n*** Update File: no.rs\n[no.rs#1a2b]\n@@:rep\nx\n@@:end\n@@:open late.rs\n",
@@ -1633,6 +1646,59 @@ mod tests {
             ("", vec![]),
         ] {
             assert_eq!(tools::edit_input_paths(input), paths, "{input}");
+        }
+    }
+
+    #[test]
+    fn omp_edit_keeps_applied_hunks_and_rejected_operations_live_and_on_replay() {
+        for (details, expected) in [
+            (
+                json!({"path":"a","diff":"-old\n+new","rejected":"second match missing"}),
+                "-old\n+new\nNot applied: second match missing",
+            ),
+            (
+                json!({"rejected":"b: no match","perFileResults":[
+                    {"path":"a","diff":"+first"},
+                    {"path":"b","diff":"-old\n+new","rejected":"no match"}
+                ]}),
+                "@@ a @@\n+first\n@@ b @@\n-old\n+new\nNot applied: no match",
+            ),
+        ] {
+            let mut live = Mapper::new("omp", "omp");
+            let args = json!({"input":"@@:open a\n@@:find\nold\n@@:rep\nnew"});
+            live.map(&json!({"type":"tool_execution_start","toolName":"edit","toolCallId":"e","args":args}));
+            let result =
+                json!({"content":[{"type":"text","text":"[a]\n-1|old\n+1|new"}],"details":details});
+            let item = |events: Vec<Value>| {
+                events
+                    .into_iter()
+                    .find(|e| e["item"]["type"] == "tool_call")
+                    .unwrap()["item"]
+                    .clone()
+            };
+            let done = item(
+                live.map(&json!({"type":"tool_execution_end","toolName":"edit",
+                "toolCallId":"e","isError":true,"result":result})),
+            );
+            assert_eq!(done["status"], "failed");
+            assert_eq!(done["error"], "Edit partially applied");
+            assert_eq!(done["detail"]["unifiedDiff"], expected);
+            assert_eq!(done["metadata"]["ompPartialFailure"], true);
+
+            let mut replay = Mapper::new("omp", "omp");
+            replay.replay_message(
+                &json!({"role":"assistant","content":[
+                    {"type":"toolCall","id":"e","name":"edit","arguments":args}
+                ]}),
+                None,
+            );
+            let restored = item(replay.replay_message(
+                &json!({"role":"toolResult","toolName":"edit",
+                "toolCallId":"e","isError":true,"content":result["content"],"details":details}),
+                None,
+            ));
+            assert_eq!(restored["detail"], done["detail"]);
+            assert_eq!(restored["error"], done["error"]);
         }
     }
 

@@ -704,7 +704,8 @@
       "watchdog": "Quiet job alerts",
       "watchdogHint": "Alert after 5 quiet minutes. Jobs keep running.",
       "quiet": "No progress for 5+ min: {{jobs}}",
-      "compaction": "Model switched · compaction on next prompt: {{details}}",
+      "compaction": "Model switched · compact on next send: {{details}}",
+      "resumeCompaction": "Resumed · compact on next send: {{details}}",
       "preset": "Model preset: {{name}}"
     },
     "provider": { "fallback": "Provider", "select": "Select agent provider" },
@@ -5496,10 +5497,11 @@
       },
       "graphics": {
         "label": "Graphics",
-        "hint": "Basic: up to 30 Hz. Low-end: up to 10 Hz. The screen redraws only when something changes.",
+        "hint": "Low-end: up to 10 Hz. Basic: up to 30 Hz. High performance: display refresh rate. All modes redraw only when needed.",
         "options": {
+          "low": "Low-end",
           "basic": "Basic",
-          "low": "Low-end"
+          "high": "High performance"
         }
       },
       "detailLevel": { "title": "Detail level" },

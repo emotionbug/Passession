@@ -231,6 +231,8 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
         };
         if omp
             && (super::session::omp_controls::identity_block(name, "").is_some()
+                || name == "compact-cancel"
+                || (name == "refresh" && command["source"] != "builtin")
                 || super::session::omp_controls::COMMANDS
                     .iter()
                     .any(|(command, _, _)| *command == name))
