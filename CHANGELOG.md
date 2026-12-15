@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.13.74 - 2026-12-16
+
+### Added
+
+- OMP sessions show the model's thinking options, active preset and pending compaction. Turn on **Precise** or **Quiet job alerts** where available.
+- Inspect token counts, cost and timing for each OMP request. Expand grouped waits and file changes, or search long lists of choices.
+- OMP replies support expandable sections, tabs, cards, comparisons and file references.
+
+### Changed
+
+- The composer highlights active controls and adapts to the available width. On narrow screens, open the settings menu to read each feature's description and see whether it's on.
+
+### Fixed
+
+- Reopening an OMP session respects the active branch's thinking selection and model preset. Switching models no longer sends a second request to reset the effort.
+- The new session toolbar stays inside the composer when you resize the window or type multiple lines.
+
 ## 0.13.73 - 2026-12-15
 
 ### Added

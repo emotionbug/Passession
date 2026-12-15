@@ -1,0 +1,6 @@
+Added
+- OMP sessions show the model's thinking options, active preset and pending compaction. Turn on Precise or Quiet job alerts where available.
+- Inspect token counts, cost and timing for each OMP request. Expand grouped waits and file changes, or search long lists of choices.
+- OMP replies support expandable sections, tabs, cards, comparisons and file references.
+
+Full notes: https://github.com/emotionbug/Passession/releases
