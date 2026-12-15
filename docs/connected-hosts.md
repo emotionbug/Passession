@@ -99,7 +99,9 @@ and duplicate-delivery semantics. Concurrent prompts gain no turn attribution.
 
 ## Running commands on a connected daemon
 
-Use `run_remote_command` for a bounded shell job and the terminal tools for a persistent PTY.
+Use `run_remote_command` for a bounded shell job, [file transfers](../public-docs/mcp.md#transfer-files-with-a-connected-daemon),
+or both. Send files with `uploads` (`workspace.write`) and retrieve them with `downloads`
+(`workspace.read`). For a persistent PTY use the terminal tools instead.
 Include the peer's `serverId` with every request; terminal IDs identify a resource only on that
 daemon. If the connection is unavailable or lost, never fall back to local execution.
 

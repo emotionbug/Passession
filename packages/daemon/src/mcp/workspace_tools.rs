@@ -18,6 +18,19 @@ pub(super) fn is_terminal(name: &str) -> bool {
 pub(super) fn definitions() -> Vec<Value> {
     let string = || json!({"type":"string"});
     let boolean = || json!({"type":"boolean"});
+    let transfers = |description: &str| {
+        json!({
+            "type":"array", "minItems":1, "maxItems":16, "description":description,
+            "items":{
+                "type":"object", "additionalProperties":false, "required":["localPath","remotePath"],
+                "properties":{
+                    "localPath":{"type":"string","minLength":1,"maxLength":4096,"pattern":"\\S","description":"File on the calling daemon, within the agent's working directory. Owner MCP requires an absolute path."},
+                    "remotePath":{"type":"string","minLength":1,"maxLength":4096,"pattern":"\\S","description":"File on the peer, relative to or inside its cwd. Use the peer's path syntax."},
+                    "overwrite":{"type":"boolean","default":false,"description":"Replace an existing destination file only when explicitly requested."}
+                }
+            }
+        })
+    };
     let server = || json!({"type":"string","minLength":1,"description":"Omit for this daemon. For a registered peer pass its online hosts[].serverId (not registrationId or self.serverId). Keep this serverId with every returned terminal ID."});
     let definition = |name: &str,
                       title: &str,
@@ -72,10 +85,17 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         definition(
             "run_remote_command",
-            "Run one command on a peer",
-            "Run a one-off shell command or multiline script in an absolute directory on one registered peer. The daemon link needs workspace.write. No PTY, stdin, or persistent session. Returns exitCode, timedOut, stdout and stderr, with per-stream truncation flags. Nonzero exit is a command result, not a transport error. Never replay after a lost response.",
-            json!({"serverId":{"type":"string","minLength":1,"description":"Required online peer hosts[].serverId; never self.serverId or registrationId."},"cwd":{"type":"string","minLength":1,"description":"Existing absolute directory on the destination."},"command":{"type":"string","minLength":1,"maxLength":32768,"description":"Exact shell text, up to 32 KiB UTF-8; newlines are preserved. Unix uses /bin/sh, Windows uses Windows PowerShell. No custom environment."},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Command execution deadline in seconds."}}),
-            &["serverId","cwd","command"],
+            "Run a remote command or transfer files",
+            "Supply uploads, command, downloads, or a combination, in that order. Omit command to copy files only. Use file paths, not shell-encoded content. Regular files up to 1 GiB each; parent directories must exist. Uploads and commands require workspace.write; downloads require workspace.read. No PTY or stdin. Nonzero exits are results, not transport errors. Never replay a lost response.",
+            json!({
+                "serverId":{"type":"string","minLength":1,"description":"Required online peer hosts[].serverId; never self.serverId or registrationId."},
+                "cwd":{"type":"string","minLength":1,"maxLength":4096,"pattern":"\\S","description":"Existing absolute directory on the destination."},
+                "uploads":transfers("Copy localPath to remotePath before running the command."),
+                "command":{"type":"string","minLength":1,"maxLength":32768,"pattern":"\\S","description":"Optional shell text, up to 32 KiB UTF-8. Unix: /bin/sh. Windows: Windows PowerShell. Returns exitCode, timedOut, stdout and stderr with truncation flags."},
+                "timeoutSeconds":{"type":"integer","minimum":1,"maximum":120,"default":30,"description":"Command execution deadline in seconds, excluding transfers."},
+                "downloads":transfers("Copy remotePath to localPath after a successful command, or directly if no command was requested.")
+            }),
+            &["serverId", "cwd"],
         ),
     ]
 }

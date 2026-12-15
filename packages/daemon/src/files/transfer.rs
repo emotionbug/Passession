@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Result, anyhow, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
-use psess_protocol::FILE_UPLOAD_MAX_BYTES;
+use psess_protocol::{FILE_UPLOAD_CHUNK_BYTES, FILE_UPLOAD_MAX_BYTES, PEER_FILE_WINDOW_BYTES};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     fs::{self, File, OpenOptions},
@@ -19,6 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::peer;
 use crate::transport::{OwnedOperation, RequestContext};
 
 pub const FILE_BEGIN: u8 = 0x10;
@@ -67,25 +69,27 @@ pub fn encode_frame(opcode: u8, id: &str, payload: &[u8]) -> Result<Bytes> {
     Ok(frame.freeze())
 }
 
-fn validate_metadata(payload: &[u8]) -> Result<()> {
+fn validate_metadata(payload: &[u8]) -> Result<u64> {
     let value: Value = serde_json::from_slice(payload)?;
     ensure!(
         value.is_object()
             && value["mime"].as_str().is_some_and(|s| !s.is_empty())
-            && value["size"].as_u64().is_some()
             && matches!(value["encoding"].as_str(), Some("utf-8" | "binary"))
             && value["modifiedAt"].is_string()
             && value.get("revision").is_none_or(Value::is_string)
             && value.get("fileName").is_none_or(Value::is_string),
         "Invalid FileBegin metadata"
     );
-    Ok(())
+    value["size"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("Invalid FileBegin metadata"))
 }
 
 struct Frame<'a> {
     opcode: u8,
     id: Cow<'a, str>,
     payload_offset: usize,
+    declared_size: Option<u64>,
 }
 
 fn decode_frame(bytes: &[u8]) -> Option<Frame<'_>> {
@@ -98,13 +102,15 @@ fn decode_frame(bytes: &[u8]) -> Option<Frame<'_>> {
     }
     let offset = 2 + length;
     let body = &bytes[offset..];
+    let mut declared_size = None;
     match bytes[0] {
         FILE_BEGIN => {
             if body.len() < 2 || u16::from_be_bytes([body[0], body[1]]) as usize != body.len() - 2 {
                 return None;
             }
             // TextDecoder replaces malformed UTF-8 before JSON parsing in the source protocol.
-            validate_metadata(String::from_utf8_lossy(&body[2..]).as_bytes()).ok()?;
+            declared_size =
+                Some(validate_metadata(String::from_utf8_lossy(&body[2..]).as_bytes()).ok()?);
         }
         FILE_END if !body.is_empty() => return None,
         _ => {}
@@ -113,11 +119,12 @@ fn decode_frame(bytes: &[u8]) -> Option<Frame<'_>> {
         opcode: bytes[0],
         id: String::from_utf8_lossy(&bytes[2..offset]),
         payload_offset: offset,
+        declared_size,
     })
 }
 
 enum Command {
-    Begin,
+    Begin(u64),
     Chunk(Bytes, OwnedSemaphorePermit),
     End,
 }
@@ -140,6 +147,7 @@ struct Slot {
     sender: mpsc::Sender<Command>,
     buffer: Arc<Semaphore>,
     deadline: watch::Sender<Instant>,
+    ttl: Duration,
     cancel: CancellationToken,
     failed: CancellationToken,
     ingress: Mutex<Ingress>,
@@ -243,6 +251,14 @@ impl Transfers {
             .as_u64()
             .ok_or_else(|| anyhow!("Invalid upload size"))?;
         string_field(request, "modifiedAt")?;
+        let peer_target = match request.get("peerTarget") {
+            Some(value) => {
+                peer::require_channel(context, "workspace.write")?;
+                ensure!(value.is_object(), "Invalid peerTarget");
+                Some(PeerTarget::deserialize(value)?)
+            }
+            None => None,
+        };
         let rejection = {
             let mut registry = self.registry.lock().unwrap();
             ensure!(!self.cancel.is_cancelled(), "File transfers are shut down");
@@ -273,7 +289,12 @@ impl Transfers {
             } else {
                 // Retain a source-owned operation; binary frames carry no request owner.
                 context.bind_file_transfer(request_id)?;
-                let operation = match context.retain_operation(&["file.upload.response"]) {
+                let accepted: &[&str] = if peer_target.is_some() {
+                    &["file.upload.update", "file.upload.response"]
+                } else {
+                    &["file.upload.response"]
+                };
+                let operation = match context.retain_operation(accepted) {
                     Ok(operation) => operation,
                     Err(error) => {
                         context.release_file_transfer(request_id);
@@ -281,29 +302,41 @@ impl Transfers {
                     }
                 };
                 let id = format!("upload_{}", uuid::Uuid::new_v4());
-                let file_name = sanitize_file_name(file_name);
-                let directory = self.home.join("uploads").join(&id);
+                let ttl = if peer_target.is_some() {
+                    self.ttl.min(peer::IDLE)
+                } else {
+                    self.ttl
+                };
+                let target = match peer_target {
+                    Some(request) => UploadTarget::Peer {
+                        request,
+                        destination: None,
+                    },
+                    None => UploadTarget::Prompt {
+                        directory: self.home.join("uploads").join(&id),
+                        marker: upload_marker(&self.home, &id),
+                        file_name: sanitize_file_name(file_name),
+                        mime_type: mime_type.to_owned(),
+                        created: false,
+                    },
+                };
                 let upload = Upload {
                     request_id: request_id.to_owned(),
                     id: id.clone(),
-                    path: directory.join(&file_name),
-                    directory,
-                    file_name,
-                    marker: upload_marker(&self.home, &id),
-                    mime_type: mime_type.to_owned(),
+                    target,
                     size,
                     file: None,
-                    created: false,
                     #[cfg(test)]
                     write_gate: self.write_gate.clone(),
                 };
                 let (sender, commands) = mpsc::channel(UPLOAD_QUEUE.min(size as usize + 2));
-                let (deadline, deadlines) = watch::channel(Instant::now() + self.ttl);
+                let (deadline, deadlines) = watch::channel(Instant::now() + ttl);
                 let slot = Arc::new(Slot {
                     id,
                     sender,
                     buffer: Arc::new(Semaphore::new(BUFFERED_UPLOAD_BYTES)),
                     deadline,
+                    ttl,
                     cancel: self.cancel.child_token(),
                     failed: CancellationToken::new(),
                     ingress: Mutex::new(Ingress {
@@ -375,7 +408,7 @@ impl Transfers {
         let command = match (frame.opcode, ingress.phase) {
             (FILE_BEGIN, Phase::Pending) => {
                 next_phase = Phase::Streaming;
-                Ok(Command::Begin)
+                Ok(Command::Begin(frame.declared_size.unwrap()))
             }
             (FILE_CHUNK, Phase::Streaming) => {
                 let len = bytes.len() - frame.payload_offset;
@@ -406,7 +439,7 @@ impl Transfers {
             Ok(()) => {
                 ingress.remaining = next_remaining;
                 ingress.phase = next_phase;
-                slot.deadline.send_replace(Instant::now() + self.ttl);
+                slot.deadline.send_replace(Instant::now() + slot.ttl);
             }
             Err(error) => {
                 ingress.failure = Some(error);
@@ -495,17 +528,33 @@ impl Drop for Transfers {
     }
 }
 
+#[derive(Deserialize)]
+struct PeerTarget {
+    cwd: PathBuf,
+    path: String,
+    overwrite: bool,
+}
+
+enum UploadTarget {
+    Prompt {
+        directory: PathBuf,
+        marker: PathBuf,
+        file_name: String,
+        mime_type: String,
+        created: bool,
+    },
+    Peer {
+        request: PeerTarget,
+        destination: Option<peer::Destination>,
+    },
+}
+
 struct Upload {
     request_id: String,
     id: String,
-    directory: PathBuf,
-    marker: PathBuf,
-    path: PathBuf,
-    file_name: String,
-    mime_type: String,
+    target: UploadTarget,
     size: u64,
     file: Option<File>,
-    created: bool,
     #[cfg(test)]
     write_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -516,8 +565,43 @@ impl Upload {
         commands: &mut mpsc::Receiver<Command>,
         deadlines: &mut watch::Receiver<Instant>,
         slot: &Slot,
-        owner_cancel: &CancellationToken,
+        operation: &OwnedOperation,
     ) -> Result<bool> {
+        let owner_cancel = operation.cancellation();
+        let request_id = &self.request_id;
+        let update = async |received: u64| {
+            let message = json!({"type":"file.upload.update","payload":{
+                "requestId":request_id,"receivedBytes":received
+            }});
+            tokio::select! { biased;
+                _ = slot.cancel.cancelled() => Err(anyhow!("Upload cancelled")),
+                error = slot.ingress_error() => Err(error),
+                result = operation.emit(message) => result,
+            }
+        };
+        let mut received = 0u64;
+        let peer = matches!(self.target, UploadTarget::Peer { .. });
+        if let UploadTarget::Peer {
+            request,
+            destination,
+        } = &mut self.target
+        {
+            // The sender must know admission succeeded before it sends FileBegin.
+            // Otherwise a refused or delayed route can receive unowned frames.
+            let prepare = async {
+                let path = peer::resolve(Some(&request.cwd), &request.path).await?;
+                peer::Destination::prepare(path, request.overwrite).await
+            };
+            let (file, staging) = tokio::select! { biased;
+                _ = slot.cancel.cancelled() => return Ok(false),
+                _ = owner_cancel.cancelled() => return Ok(false),
+                error = slot.ingress_error() => return Err(error),
+                result = tokio::time::timeout(slot.ttl, prepare) => result??,
+            };
+            self.file = Some(file);
+            *destination = Some(staging);
+            update(0).await?;
+        }
         loop {
             let deadline = *deadlines.borrow_and_update();
             let command = tokio::select! { biased;
@@ -535,19 +619,36 @@ impl Upload {
                 command = commands.recv() => command,
             };
             match command {
-                Some(Command::Begin) => {
-                    fs::create_dir_all(self.directory.parent().unwrap()).await?;
-                    fs::create_dir(&self.directory).await?;
-                    self.created = true;
-                    self.file = Some(
-                        OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&self.path)
-                            .await?,
-                    );
-                }
+                Some(Command::Begin(size)) => match &mut self.target {
+                    UploadTarget::Prompt {
+                        directory,
+                        file_name,
+                        created,
+                        ..
+                    } => {
+                        fs::create_dir_all(directory.parent().unwrap()).await?;
+                        fs::create_dir(&*directory).await?;
+                        *created = true;
+                        self.file = Some(
+                            OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(directory.join(file_name))
+                                .await?,
+                        );
+                    }
+                    UploadTarget::Peer { .. } => {
+                        ensure!(
+                            size == self.size,
+                            "FileBegin size differs from upload request"
+                        );
+                    }
+                },
                 Some(Command::Chunk(bytes, _permit)) => {
+                    ensure!(
+                        !peer || bytes.len() <= FILE_UPLOAD_CHUNK_BYTES,
+                        "Peer file chunk is too large"
+                    );
                     #[cfg(test)]
                     if let Some(gate) = &self.write_gate {
                         tokio::select! { biased;
@@ -563,6 +664,13 @@ impl Upload {
                         error = slot.ingress_error() => return Err(error),
                         result = self.file.as_mut().unwrap().write_all(&bytes) => result?,
                     }
+                    if peer {
+                        let previous = received;
+                        received += bytes.len() as u64;
+                        if received / PEER_FILE_WINDOW_BYTES > previous / PEER_FILE_WINDOW_BYTES {
+                            update(received).await?;
+                        }
+                    }
                 }
                 Some(Command::End) => {
                     self.file.as_mut().unwrap().flush().await?;
@@ -573,20 +681,43 @@ impl Upload {
         }
     }
     fn response(&self, error: Option<&str>) -> Value {
-        json!({"type":"file.upload.response", "payload":{
-            "requestId":self.request_id,
-            "file": if error.is_some() { Value::Null } else { json!({"type":"uploaded_file",
-                "id":self.id,"fileName":self.file_name,"mimeType":self.mime_type,
-                "size":self.size,"path":self.path}) }, "error":error }})
-    }
-    async fn cleanup(&self) -> Result<()> {
-        if self.created {
-            match fs::remove_dir_all(&self.directory).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        let mut payload = json!({"requestId":self.request_id,"file":null,"error":error});
+        if error.is_none() {
+            match &self.target {
+                UploadTarget::Prompt {
+                    directory,
+                    file_name,
+                    mime_type,
+                    ..
+                } => {
+                    payload["file"] = json!({"type":"uploaded_file","id":self.id,
+                        "fileName":file_name,"mimeType":mime_type,"size":self.size,
+                        "path":directory.join(file_name)});
+                }
+                UploadTarget::Peer { request, .. } => {
+                    payload["peerFile"] = json!({"path":request.path,"size":self.size});
+                }
             }
-            remove_marker(&self.marker).await?;
+        }
+        json!({"type":"file.upload.response","payload":payload})
+    }
+    async fn cleanup(&mut self) -> Result<()> {
+        match &mut self.target {
+            UploadTarget::Prompt {
+                directory,
+                marker,
+                created: true,
+                ..
+            } => {
+                match fs::remove_dir_all(directory).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                remove_marker(marker).await?;
+            }
+            UploadTarget::Peer { destination, .. } => drop(destination.take()),
+            UploadTarget::Prompt { .. } => {}
         }
         Ok(())
     }
@@ -603,7 +734,7 @@ async fn run_upload(
 ) {
     let owner_cancel = operation.cancellation();
     let mut result = upload
-        .write(&mut commands, &mut deadlines, &slot, &owner_cancel)
+        .write(&mut commands, &mut deadlines, &slot, &operation)
         .await;
     // Drop queued bytes promptly. Wait for any in-progress Tokio File operation
     // before closing the file or removing the directory (notably on Windows).
@@ -612,8 +743,11 @@ async fn run_upload(
         drop(file.into_std().await);
     }
     let cancelled = || slot.cancel.is_cancelled() || owner_cancel.is_cancelled();
-    if matches!(result, Ok(true)) && !cancelled() {
-        result = write_upload_marker(&upload.marker, &UploadReferences::default())
+    if matches!(result, Ok(true))
+        && !cancelled()
+        && let UploadTarget::Prompt { marker, .. } = &upload.target
+    {
+        result = write_upload_marker(marker, &UploadReferences::default())
             .await
             .map(|()| true);
     }
@@ -639,7 +773,19 @@ async fn run_upload(
         }
         (current, complete)
     };
-    let delivered = if complete && current {
+    // Close ingress and check cancellation before the atomic rename. Once
+    // published, a peer file belongs to its recipient even if the reply is lost.
+    if complete
+        && current
+        && !cancelled()
+        && let UploadTarget::Peer { destination, .. } = &mut upload.target
+    {
+        result = match peer::require_channel(&context, "workspace.write") {
+            Ok(()) => destination.take().unwrap().persist().await.map(|()| true),
+            Err(error) => Err(error),
+        };
+    }
+    let delivered = if current && matches!(result, Ok(true)) {
         tokio::select! { biased;
             _ = slot.cancel.cancelled() => false,
             _ = owner_cancel.cancelled() => false,
@@ -1172,6 +1318,201 @@ mod tests {
         );
         transfers.shutdown().await.unwrap();
         assert!(path.exists());
+    }
+
+    fn peer_request(root: &Path, size: u64) -> Value {
+        let mut message = request("not-the-destination.txt", size);
+        message["peerTarget"] = json!({"cwd":root,"path":"résumé here","overwrite":true});
+        message
+    }
+
+    #[tokio::test]
+    async fn peer_upload_requires_a_routed_host_and_well_formed_target() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let transfers = Transfers::new(root.clone(), Duration::from_secs(60));
+        let mut config = source("routed");
+        config.routed = true;
+        let (ordinary, _outbound) = RequestContext::attach(config);
+        let (direct, _direct_outbound) = RequestContext::attach_test_host_channel(source("direct"));
+        let message = peer_request(&root, 3);
+        for context in [ordinary, direct] {
+            let request = context.for_request(message.clone());
+            assert!(transfers.begin(&request, &message).await.is_err());
+        }
+        let mut config = source("host");
+        config.routed = true;
+        let (context, _host_outbound) = RequestContext::attach_test_host_channel(config);
+        for target in [
+            Value::Null,
+            json!({"cwd":root,"path":"out"}),
+            json!({"cwd":root,"path":"out","overwrite":"false"}),
+        ] {
+            let mut message = message.clone();
+            message["peerTarget"] = target;
+            let request = context.for_request(message.clone());
+            assert!(transfers.begin(&request, &message).await.is_err());
+        }
+        assert!(transfers.registry.lock().unwrap().usage.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_upload_reports_admission_and_windows_before_publishing_only_the_target() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let transfers = Transfers::new(root.clone(), Duration::from_secs(60));
+        let mut config = source("host");
+        config.routed = true;
+        let (context, mut outbound) = RequestContext::attach_test_host_channel(config);
+        let size = PEER_FILE_WINDOW_BYTES + 1;
+        let message = peer_request(&root, size);
+        let request = context.for_request(message.clone());
+        transfers.begin(&request, &message).await.unwrap();
+        request.finish_request();
+        let update = |received: u64| {
+            json!({"type":"file.upload.update","payload":{
+                "requestId":"same","receivedBytes":received
+            }})
+        };
+        assert_eq!(response(&outbound.recv().await.unwrap().frame), update(0));
+        let metadata = json!({"mime":"application/octet-stream","size":size,"encoding":"binary","modifiedAt":""});
+        receive(
+            &transfers,
+            &context,
+            FILE_BEGIN,
+            "same",
+            metadata.to_string().as_bytes(),
+        )
+        .await;
+        let chunk = vec![0xff; FILE_UPLOAD_CHUNK_BYTES];
+        for _ in 0..PEER_FILE_WINDOW_BYTES / FILE_UPLOAD_CHUNK_BYTES as u64 {
+            receive(&transfers, &context, FILE_CHUNK, "same", &chunk).await;
+        }
+        assert_eq!(
+            response(&outbound.recv().await.unwrap().frame),
+            update(PEER_FILE_WINDOW_BYTES)
+        );
+        let path = root.join("résumé here");
+        assert!(!path.exists());
+        receive(&transfers, &context, FILE_CHUNK, "same", b"\0").await;
+        receive(&transfers, &context, FILE_END, "same", b"").await;
+        assert_eq!(
+            response(&outbound.recv().await.unwrap().frame),
+            json!({"type":"file.upload.response","payload":{"requestId":"same","file":null,
+                "error":null,"peerFile":{"path":"résumé here","size":size}}})
+        );
+        join_tasks(&transfers).await;
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        assert_eq!(fs::metadata(path).await.unwrap().len(), size);
+    }
+
+    #[tokio::test]
+    async fn peer_upload_does_not_undo_publication_when_the_response_cannot_be_queued() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let transfers = Transfers::new(root.clone(), Duration::from_secs(60));
+        let mut config = source("host");
+        config.routed = true;
+        let (context, mut outbound) = RequestContext::attach_test_host_channel(config);
+        let message = peer_request(&root, 3);
+        let request = context.for_request(message.clone());
+        transfers.begin(&request, &message).await.unwrap();
+        request.finish_request();
+        assert_eq!(
+            response(&outbound.recv().await.unwrap().frame)["type"],
+            "file.upload.update"
+        );
+        drop(outbound);
+        receive(&transfers, &context, FILE_BEGIN, "same", &metadata()).await;
+        receive(&transfers, &context, FILE_CHUNK, "same", b"abc").await;
+        receive(&transfers, &context, FILE_END, "same", b"").await;
+        join_tasks(&transfers).await;
+        assert_eq!(fs::read(root.join("résumé here")).await.unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn peer_upload_truncation_and_disconnect_preserve_the_original_and_remove_staging() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let path = root.join("résumé here");
+        fs::write(&path, b"original").await.unwrap();
+        let transfers = Transfers::new(root.clone(), Duration::from_secs(60));
+        for disconnect in [false, true] {
+            let mut config = source("host");
+            config.routed = true;
+            let (context, mut outbound) = RequestContext::attach_test_host_channel(config);
+            let message = peer_request(&root, 3);
+            let request = context.for_request(message.clone());
+            transfers.begin(&request, &message).await.unwrap();
+            request.finish_request();
+            assert_eq!(
+                response(&outbound.recv().await.unwrap().frame)["type"],
+                "file.upload.update"
+            );
+            receive(&transfers, &context, FILE_BEGIN, "same", &metadata()).await;
+            receive(&transfers, &context, FILE_CHUNK, "same", b"ab").await;
+            if disconnect {
+                context.cancellation().cancel();
+            } else {
+                receive(&transfers, &context, FILE_END, "same", b"").await;
+                let error = response(&outbound.recv().await.unwrap().frame);
+                assert!(
+                    error["payload"]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("before reaching")
+                );
+            }
+            join_tasks(&transfers).await;
+            assert_eq!(fs::read(&path).await.unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_download_never_falls_back_to_unscoped_explorer_access() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).await.unwrap();
+        fs::write(root.join("outside"), b"private").await.unwrap();
+        let service = super::super::FileService::new(std::sync::Weak::new());
+        let mut config = source("host");
+        config.routed = true;
+        config
+            .permissions
+            .write()
+            .unwrap()
+            .insert("workspace.read".to_owned());
+        let (context, mut outbound) = RequestContext::attach_test_host_channel(config);
+        let mut message = json!({"type":"file_explorer_request","mode":"file","requestId":"read",
+            "cwd":workspace,"path":"../outside","peerTransfer":true,
+            "acceptBinary":true,"maxBytes":FILE_UPLOAD_MAX_BYTES});
+        for flag in [json!(true), json!("true"), Value::Null] {
+            message["peerTransfer"] = flag;
+            let request = context.for_request(message.clone());
+            assert!(
+                service
+                    .explore(&request, &message, root.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(outbound.try_recv().is_err());
+        message.as_object_mut().unwrap().remove("peerTransfer");
+        let request = context.for_request(message.clone());
+        service.explore(&request, &message, root).await.unwrap();
+        for opcode in [FILE_BEGIN, FILE_CHUNK, FILE_END] {
+            let queued = outbound.recv().await.unwrap();
+            let OutboundFrame::Binary(bytes) = &queued.frame else {
+                panic!("Expected binary file")
+            };
+            let frame = decode_frame(bytes).unwrap();
+            assert_eq!(frame.opcode, opcode);
+            if opcode == FILE_CHUNK {
+                assert_eq!(&bytes[frame.payload_offset..], b"private");
+            }
+        }
     }
 
     #[tokio::test]

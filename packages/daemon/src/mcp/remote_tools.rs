@@ -62,7 +62,7 @@ pub(super) async fn execute(
 }
 
 struct Submission<'a> {
-    app: &'a AppState,
+    app: &'a Arc<AppState>,
     run: Option<&'a str>,
     registration: Option<crate::agent::notifications::FinishRegistration>,
     submitted: bool,
@@ -83,6 +83,22 @@ async fn execute_owned(
         return Err(super::input_error(
             "Use a registered peer's hosts[].serverId, not self.serverId. This request was not executed locally.",
         ));
+    }
+    if name == "run_remote_command" {
+        if ["uploads", "command", "downloads"]
+            .iter()
+            .all(|key| input.get(*key).is_none())
+        {
+            return Err(super::input_error("Supply uploads, command, or downloads"));
+        }
+        if input["command"]
+            .as_str()
+            .is_some_and(|s| s.len() > 32768 || s.contains('\0'))
+        {
+            return Err(super::input_error(
+                "command must be at most 32 KiB UTF-8 without NUL",
+            ));
+        }
     }
     let notify = caller.is_some() && input.get("notifyOnFinish") != Some(&Value::Bool(false));
     let mut submission = Submission {
@@ -206,7 +222,10 @@ fn result(structured: Value) -> Value {
 
 pub(super) fn failure(server_id: &str, error: &anyhow::Error) -> Value {
     let mut structured = json!({"serverId": server_id, "error": error.to_string()});
-    if let Some(error) = error.downcast_ref::<HostError>() {
+    if let Some(partial) = error.downcast_ref::<remote_terminals::PartialRun>() {
+        structured["completed"] = partial.completed.clone();
+    }
+    if let Some(error) = error.chain().find_map(|e| e.downcast_ref::<HostError>()) {
         structured["code"] = json!(error.code);
     }
     json!({"isError": true, "content": [{"type": "text", "text": structured.to_string()}], "structuredContent": structured})
@@ -291,7 +310,10 @@ async fn execute_remote(
 ) -> Result<Value> {
     match name {
         "list_remote_models" => remote_models::list(client, input).await,
-        n if super::workspace_tools::is_terminal(n) || n == "run_remote_command" => {
+        "run_remote_command" => {
+            remote_terminals::run_command(submission.app, caller, client, input).await
+        }
+        n if super::workspace_tools::is_terminal(n) => {
             remote_terminals::execute(client, n, input).await
         }
         "create_agent" => {

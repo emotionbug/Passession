@@ -131,7 +131,7 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 | `capture_terminal`   | 只读地抓取终端输出。 |
 | `send_terminal_keys` | 向交互式终端发送文本或按键标记（例如 `Enter`）。设 `literal: true` 可把 `keys` 原样作为文本发送。 |
 | `kill_terminal`      | 结束终端及其进程。 |
-| `run_remote_command` | 在已连接的 daemon 上运行一次 shell 命令或多行脚本，等待退出并返回输出，不创建 PTY。 |
+| `run_remote_command` | 与已连接的 daemon 双向传输文件、执行一次非 PTY 命令，或将两者组合。 |
 
 本地 `cwd` 默认为调用方 Agent 的目录；所有者 MCP 默认为进程目录。原生应用用 **Terminal** 标签页打开交互式 shell，并以只读日志显示脚本输出。
 
@@ -148,6 +148,25 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 Unix 使用 POSIX shell（`/bin/sh`）语法，Windows 使用 Windows PowerShell 语法。执行不接受交互式输入，使用干净的系统 `PATH`，不继承 daemon 的自定义环境或凭据，但仍以 daemon 用户的系统权限运行。需要持久 shell 或终端程序时使用交互式终端；服务应使用已配置的脚本。不要用 `run_remote_command` 启动后台服务，也不要把有明确结束的任务输入持久 shell 后反复抓取输出。
 
 daemon 连接具备 `workspace.write` 时，创建终端、发送输入、终止终端和单次命令直接在目标端执行，无需在目标端确认。远程列出终端和抓取输出仍是只读操作。丢失响应后，不要重放会改变状态的请求；目标不可用时，不要改为在本地执行。
+
+#### 与已连接的 daemon 传输文件
+
+使用 `uploads` 发送文件，使用 `downloads` 取回文件。省略 `command` 即可只传文件，不启动 shell。下面的调用先上传输入文件，在目标端运行转换程序，再下载结果：
+
+```json
+{
+  "serverId": "srv_build",
+  "cwd": "/srv/converter",
+  "uploads": [{"localPath": "input.csv", "remotePath": "source.csv"}],
+  "command": "./convert source.csv result.bin",
+  "downloads": [{"remotePath": "result.bin", "localPath": "result.bin"}]
+}
+```
+
+- `localPath` 位于调用端 daemon。绑定 Agent 可以使用自己工作目录内的相对或绝对路径；所有者 MCP 必须使用绝对路径。`remotePath` 必须位于目标端 `cwd` 内。两端分别使用对应系统的路径格式。
+- 两端都需要支持文件传输。上传需要 `workspace.write`，下载需要 `workspace.read`。文件以二进制形式传输，不占用命令或输出空间。
+- 每个列表可指定 1–16 个普通文件，每个最大 1 GiB。父目录必须已存在，避免符号链接和 `..`。仅在确认要替换目标文件时为该项设置 `"overwrite": true`。
+- 按列表顺序传输；传输失败会停止后续步骤，但不会回滚已完成的文件。重试前请检查错误中的 `completed`。命令退出码非零或超时时跳过下载（`downloadsSkipped: true`）。`timeoutSeconds` 仅限制命令运行时间。传输结果包含两端路径和字节数 `size`。
 
 #### 读取终端输出
 

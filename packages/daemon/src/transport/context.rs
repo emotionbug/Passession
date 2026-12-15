@@ -1217,6 +1217,7 @@ fn is_reply(request: &Value, reply: &Value) -> bool {
         "agent_permission_resolved" => req == "agent_permission_response",
         "terminals_changed" => req == "subscribe_terminals_request",
         "usage.list_reports.update" => req == "usage.list_reports.request",
+        "file.upload.update" => req == "file.upload.request" && request["peerTarget"].is_object(),
         "daemon.update.progress" => req == "daemon.update.request",
         "checkout_status_update" => false,
         "status" => match reply["payload"]["status"].as_str() {

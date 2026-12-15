@@ -9413,6 +9413,7 @@
         "acceptBinary": {
           "type": "boolean"
         },
+        "peerTransfer": { "type": "boolean" },
         "maxBytes": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -9697,6 +9698,16 @@
         "type": {
           "type": "string",
           "const": "file.upload.request"
+        },
+        "peerTarget": {
+          "type": "object",
+          "properties": {
+            "cwd": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "overwrite": { "type": "boolean" }
+          },
+          "required": ["cwd", "path", "overwrite"],
+          "additionalProperties": false
         },
         "fileName": {
           "type": "string",

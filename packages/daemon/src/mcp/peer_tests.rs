@@ -268,6 +268,160 @@ fn tool_error(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
 
+async fn transfer_files(
+    origin: &AppState,
+    peer: &AppState,
+    server: &str,
+    bound: &Mcp<'_>,
+    owner: &Mcp<'_>,
+) -> Result<()> {
+    let tool = "run_remote_command";
+    let local = &origin.user_home;
+    let remote = &peer.user_home;
+    let input = "보낼 파일.bin";
+    let output = "받은 파일.bin";
+    // Cross two credit windows and end on a partial frame, including arbitrary non-UTF-8.
+    let size = 2 * psess_protocol::PEER_FILE_WINDOW_BYTES as usize + 513;
+    let data: Vec<u8> = (0..=255).cycle().take(size).collect();
+    tokio::fs::write(local.join(input), &data).await?;
+    let copy = if cfg!(windows) {
+        "Copy-Item -LiteralPath 'in file.bin' -Destination 'out file.bin' -ErrorAction Stop"
+    } else {
+        "cp 'in file.bin' 'out file.bin'"
+    };
+    let args = json!({"serverId":server,"cwd":remote,
+        "uploads":[{"localPath":input,"remotePath":"in file.bin"}],
+        "command":copy,
+        "downloads":[{"remotePath":"out file.bin","localPath":output}]
+    });
+    let report = bound.success(tool, args).await?;
+    assert_eq!(report["exitCode"], 0, "{report}");
+    assert_eq!(report["serverId"], server);
+    assert_eq!(report["uploads"][0]["size"], size);
+    assert_eq!(report["downloads"][0]["size"], size);
+    assert_eq!(report["stdout"], "");
+    assert!(tokio::fs::read(remote.join("in file.bin")).await? == data);
+    assert!(tokio::fs::read(local.join(output)).await? == data);
+    assert!(!local.join("in file.bin").exists() && !remote.join(output).exists());
+
+    // A failed command must not fetch yesterday's output, even with overwrite enabled.
+    let stale = json!({"serverId":server,"cwd":remote,"command":"exit 7",
+        "downloads":[{"remotePath":"out file.bin","localPath":output,"overwrite":true}]});
+    tokio::fs::write(local.join(output), b"keep").await?;
+    let failed = bound.success(tool, stale).await?;
+    assert_eq!(failed["exitCode"], 7);
+    assert_eq!(failed["downloadsSkipped"], true);
+    assert_eq!(failed["downloads"], json!([]));
+    assert_eq!(tokio::fs::read(local.join(output)).await?, b"keep");
+
+    // Earlier completed files stay visible. Refusing the next destination prevents execution.
+    let empty = local.join("빈 파일");
+    tokio::fs::write(&empty, b"").await?;
+    let existing = remote.join("existing.bin");
+    tokio::fs::write(&existing, b"preserved").await?;
+    let rejected = bound
+        .call(
+            tool,
+            json!({"serverId":server,"cwd":remote,
+        "uploads":[
+            {"localPath":"빈 파일","remotePath":"zero $1.bin"},
+            {"localPath":"빈 파일","remotePath":"existing.bin"}
+        ],"command":"echo unexpected > must-not-run"}),
+        )
+        .await?;
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert_eq!(
+        rejected["structuredContent"]["completed"]["uploads"][0]["size"],
+        0
+    );
+    assert_eq!(
+        tokio::fs::metadata(remote.join("zero $1.bin")).await?.len(),
+        0
+    );
+    assert!(!remote.join("must-not-run").exists());
+    assert_eq!(tokio::fs::read(&existing).await?, b"preserved");
+
+    let sent = owner
+        .success(
+            tool,
+            json!({"serverId":server,"cwd":remote,
+        "uploads":[{"localPath":empty,"remotePath":existing,"overwrite":true}]}),
+        )
+        .await?;
+    assert!(sent.get("exitCode").is_none());
+    assert_eq!(sent["uploads"][0]["size"], 0);
+    assert_eq!(tokio::fs::metadata(existing).await?.len(), 0);
+    let mut fetch = json!({"serverId":server,"cwd":remote,
+        "downloads":[{"remotePath":"zero $1.bin","localPath":output}]});
+    let refused = bound.call(tool, fetch.clone()).await?;
+    assert_eq!(refused["isError"], true);
+    assert_eq!(tokio::fs::read(local.join(output)).await?, b"keep");
+    fetch["downloads"][0]["overwrite"] = json!(true);
+    let received = bound.success(tool, fetch).await?;
+    assert!(received.get("exitCode").is_none());
+    assert_eq!(received["downloads"][0]["size"], 0);
+    assert_eq!(tokio::fs::metadata(local.join(output)).await?.len(), 0);
+
+    // Preserve command output on a failed download; no partial replacement or replay.
+    let missing = bound
+        .call(
+            tool,
+            json!({"serverId":server,"cwd":remote,"command":"echo ran",
+        "downloads":[{"remotePath":"missing","localPath":input,"overwrite":true}]}),
+        )
+        .await?;
+    assert_eq!(missing["isError"], true);
+    let completed = &missing["structuredContent"]["completed"];
+    assert_eq!(completed["exitCode"], 0);
+    assert_eq!(completed["stdout"].as_str().unwrap().trim(), "ran");
+    assert!(tokio::fs::read(local.join(input)).await? == data);
+
+    for (from, to) in [
+        ("../destination/existing.bin", "escape"),
+        ("빈 파일", "../escape"),
+    ] {
+        let denied = bound
+            .call(
+                tool,
+                json!({"serverId":server,"cwd":remote,
+            "uploads":[{"localPath":from,"remotePath":to}]}),
+            )
+            .await?;
+        assert_eq!(denied["isError"], true, "{denied}");
+    }
+    for (from, to) in [
+        ("../origin/빈 파일", "escape"),
+        ("existing.bin", "../escape"),
+    ] {
+        let denied = bound
+            .call(
+                tool,
+                json!({"serverId":server,"cwd":remote,
+            "downloads":[{"localPath":to,"remotePath":from}]}),
+            )
+            .await?;
+        assert_eq!(denied["isError"], true, "{denied}");
+    }
+    for dir in [local.as_path(), remote.as_path(), local.parent().unwrap()] {
+        assert!(!dir.join("escape").exists());
+    }
+    for invalid in [
+        json!({}),
+        json!({"uploads":[]}),
+        json!({"downloads":[{"remotePath":"file"}]}),
+        json!({"uploads":[{"localPath":"a","remotePath":"b","overwrite":"true"}]}),
+        json!({"command":"   ","uploads":[{"localPath":"빈 파일","remotePath":"not-sent"}]}),
+    ] {
+        let mut request = json!({"serverId":server,"cwd":remote});
+        if let Value::Object(fields) = invalid {
+            request.as_object_mut().unwrap().extend(fields);
+        }
+        tool_error(&bound.call(tool, request).await?);
+    }
+    assert!(!remote.join("not-sent").exists());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "run by registered_peer_mcp_preserves_owner_tools_and_routes_bound_tools"]
 async fn peer_fixture() -> Result<()> {
@@ -517,6 +671,7 @@ async fn peer_fixture() -> Result<()> {
         cwd.as_str().unwrap()
     );
     assert_eq!(ran["timedOut"], false);
+    transfer_files(&origin, &peer, server_id, &bound, &owner).await?;
     let created = bound
         .success(
             "create_terminal",

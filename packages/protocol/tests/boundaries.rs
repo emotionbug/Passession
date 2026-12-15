@@ -32,6 +32,47 @@ fn cancel_agent_accepts_legacy_and_observed_turns_but_rejects_malformed_fences()
 }
 
 #[test]
+fn peer_file_requests_preserve_attachment_uploads_and_reject_ambiguous_destinations() {
+    let check = |message: &Value, direction, valid| {
+        assert_eq!(
+            validate_session(message, direction).is_ok(),
+            valid,
+            "{message}"
+        );
+        let frame = serde_json::to_vec(&json!({"type":"session","message":message})).unwrap();
+        assert_eq!(
+            parse_envelope(&frame, direction).is_ok(),
+            valid,
+            "{message}"
+        );
+    };
+    let mut upload = json!({"type":"file.upload.request","requestId":"u","size":0,
+        "fileName":"a.bin","mimeType":"application/octet-stream","modifiedAt":""});
+    check(&upload, Direction::Inbound, true);
+    upload["peerTarget"] = json!({"cwd":"/work","path":"a.bin","overwrite":false});
+    check(&upload, Direction::Inbound, true);
+    upload["peerTarget"]["overwrite"] = json!("false");
+    check(&upload, Direction::Inbound, false);
+    let mut read = json!({"type":"file_explorer_request","requestId":"d","cwd":"/work",
+        "mode":"file","path":"a.bin","acceptBinary":true,"peerTransfer":true});
+    check(&read, Direction::Inbound, true);
+    read["peerTransfer"] = json!(1);
+    check(&read, Direction::Inbound, false);
+
+    let mut update =
+        json!({"type":"file.upload.update","payload":{"requestId":"u","receivedBytes":0}});
+    check(&update, Direction::Outbound, true);
+    update["payload"]["receivedBytes"] = json!(-1);
+    check(&update, Direction::Outbound, false);
+    let mut receipt = json!({"type":"file.upload.response","payload":{
+        "requestId":"u","file":null,"error":null,"peerFile":{"path":"a.bin","size":0}
+    }});
+    check(&receipt, Direction::Outbound, true);
+    receipt["payload"]["peerFile"]["size"] = json!(1.5);
+    check(&receipt, Direction::Outbound, false);
+}
+
+#[test]
 fn provider_setup_schemas_accept_optional_metadata_only_on_the_correct_step_shapes() {
     let mut reply = json!({"type":"provider_setup_response","payload":{
         "requestId":"poll","setupId":"0f8b6c5e-2a71-4c5b-9a43-7f2a1d0c9e11","step":null

@@ -254,7 +254,7 @@ Keep the `serverId` and `terminalId` together when observing or controlling a re
 | `capture_terminal`   | Read the terminal's output without sending input. |
 | `send_terminal_keys` | Send text or a key token (for example, `Enter`) to an interactive terminal. Use `literal: true` to send `keys` as text. |
 | `kill_terminal`      | Terminate the terminal and its process. |
-| `run_remote_command` | Run one shell command or multiline script on a connected daemon and wait for its exit and output, without creating a PTY. |
+| `run_remote_command` | Transfer files to or from a connected daemon, run one shell command without a PTY, or combine those steps. |
 
 Local `cwd` defaults to the calling agent's directory, or to the process directory for owner MCP.
 The native app shows interactive shells as **Terminal** tabs and script output as read-only logs.
@@ -287,6 +287,34 @@ Remote terminal creation, input, termination, and one-shot commands run on the d
 without confirmation there when the daemon link has `workspace.write`. Remote listing and
 capture remain read-only. Never replay a mutation after a lost response or fall back to
 local execution when the destination is unavailable.
+
+#### Transfer files with a connected daemon
+
+Use `uploads` to send files and `downloads` to bring them back. Omit `command` to copy files
+without starting a shell. For example, this call sends an input, runs a converter on the peer,
+then retrieves the result:
+
+```json
+{
+  "serverId": "srv_build",
+  "cwd": "/srv/converter",
+  "uploads": [{"localPath": "input.csv", "remotePath": "source.csv"}],
+  "command": "./convert source.csv result.bin",
+  "downloads": [{"remotePath": "result.bin", "localPath": "result.bin"}]
+}
+```
+
+- `localPath` is on the calling daemon. Bound agents can use relative or absolute paths inside
+  their working directory. Owner MCP requires absolute local paths. `remotePath` must stay
+  inside `cwd` on the peer. Use that machine's path syntax for each side.
+- Both daemons must support file transfers. Uploads require `workspace.write`; downloads
+  require `workspace.read`. Files travel as binary data, not command text or tool output.
+- Each list takes 1–16 regular files, up to 1 GiB each. Parent directories must exist. Avoid
+  symlinks and `..`. To replace a destination, set `"overwrite": true` on that file.
+- Files are copied in list order. A transfer error stops later steps; already completed files
+  are not rolled back. Check `completed` on the error before deciding what to retry. A nonzero
+  exit or timeout skips downloads (`downloadsSkipped: true`). `timeoutSeconds` applies only
+  to the command. Receipts list both paths and the byte count (`size`).
 
 #### Read terminal output
 

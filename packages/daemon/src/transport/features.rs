@@ -50,6 +50,7 @@ pub fn features(config: &Value, hoplite: bool) -> Value {
         "workspaceTerminals",
         // Historical name: accepts terminal.peer.perform.request without destination review.
         "peerTerminalReview",
+        "peerFileTransfer",
         "rewind",
         "agentTimelinePromptIndex",
         "agentHistorySearch",

@@ -3,6 +3,7 @@ pub(crate) use fs::{filesystem_space, open_no_follow, revision};
 mod icons;
 pub use icons::{extract_ico_png_frame, image_dimensions, project_icon};
 pub(crate) mod observer;
+pub(crate) mod peer;
 mod picker;
 mod transfer;
 
@@ -361,40 +362,106 @@ impl FileService {
         request: &Value,
         home: PathBuf,
     ) -> Result<()> {
-        let cwd = fs::field(request, "cwd")?.trim().to_owned();
-        let path = request["path"].as_str().unwrap_or(".").to_owned();
+        let cwd = fs::field(request, "cwd")?;
         let cancel = context.cancellation();
         let max = request["maxBytes"].as_u64();
-        let (c, p) = (cwd.clone(), path.clone());
+        let peer_transfer = request.get("peerTransfer").is_some();
+        if peer_transfer {
+            peer::require_channel(context, "workspace.read")?;
+            ensure!(
+                request["peerTransfer"] == true
+                    && request["mode"] == "file"
+                    && request["acceptBinary"] == true
+                    && max == Some(psess_protocol::FILE_UPLOAD_MAX_BYTES),
+                "Invalid peer file download request"
+            );
+        }
+        let (cwd, path) = if peer_transfer {
+            (cwd, fs::field(request, "path")?)
+        } else {
+            (cwd.trim(), request["path"].as_str().unwrap_or("."))
+        };
+        let owned_paths = || (cwd.to_owned(), path.to_owned());
         if request["mode"] == "list" {
+            let (c, p) = owned_paths();
             let directory =
                 tokio::task::spawn_blocking(move || fs::list(&c, &p, &home, &cancel)).await??;
             context.send(json!({"type":"file_explorer_response","payload":{"cwd":cwd,"path":directory["path"],"mode":"list","directory":directory,"file":null,"error":null,"requestId":request["requestId"]}})).await?;
         } else if request["acceptBinary"] == true {
-            let opened =
-                tokio::task::spawn_blocking(move || fs::stream_open(&c, &p, &home, max, &cancel))
-                    .await??;
             let id = fs::field(request, "requestId")?;
-            let revision = fs::revision(&opened.file, &opened.metadata)?;
-            let size = opened.metadata.len();
+            let (file, metadata, resolved, mime, encoding) = if peer_transfer {
+                // Peer copies are byte streams. Explorer's text classification can
+                // otherwise read the whole file once before the first frame.
+                let resolved = peer::resolve(Some(cwd.as_ref()), path).await?;
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let file = peer::open(&resolved)?;
+                    let metadata = file.metadata()?;
+                    ensure!(
+                        metadata.len() <= psess_protocol::FILE_UPLOAD_MAX_BYTES,
+                        "File exceeds the peer transfer size limit"
+                    );
+                    Ok((
+                        file,
+                        metadata,
+                        resolved,
+                        "application/octet-stream",
+                        "binary",
+                    ))
+                })
+                .await??
+            } else {
+                let (c, p) = owned_paths();
+                let opened = tokio::task::spawn_blocking(move || {
+                    fs::stream_open(&c, &p, &home, max, &cancel)
+                })
+                .await??;
+                let encoding = if opened.kind == "text" {
+                    "utf-8"
+                } else {
+                    "binary"
+                };
+                (
+                    opened.file,
+                    opened.metadata,
+                    opened.scope.resolved,
+                    opened.mime,
+                    encoding,
+                )
+            };
+            let revision = fs::revision(&file, &metadata)?;
+            let size = metadata.len();
             let metadata = serde_json::to_vec(
-                &json!({"mime":opened.mime,"size":size,"encoding":if opened.kind=="text"{"utf-8"}else{"binary"},"modifiedAt":fs::modified(&opened.metadata)?,"revision":revision}),
+                &json!({"mime":mime,"size":size,"encoding":encoding,"modifiedAt":fs::modified(&metadata)?,"revision":revision}),
             )?;
-            context
-                .send_binary(transfer::encode_frame(0x10, id, &metadata)?)
-                .await?;
-            let mut file = tokio::fs::File::from_std(opened.file);
+            let send = async |frame| {
+                let send = context.send_binary(frame);
+                if peer_transfer {
+                    tokio::time::timeout(peer::IDLE, send).await?
+                } else {
+                    send.await
+                }
+            };
+            send(transfer::encode_frame(transfer::FILE_BEGIN, id, &metadata)?).await?;
+            let mut file = tokio::fs::File::from_std(file);
             let mut remaining = size;
-            let mut chunk = vec![0u8; fs::CHUNK];
+            let chunk_size = if peer_transfer {
+                psess_protocol::FILE_UPLOAD_CHUNK_BYTES
+            } else {
+                fs::CHUNK
+            };
+            let mut chunk = vec![0u8; size.min(chunk_size as u64) as usize];
             let cancel = context.cancellation();
             while remaining > 0 {
                 let length = remaining.min(chunk.len() as u64) as usize;
                 let count = tokio::select! {biased;_=cancel.cancelled()=>return Err(anyhow!("Physical source is closed")),result=file.read(&mut chunk[..length])=>result?};
                 ensure!(count > 0, "File changed during transfer");
                 remaining -= count as u64;
-                context
-                    .send_binary(transfer::encode_frame(0x11, id, &chunk[..count])?)
-                    .await?;
+                send(transfer::encode_frame(
+                    transfer::FILE_CHUNK,
+                    id,
+                    &chunk[..count],
+                )?)
+                .await?;
             }
             let file = file.into_std().await;
             tokio::task::spawn_blocking(move || -> Result<()> {
@@ -404,7 +471,11 @@ impl FileService {
                 );
                 // Atomic replacement leaves the old handle readable. Reopen the
                 // advertised path so its identity is checked, not the old handle twice.
-                let current = fs::open_no_follow(&opened.scope.resolved)?;
+                let current = if peer_transfer {
+                    peer::open(&resolved)?
+                } else {
+                    fs::open_no_follow(&resolved)?
+                };
                 ensure!(
                     fs::revision(&current, &current.metadata()?)? == revision,
                     "File changed during transfer"
@@ -412,10 +483,9 @@ impl FileService {
                 Ok(())
             })
             .await??;
-            context
-                .send_binary(transfer::encode_frame(0x12, id, &[])?)
-                .await?;
+            send(transfer::encode_frame(transfer::FILE_END, id, &[])?).await?;
         } else {
+            let (c, p) = owned_paths();
             let file = tokio::task::spawn_blocking(move || fs::read(&c, &p, &home, max, &cancel))
                 .await??;
             context.send(json!({"type":"file_explorer_response","payload":{"cwd":cwd,"path":file["path"],"mode":"file","directory":null,"file":file,"error":null,"requestId":request["requestId"]}})).await?;

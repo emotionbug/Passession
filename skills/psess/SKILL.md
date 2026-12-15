@@ -63,6 +63,8 @@ psess script stop <name> [--cwd <path> | --agent <agent-id>]
 
 ## Terminals and remote commands
 
+Use `run_remote_command` with `uploads` (send) or `downloads` (fetch) instead of embedding file contents in shell commands. Both are lists of `{"localPath":"input.bin","remotePath":"input.bin"}`. Use paths inside the calling agent's working directory (absolute for owner MCP) and inside the peer's `cwd`, respectively. Parent directories must exist. Limit each direction to 16 regular files, 1 GiB each. Use `overwrite: true` per file only when replacement is intended. Omit `command` for a direct copy. Otherwise uploads precede the command and downloads run only on success. Check `completed` after a transfer error; earlier steps may already have succeeded.
+
 For a single command or multiline script on a connected daemon, make one `run_remote_command` call with the entire script. Use a `serverId` from `list_connected_daemons` and an existing absolute `cwd` in the destination's path syntax. Example for a Unix destination with `git` on its system `PATH`:
 
 ```json

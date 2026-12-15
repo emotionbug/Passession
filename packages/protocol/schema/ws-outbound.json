@@ -62920,6 +62920,21 @@
             {
               "type": "object",
               "properties": {
+                "type": { "const": "file.upload.update" },
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "requestId": { "type": "string", "minLength": 1 },
+                    "receivedBytes": { "type": "integer", "minimum": 0, "maximum": 1073741824 }
+                  },
+                  "required": ["requestId", "receivedBytes"]
+                }
+              },
+              "required": ["type", "payload"]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "type": {
                   "type": "string",
                   "const": "file.upload.response"
@@ -62927,6 +62942,14 @@
                 "payload": {
                   "type": "object",
                   "properties": {
+                    "peerFile": {
+                      "type": "object",
+                      "properties": {
+                        "path": { "type": "string", "minLength": 1 },
+                        "size": { "type": "integer", "minimum": 0, "maximum": 1073741824 }
+                      },
+                      "required": ["path", "size"]
+                    },
                     "requestId": {
                       "type": "string"
                     },

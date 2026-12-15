@@ -448,6 +448,7 @@ pub fn outbound(operation: &str) -> Option<&'static [&'static str]> {
         | "checkout_switch_branch_response"
         | "clear_agent_attention_response"
         | "create_terminal_response"
+        | "file.upload.update"
         | "file.upload.response"
         | "fs.entry.create.response"
         | "fs.entry.delete.response"

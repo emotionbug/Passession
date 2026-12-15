@@ -676,6 +676,28 @@ async fn a_download_larger_than_the_buffer_waits_for_a_slow_link_instead_of_disc
     assert!(peak < MAX_BUFFERED_BYTES / 4, "{peak} bytes queued");
 }
 
+#[tokio::test]
+async fn peer_upload_credit_is_bound_to_the_upload_and_write_authority() {
+    let (source, mut output) = make_source("credit", true);
+    let update = json!({"type":"file.upload.update","payload":{"requestId":"u","receivedBytes":0}});
+    let ordinary = make_request(&source, "file.upload.request", "u");
+    assert!(ordinary.send(update.clone()).await.is_err());
+    let peer = source.for_request(json!({"type":"file.upload.request","requestId":"u",
+        "peerTarget":{"cwd":"/work","path":"out","overwrite":false}}));
+    peer.send(update.clone()).await.unwrap();
+    assert_eq!(json_frame(&output.recv().await.unwrap())["message"], update);
+    let mut unrelated = update.clone();
+    unrelated["payload"]["requestId"] = json!("other");
+    assert!(peer.send(unrelated).await.is_err());
+    source
+        .source
+        .permissions
+        .write()
+        .unwrap()
+        .remove("workspace.write");
+    assert!(peer.send(update).await.is_err());
+}
+
 #[test]
 fn file_upload_frames_require_source_registration_and_exact_end_length() {
     let (source, _) = make_source("a", true);

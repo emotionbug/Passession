@@ -18,6 +18,8 @@ pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 /// Per file, across all binary frames. This is not a per-message allowance.
 pub const FILE_UPLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const FILE_UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
+/// Peer file writers acknowledge admission and each window of binary data.
+pub const PEER_FILE_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

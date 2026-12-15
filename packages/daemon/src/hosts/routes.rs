@@ -1,3 +1,5 @@
+mod transfer;
+
 use super::*;
 use crate::transport::{OutboundFrame, OwnedSubscription};
 use sha2::{Digest, Sha256};
@@ -489,6 +491,8 @@ impl HostsService {
         let pending: Arc<Mutex<PendingRequests>> = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, events) = mpsc::channel(256);
         let pending_task = pending.clone();
+        let transfers = Arc::new(transfer::Inbox::default());
+        let transfer_task = transfers.clone();
         let route = channel.route.clone();
         let task_route = route.clone();
         self.spawn(async move{
@@ -497,8 +501,15 @@ impl HostsService {
                 _=task_route.cancel.cancelled()=>break,
                 _=heartbeat.tick()=>{if task_route.send(HostFrame::Text("{\"type\":\"ping\"}".into())).await.is_err(){break;}},
                 frame=channel.output.recv()=>{
-                    let Some(HostFrame::Text(text)) = frame else { break };
-                    let Ok(value) = serde_json::from_str::<Value>(&text) else { break };
+                    let text = match frame {
+                        Some(HostFrame::Text(text)) => text,
+                        Some(HostFrame::Binary(bytes)) => {
+                            transfer_task.binary(&task_route, bytes);
+                            continue;
+                        }
+                        _ => break,
+                    };
+                    let Ok(mut value) = serde_json::from_str::<Value>(&text) else { break };
                     if value["type"] == "ping" {
                         let _ = task_route.send(HostFrame::Text("{\"type\":\"pong\"}".into())).await;
                         continue;
@@ -506,15 +517,37 @@ impl HostsService {
                     if value["type"] != "session" {
                         continue;
                     }
-                    let message = &value["message"];
-                    let delivered=if let Some(id)=message["payload"]["requestId"].as_str(){let mut pending=pending_task.lock().unwrap();let matches=pending.get(id).is_some_and(|(expected,_)|message["type"]==expected.as_str()||message["type"]=="rpc_error");if matches{let(_,tx)=pending.remove(id).unwrap();let result=if message["type"]=="rpc_error"{Err(remote_error(message).into())}else{Ok(message.clone())};let _=tx.send(result);true}else{false}}else{false};
-                    if !delivered&&events_tx.try_send(message.clone()).is_err(){task_route.stop("resource_limit","Host event consumer cannot keep up");break;}
+                    let message = &mut value["message"];
+                    if transfer_task.reply(&task_route, message) {
+                        continue;
+                    }
+                    let pending = message["payload"]["requestId"].as_str().and_then(|id| {
+                        let mut pending = pending_task.lock().unwrap();
+                        let (expected, _) = pending.get(id)?;
+                        if message["type"] == expected.as_str() || message["type"] == "rpc_error" {
+                            pending.remove(id)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((_, tx)) = pending {
+                        let result = if message["type"] == "rpc_error" {
+                            Err(remote_error(message).into())
+                        } else {
+                            Ok(message.take())
+                        };
+                        let _ = tx.send(result);
+                    } else if events_tx.try_send(message.take()).is_err() {
+                        task_route.stop("resource_limit", "Host event consumer cannot keep up");
+                        break;
+                    }
                 }
             }}pending_task.lock().unwrap().clear();task_route.cancel.cancel();
         });
         Ok(HostClient {
             route,
             pending,
+            transfers,
             events: AsyncMutex::new(events),
             info,
         })
@@ -535,6 +568,7 @@ fn host_request_timeout(kind: Option<&str>) -> Option<Duration> {
 pub struct HostClient {
     route: Arc<Route>,
     pending: Arc<Mutex<PendingRequests>>,
+    transfers: Arc<transfer::Inbox>,
     events: AsyncMutex<mpsc::Receiver<Value>>,
     info: Value,
 }
