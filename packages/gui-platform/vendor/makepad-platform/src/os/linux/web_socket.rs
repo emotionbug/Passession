@@ -98,9 +98,18 @@ impl OsWebSocket{
             let mut web_socket = ServerWebSocket::new();
             let mut done = false;
             let mut first = true;
+            let mut buffer = [0u8; 65535];
             while !done {
-                let mut buffer = [0u8; 65535];
                 match input_stream.read(&mut buffer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    // EOF is permanent, even while waiting for the upgrade.
+                    // Parsing it as an empty frame would spin and wake the UI.
+                    Ok(0) | Err(_) => {
+                        if rx_sender.send(WebSocketMessage::Closed).is_ok() {
+                            crate::thread::SignalToUI::set_ui_signal();
+                        }
+                        break;
+                    }
                     Ok(bytes_read) => {
                         if first{
                             first = false;
@@ -137,13 +146,6 @@ impl OsWebSocket{
                         });                            
                         #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
                         crate::thread::SignalToUI::set_ui_signal();
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to receive data: {}", e);
-                        let _ = rx_sender.send(WebSocketMessage::Closed);
-                        #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
-                        crate::thread::SignalToUI::set_ui_signal();
-                        done = true;
                     }
                 }
             }

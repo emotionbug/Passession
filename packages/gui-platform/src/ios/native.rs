@@ -136,20 +136,8 @@ pub(crate) fn start_services(_cx: &mut Cx, shared: &Arc<Shared>, _state: &mut Pl
     unsafe {
         let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
         let queue: Id = msg_send![class!(NSOperationQueue), mainQueue];
-        let active_core = shared.core.clone();
-        let active = RcBlock::new(move |_note: Id| {
-            active_core.set_app_visible(true);
-            end_background_grace();
-            deliver(MobileSignal::Resumed);
-        });
+        let active = RcBlock::new(|_note: Id| deliver(MobileSignal::Resumed));
         let token: Id = msg_send![center, addObserverForName: ns_string("UIApplicationDidBecomeActiveNotification"), object: std::ptr::null_mut::<AnyObject>(), queue: queue, usingBlock: &*active];
-        // Makepad's iOS surface callbacks do not emit a Background/Pause event.
-        let background_core = shared.core.clone();
-        let background = RcBlock::new(move |_note: Id| {
-            background_core.set_app_visible(false);
-            begin_background_grace();
-        });
-        let token3: Id = msg_send![center, addObserverForName: ns_string("UIApplicationDidEnterBackgroundNotification"), object: std::ptr::null_mut::<AnyObject>(), queue: queue, usingBlock: &*background];
         let terminating = Arc::downgrade(shared);
         let terminate = RcBlock::new(move |_note: Id| {
             if let Some(shared) = terminating.upgrade() {
@@ -170,16 +158,29 @@ pub(crate) fn start_services(_cx: &mut Cx, shared: &Arc<Shared>, _state: &mut Pl
         let token2: Id = msg_send![center, addObserverForName: ns_string("AVAudioSessionInterruptionNotification"), object: std::ptr::null_mut::<AnyObject>(), queue: queue, usingBlock: &*interrupted];
         let _: Id = msg_send![token, retain];
         let _: Id = msg_send![token2, retain];
-        let _: Id = msg_send![token3, retain];
         let _: Id = msg_send![token4, retain];
         OBSERVERS.lock().unwrap().extend([
             token as usize,
             token2 as usize,
-            token3 as usize,
             token4 as usize,
         ]);
     }
     publish_insets(None);
+}
+
+pub(crate) fn stop_services() {
+    end_background_grace();
+    let tokens = std::mem::take(&mut *OBSERVERS.lock().unwrap());
+    if !tokens.is_empty() {
+        unsafe {
+            let center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
+            for token in tokens {
+                let token = token as Id;
+                let _: () = msg_send![center, removeObserver: token];
+                let _: () = msg_send![token, release];
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -292,11 +293,16 @@ fn publish_insets(keyboard: Option<(f64, bool)>) {
 
 pub(crate) fn handle_event(
     _cx: &mut Cx,
-    _shared: &Arc<Shared>,
+    shared: &Arc<Shared>,
     _state: &mut PlatformState,
     event: &Event,
 ) {
     match event {
+        Event::Background if shared.mobile.has_live_connections() => begin_background_grace(),
+        Event::Foreground => {
+            end_background_grace();
+            crate::appearance::invalidate();
+        }
         Event::VirtualKeyboard(
             VirtualKeyboardEvent::DidShow { height, .. }
             | VirtualKeyboardEvent::WillShow { height, .. },

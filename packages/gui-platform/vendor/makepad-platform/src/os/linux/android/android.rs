@@ -30,7 +30,7 @@ use {
     },
     crate::{
         cx_api::{CxOsOp, CxOsApi, OpenUrlInPlace},
-        cx_stdin::{PollTimers,PollTimer},
+        cx_stdin::PollTimers,
         makepad_math::*,
         makepad_live_id::*,
         //makepad_live_compiler::LiveFileChange,
@@ -87,8 +87,7 @@ fn android_debug_log(msg:&str){
 
 impl Cx {
 
-    /// A visible Surface owns one vsync request (or a paced receiver deadline).
-    /// Without it, block on real messages and the next model timer.
+    /// Block on real messages and the next model timer between frames.
     pub fn main_loop(&mut self, from_java_rx: mpsc::Receiver<FromJavaMessage>) {
         self.gpu_info.performance = GpuPerformance::Tier1;
 
@@ -105,51 +104,57 @@ impl Cx {
             let now = Instant::now();
             let drawable = self.android_drawable();
             let interval = self.os.frame_source.as_ref().and_then(FrameSource::interval);
-            let wait = self.os.frame_clock.wait(now, drawable, interval, || {
-                use crate::thread::{ACTION_SIGNAL, UI_SIGNAL};
-                use std::sync::atomic::Ordering;
-                if !self.platform_ops.is_empty() || UI_SIGNAL.load(Ordering::SeqCst)
-                    || ACTION_SIGNAL.load(Ordering::SeqCst) {
-                    Some(Duration::ZERO)
-                } else {
-                    self.os.timers.next_delay(now)
-                }
-            });
+            // Video textures have no frame-ready wake; poll only in paint slots.
+            let frame_pending = drawable && self.os.frame_clock.resumed
+                && (!self.os.video_surfaces.is_empty() || self.android_needs_draw());
+            let cap_delay = self.frame_pacer.interval().map(|_| self.frame_pacer.delay(now));
+            let model_delay = self.android_model_delay(now, interval);
+            let wait = self.os.frame_clock.wait(now, drawable, interval, frame_pending, cap_delay, model_delay);
             let message = match wait {
-                Wait::Timeout(delay) if delay.is_zero() => None,
+                Wait::Frame | Wait::Service => None,
                 Wait::Timeout(delay) => match from_java_rx.recv_timeout(delay) {
                     Ok(msg) => Some(msg),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 },
-                Wait::PostVsync | Wait::Message => {
-                    if wait == Wait::PostVsync {
-                        self.os.frame_source.as_ref().unwrap().request_vsync();
-                    }
+                Wait::PostVsync => {
+                    self.os.frame_source.as_ref().unwrap().request_vsync();
+                    // Keep listening for model deadlines while this slot is reserved.
+                    continue;
+                }
+                Wait::Message => {
                     let Ok(msg) = from_java_rx.recv() else { break };
                     Some(msg)
                 }
             };
-            match message {
-                Some(FromJavaMessage::RenderLoop) => self.os.frame_clock.vsync_arrived(),
-                Some(msg) => {
-                    self.handle_message(msg);
-                    continue;
-                }
-                None => {}
-            }
-            // Lifecycle messages queued behind the final vsync take priority
-            // over painting. A paused window may still have a valid EGL surface.
-            while let Ok(msg) = from_java_rx.try_recv() {
+            // A lifecycle event queued behind the final vsync takes priority.
+            // Conversely, a callback behind an input message must not be lost.
+            let mut frame_ready = wait == Wait::Frame;
+            for msg in message.into_iter().chain(from_java_rx.try_iter()) {
+                frame_ready |= matches!(&msg, FromJavaMessage::RenderLoop);
                 self.handle_message(msg);
             }
             if self.os.quit {
                 break;
             }
-            self.os.frame_clock.serviced(Instant::now());
-            self.handle_other_events();
-            if self.os.frame_clock.resumed && self.android_drawable() {
-                self.handle_drawing();
+            let active = self.os.frame_clock.resumed && self.android_drawable();
+            if !active && wait != Wait::Service {
+                continue;
+            }
+            let now = Instant::now();
+            self.os.frame_clock.serviced(now);
+            let paint = active && frame_ready && self.frame_pacer.delay(now).is_zero();
+            self.handle_android_events(paint);
+            if active {
+                let dirty = self.android_needs_draw();
+                if paint && (dirty || !self.os.video_surfaces.is_empty()) {
+                    self.frame_pacer.record(now);
+                    self.os.frame_clock.framed(now);
+                    self.handle_drawing();
+                } else if !dirty {
+                    // IME and accessibility can change without dirtying a pass.
+                    self.android_sync_after_events();
+                }
             }
         }
         self.os.openxr.destroy_instance(
@@ -158,6 +163,17 @@ impl Cx {
         from_java_messages_clear()
     }
     
+    fn android_model_delay(&self, now: Instant, interval: Option<Duration>) -> Option<Duration> {
+        use crate::thread::{ACTION_SIGNAL, UI_SIGNAL};
+        use std::sync::atomic::Ordering;
+
+        if !self.platform_ops.is_empty() || UI_SIGNAL.load(Ordering::SeqCst)
+            || ACTION_SIGNAL.load(Ordering::SeqCst) {
+            return Some(Duration::ZERO);
+        }
+        self.os.timers.next_delay(now, self.os.frame_clock.zero_timer_delay(now, interval))
+    }
+
     fn android_drawable(&self) -> bool {
         self.os.frame_source.is_some()
             && self.os.display.as_ref().is_some_and(|d| !d.surface.is_null())
@@ -167,6 +183,9 @@ impl Cx {
         match msg {
             FromJavaMessage::SwitchedActivity(activity_handle, activity_thread_id)=>{
                 self.os.frame_clock.resumed = false;
+                // Java no longer forwards the old activity's SurfaceDestroyed.
+                // Do not present to its retained window on the new Resume.
+                self.set_android_window(egl_sys::null_mut());
                 self.os.activity_thread_id = Some(activity_thread_id);
                 self.os.accessibility_sent = None;
                 if self.os.in_xr_mode{
@@ -486,6 +505,8 @@ impl Cx {
             }
             FromJavaMessage::Resume => {
                 self.os.frame_clock.resumed = true;
+                self.os.frame_clock.reset_frame();
+                self.frame_pacer.reset();
                 if self.os.fullscreen {
                     unsafe {
                         let env = attach_jni_env();
@@ -575,6 +596,8 @@ impl Cx {
             crate::warning!("Cannot bind Android EGL surface (EGL error {error:#x}); waiting for a new native window");
             return;
         }
+        self.os.frame_clock.reset_frame();
+        self.frame_pacer.reset();
         self.redraw_all();
         let display = self.os.display.as_ref().unwrap();
         super::super::opengl::record_gl_renderer(&mut self.gpu_info, &display.libgl, &display.libegl, display.egl_display);
@@ -618,6 +641,11 @@ impl Cx {
         self.restore_android_surface();
     }
 
+    fn android_needs_draw(&self) -> bool {
+        !self.new_next_frames.is_empty() || self.need_redrawing()
+            || self.demo_time_repaint || self.any_passes_dirty()
+    }
+
     pub(crate) fn handle_drawing(&mut self) {
         // SurfaceDestroyed unbinds the EGL context, but a queued RenderLoop can
         // still arrive. Do not consume redraws/next frames or cache GPU objects
@@ -625,7 +653,7 @@ impl Cx {
         if !self.os.display.as_ref().is_some_and(|display| !display.surface.is_null()) {
             return;
         }
-        if self.any_passes_dirty() || self.need_redrawing() || !self.new_next_frames.is_empty() || self.demo_time_repaint {
+        if self.android_needs_draw() {
             if !self.new_next_frames.is_empty() {
                 self.call_next_frame_event(self.os.timers.time_now());
             }
@@ -641,6 +669,10 @@ impl Cx {
 
             self.handle_repaint();
         }
+        self.android_sync_after_events();
+    }
+
+    fn android_sync_after_events(&mut self) {
         // A blur may be followed by another editor during this draw. Only hide
         // after that editor has had a chance to publish its native input state.
         let editor_area = self.os.text_input.area;
@@ -669,7 +701,13 @@ impl Cx {
     /// Processes events that need to be checked regularly, regardless of incoming messages.
     /// This includes timers, signals, video updates, live edits, and platform operations.
     pub(crate) fn handle_other_events(&mut self) {
-        // Timers
+        // OpenXR supplies its own frame clock.
+        self.handle_android_events(true);
+    }
+
+    fn handle_android_events(&mut self, update_video: bool) {
+        // Honor cancellations queued by input/lifecycle events before dispatch.
+        self.os.timers.apply_android_ops(&mut self.platform_ops);
         for event in self.os.timers.get_dispatch() {
             self.call_event_handler(&event);
         }
@@ -684,14 +722,10 @@ impl Cx {
         }
 
         // Video updates
-        let to_dispatch = self.get_video_updates();
-        for video_id in to_dispatch {
-            let e = Event::VideoTextureUpdated(
-                VideoTextureUpdatedEvent {
-                    video_id,
-                }
-            );
-            self.call_event_handler(&e);
+        if update_video {
+            for video_id in self.get_video_updates() {
+                self.call_event_handler(&Event::VideoTextureUpdated(VideoTextureUpdatedEvent { video_id }));
+            }
         }
 
         // Live edits
@@ -973,6 +1007,7 @@ impl Cx {
     }
 
     fn handle_platform_ops(&mut self) -> EventFlow {
+        self.os.timers.apply_android_ops(&mut self.platform_ops);
         while let Some(op) = self.platform_ops.pop() {
             match op {
                 CxOsOp::CreateWindow(window_id) => {
@@ -999,12 +1034,8 @@ impl Cx {
                         new_geom,
                         old_geom
                     }));
-                },
-                CxOsOp::StartTimer {timer_id, interval, repeats} => {
-                    self.os.timers.timers.insert(timer_id, PollTimer::new(interval, repeats));
-                },
-                CxOsOp::StopTimer(timer_id) => {
-                    self.os.timers.timers.remove(&timer_id);
+                    // Window creation can enqueue a new batch while we're draining.
+                    self.os.timers.apply_android_ops(&mut self.platform_ops);
                 },
                 CxOsOp::ShowTextIME(_area, _pos) => {
                     // ShowTextIME is queued only for a new focus or explicit reopening.

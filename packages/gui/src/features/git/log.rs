@@ -466,23 +466,27 @@ impl LogState {
         }
     }
 
-    /// Releases every in-flight request.
-    pub fn dispose(&mut self) {
+    /// Leave immutable commit details cached, but never let an interrupted
+    /// lookup block a later request for the same SHA.
+    pub(super) fn suspend(&mut self, core: &psess_gui_core::CoreHandle) -> Option<bool> {
+        let mut search = None;
+        for (id, pending) in self.pending.drain() {
+            core.cancel_request(&id);
+            if let Pending::Goto { generation, explicit, .. } = pending
+                && generation == self.goto_generation
+            {
+                search = Some(explicit);
+            }
+        }
         self.generation += 1;
         self.goto_generation += 1;
-        self.pending.clear();
-    }
-
-    /// A hidden tab sends nothing; what it missed reloads once shown.
-    pub fn set_active(&mut self, ui: &UiContext, active: bool) {
-        if self.active == active {
-            return;
-        }
-        self.active = active;
-        if active && self.stale {
-            let keep = self.loaded;
-            self.reload(ui, keep);
-        }
+        self.active = false;
+        self.stale = true;
+        self.page_loading = false;
+        self.details.retain(|_, detail| !matches!(detail, Detail::Loading));
+        self.detail_order.retain(|sha| self.details.contains_key(sha));
+        self.status_print = None;
+        search
     }
 
     fn send(&mut self, ui: &UiContext, kind: &str, fields: Value, pending: Pending) {
@@ -722,11 +726,11 @@ impl LogState {
     /// Applies this view's share of a core batch and the store's checkout
     /// changes. Returns true when anything visible changed.
     pub fn process(&mut self, ui: &UiContext, store: &GitStore) -> bool {
+        self.active = true;
         for event in &ui.events {
             match event {
                 CoreEvent::Connected { host_id, .. } if *host_id == self.host => {
-                    let keep = self.loaded;
-                    self.reload(ui, keep);
+                    self.stale = true;
                 }
                 CoreEvent::Disconnected { host_id, .. } if *host_id == self.host => {
                     self.generation += 1;
@@ -748,11 +752,6 @@ impl LogState {
                 _ => {}
             }
         }
-        // A host whose connection or server info arrives later becomes ready here.
-        if self.stale && self.active && self.availability(ui) == Availability::Ready {
-            let keep = self.loaded;
-            self.reload(ui, keep);
-        }
         let invalidation = store.invalidation(&self.host, &self.cwd);
         let print = status_print(store, &self.host, &self.cwd);
         let moved = self.status_print.is_some() && print.is_some() && print != self.status_print;
@@ -761,6 +760,9 @@ impl LogState {
         }
         if invalidation != self.seen_invalidation || moved {
             self.seen_invalidation = invalidation;
+            self.stale = true;
+        }
+        if self.stale && self.availability(ui) == Availability::Ready {
             let keep = self.loaded;
             self.reload(ui, keep);
         }

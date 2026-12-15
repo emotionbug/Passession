@@ -864,6 +864,7 @@ unsafe fn java_string_array_to_vec(env: *mut jni_sys::JNIEnv, object_array: jni_
     for i in 0..length {
         let string = (**env).GetObjectArrayElement.unwrap()(env, object_array, i as jni_sys::jsize);
         out.push(jstring_to_string(env, string));
+        (**env).DeleteLocalRef.unwrap()(env, string);
     }
     out
 }
@@ -890,32 +891,22 @@ pub unsafe fn to_java_switch_activity(env: *mut jni_sys::JNIEnv) {
 pub(crate) unsafe fn to_java_load_asset(filepath: &str)->Option<Vec<u8>> {
     let env = attach_jni_env();
 
-    let get_method_id = (**env).GetMethodID.unwrap();
-    let get_object_class = (**env).GetObjectClass.unwrap();
-    let call_object_method = (**env).CallObjectMethod.unwrap();
-
-    let mid = (get_method_id)(
-        env,
-        get_object_class(env, get_activity()),
-        b"getAssets\0".as_ptr() as _,
-        b"()Landroid/content/res/AssetManager;\0".as_ptr() as _,
+    let asset_manager = ndk_utils::call_object_method!(
+        env, get_activity(), "getAssets", "()Landroid/content/res/AssetManager;"
     );
-    let asset_manager = (call_object_method)(env, get_activity(), mid);
     let mgr = ndk_sys::AAssetManager_fromJava(env, asset_manager);
     let file_path = CString::new(filepath).unwrap();
     let asset = ndk_sys::AAssetManager_open(mgr, file_path.as_ptr(), ndk_sys::AASSET_MODE_BUFFER as _);
+    (**env).DeleteLocalRef.unwrap()(env, asset_manager);
     if asset.is_null() {
         return None;
     }
     let length = ndk_sys::AAsset_getLength64(asset);
 
-    let mut buffer = Vec::new();
-    buffer.resize(length as usize, 0u8);
-    if ndk_sys::AAsset_read(asset, buffer.as_ptr() as *mut _, length as _) > 0 {
-        ndk_sys::AAsset_close(asset);
-        return Some(buffer)
-    }
-    return None;
+    let mut buffer = vec![0u8; length as usize];
+    let read = ndk_sys::AAsset_read(asset, buffer.as_mut_ptr().cast(), length as _);
+    ndk_sys::AAsset_close(asset);
+    (read > 0).then_some(buffer)
 }
 
 pub unsafe fn to_java_show_keyboard(visible: bool) {
@@ -970,6 +961,9 @@ pub unsafe fn to_java_http_request(request_id: LiveId, request: HttpRequest) {
         headers,
         java_body as jni_sys::jobject
     );
+    for local in [url, method, headers, java_body] {
+        (**env).DeleteLocalRef.unwrap()(env, local);
+    }
 }
 
 pub unsafe fn to_java_websocket_open(
@@ -990,6 +984,7 @@ pub unsafe fn to_java_websocket_open(
         url,
         recv as jni_sys::jlong
     );
+    (**env).DeleteLocalRef.unwrap()(env, url);
 }
 
 pub unsafe fn to_java_websocket_send_message(request_id: LiveId, message: Vec<u8>) {
@@ -1011,6 +1006,7 @@ pub unsafe fn to_java_websocket_send_message(request_id: LiveId, message: Vec<u8
         request_id.get_value() as jni_sys::jlong,
         message_bytes as jni_sys::jobject
     );
+    (**env).DeleteLocalRef.unwrap()(env, message_bytes);
 }
 
 pub unsafe fn to_java_websocket_close(request_id: LiveId) {
@@ -1029,7 +1025,9 @@ pub fn to_java_get_audio_devices(flag: jni_sys::jlong) -> Vec<String> {
     unsafe {
         let env = attach_jni_env();
         let string_array = ndk_utils::call_object_method!(env, get_activity(), "getAudioDevices", "(J)[Ljava/lang/String;", flag);
-        return java_string_array_to_vec(env, string_array);
+        let devices = java_string_array_to_vec(env, string_array);
+        (**env).DeleteLocalRef.unwrap()(env, string_array);
+        devices
     }
 }
 

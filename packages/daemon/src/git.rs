@@ -84,7 +84,6 @@ impl DiffMode {
 struct CachedRead {
     mode: DiffMode,
     changes: watch::Sender<u64>,
-    generation: AtomicU64,
     build: Mutex<()>,
     value: Mutex<Option<(u64, Value)>>,
     built_at: std::sync::Mutex<Option<std::time::Instant>>,
@@ -94,7 +93,6 @@ impl CachedRead {
         Self {
             mode,
             changes: watch::channel(0).0,
-            generation: AtomicU64::new(0),
             build: Mutex::new(()),
             value: Mutex::new(None),
             built_at: std::sync::Mutex::new(None),
@@ -512,7 +510,7 @@ impl GitService {
         compare: &Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let generation = entry.generation.load(Ordering::Acquire);
+        let generation = *entry.changes.borrow();
         if entry.fresh()
             && let Some((g, value)) = entry.value.lock().await.as_ref()
             && *g == generation
@@ -520,7 +518,7 @@ impl GitService {
             return Ok(value.clone());
         }
         let _flight = tokio::select! {_=cancel.cancelled()=>bail!("Git diff cancelled"),guard=entry.build.lock()=>guard};
-        let generation = entry.generation.load(Ordering::Acquire);
+        let generation = *entry.changes.borrow();
         if entry.fresh()
             && let Some((g, value)) = entry.value.lock().await.as_ref()
             && *g == generation
@@ -530,7 +528,7 @@ impl GitService {
         let env = self.environment()?;
         let value = diff::read(key, compare, &env, cancel.clone()).await?;
         self.ensure_observation(key, &env, cancel).await?;
-        if entry.generation.load(Ordering::Acquire) == generation {
+        if *entry.changes.borrow() == generation {
             *entry.value.lock().await = Some((generation, value.clone()));
             *entry.built_at.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(std::time::Instant::now());

@@ -26,6 +26,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use makepad_widgets::makepad_draw::text::fallback::{FallbackRequests, MissingGlyph};
@@ -121,10 +123,24 @@ struct Resolved {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+type FaceIds = [[Option<u64>; SLOTS]; ROLES];
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Resolved {
+    fn ids(&self) -> FaceIds {
+        self.slots
+            .each_ref()
+            .map(|row| row.each_ref().map(|face| face.as_ref().map(|f| f.content)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct SystemFontState {
     requested: Option<FontRequest>,
     pending: Option<Receiver<Resolved>>,
+    last_probe: Option<Instant>,
+    installed: Option<FaceIds>,
     /// Bundled chains captured before the first redefinition, by family.
     original: Option<[(FontFamilyId, Vec<FontId>); ROLES]>,
     fallback_requests: Option<Arc<FallbackRequests>>,
@@ -133,29 +149,39 @@ pub struct SystemFontState {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SystemFontState {
-    /// Starts resolving fonts for `preferences` unless that exact request is
-    /// already applied or in flight. `refresh` re-resolves anyway (OS change).
+    /// A locale or preference change takes precedence over a focus refresh.
     pub fn request(&mut self, preferences: &Value, refresh: bool) {
-        let text = |key: &str| {
-            preferences
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
+        let text = |key: &str| preferences.get(key).and_then(Value::as_str).unwrap_or("");
         let request = FontRequest::from_css(
-            &text("uiFontFamily"),
-            &text("monoFontFamily"),
+            text("uiFontFamily"),
+            text("monoFontFamily"),
             &appearance::system_language(),
         );
-        if !refresh && self.requested.as_ref() == Some(&request) {
-            return;
+        if self.select(request, refresh, Instant::now()) {
+            self.start_resolution();
         }
-        self.requested = Some(request.clone());
-        // Dropping old receivers fences both positive and negative discoveries
-        // across preference/locale/appearance changes, including same-name fonts.
-        self.fallback_requests = None;
-        self.fallback_pending = None;
+    }
+
+    // Dropping the receiver does not stop fontconfig, CoreText, file reads
+    // or hashing. Keep one worker and only the latest choice behind it.
+    fn select(&mut self, request: FontRequest, refresh: bool, now: Instant) -> bool {
+        if self.requested.as_ref() == Some(&request) {
+            if !refresh
+                || self.last_probe.is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
+            {
+                return false;
+            }
+        } else {
+            self.requested = Some(request);
+            self.installed = None;
+            self.fallback_requests = None;
+            self.fallback_pending = None;
+        }
+        self.pending.is_none()
+    }
+
+    fn start_resolution(&mut self) {
+        let request = self.requested.clone().expect("a selected font request");
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
         let spawned = crate::common::background::spawn("psess-system-fonts", move || {
@@ -167,6 +193,7 @@ impl SystemFontState {
         if let Err(error) = spawned {
             log!("system fonts: worker did not start ({error}); keeping bundled fonts");
             self.pending = None;
+            self.requested = None;
         }
     }
 
@@ -176,10 +203,18 @@ impl SystemFontState {
             match receiver.try_recv() {
                 Ok(resolved) => {
                     self.pending = None;
-                    self.apply(cx, roles, resolved);
+                    if self.requested.as_ref() == Some(&resolved.request) {
+                        self.last_probe = Some(Instant::now());
+                        self.apply(cx, roles, resolved);
+                    } else {
+                        self.start_resolution();
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.pending = None,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.requested = None;
+                }
             }
         }
         self.poll_fallbacks(cx, roles);
@@ -258,6 +293,9 @@ impl SystemFontState {
         if missing.is_empty() {
             return;
         }
+        // A future OS refresh must retry lazy discoveries too: an installed
+        // fallback can change without changing the primary family.
+        self.installed = None;
         let request = request.clone();
         let families = roles.family_ids();
         let (sender, receiver) = mpsc::channel();
@@ -274,8 +312,8 @@ impl SystemFontState {
     }
 
     fn apply(&mut self, cx: &mut Cx, roles: &FontRoles, resolved: Resolved) {
-        // An older worker finishing after a newer request is not applied.
-        if self.requested.as_ref() != Some(&resolved.request) {
+        let ids = resolved.ids();
+        if self.installed == Some(ids) {
             return;
         }
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
@@ -304,6 +342,8 @@ impl SystemFontState {
                 chains
             }
         };
+        self.installed = Some(ids);
+        self.fallback_pending = None;
         let requests = Arc::new(FallbackRequests::new(roles.family_ids().to_vec()));
         fonts.set_fallback_requests(requests.clone());
         self.fallback_requests = Some(requests);
@@ -607,6 +647,45 @@ mod tests {
         assert_eq!(compose(&[None, Some(b)], &[plex, kr]), [b, plex, kr]);
         assert_eq!(compose(&[Some(a), Some(a)], &[plex, a]), [a, plex]);
         assert_eq!(compose(&[None, None], &[plex]), [plex]);
+    }
+
+    #[test]
+    fn focus_bursts_keep_one_worker_and_the_latest_locale_wins() {
+        let now = Instant::now();
+        let korean = FontRequest::from_css("", "", "ko-KR");
+        let english = FontRequest::from_css("", "", "en-US");
+        let mut state = SystemFontState::default();
+        assert!(state.select(korean.clone(), false, now));
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(rx);
+        for _ in 0..20 {
+            assert!(!state.select(korean.clone(), true, now));
+        }
+        assert!(!state.select(english, false, now));
+        let latest = FontRequest::from_css("Inter", "JetBrains Mono", "en-US");
+        assert!(!state.select(latest.clone(), false, now));
+        tx.send(prepare(korean, |_| SystemFonts::default())).unwrap();
+        let old = state.pending.take().unwrap().try_recv().unwrap();
+        assert_ne!(Some(old.request), state.requested);
+        assert_eq!(state.requested.as_ref(), Some(&latest));
+        state.last_probe = Some(now);
+        assert!(!state.select(latest.clone(), true, now + Duration::from_secs(1)));
+        assert!(state.select(latest, true, now + Duration::from_secs(31)));
+        assert!(state.select(FontRequest::from_css("", "", "ja"), false, now));
+    }
+
+    #[test]
+    fn refresh_distinguishes_changed_font_contents_under_the_same_name() {
+        let resolve = |data: &[u8]| {
+            prepare(FontRequest::from_css("System", "", "ko"), |_| {
+                let mut fonts = SystemFonts::default();
+                fonts.ui.regular = Some(face(data));
+                fonts
+            }).ids()
+        };
+        let original = resolve(PLEX);
+        assert_eq!(original, resolve(PLEX));
+        assert_ne!(original, resolve(NOTO));
     }
 
     #[test]

@@ -571,11 +571,11 @@ impl GitService {
                 return Err(error);
             }
         };
-        let mut changes = diff.changes.subscribe();
         if let Err(error) = self.retain_observation(&response_cwd).await {
             owner.release().await?;
             return Err(error);
         }
+        let mut changes = diff.changes.subscribe();
         let initial = match self
             .read_cached_diff(&cwd, &diff, &compare, owner.cancellation())
             .await
@@ -640,6 +640,7 @@ impl GitService {
                     break;
                 }
             }
+            drop(diff);
             if let Some(app) = app.upgrade() {
                 let _ = app.git.release_observation(&response_cwd).await;
             }
@@ -825,6 +826,9 @@ mod tests {
         let mut all_change = all.changes.subscribe();
         let mut uncommitted_change = uncommitted.changes.subscribe();
         let forge_generation = checkout.forge_generation.load(Ordering::Acquire);
+        let compare = json!({"mode":"uncommitted","detail":"summary"});
+        let initial = app.git.read_diff(&folder, &compare, cancel.clone()).await?;
+        assert_eq!(initial["files"], json!([]));
         let paths = |path| CheckoutChange {
             paths: ChangedPaths::Paths([PathBuf::from(path)].into()),
             ..CheckoutChange::default()
@@ -851,6 +855,8 @@ mod tests {
         assert!(!base_change.has_changed()?);
         assert!(all_change.has_changed()?);
         assert!(uncommitted_change.has_changed()?);
+        let updated = app.git.read_diff(&folder, &compare, cancel.clone()).await?;
+        assert_eq!(updated["files"][0]["path"], "tracked");
         all_change.borrow_and_update();
         uncommitted_change.borrow_and_update();
         assert_eq!(

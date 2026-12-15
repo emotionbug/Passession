@@ -321,6 +321,8 @@ pub struct LogView {
     pub(super) branch_query: String,
     pub(super) search_text: String,
     search_timer: Timer,
+    /// A debounced search or hash lookup interrupted by hiding this tab.
+    deferred_search: Option<bool>,
     detail_timer: Timer,
     /// A keyboard selection waits for [`DETAIL_DEBOUNCE`] before loading details.
     pub(super) detail_waiting: bool,
@@ -437,6 +439,7 @@ impl LogView {
             branch_query: String::new(),
             search_text: String::new(),
             search_timer: Timer::empty(),
+            deferred_search: None,
             detail_timer: Timer::empty(),
             detail_waiting: false,
             search_open: false,
@@ -464,14 +467,30 @@ impl LogView {
         }
     }
 
+    pub(super) fn switching_branch(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
     pub fn dispose(&mut self, store: &mut GitStore) {
-        self.state.dispose();
+        if let Some(core) = store.core() {
+            let lookup = self.state.suspend(core);
+            self.deferred_search = self.deferred_search.or(lookup);
+        }
+        self.was_visible = false;
         store.release_checkout(&self.target.server_id, &self.target.cwd);
     }
 
     pub fn close_overlay(&mut self, cx: &mut Cx) {
         self.overlay.close(cx);
-        self.invalidate(cx);
+        self.touch_scroll.reset();
+        self.drag = None;
+        self.pressed = None;
+        if !self.search_timer.is_empty() {
+            self.deferred_search = Some(false);
+            cx.stop_timer(std::mem::take(&mut self.search_timer));
+        }
+        cx.stop_timer(std::mem::take(&mut self.detail_timer));
+        self.detail_waiting = false;
     }
 
     /// Sends a menu or select opened during this event to the shell.
@@ -803,40 +822,47 @@ impl LogView {
         store: &mut GitStore,
         visible: bool,
     ) -> bool {
-        let availability = self.state.availability(ui);
-        let availability_changed = self.availability != availability;
-        self.availability = availability;
-        if visible && !self.was_visible {
-            self.want_focus = true;
+        // A stash/switch is a user mutation. Complete its steps even while
+        // the tab is hidden, but don't apply log queries or input there.
+        let mut dirty = false;
+        if !self.flows.is_empty() {
+            for event in &ui.events {
+                if let CoreEvent::Response { request_id, result, .. } = event
+                    && let Some(flow) = self.flows.remove(request_id)
+                {
+                    let result = wire::git_result(result);
+                    self.on_flow(cx, ui, store, flow, result);
+                    dirty = true;
+                    break;
+                }
+            }
         }
-        self.was_visible = visible;
-        self.state.set_active(ui, visible);
+        if !visible {
+            return false;
+        }
+        let availability = self.state.availability(ui);
+        dirty |= self.availability != availability;
+        self.availability = availability;
+        if !self.was_visible {
+            self.want_focus = true;
+            self.was_visible = true;
+        }
+        if self.retargeted {
+            self.deferred_search = None;
+        } else if availability == Availability::Ready
+            && let Some(explicit) = self.deferred_search.take()
+        {
+            self.apply_search(ui, explicit);
+        }
         let anchor = self.list_anchor();
         let replaced = self.state.replaced;
-        let mut dirty = self.state.process(ui, store) || availability_changed;
+        dirty |= self.state.process(ui, store);
         if self.state.replaced != replaced
             && let Some((sha, delta)) = anchor
             && let Some(index) = self.state.index_of(&sha)
         {
             // New commits above keep the rows under the pointer in place.
             self.list.offset = index as f64 * self.row_height + delta;
-        }
-        let responses: Vec<(Flow, Result<serde_json::Value, wire::Failure>)> = ui
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                CoreEvent::Response {
-                    request_id, result, ..
-                } => self
-                    .flows
-                    .remove(request_id)
-                    .map(|flow| (flow, wire::git_result(result))),
-                _ => None,
-            })
-            .collect();
-        for (flow, result) in responses {
-            self.on_flow(cx, ui, store, flow, result);
-            dirty = true;
         }
         if self.search_timer.is_event(event).is_some() {
             self.search_timer = Timer::empty();

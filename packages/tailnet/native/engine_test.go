@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+	"tailscale.com/ipn"
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/integration"
@@ -275,6 +276,33 @@ func TestLocalTwoNodeSOCKS(t *testing.T) {
 	}
 	if _, err := a.server.Dial(ctx, "tcp", "daemon:8080"); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("dial after shutdown: got %v, want closed node", err)
+	}
+}
+
+func TestFailedBackendStartClosesEngine(t *testing.T) {
+	netns.SetEnabled(false)
+	t.Cleanup(func() { netns.SetEnabled(true) })
+	n := &node{cfg: config{StateDir: t.TempDir(), ControlURL: "http://127.0.0.1:0"}}
+	store, err := openStore(n.cfg.StateDir, n.key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The encrypted store opens successfully, but the backend cannot
+	// load its profile list after the userspace engine has started.
+	if err := store.WriteState(ipn.KnownProfilesStateKey, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	_, startErr := n.call(t.Context(), 1)
+	if err := n.shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if startErr == nil || !strings.Contains(startErr.Error(), "NewLocalBackend") {
+		t.Fatalf("expected backend construction failure, got %v", startErr)
+	}
+	select {
+	case <-n.server.Sys().Engine.Get().Done():
+	default:
+		t.Fatal("failed startup leaked a running userspace engine")
 	}
 }
 

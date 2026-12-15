@@ -64,9 +64,11 @@ func PaseoAndroidNetworkUpdate(raw *C.char) *C.char {
 	if err == nil {
 		netmon.UpdateLastKnownDefaultRouteInterface(snapshot.DefaultInterface)
 		netmon.UpdateLastKnownDefaultGateway(snapshot.DefaultGateway)
-	}
-	for monitor := range androidNetwork.monitors {
-		monitor.InjectEvent()
+		// netmon cannot consume a failed read. Waking it would only start
+		// its one-second debounce and delay the first good snapshot.
+		for monitor := range androidNetwork.monitors {
+			monitor.InjectEvent()
+		}
 	}
 	androidNetwork.Unlock()
 	return output(nil, err)

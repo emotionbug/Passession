@@ -116,6 +116,8 @@ impl Routing {
 pub(crate) struct MobileShared {
     pub prefs: PlatformPrefs,
     push: Mutex<PushState>,
+    #[cfg(target_os = "ios")]
+    tailnet_active: std::sync::atomic::AtomicBool,
     /// Only successful provisioning checks are cached, including unprovisioned builds.
     push_available: OnceCell<bool>,
     permission_check: tokio::sync::Mutex<()>,
@@ -130,6 +132,8 @@ impl MobileShared {
         Self {
             prefs: PlatformPrefs::new(),
             push: Mutex::new(PushState::default()),
+            #[cfg(target_os = "ios")]
+            tailnet_active: std::sync::atomic::AtomicBool::new(false),
             push_available: OnceCell::new(),
             permission_check: tokio::sync::Mutex::new(()),
             push_requests: watch::channel(None).0,
@@ -137,6 +141,12 @@ impl MobileShared {
             routing: Mutex::new(Routing::default()),
             handled_notifications: Mutex::new(VecDeque::new()),
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn has_live_connections(&self) -> bool {
+        self.tailnet_active.load(std::sync::atomic::Ordering::Relaxed)
+            || !self.push.lock().unwrap().connected.is_empty()
     }
 
     pub fn window_ready(&self) {
@@ -195,6 +205,7 @@ pub(crate) fn shutdown(shared: &Shared) {
     #[cfg(target_os = "ios")]
     {
         network_ios::stop();
+        crate::ios::native::stop_services();
         crate::ios::stop_share_observer();
     }
 }
@@ -286,6 +297,14 @@ fn receive_tap(shared: &Arc<Shared>, id: String, data: Map<String, Value>) {
 /// Tracks connected hosts and their revocation capability, then registers.
 pub(crate) fn observe_core_event(shared: &Arc<Shared>, event: &CoreEvent) {
     match event {
+        #[cfg(target_os = "ios")]
+        CoreEvent::State { state } => {
+            let node = &state["tailnet"];
+            shared.mobile.tailnet_active.store(
+                node["enabled"] == true && node["paused"] != true && node["available"] == true,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         CoreEvent::Connected {
             host_id,
             server_info,

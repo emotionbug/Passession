@@ -42,7 +42,7 @@
 +    private MakepadInputConnection inputConnection;
 +    private boolean inputPassword, inputNumeric, inputTerminal;
 +    private final MakepadAccessibility accessibility;
- 
++
 +    private static final int CAN_COPY = 1, CAN_CUT = 2, CAN_PASTE = 4, CAN_SELECT_ALL = 8;
 +    private static final int ACTION_DISMISS = 0, ACTION_COPY = 1, ACTION_CUT = 2,
 +        ACTION_PASTE = 3, ACTION_SELECT_ALL = 4;
@@ -434,7 +434,7 @@
 +        }
 +    }
 +
-+
+ 
      public MakepadSurface(Context context){
          super(context);
 +        accessibility = new MakepadAccessibility(this);
@@ -535,7 +535,7 @@
          if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode != 0) {
              int metaState = event.getMetaState();
              MakepadNative.surfaceOnKeyDown(keyCode, metaState);
-@@ -223,18 +663,16 @@
+@@ -223,17 +663,15 @@
              MakepadNative.surfaceOnKeyUp(keyCode, metaState);
          }
  
@@ -546,6 +546,10 @@
 -                if (characters != null && characters.length() >= 0) {
 -                    character = characters.charAt(0);
 -                }
+-            }
+-
+-            if (character != 0) {
+-                MakepadNative.surfaceOnCharacter(character);
 +        if (!event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()
 +                && (event.getAction() == KeyEvent.ACTION_UP || event.getAction() == KeyEvent.ACTION_MULTIPLE)) {
 +            String characters = event.getCharacters();
@@ -556,13 +560,8 @@
 +                int character = event.getUnicodeChar();
 +                if (character >= 32 && character != 127) MakepadNative.surfaceOnCharacter(character);
              }
--
--            if (character != 0) {
--                MakepadNative.surfaceOnCharacter(character);
--            }
          }
  
-         // if ((keyCode == KeyEvent.KEYCODE_BACK)) {
 @@ -248,16 +686,14 @@
          return true;
      }
@@ -572,10 +571,10 @@
 -    // This code is a workaround which fixes the bug.
 -    // See https://groups.google.com/g/android-developers/c/50XcWooqk7I
 -    // For some reason it only works if placed here and not in the parent layout.
-     @Override
++    @Override
 +    public boolean onCheckIsTextEditor() { return inputConnection != null; }
 +
-+    @Override
+     @Override
      public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
 -        InputConnection connection = super.onCreateInputConnection(outAttrs);
 -        outAttrs.imeOptions |= EditorInfo.IME_FLAG_NO_FULLSCREEN;
@@ -603,10 +602,13 @@
          return insets;
      }
  }
-@@ -296,6 +737,19 @@
+@@ -296,14 +737,33 @@
      private MakepadSurface view;
      Handler mHandler;
  
+-    // video playback
+-    Handler mVideoPlaybackHandler;
+-    HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables;
 +    // PSESS: one native app serves every activity instance of the process and
 +    // only the most recently created instance drives it. A stale instance
 +    // (destroyed or stopped after its replacement was created) must not pause,
@@ -620,10 +622,35 @@
 +    // PSESS: platform insets are relative to the actual resized render surface.
 +    public View getRenderView() { return view; }
 +
-     // video playback
-     Handler mVideoPlaybackHandler;
-     HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables;
-@@ -320,6 +774,7 @@
++    // Handler threads outlive activity recreation. Start once, only if used.
++    private static final class VideoWorker {
++        static final Handler handler;
++        static {
++            HandlerThread thread = new HandlerThread("VideoPlayerThread");
++            thread.start();
++            handler = new Handler(thread.getLooper());
++        }
++    }
++
++    private final HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables = new HashMap<>();
+ 
+     // networking, make these static because of activity switching
+-    static Handler mWebSocketsHandler;
+     static HashMap<Long, MakepadWebSocket> mActiveWebsockets = new HashMap<>();
+-    static HashMap<Long, MakepadWebSocketReader> mActiveWebsocketsReaders = new HashMap<>();
+ 
+     static {
+         System.loadLibrary("makepad");
+@@ -311,15 +771,11 @@
+ 
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+-        
+-        HandlerThread webSocketsThreadHandler = new HandlerThread("WebSocketsThread");
+-        webSocketsThreadHandler.start();
+-        mWebSocketsHandler = new Handler(webSocketsThreadHandler.getLooper());
+-        
+         super.onCreate(savedInstanceState);
          
          this.requestWindowFeature(Window.FEATURE_NO_TITLE);
  
@@ -631,7 +658,21 @@
          view = new MakepadSurface(this);
          // Put it inside a parent layout which can resize it using padding
          ResizingLayout layout = new ResizingLayout(this);
-@@ -373,47 +828,60 @@
+@@ -328,13 +784,6 @@
+ 
+         MakepadNative.activityOnCreate(this);
+ 
+-        HandlerThread decoderThreadHandler = new HandlerThread("VideoPlayerThread");
+-        decoderThreadHandler.start(); // TODO: only start this if its needed.
+-        mVideoPlaybackHandler = new Handler(decoderThreadHandler.getLooper());
+-        mVideoPlayerRunnables = new HashMap<Long, VideoPlayerRunnable>();
+-
+-
+-
+         String cache_path = this.getCacheDir().getAbsolutePath();
+         float density = getResources().getDisplayMetrics().density;
+         boolean isEmulator = this.isEmulator();
+@@ -373,47 +822,60 @@
              }
          }
  */      
@@ -699,7 +740,7 @@
      }
  
      @Override
-@@ -430,7 +898,10 @@
+@@ -430,7 +892,10 @@
  
                      if (fullscreen) {
                          getWindow().setFlags(LayoutParams.FLAG_LAYOUT_NO_LIMITS, LayoutParams.FLAG_LAYOUT_NO_LIMITS);
@@ -711,7 +752,7 @@
                          if (Build.VERSION.SDK_INT >= 30) {
                              getWindow().setDecorFitsSystemWindows(false);
                          } else {
-@@ -456,6 +927,37 @@
+@@ -456,6 +921,37 @@
          finish();
      }
      
@@ -749,6 +790,41 @@
      public void showKeyboard(final boolean show) {
          runOnUiThread(new Runnable() {
              @Override
+@@ -509,9 +1005,9 @@
+         webSocket.connect();
+ 
+         if (webSocket.isConnected()) {
+-            MakepadWebSocketReader reader = new MakepadWebSocketReader(this, webSocket);
+-            mWebSocketsHandler.post(reader);
+-            mActiveWebsocketsReaders.put(id, reader);
++            // readMessages blocks until socket close. A shared looper would
++            // strand later readers behind a connection surviving recreation.
++            new Thread(new MakepadWebSocketReader(this, webSocket), "WebSocketsThread").start();
+         }
+     }
+ 
+@@ -529,12 +1025,6 @@
+         if (socket != null) {
+             socket.closeSocketAndClearCallback();
+         }
+-        MakepadWebSocketReader reader = mActiveWebsocketsReaders.get(id);
+-        if (reader != null) {
+-            mWebSocketsHandler.removeCallbacks(reader);
+-        }
+-        
+-        mActiveWebsocketsReaders.remove(id);
+         mActiveWebsockets.remove(id);
+     }
+ 
+@@ -640,7 +1130,7 @@
+         VideoPlayerRunnable runnable = new VideoPlayerRunnable(VideoPlayer);
+ 
+         mVideoPlayerRunnables.put(videoId, runnable);
+-        mVideoPlaybackHandler.post(runnable);
++        VideoWorker.handler.post(runnable);
+     }
+ 
+     public void beginVideoPlayback(long videoId) {
 --- a/java/dev/makepad/android/MakepadNative.java
 +++ b/java/dev/makepad/android/MakepadNative.java
 @@ -28,6 +28,14 @@

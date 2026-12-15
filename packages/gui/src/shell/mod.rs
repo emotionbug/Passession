@@ -41,6 +41,7 @@ use crate::common::{
     set_compact_layout, tr, with_widget_timer,
 };
 use crate::features::files::FilesPanelWidgetRefExt;
+use crate::features::git::{GitActionsButtonWidgetRefExt, GitPanelWidgetRefExt};
 use crate::theme;
 
 use layout::{CompactDestination, Layout};
@@ -268,6 +269,8 @@ struct DispatchRevision {
     compact: bool,
     page: bool,
     explorer_moving: bool,
+    window_hidden: bool,
+    asleep: bool,
 }
 
 struct DispatchLayout {
@@ -309,6 +312,11 @@ pub struct Data {
     pub command_center_open: bool,
     pub header_git: Option<WidgetRef>,
     pub header_open_in: Option<WidgetRef>,
+    header_shown: bool,
+    /// Unlike focus loss, these states mean the surface cannot be seen.
+    asleep: bool,
+    zero_sized: bool,
+    sidebar_observing: bool,
     /// Dirty close guards by owner (`SetCloseGuard`; modified tab dot).
     pub dirty: HashSet<String>,
     pub focus_scope: shortcuts::FocusScope,
@@ -832,6 +840,9 @@ impl PsessShell {
         };
         let mut unhandled: Vec<UiCommand> = Vec::new();
         let layout = self.dispatch_layout();
+        if self.data.visibility_sync_pending {
+            chrome::sync_panel_activity(self, cx);
+        }
         let command_center_input = requires_visibility && self.data.command_center_open;
         let explorer_input = requires_visibility
             && !command_center_input
@@ -871,7 +882,10 @@ impl PsessShell {
                 continue;
             };
             let is_visible = layout.visible.contains(key);
-            if command_center_input
+            if (!is_visible
+                && panel.kind == panels::RootKind::Git
+                && (!batch || !panel.widget.as_git_panel().awaiting_mutation()))
+                || command_center_input
                 || (explorer_input && layout.explorer.as_ref() != Some(key))
                 || (window_modal && modal_tab != Some(key))
                 || (requires_visibility && !is_visible)
@@ -962,10 +976,14 @@ impl PsessShell {
         scope: &mut Scope,
         timer_target: Option<u64>,
     ) {
+        let shown = self.data.header_shown;
+        // An editor launch may finish after the header has gone away.
+        let completion = matches!(event, Event::Actions(actions) if actions.iter().any(|a|
+            a.downcast_ref::<psess_gui_platform::PlatformAction>().is_some()));
         for widget in [
-            &self.data.search,
-            &self.data.header_git,
-            &self.data.header_open_in,
+            self.data.search.as_ref(),
+            self.data.header_git.as_ref().filter(|_| shown),
+            self.data.header_open_in.as_ref().filter(|_| shown || completion),
         ]
         .into_iter()
         .flatten()
@@ -973,6 +991,27 @@ impl PsessShell {
             if timer_target.is_none_or(|target| target == widget.widget_uid().0) {
                 with_widget_timer(cx, widget, |cx| widget.handle_event(cx, event, scope));
             }
+        }
+    }
+
+    // Sidebar directory streams are independent of the terminal tabs. A
+    // hidden sidebar must release them even if no more core batches arrive.
+    fn sync_sidebar_terminals(&mut self, cx: &mut Cx, ui: &UiContext) {
+        let shown = !self.data.asleep
+            && !self.data.window_hidden()
+            && self.data.size.x > 0.0
+            && self.data.size.y > 0.0
+            && chrome::sidebar_visible(self);
+        let was_shown = std::mem::replace(&mut self.data.sidebar_observing, shown);
+        if shown {
+            if !was_shown || !ui.events.is_empty() {
+                let changed = sidebar::sync_terminals(&mut self.data.sidebar, ui);
+                if changed || !was_shown {
+                    self.data.sidebar.tree_layer.invalidate(cx);
+                }
+            }
+        } else if was_shown {
+            self.data.sidebar.terminals.clear();
         }
     }
 
@@ -990,6 +1029,7 @@ impl PsessShell {
             }
             self.apply_effects(cx, ui);
             self.schedule_save(cx);
+            self.sync_sidebar_terminals(cx, ui);
             if self.is_main() {
                 let layout = self.dispatch_layout();
                 let target = layout
@@ -1043,7 +1083,17 @@ impl Widget for PsessShell {
         if let Event::WindowGeomChange(e) = event
             && Some(e.window_id) == self.data.os_window
         {
+            let size = e.new_geom.inner_size;
+            self.data.zero_sized = size.x <= 0.0 || size.y <= 0.0;
             commands::record_geometry(self, &e.new_geom);
+        }
+        match event {
+            Event::Background | Event::Pause => self.data.asleep = true,
+            Event::Foreground | Event::Resume if self.data.asleep => {
+                self.data.asleep = false;
+                self.invalidate_layout(cx);
+            }
+            _ => {}
         }
         commands::apply_initial_geometry(self, cx);
         sheets::register_field_ptr(self.text_field);
@@ -1072,9 +1122,6 @@ impl Widget for PsessShell {
         if !ui.events.is_empty() {
             self.handle_core_batch(cx, ui);
             commands::apply_terminal_terminations(self, cx, ui);
-            if sidebar::sync_terminals(&mut self.data.sidebar, ui) {
-                self.data.sidebar.tree_layer.invalidate(cx);
-            }
         }
         self.data.router.update(ui.preferences());
         self.data.router.handle_timer(event);
@@ -1268,6 +1315,12 @@ impl Widget for PsessShell {
             cx.end_turtle();
         }
         overlays::draw(self, cx, scope, rect);
+        // Width changes can move the sidebar aside during layout, without
+        // any navigation command or host event.
+        if let Some(ui) = Self::ui(scope) {
+            self.sync_sidebar_terminals(cx, ui);
+        }
+        chrome::sync_panel_activity(self, cx);
         if !self.data.compact_navigation.moving() {
             self.layers.finish_frame(cx);
             for panel in self.data.panels.values_mut() {
@@ -1338,6 +1391,19 @@ pub fn response_message(result: &Result<Value, CoreError>) -> Option<String> {
 }
 
 impl Data {
+    fn window_hidden(&self) -> bool {
+        self.zero_sized || self.close_approved
+            || window_state(&self.window_id) == Some(WindowState::Dormant)
+    }
+
+    fn hide_header(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.header_shown)
+            && let Some(widget) = &self.header_git
+        {
+            widget.as_git_actions_button().unbind(cx);
+        }
+    }
+
     pub fn compact_destination(&self) -> CompactDestination {
         self.layout.compact_destination
     }
@@ -1348,6 +1414,8 @@ impl Data {
             compact: self.compact,
             page: self.page.is_some(),
             explorer_moving: self.chrome.explorer_visible(),
+            window_hidden: self.window_hidden(),
+            asleep: self.asleep,
         };
         if let Some(layout) = &self.dispatch_layout
             && layout.revision == revision
@@ -1355,7 +1423,21 @@ impl Data {
             return Rc::clone(layout);
         }
         let explorer = chrome::explorer_keys_for(self).1;
-        let visible = chrome::visible_tabs(self, explorer.as_deref());
+        let mut visible = chrome::visible_tabs(self, explorer.as_deref());
+        if revision.window_hidden || revision.asleep {
+            visible.retain(|key| {
+                let kind = self.layout.target(key).and_then(|t| panels::root_kind(&t.kind));
+                match kind {
+                    Some(panels::RootKind::Git) => false,
+                    Some(panels::RootKind::Logs | panels::RootKind::Terminal) => {
+                        // A real app switch, not focus loss to a permission dialog.
+                        !revision.window_hidden
+                            && !cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
+                    }
+                    _ => true,
+                }
+            });
+        }
         let focused = chrome::focused_tab_for(self, explorer.as_deref());
         let mut mounted = Vec::with_capacity(self.panels.len());
         let mut timer_roots = HashMap::with_capacity(self.panels.len());
@@ -1394,6 +1476,36 @@ impl Data {
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
+
+    #[test]
+    fn git_visibility_tracks_window_and_tab_without_losing_the_selection() {
+        let mut window = Data {
+            window_id: "git-visibility".into(),
+            ..Data::default()
+        };
+        let git = crate::common::PanelTarget::new("git_commit", "host", "ws", "/repo");
+        let key = git.key();
+        window.layout.open(git, false);
+        register_window(&window.window_id);
+        assert!(window.dispatch_layout().visible.contains(&key));
+        window.app_inactive = true;
+        assert!(window.dispatch_layout().visible.contains(&key));
+        window.asleep = true;
+        assert!(!window.dispatch_layout().visible.contains(&key));
+        set_window_state(&window.window_id, WindowState::Dormant);
+        window.asleep = false;
+        assert!(!window.dispatch_layout().visible.contains(&key));
+        register_window(&window.window_id);
+        assert!(window.dispatch_layout().visible.contains(&key));
+        unregister_window(&window.window_id);
+        window.layout.open(
+            crate::common::PanelTarget::agent("host", "ws", "/repo", "a", ""),
+            false,
+        );
+        assert!(!window.dispatch_layout().visible.contains(&key));
+        window.layout.select_tab(&key);
+        assert!(window.dispatch_layout().visible.contains(&key));
+    }
 
     #[test]
     fn dispatch_layout_reuses_snapshot_until_revision_changes() {

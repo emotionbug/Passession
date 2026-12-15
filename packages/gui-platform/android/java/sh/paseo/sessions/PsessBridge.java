@@ -75,6 +75,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import dev.makepad.android.MakepadNative;
 
@@ -179,18 +181,30 @@ final class PsessBridge {
     private static final class TailnetNetworkMonitor {
         private static TailnetNetworkMonitor current;
         private final ConnectivityManager manager;
+        private final ScheduledExecutorService updates = Executors.newSingleThreadScheduledExecutor();
+        private boolean queued;
+        private boolean pathChanged;
+        private String published;
         private boolean running;
         private boolean defaultRegistered;
         private boolean interfacesRegistered;
         private Network defaultNetwork;
         private LinkProperties defaultProperties;
+        private int reachability = -1;
+        private boolean blocked;
 
         private final ConnectivityManager.NetworkCallback defaultCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) {
                 synchronized (TailnetNetworkMonitor.this) {
                     if (!running) return;
-                    if (!network.equals(defaultNetwork)) defaultProperties = null;
-                    defaultNetwork = network;
+                    if (!network.equals(defaultNetwork)) {
+                        defaultNetwork = network;
+                        defaultProperties = null;
+                        reachability = -1;
+                        blocked = false;
+                        // A replacement path can reuse the old IP and gateway.
+                        pathChanged = true;
+                    }
                     changed();
                 }
             }
@@ -199,6 +213,7 @@ final class PsessBridge {
                     if (!running || !network.equals(defaultNetwork)) return;
                     defaultNetwork = null;
                     defaultProperties = null;
+                    pathChanged = true;
                     changed();
                 }
             }
@@ -207,22 +222,53 @@ final class PsessBridge {
                     if (!running || !network.equals(defaultNetwork)) return;
                     // Consume callback data, not racy synchronous CM queries
                     // from inside onAvailable/onLinkPropertiesChanged.
+                    if (properties.equals(defaultProperties) && published != null) return;
+                    // DNS and non-default routes aren't in the interface JSON.
+                    if (defaultProperties != null) pathChanged = true;
                     defaultProperties = properties;
                     changed();
                 }
             }
-            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) { changed(); }
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                synchronized (TailnetNetworkMonitor.this) {
+                    if (!running || !network.equals(defaultNetwork)) return;
+                    // Ignore signal strength and bandwidth churn. Loss/regain of
+                    // connectivity can require a fresh probe even at the same IP.
+                    int next = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ? 1 : 0;
+                    if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) next |= 2;
+                    if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) next |= 4;
+                    if (Build.VERSION.SDK_INT >= 28
+                            && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) next |= 8;
+                    // A VPN may switch its underlying transport in place.
+                    if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) next |= 16;
+                    if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) next |= 32;
+                    if (next == reachability && published != null) return;
+                    if (reachability != -1) pathChanged = true;
+                    reachability = next;
+                    changed();
+                }
+            }
+            @Override public void onBlockedStatusChanged(Network network, boolean isBlocked) {
+                synchronized (TailnetNetworkMonitor.this) {
+                    if (!running || !network.equals(defaultNetwork) || blocked == isBlocked) return;
+                    blocked = isBlocked;
+                    pathChanged = true;
+                    changed();
+                }
+            }
         };
-        private final ConnectivityManager.NetworkCallback interfacesCallback = callback();
-
-        private ConnectivityManager.NetworkCallback callback() {
-            return new ConnectivityManager.NetworkCallback() {
-                @Override public void onAvailable(Network network) { changed(); }
-                @Override public void onLost(Network network) { changed(); }
-                @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { changed(); }
-                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) { changed(); }
-            };
-        }
+        // Only topology and link changes affect non-default interface enumeration.
+        private final ConnectivityManager.NetworkCallback interfacesCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) { changed(); }
+            @Override public void onLost(Network network) { changed(); }
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { changed(); }
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+                synchronized (TailnetNetworkMonitor.this) {
+                    // A provider failure still needs a chance to recover.
+                    if (published == null) changed();
+                }
+            }
+        };
 
         private TailnetNetworkMonitor(Context context) {
             manager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -232,8 +278,9 @@ final class PsessBridge {
         static synchronized void setEnabled(Context context, boolean enabled) throws Exception {
             if (!enabled) {
                 if (current != null) {
-                    current.stop();
+                    TailnetNetworkMonitor monitor = current;
                     current = null;
+                    monitor.stop();
                 }
                 return;
             }
@@ -263,6 +310,7 @@ final class PsessBridge {
 
         private synchronized void stop() {
             running = false;
+            updates.shutdownNow();
             try {
                 if (defaultRegistered) {
                     manager.unregisterNetworkCallback(defaultCallback);
@@ -277,6 +325,15 @@ final class PsessBridge {
         }
 
         private synchronized void changed() {
+            if (!running || queued) return;
+            // Both registrations report the same handover in several callbacks.
+            // Keep one fixed deadline so a continuous burst cannot starve updates.
+            queued = true;
+            updates.schedule(this::flush, 100, TimeUnit.MILLISECONDS);
+        }
+
+        private synchronized void flush() {
+            queued = false;
             if (!running) return;
             try {
                 publish();
@@ -292,11 +349,18 @@ final class PsessBridge {
             try {
                 snapshot = snapshot().toString();
             } catch (Exception error) {
+                published = null;
                 nativeTailnetNetwork(new JSONObject().put("error", error.toString()).toString());
                 throw error;
             }
+            // InjectEvent also forces link callbacks (and STUN probes) for an
+            // unchanged snapshot. Never suppress recovery after a failed read.
+            if (!pathChanged && snapshot.equals(published)) return;
+            published = null;
             String error = nativeTailnetNetwork(snapshot);
             if (error != null) throw new IllegalStateException(error);
+            published = snapshot;
+            pathChanged = false;
         }
 
         private JSONObject snapshot() throws Exception {

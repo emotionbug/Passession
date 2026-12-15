@@ -578,8 +578,36 @@ impl PollTimers{
         (time_now.duration_since(self.time_start)).as_secs_f64()
     }
 
-    pub(crate) fn next_delay(&self, now: Instant) -> Option<Duration> {
-        self.timers.values().map(|timer| timer.remaining(now)).min()
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn next_delay(&self, now: Instant, zero_repeat_delay: Duration) -> Option<Duration> {
+        // Floor only continuous polling, not a one-shot or another timer
+        // sharing the same queue with a zero-interval repeater.
+        self.timers.values().map(|timer| {
+            if timer.repeats && timer.interval.is_zero() {
+                zero_repeat_delay
+            } else {
+                timer.remaining(now)
+            }
+        }).min()
+    }
+
+    // Android pops platform operations from the back. Apply timer commands in
+    // issue order, or an interval started and stopped in one batch runs forever.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn apply_android_ops(&mut self, ops: &mut Vec<crate::cx_api::CxOsOp>) {
+        use crate::cx_api::CxOsOp;
+        ops.retain(|op| {
+            match *op {
+                CxOsOp::StartTimer { timer_id, interval, repeats } => {
+                    self.timers.insert(timer_id, PollTimer::new(interval, repeats));
+                }
+                CxOsOp::StopTimer(id) => {
+                    self.timers.remove(&id);
+                }
+                _ => return true,
+            }
+            false
+        });
     }
 
     pub fn get_dispatch(&mut self) -> Vec<Event> {
@@ -615,6 +643,44 @@ mod poll_timer_tests {
     use super::*;
 
     #[test]
+    fn android_cancelled_intervals_leave_no_wake_after_resume() {
+        use crate::cx_api::CxOsOp;
+        let mut timers = PollTimers::default();
+        let mut ops = vec![
+            CxOsOp::StartTimer { timer_id: 1, interval: 0.016, repeats: true },
+            CxOsOp::HideTextIME,
+            CxOsOp::StopTimer(1),
+            CxOsOp::StartTimer { timer_id: 2, interval: 0.0, repeats: false },
+        ];
+        timers.apply_android_ops(&mut ops);
+        assert_eq!(ops, [CxOsOp::HideTextIME]);
+        let now = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(timers.dispatch_at(now).as_slice(), [Event::Timer(event)] if event.timer_id == 2));
+        assert_eq!(timers.next_delay(now, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn android_zero_repeater_cannot_mask_a_shorter_timer_or_spin_after_it() {
+        let mut timers = PollTimers::default();
+        let start = timers.time_start;
+        let poll = Duration::from_millis(16);
+        let urgent = Duration::from_millis(3);
+        for (id, repeats, interval) in [(1, true, Duration::ZERO), (2, false, urgent)] {
+            timers.timers.insert(id, PollTimer { start_time: start, interval, repeats, step: 0 });
+        }
+        assert_eq!(timers.next_delay(start, poll), Some(urgent));
+        let due = start + urgent;
+        assert_eq!(timers.next_delay(due, poll - urgent), Some(Duration::ZERO));
+        let events = timers.dispatch_at(due);
+        assert!(events.iter().any(|event| matches!(event, Event::Timer(t) if t.timer_id == 2)));
+        assert_eq!(timers.next_delay(due, poll), Some(poll));
+        timers.timers.insert(3, PollTimer {
+            start_time: due, interval: Duration::ZERO, repeats: false, step: 0,
+        });
+        assert_eq!(timers.next_delay(due, poll), Some(Duration::ZERO));
+    }
+
+    #[test]
     fn resume_coalesces_intervals_but_preserves_one_shots_and_phase() {
         let mut timers = PollTimers::default();
         let start = timers.time_start;
@@ -630,10 +696,10 @@ mod poll_timer_tests {
         }).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
-        assert_eq!(timers.next_delay(now), Some(Duration::from_millis(50)));
+        assert_eq!(timers.next_delay(now, Duration::ZERO), Some(Duration::from_millis(50)));
         assert!(timers.dispatch_at(now + Duration::from_millis(49)).is_empty());
         let due = now + Duration::from_millis(50);
         assert_eq!(timers.dispatch_at(due).len(), 2);
-        assert_eq!(timers.next_delay(due), Some(Duration::from_millis(100)));
+        assert_eq!(timers.next_delay(due, Duration::ZERO), Some(Duration::from_millis(100)));
     }
 }

@@ -79,11 +79,13 @@ impl SelectTimers {
     }
     
     pub fn update_timers(&mut self, out: &mut Vec<u64>) {
-        out.clear();
         let last_select_time = self.select_time;
         self.select_time = self.time_now();
-        let mut select_time_used = self.select_time - last_select_time;
-        //println!("{}", self.timers.len());
+        self.advance(self.select_time - last_select_time, out);
+    }
+
+    fn advance(&mut self, mut select_time_used: f64, out: &mut Vec<u64>) {
+        out.clear();
         while let Some(timer) = self.timers.front_mut() {
             // If the amount of time that elapsed is less than `delta_timeout` for the
             // next timer, then no more timers need to be fired.
@@ -96,9 +98,18 @@ impl SelectTimers {
             let timer = self.timers.pop_front().unwrap();
             // The fired head's delay is consumed; its successor's delta already counts from it.
             select_time_used -= timer.delta_timeout;
-            // If the timer is repeating, simply start it again.
             if timer.repeats {
-                self.start_timer(timer.id, timer.timeout, timer.repeats);
+                // Collapse missed ticks after suspend or a slow frame. Deadlines
+                // in this list are still relative to the head we just popped.
+                let delay = if select_time_used < timer.timeout {
+                    timer.timeout
+                } else {
+                    // Rounding just below a whole interval must not put a
+                    // second tick at the current time (e.g. 10.0 % 0.1).
+                    let next = timer.timeout - select_time_used % timer.timeout;
+                    select_time_used + if next < 1e-9 { timer.timeout } else { next }
+                };
+                self.insert_timer(timer.id, timer.timeout, true, delay);
             }
             out.push(timer.id);
         }
@@ -106,20 +117,13 @@ impl SelectTimers {
     
     
     pub fn start_timer(&mut self, id: u64, timeout: f64, repeats: bool) {
-        //println!("STARTING TIMER {:?} {:?} {:?}", id, timeout, repeats);
-        
-        // Timers are stored in an ordered list. Each timer stores the amount of time between
-        // when its predecessor in the list should fire and when the timer itself should fire
-        // in `delta_timeout`.
-        
-        // Since we are starting a new timer, our first step is to find where in the list this
-        // new timer should be inserted. `delta_timeout` is initially set to `timeout`. As we move
-        // through the list, we subtract the `delta_timeout` of the timers preceding the new timer
-        // in the list. Once this subtraction would cause an overflow, we have found the correct
-        // position in the list. The timer should fire after the one preceding it in the list, and
-        // before the one succeeding it in the list. Moreover `delta_timeout` is now set to the
-        // correct value.
-        let mut delta_timeout = timeout;
+        let timeout = if repeats { timeout.max(0.001) } else { timeout };
+        self.insert_timer(id, timeout, repeats, timeout);
+    }
+
+    // Each delay counts from the preceding timer. The first firing may
+    // have a different delay than the subsequent repeat interval.
+    fn insert_timer(&mut self, id: u64, timeout: f64, repeats: bool, mut delta_timeout: f64) {
         let index = self.timers.iter().position( | timer | {
             if delta_timeout < timer.delta_timeout {
                 return true;
@@ -180,6 +184,44 @@ mod tests {
             at += timer.delta_timeout;
             (timer.id, (at * 1_000_000.0).round() as i64)
         }).collect()
+    }
+
+    #[test]
+    fn resume_delivers_each_interval_once_and_keeps_phase_and_one_shots() {
+        let mut timers = SelectTimers::new();
+        timers.start_timer(1, 0.125, true);
+        timers.start_timer(2, 2.0, true);
+        timers.start_timer(3, 10.0, false);
+        timers.start_timer(4, 601.0, false);
+        let mut fired = Vec::new();
+        timers.advance(600.0625, &mut fired);
+        assert_eq!(fired, [1, 2, 3]);
+        assert_eq!(due(&timers), [(1, 62_500), (4, 937_500), (2, 1_937_500)]);
+        timers.advance(0.0625, &mut fired);
+        assert_eq!(fired, [1]);
+        assert_eq!(due(&timers), [(1, 125_000), (4, 875_000), (2, 1_875_000)]);
+    }
+
+    #[test]
+    fn decimal_interval_does_not_replay_the_tick_at_resume() {
+        let mut timers = SelectTimers::new();
+        timers.start_timer(1, 0.1, true);
+        let mut fired = Vec::new();
+        timers.advance(10.1, &mut fired);
+        assert_eq!(fired, [1]);
+        assert_eq!(due(&timers), [(1, 100_000)]);
+    }
+
+    #[test]
+    fn zero_length_interval_yields_and_can_be_stopped() {
+        let mut timers = SelectTimers::new();
+        timers.start_timer(1, 0.0, true);
+        timers.start_timer(2, 0.0, false);
+        let mut fired = Vec::new();
+        timers.advance(0.0025, &mut fired);
+        assert_eq!(fired, [2, 1]);
+        timers.stop_timer(1);
+        assert!(timers.timers.is_empty());
     }
 
     #[test]

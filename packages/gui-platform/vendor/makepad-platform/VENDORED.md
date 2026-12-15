@@ -219,6 +219,11 @@ exercised under Wine.
 
 ## Native renderer identity and animation pacing
 
+`src/frame_pacer.rs` limits demanded frames to the active graphics setting.
+Native backends keep processing input, timers and model events while paint
+is deferred. The browser bridge waits for the deadline before requesting a
+display tick. Neither mode creates an animation when the app is idle.
+
 X11 and Android request EGL swap interval 1 after each new window surface
 becomes current. X11 dispatches `NextFrame` before each window repaint and
 normally relies on swap backpressure. Software EGL (for example, llvmpipe on
@@ -366,10 +371,11 @@ and a later activity in the same process then started a second `Cx`, which
 process-wide state (the platform handle, JNI registrations) cannot accept.
 The packaged Java (`packaging/android/makepad`) forwards lifecycle and surface
 callbacks only from the most recently created activity and sends `Destroy` only
-when that activity is finishing. Here, `android_jni.rs` starts the frame source
-once per process (a reattaching activity would otherwise add a second vsync
-chain), and `android.rs` drops the `Cx` and ends the process with exit status 0
-once the loop has quit, so the next launch starts in a fresh process.
+when that activity is finishing. A single native loop requests a frame only
+when there is drawing or animation work on a live surface. Signals, input and
+application timer deadlines can wake it independently of vsync. `android.rs`
+drops the `Cx` and ends the process with exit status 0 once the loop has quit,
+so the next launch starts in a fresh process.
 
 ## Android composing input
 
@@ -586,8 +592,11 @@ Methods returning borrowed checker/analyser structs (`analyse.rs`, `ty_check.rs`
 `MAKEPAD_PACKAGE_DIR` is set at compile time. xtask sets it for every staged
 desktop build (`build-gui`, `dev app`, `--smoke`); upstream then spawned a
 thread that re-read every live source file every 100 ms although a bundle ships
-no sources. Plain `cargo run` keeps live reloading. Input, redraws and studio
-live edits are unchanged.
+no sources. Local source watching is also off by default. With
+`PSESS_LIVE_RELOAD=1`, desktop `cargo run` watches source directories so
+saves by rename also reload. It batches changes at the existing edit interval,
+rescans every 30 seconds for missed notifications, and falls back to polling
+when directory watches are unavailable. Studio live edits are unchanged.
 
 ## Hiding and showing one window (GuiShell)
 
@@ -672,9 +681,10 @@ Application timers still supply the select deadline, and animation/next-frame
 work keeps polling until its paints finish. Timer callbacks now paint their work
 before sleeping again. `ui_wake` tests cover coalescing/rearming, cross-thread
 signals/actions waking select without X input, and timer delivery without signals.
-There is no native Wayland backend in this vendored crate; compositor sessions
-use this X11 path through XWayland. The separate `linux_direct` backend's 8 ms
-poll timer is unchanged, as are Android, OpenHarmony and stdin-hosted loops.
+Native Wayland coalesces worker posts through its Winit event proxy. Both
+Linux window backends skip missed interval ticks after a stall or suspend,
+keeping one-shot deadlines and the phase of repeating timers. WebSocket EOF
+ends the reader even if the server closed before sending the upgrade response.
 
 To measure the change, leave a smoke-harness window idle without animation or
 application timers and compare `voluntary_ctxt_switches` in
@@ -683,6 +693,15 @@ contributed about 3,750 switches in that interval; unrelated app/media work can
 still wake threads. Post a `SignalToUI` signal and `Cx::post_action` from a worker
 while idle and check prompt UI delivery, then exercise an animation and timer.
 No post-change runtime measurement is recorded here.
+
+## Windows and Apple idle wakeups
+
+Windows uses a message-only window instead of two signal timers. macOS
+dispatches a coalesced wake to the main queue instead of polling every 8 ms.
+Network replies, media, live changes and actions can all wake a sleeping UI.
+On Apple platforms the executor timer is only needed if a caller requests
+the optional spawner. iOS distinguishes an interrupted surface from a real
+move to the background so subscriptions can follow the app's visibility.
 
 ## Linux timer cancellation (GuiShell)
 
@@ -909,6 +928,10 @@ backend's own modules are already selected by `target_arch = "wasm32"`.
 The console, clock and WebSocket declarations import from `env`, the module
 populated by `makepad-wasm-bridge`'s `init_env`. Rust 1.100.1's WASI linker
 otherwise rejects these six browser functions as unresolved native symbols.
+
+For the single-threaded WASI page, `env._post_signal` queues a coalesced
+event-loop turn rather than polling the signal flags every 16 ms. Page
+visibility drives background/foreground events separately from focus.
 
 `src/os/web/web.rs` returned a constant `0.0` from `seconds_since_app_start`.
 It now reports the page time elapsed since `init_cx_os` (`Cx::time_now`, the

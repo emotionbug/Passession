@@ -347,11 +347,19 @@ impl PrView {
     }
 
     pub fn dispose(&mut self, store: &mut GitStore) {
+        self.pane.suspend(&self.core);
+        self.checkout_revision = None;
         store.release_checkout(&self.target.server_id, &self.target.cwd);
     }
 
     pub fn close_overlay(&mut self, cx: &mut Cx) {
+        self.pane.stop_timers(cx);
         self.overlay.close(cx);
+        self.touch_scroll.reset();
+        self.pressed = None;
+        self.body_pressed = None;
+        self.body_selecting = None;
+        self.body_bar_drag = None;
     }
 
     fn refreshing(&self, store: &GitStore) -> bool {
@@ -382,9 +390,7 @@ impl PrView {
         event: &Event,
         ui: &UiContext,
         store: &mut GitStore,
-        visible: bool,
     ) -> bool {
-        self.pane.set_visible(cx, ui, store, visible);
         let pane_changed = self.pane.process(cx, event, ui, store);
         let state = store.checkout(&self.target.server_id, &self.target.cwd);
         let revision = state.map(|state| state.pr_revision).unwrap_or(0);
@@ -928,7 +934,10 @@ impl PrView {
             PrHit::ChecksToggle => self.pane.toggle_checks(cx, ui, store),
             PrHit::Group(group) => self.pane.toggle_group(group),
             PrHit::Launch(url) => launch(ui, &url),
-            PrHit::ActivityToggle => self.pane.activity_open = !self.pane.activity_open,
+            PrHit::ActivityToggle => {
+                self.pane.activity_open = !self.pane.activity_open;
+                self.pane.sync(cx, ui, store);
+            }
             PrHit::Entry {
                 id,
                 default_collapsed,

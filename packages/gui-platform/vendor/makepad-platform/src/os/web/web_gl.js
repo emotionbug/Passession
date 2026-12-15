@@ -531,7 +531,7 @@ export class WasmWebGL extends WasmWebBrowser {
         }
         else { // poll for it. yes. its terrible
             window.setInterval(_ => {
-                if (window.devicePixelRation != this.dpi_factor) {
+                if (!document.hidden && window.devicePixelRatio !== this.window_info.dpi_factor) {
                     this.handlers.on_screen_resize();
                 }
             }, 1000);

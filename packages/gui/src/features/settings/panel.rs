@@ -632,10 +632,11 @@ impl Widget for SettingsPanel {
                 }
             }
         }
-        if matches!(
-            event,
-            Event::Foreground | Event::Resume | Event::AppGotFocus
-        ) {
+        // Mobile activation also generates focus events. Read permissions
+        // once, not once per lifecycle callback on the way back from Settings.
+        if (cfg!(target_os = "android") && matches!(event, Event::Resume))
+            || (!cfg!(target_os = "android") && matches!(event, Event::AppGotFocus))
+        {
             self.with_env(cx, ui, pages::system::refresh_notification_permission);
             #[cfg(not(target_arch = "wasm32"))]
             if self.st.local_daemon.loaded {

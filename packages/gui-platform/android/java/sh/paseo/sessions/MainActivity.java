@@ -52,6 +52,7 @@ public class MainActivity extends MakepadActivity {
     protected void onResume() {
         super.onResume();
         bridge.onResume();
+        webViews.setResumed(true);
     }
 
     @Override
@@ -62,6 +63,7 @@ public class MainActivity extends MakepadActivity {
 
     @Override
     protected void onPause() {
+        webViews.setResumed(false);
         bridge.onPause();
         super.onPause();
     }

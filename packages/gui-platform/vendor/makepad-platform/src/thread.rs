@@ -39,10 +39,24 @@ impl SignalToUI {
             use crate::os::linux::android::android_jni::{send_from_java_message, FromJavaMessage};
             send_from_java_message(FromJavaMessage::Wake);
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "wasi")]
+        if !signal.swap(true, Ordering::SeqCst) {
+            // The page queues a task; never re-enter the GUI during a Rust call.
+            unsafe { crate::os::web::web::_post_signal() };
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "wasi")))]
         signal.store(true, Ordering::SeqCst);
-        #[cfg(all(target_os = "linux", not(any(linux_direct, target_env = "ohos"))))]
-        crate::os::linux::x11::ui_wake::wake_ui();
+        // The X11 eventfd is drained before the flags are taken. One write per
+        // outstanding flag suffices, even when a worker posts a burst of output.
+        #[cfg(target_os = "linux")]
+        if !signal.swap(true, Ordering::SeqCst) {
+            #[cfg(not(any(linux_direct, target_env = "ohos")))]
+            crate::os::linux::x11::ui_wake::wake_ui();
+        }
+        #[cfg(target_os = "windows")]
+        crate::os::windows::win32_app::post_ui_wake();
+        #[cfg(target_os = "macos")]
+        crate::os::apple::macos::macos_app::post_ui_wake();
         #[cfg(target_os = "ios")]
         crate::os::apple::ios::ios_wake::post();
     }

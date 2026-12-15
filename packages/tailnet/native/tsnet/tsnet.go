@@ -646,6 +646,12 @@ func (s *Server) close() {
 	}
 	if s.lb != nil {
 		s.lb.Shutdown()
+	} else if s.sys != nil {
+		// A failed Start can leave a live userspace engine before a
+		// LocalBackend takes ownership of its sockets and goroutines.
+		if engine, ok := s.sys.Engine.GetOK(); ok {
+			engine.Close()
+		}
 	}
 	if s.netMon != nil {
 		s.netMon.Close()

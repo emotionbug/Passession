@@ -46,6 +46,7 @@ pub struct FromWasmNormalScreen {
 
 #[derive(FromWasm)]
 pub struct FromWasmRequestAnimationFrame {
+    pub delay_ms: f64,
 }
 
 #[derive(FromWasm)]

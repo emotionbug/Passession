@@ -4,7 +4,8 @@ use {
         ffi::OsStr,
         os::windows::ffi::OsStrExt,
         mem,
-        sync::atomic::{AtomicU8, Ordering},
+        sync::{Mutex, Once, atomic::{AtomicU8, Ordering}},
+        time::Instant,
         ffi::c_void,
         cell::{
             Cell,
@@ -15,7 +16,7 @@ use {
         log,
         error,
         windows::{
-            core::{BOOL, HRESULT},
+            core::{w, BOOL, HRESULT},
             core::PCWSTR,
             core::PCSTR,
             //core::IntoParam,
@@ -39,8 +40,19 @@ use {
                         SWP_NOSIZE,
                         SWP_NOZORDER,
                         RegisterClassExW,
+                        CreateWindowExW,
+                        DefWindowProcW,
+                        DestroyWindow,
+                        HWND_MESSAGE,
+                        PostMessageW,
+                        WM_APP,
+                        WM_CLOSE,
+                        WM_QUIT,
+                        WS_OVERLAPPED,
                         IsGUIThread,
-                        GetMessageW,
+                        MsgWaitForMultipleObjectsEx,
+                        MWMO_INPUTAVAILABLE,
+                        QS_ALLINPUT,
                         TranslateMessage,
                         DispatchMessageW,
                         PeekMessageW,
@@ -81,6 +93,7 @@ use {
                     },
                 },
                 Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+                Graphics::Dxgi::IDXGIFactory2,
                 Graphics::Gdi::{
                     CreateSolidBrush,
                     HMONITOR,
@@ -105,14 +118,19 @@ use {
                 Foundation::{
                     COLORREF,
                     S_OK,
+                    WAIT_FAILED,
+                    WAIT_EVENT,
                     HWND,
                     HINSTANCE,
+                    LPARAM,
+                    LRESULT,
+                    WPARAM,
                     FARPROC,
                     DRAGDROP_S_DROP,
                     DRAGDROP_S_CANCEL,
                 },
                 System::{
-                    Threading::ExitProcess,
+                    Threading::{ExitProcess, INFINITE},
                     LibraryLoader::{
                         GetModuleHandleW,
                         LoadLibraryA,
@@ -149,6 +167,218 @@ use {
     },
 };
 pub const FALSE: BOOL = BOOL(0);
+
+// Thread messages can be discarded by native modal loops. A message-only window
+// survives changes to the visible windows and still gets DispatchMessageW there.
+const WM_UI_WAKE: u32 = WM_APP + 1;
+const WM_DXGI_OCCLUSION: u32 = WM_APP + 2;
+
+thread_local! {
+    pub(super) static OCCLUSION_CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
+// Keep an absolute deadline across unrelated messages. Round a fractional
+// millisecond up so the pump never polls while waiting for the last fraction.
+fn frame_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
+    deadline.map_or(INFINITE, |at| {
+        at.saturating_duration_since(now).as_nanos().div_ceil(1_000_000) as u32
+    })
+}
+
+// A nested native pump may have inspected a queued message without removing it.
+fn wait_for_messages(timeout: u32) -> WAIT_EVENT {
+    unsafe { MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+}
+
+// The factory watches the desktop for visibility changes, not individual swap
+// chains. Stop notifications before the pump destroys their destination.
+struct OcclusionWatch {
+    factory: IDXGIFactory2,
+    cookie: u32,
+}
+
+impl Drop for OcclusionWatch {
+    fn drop(&mut self) {
+        unsafe { self.factory.UnregisterOcclusionStatus(self.cookie) };
+    }
+}
+
+#[derive(PartialEq)]
+enum WakeState {
+    Idle,
+    Posted,
+    Deferred,
+}
+
+struct UiWake {
+    hwnd: usize,
+    state: WakeState,
+}
+
+static UI_WAKE: Mutex<UiWake> = Mutex::new(UiWake { hwnd: 0, state: WakeState::Idle });
+
+pub(crate) fn post_ui_wake() {
+    // Keep the handle valid through the asynchronous post, including during teardown.
+    let mut wake = UI_WAKE.lock().unwrap();
+    if wake.state != WakeState::Idle {
+        return;
+    }
+    let hwnd = HWND(wake.hwnd as *mut c_void);
+    wake.state = if wake.hwnd != 0 && unsafe {
+        PostMessageW(Some(hwnd), WM_UI_WAKE, WPARAM(0), LPARAM(0)).is_ok()
+    } {
+        WakeState::Posted
+    } else {
+        // Before startup, or if the message queue is full, the pump will run
+        // before it can block. Keep the work until then.
+        WakeState::Deferred
+    };
+}
+
+fn take_deferred_wake() -> bool {
+    let mut wake = UI_WAKE.lock().unwrap();
+    if wake.state != WakeState::Deferred {
+        return false;
+    }
+    wake.state = WakeState::Idle;
+    true
+}
+
+struct UiWakeWindow(HWND);
+
+impl UiWakeWindow {
+    fn new() -> Self {
+        const CLASS: PCWSTR = w!("MakepadUiWake");
+        static REGISTER: Once = Once::new();
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+        REGISTER.call_once(|| {
+            let class = WNDCLASSEXW {
+                cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(Self::window_proc),
+                hInstance: instance,
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassExW(&class) }, 0, "registering UI wake window");
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(), CLASS, PCWSTR::null(), WS_OVERLAPPED,
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance), None,
+            )
+        }.expect("creating UI wake window");
+        UI_WAKE.lock().unwrap().hwnd = hwnd.0 as usize;
+        Self(hwnd)
+    }
+
+    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_UI_WAKE => {
+                let mut wake = UI_WAKE.lock().unwrap();
+                if wake.hwnd == hwnd.0 as usize && wake.state == WakeState::Posted {
+                    // A nested message pump may be inside a platform op or an
+                    // application callback. Let the outer callback drain it.
+                    let ready = WIN32_APP.with(|app| app.try_borrow().is_ok_and(|app| {
+                        app.as_ref().is_some_and(|app| app.event_callback.is_some())
+                    }));
+                    if ready {
+                        // Re-arm before draining so producers racing the drain post again.
+                        wake.state = WakeState::Idle;
+                        drop(wake);
+                        Win32App::do_callback(Win32Event::Signal);
+                    } else {
+                        wake.state = WakeState::Deferred;
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DXGI_OCCLUSION => {
+                OCCLUSION_CHANGED.set(true);
+                post_ui_wake();
+                LRESULT(0)
+            }
+            WM_CLOSE => LRESULT(0), // Only the pump owns this window.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+}
+
+impl Drop for UiWakeWindow {
+    fn drop(&mut self) {
+        let mut wake = UI_WAKE.lock().unwrap();
+        wake.hwnd = 0;
+        if wake.state == WakeState::Posted {
+            wake.state = WakeState::Deferred;
+        }
+        drop(wake);
+        unsafe { DestroyWindow(self.0).unwrap() };
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use crate::windows::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        UI::WindowsAndMessaging::{MSG, PM_NOREMOVE},
+    };
+
+    #[test]
+    fn messages_do_not_restart_a_deferred_frame_or_poll_before_it_is_due() {
+        let now = Instant::now();
+        let deadline = Some(now + std::time::Duration::from_micros(33_333));
+        assert_eq!(frame_wait_ms(deadline, now), 34);
+        assert_eq!(frame_wait_ms(deadline, now + std::time::Duration::from_millis(33)), 1);
+        assert_eq!(frame_wait_ms(deadline, now + std::time::Duration::from_millis(34)), 0);
+        assert_eq!(frame_wait_ms(None, now), INFINITE);
+    }
+
+    fn dispatch_wake(hwnd: HWND) -> bool {
+        let mut msg = MSG::default();
+        unsafe {
+            if PeekMessageW(&mut msg, Some(hwnd), WM_UI_WAKE, WM_UI_WAKE, PM_REMOVE) == FALSE {
+                return false;
+            }
+            DispatchMessageW(&msg);
+        }
+        true
+    }
+
+    #[test]
+    fn ui_wake_survives_startup_nested_dispatch_and_window_replacement() {
+        post_ui_wake();
+        let window = UiWakeWindow::new();
+        assert!(take_deferred_wake());
+
+        // Simulate a native modal pump running inside a borrowed platform op.
+        WIN32_APP.with(|app| {
+            let _busy = app.borrow_mut();
+            std::thread::spawn(|| {
+                for _ in 0..100 {
+                    post_ui_wake();
+                }
+            }).join().unwrap();
+            assert!(dispatch_wake(window.0));
+            post_ui_wake();
+            assert!(!dispatch_wake(window.0));
+        });
+        assert!(take_deferred_wake());
+        assert!(!take_deferred_wake());
+
+        post_ui_wake();
+        drop(window);
+        let replacement = UiWakeWindow::new();
+        assert!(take_deferred_wake());
+        post_ui_wake();
+        let mut msg = MSG::default();
+        assert!(unsafe {
+            PeekMessageW(&mut msg, Some(replacement.0), WM_UI_WAKE, WM_UI_WAKE, PM_NOREMOVE)
+        }.as_bool());
+        assert_eq!(wait_for_messages(0), WAIT_OBJECT_0);
+        assert!(dispatch_wake(replacement.0));
+        assert!(take_deferred_wake());
+    }
+}
 
 /// PSESS: the caption's light/dark appearance (`Cx::set_window_dark_appearance`):
 /// 0 until the app picks a theme (the system's light caption), 1 light, 2 dark.
@@ -240,8 +470,8 @@ pub struct Win32App {
     pub(super) window_handles: Vec<(WindowId, HWND)>,
     pub time: Win32Time,
     pub timers: Vec<Win32Timer>,
-    pub was_signal_poll: bool,
     pub event_flow: EventFlow,
+    pub(super) frame_deadline: Option<Instant>,
     pub dpi_functions: DpiFunctions,
     pub current_cursor: Option<MouseCursor>,
     /// PSESS: the cursor handle on screen for `current_cursor` and the theme tone.
@@ -259,7 +489,6 @@ pub enum Win32Timer {
     Timer {win32_id: usize, timer_id: u64, interval: f64, repeats: bool},
     Resize {win32_id: usize},
     DragDrop {win32_id: usize},
-    SignalPoll {win32_id: usize},
 }
 
 pub struct Win32Time{
@@ -330,11 +559,11 @@ impl Win32App {
         let win32_app = Win32App {
             start_dragging_items: None,
             window_class_name,
-            was_signal_poll: false,
             time: Win32Time::new(),
             event_callback: Some(event_callback),
             pending_events: PendingWindowState::default(),
             event_flow: EventFlow::Poll,
+            frame_deadline: None,
             all_windows: Vec::new(),
             window_handles: Vec::new(),
             timers: Vec::new(),
@@ -350,39 +579,45 @@ impl Win32App {
         win32_app
     }
     
-    pub fn event_loop() {
+    pub fn event_loop(factory: IDXGIFactory2) {
+        let wake_window = UiWakeWindow::new();
+        // DXGI implementations without notifications still get visibility
+        // probes on ordinary window activity (show, restore, focus, paint).
+        let _watch = unsafe { factory.RegisterOcclusionStatusWindow(wake_window.0, WM_DXGI_OCCLUSION) }
+            .ok().map(|cookie| OcclusionWatch { factory, cookie });
         unsafe {
             loop {
-                let event_flow = with_win32_app(|app| app.event_flow.clone());
-                match event_flow {
-                    EventFlow::Wait => {
-                        let mut msg = std::mem::MaybeUninit::uninit();
-                        let ret = GetMessageW(msg.as_mut_ptr(), None, 0, 0);
-                        if ret.0 <= 0 {
-                            break;
-                        }
-                        else {
-                            let msg = msg.assume_init();
-                            let _ = TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                            if !with_win32_app(|app| app.was_signal_poll()) {
-                                Win32App::do_callback(Win32Event::Paint);
-                            }
-                        }
+                if take_deferred_wake() {
+                    Win32App::do_callback(Win32Event::Signal);
+                    Win32App::poll_start_drag_drop();
+                    continue;
+                }
+                let (flow, deadline) = with_win32_app(|app| (app.event_flow, app.frame_deadline));
+                if flow == EventFlow::Exit {
+                    break;
+                }
+                if flow == EventFlow::Wait {
+                    let timeout = frame_wait_ms(deadline, Instant::now());
+                    // Peek below dispatches synchronous messages and returns
+                    // even if they schedule a frame without posting a message.
+                    if timeout != 0 && wait_for_messages(timeout) == WAIT_FAILED {
+                        error!("Waiting for Windows messages failed: {}", std::io::Error::last_os_error());
+                        break;
                     }
-                    EventFlow::Poll => {
-                        let mut msg = std::mem::MaybeUninit::uninit();
-                        let ret = PeekMessageW(msg.as_mut_ptr(), None, 0, 0, PM_REMOVE);
-                        if ret == FALSE {
-                            Win32App::do_callback(Win32Event::Paint)
-                        }
-                        else {
-                            let msg = msg.assume_init();
-                            let _ = TranslateMessage(&msg);
-                            DispatchMessageW(&msg);
-                        }
+                }
+                let mut msg = std::mem::MaybeUninit::uninit();
+                if PeekMessageW(msg.as_mut_ptr(), None, 0, 0, PM_REMOVE) == FALSE {
+                    Win32App::do_callback(Win32Event::Paint);
+                } else {
+                    let msg = msg.assume_init();
+                    if msg.message == WM_QUIT {
+                        break;
                     }
-                    EventFlow::Exit => break,
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if flow == EventFlow::Wait && msg.hwnd != wake_window.0 {
+                        Win32App::do_callback(Win32Event::Paint);
+                    }
                 }
                 Win32App::poll_start_drag_drop();
             }
@@ -407,6 +642,8 @@ impl Win32App {
                         WindowStateChange::Focus(window_id, false) => Win32Event::AppLostFocus(window_id),
                         WindowStateChange::Geometry(change) => Win32Event::WindowGeomChange(change),
                     };
+                } else if take_deferred_wake() {
+                    event = Win32Event::Signal;
                 } else {
                     break;
                 }
@@ -446,10 +683,6 @@ impl Win32App {
                             hit_timer = Some(app.timers[slot].clone());
                             break;
                         },
-                        Win32Timer::SignalPoll {win32_id, ..} => if win32_id == in_win32_id {
-                            hit_timer = Some(app.timers[slot].clone());
-                            break;
-                        }
                         _ => ()
                     }
                 };
@@ -472,24 +705,8 @@ impl Win32App {
                 Win32Timer::DragDrop {..} => {
                     Win32App::do_callback(Win32Event::Paint);
                 },
-                Win32Timer::SignalPoll {..} => {
-                    Win32App::do_callback(
-                        Win32Event::Signal
-                    );
-                    with_win32_app(|app| app.was_signal_poll = true);
-                }
                 _ => ()
             }
-        }
-    }
-    
-    pub fn was_signal_poll(&mut self) -> bool {
-        if self.was_signal_poll {
-            self.was_signal_poll = false;
-            true
-        }
-        else {
-            false
         }
     }
     
@@ -508,19 +725,7 @@ impl Win32App {
     pub fn start_timer(&mut self, timer_id: u64, interval: f64, repeats: bool) {
         let slot = self.get_free_timer_slot();
         let win32_id = unsafe {SetTimer(None, 0, (interval * 1000.0) as u32, Some(Self::timer_proc))};
-        if timer_id == 0{
-            self.timers[slot] = Win32Timer::SignalPoll {
-                win32_id: win32_id,
-            };
-        }
-        else{
-            self.timers[slot] = Win32Timer::Timer {
-                timer_id: timer_id,
-                win32_id: win32_id,
-                interval: interval,
-                repeats: repeats
-            };
-        }
+        self.timers[slot] = Win32Timer::Timer { timer_id, win32_id, interval, repeats };
     }
     
     pub fn stop_timer(&mut self, which_timer_id: u64) {
@@ -589,12 +794,6 @@ impl Win32App {
                 }
             })
         }
-    }
-    
-    pub fn start_signal_poll(&mut self) {
-        let slot = self.get_free_timer_slot();
-        let win32_id = unsafe {SetTimer(None, 0, 8 as u32, Some(Self::timer_proc))};
-        self.timers[slot] = Win32Timer::SignalPoll {win32_id: win32_id};
     }
     
     pub fn stop_resize(&mut self) {
@@ -886,16 +1085,6 @@ pub fn encode_wide(string: impl AsRef<OsStr>) -> Vec<u16> {
     string.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/*
-pub fn post_signal_to_hwnd(hwnd:HWND, signal:Signal){
-    unsafe{PostMessageW(
-        hwnd,
-        WM_USER,
-        WPARAM(((signal.0.0)&0xffff_ffff) as usize),
-        LPARAM(((signal.0.0>>32)&0xffff_ffff) as isize),
-    )};
-}
-*/
 pub struct DpiFunctions {
     get_dpi_for_window: Option<GetDpiForWindow>,
     get_dpi_for_monitor: Option<GetDpiForMonitor>,

@@ -27,6 +27,7 @@ pub enum IosEvent {
     SurfaceReady,
     SurfaceResumed,
     SurfaceSuspended,
+    Visibility(bool),
     SurfaceMemoryWarning,
     AccessibilityStatus,
     AccessibilityActivate { id: u64, handled: Rc<Cell<bool>> },

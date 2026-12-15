@@ -11,6 +11,7 @@ mod live_prims;
 #[macro_use]
 mod cx;
 mod cx_api;
+mod frame_pacer;
 mod frame_trace;
 #[cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(linux_direct), not(target_env = "ohos")), test))]
 mod ime_composer;

@@ -919,6 +919,8 @@ impl Cx {
     pub fn spawner(&self) -> &Spawner {
         #[cfg(target_os = "ios")]
         self.ios_spawner_requested();
+        #[cfg(target_os = "macos")]
+        self.macos_spawner_requested();
         &self.spawner
     }
 

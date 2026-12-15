@@ -31,14 +31,17 @@ macro_rules! call_method {
 
         let method = std::ffi::CString::new($method).unwrap();
         let sig = std::ffi::CString::new($sig).unwrap();
-        let class = get_object_class($env, $obj);
+        let object = $obj;
+        let class = get_object_class($env, object);
 
         assert!(!class.is_null());
 
         let method = get_method_id($env, class, method.as_ptr() as _, sig.as_ptr() as _);
         assert!(!method.is_null());
 
-        call_object_method($env, $obj, method, $($args,)*)
+        // Attached native threads have no Java return boundary to free locals.
+        (**$env).DeleteLocalRef.unwrap()($env, class);
+        call_object_method($env, object, method, $($args,)*)
     }};
 }
 

@@ -55,10 +55,15 @@ modal geometry share that allocation.
 
 Pressing Home or losing the window Surface stops the display clock, including
 on Android 7–9. Pending redraws wait for both a resumed activity and a usable
-Surface. Notifications, connection events and model timers can still wake the
-app without running a rendering loop. On return, repeating timers skip missed
-ticks instead of replaying them. See the vendored
+Surface. An idle foreground screen also waits for input, a timer or a redraw.
+Notifications and connection events can still wake the app. On return, repeating
+timers skip missed ticks instead of replaying them. See the vendored
 [Surface lifetime constraint](../packages/gui-platform/vendor/makepad-platform/VENDORED.md#android-surface-lifetime).
+
+Going Home stops live terminal and log viewing when the activity stops.
+Chats keep a two-second grace for quick switches. Remote commands and agent
+turns keep running. On return, the app reattaches to running terminals and
+catches up on missed chat messages.
 
 ## Verify screen-reader support
 
@@ -125,6 +130,9 @@ owns no networking. Its silent, ongoing notification on the low-importance
 offers Pause or Resume and Stop. Those actions reach the app as
 `PlatformEvent::TailnetControl`. Pause disconnects until Resume, or until the
 app restarts; Stop turns Embedded Tailscale off.
+
+Going Home does not disconnect the node. The background status display
+can lag by up to a minute. Returning to the app checks stale status immediately.
 
 - Android 12+ refuses a foreground-service start from the background. The
   service then starts the next time the activity resumes, and the connection

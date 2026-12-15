@@ -513,6 +513,11 @@ pub struct ToWasmAppGotFocus {}
 pub struct ToWasmAppLostFocus {}
 
 #[derive(ToWasm)]
+pub struct ToWasmVisibility {
+    pub hidden: bool,
+}
+
+#[derive(ToWasm)]
 pub struct ToWasmHTTPResponse {
     pub request_id_lo: u32,
     pub request_id_hi: u32,

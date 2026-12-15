@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::common::{Route, UiContext};
 
 pub use panel::{SettingsPanel, SettingsPanelAction, SettingsPanelRef, SettingsPanelWidgetRefExt};
+pub(crate) use model::preferences::graphics_frame_rate;
 pub(crate) use model::usage as usage_model;
 
 pub fn live_design(cx: &mut makepad_widgets::Cx) {

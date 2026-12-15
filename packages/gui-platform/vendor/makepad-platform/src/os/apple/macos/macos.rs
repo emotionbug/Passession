@@ -1,4 +1,5 @@
 use crate::os::apple::surface_present::{self, SurfaceKey, SurfacePresenter};
+use super::wake;
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {
@@ -8,7 +9,7 @@ extern "C" {
 use {
     std::{
         rc::Rc,
-        cell::RefCell,
+        cell::{Cell, RefCell},
         time::Instant
     },
     makepad_objc_sys::{
@@ -28,7 +29,8 @@ use {
                     macos_app::{
                         MacosApp,
                         with_macos_app,
-                        init_macos_app_global
+                        init_macos_app_global,
+                        post_ui_wake,
                     },
                     macos_window::MacosWindow
                 },
@@ -62,6 +64,7 @@ pub struct MetalWindow {
     pub window_id: WindowId,
     pub window_geom: WindowGeom,
     surface: SurfacePresenter,
+    retry_frame: bool,
     backing_generation: u64,
     pub cocoa_window: Box<MacosWindow>,
 }
@@ -93,6 +96,7 @@ impl MetalWindow {
         MetalWindow {
             window_id,
             surface,
+            retry_frame: false,
             backing_generation: cocoa_window.backing_generation,
             window_geom: cocoa_window.get_window_geom(),
             cocoa_window
@@ -133,6 +137,10 @@ impl Cx {
         }
     }
     
+    pub(crate) fn macos_spawner_requested(&self) {
+        if !self.os.spawner_requested.replace(true) { post_ui_wake(); }
+    }
+
     pub fn event_loop(cx: Rc<RefCell<Cx >>) {
         
         cx.borrow_mut().self_ref = Some(cx.clone());
@@ -157,18 +165,43 @@ impl Cx {
                 let mut cx_ref = cx.borrow_mut();
                 let mut metal_cx = metal_cx.borrow_mut();
                 let mut metal_windows = metal_windows.borrow_mut();
-                let event_flow = cx_ref.cocoa_event_callback(event, &mut metal_cx, &mut metal_windows);
-                let executor = cx_ref.executor.take().unwrap();
-                drop(cx_ref);
-                executor.run_until_stalled();
-                let mut cx_ref = cx.borrow_mut();
-                cx_ref.executor = Some(executor);
-                event_flow
+                let work = match &event {
+                    MacosEvent::Wake(work) => *work,
+                    _ => 0,
+                };
+                if cx_ref.cocoa_event_callback(event, &mut metal_cx, &mut metal_windows) == EventFlow::Exit {
+                    return EventFlow::Exit;
+                }
+                if cx_ref.os.spawner_requested.get() {
+                    with_macos_app(MacosApp::start_executor_timer);
+                    let executor = cx_ref.executor.take().unwrap();
+                    drop(cx_ref);
+                    executor.run_until_stalled();
+                    cx_ref = cx.borrow_mut();
+                    cx_ref.executor = Some(executor);
+                }
+                if work != 0 {
+                    if cx_ref.handle_platform_ops(&mut metal_windows) == EventFlow::Exit {
+                        cx_ref.call_event_handler(&Event::Shutdown);
+                        return EventFlow::Exit;
+                    }
+                    let tick = work & wake::DISPLAY != 0 && with_macos_app(|app| app.animation_active());
+                    cx_ref.paint_macos(&mut metal_windows, &mut metal_cx, tick);
+                }
+
+                // Mutating AppKit during a responder callback can re-enter Cx.
+                // Post one turn for its work, including ops queued during Draw.
+                if !cx_ref.platform_ops.is_empty() || !cx_ref.os.ime_cancel.is_empty() || !cx_ref.os.ime_notify.is_empty()
+                    || (work == 0 && (cx_ref.macos_needs_paint() || !cx_ref.new_next_frames.is_empty())
+                        && (!with_macos_app(|app| app.paced_frame_pending())
+                            || cx_ref.frame_pacer.delay(Instant::now()).is_zero()))
+                {
+                    EventFlow::Poll
+                } else {
+                    EventFlow::Wait
+                }
             }
         }));
-        // lets set our signal poll timer
-        // final bit of initflow
-        with_macos_app(|app| app.start_timer(0, 0.008, true));
         
         cx.borrow_mut().call_event_handler(&Event::Startup);
         cx.borrow_mut().redraw_all();
@@ -176,7 +209,6 @@ impl Cx {
     }
     
     pub (crate) fn handle_repaint(&mut self, metal_windows: &mut [MetalWindow], metal_cx: &mut MetalCx, display_tick: bool) {
-        self.present_surface_windows(metal_windows);
         let started = self.frame_trace.as_ref().map(|_| Instant::now());
         let mut rendered = 0;
         let mut passes_todo = std::mem::take(&mut self.os.passes_todo);
@@ -195,9 +227,13 @@ impl Cx {
                         let sync = metal_window.cocoa_window.in_live_resize();
                         let surface = &mut metal_window.surface;
                         let slot = match surface.acquire(key, display_tick, visible, self.frame_trace.as_deref()) {
-                            Ok(Some(slot)) => slot,
+                            Ok(Some(slot)) => {
+                                metal_window.retry_frame = false;
+                                slot
+                            }
                             Ok(None) => continue,
                             Err(reason) => {
+                                metal_window.retry_frame = true;
                                 surface.retry_frame(key, reason);
                                 continue;
                             }
@@ -211,6 +247,7 @@ impl Cx {
                             Ok(())
                         });
                         if let Err(reason) = result {
+                            metal_window.retry_frame = true;
                             surface.retry_frame(key, reason);
                             self.passes[*pass_id].paint_dirty = true;
                         }
@@ -235,25 +272,16 @@ impl Cx {
         }
     }
 
-    fn present_surface_windows(&mut self, windows: &mut [MetalWindow]) -> bool {
-        let mut repaint = false;
+    fn present_surface_windows(&mut self, windows: &mut [MetalWindow]) {
         for window in windows {
-            let pass = self.windows[window.window_id].main_pass_id;
-            match window.surface.present(window.cocoa_window.view, self.frame_trace.as_deref()) {
-                Ok(false) => (),
-                Ok(true) => {
-                    repaint |= pass.is_some_and(|pass| self.passes[pass].paint_dirty);
-                }
-                Err(reason) => {
-                    window.surface.retry_present(reason);
-                    if let Some(pass) = pass {
-                        self.passes[pass].paint_dirty = true;
-                        repaint = true;
-                    }
+            if let Err(reason) = window.surface.present(window.cocoa_window.view, self.frame_trace.as_deref()) {
+                window.retry_frame = true;
+                window.surface.retry_present(reason);
+                if let Some(pass) = self.windows[window.window_id].main_pass_id {
+                    self.passes[pass].paint_dirty = true;
                 }
             }
         }
-        repaint
     }
     
     pub (crate) fn handle_networking_events(&mut self) {
@@ -274,17 +302,23 @@ impl Cx {
         metal_cx: &mut MetalCx,
         metal_windows: &mut Vec<MetalWindow>
     ) -> EventFlow {
-        if let EventFlow::Exit = self.handle_platform_ops(metal_windows) {
-            self.call_event_handler(&Event::Shutdown);
-            return EventFlow::Exit
-        }
-        match &event {
-            MacosEvent::Timer(te) => {
-                if te.timer_id == 0 {
-                    if self.screenshot_requests.len()>0{
-                        self.repaint_windows();
+        match event {
+            MacosEvent::Wake(work) => {
+                if work & wake::RESUME != 0 {
+                    self.frame_pacer.reset();
+                    with_macos_app(|app| app.set_animation_screen(None, None));
+                    for window in metal_windows.iter_mut() {
+                        window.surface.invalidate();
+                        if let Some(pass) = self.windows[window.window_id].main_pass_id { self.repaint_pass(pass); }
                     }
-                    // check signals
+                }
+                if work & wake::UI != 0 {
+                    // In particular create startup windows before delivering
+                    // signals raised while the app was still launching.
+                    if self.handle_platform_ops(metal_windows) == EventFlow::Exit {
+                        self.call_event_handler(&Event::Shutdown);
+                        return EventFlow::Exit;
+                    }
                     if SignalToUI::check_and_clear_ui_signal() {
                         self.handle_media_signals();
                         self.call_event_handler(&Event::Signal);
@@ -296,14 +330,11 @@ impl Cx {
                         self.call_event_handler(&Event::LiveEdit);
                         self.redraw_all();
                     }
+                    // Studio may have just queued a screenshot in handle_live_edit.
+                    if !self.screenshot_requests.is_empty() { self.repaint_windows(); }
                     self.handle_networking_events();
-                    return self.cocoa_event_callback(MacosEvent::Paint, metal_cx, metal_windows);
                 }
             }
-            _ => ()
-        }
-        //self.process_desktop_pre_event(&mut event);
-        match event {
             MacosEvent::AppGotFocus(window_id) => { // repaint all window passes. Metal sometimes doesnt flip buffers when hidden/no focus
                 self.set_window_keyboard_focus(window_id, true);
                 for window in metal_windows.iter_mut() {
@@ -349,7 +380,7 @@ impl Cx {
                 // ok lets not redraw all, just this window
                 self.call_event_handler(&Event::WindowGeomChange(re));
                 if resize {
-                    return self.paint_macos(metal_windows, metal_cx, false);
+                    self.paint_macos(metal_windows, metal_cx, false);
                 }
             }
             MacosEvent::WindowClosed(wc) => {
@@ -369,26 +400,6 @@ impl Cx {
                         return EventFlow::Exit
                     }
                 }
-            }
-            MacosEvent::SurfaceReady => {
-                if self.present_surface_windows(metal_windows) {
-                    // A render was coalesced behind this GPU frame. Queue the latest
-                    // work now rather than waiting for the polling timer; don't
-                    // advance animation time except on CVDisplayLink ticks.
-                    return self.cocoa_event_callback(MacosEvent::Paint, metal_cx, metal_windows);
-                }
-                return EventFlow::Wait;
-            }
-            MacosEvent::SurfaceWake => {
-                with_macos_app(|app| app.set_animation_screen(None));
-                for window in metal_windows.iter_mut() {
-                    window.surface.invalidate();
-                    if let Some(pass) = self.windows[window.window_id].main_pass_id { self.repaint_pass(pass); }
-                }
-                return self.cocoa_event_callback(MacosEvent::Paint, metal_cx, metal_windows);
-            }
-            MacosEvent::Paint | MacosEvent::DisplayFrame => {
-                return self.paint_macos(metal_windows, metal_cx, matches!(event, MacosEvent::DisplayFrame));
             }
             MacosEvent::MouseDown(mut e) => {
                 self.dpi_override_scale(&mut e.abs, e.window_id);
@@ -474,63 +485,76 @@ impl Cx {
             MacosEvent::TextCut(window_id, e) => {
                 self.call_window_event_handler(window_id, &Event::TextCut(e))
             }
-            MacosEvent::Timer(e) => {
-                self.call_event_handler(&Event::Timer(e));
-                return EventFlow::Wait;
-            }
+            MacosEvent::Timer(e) => self.call_event_handler(&Event::Timer(e)),
             MacosEvent::MacosMenuCommand(e) => {
                 self.call_event_handler(&Event::MacosMenuCommand(e))
             }
         }
         
-        //if self.any_passes_dirty() || self.need_redrawing()/* || self.new_next_frames.len() != 0*/ || paint_dirty {
-        // the timer is the primary wait flow   
-        EventFlow::Poll
-        //} else {
-         //   EventFlow::Wait
-       // }
-    }
-
-    fn paint_macos(&mut self, windows: &mut [MetalWindow], metal_cx: &mut MetalCx, display_tick: bool) -> EventFlow {
-        if display_tick && !self.new_next_frames.is_empty() {
-            self.call_next_frame_event(with_macos_app(|app| app.time_now()));
-        }
-        if self.need_redrawing() {
-            self.call_draw_event();
-            self.mtl_compile_shaders(metal_cx);
-        }
-        self.handle_repaint(windows, metal_cx, display_tick);
-        let screen = (!self.new_next_frames.is_empty())
-            .then(|| Self::animation_screen(windows))
-            .or_else(|| windows.iter().find_map(|window| {
-                (window.surface.needs_display_tick() && window.visible())
-                    .then(|| unsafe { msg_send![window.cocoa_window.window, screen] })
-            }));
-        with_macos_app(|app| app.set_animation_screen(screen));
         EventFlow::Wait
     }
 
-    fn animation_screen(windows: &[MetalWindow]) -> ObjcId {
+    pub(super) fn macos_needs_paint(&self) -> bool {
+        self.need_redrawing() || self.demo_time_repaint || self.any_passes_dirty()
+    }
+
+    fn paint_macos(&mut self, windows: &mut [MetalWindow], metal_cx: &mut MetalCx, display_tick: bool) {
+        // Publish completed surfaces even if the next draw is still gated.
+        self.present_surface_windows(windows);
+        let paced = self.frame_pacer.hz() != 0;
+        if paced && (self.macos_needs_paint() || !self.new_next_frames.is_empty()) {
+            let now = Instant::now();
+            let delay = self.frame_pacer.delay(now);
+            if !delay.is_zero() && with_macos_app(|app| app.paced_frame_pending()) { return; }
+            let screen = Self::animation_screen(windows, true);
+            if screen.is_none() || !delay.is_zero() {
+                with_macos_app(|app| app.set_animation_screen(screen, Some(now + delay)));
+                return;
+            }
+            self.frame_pacer.record(now);
+        }
+        // A UI wake or live resize may win the race with the one-shot timer.
+        // Deliver the animation on that same frame rather than starving it.
+        let display_tick = display_tick || paced;
+        if display_tick && !self.new_next_frames.is_empty() {
+            self.call_next_frame_event(with_macos_app(|app| app.time_now()));
+        }
+        if self.macos_needs_paint() {
+            if self.need_redrawing() {
+                self.call_draw_event();
+                self.mtl_compile_shaders(metal_cx);
+            }
+            self.handle_repaint(windows, metal_cx, display_tick);
+        }
+        // Damage behind an in-flight frame waits for its completion, not for
+        // a timer. Only animation, a redraw from Draw, or a retry needs ticks.
+        let animate = !self.new_next_frames.is_empty() || self.need_redrawing();
+        let screen = Self::animation_screen(windows, animate);
+        let deadline = (screen.is_some() && self.frame_pacer.hz() != 0).then(|| {
+            let now = Instant::now();
+            now + self.frame_pacer.delay(now)
+        });
+        with_macos_app(|app| app.set_animation_screen(screen, deadline));
+    }
+
+    fn animation_screen(windows: &[MetalWindow], animate: bool) -> Option<ObjcId> {
         unsafe {
-            let mut first = nil;
+            let mut first = None;
             for window in windows {
+                if !animate && !window.retry_frame && !window.surface.needs_display_tick() { continue; }
+                let size = window.window_geom.inner_size;
+                if size.x <= 0.0 || size.y <= 0.0 || !window.visible() { continue; }
                 let native = window.cocoa_window.window;
                 let screen: ObjcId = msg_send![native, screen];
-                if screen == nil {
-                    continue;
-                }
+                if screen == nil { continue; }
                 let is_key: BOOL = msg_send![native, isKeyWindow];
-                if is_key == YES {
-                    return screen;
-                }
-                if first == nil {
-                    first = screen;
-                }
+                if is_key == YES { return Some(screen); }
+                first.get_or_insert(screen);
             }
             first
         }
     }
-    
+
     fn dpi_override_scale(&self, pos:&mut DVec2, window_id:WindowId){
         *pos = self.windows[window_id].remap_dpi_override(*pos)
     }
@@ -634,7 +658,15 @@ impl Cx {
                     with_macos_app(|app| app.start_timer(timer_id, interval, repeats));
                 },
                 CxOsOp::StopTimer(timer_id) => {
-                    with_macos_app(|app| app.stop_timer(timer_id));
+                    // Ops are popped newest first. Cancel a not-yet-started
+                    // interval here rather than installing an orphan timer.
+                    if let Some(index) = self.platform_ops.iter().position(|op|
+                        matches!(op, CxOsOp::StartTimer { timer_id: id, .. } if *id == timer_id)
+                    ) {
+                        self.platform_ops.remove(index);
+                    } else {
+                        with_macos_app(|app| app.stop_timer(timer_id));
+                    }
                 },
                 CxOsOp::StartDragging(items) => {
                     //  lets start dragging on the right window
@@ -745,6 +777,7 @@ impl CxOsApi for Cx {
 
 #[derive(Default)]
 pub struct CxOs {
+    spawner_requested: Cell<bool>,
     pub(crate) text_inputs: Vec<(WindowId, Rc<RefCell<crate::ime_composer::ImeComposer>>)>,
     pub(crate) ime_cancel: Vec<WindowId>,
     pub(crate) ime_notify: Vec<(WindowId, Area, TextImeEvent)>,

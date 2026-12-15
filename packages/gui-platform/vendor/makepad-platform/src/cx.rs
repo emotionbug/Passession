@@ -85,6 +85,7 @@ pub struct Cx {
     pub(crate) timer_owner: Option<crate::cx_api::TimerOwner>,
     pub(crate) timer_owners: HashMap<u64, (crate::cx_api::TimerOwner, bool)>,
     pub (crate) next_frame_id: u64,
+    pub(crate) frame_pacer: crate::frame_pacer::FramePacer,
     pub(crate) frame_trace: Option<Box<crate::frame_trace::FrameTrace>>,
     
     pub keyboard: CxKeyboard,
@@ -300,6 +301,7 @@ impl Cx {
             timer_owner: None,
             timer_owners: HashMap::new(),
             next_frame_id: 1,
+            frame_pacer: Default::default(),
             frame_trace: crate::frame_trace::FrameTrace::new(),
             
             keyboard: Default::default(),

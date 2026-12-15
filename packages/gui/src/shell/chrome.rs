@@ -346,6 +346,7 @@ pub(super) fn draw_live(
         insets.right.to_bits(),
         insets.keyboard.to_bits(),
         u64::from(insets.keyboard_visible),
+        u64::from(shell.data.asleep || shell.data.window_hidden()),
     ]);
     if shell.layers.chrome.begin(
         cx,
@@ -696,7 +697,8 @@ fn draw_header(
     let has_scripts = workspace
         .as_ref()
         .is_some_and(|w| !j::array(w, "scripts").is_empty());
-    let header_git = !compact && target.as_ref().is_some_and(|t| !t.cwd.is_empty());
+    let header_git = !compact && !shell.data.asleep && !shell.data.window_hidden()
+        && target.as_ref().is_some_and(|t| !t.cwd.is_empty());
     let mut right_widgets: Option<Rect> = None;
     let git_natural = shell.data.chrome.header_git_w;
     // A compact detail view (file, diff, subagent…) leads with Back to the tab it came from.
@@ -926,6 +928,8 @@ fn draw_header(
     }
     if let (Some(slot), Some(target)) = (right_widgets, target.as_ref()) {
         draw_header_git(shell, cx, scope, slot, target);
+    } else {
+        shell.data.hide_header(cx);
     }
 }
 
@@ -1009,6 +1013,7 @@ fn draw_header_git(
     ) else {
         return;
     };
+    shell.data.header_shown = true;
     panels::set_header_target(cx, &git, &open_in, target);
     cx.begin_turtle(
         Walk::abs_rect(slot),
@@ -1321,6 +1326,11 @@ fn draw_pane(
 /// Mounts a tab root on first use and queues its retained layer.
 fn place_root(shell: &mut PsessShell, cx: &mut Cx2d, key: &str, r: Rect) {
     if !shell.data.panels.contains_key(key) {
+        if (shell.data.asleep || shell.data.window_hidden())
+            && !shell.dispatch_layout().visible.contains(key)
+        {
+            return;
+        }
         let Some(target) = shell.data.layout.target(key).cloned() else {
             return;
         };
@@ -1356,6 +1366,12 @@ fn place_root(shell: &mut PsessShell, cx: &mut Cx2d, key: &str, r: Rect) {
 
 /// Draws a mounted tab root in its retained layer.
 fn paint_root(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, key: &str, r: Rect) {
+    // A retained slot can be replayed after its window went dormant.
+    if (shell.data.asleep || shell.data.window_hidden())
+        && !shell.dispatch_layout().visible.contains(key)
+    {
+        return;
+    }
     let focused = focused_tab(shell).as_deref() == Some(key);
     let app_active = !shell.data.app_inactive;
     let compact = shell.data.compact;
@@ -1415,6 +1431,14 @@ pub(super) fn sync_panel_activity(shell: &mut PsessShell, cx: &mut Cx) {
     let layout = shell.dispatch_layout();
     if !std::mem::take(&mut shell.data.visibility_sync_pending) {
         return;
+    }
+    if layout.revision.window_hidden || layout.revision.asleep || shell.data.compact
+        || shell.data.page.is_some()
+        || shell.data.layout.selected().is_none_or(|target| target.cwd.is_empty())
+    {
+        shell.data.hide_header(cx);
+    } else if !shell.data.header_shown && shell.data.header_git.is_some() {
+        shell.invalidate_region(cx, crate::shell::ShellRegion::Chrome);
     }
     for (key, panel) in shell.data.panels.iter_mut() {
         let visible = layout.visible.contains(key);

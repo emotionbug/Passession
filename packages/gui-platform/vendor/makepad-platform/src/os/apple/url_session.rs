@@ -56,6 +56,22 @@ pub fn define_web_socket_delegate() -> *const Class {
 }
 
 
+// Completions may arrive after a receiver was dropped (including cancellation).
+fn send_http(sender: &Sender<NetworkResponseItem>, message: NetworkResponseItem) {
+    if sender.send(message).is_ok() {
+        #[cfg(target_os = "ios")]
+        crate::os::apple::ios::ios_wake::post();
+        #[cfg(target_os = "macos")]
+        crate::os::apple::macos::macos_app::post_ui_wake();
+    }
+}
+
+fn send_web_socket(sender: &Sender<WebSocketMessage>, message: WebSocketMessage) -> bool {
+    if sender.send(message).is_err() { return false; }
+    SignalToUI::set_ui_signal();
+    true
+}
+
 struct UrlSessionDataDelegateContext{
     sender: Sender<NetworkResponseItem>,
     request_id: LiveId,
@@ -107,9 +123,7 @@ pub fn define_url_session_data_delegate() -> *const Class {
                 }),
             };
             
-            let _ = context_box.sender.send(message);
-            #[cfg(target_os = "ios")]
-            crate::os::apple::ios::ios_wake::post();
+            send_http(&context_box.sender, message);
             // keep the sender_box
             let _ = Box::into_raw(context_box);
         }
@@ -137,7 +151,7 @@ pub fn define_url_session_data_delegate() -> *const Class {
                         }
                     ),
                 };
-                context_box.sender.send(message).unwrap();
+                send_http(&context_box.sender, message);
             } else {
                 // Indicate that streaming is complete
                 let message = NetworkResponseItem {
@@ -149,10 +163,8 @@ pub fn define_url_session_data_delegate() -> *const Class {
                         body:None
                     }),
                 };
-                context_box.sender.send(message).unwrap();
+                send_http(&context_box.sender, message);
             }
-            #[cfg(target_os = "ios")]
-            crate::os::apple::ios::ios_wake::post();
         }
     }
 
@@ -249,7 +261,7 @@ impl OsWebSocket{
             let handler = objc_block!(move | error: ObjcId | {
                 if error != ptr::null_mut() {
                     let error_str: String = nsstring_to_string(msg_send![error, localizedDescription]);
-                    rx_sender.send(WebSocketMessage::Error(error_str)).unwrap();
+                    send_web_socket(&rx_sender, WebSocketMessage::Error(error_str));
                 }
             });
                        
@@ -305,27 +317,24 @@ impl OsWebSocket{
                 let handler = objc_block!(move | message: ObjcId, error: ObjcId | {
                     if error != ptr::null_mut() {
                         let error_str: String = nsstring_to_string(msg_send![error, localizedDescription]);
-                        rx_sender.send(WebSocketMessage::Error(error_str)).unwrap();
-                        SignalToUI::set_ui_signal();
+                        send_web_socket(&rx_sender, WebSocketMessage::Error(error_str));
                         return;
                     }
                     let ty: usize = msg_send![message, type];
-                    if ty == 0 { // binary
+                    let message = if ty == 0 { // binary
                         let data: ObjcId = msg_send![message, data];
                         let bytes: *const u8 = msg_send![data, bytes];
                         let length: usize = msg_send![data, length];
                         let data_bytes: &[u8] = std::slice::from_raw_parts(bytes, length);
-                        let message = WebSocketMessage::Binary(data_bytes.to_vec());
-                        rx_sender.send(message).unwrap();
-                        SignalToUI::set_ui_signal();
+                        WebSocketMessage::Binary(data_bytes.to_vec())
                     }
                     else { // string
                         let string: ObjcId = msg_send![message, string];
-                        let message = WebSocketMessage::String(nsstring_to_string(string));
-                        rx_sender.send(message).unwrap();
-                        SignalToUI::set_ui_signal();
+                        WebSocketMessage::String(nsstring_to_string(string))
+                    };
+                    if send_web_socket(&rx_sender, message) {
+                        set_message_receive_handler(data_task.clone(), rx_sender.clone());
                     }
-                    set_message_receive_handler(data_task.clone(), rx_sender.clone())
                 });
                 let () = msg_send![*Arc::as_ptr(&data_task2), receiveMessageWithCompletionHandler: &handler];
             }
@@ -425,9 +434,7 @@ impl AppleHttpRequests{
                                 message: error_str
                             })
                         };
-                        networking_sender.send(message).unwrap();
-                        #[cfg(target_os = "ios")]
-                        crate::os::apple::ios::ios_wake::post();
+                        send_http(&networking_sender, message);
                         return;
                     }
                                             
@@ -458,9 +465,7 @@ impl AppleHttpRequests{
                         request_id,
                         response: NetworkResponse::HttpResponse(response)
                     };
-                    networking_sender.send(message).unwrap();
-                    #[cfg(target_os = "ios")]
-                    crate::os::apple::ios::ios_wake::post();
+                    send_http(&networking_sender, message);
                 });
                 
                 let data_task: ObjcId = msg_send![session, dataTaskWithRequest: ns_request completionHandler: &response_handler];

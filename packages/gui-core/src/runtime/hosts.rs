@@ -2153,6 +2153,38 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn mobile_background_coalesces_snapshots_without_holding_replies_or_resume() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, _) = mobile_host();
+                core.hosts.borrow_mut().clear();
+                core.touch();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(matches!(events(&core).as_slice(), [crate::CoreEvent::State { .. }]));
+                set_app_visible(&core, false);
+                for i in 0..10 {
+                    *core.client_id.borrow_mut() = i.to_string();
+                    core.touch();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                core.respond("host", "request", Ok(json!(true)));
+                assert!(matches!(
+                    events(&core).as_slice(),
+                    [crate::CoreEvent::Response { result: Ok(value), .. }] if *value == true
+                ));
+                set_app_visible(&core, true);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(matches!(
+                    events(&core).as_slice(),
+                    [crate::CoreEvent::State { state }] if state["clientId"] == "9"
+                ));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(events(&core).is_empty());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn mobile_silent_partition_expires_after_two_heartbeats_and_sleeps_in_backoff() {
         tokio::task::LocalSet::new()
             .run_until(async {

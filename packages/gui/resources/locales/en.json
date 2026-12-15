@@ -5494,6 +5494,14 @@
           "auto": "System"
         }
       },
+      "graphics": {
+        "label": "Graphics",
+        "hint": "Basic: up to 30 Hz. Low-end: up to 10 Hz. The screen redraws only when something changes.",
+        "options": {
+          "basic": "Basic",
+          "low": "Low-end"
+        }
+      },
       "detailLevel": { "title": "Detail level" },
       "chatOutline": {
         "title": "Chat outline",

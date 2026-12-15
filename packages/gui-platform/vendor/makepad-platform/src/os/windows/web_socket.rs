@@ -37,7 +37,14 @@ impl OsWebSocket{
     }
         
     pub fn open(_socket_id:u64, request: HttpRequest, rx_sender:Sender<WebSocketMessage>)->OsWebSocket{
-        // parse the url
+        // Both ordinary sockets and Studio's live edits use this channel.
+        let deliver = move |message| {
+            if rx_sender.send(message).is_err() {
+                return false;
+            }
+            crate::thread::SignalToUI::set_ui_signal();
+            true
+        };
         let split = request.split_url();
         // strip off any hashes
         // alright we have proto, host, port and hash now
@@ -52,12 +59,12 @@ impl OsWebSocket{
                 
         // lets write the http request
         if stream.is_err(){
-            rx_sender.send(WebSocketMessage::Error("Error connecting websocket tcpstream".into())).unwrap();
+            deliver(WebSocketMessage::Error("Error connecting websocket tcpstream".into()));
             return OsWebSocket{sender:None, stream:None}
         }
         let mut stream = stream.unwrap();
         if write_bytes_to_tcp_stream_no_error(&mut stream, http_request.as_bytes()){
-            rx_sender.send(WebSocketMessage::Error("Error writing request to websocket".into())).unwrap();
+            deliver(WebSocketMessage::Error("Error writing request to websocket".into()));
             return OsWebSocket{sender:None, stream:None}
         }
                 
@@ -94,9 +101,13 @@ impl OsWebSocket{
             let mut web_socket = ServerWebSocket::new();
             let mut done = false;
             let mut first = true;
+            let mut buffer = [0u8; 65535];
             while !done {
-                let mut buffer = [0u8; 65535];
                 match input_stream.read(&mut buffer) {
+                    Ok(0) => {
+                        deliver(WebSocketMessage::Closed);
+                        break;
+                    }
                     Ok(bytes_read) => {
                         if first{
                             first = false;
@@ -107,23 +118,23 @@ impl OsWebSocket{
                                 Ok(ServerWebSocketMessage::Ping(_)) => {
                                     if write_bytes_to_tcp_stream_no_error(&mut input_stream, &SERVER_WEB_SOCKET_PONG_MESSAGE){
                                         done = true;
-                                        let _ = rx_sender.send(WebSocketMessage::Error("Pong message send failed".into()));
+                                        deliver(WebSocketMessage::Error("Pong message send failed".into()));
                                     }
                                 },
                                 Ok(ServerWebSocketMessage::Pong(_)) => {
                                 },
                                 Ok(ServerWebSocketMessage::Text(text)) => {
-                                    if rx_sender.send(WebSocketMessage::String(text.into())).is_err(){
+                                    if !deliver(WebSocketMessage::String(text.into())) {
                                         done = true;
                                     };
                                 },
                                 Ok(ServerWebSocketMessage::Binary(data)) => {
-                                    if rx_sender.send(WebSocketMessage::Binary(data.into())).is_err(){
+                                    if !deliver(WebSocketMessage::Binary(data.into())) {
                                         done = true;
                                     };
                                 },
                                 Ok(ServerWebSocketMessage::Close) => {
-                                    let _ = rx_sender.send(WebSocketMessage::Closed);
+                                    deliver(WebSocketMessage::Closed);
                                     done = true;
                                 },
                                 Err(e) => {
@@ -134,7 +145,7 @@ impl OsWebSocket{
                     }
                     Err(e) => {
                         eprintln!("Failed to receive data: {}", e);
-                        let _ = rx_sender.send(WebSocketMessage::Closed);
+                        deliver(WebSocketMessage::Closed);
                         done = true;
                     }
                 }

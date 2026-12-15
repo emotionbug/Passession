@@ -63,6 +63,9 @@ version = "1.0.0"
 [target.aarch64-apple-tvos-sim.dependencies.makepad-objc-sys]
 version = "1.0.0"
 
+[target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+notify = "9"
+
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 rustix = { version = "1", features = ["event", "fs", "pipe"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }

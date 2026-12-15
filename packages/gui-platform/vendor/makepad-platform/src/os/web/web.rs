@@ -111,9 +111,13 @@ impl Cx {
                 
                 live_id!(ToWasmAnimationFrame) => {
                     let tw = ToWasmAnimationFrame::read_to_wasm(&mut to_wasm);
-                    is_animation_frame = Some(tw.time);
-                    if self.new_next_frames.len() != 0 {
-                        self.call_next_frame_event(tw.time);
+                    let now = std::time::Instant::now();
+                    if self.frame_pacer.delay(now).is_zero() {
+                        self.frame_pacer.record(now);
+                        is_animation_frame = Some(tw.time);
+                        if !self.new_next_frames.is_empty() {
+                            self.call_next_frame_event(tw.time);
+                        }
                     }
                 }
                 
@@ -206,6 +210,17 @@ impl Cx {
                 
                 live_id!(ToWasmAppLostFocus) => {
                     self.call_event_handler(&Event::AppLostFocus);
+                }
+
+                live_id!(ToWasmVisibility) => {
+                    let tw = ToWasmVisibility::read_to_wasm(&mut to_wasm);
+                    if tw.hidden {
+                        self.call_event_handler(&Event::Background);
+                    } else {
+                        self.frame_pacer.reset();
+                        self.call_event_handler(&Event::Foreground);
+                        self.redraw_all();
+                    }
                 }
                 
                 live_id!(ToWasmRedrawAll) => {
@@ -356,7 +371,8 @@ impl Cx {
         self.handle_media_signals();
 
         if self.any_passes_dirty() || self.need_redrawing() || self.new_next_frames.len() != 0 || self.demo_time_repaint{
-            self.os.from_wasm(FromWasmRequestAnimationFrame {});
+            let delay = self.frame_pacer.delay(std::time::Instant::now());
+            self.os.from_wasm(FromWasmRequestAnimationFrame { delay_ms: delay.as_secs_f64() * 1000.0 });
         }
         
         //return wasm pointer to caller
@@ -524,6 +540,7 @@ impl CxOsApi for Cx {
             ToWasmRedrawAll::to_js_code(),
             ToWasmAppGotFocus::to_js_code(),
             ToWasmAppLostFocus::to_js_code(),
+            ToWasmVisibility::to_js_code(),
             ToWasmHTTPResponse::to_js_code(),
             ToWasmHttpRequestError::to_js_code(),
             ToWasmHttpResponseProgress::to_js_code(),
@@ -630,6 +647,8 @@ impl Cx{
 #[link(wasm_import_module = "env")]
 extern "C" {
     pub fn js_time_now()->f64;
+    #[cfg(target_os = "wasi")]
+    pub(crate) fn _post_signal();
 }
 
 #[export_name = "wasm_thread_entrypoint"]

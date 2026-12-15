@@ -948,6 +948,14 @@ impl Widget for ChatRow {
                     self.close_form(cx);
                 }
                 Event::Timer(timer) if form.pump.is_timer(timer).is_some() => self.pump_form(cx),
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                Event::Pause | Event::Background if !form.pump.is_empty() => {
+                    cx.stop_timer(std::mem::take(&mut form.pump));
+                }
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                Event::Foreground | Event::Resume if form.pump.is_empty() && form.expiry.is_empty() => {
+                    form.pump = cx.start_interval(0.016);
+                }
                 Event::Signal => self.pump_form(cx),
                 // A press on the app's own surface takes the keyboard back from the page.
                 Event::MouseDown(_) | Event::TouchUpdate(_) => form.view.blur(),

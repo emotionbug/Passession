@@ -7,5 +7,6 @@ pub mod macos_event;
 pub mod macos_window;
 mod file_drag;
 mod key_equivalent;
+mod wake;
 pub use self::macos::*;
 //pub use self::macos_stdin::*;

@@ -35,16 +35,24 @@ pub fn define_ios_app_delegate() -> *const Class {
         IosApp::set_surface_active(false);
     }
 
+    extern "C" fn app_background(_: &Object, _: Sel, _: ObjcId) {
+        IosApp::enter_background();
+    }
+
     extern "C" fn memory_warning(_: &Object, _: Sel, _: ObjcId) {
         IosApp::do_callback(super::ios_event::IosEvent::SurfaceMemoryWarning);
     }
 
     extern "C" fn scene_active(_: &Object, _: Sel, notification: ObjcId) {
-        IosApp::surface_scene_changed(notification, true);
+        if IosApp::owns_scene(notification) { IosApp::set_surface_active(true); }
     }
 
     extern "C" fn scene_inactive(_: &Object, _: Sel, notification: ObjcId) {
-        IosApp::surface_scene_changed(notification, false);
+        if IosApp::owns_scene(notification) { IosApp::set_surface_active(false); }
+    }
+
+    extern "C" fn scene_background(_: &Object, _: Sel, notification: ObjcId) {
+        if IosApp::owns_scene(notification) { IosApp::enter_background(); }
     }
 
     extern "C" fn voice_over_status_changed(_: &Object, _: Sel, _: ObjcId) {
@@ -62,10 +70,11 @@ pub fn define_ios_app_delegate() -> *const Class {
         );
         decl.add_method(sel!(applicationDidBecomeActive:), app_active as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(applicationWillResignActive:), app_inactive as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(applicationDidEnterBackground:), app_inactive as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(applicationDidEnterBackground:), app_background as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(applicationDidReceiveMemoryWarning:), memory_warning as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(surfaceSceneActivated:), scene_active as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(surfaceSceneSuspended:), scene_inactive as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(surfaceSceneBackground:), scene_background as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(voiceOverStatusChanged:), voice_over_status_changed as extern "C" fn(&Object, Sel, ObjcId));
     }
     

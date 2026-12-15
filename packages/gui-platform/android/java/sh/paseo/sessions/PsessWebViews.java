@@ -29,6 +29,7 @@ final class PsessWebViews {
     private final MainActivity activity;
     private final LongSparseArray<FormView> views = new LongSparseArray<>();
     private boolean closed;
+    private boolean resumed;
 
     PsessWebViews(MainActivity activity) {
         this.activity = activity;
@@ -57,6 +58,17 @@ final class PsessWebViews {
         return false;
     }
 
+    // Pause only this activity's forms, not process-wide WebView timers.
+    void setResumed(boolean value) {
+        if (resumed == value) return;
+        resumed = value;
+        for (int i = 0; i < views.size(); i++) {
+            FormView form = views.valueAt(i);
+            if (resumed) form.onResume();
+            else form.onPause();
+        }
+    }
+
     void create(long id, String html, String bootstrap, int background) {
         activity.runOnUiThread(() -> {
             if (closed) {
@@ -68,6 +80,7 @@ final class PsessWebViews {
                 FormView form = new FormView(id, root, html, bootstrap, background);
                 views.put(id, form);
                 root.addView(form.clip, new FrameLayout.LayoutParams(1, 1));
+                if (!resumed) form.onPause();
             } catch (RuntimeException error) {
                 destroyNow(id);
                 Log.w(TAG, "Cannot create Android WebView", error);

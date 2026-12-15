@@ -62,7 +62,7 @@ pub struct GitActionsButton {
 impl Drop for GitActionsButton {
     fn drop(&mut self) {
         if let Some(checkout) = self.acquired.take() {
-            with_store(|store| store.release_checkout(&checkout.host, &checkout.cwd));
+            with_store(|store| store.release_header(&checkout.host, &checkout.cwd));
         }
     }
 }
@@ -77,10 +77,10 @@ impl GitActionsButton {
         with_store(|store| {
             // The replacement is acquired before the previous one is released.
             if !next.cwd.is_empty() {
-                store.acquire_checkout(cx, ui, &next.host, &next.cwd);
+                store.acquire_header(cx, ui, &next.host, &next.cwd);
             }
             if let Some(previous) = previous {
-                store.release_checkout(&previous.host, &previous.cwd);
+                store.release_header(&previous.host, &previous.cwd);
             }
         });
         if !next.cwd.is_empty() {
@@ -95,7 +95,6 @@ impl Widget for GitActionsButton {
         let Some(ui) = scope.data.get_mut::<UiContext>() else {
             return;
         };
-        self.ensure_bound(cx, ui);
         if let Event::Actions(actions) = event
             && actions
                 .iter()
@@ -350,6 +349,17 @@ impl Widget for GitActionsButton {
 }
 
 impl GitActionsButtonRef {
+    pub(crate) fn unbind(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if let Some(previous) = inner.acquired.take() {
+                with_store(|store| store.release_header(&previous.host, &previous.cwd));
+            }
+            inner.pressed = None;
+            inner.hovered = None;
+            inner.overlay.close(cx);
+        }
+    }
+
     /// Binds the button to a checkout; a no-op while the identity is unchanged.
     pub fn set_workspace(&self, cx: &mut Cx, host_id: &str, workspace_id: &str, cwd: &str) {
         let Some(mut inner) = self.borrow_mut() else {
@@ -410,7 +420,7 @@ pub struct OpenInButton {
     #[rust]
     active_file: Option<String>,
     #[rust]
-    acquired: Option<(String, String)>,
+    editors_initialized: bool,
     #[rust]
     overlay: OverlayHost<ChoosePurpose>,
     /// The desktop's own daemon server id (`desktop_daemon_status.serverId`).
@@ -434,32 +444,13 @@ pub struct OpenInButton {
     pressed: Option<Part>,
 }
 
-impl Drop for OpenInButton {
-    fn drop(&mut self) {
-        if let Some((host, cwd)) = self.acquired.take() {
-            with_store(|store| store.release_checkout(&host, &cwd));
-        }
-    }
-}
-
 impl OpenInButton {
-    fn ensure_bound(&mut self, cx: &mut Cx, ui: &UiContext) {
-        let next = (self.host.clone(), self.cwd.clone());
-        if self.acquired.as_ref() == Some(&next) {
+    // The adjacent GitActionsButton owns the header's one shared snapshot.
+    fn ensure_editors(&mut self) {
+        if self.editors_initialized {
             return;
         }
-        let previous = self.acquired.take();
-        with_store(|store| {
-            if !next.1.is_empty() {
-                store.acquire_checkout(cx, ui, &next.0, &next.1);
-            }
-            if let Some((host, cwd)) = previous {
-                store.release_checkout(&host, &cwd);
-            }
-        });
-        if !next.1.is_empty() {
-            self.acquired = Some(next);
-        }
+        self.editors_initialized = true;
         // Original use-is-local-daemon.ts: ask the desktop host once; the
         // desktop's own daemon also lists local editors.
         if let Some(platform) = platform()
@@ -475,7 +466,6 @@ impl OpenInButton {
                 self.editors_request = Some(platform.list_editor_targets());
             }
         }
-        self.redraw(cx);
     }
 
     fn relative_file(&self) -> Option<String> {
@@ -639,7 +629,6 @@ impl Widget for OpenInButton {
         let Some(ui) = scope.data.get_mut::<UiContext>() else {
             return;
         };
-        self.ensure_bound(cx, ui);
         if let Event::Actions(actions) = event {
             for action in actions.iter() {
                 if action.downcast_ref::<GitStoreChanged>().is_some() {
@@ -753,7 +742,7 @@ impl Widget for OpenInButton {
         let Some(ui) = scope.data.get_mut::<UiContext>() else {
             return DrawStep::done();
         };
-        self.ensure_bound(cx, ui);
+        self.ensure_editors();
         let targets = self.targets();
         let Some(primary) = self.primary(ui, &targets) else {
             let origin = cx.turtle().pos();
@@ -831,6 +820,7 @@ impl OpenInButtonRef {
             inner.host = host_id.to_owned();
             inner.cwd = cwd.to_owned();
             inner.editors.clear();
+            inner.editors_initialized = false;
             inner.editors_request = None;
             inner.local_resolved = inner.local_server_id.is_some();
             inner.redraw(cx);

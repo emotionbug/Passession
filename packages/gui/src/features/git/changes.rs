@@ -46,6 +46,7 @@ enum Hit {
 pub struct ChangesView {
     pub target: PanelTarget,
     pub controller: DiffController,
+    core: psess_gui_core::CoreHandle,
     pub doc: DiffDoc,
     overlay: OverlayHost<Purpose>,
     collapsed_files: HashSet<String>,
@@ -92,6 +93,7 @@ impl ChangesView {
         Self {
             target,
             controller,
+            core: ui.core.clone(),
             doc: DiffDoc::default(),
             overlay: OverlayHost::default(),
             collapsed_files: HashSet::new(),
@@ -122,13 +124,15 @@ impl ChangesView {
 
     /// Releases everything this view holds in the store and the core.
     pub fn dispose(&mut self, store: &mut GitStore) {
-        if let Some(core) = store.core().cloned() {
-            self.controller.dispose(&core, store);
-        }
+        self.controller.suspend(&self.core, store);
     }
 
     pub fn close_overlay(&mut self, cx: &mut Cx) {
         self.overlay.close(cx);
+        self.touch_scroll.reset();
+        self.horizontal_scroll.reset();
+        self.pressed = None;
+        self.doc.hide();
     }
 
     /// Original `canUseSplitLayout`.
@@ -152,19 +156,8 @@ impl ChangesView {
     }
 
     /// Applies a core batch / store change; returns true when a redraw is due.
-    pub fn process(
-        &mut self,
-        _cx: &mut Cx,
-        ui: &mut UiContext,
-        store: &mut GitStore,
-        visible: bool,
-    ) -> bool {
-        let mut dirty = false;
-        if self.controller.active() != visible {
-            self.controller.set_active(ui, store, visible);
-            dirty = true;
-        }
-        dirty |= self.controller.process(ui, store);
+    pub fn process(&mut self, ui: &UiContext, store: &mut GitStore) -> bool {
+        let dirty = self.controller.process(ui, store);
         if dirty {
             self.content_revision = self.content_revision.wrapping_add(1);
         }

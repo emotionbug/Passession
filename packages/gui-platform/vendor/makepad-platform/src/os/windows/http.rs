@@ -1,7 +1,7 @@
 
 use crate::LiveId;
 use crate::event::HttpRequest;
-use crate::event::{NetworkResponseItem,NetworkResponse, HttpResponse};
+use crate::event::{HttpError, NetworkResponseItem, NetworkResponse, HttpResponse};
 use std::sync::mpsc::{Sender};
 use makepad_futures_legacy::executor;
 
@@ -13,21 +13,17 @@ use windows::{
     Storage::Streams::{DataWriter, Buffer, InputStreamOptions, InMemoryRandomAccessStream},
 };
 
-pub struct WindowsHttpSocket{
-    //sender: Option<Sender<Vec<u8>>>
+pub struct WindowsHttpSocket{}
+
+fn send_response(sender: &Sender<NetworkResponseItem>, message: NetworkResponseItem) -> bool {
+    if sender.send(message).is_err() {
+        return false;
+    }
+    super::win32_app::post_ui_wake();
+    true
 }
 
 impl WindowsHttpSocket{
-    /*pub fn send_message(&mut self, message:WebSocketMessage)->Result<(),()>{
-        // lets encode the message into a membuffer and send it to the write thread
-        if let Some(sender) = &mut self.sender{
-            if sender.send(message).is_err(){
-                return Err(());
-            }
-            return Ok(())
-        }
-        Err(())
-    }*/
                         
     pub fn open(request_id:LiveId, request: HttpRequest, response_sender:Sender<NetworkResponseItem>){
         // parse the url
@@ -77,7 +73,7 @@ impl WindowsHttpSocket{
             Ok(req)
         }        
                 
-        async fn streaming_request(request_id:LiveId, request: HttpRequest, response_sender:Sender<NetworkResponseItem>) -> windows::core::Result<()> {
+        async fn streaming_request(request_id:LiveId, request: HttpRequest, response_sender:&Sender<NetworkResponseItem>) -> windows::core::Result<()> {
             let client = HttpClient::new()?;
             let req =  create_request(&request).await?;
             let response = client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead)?.await?;
@@ -107,7 +103,9 @@ impl WindowsHttpSocket{
                         body:Some(chunk.to_vec())
                     }),
                 };
-                response_sender.send(message).unwrap();
+                if !send_response(response_sender, message) {
+                    return Ok(());
+                }
             }
             let message = NetworkResponseItem {
                 request_id: request_id,
@@ -118,11 +116,11 @@ impl WindowsHttpSocket{
                     body:None
                 }),
             };
-            response_sender.send(message).unwrap();
+            send_response(response_sender, message);
             Ok(())
         }
         
-        async fn non_streaming_request(request_id:LiveId, request: HttpRequest, response_sender:Sender<NetworkResponseItem>) -> windows::core::Result<()> {
+        async fn non_streaming_request(request_id:LiveId, request: HttpRequest, response_sender:&Sender<NetworkResponseItem>) -> windows::core::Result<()> {
             let client = HttpClient::new()?;
             let req =  create_request(&request).await?;
             let response = client.SendRequestWithOptionAsync(&req, HttpCompletionOption::ResponseHeadersRead)?.await?;
@@ -140,19 +138,28 @@ impl WindowsHttpSocket{
                     body:Some(chunk.to_vec())
                 }),
             };
-            response_sender.send(message).unwrap();
+            send_response(response_sender, message);
             Ok(())
         }
         
                 
         // create a thread and run the request
         let _reader_thread = std::thread::spawn(move || {
-           if request.is_streaming{
-               executor::block_on(streaming_request(request_id, request, response_sender)).unwrap();
-           }
-           else{
-               executor::block_on(non_streaming_request(request_id, request, response_sender)).unwrap();
-           }
+            let metadata_id = request.metadata_id;
+            let result = if request.is_streaming {
+                executor::block_on(streaming_request(request_id, request, &response_sender))
+            } else {
+                executor::block_on(non_streaming_request(request_id, request, &response_sender))
+            };
+            if let Err(error) = result {
+                send_response(&response_sender, NetworkResponseItem {
+                    request_id,
+                    response: NetworkResponse::HttpRequestError(HttpError {
+                        metadata_id,
+                        message: error.to_string(),
+                    }),
+                });
+            }
         });
     }
 }

@@ -116,9 +116,10 @@ impl DisplayLink {
         }
     }
 
-    pub(super) fn set_screen(&mut self, screen: ObjcId) {
+    pub(super) fn set_screen(&mut self, screen: ObjcId, hz: u32) {
         let maximum: isize = unsafe { msg_send![screen, maximumFramesPerSecond] };
-        let maximum = maximum.clamp(1, 120) as f32;
+        let maximum = maximum.clamp(1, 120) as u32;
+        let maximum = (if hz == 0 { maximum } else { maximum.min(hz) }) as f32;
         if maximum != self.maximum {
             self.maximum = maximum;
             let range = FrameRateRange { minimum: maximum.min(30.0), maximum, preferred: maximum };

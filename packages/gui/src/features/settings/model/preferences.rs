@@ -137,6 +137,22 @@ pub fn normalized_theme(value: &Value) -> String {
     }
 }
 
+pub const GRAPHICS_MODE: &str = "graphicsMode";
+
+pub fn graphics_mode(preferences: &Value) -> &'static str {
+    match str_of(preferences, GRAPHICS_MODE) {
+        "low" => "low",
+        _ => "basic",
+    }
+}
+
+pub(crate) fn graphics_frame_rate(preferences: &Value) -> u32 {
+    match graphics_mode(preferences) {
+        "low" => 10,
+        _ => 30,
+    }
+}
+
 /// `psessLanguagePreference`.
 pub fn language_preference(value: &Value) -> &'static str {
     let Some(stored) = value.as_str() else {
@@ -275,6 +291,44 @@ pub fn file_panel_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_mode_defaults_to_basic_for_missing_or_invalid_preferences() {
+        for prefs in [
+            Value::Null,
+            json!({}),
+            json!({"graphicsMode": null}),
+            json!({"graphicsMode": 10}),
+            json!({"graphicsMode": "10"}),
+            json!({"graphicsMode": "unknown"}),
+        ] {
+            assert_eq!(graphics_mode(&prefs), "basic");
+            assert_eq!(graphics_frame_rate(&prefs), 30);
+        }
+    }
+
+    #[test]
+    fn graphics_mode_round_trips_pending_changes_and_follows_later_updates() {
+        use crate::features::settings::{host, state::Settings};
+
+        let mut settings = Settings::default();
+        let mut prefs = json!({"theme": "dark", "graphicsMode": "basic"});
+        for (mode, hz) in [("low", 10), ("basic", 30)] {
+            settings.prefs_pending.insert(GRAPHICS_MODE.into(), Some(json!(mode)));
+            settings.settle_prefs(&prefs);
+            let pending = settings.prefs(&prefs);
+            assert_eq!(graphics_frame_rate(&pending), hz);
+
+            let saved = serde_json::to_vec(&json!({"preferences": pending})).unwrap();
+            prefs = host::preferences(&serde_json::from_slice(&saved).unwrap());
+            settings.settle_prefs(&prefs);
+            assert_eq!(prefs["theme"], "dark");
+            assert_eq!(prefs["graphicsMode"], mode);
+            assert_eq!(graphics_frame_rate(&prefs), hz);
+        }
+        prefs["graphicsMode"] = json!("low");
+        assert_eq!(graphics_frame_rate(&settings.prefs(&prefs)), 10);
+    }
 
     #[test]
     fn sidebar_preferences_keep_unavailable_keys_in_place() {

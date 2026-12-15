@@ -805,6 +805,10 @@ impl CommitView {
         }
     }
 
+    pub(super) fn submitting(&self) -> bool {
+        self.commit.is_some()
+    }
+
     pub fn dispose(&mut self, store: &mut GitStore) {
         if let Some(id) = self.observation.take()
             && let Some(core) = store.core()
@@ -812,6 +816,10 @@ impl CommitView {
             core.cancel_request(&id);
         }
         // A submitted mutation continues on the host; closing a tab is not cancel.
+        self.active = false;
+        self.loaded = false;
+        self.refresh_requested = true;
+        self.pressed = None;
         store.release_checkout(&self.target.server_id, &self.target.cwd);
     }
 
@@ -874,18 +882,13 @@ impl CommitView {
         visible: bool,
     ) -> bool {
         let mut changed = self.active != visible;
-        if self.active != visible {
-            self.active = visible;
-            self.refresh_requested = true;
-            if !visible {
-                if let Some(id) = self.observation.take() {
-                    ui.core.cancel_request(&id);
-                }
-                self.touch_scroll.reset();
-                self.drag = None;
-            }
-        }
+        self.active = visible;
         for event in &ui.events {
+            if !visible && !matches!(event, CoreEvent::Response { request_id, .. }
+                if self.commit.as_ref() == Some(request_id))
+            {
+                continue;
+            }
             match event {
                 CoreEvent::Response {
                     request_id, result, ..
@@ -953,6 +956,9 @@ impl CommitView {
                 _ => {}
             }
         }
+        if !visible {
+            return false;
+        }
         let status = store
             .checkout(&self.target.server_id, &self.target.cwd)
             .and_then(|state| state.status.as_ref());
@@ -978,7 +984,7 @@ impl CommitView {
             self.seen_invalidation = invalidation;
             self.refresh_requested = true;
         }
-        if visible && self.available(ui) && self.refresh_requested && self.commit.is_none() {
+        if self.available(ui) && self.refresh_requested && self.commit.is_none() {
             self.observe(ui);
             changed = true;
         }
@@ -1363,9 +1369,8 @@ impl CommitView {
     }
 
     pub fn hide_input(&mut self, cx: &mut Cx, input: &mut TextInput) {
-        if cx.has_key_focus(input.area()) {
-            cx.revert_key_focus();
-        }
+        input.release_focus(cx);
+        self.editor_focused = false;
         self.touch_scroll.reset();
         self.drag = None;
     }

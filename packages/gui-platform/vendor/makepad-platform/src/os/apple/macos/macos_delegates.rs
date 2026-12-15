@@ -47,17 +47,12 @@ pub fn define_macos_timer_delegate() -> *const Class {
         MacosApp::send_timer_received(nstimer);
     }
     
-    extern "C" fn received_live_resize(_this: &Object, _: Sel, _nstimer: ObjcId) {
-        MacosApp::send_paint_event();
-    }
-    
     let superclass = class!(NSObject);
     let mut decl = ClassDecl::new("TimerDelegate", superclass).unwrap();
     
     // Add callback methods
     unsafe {
         decl.add_method(sel!(receivedTimer:), received_timer as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(receivedLiveResize:), received_live_resize as extern "C" fn(&Object, Sel, ObjcId));
     }
 
     
@@ -119,42 +114,6 @@ pub fn define_menu_delegate() -> *const Class {
     decl.add_protocol(&Protocol::get("NSMenuDelegate").unwrap());
     return decl.register();
 }
-/*
-struct CocoaPostInit {
-    macos_app_ptr: *mut MacosApp,
-    signal_id: u64,
-}*/
-/*
-pub fn define_cocoa_post_delegate() -> *const Class {
-    
-    extern fn received_post(_this: &Object, _: Sel, _nstimer: ObjcId) {
-        let ca = get_macos_app_global();
-        //unsafe {
-            //let signal_id: u64 = *this.get_ivar("signal_id");
-            /*let status = if let Ok(status_map) = ca.status_map.lock() {
-                *status_map.usize_to_status.get(&status).expect("status invalid")
-            }
-            else {
-                panic!("cannot lock cmd_map")
-            };*/
-            ca.send_signal_event();
-        //}
-    }
-    
-    let superclass = class!(NSObject);
-    let mut decl = ClassDecl::new("PostDelegate", superclass).unwrap();
-    
-    // Add callback methods
-    unsafe {
-        decl.add_method(sel!(receivedPost:), received_post as extern fn(&Object, Sel, ObjcId));
-    }
-    // Store internal state as user data
-    decl.add_ivar::<*mut c_void>("macos_app_ptr");
-    decl.add_ivar::<usize>("signal_id");
-    //decl.add_ivar::<usize>("status");
-    
-    return decl.register();
-}*/
 
 pub fn define_macos_window_delegate() -> *const Class {
     
@@ -177,14 +136,8 @@ pub fn define_macos_window_delegate() -> *const Class {
         get_cocoa_window(this).send_resize_event();
     }
     
-    extern "C" fn window_will_start_live_resize(this: &Object, _: Sel, _: ObjcId) {
-        let cw = get_cocoa_window(this);
-        cw.start_live_resize();
-    }
-    
-    extern "C" fn window_did_end_live_resize(this: &Object, _: Sel, _: ObjcId) {
-        let cw = get_cocoa_window(this);
-        cw.end_live_resize();
+    extern "C" fn window_did_change_occlusion(_: &Object, _: Sel, _: ObjcId) {
+        super::macos_app::post_surface_ready();
     }
     
     // This won't be triggered if the move was part of a resize.
@@ -287,8 +240,8 @@ pub fn define_macos_window_delegate() -> *const Class {
         decl.add_method(sel!(windowShouldClose:), window_should_close as extern "C" fn(&Object, Sel, ObjcId) -> BOOL);
         decl.add_method(sel!(windowWillClose:), window_will_close as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidResize:), window_did_resize as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(windowWillStartLiveResize:), window_will_start_live_resize as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(windowDidEndLiveResize:), window_did_end_live_resize as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(windowDidEndLiveResize:), window_did_resize as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(windowDidChangeOcclusionState:), window_did_change_occlusion as extern "C" fn(&Object, Sel, ObjcId));
         
         decl.add_method(sel!(windowDidMove:), window_did_move as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidChangeScreen:), window_did_change_screen as extern "C" fn(&Object, Sel, ObjcId));
@@ -704,8 +657,6 @@ pub fn define_cocoa_view_class() -> *const Class {
     }
     
     extern "C" fn dragging_entered(this: &Object, _: Sel, sender: ObjcId) -> NSDragOperation {
-        let window = get_cocoa_window(this);
-        window.start_live_resize();
         dragging(this, sender)
     }
     
@@ -716,7 +667,6 @@ pub fn define_cocoa_view_class() -> *const Class {
     extern "C" fn dragging_exited(this: &Object, _: Sel, _sender: ObjcId) {
         let window = get_cocoa_window(this);
         window.do_callback(MacosEvent::DragEnd);
-        window.end_live_resize();
     }
     
     fn dragging(this: &Object, sender: ObjcId) -> NSDragOperation {
@@ -756,7 +706,6 @@ pub fn define_cocoa_view_class() -> *const Class {
     extern "C" fn dragging_ended(this: &Object, _: Sel, _sender: ObjcId) {
         let window = get_cocoa_window(this);
         window.do_callback(MacosEvent::DragEnd);
-        window.end_live_resize();
     }
     
     fn get_drag_items_from_pasteboard(this: &Object, sender: ObjcId) -> (Arc<Vec<DragItem >>, DVec2) {

@@ -88,7 +88,11 @@ export class WasmWebBrowser extends WasmBridge {
         this.bind_screen_resize();
         this.focus_keyboard_input();
         this.to_wasm.ToWasmRedrawAll();
-        this.start_signal_poll();
+        if (document.hidden) this.to_wasm.ToWasmVisibility({hidden: true});
+        if (!this.wasm._posts_signals) {
+            // Hosts without main-thread signal delivery (e.g. shared-memory workers).
+            this.poll_timer = window.setInterval(() => this.drain_signals(), 16);
+        }
         this.do_wasm_pump();
         var loaders = document.getElementsByClassName('canvas_loader');
         for (var i = 0; i < loaders.length; i ++) {
@@ -195,18 +199,30 @@ export class WasmWebBrowser extends WasmBridge {
         }
     }
     
-    FromWasmRequestAnimationFrame() {
-        if (this.xr !== undefined || this.req_anim_frame_id) {
+    FromWasmRequestAnimationFrame({delay_ms = 0} = {}) {
+        if (this.xr !== undefined || this.req_anim_frame_id != null) {
+            return;
+        }
+        // Keep one wake ahead of the next eligible display tick. New input
+        // must not keep postponing it, but a faster setting can advance it.
+        const wait = delay_ms - 16;
+        if (this.frame_wake != null) {
+            if (wait > 0 && performance.now() + wait >= this.wake_at - 1) return;
+            window.clearTimeout(this.frame_wake);
+            this.frame_wake = null;
+        }
+        if (wait > 0) {
+            this.wake_at = performance.now() + wait;
+            this.frame_wake = window.setTimeout(() => {
+                this.frame_wake = null;
+                if (this.wasm != null) this.FromWasmRequestAnimationFrame();
+            }, wait);
             return;
         }
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
-            //console.log("drawing")
-            if (this.wasm == null) {
-                return
-            }
-            this.req_anim_frame_id = 0;
-            if (this.xr !== undefined) {
-                return
+            this.req_anim_frame_id = null;
+            if (this.wasm == null || this.xr !== undefined) {
+                return;
             }
             this.to_wasm.ToWasmAnimationFrame({time: time / 1000.0});
             this.in_animation_frame = true;
@@ -498,14 +514,20 @@ export class WasmWebBrowser extends WasmBridge {
         this.workers.push(worker);
     }
     
-    start_signal_poll() {
-        this.poll_timer = window.setInterval(e => {
-            let flags = this.exports.wasm_check_signal();
-            if (flags != 0) {
-                this.to_wasm.ToWasmSignal({flags});
-                this.do_wasm_pump();
-            }
-        }, 0.016 * 1000.0);
+    post_signal() {
+        if (this.signal_timeout !== null) return;
+        this.signal_timeout = window.setTimeout(() => {
+            this.signal_timeout = null;
+            this.drain_signals();
+        }, document.hidden ? 250 : 0);
+    }
+
+    drain_signals() {
+        const flags = this.exports.wasm_check_signal();
+        if (flags !== 0) {
+            this.to_wasm.ToWasmSignal({flags});
+            this.do_wasm_pump();
+        }
     }
 
     parse_and_set_headers(request, headers_string) {
@@ -747,16 +769,24 @@ export class WasmWebBrowser extends WasmBridge {
             }
         }
         
-        // TODO! BIND THESE SOMEWHERE USEFUL
-        this.handlers.on_app_got_focus = () => {
+        window.addEventListener('focus', () => {
+            if (document.hidden) return;
             this.to_wasm.ToWasmAppGotFocus();
             this.do_wasm_pump();
-        }
-        
-        this.handlers.on_app_lost_focus = () => {
-            this.to_wasm.ToWasmAppGotFocus();
+        });
+        window.addEventListener('blur', () => {
+            this.to_wasm.ToWasmAppLostFocus();
             this.do_wasm_pump();
-        }
+        });
+        document.addEventListener('visibilitychange', () => {
+            this.to_wasm.ToWasmVisibility({hidden: document.hidden});
+            this.do_wasm_pump();
+            if (!document.hidden && this.signal_timeout !== null) {
+                window.clearTimeout(this.signal_timeout);
+                this.signal_timeout = null;
+                this.drain_signals();
+            }
+        });
         
         window.addEventListener('resize', _ => this.handlers.on_screen_resize())
         window.addEventListener('orientationchange', _ => this.handlers.on_screen_resize())

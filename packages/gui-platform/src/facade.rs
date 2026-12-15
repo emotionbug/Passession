@@ -153,7 +153,7 @@ pub mod appearance {
         read(|c| c.text_scale)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn invalidate() {
         *CACHE.lock().unwrap() = None;
     }

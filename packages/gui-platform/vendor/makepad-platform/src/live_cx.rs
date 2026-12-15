@@ -26,6 +26,36 @@ use {
     },
 };
 
+// The UI context owns the sender. Dropping it also stops a sleeping source reader.
+struct DiskLiveWatch {
+    _keep_alive: std::sync::mpsc::SyncSender<()>,
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+    _watcher: Option<notify::RecommendedWatcher>,
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+fn watch_sources<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    wake: std::sync::mpsc::SyncSender<()>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{EventKind, RecursiveMode, Watcher};
+
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // Reading the sources also generates access events on Linux.
+        if !matches!(event, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+            let _ = wake.try_send(());
+        }
+    })?;
+    // Editors commonly save by renaming a temporary file over the original inode.
+    let mut watched = std::collections::HashSet::new();
+    for dir in paths.filter_map(|path| std::path::Path::new(path).parent()) {
+        if watched.insert(dir) {
+            watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        }
+    }
+    Ok(watcher)
+}
+
 pub struct LiveBody {
     pub file: String,
     pub cargo_manifest_path: String,
@@ -195,10 +225,11 @@ impl Cx {
     }
     
     pub fn start_disk_live_file_watcher(&mut self, milis:u64){
-        // PSESS: staged/packaged builds (`MAKEPAD_PACKAGE_DIR` set at compile time) ship no
-        // sources to reload, so polling every live file from a background thread only burns
-        // CPU and wakeups. Input, redraws and studio live edits are unaffected.
-        if option_env!("MAKEPAD_PACKAGE_DIR").is_some() {
+        // Only local source development can opt in. Studio has its own edit channel.
+        if option_env!("MAKEPAD_PACKAGE_DIR").is_some()
+            || std::env::var_os("PSESS_LIVE_RELOAD").as_deref() != Some(std::ffi::OsStr::new("1"))
+            || self.has_global::<DiskLiveWatch>()
+        {
             return;
         }
         let live_registry = self.live_registry.borrow();
@@ -210,6 +241,28 @@ impl Cx {
                 file_list.push((path, file.file_name.clone(), None));
             }
         }
+        drop(live_registry);
+        if file_list.is_empty() {
+            return;
+        }
+        let (wake, changes) = std::sync::mpsc::sync_channel(1);
+        let interval = std::time::Duration::from_millis(milis);
+        let rescan = interval;
+        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+        let (watcher, rescan) = match watch_sources(file_list.iter().map(|f| f.0.as_str()), wake.clone()) {
+            // Reconcile missed events on network filesystems and replaced source directories.
+            Ok(watcher) => (Some(watcher), std::time::Duration::from_secs(30)),
+            Err(err) => {
+                crate::log!("Live source notifications unavailable; polling instead: {err}");
+                (None, rescan)
+            }
+        };
+        self.set_global(DiskLiveWatch {
+            _keep_alive: wake,
+            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
+            _watcher: watcher,
+        });
+
         let send = self.live_file_change_sender.clone();
         std::thread::spawn(move || loop{
             let mut changed_files = Vec::new();
@@ -231,19 +284,26 @@ impl Cx {
                     }
                 }
             }
-            if changed_files.len()>0{
-                send.send(changed_files).unwrap();
-                #[cfg(any(target_os = "ios", all(target_os = "linux", not(any(linux_direct, target_env = "ohos")))))]
+            if !changed_files.is_empty() {
+                if send.send(changed_files).is_err() {
+                    break;
+                }
                 crate::thread::SignalToUI::set_ui_signal();
             }
-            std::thread::sleep(std::time::Duration::from_millis(milis));
+            match changes.recv_timeout(rescan) {
+                Ok(()) => {
+                    std::thread::sleep(interval);
+                    let _ = changes.try_recv();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
         });
     }
     
     pub fn reload_ui_dsl(&mut self){
         let send = self.live_file_change_sender.clone();
         send.send(vec![]).ok();
-        #[cfg(any(target_os = "ios", all(target_os = "linux", not(any(linux_direct, target_env = "ohos")))))]
         crate::thread::SignalToUI::set_ui_signal();
     }
     

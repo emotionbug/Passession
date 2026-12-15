@@ -10,7 +10,7 @@ use makepad_widgets::*;
 use serde_json::Value;
 
 use super::View;
-use super::app::{Pick, select_ctl_lead};
+use super::app::{Pick, pref_pick, select_ctl, select_ctl_lead};
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::str_of;
 use crate::features::settings::model::preferences::*;
@@ -231,6 +231,24 @@ pub fn draw_appearance(ui: &mut Ui, _s: &Settings, v: &View) {
     ui.row(
         row(t("settings.appearance.theme.palette"))
             .hint(t("settings.appearance.theme.hint"))
+            .control(ctl),
+    );
+    let label = t("settings.appearance.graphics.label");
+    let ctl = select_ctl(
+        "pref.graphicsMode",
+        label.clone(),
+        graphics_mode(prefs),
+        vec![
+            ("basic".into(), t("settings.appearance.graphics.options.basic")),
+            ("low".into(), t("settings.appearance.graphics.options.low")),
+        ],
+        220.0,
+        true,
+        pref_pick(GRAPHICS_MODE),
+    );
+    ui.row(
+        row(label)
+            .hint(t("settings.appearance.graphics.hint"))
             .control(ctl),
     );
     ui.card_end();

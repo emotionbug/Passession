@@ -205,6 +205,7 @@ struct Clock {
     timer: Timer,
     armed: Option<Instant>,
     epoch: Instant,
+    min_period: Duration,
     focused: bool,
     hidden: bool,
 }
@@ -219,12 +220,14 @@ impl Clock {
             paint_order: PaintOrder::default(),
             armed: None,
             epoch: Instant::now(),
+            min_period: Duration::ZERO,
             focused: true,
             hidden: false,
         }
     }
 
     fn next_step(&self, now: Instant, period: Duration) -> Instant {
+        let period = period.max(self.min_period);
         let period = if self.focused {
             period
         } else {
@@ -270,8 +273,11 @@ impl Clock {
             return;
         }
         self.focused = focused;
-        // Focus changes are rare. Rebucket only continuous motion, never exact
-        // content/expiry deadlines, so the pending timer also throttles at once.
+        self.retime_motion(now);
+    }
+
+    fn retime_motion(&mut self, now: Instant) {
+        // Rebucket only continuous motion, never exact content/expiry deadlines.
         let mut schedule = std::mem::take(&mut self.schedule);
         schedule.ordered.clear();
         for (&target, entry) in &mut schedule.entries {
@@ -361,6 +367,22 @@ impl Clock {
 
 thread_local! {
     static CLOCK: RefCell<Clock> = RefCell::new(Clock::new());
+}
+
+/// Throttle the visual timers as well as the renderer. A retained area may
+/// keep its old timer even when a change of graphics mode forces a redraw.
+pub(crate) fn set_frame_rate(cx: &mut Cx, hz: u32) {
+    cx.set_max_frame_rate(hz);
+    let period = cx.min_frame_interval().unwrap_or_default();
+    CLOCK.with(|clock| {
+        let mut clock = clock.borrow_mut();
+        if clock.min_period != period {
+            clock.min_period = period;
+            let now = Instant::now();
+            clock.retime_motion(now);
+            clock.arm(cx, now);
+        }
+    });
 }
 
 /// Register where an indicator was painted, not during measurement or on idle.
@@ -659,6 +681,33 @@ mod tests {
         );
         clock.arm(&mut cx, late);
         assert_eq!(clock.armed, None);
+    }
+
+    #[test]
+    fn graphics_change_retimes_motion_without_delaying_content_or_unfocused_throttle() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let list = DrawList2d::new(&mut cx);
+        let mut clock = Clock::new();
+        let now = clock.epoch;
+        let expiry = now + Duration::from_millis(45);
+        let motion = Deadline {
+            when: now + MOTION_PERIOD,
+            area: area(list.id(), 1),
+            period: Some(MOTION_PERIOD),
+            effect: None,
+        };
+        clock.schedule.insert(motion);
+        clock.schedule.insert(Deadline { when: expiry, period: None, ..motion });
+        clock.min_period = Duration::from_millis(100);
+        clock.retime_motion(now);
+        assert_eq!(clock.schedule.next(), Some(expiry));
+        let _ = clock.schedule.pop_due(expiry);
+        assert_eq!(clock.schedule.next(), Some(now + Duration::from_millis(100)));
+        clock.set_focus(false, now);
+        assert_eq!(clock.schedule.next(), Some(now + UNFOCUSED_PERIOD));
+        clock.min_period = MOTION_PERIOD;
+        clock.set_focus(true, now);
+        assert_eq!(clock.schedule.next(), Some(now + MOTION_PERIOD));
     }
 
     #[test]

@@ -33,7 +33,6 @@ const POLL_BASE: Duration = Duration::from_secs(5);
 const POLL_MAX: Duration = Duration::from_secs(60);
 const RECOVERY_BASE: Duration = Duration::from_secs(30);
 const RECOVERY_MAX: Duration = Duration::from_secs(300);
-const RELEASE_GRACE: Duration = Duration::from_secs(30);
 const LEGACY_RETRY_MIN: Duration = Duration::from_secs(1);
 const LEGACY_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -321,6 +320,20 @@ impl GitService {
         if self.cancel.is_cancelled() {
             bail!("Git service stopped");
         }
+        // One-shot reads can warm the cache while no watcher is maintaining
+        // it. Expire them exactly once, before the first new subscriber reads.
+        let observed = match observers.get(&common) {
+            Some(observer) => observer
+                .demands
+                .lock()
+                .map_err(|_| anyhow!("Git observation state poisoned"))?
+                .contains_key(&key),
+            None => false,
+        };
+        if !observed && let Some(entry) = self.cached_entry(&key).await {
+            entry.snapshot.generation.fetch_add(1, Ordering::AcqRel);
+            entry.invalidate_diffs(true, true, true).await;
+        }
         self.install_observation(
             &mut observers,
             common,
@@ -342,71 +355,57 @@ impl GitService {
     }
 
     pub async fn release_observation(&self, cwd: &Path) -> Result<()> {
-        let app = self.app.clone();
-        let cwd = cwd.to_owned();
-        let cancel = self.cancel.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(RELEASE_GRACE) => {}
-            }
-            if let Some(app) = app.upgrade() {
-                let _ = app.git.release_observation_now(&cwd).await;
-            }
-        });
-        Ok(())
-    }
-
-    async fn release_observation_now(&self, cwd: &Path) -> Result<()> {
-        // Remembered aliases allow release after a symlink or checkout is removed.
-        let key = tokio::fs::canonicalize(cwd)
-            .await
-            .unwrap_or_else(|_| cwd.to_owned());
+        // Release the alias that was retained, even if it has since moved or disappeared.
         let mut observers = self.observers.lock().await;
-        let mut empty = Vec::new();
+        let mut empty = None;
         let mut released = None;
         for (common, observer) in observers.iter() {
             let mut demands = observer
                 .demands
                 .lock()
                 .map_err(|_| anyhow!("Git observation state poisoned"))?;
-            let key = demands
-                .iter()
-                .find_map(|(stored, demand)| {
-                    (stored == &key || demand.aliases.contains_key(cwd)).then(|| stored.clone())
-                })
-                .unwrap_or_else(|| key.clone());
-            if let Some(demand) = demands.get_mut(&key) {
-                demand.count -= 1;
-                if let Some(count) = demand.aliases.get_mut(cwd) {
-                    *count -= 1;
-                    if *count == 0 {
-                        demand.aliases.remove(cwd);
-                    }
-                }
-                if demand.is_git {
-                    released = Some(key.clone());
-                }
-                if demand.count == 0
-                    && let Some(demand) = demands.remove(&key)
-                {
-                    demand.lifetime.cancel();
-                }
+            let Some((key, demand)) = demands.iter_mut().find(|(_, d)| d.aliases.contains_key(cwd))
+            else {
+                continue;
+            };
+            let key = key.clone();
+            let count = demand.aliases.get_mut(cwd).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                demand.aliases.remove(cwd);
+            }
+            demand.count -= 1;
+            let last = demand.count == 0;
+            let git = demand.is_git;
+            if last {
+                demand.lifetime.cancel();
+                demands.remove(&key);
                 if demands.is_empty() {
-                    empty.push(common.clone());
+                    empty = Some(common.clone());
                 } else {
                     observer.demand_changed.notify_one();
                 }
-                break;
             }
+            released = Some((key, git, last));
+            break;
         }
-        for common in empty {
+        if let Some(common) = empty {
             observers.remove(&common);
         }
-        if let Some(key) = released {
-            self.release_forge_observation(&key).await;
+        if let Some((key, git, last)) = released {
+            if git {
+                self.release_forge_observation(&key).await;
+            }
+            // Drop unused patch bodies. A concurrent subscriber can already
+            // hold a diff handle while waiting to acquire its observation.
+            if last && let Some(entry) = self.cached_entry(&key).await {
+                entry
+                    .diffs
+                    .lock()
+                    .await
+                    .retain(|_, diff| Arc::strong_count(diff) > 1);
+            }
         }
-        drop(observers);
         Ok(())
     }
 
@@ -693,7 +692,9 @@ impl Actor {
                 };
                 clock.pending.rescan(demand.is_git);
                 self.clocks.insert(demand.root.clone(), clock);
-                self.next_fetch = now;
+                // Refresh local status immediately. A quick tab switch should
+                // not start (and then cancel) a remote fetch on every visit.
+                self.next_fetch = now + DEBOUNCE;
             }
             desired.insert(demand.root.clone(), Kind::Worktree);
             if demand.is_git {
@@ -2181,6 +2182,62 @@ async fn forge_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn last_consumer_stops_both_watchers_and_reopening_reads_hidden_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("checkout");
+        tokio::fs::create_dir(&cwd).await?;
+        let app = AppState::new(
+            root.path().join("home"),
+            cwd.clone(),
+            std::env::current_exe()?,
+        );
+        app.config.initialize().await?;
+        let git = &app.git;
+        let cancel = CancellationToken::new();
+        let env = git.environment()?;
+        let run = |args: &'static [&'static str]| command::text(&cwd, args, &env, cancel.clone());
+        run(&["init", "-b", "main"]).await?;
+        run(&["config", "status.showUntrackedFiles", "all"]).await?;
+        git.retain_observation(&cwd).await?;
+        git.retain_observation(&cwd).await?;
+        let watcher = git
+            .observers
+            .lock()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .cancel
+            .clone();
+        let forge = git
+            .forge_observation
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        git.release_observation(&cwd).await?;
+        assert!(!watcher.is_cancelled() && !forge.is_cancelled());
+
+        let compare = json!({"mode":"uncommitted","detail":"summary"});
+        let initial = git.read_diff(&cwd, &compare, cancel.clone()).await?;
+        assert_eq!(initial["files"], json!([]));
+        assert_eq!(git.checkout(&cwd, cancel.clone()).await?["isDirty"], false);
+        git.release_observation(&cwd).await?;
+        assert!(watcher.is_cancelled() && forge.is_cancelled());
+        let cached = git.read_diff(&cwd, &compare, cancel.clone()).await?;
+        assert_eq!(cached["files"], json!([]));
+        tokio::fs::write(cwd.join("hidden.txt"), "changed while closed\n").await?;
+        git.retain_observation(&cwd).await?;
+        let current = git.read_diff(&cwd, &compare, cancel.clone()).await?;
+        assert_eq!(current["files"][0]["path"], "hidden.txt");
+        assert_eq!(git.checkout(&cwd, cancel).await?["isDirty"], true);
+        git.release_observation(&cwd).await?;
+        git.shutdown().await
+    }
 
     #[tokio::test(start_paused = true)]
     async fn legacy_checkout_retry_only_arms_with_failed_demand() {

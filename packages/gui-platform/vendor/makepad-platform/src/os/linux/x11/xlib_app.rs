@@ -4,6 +4,7 @@ use {
         mem,
         rc::Rc,
         sync::{Arc, Mutex},
+        time::{Duration, Instant},
         cell::{Cell, RefCell},
         os::raw::{c_char, c_int, c_uint, c_ulong, c_void, c_uchar, c_long},
         ptr,
@@ -18,6 +19,7 @@ use {
         super::module_loader::ModuleLoader,
     },
     crate::{
+        cx::Cx,
         makepad_math::DVec2,
         event::*,
         cursor::MouseCursor,
@@ -84,9 +86,9 @@ pub struct XlibApp {
     pub window_map: HashMap<c_ulong, *mut XlibWindow>,
 
     pub timers: SelectTimers,
-    fallback_frame_period: Option<f64>,
+    fallback_frame_period: Option<Duration>,
     randr_module: Option<ModuleLoader>,
-    next_frame_at: f64,
+    next_frame_at: Option<Instant>,
     frame_wait_until: Option<f64>,
 
     pub last_scroll_time: f64,
@@ -138,7 +140,7 @@ impl XlibApp {
                 timers: SelectTimers::new(),
                 fallback_frame_period: None,
                 randr_module: None,
-                next_frame_at: 0.0,
+                next_frame_at: None,
                 frame_wait_until: None,
                 event_flow: EventFlow::Poll,
                 //free_timers: Vec::new(),
@@ -160,7 +162,7 @@ impl XlibApp {
             return;
         }
         let rate = self.randr_refresh_rate().unwrap_or(60);
-        self.fallback_frame_period = Some(1.0 / f64::from(rate));
+        self.fallback_frame_period = Some(Duration::from_secs_f64(1.0 / f64::from(rate)));
         crate::log!("X11: using a {rate} Hz fallback for unsynchronized animation frames");
     }
 
@@ -188,15 +190,16 @@ impl XlibApp {
         }
     }
 
-    pub(crate) fn admit_animation_frame(&mut self, now: f64) -> bool {
-        let Some(period) = self.fallback_frame_period else { return true };
-        if now < self.next_frame_at {
-            self.frame_wait_until = Some(self.next_frame_at);
-            return false;
-        }
-        self.frame_wait_until = None;
-        self.next_frame_at = now + period;
-        true
+    pub(super) fn frame_due(&mut self, cx: &Cx, now: Instant) -> bool {
+        let deadline = cx.linux_frame_deadline(now, self.next_frame_at);
+        self.frame_wait_until = deadline
+            .filter(|&at| at > now)
+            .map(|at| at.duration_since(self.timers.time_start).as_secs_f64());
+        deadline == Some(now)
+    }
+
+    pub(super) fn record_animation_frame(&mut self, start: Instant) {
+        self.next_frame_at = self.fallback_frame_period.map(|period| start + period);
     }
     
     pub unsafe fn event_loop_poll(&mut self) {

@@ -172,7 +172,7 @@ impl View {
     }
 
     pub fn request_frame(&mut self) {
-        if !self.requested {
+        if !self.ready && !self.requested {
             self.native.request_redraw();
             self.requested = true;
         }

@@ -750,14 +750,20 @@ public class MakepadActivity
     // PSESS: platform insets are relative to the actual resized render surface.
     public View getRenderView() { return view; }
 
-    // video playback
-    Handler mVideoPlaybackHandler;
-    HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables;
+    // Handler threads outlive activity recreation. Start once, only if used.
+    private static final class VideoWorker {
+        static final Handler handler;
+        static {
+            HandlerThread thread = new HandlerThread("VideoPlayerThread");
+            thread.start();
+            handler = new Handler(thread.getLooper());
+        }
+    }
+
+    private final HashMap<Long, VideoPlayerRunnable> mVideoPlayerRunnables = new HashMap<>();
 
     // networking, make these static because of activity switching
-    static Handler mWebSocketsHandler;
     static HashMap<Long, MakepadWebSocket> mActiveWebsockets = new HashMap<>();
-    static HashMap<Long, MakepadWebSocketReader> mActiveWebsocketsReaders = new HashMap<>();
 
     static {
         System.loadLibrary("makepad");
@@ -765,11 +771,6 @@ public class MakepadActivity
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        
-        HandlerThread webSocketsThreadHandler = new HandlerThread("WebSocketsThread");
-        webSocketsThreadHandler.start();
-        mWebSocketsHandler = new Handler(webSocketsThreadHandler.getLooper());
-        
         super.onCreate(savedInstanceState);
         
         this.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -782,13 +783,6 @@ public class MakepadActivity
         setContentView(layout);
 
         MakepadNative.activityOnCreate(this);
-
-        HandlerThread decoderThreadHandler = new HandlerThread("VideoPlayerThread");
-        decoderThreadHandler.start(); // TODO: only start this if its needed.
-        mVideoPlaybackHandler = new Handler(decoderThreadHandler.getLooper());
-        mVideoPlayerRunnables = new HashMap<Long, VideoPlayerRunnable>();
-
-
 
         String cache_path = this.getCacheDir().getAbsolutePath();
         float density = getResources().getDisplayMetrics().density;
@@ -1011,9 +1005,9 @@ public class MakepadActivity
         webSocket.connect();
 
         if (webSocket.isConnected()) {
-            MakepadWebSocketReader reader = new MakepadWebSocketReader(this, webSocket);
-            mWebSocketsHandler.post(reader);
-            mActiveWebsocketsReaders.put(id, reader);
+            // readMessages blocks until socket close. A shared looper would
+            // strand later readers behind a connection surviving recreation.
+            new Thread(new MakepadWebSocketReader(this, webSocket), "WebSocketsThread").start();
         }
     }
 
@@ -1031,12 +1025,6 @@ public class MakepadActivity
         if (socket != null) {
             socket.closeSocketAndClearCallback();
         }
-        MakepadWebSocketReader reader = mActiveWebsocketsReaders.get(id);
-        if (reader != null) {
-            mWebSocketsHandler.removeCallbacks(reader);
-        }
-        
-        mActiveWebsocketsReaders.remove(id);
         mActiveWebsockets.remove(id);
     }
 
@@ -1142,7 +1130,7 @@ public class MakepadActivity
         VideoPlayerRunnable runnable = new VideoPlayerRunnable(VideoPlayer);
 
         mVideoPlayerRunnables.put(videoId, runnable);
-        mVideoPlaybackHandler.post(runnable);
+        VideoWorker.handler.post(runnable);
     }
 
     public void beginVideoPlayback(long videoId) {

@@ -96,10 +96,6 @@ impl DiffController {
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.active
-    }
-
     pub fn dispose(&mut self, core: &psess_gui_core::CoreHandle, _store: &mut GitStore) {
         self.generation += 1;
         for (request, _) in self.pending.drain() {
@@ -107,20 +103,18 @@ impl DiffController {
         }
     }
 
-    pub fn set_active(&mut self, ui: &UiContext, store: &mut GitStore, value: bool) {
-        if value == self.active {
-            return;
-        }
-        self.active = value;
+    pub(super) fn suspend(&mut self, core: &psess_gui_core::CoreHandle, store: &mut GitStore) {
+        self.active = false;
+        self.stale |= self.loading || self.error.is_some();
+        self.patch_loads_deferred |= !self.loading_patches.is_empty();
+        self.dispose(core, store);
+        self.loading_patches.clear();
+        self.loading = false;
+    }
+
+    pub(super) fn resume(&mut self, ui: &UiContext, store: &mut GitStore) {
+        self.active = true;
         self.dirty = true;
-        if !value {
-            self.stale |= self.loading;
-            self.patch_loads_deferred |= !self.loading_patches.is_empty();
-            self.dispose(&ui.core, store);
-            self.loading_patches.clear();
-            self.loading = false;
-            return;
-        }
         let deferred = std::mem::take(&mut self.patch_loads_deferred);
         if std::mem::take(&mut self.stale) {
             self.refresh(ui, store, true);
@@ -392,10 +386,9 @@ impl DiffController {
 mod tests {
     use super::*;
 
-    #[test]
-    fn commit_metadata_failure_keeps_the_focused_patch_and_reports_the_error() {
+    fn test_core() -> (psess_gui_core::GuiCore, std::path::PathBuf) {
         use psess_gui_core::{CoreConfig, GuiCore};
-        use std::{rc::Rc, sync::Arc};
+        use std::sync::Arc;
 
         let dir = std::env::temp_dir().join(format!("psess-commit-patch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -409,6 +402,14 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
+        (core, dir)
+    }
+
+    #[test]
+    fn commit_metadata_failure_keeps_the_focused_patch_and_reports_the_error() {
+        use std::rc::Rc;
+
+        let (core, dir) = test_core();
         let mut ui = UiContext::new(core.handle());
         let target = PanelTarget::new("commit_diff", "host", "workspace", "/repo")
             .with_id("abcdef")
@@ -451,6 +452,34 @@ mod tests {
         assert_eq!(controller.files, files);
         assert_eq!(controller.error.as_deref(), Some("Commit list unavailable"));
 
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_patch_from_before_hide_cannot_replace_a_resumed_request() {
+        let target = PanelTarget::new("commit_diff", "host", "workspace", "/repo");
+        let mut store = GitStore::default();
+        let mut controller = DiffController::new(&target, &store);
+        let (core, dir) = test_core();
+        let mut ui = UiContext::new(core.handle());
+        controller.select_file(&ui, "file.rs");
+        let previous = controller.pending.keys().next().unwrap().clone();
+        controller.suspend(&ui.core, &mut store);
+        controller.ensure_patch(&ui, "other.rs");
+        assert!(controller.pending.is_empty());
+        controller.resume(&ui, &mut store);
+        controller.ensure_patch(&ui, "file.rs");
+        ui.events.push(CoreEvent::Response {
+            host_id: "host".into(),
+            request_id: previous,
+            result: Ok(json!({"file":{"status":"binary"}})),
+        });
+        controller.process(&ui, &mut store);
+        assert_eq!(controller.selected_path, "file.rs");
+        assert!(controller.loading_patches.contains("file.rs"));
+        assert!(!controller.patches.contains_key("file.rs"));
+        controller.dispose(&ui.core, &mut store);
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

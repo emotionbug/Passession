@@ -70,9 +70,9 @@ pub struct GitPanel {
     visible: bool,
     #[rust]
     view: Option<View>,
-    /// The visibility last applied to the view (hidden views release subscriptions).
+    /// A retained view owns reads only from first visible dispatch until hide.
     #[rust]
-    applied_visible: Option<bool>,
+    attached: bool,
     /// `(files::revision(), timeline images::version())` at the last check.
     #[rust]
     media_revision: (u64, u64),
@@ -80,7 +80,7 @@ pub struct GitPanel {
 
 impl Drop for GitPanel {
     fn drop(&mut self) {
-        if let Some(mut view) = self.view.take() {
+        if self.attached && let Some(view) = self.view.as_mut() {
             with_store(|store| view.dispose(store));
         }
     }
@@ -89,12 +89,21 @@ impl Drop for GitPanel {
 impl GitPanel {
     /// Binds the view for the current target once a `UiContext` is available.
     fn ensure_view(&mut self, cx: &mut Cx, ui: &UiContext) {
-        if self.view.is_some() {
+        if self.attached || !self.visible {
             return;
         }
-        let Some(target) = self.target.clone() else {
+        let Some(target) = self.target.as_ref() else {
             return;
         };
+        self.attached = true;
+        if let Some(view) = &mut self.view {
+            with_store(|store| match view {
+                View::Changes(changes) => changes.controller.resume(ui, store),
+                _ => store.acquire_checkout(cx, ui, &target.server_id, &target.cwd),
+            });
+            return;
+        }
+        let target = target.clone();
         let view = with_store(|store| {
             if target.kind == "pull_request" {
                 View::Pr(Box::new(PrView::new(cx, ui, store, target)))
@@ -110,13 +119,19 @@ impl GitPanel {
         self.redraw(cx);
     }
 
-    fn release_view(&mut self, cx: &mut Cx) {
-        self.applied_visible = None;
-        if let Some(mut view) = self.view.take() {
-            match &mut view {
-                View::Changes(changes) => changes.close_overlay(cx),
+    fn detach(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.attached) && let Some(view) = self.view.as_mut() {
+            match view {
+                View::Changes(changes) => {
+                    changes.close_overlay(cx);
+                    self.input.release_focus(cx);
+                }
                 View::Pr(pr) => pr.close_overlay(cx),
-                View::Log(log) => log.close_overlay(cx),
+                View::Log(log) => {
+                    log.close_overlay(cx);
+                    self.search_input.release_focus(cx);
+                    self.branch_input.release_focus(cx);
+                }
                 View::Commit(commit) => commit.hide_input(cx, &mut self.commit_input),
             }
             with_store(|store| view.dispose(store));
@@ -137,6 +152,22 @@ impl Widget for GitPanel {
         let Some(ui) = scope.data.get_mut::<UiContext>() else {
             return;
         };
+        if !self.visible {
+            // Submitted mutations still own their replies, not reads or input.
+            if !ui.events.is_empty() {
+                match &mut self.view {
+                    Some(View::Commit(commit)) if commit.submitting() => {
+                        with_store(|store| commit.process(cx, ui, store, false));
+                    }
+                    Some(View::Log(log)) if log.switching_branch() => {
+                        with_store(|store| log.process(cx, event, ui, store, false));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let process = !self.attached || processes(event, ui);
         self.ensure_view(cx, ui);
         // Decoded file icons and avatar images bump their caches' revisions
         // (on Signal, possibly after this widget saw it), so compare on every event.
@@ -144,7 +175,7 @@ impl Widget for GitPanel {
             crate::features::files::revision(),
             crate::features::timeline::images::version(),
         );
-        if self.visible && revision != self.media_revision {
+        if revision != self.media_revision {
             self.media_revision = revision;
             let pending = match &self.view {
                 Some(View::Changes(changes)) => changes.icons_pending,
@@ -158,9 +189,6 @@ impl Widget for GitPanel {
             }
         }
         let compact = is_compact_layout(cx);
-        let visible = self.visible;
-        let process = processes(event, ui) || self.applied_visible != Some(visible);
-        self.applied_visible = Some(visible);
         let Self {
             view,
             overlay_list,
@@ -181,32 +209,30 @@ impl Widget for GitPanel {
         };
         with_store(|store| match view {
             View::Changes(changes) => {
-                let mut redraw = process && changes.process(cx, ui, store, visible);
+                let mut redraw = process && changes.process(ui, store);
                 let (consumed, changed) =
                     changes.handle_overlay(cx, event, ui, &mut parts, store, compact);
                 redraw |= changed;
-                if changed && visible {
+                if changed {
                     parts.list.redraw(cx);
                 }
-                if !consumed && visible {
+                if !consumed {
                     redraw |=
                         changes.handle_pointer(cx, event, area, ui, &mut parts, store, compact);
                 }
                 // Menus, confirmations and selects opened above go to the shell.
-                if changes.flush_overlay(ui) && visible {
+                if changes.flush_overlay(ui) {
                     parts.list.redraw(cx);
                 }
-                if redraw && visible {
+                if redraw {
                     changes.invalidate(cx, ui, compact);
                 }
             }
             View::Pr(pr) => {
-                let mut redraw = process && pr.process(cx, event, ui, store, visible);
+                let mut redraw = process && pr.process(cx, event, ui, store);
                 redraw |= pr.handle_overlay(ui);
-                if visible {
-                    redraw |= pr.handle_pointer(cx, event, area, ui, store);
-                }
-                if redraw && visible {
+                redraw |= pr.handle_pointer(cx, event, area, ui, store);
+                if redraw {
                     pr.invalidate(cx);
                 }
             }
@@ -215,25 +241,21 @@ impl Widget for GitPanel {
                     search: search_input,
                     branch: branch_input,
                 };
-                let mut redraw = process && log.process(cx, event, ui, store, visible);
+                let mut redraw = process && log.process(cx, event, ui, store, true);
                 redraw |= log.handle_overlay(ui);
-                if visible {
-                    redraw |= log.handle_inputs(cx, event, ui, &mut inputs);
-                    redraw |= log.handle_pointer(cx, event, area, ui, &mut inputs);
-                }
+                redraw |= log.handle_inputs(cx, event, ui, &mut inputs);
+                redraw |= log.handle_pointer(cx, event, area, ui, &mut inputs);
                 // Menus and selects opened above go to the shell.
                 log.flush_overlay(ui);
-                if redraw && visible {
+                if redraw {
                     log.invalidate(cx);
                 }
             }
             View::Commit(commit) => {
-                let mut redraw = process && commit.process(cx, ui, store, visible);
-                if visible {
-                    redraw |= commit.handle_input(cx, event, commit_input);
-                    redraw |= commit.handle_pointer(cx, event, area, ui);
-                }
-                if redraw && visible {
+                let mut redraw = process && commit.process(cx, ui, store, true);
+                redraw |= commit.handle_input(cx, event, commit_input);
+                redraw |= commit.handle_pointer(cx, event, area, ui);
+                if redraw {
                     commit.invalidate(cx);
                 }
             }
@@ -241,6 +263,9 @@ impl Widget for GitPanel {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.visible {
+            return DrawStep::done();
+        }
         let Some(ui) = scope.data.get_mut::<UiContext>() else {
             return DrawStep::done();
         };
@@ -292,6 +317,14 @@ impl Widget for GitPanel {
 }
 
 impl GitPanelRef {
+    pub(crate) fn awaiting_mutation(&self) -> bool {
+        self.borrow().is_some_and(|inner| match &inner.view {
+            Some(View::Commit(view)) => view.submitting(),
+            Some(View::Log(view)) => view.switching_branch(),
+            _ => false,
+        })
+    }
+
     /// Binds the panel to a tab target. Reopening a tab replaces its target
     /// under the same key; another checkout directory or commit is another view.
     pub fn set_target(&self, cx: &mut Cx, target: PanelTarget) {
@@ -313,7 +346,8 @@ impl GitPanelRef {
                 && sha(current) == sha(&target)
         });
         if !same_view {
-            inner.release_view(cx);
+            inner.detach(cx);
+            inner.view = None;
         } else if let Some(View::Changes(changes)) = inner.view.as_mut() {
             changes.target.title = target.title.clone();
             // A new `focusRequestId` refocuses the same diff tab.
@@ -330,7 +364,9 @@ impl GitPanelRef {
             log.retarget(target.clone());
         }
         inner.target = Some(target);
-        inner.redraw(cx);
+        if inner.visible {
+            inner.redraw(cx);
+        }
     }
 
     /// The tab became shown or hidden (original `PanelActivity.visible`).
@@ -341,20 +377,10 @@ impl GitPanelRef {
         if inner.visible != visible {
             inner.visible = visible;
             if !visible {
-                if matches!(inner.view.as_ref(), Some(View::Commit(_)))
-                    && cx.has_key_focus(inner.commit_input.area())
-                {
-                    cx.revert_key_focus();
-                }
-                match inner.view.as_mut() {
-                    Some(View::Changes(changes)) => changes.close_overlay(cx),
-                    Some(View::Pr(pr)) => pr.close_overlay(cx),
-                    Some(View::Log(log)) => log.close_overlay(cx),
-                    Some(View::Commit(_)) => {}
-                    None => {}
-                }
+                inner.detach(cx);
+                return;
             }
-            if visible {
+            {
                 let revision = (
                     crate::features::files::revision(),
                     crate::features::timeline::images::version(),

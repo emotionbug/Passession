@@ -4971,7 +4971,7 @@ pub fn handle_window_events(
             }
         }
         Event::Foreground | Event::Resume | Event::AppGotFocus => {
-            if std::mem::take(&mut shell.data.app_inactive) {
+            if !shell.data.asleep && std::mem::take(&mut shell.data.app_inactive) {
                 // Original host-runtime-bootstrap: an active app verifies its connections.
                 ui.core.set_app_visible(true);
             }
@@ -4979,7 +4979,7 @@ pub fn handle_window_events(
         Event::Background | Event::Pause | Event::AppLostFocus => {
             shell.data.app_inactive = true;
             // Desktop windows keep their live attention-notification connection.
-            if cfg!(any(target_os = "android", target_os = "ios"))
+            if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
                 && matches!(event, Event::Background | Event::Pause)
             {
                 ui.core.set_app_visible(false);

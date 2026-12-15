@@ -464,11 +464,15 @@ const psess = {
 
 const module = await WebAssembly.compileStreaming(fetch("./app.wasm"));
 // `log` is libghostty-vt's diagnostic output (freestanding Zig build).
-const env = {_post_signal: () => {}, log: (ptr, len) => console.warn(text(ptr, len))};
+const env = {
+    _post_signal: () => instance._bridge.post_signal(),
+    log: (ptr, len) => console.warn(text(ptr, len)),
+};
 const attach = init_env(env);
 instance = await WebAssembly.instantiate(module, {env, wasi_snapshot_preview1: wasi(), psess});
 attach(instance);
 instance._has_thread_support = false;
+instance._posts_signals = true;
 instance._memory = instance.exports.memory;
 instance._module = module;
 new WasmWebGL(instance, {}, canvas);

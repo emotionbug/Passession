@@ -290,9 +290,11 @@ impl Cx {
                     }
                     self.handle_networking_events();
                     self.stdin_handle_platform_ops(metal_cx, &mut stdin_windows);
-                    // alright a tick.
-                    // we should now run all the stuff.
-                    if self.new_next_frames.len() != 0 {
+                    if self.new_next_frames.is_empty() && !self.macos_needs_paint() { continue; }
+                    let now = std::time::Instant::now();
+                    if !self.frame_pacer.delay(now).is_zero() { continue; }
+                    self.frame_pacer.record(now);
+                    if !self.new_next_frames.is_empty() {
                         self.call_next_frame_event(self.os.stdin_timers.time_now());
                     }
                     
@@ -300,7 +302,9 @@ impl Cx {
                         self.call_draw_event();
                         self.mtl_compile_shaders(metal_cx);
                     }
-                    self.stdin_handle_repaint(metal_cx, &mut stdin_windows, self.os.stdin_timers.time_now() as f32);
+                    if self.macos_needs_paint() {
+                        self.stdin_handle_repaint(metal_cx, &mut stdin_windows, self.os.stdin_timers.time_now() as f32);
+                    }
                 }
             }
         }

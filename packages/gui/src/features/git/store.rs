@@ -46,8 +46,11 @@ struct ReadSlot {
 }
 
 /// Original `CheckoutGitState` for one host + cwd.
-pub struct CheckoutState {
+ pub struct CheckoutState {
+    /// Only visible panel readers own the observation. Headers share the
+    /// snapshot but need no further reads until a bind, reconnect or action.
     pub refs: usize,
+    headers: usize,
     pub status: Option<Value>,
     pub pr_payload: Option<Value>,
     pub status_error: Option<String>,
@@ -72,6 +75,7 @@ impl CheckoutState {
     fn new() -> Self {
         Self {
             refs: 0,
+            headers: 0,
             status: None,
             pr_payload: None,
             status_error: None,
@@ -92,6 +96,11 @@ impl CheckoutState {
 
     pub fn is_git(&self) -> bool {
         self.status.as_ref().is_some_and(|s| flag(s, "isGit"))
+    }
+
+    /// Cached header data may belong to a different PR after a branch switch.
+    pub(super) fn refreshing_status(&self) -> bool {
+        self.reload_wait.is_some() || self.pr_fetching
     }
 
     fn set_pr_payload(&mut self, next: &Value) {
@@ -204,6 +213,7 @@ pub struct GitStore {
     pub revision: u64,
     connected: HashMap<String, bool>,
     checkouts: HashMap<CheckoutKey, CheckoutState>,
+    suspended: bool,
     invalidations: HashMap<CheckoutKey, u64>,
     action_status: HashMap<(CheckoutKey, String), ActionStatus>,
     drafts: HashMap<String, ReviewDraft>,
@@ -236,6 +246,42 @@ impl GitStore {
         if self.core.is_none() {
             self.core = Some(ui.core.clone());
         }
+        match event {
+            Event::Background | Event::Pause if !self.suspended => {
+                self.suspended = true;
+                for state in self.checkouts.values_mut() {
+                    if let Some(id) = state.observation.take() {
+                        ui.core.cancel_request(&id);
+                    }
+                    state.current_read = None;
+                    state.reload_wait = None;
+                    state.reads.clear();
+                    state.status_loading = false;
+                    state.pr_loading = false;
+                    state.pr_fetching = false;
+                }
+                self.pending.retain(|id, pending| {
+                    if matches!(pending, Pending::Action(_)) {
+                        return true;
+                    }
+                    ui.core.cancel_request(id);
+                    false
+                });
+            }
+            Event::Foreground | Event::Resume if self.suspended => {
+                self.suspended = false;
+                let keys: Vec<_> = self.checkouts.keys().cloned().collect();
+                for key in keys {
+                    if self.is_connected(&key.0) {
+                        if host::supports(ui, &key.0, "checkoutObservation") {
+                            self.observe_checkout(&key);
+                        }
+                        self.reload(cx, &key);
+                    }
+                }
+            }
+            _ => {}
+        }
         if let Event::Timer(timer) = event
             && let Some(job) = self.timers.remove(&timer.timer_id)
         {
@@ -264,6 +310,9 @@ impl GitStore {
                     ..
                 } => {
                     self.connected.insert(host_id.clone(), true);
+                    if self.suspended {
+                        continue;
+                    }
                     let keys: Vec<CheckoutKey> = self
                         .checkouts
                         .keys()
@@ -287,7 +336,7 @@ impl GitStore {
                     }
                 }
                 CoreEvent::HostEvent { host_id, event } => {
-                    if event["type"] == "checkout_status_update" {
+                    if !self.suspended && event["type"] == "checkout_status_update" {
                         self.apply_status_push(cx, host_id, &event["payload"]);
                     }
                 }
@@ -324,6 +373,7 @@ impl GitStore {
             state.set_pr_payload(&payload["prStatus"]);
             state.pr_error = None;
             state.pr_loading = false;
+            state.pr_fetching = false;
         }
         self.changed(cx);
     }
@@ -333,22 +383,35 @@ impl GitStore {
 
     /// Original `CheckoutGitState.acquire`: shared per host + cwd.
     pub fn acquire_checkout(&mut self, cx: &mut Cx, ui: &UiContext, host_id: &str, cwd: &str) {
+        self.acquire(cx, ui, host_id, cwd, true);
+    }
+
+    pub(super) fn acquire_header(&mut self, cx: &mut Cx, ui: &UiContext, host_id: &str, cwd: &str) {
+        self.acquire(cx, ui, host_id, cwd, false);
+    }
+
+    fn acquire(&mut self, cx: &mut Cx, ui: &UiContext, host_id: &str, cwd: &str, live: bool) {
         // A widget may acquire while drawing, before its first `begin_event`;
         // without the core handle the initial read would never be sent.
         if self.core.is_none() {
             self.core = Some(ui.core.clone());
         }
         let checkout = key(host_id, cwd);
-        let created = !self.checkouts.contains_key(&checkout);
-        self.checkouts
+        let state = self
+            .checkouts
             .entry(checkout.clone())
-            .or_insert_with(CheckoutState::new)
-            .refs += 1;
+            .or_insert_with(CheckoutState::new);
+        let first = state.refs == 0 && (live || state.headers == 0);
+        if live {
+            state.refs += 1;
+        } else {
+            state.headers += 1;
+        }
         self.connected
             .entry(host_id.to_owned())
             .or_insert_with(|| host::connected(ui, host_id));
-        if created && host::connected(ui, host_id) {
-            if host::supports(ui, host_id, "checkoutObservation") {
+        if first && !self.suspended && host::connected(ui, host_id) {
+            if live && host::supports(ui, host_id, "checkoutObservation") {
                 self.observe_checkout(&checkout);
             }
             self.reload(cx, &checkout);
@@ -356,24 +419,46 @@ impl GitStore {
     }
 
     pub fn release_checkout(&mut self, host_id: &str, cwd: &str) {
+        self.release(host_id, cwd, true);
+    }
+
+    pub(super) fn release_header(&mut self, host_id: &str, cwd: &str) {
+        self.release(host_id, cwd, false);
+    }
+
+    fn release(&mut self, host_id: &str, cwd: &str, live: bool) {
         let checkout = key(host_id, cwd);
-        if let Some(state) = self.checkouts.get_mut(&checkout) {
-            state.refs = state.refs.saturating_sub(1);
-            if state.refs == 0 {
-                if let Some(id) = state.observation.take()
-                    && let Some(core) = &self.core
-                {
-                    core.cancel_request(&id);
-                }
-                self.checkouts.remove(&checkout);
-                self.pending.retain(|_, pending| match pending {
-                    Pending::StatusRead { key, .. } | Pending::PrStatus { key, .. } => {
-                        *key != checkout
-                    }
-                    _ => true,
-                });
-            }
+        let Some(state) = self.checkouts.get_mut(&checkout) else {
+            return;
+        };
+        if live {
+            state.refs -= 1;
+        } else {
+            state.headers -= 1;
         }
+        if state.refs != 0 {
+            return;
+        }
+        if let Some(id) = state.observation.take()
+            && let Some(core) = &self.core
+        {
+            core.cancel_request(&id);
+        }
+        if state.headers != 0 {
+            return;
+        }
+        self.checkouts.remove(&checkout);
+        self.pending.retain(|id, pending| {
+            if matches!(pending, Pending::StatusRead { key, .. } | Pending::PrStatus { key, .. }
+                if *key == checkout)
+            {
+                if let Some(core) = &self.core {
+                    core.cancel_request(id);
+                }
+                return false;
+            }
+            true
+        });
     }
 
     fn observe_checkout(&mut self, key: &CheckoutKey) {
@@ -381,7 +466,7 @@ impl GitStore {
         let Some(state) = self.checkouts.get_mut(key) else {
             return;
         };
-        if state.observation.is_none() {
+        if state.refs != 0 && state.observation.is_none() {
             state.observation = Some(core.observe(
                 &key.0,
                 json!({"type":"checkout.observe.request","cwd":key.1}),
@@ -465,6 +550,9 @@ impl GitStore {
 
     /// Original `CheckoutGitState.reload`.
     pub fn reload(&mut self, cx: &mut Cx, checkout: &CheckoutKey) {
+        if self.suspended {
+            return;
+        }
         let Some(state) = self.checkouts.get_mut(checkout) else {
             return;
         };
@@ -1042,6 +1130,72 @@ mod tests {
             cwd: "/repo".into(),
             success_label: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn checkout_observation_requires_visible_panel_and_resumes_once() {
+        use psess_gui_core::{CoreConfig, CoreState, GuiCore};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("psess-git-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        ).unwrap();
+        let mut ui = UiContext::new(core.handle());
+        ui.state = Arc::new(CoreState::new(json!({"hosts":[{
+            "serverId":"host", "status":"connected",
+            "serverInfo":{"features":{"checkoutObservation":true}}
+        }]})));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut store = GitStore::default();
+        let checkout = key("host", "/repo");
+        store.acquire_header(&mut cx, &ui, "host", "/repo");
+        assert!(store.checkouts[&checkout].observation.is_none());
+        assert_eq!(store.checkouts[&checkout].read_seq, 1);
+        for _ in 0..2 {
+            store.acquire_checkout(&mut cx, &ui, "host", "/repo");
+        }
+        let first = store.checkouts[&checkout].observation.clone().unwrap();
+        store.release_checkout("host", "/repo");
+        assert_eq!(store.checkouts[&checkout].observation.as_ref(), Some(&first));
+        assert_eq!(store.checkouts[&checkout].read_seq, 1);
+        store.handle_event(&mut cx, &Event::Pause, &mut ui);
+        assert!(store.checkouts[&checkout].observation.is_none());
+        assert!(store.pending.is_empty());
+        store.invalidate(&mut cx, "host", "/repo");
+        assert!(store.pending.is_empty());
+        store.handle_event(&mut cx, &Event::Background, &mut ui);
+        assert!(store.checkouts[&checkout].observation.is_none());
+        ui.events.push(CoreEvent::Connected {
+            host_id: "host".into(),
+            server_info: json!({"features":{"checkoutObservation":true}}),
+        });
+        store.handle_event(&mut cx, &Event::Signal, &mut ui);
+        ui.events.clear();
+        assert!(store.checkouts[&checkout].observation.is_none());
+        store.handle_event(&mut cx, &Event::Resume, &mut ui);
+        store.handle_event(&mut cx, &Event::Foreground, &mut ui);
+        let restored = &store.checkouts[&checkout];
+        assert_ne!(restored.observation.as_ref().unwrap(), &first);
+        assert_eq!(restored.read_seq, 2);
+        assert_eq!(restored.refs, 1);
+        store.release_checkout("host", "/repo");
+        assert!(store.checkouts[&checkout].observation.is_none());
+        store.handle_event(&mut cx, &Event::Background, &mut ui);
+        store.handle_event(&mut cx, &Event::Foreground, &mut ui);
+        assert!(store.checkouts[&checkout].observation.is_none());
+        store.release_header("host", "/repo");
+        assert!(!store.checkouts.contains_key(&checkout));
+        assert!(store.pending.is_empty());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

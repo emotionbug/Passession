@@ -1,6 +1,6 @@
 use {
     std::{
-        time::Instant,
+        time::{Duration, Instant},
         rc::Rc,
         cell::RefCell,
     },
@@ -22,7 +22,7 @@ use {
             cx_native::EventFlow,
         },
         makepad_math::*,
-        pass::CxPassParent,
+        pass::{CxPassParent, PassId},
         cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace},
         window::CxWindowPool,
         windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -57,6 +57,7 @@ impl Cx {
         }
         
         let d3d11_windows = Rc::new(RefCell::new(Vec::new()));
+        let factory = d3d11_cx.borrow().factory.clone();
         
         init_win32_app_global(Box::new({
             let cx = cx.clone();
@@ -67,12 +68,9 @@ impl Cx {
                 cx.win32_event_callback(event, &mut d3d11_cx, &mut d3d11_windows)
             }
         }));
-        // the signal poll timer
-        with_win32_app(|app| app.start_timer(0, 0.008, true));
         cx.borrow_mut().call_event_handler(&Event::Startup);
         cx.borrow_mut().redraw_all();
-        with_win32_app(|app| app.start_signal_poll());
-        Win32App::event_loop();
+        Win32App::event_loop(factory);
     }
     
     fn win32_event_callback(
@@ -85,15 +83,6 @@ impl Cx {
             return EventFlow::Exit
         }
         
-        //let mut paint_dirty = false;
-        /*match &event{
-            Win32Event::Timer(time) =>{
-                
-            }
-            _=>{}
-        }*/
-
-        //self.process_desktop_pre_event(&mut event);
         match event {
             Win32Event::AppGotFocus(window_id) => { // repaint all window passes. Metal sometimes doesnt flip buffers when hidden/no focus
                 self.set_window_keyboard_focus(window_id, true);
@@ -102,7 +91,6 @@ impl Cx {
                         self.repaint_pass(main_pass_id);
                     }
                 }
-                //paint_dirty = true;
                 self.call_event_handler(&Event::AppGotFocus);
             }
             Win32Event::AppLostFocus(window_id) => {
@@ -154,10 +142,19 @@ impl Cx {
                     }
                 }
             }
-            Win32Event::Paint => {
+            Win32Event::Paint | Win32Event::Signal => {
+                if matches!(event, Win32Event::Signal) {
+                    self.handle_windows_signals();
+                    // A signal may open a window or start a timer. Apply those
+                    // ops before painting, even inside a native modal loop.
+                    if let EventFlow::Exit = self.handle_platform_ops(d3d11_windows, d3d11_cx) {
+                        return EventFlow::Exit;
+                    }
+                }
+                let occlusion_changed = OCCLUSION_CHANGED.replace(false);
                 for window in d3d11_windows.iter_mut() {
                     let was_drawable = window.drawable;
-                    window.update_drawable();
+                    window.update_drawable(occlusion_changed);
                     if window.drawable && !was_drawable {
                         if let Some(pass) = self.windows[window.window_id].main_pass_id {
                             self.repaint_pass_and_child_passes(pass);
@@ -165,27 +162,47 @@ impl Cx {
                     }
                 }
                 if !d3d11_windows.iter().any(|window| window.drawable) {
-                    return EventFlow::Wait;
+                    self.frame_pacer.reset();
+                    return self.windows_idle_flow(None);
                 }
-                if self.new_next_frames.len() != 0 {
-                    // A continuously drawing animation inherits backpressure
-                    // from the previous sync-interval-1 Present. An animation
-                    // tick which submitted no window has no such backpressure.
-                    if !self.os.presented_last_paint {
-                        if unsafe { crate::windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
-                            std::thread::sleep(std::time::Duration::from_millis(17));
+                if !self.windows_paint_pending(d3d11_windows) {
+                    return self.windows_idle_flow(None);
+                }
+
+                // WM_SIZE, modal timers and UI wakes all enter here. Don't take
+                // the next-frame set, draw event or pass damage until admitted.
+                let now = Instant::now();
+                let delay = self.frame_pacer.delay(now);
+                if !delay.is_zero() {
+                    return self.windows_idle_flow(Some(now + delay));
+                }
+                if self.frame_pacer.hz() == 0 && !self.new_next_frames.is_empty() {
+                    // With no cap, a tick that never presented has no vsync
+                    // backpressure. If DWM is unavailable, wait interruptibly.
+                    if let Some(until) = self.os.unsynced_until {
+                        if now < until && unsafe { crate::windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                            return self.windows_idle_flow(Some(until));
                         }
                     }
+                }
+                self.frame_pacer.record(now);
+                if !self.new_next_frames.is_empty() {
                     self.call_next_frame_event(with_win32_app(|app| app.time_now()));
                 }
                 if self.need_redrawing() {
                     self.call_draw_event();
                     self.hlsl_compile_shaders(&d3d11_cx);
                 }
-                self.os.presented_last_paint = false;
-                self.handle_repaint(d3d11_windows, d3d11_cx);
-                if self.new_next_frames.is_empty() && !self.need_redrawing() && self.platform_ops.is_empty() {
-                    return EventFlow::Wait;
+                let presented = self.handle_repaint(d3d11_windows, d3d11_cx);
+                self.os.unsynced_until = (!presented && self.frame_pacer.hz() == 0)
+                    .then(|| now + Duration::from_millis(17));
+                if !self.windows_paint_pending(d3d11_windows) {
+                    return self.windows_idle_flow(None);
+                }
+                let now = Instant::now();
+                let delay = self.frame_pacer.delay(now);
+                if !delay.is_zero() {
+                    return self.windows_idle_flow(Some(now + delay));
                 }
             }
             Win32Event::MouseDown(e) => {
@@ -278,30 +295,51 @@ impl Cx {
             Win32Event::Timer(e) => {
                 self.call_event_handler(&Event::Timer(e))
             }
-            Win32Event::Signal => {
-                if SignalToUI::check_and_clear_ui_signal() {
-                    self.handle_media_signals();
-                    self.call_event_handler(&Event::Signal);
-                }
-                if SignalToUI::check_and_clear_action_signal() {
-                    self.handle_action_receiver();
-                }
-
-                if self.handle_live_edit() {
-                    self.call_event_handler(&Event::LiveEdit);
-                    self.redraw_all();
-                }
-                self.handle_networking_events();
-                
-                return self.win32_event_callback(Win32Event::Paint, d3d11_cx, d3d11_windows);
-            }
         }
         
         EventFlow::Poll
     }
+
+    fn windows_pass_drawable(&self, pass: PassId, windows: &[D3d11Window]) -> bool {
+        match self.get_pass_window_id(pass) {
+            Some(id) => windows.iter().any(|window| window.window_id == id && window.drawable),
+            None => !matches!(self.passes[pass].parent, CxPassParent::Xr),
+        }
+    }
+
+    fn windows_paint_pending(&self, windows: &[D3d11Window]) -> bool {
+        !self.new_next_frames.is_empty() || self.need_redrawing() || self.demo_time_repaint
+            || self.passes.id_iter().any(|pass| {
+                self.passes[pass].paint_dirty && self.windows_pass_drawable(pass, windows)
+            })
+    }
+
+    fn windows_idle_flow(&self, deadline: Option<Instant>) -> EventFlow {
+        with_win32_app(|app| app.frame_deadline = deadline);
+        if self.platform_ops.is_empty() && !self.os.ime_cancel && self.os.ime_notify.is_empty() {
+            EventFlow::Wait
+        } else {
+            EventFlow::Poll
+        }
+    }
+
+    pub(super) fn handle_windows_signals(&mut self) {
+        if SignalToUI::check_and_clear_ui_signal() {
+            self.handle_media_signals();
+            self.call_event_handler(&Event::Signal);
+        }
+        if SignalToUI::check_and_clear_action_signal() {
+            self.handle_action_receiver();
+        }
+        if self.handle_live_edit() {
+            self.call_event_handler(&Event::LiveEdit);
+            self.redraw_all();
+        }
+        self.handle_networking_events();
+    }
     
-    pub (crate) fn handle_repaint(&mut self, d3d11_windows: &mut Vec<D3d11Window>, d3d11_cx: &mut D3d11Cx) {
-        
+    fn handle_repaint(&mut self, d3d11_windows: &mut [D3d11Window], d3d11_cx: &mut D3d11Cx) -> bool {
+        let mut presented = false;
         let mut passes_todo = Vec::new();
         self.compute_pass_repaint_order(&mut passes_todo);
         self.repaint_id += 1;
@@ -317,18 +355,17 @@ impl Cx {
                         //let dpi_factor = window.window_geom.dpi_factor;                        
                         window.resize_buffers(&d3d11_cx);
                         self.draw_pass_to_window(*pass_id, true, window, d3d11_cx);
-                        self.os.presented_last_paint |= window.drawable;
+                        presented |= window.drawable;
                     }
                 }
-                CxPassParent::Pass(_) => {
-                    //let dpi_factor = self.get_delegated_dpi_factor(parent_pass_id);
-                    self.draw_pass_to_texture(*pass_id, d3d11_cx, None);
-                },
-                CxPassParent::None => {
-                    self.draw_pass_to_texture(*pass_id, d3d11_cx, None);
+                CxPassParent::Pass(_) | CxPassParent::None => {
+                    if self.windows_pass_drawable(*pass_id, d3d11_windows) {
+                        self.draw_pass_to_texture(*pass_id, d3d11_cx, None);
+                    }
                 }
             }
         }
+        presented
     }
     
     pub(crate) fn handle_networking_events(&mut self) {
@@ -462,8 +499,6 @@ impl Cx {
                 CxOsOp::HttpRequest {request_id, request} => {
                     use crate::os::windows::http::WindowsHttpSocket;
                     WindowsHttpSocket::open(request_id, request, self.os.network_response.sender.clone());
-
-                    //todo!("HttpRequest not implemented yet on windows, we'll get there");
                 },
                 CxOsOp::ShowTextIME(area, pos) => {
                     if !std::mem::replace(&mut ime_applied, true) {
@@ -547,7 +582,7 @@ pub struct CxOs {
     pub (crate) start_time: Option<Instant>,
     pub (crate) media: CxWindowsMedia,
     pub (crate) d3d11_device: Option<ID3D11Device>,
-    presented_last_paint: bool,
+    unsynced_until: Option<Instant>,
     pub (crate) network_response: NetworkResponseChannel,
     /// The focused editor mirrored for inline input-method composition.
     pub (crate) ime: ImeComposer,

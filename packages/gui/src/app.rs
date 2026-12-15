@@ -96,7 +96,7 @@ const LAYOUT_RETIREMENT_INTERVAL: f64 = 1.0 / 60.0;
 /// Browser: how often the core's timers (reconnects, heartbeats, request
 /// deadlines) get a turn when nothing else wakes the app.
 #[cfg(target_arch = "wasm32")]
-const BROWSER_TICK_SECONDS: f64 = 0.05;
+const BROWSER_TICK_SECONDS: f64 = 0.1;
 /// Browser: background work per event turn, so input and painting keep going.
 #[cfg(target_arch = "wasm32")]
 const BROWSER_WORK_BUDGET: Duration = Duration::from_millis(8);
@@ -219,15 +219,10 @@ impl App {
         crate::smoke::start(cx);
     }
 
-    /// Recomputes theme and locale when their preference inputs change (Flutter
-    /// `_appearance`): theme fields and `language`.
+    /// Graphics changes do not require recomputing fonts, theme or locale.
     fn appearance(runtime: &mut Runtime, cx: &mut Cx) {
-        let preferences = runtime
-            .ui
-            .state
-            .get("preferences")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let preferences = runtime.ui.state.get("preferences").unwrap_or(&Value::Null);
+        common::clock::set_frame_rate(cx, crate::features::settings::graphics_frame_rate(preferences));
         let fields = [
             "theme",
             "uiFontFamily",
@@ -250,7 +245,7 @@ impl App {
             return;
         }
         runtime.theme_key = key;
-        let themed = theme::update(&preferences, runtime.system_dark);
+        let themed = theme::update(preferences, runtime.system_dark);
         #[cfg(target_os = "android")]
         {
             let palette = theme::current_palette();
@@ -276,8 +271,7 @@ impl App {
         }
     }
 
-    fn drain_core(runtime: &mut Runtime) -> (bool, bool) {
-        let mut state_changed = false;
+    fn drain_core(runtime: &mut Runtime) -> bool {
         let remaining = runtime.core.stage_events(&mut runtime.ui.events);
         let ui = &mut runtime.ui;
         let platform = &mut runtime.platform;
@@ -295,7 +289,6 @@ impl App {
                     ui.state_delta.merge(delta);
                     *published = state.clone();
                     ui.state = state.clone();
-                    state_changed = true;
                 }
                 CoreEvent::Connected {
                     host_id,
@@ -307,7 +300,7 @@ impl App {
                 _ => {}
             }
         }
-        (state_changed, remaining)
+        remaining
     }
 
     fn open_window(&mut self, cx: &mut Cx, request: shell::WindowRequest) {
@@ -571,7 +564,17 @@ impl App {
         // Browser: the periodic tick also polls work that native threads would signal
         // (draft save deadlines).
         #[cfg(target_arch = "wasm32")]
-        let browser_tick = self.browser_tick.is_event(event).is_some();
+        let browser_tick = {
+            if matches!(event, Event::Foreground | Event::Background) {
+                cx.stop_timer(self.browser_tick);
+                self.browser_tick = cx.start_interval(if matches!(event, Event::Background) {
+                    1.0
+                } else {
+                    BROWSER_TICK_SECONDS
+                });
+            }
+            self.browser_tick.is_event(event).is_some()
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let browser_tick = false;
         let retirement_tick = self.layout_retirement_timer.is_event(event).is_some();
@@ -611,34 +614,38 @@ impl App {
                 Some(psess_gui_platform::PlatformAction::Event(psess_gui_platform::PlatformEvent::AppearanceChanged))
             )
         }));
+        // Android already invalidates its cached OS values and sends
+        // AppearanceChanged on resume and configuration changes. Start,
+        // resume and window focus can all accompany that single transition.
         let refresh_appearance = appearance_changed
-            || matches!(
-                event,
-                Event::Foreground | Event::Resume | Event::AppGotFocus
-            );
+            || (!cfg!(target_os = "android") && matches!(event, Event::AppGotFocus))
+            || (!cfg!(any(target_os = "android", target_os = "ios"))
+                && matches!(event, Event::Foreground | Event::Resume));
         if refresh_appearance {
             runtime.system_dark = shell_platform::system_prefers_dark();
             runtime.theme_key.clear();
         }
-        let mut appearance = refresh_appearance || matches!(event, Event::Startup);
         let signal = matches!(event, Event::Signal);
-        let remaining = if signal {
+        let remaining = signal && {
             cx.frame_trace_core_queue(|| runtime.core.event_backlog());
-            let (state_changed, remaining) = Self::drain_core(runtime);
-            appearance |= state_changed;
-            remaining
-        } else {
-            false
+            Self::drain_core(runtime)
         };
+        let appearance = refresh_appearance
+            || matches!(event, Event::Startup)
+            || runtime.ui.state_delta.sections.contains("preferences");
         if appearance {
             Self::appearance(runtime, cx);
-            // After `appearance`: a language change relabels the presence.
-            #[cfg(target_os = "android")]
-            sync_tailnet_presence(runtime);
-            // `uiFontFamily`/`monoFontFamily` or the OS fonts may have changed;
-            // an unchanged request is a no-op.
+            // Android font requests already include the OS locale and both
+            // families. Keep the current fallback chain and any worker in
+            // flight when only the activity, palette or text scale changed.
             let preferences = runtime.ui.state.get("preferences").unwrap_or(&Value::Null);
-            self.system_fonts.request(preferences, refresh_appearance);
+            self.system_fonts
+                .request(preferences, refresh_appearance && !cfg!(target_os = "android"));
+        }
+        // After `appearance`: a language change relabels the presence.
+        #[cfg(target_os = "android")]
+        if appearance || runtime.ui.state_delta.sections.contains("tailnet") {
+            sync_tailnet_presence(runtime);
         }
         // Paint with bundled fonts immediately; discovery signals apply system
         // faces and invalidate retained layouts through the normal late-font path.
@@ -657,14 +664,15 @@ impl App {
                 Some(psess_gui_platform::PlatformAction::Completed { .. }))
         }));
         let group = timer.map(|owner| owner.group);
+        let lifecycle = matches!(
+            event,
+            Event::Foreground | Event::Resume | Event::Background | Event::Pause
+        );
         if batch
             || signal
             || platform_completion
             || group == Some(common::TIMELINE_TIMERS.group)
-            || matches!(
-                event,
-                Event::Foreground | Event::Resume | Event::Background | Event::Pause
-            )
+            || lifecycle
         {
             crate::features::timeline::handle_event(cx, event, &mut runtime.ui);
         }
@@ -674,7 +682,7 @@ impl App {
                 .map(|owner| owner.target);
             crate::features::files::handle_event(cx, event, &mut runtime.ui, timer_session);
         }
-        if batch || signal || group == Some(common::GIT_TIMERS.group) {
+        if batch || signal || group == Some(common::GIT_TIMERS.group) || lifecycle {
             crate::features::git::store::with_store(|store| {
                 store.handle_event(cx, event, &mut runtime.ui)
             });

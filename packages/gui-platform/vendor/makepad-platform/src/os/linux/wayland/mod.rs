@@ -256,35 +256,11 @@ impl ApplicationHandler<Message> for App<'_> {
             cx.linux_input(InputEvent::Timer(TimerEvent { timer_id, time: Some(now) }));
         }
         self.platform_ops(&mut cx, event_loop);
-        if event_loop.exiting() {
-            return;
-        }
-        if self.views.iter().any(|v| v.ready) {
-            self.draw(&mut cx, now);
-            self.platform_ops(&mut cx, event_loop);
-        }
-        let mut deadline = self.timers.next_deadline();
-        let redraw = cx.need_redrawing();
-        let mut scheduled = false;
-        for view in &mut self.views {
-            if redraw || cx.windows[view.id].main_pass_id.is_some_and(|p| cx.passes[p].paint_dirty)
-            {
-                view.request_frame();
-                scheduled = true;
-            }
-        }
-        if !scheduled
-            && !self.views.is_empty()
-            && (cx.any_passes_dirty() || !cx.new_next_frames.is_empty())
-        {
-            if let Some(next) = self.idle_frame.filter(|t| *t > Instant::now()) {
-                deadline = Some(deadline.map_or(next, |d| d.min(next)));
-            } else {
-                let clock =
-                    self.views.iter().position(|v| Some(v.id) == cx.keyboard_window).unwrap_or(0);
-                self.views[clock].request_frame();
-            }
-        }
+        let frame = self.schedule_frame(&mut cx, event_loop);
+        let deadline = match (self.timers.next_deadline(), frame) {
+            (Some(timer), Some(frame)) => Some(timer.min(frame)),
+            (timer, frame) => timer.or(frame),
+        };
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -294,7 +270,52 @@ impl ApplicationHandler<Message> for App<'_> {
 }
 
 impl App<'_> {
-    fn draw(&mut self, cx: &mut Cx, now: f64) {
+    fn schedule_frame(&mut self, cx: &mut Cx, event_loop: &ActiveEventLoop) -> Option<Instant> {
+        while !event_loop.exiting() && !self.views.is_empty() {
+            let start = Instant::now();
+            let redraw = cx.need_redrawing();
+            let animation_floor = self.idle_frame.filter(|_| !redraw && !cx.any_passes_dirty());
+            let Some(due) = cx.linux_frame_deadline(start, animation_floor) else {
+                // An unsolicited notification for an idle surface must not
+                // consume the next frame slot for an unrelated surface.
+                for view in self.views.iter_mut().filter(|v| v.ready) {
+                    view.ready = false;
+                }
+                return None;
+            };
+            if due > start {
+                // Keep any RedrawRequested already delivered. A timer or
+                // input wake before the deadline must not request it again.
+                return Some(due);
+            }
+            if self.views.iter().any(|v| v.ready) {
+                cx.frame_pacer.record(start);
+                self.draw(cx, start);
+                self.platform_ops(cx, event_loop);
+                // Draw consumed all ready views. Schedule only work left
+                // over, using the post-swap clock and possibly a new cap.
+                continue;
+            }
+            let mut scheduled = false;
+            for view in &mut self.views {
+                if redraw || cx.windows[view.id].main_pass_id.is_some_and(|p| cx.passes[p].paint_dirty)
+                {
+                    view.request_frame();
+                    scheduled = true;
+                }
+            }
+            if !scheduled {
+                let clock =
+                    self.views.iter().position(|v| Some(v.id) == cx.keyboard_window).unwrap_or(0);
+                self.views[clock].request_frame();
+            }
+            break;
+        }
+        None
+    }
+
+    fn draw(&mut self, cx: &mut Cx, start: Instant) {
+        let now = start.duration_since(self.timers.time_start).as_secs_f64();
         if !cx.new_next_frames.is_empty() {
             cx.call_next_frame_event(now);
         }
@@ -304,14 +325,12 @@ impl App<'_> {
             cx.opengl_compile_shaders();
         }
         let mut drew = false;
-        if cx.any_passes_dirty() {
+        if cx.demo_time_repaint || cx.any_passes_dirty() {
             cx.linux_repaint(now, |cx, pass, id| {
                 if let Some(view) = self.views.iter_mut().find(|view| view.id == id) {
                     if view.ready {
                         view.draw(cx, pass);
                         drew = true;
-                    } else {
-                        view.request_frame();
                     }
                 } else {
                     // A hidden logical window has no buffer. Reopening redraws it.
@@ -324,7 +343,7 @@ impl App<'_> {
         }
         // No swap means no wl_surface.frame to pace an animation-only tick.
         self.idle_frame = (!drew && !cx.new_next_frames.is_empty())
-            .then(|| Instant::now() + Duration::from_secs_f64(1. / 60.));
+            .then(|| start + Duration::from_secs_f64(1. / 60.));
     }
 
     fn withdraw(&mut self, cx: &mut Cx, id: WindowId) {

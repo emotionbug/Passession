@@ -262,6 +262,22 @@ pub fn reuse_untouched_new_tab(cx: &mut Cx, panel: &Panel) -> bool {
             .reuse_untouched_new_tab(cx)
 }
 
+/// Release the output observation, not the remote process. A visible
+/// terminal/log reattaches from the daemon's snapshot.
+pub(super) fn set_output_visible(cx: &mut Cx, panel: &Panel, visible: bool) {
+    match panel.kind {
+        RootKind::Logs => panel
+            .widget
+            .as_execution_log_panel()
+            .set_visible_log(cx, visible),
+        RootKind::Terminal => panel
+            .widget
+            .as_terminal_panel()
+            .set_visible_terminal(cx, visible),
+        _ => {}
+    }
+}
+
 /// Presentation changes (`PanelActivity` visible/focused), applied only on change.
 pub fn set_activity(cx: &mut Cx, panel: &mut Panel, visible: bool, focused: bool) {
     if panel.visible != visible {
@@ -269,14 +285,7 @@ pub fn set_activity(cx: &mut Cx, panel: &mut Panel, visible: bool, focused: bool
         match panel.kind {
             RootKind::Chat => panel.widget.as_chat_panel().set_visible(cx, visible),
             RootKind::Files => panel.widget.as_files_panel().set_visible(cx, visible),
-            RootKind::Logs => panel
-                .widget
-                .as_execution_log_panel()
-                .set_visible_log(cx, visible),
-            RootKind::Terminal => panel
-                .widget
-                .as_terminal_panel()
-                .set_visible_terminal(cx, visible),
+            RootKind::Logs | RootKind::Terminal => set_output_visible(cx, panel, visible),
             RootKind::Git => panel.widget.as_git_panel().set_visible(cx, visible),
             RootKind::Creation | RootKind::Workspace => {}
         }
@@ -308,6 +317,10 @@ pub fn release(
     panel: &Panel,
     focus_scope: &mut super::shortcuts::FocusScope,
 ) {
+    if panel.kind == RootKind::Git {
+        panel.widget.as_git_panel().set_visible(cx, false);
+        return;
+    }
     if panel.kind == RootKind::Terminal {
         if let Some(owners) = panel.widget.as_terminal_panel().release(cx) {
             for owner in owners {

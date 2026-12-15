@@ -26,10 +26,7 @@ pub enum MacosEvent {
     AppLostFocus(WindowId),
     WindowGeomChange(WindowGeomChangeEvent),
     WindowClosed(WindowClosedEvent),
-    Paint,
-    DisplayFrame,
-    SurfaceReady,
-    SurfaceWake,
+    Wake(u8),
     
     MouseDown(MouseDownEvent),
     MouseUp(MouseUpEvent),

@@ -8,12 +8,15 @@ use std::{
     collections::HashSet,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const SETTINGS: &str = "paseo.tailnet";
+const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+const HIDDEN_STATUS_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 struct Settings {
@@ -330,6 +333,7 @@ pub(super) fn initialize(core: &Rc<Core>) {
     ensure(core);
     let weak = Rc::downgrade(core);
     let changed = core.tailnet.poll_changed.clone();
+    let mut visibility = core.app_visible.subscribe();
     tokio::task::spawn_local(async move {
         loop {
             let Some(core) = weak.upgrade() else {
@@ -338,13 +342,17 @@ pub(super) fn initialize(core: &Rc<Core>) {
             if core.closing.get() {
                 break;
             }
-            // Manager has no status-change subscription. Poll only a wanted node, five
-            // seconds after its last operation; an invalidated route wakes us sooner.
+            // Status is for presentation, not a keepalive. The node owns the
+            // tunnel; route invalidation and explicit actions never wait for a poll.
             let should_poll =
                 core.tailnet.wanted() && core.tailnet.manager.is_some() && !core.tailnet.busy.get();
-            let due =
-                core.tailnet.checked_at.get().unwrap_or_else(Instant::now) + Duration::from_secs(5);
-            let proxy = core.tailnet.proxy.borrow().clone().filter(Proxy::is_valid);
+            let interval = if core.network_paused() && core.tailnet.failures.get() == 0 {
+                HIDDEN_STATUS_INTERVAL
+            } else {
+                STATUS_INTERVAL
+            };
+            let due = core.tailnet.checked_at.get().unwrap_or_else(Instant::now) + interval;
+            let proxy = core.tailnet.proxy.borrow().clone();
             let cancel = core.cancel.clone();
             drop(core);
             let poll_due = async {
@@ -352,7 +360,7 @@ pub(super) fn initialize(core: &Rc<Core>) {
                     std::future::pending::<()>().await;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep_until(due.into()) => {}
+                    _ = tokio::time::sleep_until(due) => {}
                     _ = async {
                         match proxy {
                             Some(proxy) => proxy.invalidated().await,
@@ -362,8 +370,10 @@ pub(super) fn initialize(core: &Rc<Core>) {
                 }
             };
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
                 _ = changed.notified() => continue,
+                _ = visibility.changed(), if should_poll => continue,
                 _ = poll_due => {
                     if let Some(core) = weak.upgrade() {
                         poll(&core);
@@ -384,9 +394,19 @@ fn poll(core: &Rc<Core>) {
 /// Startup and focus regain: keeps a responsive node and its routes, and starts one only when
 /// none is running. A paused node stays paused.
 pub(super) fn ensure(core: &Rc<Core>) {
-    if core.tailnet.wanted() && !core.tailnet.busy.get() {
-        launch(core, None, "ensure".into(), None);
+    let node = &core.tailnet;
+    if !node.wanted() || node.busy.get() {
+        return;
     }
+    // Repeated app switches within one normal poll interval need no
+    // extra native status calls. Never reuse a failed check or dead route.
+    if node.failures.get() == 0
+        && node.checked_at.get().is_some_and(|at| at.elapsed() < STATUS_INTERVAL)
+        && node.proxy.borrow().as_ref().is_some_and(Proxy::is_valid)
+    {
+        return;
+    }
+    launch(core, None, "ensure".into(), None);
 }
 
 pub(super) fn request(core: &Rc<Core>, id: RequestId, message: Value) {
@@ -979,6 +999,7 @@ mod tests {
                     ensure(&core);
                     settle(&core).await;
                 }
+                assert_eq!(fake.count("status"), 1, "quick refocus reuses the last healthy check");
                 assert_eq!(
                     (fake.count("start"), fake.count("disconnect")),
                     (1, 1),
@@ -995,6 +1016,49 @@ mod tests {
                 assert_eq!(fake.count("start"), 2);
                 assert!(links.is_cancelled());
                 assert!(route(&core, &selected()).unwrap().0.unwrap().is_valid());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_tailnet_coalesces_home_switches_but_wakes_for_route_loss_and_resume() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut core, fake) = faked(dir.path());
+                Rc::get_mut(&mut core).unwrap().pause_background_network = true;
+                initialize(&core);
+                settle(&core).await;
+                let checks = fake.count("status");
+                for _ in 0..10 {
+                    hosts::set_app_visible(&core, false);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    hosts::set_app_visible(&core, true);
+                    settle(&core).await;
+                }
+                hosts::set_app_visible(&core, false);
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                assert_eq!(fake.count("status"), checks);
+                assert!(route(&core, &selected()).unwrap().0.unwrap().is_valid());
+
+                hosts::set_app_visible(&core, true);
+                settle(&core).await;
+                assert_eq!(fake.count("status"), checks + 1);
+                hosts::set_app_visible(&core, false);
+                tokio::time::sleep(HIDDEN_STATUS_INTERVAL + Duration::from_millis(50)).await;
+                settle(&core).await;
+                assert_eq!(fake.count("status"), checks + 2);
+
+                fake.set(None);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                settle(&core).await;
+                assert!(route(&core, &selected()).is_err());
+                assert_eq!(fake.count("start"), 1);
+                hosts::set_app_visible(&core, true);
+                settle(&core).await;
+                assert_eq!(fake.count("start"), 2);
+                assert!(route(&core, &selected()).unwrap().0.unwrap().is_valid());
+                core.cancel.cancel();
             })
             .await;
     }

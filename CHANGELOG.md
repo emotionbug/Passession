@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.75 - 2026-12-16
+
+### Added
+
+- Choose **Basic** (up to 30 Hz) or **Low-end** (up to 10 Hz) in **Settings → Appearance → Graphics**. Both modes update the screen only when needed.
+
+### Changed
+
+- Hidden Git panels stop watching the checkout and refresh when reopened. Hidden mobile chats, terminals and logs stop streaming to the screen without stopping the work on the host.
+- The embedded Tailscale client checks its status less often in the background and ignores redundant network updates.
+
+### Fixed
+
+- Returning from the Android home screen no longer starts overlapping font scans or keeps stale rendering callbacks active.
+- Desktop windows wake for work instead of continuously checking for it. Returning after sleep skips missed animation ticks.
+
 ## 0.13.74 - 2026-12-16
 
 ### Added

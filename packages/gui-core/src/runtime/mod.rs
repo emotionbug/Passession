@@ -17,11 +17,12 @@ use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{Command, CoreConfig, CoreError, CoreEvent, CoreState, RequestId, events::EventQueue};
@@ -64,6 +65,9 @@ pub(crate) struct Core {
 
 /// Minimum spacing of `State` publications; directory bursts collapse into one.
 const STATE_INTERVAL: Duration = Duration::from_millis(16);
+// The hidden mobile GUI already drains in batches. Don't build and
+// immediately supersede a directory snapshot on every streaming frame.
+const HIDDEN_STATE_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Core {
     fn new(config: CoreConfig, queue: Arc<EventQueue>) -> Rc<Self> {
@@ -163,8 +167,14 @@ impl Core {
             tokio::task::yield_now().await;
             if let Some(last) = core.last_state.get() {
                 let elapsed = last.elapsed();
-                if elapsed < STATE_INTERVAL {
-                    tokio::time::sleep(STATE_INTERVAL - elapsed).await;
+                if core.network_paused() && elapsed < HIDDEN_STATE_INTERVAL {
+                    let mut visibility = core.app_visible.subscribe();
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(last + HIDDEN_STATE_INTERVAL) => {}
+                        _ = visibility.wait_for(|visible| *visible) => {}
+                    }
+                } else if elapsed < STATE_INTERVAL {
+                    tokio::time::sleep_until(last + STATE_INTERVAL).await;
                 }
             }
             core.state_scheduled.set(false);

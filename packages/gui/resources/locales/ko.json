@@ -5200,7 +5200,7 @@
     "sections": {
       "general": "일반",
       "chat": "채팅",
-      "appearance": "모양",
+      "appearance": "외관",
       "sidebar": "사이드바",
       "terminal": "터미널",
       "browser": "브라우저",
@@ -5497,6 +5497,14 @@
           "ghostty": "Ghostty",
           "pureBlack": "순수 검정",
           "auto": "시스템"
+        }
+      },
+      "graphics": {
+        "label": "그래픽",
+        "hint": "기본은 최대 30Hz, 저사양은 최대 10Hz로 화면에 변화가 있을 때만 다시 그립니다.",
+        "options": {
+          "basic": "기본",
+          "low": "저사양"
         }
       },
       "detailLevel": { "title": "세부 수준" },

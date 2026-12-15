@@ -42,6 +42,7 @@ pub fn next_retry_delay(previous: Option<f64>) -> f64 {
 }
 
 const HIDDEN_SUBSCRIPTION_GRACE: f64 = 30.0;
+const BACKGROUND_SUBSCRIPTION_GRACE: f64 = 2.0;
 
 /// A slow history request can span many GUI batches. Beyond this many buffered
 /// events, recover positioned rows from the checkpoint instead of copying them.
@@ -985,6 +986,17 @@ impl ChatSession {
             }
             VisibilityChange::None => {}
         }
+    }
+
+    /// Home also shortens the grace of tabs hidden just before leaving.
+    /// Only the viewer is released, never the daemon's running turn.
+    pub(super) fn enter_background(&mut self, io: &mut Io) {
+        if self.disposed || self.visibility.suspended {
+            return;
+        }
+        self.visibility.update(false);
+        io.stop_timer(self.hidden_timer);
+        self.hidden_timer = io.start_timeout(&self.key, BACKGROUND_SUBSCRIPTION_GRACE);
     }
 
     /// A mobile suspension can interrupt delivery before a grace timer fires.
@@ -2926,6 +2938,62 @@ mod replica_tests {
             );
             assert_eq!(session.start_cursor.unwrap().seq, 1);
             assert_eq!(session.timeline[3]["item"]["text"], "done");
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn home_switches_keep_one_viewer_then_release_and_catch_up_after_grace() {
+        with_io(|io| {
+            let mut session = open(io);
+            page(
+                &mut session,
+                io,
+                "tail",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":1,"item":{"type":"user_message","text":"first"}}
+                ]}),
+            );
+            let original = session.observation.clone().unwrap();
+            let tick = |timer: Timer| {
+                makepad_widgets::Event::Timer(makepad_widgets::event::TimerEvent {
+                    timer_id: timer.0,
+                    time: None,
+                })
+            };
+            for _ in 0..20 {
+                session.enter_background(io);
+                let stale = tick(session.hidden_timer);
+                session.set_visible(io, true);
+                assert!(!session.on_timer(io, &stale));
+                assert_eq!(session.observation.as_ref(), Some(&original));
+                assert!(io.timer_sessions.is_empty());
+            }
+            session.set_visible(io, false);
+            let tab_grace = tick(session.hidden_timer);
+            session.enter_background(io);
+            assert!(!session.on_timer(io, &tab_grace));
+            let home = session.hidden_timer;
+            assert_eq!(io.timer_sessions.len(), 1);
+            io.timer_sessions.remove(&home.0);
+            assert!(session.on_timer(io, &tick(home)));
+            assert!(session.observation.is_none());
+            assert!(!session.wants(&row(2, "missed")));
+
+            session.set_visible(io, true);
+            session.resume_foreground(io);
+            assert_ne!(session.observation.as_ref(), Some(&original));
+            acknowledge(&mut session, io);
+            page(
+                &mut session,
+                io,
+                "after",
+                json!({"epoch":"e","entries":[
+                    {"seqStart":2,"item":{"type":"assistant_message","text":"missed"}}
+                ]}),
+            );
+            assert_eq!(session.timeline[0]["item"]["text"], "first");
+            assert_eq!(session.timeline[1]["item"]["text"], "missed");
             assert!(io.requests.is_empty());
         });
     }

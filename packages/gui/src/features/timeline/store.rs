@@ -563,14 +563,36 @@ pub fn handle_event(cx: &mut Cx, event: &Event, ui: &mut UiContext) {
                 let visible = matches!(event, Event::Foreground | Event::Resume);
                 if store.app_visible != visible {
                     store.app_visible = visible;
-                    let keys: Vec<SessionKey> = store.sessions.keys().cloned().collect();
+                    // Only displayed views can change visibility with the app.
+                    // Home and hidden browser pages also retire streaming offscreen tabs.
+                    let mut keys: HashSet<_> = store
+                        .views
+                        .values()
+                        .filter(|view| {
+                            view.visible && store.windows.get(&view.window_id) != Some(&false)
+                        })
+                        .map(|view| view.key.clone())
+                        .collect();
+                    let home = !visible
+                        && cfg!(any(
+                            target_os = "android",
+                            target_os = "ios",
+                            target_arch = "wasm32"
+                        ));
+                    if home {
+                        keys.extend(store.timer_sessions.values().cloned());
+                    }
                     for key in keys {
-                        store.refresh_visibility(cx, &mut effects, &key);
-                        if visible {
-                            store.with_session(cx, &mut effects, &key, |s, io| {
-                                s.resume_foreground(io)
-                            });
-                        }
+                        store.with_session(cx, &mut effects, &key, |s, io| {
+                            if home {
+                                s.enter_background(io);
+                            } else {
+                                s.set_visible(io, visible);
+                                if visible {
+                                    s.resume_foreground(io);
+                                }
+                            }
+                        });
                     }
                 }
             }

@@ -36,6 +36,19 @@ impl Drop for Observation {
     }
 }
 
+/// Evidence sheets need a single summary, not a reconnecting diff stream.
+/// The core also handles the one-shot read on legacy hosts.
+pub(super) fn request_diff(target: &PanelTarget, ops: &mut SheetOps) -> Observation {
+    let id = ops.request(
+        &target.server_id,
+        json!({"type":"checkout.diff.get.request", "cwd":target.cwd,
+            "compare":{"mode":"uncommitted", "detail":"summary", "ignoreWhitespace":false}}),
+        "checkout.diff.get.response",
+        "diff",
+    );
+    Observation(ops.core.clone(), id)
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) summary: String,
@@ -349,14 +362,7 @@ impl Review {
             "currentBranch",
             "HEAD",
         ))));
-        let id = ops.core.observe(
-            &t.server_id,
-            json!({"type":"subscribe_checkout_diff_request", "cwd":t.cwd,
-            "compare":{"mode":"uncommitted","detail":"summary","ignoreWhitespace":false}}),
-            "subscribe_checkout_diff_response",
-        );
-        ops.track(id.clone(), "diff");
-        self.observation = Some(Observation(ops.core.clone(), id));
+        self.observation = Some(request_diff(t, ops));
         if payload["hasRemote"] == false {
             self.no_pr(tr("reviewCenter.noRemote"));
         } else {

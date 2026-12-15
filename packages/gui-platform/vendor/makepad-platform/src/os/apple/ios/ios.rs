@@ -73,9 +73,7 @@ impl Cx {
         }) else { return; };
 
         let mut surface = self.os.surface.take().unwrap_or_else(|| super::ios_surface::presenter(view));
-        if surface.key_changed(key) {
-            surface.invalidate();
-        } else if let Err(reason) = surface.present(view, self.frame_trace.as_deref()) {
+        if let Err(reason) = surface.present(view, self.frame_trace.as_deref()) {
             surface.retry_present(reason);
             self.repaint_windows();
         }
@@ -128,8 +126,25 @@ impl Cx {
         }
     }
 
-    fn ios_surface_frame(&mut self, metal_cx: &mut MetalCx, display_tick: bool, layout: bool) {
+    fn ios_surface_frame(&mut self, metal_cx: &mut MetalCx, display_tick: bool) {
         if !with_ios_app(|app| app.surface_active) { return; }
+        // UIKit may deliver layout ahead of the next display tick, and the
+        // requested CADisplayLink rate is only a preference. Preserve the
+        // synchronous layout transaction until we admit the latest geometry.
+        if !display_tick { self.os.pending_surface_layout = true; }
+        if self.ios_event_flow() == EventFlow::Wait { return; }
+        let now = Instant::now();
+        if !self.frame_pacer.delay(now).is_zero() { return; }
+        self.frame_pacer.record(now);
+        if std::mem::take(&mut self.os.pending_surface_layout) {
+            let tick = display_tick || self.frame_pacer.hz() != 0;
+            transaction(|| self.draw_ios_frame(metal_cx, tick, true));
+        } else {
+            self.draw_ios_frame(metal_cx, display_tick, false);
+        }
+    }
+
+    fn draw_ios_frame(&mut self, metal_cx: &mut MetalCx, display_tick: bool, layout: bool) {
         if display_tick && !self.new_next_frames.is_empty() {
             let time_now = with_ios_app(|app| app.time_now());
             self.call_next_frame_event(time_now);
@@ -190,7 +205,11 @@ impl Cx {
                 self.call_event_handler(&Event::Startup);
                 self.redraw_all();
             }
+            IosEvent::Visibility(visible) => {
+                self.call_event_handler(if visible { &Event::Foreground } else { &Event::Background });
+            }
             IosEvent::SurfaceResumed => {
+                self.frame_pacer.reset();
                 self.ios_accessibility_status();
                 if with_ios_app(|app| app.surface_metrics.is_some()) {
                     self.call_event_handler(&Event::AppGotFocus);
@@ -218,6 +237,14 @@ impl Cx {
                 self.repaint_windows();
             }
             IosEvent::WindowGeomChange(re) => {
+                // Invalidate before any deferred layout: a completion for the
+                // old size must never replace the current layer contents.
+                if let Some(surface) = &mut self.os.surface {
+                    if with_ios_app(|app| app.surface_metrics.as_ref()
+                        .is_some_and(|metrics| surface.key_changed(metrics.key(metal_cx.device)))) {
+                        surface.invalidate();
+                    }
+                }
                 let window = &mut self.windows[re.window_id];
                 window.os_dpi_factor = Some(re.new_geom.dpi_factor);
                 window.window_geom = re.new_geom.clone();
@@ -225,8 +252,8 @@ impl Cx {
                 self.redraw_all();
                 self.repaint_windows();
             }
-            IosEvent::SurfaceLayout => transaction(|| self.ios_surface_frame(metal_cx, false, true)),
-            IosEvent::DisplayFrame => self.ios_surface_frame(metal_cx, true, false),
+            IosEvent::SurfaceLayout => self.ios_surface_frame(metal_cx, false),
+            IosEvent::DisplayFrame => self.ios_surface_frame(metal_cx, true),
             IosEvent::SurfaceReady => self.present_ios_surface(),
             IosEvent::AccessibilityStatus => self.ios_accessibility_status(),
             IosEvent::AccessibilityActivate { id, handled } => {
@@ -300,7 +327,7 @@ impl Cx {
         let waiting_for_gpu = self.os.surface.as_ref().is_some_and(SurfacePresenter::frame_in_flight);
         let repaint = !waiting_for_gpu && (self.any_passes_dirty() || self.demo_time_repaint)
             || self.os.surface.as_ref().is_some_and(SurfacePresenter::needs_display_tick);
-        if repaint || self.need_redrawing() || !self.new_next_frames.is_empty() {
+        if self.os.pending_surface_layout || repaint || self.need_redrawing() || !self.new_next_frames.is_empty() {
             EventFlow::Poll
         } else {
             EventFlow::Wait
@@ -344,7 +371,10 @@ impl Cx {
         self.handle_platform_ops();
         let area = self.os.text_input.area();
         if !self.has_key_focus(area) { self.os.text_input.clear(area); }
-        with_ios_app(|app| app.update_executor_timer(self.os.spawner_requested.get()));
+        with_ios_app(|app| {
+            app.set_frame_rate_limit(self.frame_pacer.hz());
+            app.update_executor_timer(self.os.spawner_requested.get());
+        });
     }
 
     fn handle_platform_ops(&mut self) {
@@ -463,6 +493,7 @@ pub struct CxOs {
     accessibility: Accessibility,
     spawner_requested: Cell<bool>,
     surface: Option<SurfacePresenter>,
+    pending_surface_layout: bool,
     passes_todo: Vec<PassId>,
 }
 

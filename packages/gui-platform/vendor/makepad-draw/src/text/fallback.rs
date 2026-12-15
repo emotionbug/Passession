@@ -42,11 +42,16 @@ impl FallbackRequests {
         if pending.seen[family][word] & mask != 0 { return; }
         if pending.queue.len() == 4096 {
             pending.overflow = true;
-        } else {
-            pending.seen[family][word] |= mask;
-            pending.queue.push_back(missing);
+            return;
         }
-        makepad_platform::SignalToUI::set_ui_signal();
+        pending.seen[family][word] |= mask;
+        pending.queue.push_back(missing);
+        // Worker completion drains the next batch. A full or already
+        // scheduled queue needs no further posts, even on a page of misses.
+        if pending.queue.len() == 1 {
+            drop(pending);
+            makepad_platform::SignalToUI::set_ui_signal();
+        }
     }
 
     /// At most 128 OS probes per worker batch. Overflow requires a fresh layout

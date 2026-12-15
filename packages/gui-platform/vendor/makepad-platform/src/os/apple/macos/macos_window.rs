@@ -51,7 +51,6 @@ pub struct MacosWindow {
     pub(crate) last_mouse_pos: DVec2,
     pub(super) backing_generation: u64,
     window_delegate: ObjcId,
-    live_resize_timer: ObjcId,
     last_window_geom: Option<WindowGeom>,
 }
 
@@ -70,7 +69,6 @@ impl MacosWindow {
             MacosWindow {
                 is_fullscreen: false,
                 is_fullscreen_transitioning: false,
-                live_resize_timer: nil,
                 window_delegate: window_delegate,
                 window: window,
                 window_id: window_id,
@@ -172,38 +170,6 @@ impl MacosWindow {
         self.ime_spot = spot;
     }
     
-    pub fn start_live_resize(&mut self) {
-        if self.live_resize_timer != nil{
-            return;
-        }
-        unsafe {
-            let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-            let timer_delegate_instance = with_macos_app(|app| app.timer_delegate_instance);
-            self.live_resize_timer = msg_send![
-                class!(NSTimer),
-                timerWithTimeInterval: 0.01666666
-                target: timer_delegate_instance
-                selector: sel!(receivedLiveResize:)
-                userInfo: nil
-                repeats: YES
-            ];
-            let nsrunloop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
-            let () = msg_send![nsrunloop, addTimer: self.live_resize_timer forMode: NSRunLoopCommonModes];
-            
-            let () = msg_send![pool, release];
-        }
-    }
-    
-    pub fn end_live_resize(&mut self) {
-        unsafe {
-            if self.live_resize_timer != nil{
-                let () = msg_send![self.live_resize_timer, invalidate];
-                self.live_resize_timer = nil;
-            }
-        }
-        self.send_resize_event();
-    }
-
     pub(super) fn in_live_resize(&self) -> bool {
         let active: BOOL = unsafe { msg_send![self.view, inLiveResize] };
         active == YES
@@ -369,7 +335,6 @@ impl MacosWindow {
                 new_geom: new_geom
             }),
         );
-        self.do_callback(MacosEvent::Paint);
     }
     
     pub fn send_got_focus_event(&mut self) {

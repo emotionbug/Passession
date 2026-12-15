@@ -230,12 +230,7 @@ impl Checkout {
                         ),
                         problems: false,
                     });
-                    let id = ops.core.observe(&target.server_id,
-                        json!({"type":"subscribe_checkout_diff_request","cwd":target.cwd,
-                        "compare":{"mode":"uncommitted","detail":"summary","ignoreWhitespace":false}}),
-                        "subscribe_checkout_diff_response");
-                    ops.track(id.clone(), "diff");
-                    self.observation = Some(review::Observation(ops.core.clone(), id));
+                    self.observation = Some(review::request_diff(target, ops));
                     if payload["hasRemote"] == false {
                         self.ci = Some(review::Evidence {
                             summary: tr("reviewCenter.noRemote"),

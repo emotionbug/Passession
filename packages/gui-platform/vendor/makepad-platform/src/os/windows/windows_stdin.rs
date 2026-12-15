@@ -13,7 +13,6 @@ use {
         event::WindowGeom,
         CxOsApi,
         texture::{Texture,  TextureFormat},
-        thread::SignalToUI,
         os::{
             win32_app::{Win32Time},
             d3d11::D3d11Cx,
@@ -215,25 +214,7 @@ impl Cx {
                 }
                 HostToStdin::Tick =>  {
                     
-                    // probe current time
-                    //let start_time = ::std::time::SystemTime::now();
-
-                    // poll the service for updates
-                    // check signals
-                    if SignalToUI::check_and_clear_ui_signal() {
-                        self.handle_media_signals();
-                        self.call_event_handler(&Event::Signal);
-                    }
-                    if SignalToUI::check_and_clear_action_signal() {
-                        self.handle_action_receiver();
-                    }
-                                        
-                    if self.handle_live_edit() {
-                        self.call_event_handler(&Event::LiveEdit);
-                        self.redraw_all();
-                    }
-                    self.handle_networking_events();
-                    // we should poll our runloop
+                    self.handle_windows_signals();
                     self.stdin_handle_platform_ops(&mut stdin_windows);
 
                     // alright a tick.

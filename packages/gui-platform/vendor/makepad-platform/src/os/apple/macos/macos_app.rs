@@ -1,6 +1,6 @@
 use crate::file_dialogs::FileDialog;
 use crate::os::window_state::{PendingWindowState, WindowStateChange};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use super::wake::{self, WakeGate};
 
 // CVDisplayLink supports the macOS 13 deployment target. Its callback runs on
 // a CoreVideo thread and only posts an event; all UI work stays on AppKit.
@@ -18,59 +18,48 @@ extern "C" {
     fn CVDisplayLinkRelease(link: DisplayLinkRef);
 }
 
-const DISPLAY_FRAME_SUBTYPE: i16 = 0x5046;
-static DISPLAY_FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
-const SURFACE_READY_SUBTYPE: i16 = 0x5053;
-static SURFACE_READY_QUEUED: AtomicBool = AtomicBool::new(false);
-static SURFACE_READY_EVENT: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
-const SURFACE_WAKE_SUBTYPE: i16 = 0x5057;
-static SURFACE_WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
+// The main queue is serviced in AppKit's common run-loop modes. An NSEvent
+// can instead be consumed by a nested tracking/modal loop before we see it.
+#[link(name = "System")]
+extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, callback: extern "C" fn(*mut c_void));
+}
+
+static WAKE: WakeGate = WakeGate::new();
+
+fn dispatch_wake() {
+    extern "C" fn drain(_: *mut c_void) {
+        let work = WAKE.take();
+        if work != 0 {
+            MacosApp::async_callback(MacosEvent::Wake(work));
+        }
+    }
+    // No pointers into Cx, a window or the Metal completion are captured.
+    unsafe { dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q).cast(), std::ptr::null_mut(), drain) };
+}
+
+fn post_wake(work: u8) {
+    if WAKE.request(work) { dispatch_wake(); }
+}
+
+pub(crate) fn post_ui_wake() {
+    post_wake(wake::UI);
+}
+
+pub(in crate::os::apple) fn post_surface_ready() {
+    post_wake(wake::RENDER);
+}
+
+pub(super) fn post_surface_wake() {
+    post_wake(wake::RESUME);
+}
 
 extern "C" fn display_link_tick(
     _: DisplayLinkRef, _: *const c_void, _: *const c_void, _: u64, _: *mut u64, _: *mut c_void,
 ) -> CVReturn {
-    post_frame_event(DISPLAY_FRAME_SUBTYPE, &DISPLAY_FRAME_QUEUED);
+    post_wake(wake::DISPLAY);
     0
-}
-
-pub(in crate::os::apple) fn post_surface_ready() {
-    // An immutable, application-defined event needs no new payload for each frame.
-    let event = SURFACE_READY_EVENT.load(Ordering::Acquire);
-    if event.is_null() || SURFACE_READY_QUEUED.swap(true, Ordering::AcqRel) { return; }
-    unsafe { post_frame_wake(event); }
-}
-
-pub(super) fn post_surface_wake() {
-    post_frame_event(SURFACE_WAKE_SUBTYPE, &SURFACE_WAKE_QUEUED);
-}
-
-fn post_frame_event(subtype: i16, queued: &AtomicBool) {
-    if queued.swap(true, Ordering::AcqRel) { return; }
-    unsafe {
-        let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-        post_frame_wake(new_frame_event(subtype));
-        let () = msg_send![pool, release];
-    }
-}
-
-unsafe fn new_frame_event(subtype: i16) -> ObjcId {
-    msg_send![
-        class!(NSEvent),
-        otherEventWithType: NSEventType::NSApplicationDefined
-        location: NSPoint { x: 0., y: 0. }
-        modifierFlags: 0u64
-        timestamp: 0f64
-        windowNumber: 0u64
-        context: nil
-        subtype: subtype
-        data1: 0u64
-        data2: 0u64
-    ]
-}
-
-unsafe fn post_frame_wake(event: ObjcId) {
-    let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-    let () = msg_send![ns_app, postEvent: event atStart: NO];
 }
 
 use {
@@ -78,7 +67,7 @@ use {
         rc::Rc,
         cell::{Cell, RefCell},
         time::Instant,
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         os::raw::c_void,
     },
     crate::{
@@ -124,9 +113,7 @@ use {
 // the objective C entrypoints we need to enter our eventloop
 // So wherever we put this boundary, it will be unsafe
 
-// this value will be fetched from multiple threads (post signal uses it)
 pub static mut MACOS_CLASSES: *const MacosClasses = 0 as *const _;
-// this value should not. Todo: guard this somehow proper
 
 thread_local! {
     pub static MACOS_APP: RefCell<Option<MacosApp>> = RefCell::new(None);
@@ -200,7 +187,6 @@ impl MacosClasses {
             timer_delegate: define_macos_timer_delegate(),
             window: define_macos_window_class(),
             window_delegate: define_macos_window_delegate(),
-            //post_delegate: define_cocoa_post_delegate(),
             menu_delegate: define_menu_delegate(),
             app_delegate: define_app_delegate(),
             menu_target: define_menu_target_class(),
@@ -213,9 +199,11 @@ pub struct MacosApp {
     menu_delegate_instance: ObjcId,
     //app_delegate_instance: ObjcId,
     pub time_start: Instant,
-    pub timer_delegate_instance: ObjcId,
+    timer_delegate_instance: ObjcId,
     timers: Vec<CocoaTimer>,
-    //pub signals: Mutex<RefCell<HashSet<Signal>>>,
+    executor_timer: ObjcId,
+    fallback_frame_timer: ObjcId,
+    paced_frame: Option<(Instant, ObjcId)>,
     pub cocoa_windows: Vec<(WindowId, ObjcId, ObjcId)>,
     last_key_mod: KeyModifiers,
     #[allow(unused)]
@@ -223,10 +211,10 @@ pub struct MacosApp {
     startup_focus_hack_ran: bool,
     event_callback: Option<Box<dyn FnMut(MacosEvent) -> EventFlow >>,
     pending_window_state: PendingWindowState,
-    event_flow: EventFlow,
+    pending_events: VecDeque<MacosEvent>,
+    exiting: bool,
     animation_screen: Option<ObjcId>,
     display_link: DisplayLinkRef,
-    fallback_frame_at: f64,
     
     pub cursors: HashMap<MouseCursor, ObjcId>,
     pub current_cursor: MouseCursor,
@@ -241,9 +229,6 @@ impl MacosApp {
             
             let () = msg_send![ns_app, setDelegate: app_delegate_instance];
             let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular as i64];
-            // Completion handlers can still post during window teardown.
-            let ready: ObjcId = msg_send![new_frame_event(SURFACE_READY_SUBTYPE), retain];
-            SURFACE_READY_EVENT.store(ready, Ordering::Release);
             let workspace: ObjcId = msg_send![class!(NSWorkspace), sharedWorkspace];
             let center: ObjcId = msg_send![workspace, notificationCenter];
             let () = msg_send![center, addObserver: app_delegate_instance
@@ -259,13 +244,15 @@ impl MacosApp {
                 timer_delegate_instance: msg_send![get_macos_class_global().timer_delegate, new],
                 menu_delegate_instance: msg_send![get_macos_class_global().menu_delegate, new],
                 //app_delegate_instance,
-                //signals: Mutex::new(RefCell::new(HashSet::new())),
                 timers: Vec::new(),
+                executor_timer: nil,
+                fallback_frame_timer: nil,
+                paced_frame: None,
                 cocoa_windows: Vec::new(),
-                event_flow: EventFlow::Poll,
+                pending_events: VecDeque::new(),
+                exiting: false,
                 animation_screen: None,
                 display_link: std::ptr::null_mut(),
-                fallback_frame_at: 0.0,
                 last_key_mod: KeyModifiers {..Default::default()},
                 event_callback: Some(event_callback),
                 pending_window_state: PendingWindowState::default(),
@@ -276,7 +263,24 @@ impl MacosApp {
         }
     }
 
-    pub(crate) fn set_animation_screen(&mut self, screen: Option<ObjcId>) {
+    pub(super) fn paced_frame_pending(&self) -> bool {
+        self.paced_frame.is_some()
+    }
+
+    pub(super) fn set_animation_screen(&mut self, screen: Option<ObjcId>, deadline: Option<Instant>) {
+        // CVDisplayLink on macOS 13 has no rate control. For capped work use
+        // one common-mode timer, never a full-rate stream of rejected ticks.
+        let deadline = screen.and(deadline);
+        if self.paced_frame.map(|(due, _)| due) != deadline {
+            if let Some((_, timer)) = self.paced_frame.take() {
+                unsafe { let () = msg_send![timer, invalidate]; }
+            }
+            self.paced_frame = deadline.map(|due| {
+                let delay = due.saturating_duration_since(Instant::now()).as_secs_f64();
+                (due, unsafe { self.add_timer(delay, false) })
+            });
+        }
+        let screen = screen.filter(|_| deadline.is_none());
         if self.animation_screen == screen {
             return;
         }
@@ -285,6 +289,10 @@ impl MacosApp {
                 CVDisplayLinkStop(self.display_link);
                 CVDisplayLinkRelease(self.display_link);
                 self.display_link = std::ptr::null_mut();
+            }
+            if self.fallback_frame_timer != nil {
+                let () = msg_send![self.fallback_frame_timer, invalidate];
+                self.fallback_frame_timer = nil;
             }
             // Retain cached identity across display changes; never dereference a
             // stale NSScreen or allocate its deviceDescription on every frame.
@@ -311,7 +319,7 @@ impl MacosApp {
                 if !link.is_null() {
                     CVDisplayLinkRelease(link);
                 }
-                self.fallback_frame_at = self.time_now();
+                self.fallback_frame_timer = self.add_timer(1.0 / 60.0, true);
                 crate::warning!("Could not start CVDisplayLink for display {display}; using paced timer");
                 return;
             }
@@ -319,13 +327,18 @@ impl MacosApp {
         }
     }
 
-    fn needs_fallback_frame(&mut self, now: f64) -> bool {
-        if self.animation_screen.is_none() || !self.display_link.is_null() || now < self.fallback_frame_at {
-            return false;
-        }
-        self.fallback_frame_at = now + 1.0 / 60.0;
-        true
+    pub(super) fn animation_active(&self) -> bool {
+        self.animation_screen.is_some()
     }
+
+    // makepad-futures has no task-ready callback. PSESS doesn't obtain the
+    // optional spawner, so it never installs this compatibility timer.
+    pub(super) fn start_executor_timer(&mut self) {
+        if self.executor_timer == nil {
+            self.executor_timer = unsafe { self.add_timer(0.250, true) };
+        }
+    }
+
     pub fn init_quit_menu(&mut self){
         self.update_macos_menu(
             &MacosMenu::Main{items:vec![MacosMenu::Sub{
@@ -589,26 +602,6 @@ impl MacosApp {
 
     unsafe fn process_ns_event(ns_event: ObjcId) {
         let ev_type: NSEventType = msg_send![ns_event, type];
-        if ev_type == NSEventType::NSApplicationDefined {
-            let subtype: i16 = msg_send![ns_event, subtype];
-            if subtype == DISPLAY_FRAME_SUBTYPE {
-                DISPLAY_FRAME_QUEUED.store(false, Ordering::Release);
-                if with_macos_app(|app| !app.display_link.is_null()) {
-                    Self::do_callback(MacosEvent::DisplayFrame);
-                }
-                return;
-            }
-            if subtype == SURFACE_READY_SUBTYPE {
-                SURFACE_READY_QUEUED.store(false, Ordering::Release);
-                Self::do_callback(MacosEvent::SurfaceReady);
-                return;
-            }
-            if subtype == SURFACE_WAKE_SUBTYPE {
-                SURFACE_WAKE_QUEUED.store(false, Ordering::Release);
-                Self::do_callback(MacosEvent::SurfaceWake);
-                return;
-            }
-        }
         // WebKit handles these through AppKit (wheel turns are forwarded by the form bridge).
         if Self::event_targets_webview(ns_event, ev_type) {
             let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
@@ -639,8 +632,6 @@ impl MacosApp {
         }
         
         match ev_type {
-            NSEventType::NSApplicationDefined => { // event loop unblocker
-            },
             NSEventType::NSKeyUp => {
                 let Some(window_id) = window_id else { return };
                 if let Some(key_code) = get_event_keycode(ns_event) {
@@ -812,121 +803,117 @@ impl MacosApp {
     pub fn event_loop() {
         unsafe {
             let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-            //let () = msg_send![ns_app, activateIgnoringOtherApps:YES];
             let () = msg_send![ns_app, finishLaunching];
-           // get_macos_app_global().init_quit_menu();
-           // get_macos_app_global().startup_focus_hack();
-           
-            loop {
-                let event_flow = with_macos_app(|app| app.event_flow);
-                match event_flow {
-                    EventFlow::Exit => {
-                        break;
-                    }
-                    EventFlow::Poll | EventFlow::Wait => {
-                        let event_wait = if let EventFlow::Wait = with_macos_app(|app| app.event_flow) {true}else {false};
-                        let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-                        let ns_until: ObjcId = if event_wait {
-                            msg_send![class!(NSDate), distantFuture]
-                        }else {
-                            msg_send![class!(NSDate), distantPast]
-                        };
-                        
-                        let ns_event: ObjcId = msg_send![
-                            ns_app,
-                            nextEventMatchingMask: NSEventMask::NSAnyEventMask as u64 | NSEventMask::NSEventMaskPressure as u64
-                            untilDate: ns_until
-                            inMode: NSDefaultRunLoopMode
-                            dequeue: YES
-                        ];
-                        //self.current_ns_event = Some(ns_event);
-                        if ns_event != nil {
-                            MacosApp::process_ns_event(ns_event);
-                        }
-
-                        //let event_wait = if let EventFlow::Wait = with_macos_app(|app| app.event_flow) {true}else {false};
-                        
-                        //if ns_event == nil || event_wait {
-                        //if event_wait{
-                        //    with_macos_app(|app| app.event_flow = EventFlow::Wait);
-                        //}
-                        //self.current_ns_event = None;
-                        
-                        let () = msg_send![pool, release];
-                    }
+            WAKE.start();
+            dispatch_wake();
+            while !with_macos_app(|app| app.exiting) {
+                let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
+                let ns_until: ObjcId = msg_send![class!(NSDate), distantFuture];
+                let ns_event: ObjcId = msg_send![
+                    ns_app,
+                    nextEventMatchingMask: NSEventMask::NSAnyEventMask as u64 | NSEventMask::NSEventMaskPressure as u64
+                    untilDate: ns_until
+                    inMode: NSDefaultRunLoopMode
+                    dequeue: YES
+                ];
+                if ns_event != nil {
+                    Self::process_ns_event(ns_event);
                 }
+                let () = msg_send![pool, release];
             }
         }
     }
-    
+
+    fn shutdown(&mut self) {
+        self.exiting = true;
+        WAKE.stop();
+        self.set_animation_screen(None, None);
+        unsafe {
+            for timer in self.timers.drain(..) {
+                let () = msg_send![timer.nstimer, invalidate];
+            }
+            if self.executor_timer != nil {
+                let () = msg_send![self.executor_timer, invalidate];
+                self.executor_timer = nil;
+            }
+        }
+    }
+
+    fn defer(&mut self, event: MacosEvent) {
+        // AppKit can notify synchronously, or run a modal loop while Cx is
+        // borrowed. Keep async work, but never replay synchronous queries.
+        match event {
+            MacosEvent::AppGotFocus(id) => self.pending_window_state.focus(id, true),
+            MacosEvent::AppLostFocus(id) => self.pending_window_state.focus(id, false),
+            MacosEvent::WindowGeomChange(change) => self.pending_window_state.geometry(change),
+            MacosEvent::Wake(work) => {
+                for pending in &mut self.pending_events {
+                    if let MacosEvent::Wake(previous) = pending {
+                        *previous |= work;
+                        return;
+                    }
+                }
+                self.pending_events.push_back(event);
+            }
+            MacosEvent::Timer(timer) => {
+                for pending in &mut self.pending_events {
+                    if let MacosEvent::Timer(previous) = pending {
+                        if previous.timer_id == timer.timer_id {
+                            previous.time = timer.time;
+                            return;
+                        }
+                    }
+                }
+                self.pending_events.push_back(MacosEvent::Timer(timer));
+            }
+            MacosEvent::WindowClosed(_) | MacosEvent::MacosMenuCommand(_) => self.pending_events.push_back(event),
+            _ => (),
+        }
+    }
+
+    fn next_pending(&mut self) -> Option<MacosEvent> {
+        Some(match self.pending_window_state.pop_front() {
+            Some(WindowStateChange::Focus(id, true)) => MacosEvent::AppGotFocus(id),
+            Some(WindowStateChange::Focus(id, false)) => MacosEvent::AppLostFocus(id),
+            Some(WindowStateChange::Geometry(change)) => MacosEvent::WindowGeomChange(change),
+            None => return self.pending_events.pop_front(),
+        })
+    }
+
+    // Timers and dispatch callbacks may run many times without returning
+    // from nextEventMatchingMask:. Bound their autoreleases independently.
+    fn async_callback(event: MacosEvent) {
+        let pool: ObjcId = unsafe { msg_send![class!(NSAutoreleasePool), new] };
+        Self::do_callback(event);
+        unsafe { let () = msg_send![pool, release]; }
+    }
+
     pub fn do_callback(mut event: MacosEvent) {
-        let cb = with_macos_app(|app| app.event_callback.take());
-        if let Some(mut callback) = cb {
-            loop {
-                let event_flow = callback(event);
-                with_macos_app(|app| app.event_flow = event_flow);
-                if let EventFlow::Exit = event_flow {
+        let Some(mut callback) = with_macos_app(|app| app.event_callback.take()) else {
+            with_macos_app(|app| if !app.exiting { app.defer(event); });
+            return;
+        };
+        loop {
+            match callback(event) {
+                EventFlow::Exit => {
+                    with_macos_app(Self::shutdown);
                     unsafe {
                         let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
                         let () = msg_send![ns_app, terminate: nil];
                     }
                     break;
                 }
-                let Some(pending) = with_macos_app(|app| app.pending_window_state.pop_front()) else {
-                    break;
-                };
-                event = match pending {
-                    WindowStateChange::Focus(window_id, true) => MacosEvent::AppGotFocus(window_id),
-                    WindowStateChange::Focus(window_id, false) => MacosEvent::AppLostFocus(window_id),
-                    WindowStateChange::Geometry(change) => MacosEvent::WindowGeomChange(change),
-                };
+                EventFlow::Poll => post_wake(wake::RENDER),
+                EventFlow::Wait => (),
             }
-            with_macos_app(|app| app.event_callback = Some(callback));
-        } else {
-            // AppKit setFrame/activation can synchronously notify during a Cx callback.
-            // Drag, clipboard and window queries still require synchronous answers.
-            with_macos_app(|app| match event {
-                MacosEvent::AppGotFocus(window_id) => app.pending_window_state.focus(window_id, true),
-                MacosEvent::AppLostFocus(window_id) => app.pending_window_state.focus(window_id, false),
-                MacosEvent::WindowGeomChange(change) => app.pending_window_state.geometry(change),
-                _ => (),
-            });
+            let Some(pending) = with_macos_app(Self::next_pending) else {
+                with_macos_app(|app| app.event_callback = Some(callback));
+                break;
+            };
+            event = pending;
         }
     }
-    /*
-    pub fn post_signal(signal: Signal) {
-        unsafe {
-            let cocoa_app = get_macos_app_global();
-            if let Ok(signals) = cocoa_app.signals.lock(){
-                let mut signals = signals.borrow_mut();
-                // if empty, we do shit. otherwise we add
-                if signals.is_empty(){
-                    signals.insert(signal);
-                    let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-                    //let cocoa_app = get_macos_app_global();
-                    let post_delegate_instance: ObjcId = msg_send![get_macos_class_global().post_delegate, new];
-                    //(*post_delegate_instance).set_ivar("macos_app_ptr", GLOBAL_COCOA_APP as *mut _ as *mut c_void);
-                    let nstimer: ObjcId = msg_send![
-                        class!(NSTimer),
-                        timerWithTimeInterval: 0.
-                        target: post_delegate_instance
-                        selector: sel!(receivedPost:)
-                        userInfo: nil
-                        repeats: false
-                    ];
-                    let nsrunloop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
-                    let () = msg_send![nsrunloop, addTimer: nstimer forMode: NSRunLoopCommonModes];
-                    
-                    let () = msg_send![pool, release];
-                }
-                else{
-                    signals.insert(signal);
-                }
-            }
-            
-        }
-    }*/
-    
+
     pub fn set_mouse_cursor(&mut self, cursor: MouseCursor) {
         if self.current_cursor != cursor {
             self.current_cursor = cursor;
@@ -942,105 +929,58 @@ impl MacosApp {
         }
     }
     
+    unsafe fn add_timer(&self, interval: f64, repeats: bool) -> ObjcId {
+        let timer: ObjcId = msg_send![
+            class!(NSTimer),
+            timerWithTimeInterval: interval
+            target: self.timer_delegate_instance
+            selector: sel!(receivedTimer:)
+            userInfo: nil
+            repeats: if repeats { YES } else { NO }
+        ];
+        let run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
+        let () = msg_send![run_loop, addTimer: timer forMode: NSRunLoopCommonModes];
+        timer
+    }
+
     pub fn start_timer(&mut self, timer_id: u64, interval: f64, repeats: bool) {
-        unsafe {
-            let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-            
-            let nstimer: ObjcId = msg_send![
-                class!(NSTimer),
-                timerWithTimeInterval: interval
-                target: self.timer_delegate_instance
-                selector: sel!(receivedTimer:)
-                userInfo: nil
-                repeats: repeats
-            ];
-            let nsrunloop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
-            let () = msg_send![nsrunloop, addTimer: nstimer forMode: NSRunLoopCommonModes];
-            
-            self.timers.push(CocoaTimer {
-                timer_id: timer_id,
-                nstimer: nstimer,
-                repeats: repeats
-            });
-            let () = msg_send![pool, release];
-        }
+        let nstimer = unsafe { self.add_timer(interval, repeats) };
+        self.timers.push(CocoaTimer { timer_id, nstimer, repeats });
     }
-    
+
     pub fn stop_timer(&mut self, timer_id: u64) {
-        for i in 0..self.timers.len() {
-            if self.timers[i].timer_id == timer_id {
-                unsafe {
-                    let () = msg_send![self.timers[i].nstimer, invalidate];
-                }
-                self.timers.remove(i);
-                return;
-            }
+        if let Some(index) = self.timers.iter().position(|timer| timer.timer_id == timer_id) {
+            let timer = self.timers.swap_remove(index);
+            unsafe { let () = msg_send![timer.nstimer, invalidate]; }
         }
+        self.pending_events.retain(|event| !matches!(event, MacosEvent::Timer(timer) if timer.timer_id == timer_id));
     }
-    
+
     pub fn send_timer_received(nstimer: ObjcId) {
-        
-        let len = with_macos_app(|app| app.timers.len());
-        for i in 0..len {
-            let time =with_macos_app(|app| app.time_now());
-            if with_macos_app(|app| app.timers[i].nstimer == nstimer) {
-                let timer_id = with_macos_app(|app| app.timers[i].timer_id);
-                if !with_macos_app(|app| app.timers[i].repeats) {
-                    with_macos_app(|app| app.timers.remove(i));
-                }
-                
-                MacosApp::do_callback(MacosEvent::Timer(TimerEvent {time:Some(time), timer_id: timer_id}));
-                if timer_id == 0 && with_macos_app(|app| app.needs_fallback_frame(time)) {
-                    MacosApp::do_callback(MacosEvent::DisplayFrame);
-                }
-                // break the eventloop if its in blocked mode
-                unsafe {
-                    let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-                    let nsevent: ObjcId = msg_send![
-                        class!(NSEvent),
-                        otherEventWithType: NSEventType::NSApplicationDefined
-                        location: NSPoint {x: 0., y: 0.}
-                        modifierFlags: 0u64
-                        timestamp: 0f64
-                        windowNumber: 1u64
-                        context: nil
-                        subtype: 0i16
-                        data1: 0u64
-                        data2: 0u64
-                    ];
-                    let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-                    let () = msg_send![ns_app, postEvent: nsevent atStart: 0];
-                    let () = msg_send![pool, release];
-                }
-                return;
+        let event = with_macos_app(|app| {
+            if app.paced_frame.is_some_and(|(_, timer)| timer == nstimer) {
+                app.paced_frame = None;
+                post_wake(wake::DISPLAY);
+                return None;
             }
-        }
+            if nstimer == app.fallback_frame_timer {
+                post_wake(wake::DISPLAY);
+                return None;
+            }
+            if nstimer == app.executor_timer {
+                post_wake(wake::RENDER);
+                return None;
+            }
+            let index = app.timers.iter().position(|timer| timer.nstimer == nstimer)?;
+            let timer_id = app.timers[index].timer_id;
+            if !app.timers[index].repeats { app.timers.swap_remove(index); }
+            Some(TimerEvent { time: Some(app.time_now()), timer_id })
+        });
+        if let Some(event) = event { Self::async_callback(MacosEvent::Timer(event)); }
     }
-    /*
-    pub fn send_signal_event(&mut self) {
-        let signals = if let Ok(signals) = self.signals.lock(){
-            let mut new_signals = HashSet::new();
-            std::mem::swap(&mut *signals.borrow_mut(), &mut new_signals);
-            new_signals
-        }else{panic!()};
-        
-        self.do_callback(vec![
-            MacosEvent::Signal(SignalEvent {
-                signals,
-            })
-        ]);
-        self.do_callback(vec![MacosEvent::Paint]);
-    }*/
-    
+
     pub fn send_command_event(command: LiveId) {
-        MacosApp::do_callback(
-            MacosEvent::MacosMenuCommand(command)
-        );
-        MacosApp::do_callback(MacosEvent::Paint);
-    }
-    
-    pub fn send_paint_event() {
-        MacosApp::do_callback(MacosEvent::Paint);
+        Self::do_callback(MacosEvent::MacosMenuCommand(command));
     }
     /*
     #[cfg(target_os = "macos")]

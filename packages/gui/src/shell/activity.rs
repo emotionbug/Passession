@@ -381,16 +381,23 @@ impl Activity {
         if self.visible == visible && same_target {
             return;
         }
-        if self.visible != visible {
-            self.visibility_changed = SystemTime::now();
-            if !visible && self.foreground {
-                super::sheets::inbox::checkpoint_on_leave(ui);
-            }
-            // Platforms reset or replace the app badge while the app was away; resend it.
-            self.badge = None;
-        }
+        let visibility_changed = self.visible != visible;
         self.visible = visible;
         self.target = target.cloned();
+        if !self.foreground {
+            // Pause already published appVisible=false. A later focus loss
+            // or tab change does not change what the daemon sees.
+            return;
+        }
+        if visibility_changed {
+            self.visibility_changed = SystemTime::now();
+            if !visible {
+                super::sheets::inbox::checkpoint_on_leave(ui);
+            } else {
+                // Platforms may reset the badge while the app is away.
+                self.badge = None;
+            }
+        }
         self.last_activity = SystemTime::now();
         self.last_immediate = Some(Instant::now());
         self.send_all(ui);
@@ -437,15 +444,16 @@ impl Activity {
                 self.send(ui, host.server_id());
             }
         }
-        self.update_badge(ui);
+        if self.badge.is_none() {
+            self.update_badge(ui);
+        }
     }
 
     /// The app badge on every platform: sessions requiring attention, kept current so a tap on
     /// one notification never clears the count of others still waiting.
     fn update_badge(&mut self, ui: &UiContext) {
-        let agents = hosts::hosts(&ui.state)
-            .into_iter()
-            .flat_map(|host| host.agents().collect::<Vec<_>>());
+        let hosts = hosts::hosts(&ui.state);
+        let agents = hosts.iter().flat_map(hosts::Host::agents);
         let count = psess_gui_platform::notification_policy::attention_badge_count(agents);
         if self.badge == Some(count) {
             return;
@@ -485,15 +493,18 @@ impl Activity {
                 Event::Background | Event::Pause => false,
                 _ => self.foreground,
             };
-            if !foreground && self.foreground && self.visible {
-                super::sheets::inbox::checkpoint_on_leave(ui);
-            }
             if foreground != self.foreground {
                 self.foreground = foreground;
-                self.visibility_changed = SystemTime::now();
-                self.badge = None;
-                // Queue the heartbeat before the shell pauses mobile networking.
-                self.send_all(ui);
+                if self.visible {
+                    self.visibility_changed = SystemTime::now();
+                    if foreground {
+                        self.badge = None;
+                    } else {
+                        super::sheets::inbox::checkpoint_on_leave(ui);
+                    }
+                    // Queue the heartbeat before the shell pauses mobile networking.
+                    self.send_all(ui);
+                }
             }
         }
         if self.heartbeat.is_event(event).is_some() {
@@ -636,8 +647,8 @@ impl Activity {
                 Value::Array(self.history.iter().cloned().collect()),
             );
         }
-        // Agent rows changed: the badge follows (it is not re-sent unless the count moved).
-        if !ui.events.is_empty() {
+        // A streamed token, reply or latency sample cannot change the badge.
+        if !ui.state_delta.directories.is_empty() || ui.state_delta.sections.contains("hostSet") {
             self.update_badge(ui);
         }
     }

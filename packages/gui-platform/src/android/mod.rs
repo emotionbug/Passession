@@ -52,7 +52,7 @@ pub(crate) fn with_activity<R>(
 ) -> Result<R, PlatformError> {
     let vm = vm()?;
     let mut env = vm
-        .attach_current_thread_permanently()
+        .attach_current_thread()
         .map_err(|e| PlatformError::native(e.to_string()))?;
     let raw = makepad_android_state::get_activity();
     if raw.is_null() {
@@ -62,7 +62,9 @@ pub(crate) fn with_activity<R>(
     }
     // A global reference owned by Makepad; never deleted here.
     let activity = unsafe { JObject::from_raw(raw as jni::sys::jobject) };
-    let result = f(&mut env, &activity);
+    // The render thread stays attached between calls. There is no return to
+    // Java to free local strings, replies or audio arrays on that thread.
+    let result = env.with_local_frame(16, |env| f(env, &activity));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();

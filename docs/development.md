@@ -130,7 +130,7 @@ The theme's five text families (`THEME_FONT_REGULAR`, `_BOLD`, `_ITALIC`, `_BOLD
 - When either UI or background layout encounters an uncovered glyph, a shared queue requests an installed font for that Unicode character and style. Discovery runs off the UI thread and appends validated faces without replacing glyphs already covered by the family. No script whitelist or new bundled language pack is required.
 - Native discovery preserves collection indices and variable-font axes. The renderer requires an eligible sfnt outline face; system font availability is not a promise of complete bidirectional paragraph layout.
 
-Positive and negative discoveries belong to the current appearance/preference epoch. Refreshing it permits newly installed or changed fonts to resolve, including a different file under the same family name. Pending discovery and per-family Unicode deduplication are bounded; overflow retries without permanently excluding characters, and unavailable characters eventually stop requesting work.
+A locale or font preference change takes precedence over refocusing the window. Repeated focus changes share a single resolution, with at least 30 seconds between same-request probes. Android keeps the selected fonts across activity resumes. A new desktop probe can pick up installed or changed fonts, including a different file under the same family name, and retry prior fallback misses. Pending discovery and per-family Unicode deduplication are bounded; overflow retries without permanently excluding characters, and unavailable characters eventually stop requesting work.
 
 Completed discovery invalidates synchronous and asynchronous layouts, typography-dependent caches and wrapped diff row heights. System faces get ascender/descender adjustments to fit the primary face's line height. The first frame draws immediately with the bundled fonts; when discovery completes, text is laid out again with the system fonts. `system fonts: …` and `system font fallback: …` log the chosen sources. Accessibility text scale still owns size changes.
 
@@ -156,6 +156,14 @@ Workspace setup and services remain daemon-side shell/PTY operations. The client
 
 Inspect the selected home's `daemon.log` and native CLI status. Keep diagnostic captures free of credentials and unrelated user state. A script or provider process is owned by the host daemon, never the mobile client.
 
+**Settings → Appearance → Graphics** limits repainting to 30 Hz by default
+or 10 Hz on the low-end setting. Both modes paint on demand. The limit does
+not change message delivery or input processing.
+
+Local builds do not watch source files by default. Set `PSESS_LIVE_RELOAD=1`
+when running the desktop client from source to reload Makepad live edits.
+Packaged clients do not watch source files.
+
 Set `PSESS_FRAME_TRACE=1` in the native client's environment to write a one-second
 frame summary to stderr, including when the window is idle. `event_ms` excludes
 Makepad `Draw` dispatch (`draw_ms`); on X11, `render_ms` separately measures native
@@ -171,7 +179,8 @@ collect data.
 Check the `GPU renderer:` startup line or **Settings → Diagnostics → Run
 diagnostic** (`client.gpu`) for the actual renderer and its software-rendering
 flag. On X11, compare `next_frame` and `render_passes` during active animation
-against the display's refresh rate. A software EGL session can report a paced
+against the lower of the graphics limit and the display's refresh rate.
+A software EGL session can report a paced
 fallback instead of blocking in the swap; a lower `render_ms` in that case moves
 the wait into the event loop and does not by itself measure GPU work.
 

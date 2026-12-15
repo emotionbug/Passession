@@ -86,22 +86,20 @@ impl WebView {
         };
         EVENTS.lock().unwrap().insert(id, Vec::new());
         with_activity(|env, activity| {
-            env.with_local_frame(4, |env| {
-                let html = env.new_string(html)?;
-                let script = env.new_string(script)?;
-                env.call_method(
-                    activity,
-                    "psessWebViewCreate",
-                    "(JLjava/lang/String;Ljava/lang/String;I)V",
-                    &[
-                        JValue::Long(id),
-                        JValue::Object(&html),
-                        JValue::Object(&script),
-                        JValue::Int(argb),
-                    ],
-                )?
-                .v()
-            })
+            let html = env.new_string(html)?;
+            let script = env.new_string(script)?;
+            env.call_method(
+                activity,
+                "psessWebViewCreate",
+                "(JLjava/lang/String;Ljava/lang/String;I)V",
+                &[
+                    JValue::Long(id),
+                    JValue::Object(&html),
+                    JValue::Object(&script),
+                    JValue::Int(argb),
+                ],
+            )?
+            .v()
         })
         .map_err(|error| error.to_string())?;
         Ok(view)
@@ -139,16 +137,14 @@ impl WebView {
 
     pub(super) fn run_script(&mut self, script: &str) {
         let result = with_activity(|env, activity| {
-            env.with_local_frame(2, |env| {
-                let script = env.new_string(script)?;
-                env.call_method(
-                    activity,
-                    "psessWebViewEvaluate",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(self.id), JValue::Object(&script)],
-                )?
-                .v()
-            })
+            let script = env.new_string(script)?;
+            env.call_method(
+                activity,
+                "psessWebViewEvaluate",
+                "(JLjava/lang/String;)V",
+                &[JValue::Long(self.id), JValue::Object(&script)],
+            )?
+            .v()
         });
         if let Err(error) = result {
             queue(self.id, WebViewEvent::Failed(error.to_string()));

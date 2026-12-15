@@ -28,6 +28,49 @@ use {
     }
 };
 
+#[cfg(test)]
+mod linux_frame_tests {
+    use super::Cx;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_has_no_deadline_and_damage_does_not_wait_for_an_animation() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let start = Instant::now();
+        cx.set_max_frame_rate(10);
+        cx.frame_pacer.record(start);
+        let fallback = Some(start + Duration::from_millis(150));
+        let due = start + Duration::from_millis(100);
+        assert_eq!(cx.linux_frame_deadline(start, fallback), Some(due));
+        cx.new_draw_event = Default::default();
+        assert_eq!(cx.linux_frame_deadline(start, fallback), None);
+        cx.redraw_all();
+        let after_swap = start + Duration::from_millis(120);
+        assert_eq!(cx.linux_frame_deadline(after_swap, fallback), Some(after_swap));
+    }
+
+    #[test]
+    fn early_wakes_preserve_the_frame_and_overlap_the_two_waits() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let start = Instant::now();
+        cx.set_max_frame_rate(10);
+        cx.new_draw_event = Default::default();
+        cx.frame_pacer.record(start);
+        let _ = cx.new_next_frame();
+        let due = start + Duration::from_millis(100);
+        for ms in [5, 16, 40, 90] {
+            let now = start + Duration::from_millis(ms);
+            let fallback = Some(start + Duration::from_millis(17));
+            assert_eq!(cx.linux_frame_deadline(now, fallback), Some(due));
+        }
+        let slow_display = Some(start + Duration::from_millis(125));
+        assert_eq!(cx.linux_frame_deadline(due, slow_display), slow_display);
+        cx.set_max_frame_rate(30);
+        let changed = start + Duration::from_millis(50);
+        assert_eq!(cx.linux_frame_deadline(changed, None), Some(changed));
+    }
+}
+
 impl Cx {
     pub fn event_loop(cx:Rc<RefCell<Cx>>) {
         cx.borrow_mut().self_ref = Some(cx.clone());
@@ -161,34 +204,33 @@ impl Cx {
                 }
             }
             XlibEvent::Paint => {
-                if self.new_next_frames.len() != 0 {
-                    let now = xlib_app.time_now();
-                    if !xlib_app.admit_animation_frame(now) {
-                        return EventFlow::Wait;
-                    }
-                    self.call_next_frame_event(now);
+                let start = Instant::now();
+                if !xlib_app.frame_due(self, start) {
+                    return EventFlow::Wait;
+                }
+                // Count draw and swap time towards the interval. A cap change
+                // inside a callback must be able to reset this deadline.
+                self.frame_pacer.record(start);
+                if !self.new_next_frames.is_empty() {
+                    xlib_app.record_animation_frame(start);
+                    self.call_next_frame_event(xlib_app.time_now());
                 }
                 if self.need_redrawing() {
                     self.call_draw_event();
                     self.os.opengl_cx.as_ref().unwrap().make_current();
                     self.opengl_compile_shaders();
                 }
-                // ok here we send out to all our childprocesses
-                
-                self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
-                    if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id) {
-                        window.resize_buffers();
-                        cx.draw_pass_to_window(pass_id, window);
-                    }
-                });
-                // PSESS: upstream polls again after every paint, so an idle window spins the
-                // GUI thread at ~100% CPU. With no next frame, redraw, repaint or platform op
-                // pending, wait in `select` on the X connection and the timers instead.
-                if self.new_next_frames.is_empty()
-                    && !self.need_redrawing()
-                    && self.platform_ops.is_empty()
-                    && !self.passes.id_iter().any(|pass_id| self.passes[pass_id].paint_dirty)
-                {
+                if self.demo_time_repaint || self.any_passes_dirty() {
+                    self.linux_repaint(xlib_app.time_now(), |cx, pass_id, window_id| {
+                        if let Some(window) = opengl_windows.iter_mut().find(|w| w.window_id == window_id) {
+                            window.resize_buffers();
+                            cx.draw_pass_to_window(pass_id, window);
+                        }
+                    });
+                }
+                // Process ops queued by Draw immediately. Otherwise select on
+                // the X connection, worker wake, timers and any pending frame.
+                if self.platform_ops.is_empty() && !xlib_app.frame_due(self, Instant::now()) {
                     return EventFlow::Wait;
                 }
             }
@@ -301,6 +343,27 @@ impl Cx {
     pub(crate) fn handle_networking_events(&mut self) {
     }
     
+    // No work means no deadline. A display fallback and the user's cap
+    // constrain the same frame, so their waits overlap rather than stack.
+    pub(in crate::os::linux) fn linux_frame_deadline(
+        &self,
+        now: Instant,
+        animation_floor: Option<Instant>,
+    ) -> Option<Instant> {
+        if self.new_next_frames.is_empty()
+            && !self.need_redrawing()
+            && !self.demo_time_repaint
+            && !self.any_passes_dirty()
+        {
+            return None;
+        }
+        let due = now + self.frame_pacer.delay(now);
+        Some(match animation_floor {
+            Some(floor) if !self.new_next_frames.is_empty() => due.max(floor),
+            _ => due,
+        })
+    }
+
     pub(in crate::os::linux) fn linux_repaint(
         &mut self,
         now: f64,

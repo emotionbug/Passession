@@ -92,8 +92,10 @@ pub struct IosApp {
     pub last_window_geom: WindowGeom,
     pub(super) view: ObjcId,
     pub(super) surface_active: bool,
+    background: bool,
     pub(super) surface_metrics: Option<SurfaceMetrics>,
     display_link: Option<DisplayLink>,
+    frame_rate_limit: u32,
     pending_events: VecDeque<IosEvent>,
     layout_pending: bool,
     input_delegate: ObjcId,
@@ -110,8 +112,10 @@ impl IosApp {
                 last_window_geom: WindowGeom::default(),
                 view: nil,
                 surface_active: false,
+                background: false,
                 surface_metrics: None,
                 display_link: None,
+                frame_rate_limit: 0,
                 pending_events: VecDeque::new(),
                 layout_pending: false,
                 input_delegate: nil,
@@ -189,13 +193,22 @@ impl IosApp {
             for (name, selector) in [
                 ("UISceneDidActivateNotification", sel!(surfaceSceneActivated:)),
                 ("UISceneWillDeactivateNotification", sel!(surfaceSceneSuspended:)),
-                ("UISceneDidEnterBackgroundNotification", sel!(surfaceSceneSuspended:)),
+                ("UISceneDidEnterBackgroundNotification", sel!(surfaceSceneBackground:)),
             ] {
                 let () = msg_send![notification_center, addObserver: delegate selector: selector name: str_to_nsstring(name) object: nil];
             }
         }
     }
     
+    // Temporary interruptions (permission prompts, control center) suspend
+    // drawing but do not put the app in the background. Both the application
+    // and its scene may report a real transition.
+    pub(super) fn enter_background() {
+        Self::set_surface_active(false);
+        let changed = with_ios_app(|app| !std::mem::replace(&mut app.background, true));
+        if changed { Self::do_callback(IosEvent::Visibility(false)); }
+    }
+
     pub(super) fn set_surface_active(active: bool) {
         let changed = with_ios_app(|app| {
             if app.surface_active == active { return false; }
@@ -208,19 +221,29 @@ impl IosApp {
         });
         if changed {
             ios_wake::set_active(active);
+            if active && with_ios_app(|app| std::mem::take(&mut app.background)) {
+                Self::do_callback(IosEvent::Visibility(true));
+            }
             Self::do_callback(if active { IosEvent::SurfaceResumed } else { IosEvent::SurfaceSuspended });
             if active { Self::surface_frame(false); }
         }
     }
 
-    pub(super) fn surface_scene_changed(notification: ObjcId, active: bool) {
-        let ours = with_ios_app(|app| unsafe {
+    pub(super) fn owns_scene(notification: ObjcId) -> bool {
+        with_ios_app(|app| unsafe {
             let window: ObjcId = msg_send![app.view, window];
             let scene: ObjcId = msg_send![window, windowScene];
             let subject: ObjcId = msg_send![notification, object];
             scene != nil && scene == subject
-        });
-        if ours { Self::set_surface_active(active); }
+        })
+    }
+
+    pub(super) fn set_frame_rate_limit(&mut self, hz: u32) {
+        if self.frame_rate_limit == hz { return; }
+        self.frame_rate_limit = hz;
+        if let (Some(link), Some(metrics)) = (&mut self.display_link, &self.surface_metrics) {
+            link.set_screen(metrics.screen, hz);
+        }
     }
 
     pub(super) fn surface_frame(display_tick: bool) {
@@ -240,7 +263,7 @@ impl IosApp {
             let metrics = SurfaceMetrics::get(app.view)?;
             let first = app.surface_metrics.is_none();
             let change = (app.surface_metrics.as_ref() != Some(&metrics)).then(|| {
-                if let Some(link) = &mut app.display_link { link.set_screen(metrics.screen); }
+                if let Some(link) = &mut app.display_link { link.set_screen(metrics.screen, app.frame_rate_limit); }
                 let old_geom = std::mem::replace(&mut app.last_window_geom, metrics.geom.clone());
                 let change = WindowGeomChangeEvent {
                     window_id: CxWindowPool::id_zero(), old_geom, new_geom: metrics.geom.clone(),
@@ -337,7 +360,7 @@ impl IosApp {
     pub fn do_callback(mut event: IosEvent) {
         let callback = with_ios_app(|app| app.event_callback.take());
         let Some(mut callback) = callback else {
-            if matches!(event, IosEvent::Wake | IosEvent::SurfaceResumed | IosEvent::SurfaceSuspended
+            if matches!(event, IosEvent::Wake | IosEvent::SurfaceReady | IosEvent::SurfaceResumed | IosEvent::SurfaceSuspended | IosEvent::Visibility(_)
                 | IosEvent::SurfaceMemoryWarning | IosEvent::AccessibilityStatus | IosEvent::TextEdit { .. }) {
                 with_ios_app(|app| app.pending_events.push_back(event));
             }

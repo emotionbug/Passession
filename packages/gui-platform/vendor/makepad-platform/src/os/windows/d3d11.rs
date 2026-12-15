@@ -744,7 +744,7 @@ impl D3d11Window {
         }
     }
     
-    pub(crate) fn update_drawable(&mut self) {
+    pub(crate) fn update_drawable(&mut self, occlusion_changed: bool) {
         use crate::windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
         let (width, height) = swap_chain_pixels(&self.window_geom);
         if width == 0 || height == 0 || (!self.first_draw && unsafe {
@@ -752,11 +752,14 @@ impl D3d11Window {
         }) {
             if let Some(damage) = &mut self.damage { damage.frame.invalidate(); }
             self.drawable = false;
+            self.next_visibility_probe = None;
             return;
         }
         if self.occluded {
             let now = std::time::Instant::now();
-            if self.next_visibility_probe.is_none_or(|deadline| now >= deadline) {
+            // A real visibility notification may be the final message before
+            // the pump blocks. Never throttle it behind an earlier test.
+            if occlusion_changed || self.next_visibility_probe.is_none_or(|deadline| now >= deadline) {
                 let test = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_TEST) };
                 self.occluded = test != crate::windows::Win32::Foundation::S_OK;
                 self.next_visibility_probe = Some(now + std::time::Duration::from_millis(100));
