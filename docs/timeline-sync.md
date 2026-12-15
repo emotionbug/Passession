@@ -248,6 +248,10 @@ the operating system suspends it.
   latest tail. The replacement reconciles positioned live rows beyond its coverage and unresolved
   local submissions; it never retains two discontiguous canonical ranges.
 
+If you scrolled up, a refresh keeps the same message and offset while that message remains in the
+published window. If it disappears, reading resumes at the nearest available message. Sequence
+numbers from a different epoch do not identify the same messages.
+
 The installed tail carries `hasOlder`, so history skipped by a replacement remains reachable through
 ordinary backward pagination. A backward page is accepted only when it is adjacent to the current
 history start; a response requested from a pre-replacement range is stale and is discarded.

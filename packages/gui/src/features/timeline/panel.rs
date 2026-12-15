@@ -335,6 +335,20 @@ fn remap_reading_anchor(
     Some((index, anchor.1))
 }
 
+/// A bounded catch-up can replace the entire loaded window. A missing row's
+/// pixel offset has no meaning in its replacement, especially for tall replies.
+fn nearest_reading_row(items: &[RowItem], old_index: usize, seq: Option<i64>) -> usize {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item.kind, RowKind::Entry { .. } | RowKind::Permission { .. }))
+        .min_by_key(|(index, item)| match seq {
+            Some(seq) => item.seq().map_or(u64::MAX, |start| start.abs_diff(seq)),
+            None => index.abs_diff(old_index) as u64,
+        })
+        .map_or(0, |(index, _)| index)
+}
+
 /// The session facts one frame presents.
 #[derive(Clone)]
 struct Snap {
@@ -2121,10 +2135,22 @@ impl ChatPanel {
         // The loading sentinel is not content and must never survive a prepend
         // as the reading anchor.
         let list = self.list.as_portal_list();
-        if !self.sticky
-            && let Some(anchor) = list.scroll_anchor(1)
-            && let Some((index, offset)) = remap_reading_anchor(&self.items, &items, anchor)
-        {
+        if !self.sticky {
+            // Never start PortalList's measured scan outside the replacement.
+            // Sequence-based IDs can be reused after an epoch change.
+            let previous = if self.ctx.as_ref().is_some_and(|ctx| ctx.epoch != snap.epoch) {
+                &[][..]
+            } else {
+                self.items.as_slice()
+            };
+            let anchor = list.scroll_anchor(1);
+            let (index, offset) = anchor
+                .and_then(|a| remap_reading_anchor(previous, &items, a))
+                .unwrap_or_else(|| {
+                    let old = anchor.map_or_else(|| list.first_id(), |(i, _)| i);
+                    let seq = previous.get(old).and_then(RowItem::seq);
+                    (nearest_reading_row(&items, old, seq), 0.0)
+                });
             list.set_first_id_and_scroll(index, offset);
         }
         if self.row_states.len() > items.len() + 256 {
@@ -7798,6 +7824,85 @@ mod reading_hold_tests {
         assert!(with_store(|store| !store.sessions.contains_key(&key)));
 
         with_store(|store| store.release_view(&mut cx, panel.uid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scrolled_reader_survives_hidden_and_idle_history_replacement() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let mut paint = painter(&mut cx);
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "reader".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            let replace = |epoch: &str, start: i64, count: i64| {
+                with_store(|store| {
+                    let session = store.sessions.get_mut(&key).unwrap();
+                    session.epoch = Some(epoch.into());
+                    session.timeline = Rc::new(
+                        (start..start + count)
+                            .map(|seq| {
+                                Rc::new(json!({"seqStart":seq,"seqEnd":seq,
+                                    "item":{"type":"user_message","text":format!("Message {seq}")}}))
+                            })
+                            .collect(),
+                    );
+                    session.version += 1;
+                });
+            };
+            let check_top = |cx: &Cx, panel: &ChatPanel, seq: i64, offset: f64| {
+                let portal = panel.list.as_portal_list();
+                let (first, _) = portal.scroll_anchor(1).expect("visible reading anchor");
+                assert_eq!(panel.items[first].seq(), Some(seq));
+                let (_, widget) = portal.get_item(first).expect("mounted reader row");
+                let rect = widget.as_chat_row().rect(cx);
+                assert!((rect.pos.y - panel.stream_rect.pos.y - offset).abs() < 0.5);
+                assert!(rect.pos.y + rect.size.y > panel.stream_rect.pos.y);
+                assert!(!panel.sticky);
+            };
+
+            replace("a", 1, 120);
+            paint(&mut cx, &mut panel, &mut ui);
+            panel.scroll_to_row(&mut cx, "stream:seq:74", -9.0);
+            panel.reader_scrolled = true;
+            paint(&mut cx, &mut panel, &mut ui);
+            check_top(&cx, &panel, 74, -9.0);
+
+            // An overlapping refresh while away keeps the same line in place.
+            panel.set_visible(&mut cx, false);
+            replace("a", 21, 110);
+            panel.set_visible(&mut cx, true);
+            paint(&mut cx, &mut panel, &mut ui);
+            check_top(&cx, &panel, 74, -9.0);
+
+            // After a gap the old first index is beyond the entire new tail.
+            panel.set_visible(&mut cx, false);
+            replace("a", 200, 32);
+            panel.set_visible(&mut cx, true);
+            paint(&mut cx, &mut panel, &mut ui);
+            check_top(&cx, &panel, 200, 0.0);
+
+            // An idle reader can receive the same replacement without a tab switch.
+            panel.scroll_to_row(&mut cx, "stream:seq:212", -11.0);
+            paint(&mut cx, &mut panel, &mut ui);
+            replace("a", 400, 28);
+            paint(&mut cx, &mut panel, &mut ui);
+            check_top(&cx, &panel, 400, 0.0);
+            panel.scroll_to_row(&mut cx, "stream:seq:402", -13.0);
+            paint(&mut cx, &mut panel, &mut ui);
+            replace("b", 400, 28);
+            paint(&mut cx, &mut panel, &mut ui);
+            check_top(&cx, &panel, 402, 0.0);
+            panel.jump_to_latest(&mut cx);
+            paint(&mut cx, &mut panel, &mut ui);
+            assert!(panel.list.as_portal_list().is_at_end());
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
     }
 
     #[cfg(target_os = "linux")]
