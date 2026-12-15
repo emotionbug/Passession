@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.72 - 2026-12-15
+
+### Added
+
+- The remote command tool can now send and receive files. Copy files directly or upload inputs, run a command and download the results in one call. Update both daemons to transfer files.
+
+### Fixed
+
+- Chats no longer go blank when history refreshes after a tab switch or a long pause. If the message you were reading is still available, it stays in place.
+
 ## 0.13.71 - 2026-12-14
 
 ### Fixed
