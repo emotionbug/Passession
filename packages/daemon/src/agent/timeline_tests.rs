@@ -970,6 +970,42 @@ fn omp_request_suffix_does_not_hide_the_last_answer_or_escape_the_turn_boundary(
 }
 
 #[test]
+fn a_turn_ending_in_accounting_does_not_reuse_the_previous_answer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("timeline.sqlite3");
+    let turn = |id: &str| json!({"timestamp":"2026-10-01T00:00:00.000Z","turnId":id});
+    let suffix = json!({"type":"assistant_message","text":" \n","ompRequest":{"totalTokens":9}});
+    let mut full = Timeline::new();
+    full.append(json!({"type":"user_message","text":"first"}), &turn("a"));
+    full.append(
+        json!({"type":"assistant_message","text":"answer a"}),
+        &turn("a"),
+    );
+    full.append(json!({"type":"user_message","text":"second"}), &turn("b"));
+    for i in 0..RESIDENT_ROWS {
+        full.append(
+            json!({"type":"tool_call","callId":format!("c{i}"),"name":"read","status":"completed"}),
+            &turn("b"),
+        );
+    }
+    full.append(suffix.clone(), &turn("b"));
+    full.persist(&path, "agent")?;
+    let loaded = Timeline::load(&path, "agent")?;
+    let saved = Timeline::open_saved(&path, "agent")?;
+    for view in [&full, &loaded, &saved] {
+        assert_eq!(view.last_assistant_message()?, None);
+    }
+    full.append(
+        json!({"type":"assistant_message","text":"answer b"}),
+        &turn("b"),
+    );
+    full.append(json!({"type":"user_message","text":"steer"}), &turn("b"));
+    full.append(suffix, &turn("b"));
+    assert_eq!(full.last_assistant_message()?.as_deref(), Some("answer b"));
+    Ok(())
+}
+
+#[test]
 fn projected_size_and_repair_answer_use_positions_not_source_sequences() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("timeline.sqlite3");

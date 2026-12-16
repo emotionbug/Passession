@@ -160,25 +160,27 @@ impl Indicator {
                 secondary_pos,
                 ..
             } => {
-                // The parent clock anchor stays visible even when the moving
-                // clip on the child list is entirely outside the label.
-                let list = shimmer_list
-                    .expect("shimmer has a retained indicator layer")
-                    .get_or_insert_with(|| DrawList2d::new(cx));
-                list.begin_always(cx);
-                kit.draw_laidout(cx, Font::Regular, *color, *label_pos, label);
-                if let Some(secondary) = secondary {
-                    kit.draw_laidout(cx, Font::Regular, *color, *secondary_pos, secondary);
+                // Detail sheets have no retained layer to sweep. Their badge
+                // already drew the labels, so a running call stays legible.
+                if let Some(list) = shimmer_list {
+                    // The parent clock anchor stays visible even when the moving
+                    // clip on the child list is entirely outside the label.
+                    let list = list.get_or_insert_with(|| DrawList2d::new(cx));
+                    list.begin_always(cx);
+                    kit.draw_laidout(cx, Font::Regular, *color, *label_pos, label);
+                    if let Some(secondary) = secondary {
+                        kit.draw_laidout(cx, Font::Regular, *color, *secondary_pos, secondary);
+                    }
+                    list.end(cx);
+                    place_viewport(
+                        cx,
+                        list.id(),
+                        shimmer_clip(rect, clock::now_ms()),
+                        DVec2::default(),
+                    );
+                    cx.add_rect_area(area, rect);
+                    clock::sample(cx, *area, Loop::Shimmer.resolve().cadence, sample_shimmer);
                 }
-                list.end(cx);
-                place_viewport(
-                    cx,
-                    list.id(),
-                    shimmer_clip(rect, clock::now_ms()),
-                    DVec2::default(),
-                );
-                cx.add_rect_area(area, rect);
-                clock::sample(cx, *area, Loop::Shimmer.resolve().cadence, sample_shimmer);
             }
         }
         if let Some(when) = until {

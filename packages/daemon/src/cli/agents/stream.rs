@@ -2,13 +2,15 @@ use super::super::output::{self, Format};
 use super::*;
 use tokio_util::sync::CancellationToken;
 
+/// `keep` stops paging once that many displayable items have been read.
 pub(super) async fn history(
     client: &DaemonClient,
     context: &Context,
     id: &str,
     timeout: Duration,
+    keep: Option<usize>,
 ) -> Result<Vec<Value>> {
-    entries(client, context, id, timeout, None, None).await
+    entries(client, context, id, timeout, None, None, keep).await
 }
 pub(super) fn transcript(items: &[Value], tail: Option<usize>) -> Result<String> {
     if tail == Some(0) {
@@ -70,28 +72,96 @@ async fn entries(
     timeout: Duration,
     since: Option<i64>,
     filter: Option<&str>,
+    keep: Option<usize>,
 ) -> Result<Vec<Value>> {
-    let mut payload=client.request_cancellable(json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":0,"projection":"projected"}),"fetch_agent_timeline_response",timeout,context.cancel.clone()).await?;
-    let entries = payload
-        .get_mut("entries")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| {
-            error(
-                "DAEMON_INVALID_RESPONSE",
-                "Daemon response is missing the entries array",
+    read_pages(id, since, filter, keep, async |request| {
+        client
+            .request_cancellable(
+                request,
+                "fetch_agent_timeline_response",
+                timeout,
+                context.cancel.clone(),
             )
-        })?;
-    entries.retain_mut(|entry| {
-        if since.is_some_and(|since| {
-            !timestamp(text(entry, "timestamp")).is_ok_and(|date| date >= since)
-        }) || !matches(&entry["item"], filter)
-        {
-            return false;
+            .await
+    })
+    .await
+}
+
+/// Rows per request. A long session's whole history in one response can
+/// exceed the host's per-client output limit, which drops the connection.
+const PAGE_ROWS: usize = 200;
+/// A history replaced this often while being read is reported, not chased.
+const MAX_HISTORY_RESTARTS: usize = 3;
+
+/// Reads the projected timeline newest page first, back to `since` or until
+/// `keep` displayable items match, and returns their items oldest first.
+async fn read_pages(
+    id: &str,
+    since: Option<i64>,
+    filter: Option<&str>,
+    keep: Option<usize>,
+    mut fetch: impl AsyncFnMut(Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    let tail = json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":PAGE_ROWS,"projection":"projected"});
+    let mut request = tail.clone();
+    let mut pages: Vec<Vec<Value>> = Vec::new();
+    let mut epoch = Value::Null;
+    let mut kept = 0;
+    let mut restarts = 0;
+    loop {
+        let mut payload = fetch(request).await?;
+        if pages.is_empty() {
+            epoch = payload["epoch"].take();
+        } else if payload["epoch"] != epoch {
+            // Compaction or a native replay replaced the rows between pages.
+            restarts += 1;
+            if restarts == MAX_HISTORY_RESTARTS {
+                return Err(error(
+                    "TIMELINE_CHANGED",
+                    "The agent's history kept changing while it was read; try again",
+                ));
+            }
+            pages.clear();
+            kept = 0;
+            request = tail.clone();
+            continue;
         }
-        *entry = entry["item"].take();
-        true
-    });
-    Ok(std::mem::take(entries))
+        let mut entries = match payload["entries"].take() {
+            Value::Array(entries) => entries,
+            _ => {
+                return Err(error(
+                    "DAEMON_INVALID_RESPONSE",
+                    "Daemon response is missing the entries array",
+                ));
+            }
+        };
+        let older = payload["hasOlder"] == true && !entries.is_empty();
+        let reached_since = since.is_some_and(|since| {
+            entries.first().is_some_and(|entry| {
+                !timestamp(text(entry, "timestamp")).is_ok_and(|date| date >= since)
+            })
+        });
+        entries.retain_mut(|entry| {
+            if since.is_some_and(|since| {
+                !timestamp(text(entry, "timestamp")).is_ok_and(|date| date >= since)
+            }) || !matches(&entry["item"], filter)
+            {
+                return false;
+            }
+            *entry = entry["item"].take();
+            true
+        });
+        kept += entries
+            .iter()
+            .filter(|item| !crate::activity::usage_only(item))
+            .count();
+        pages.push(entries);
+        if !older || reached_since || keep.is_some_and(|keep| kept >= keep) {
+            break;
+        }
+        request = json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"before","limit":PAGE_ROWS,"cursor":payload["startCursor"].take(),"projection":"projected"});
+    }
+    Ok(pages.into_iter().rev().flatten().collect())
 }
 pub(super) async fn logs(
     m: &ArgMatches,
@@ -130,7 +200,16 @@ pub(super) async fn logs(
         .await?;
         return Ok(Output::new(Value::Null).silent());
     }
-    let mut items = entries(client, context, id, Duration::from_secs(60), since, filter).await?;
+    let mut items = entries(
+        client,
+        context,
+        id,
+        Duration::from_secs(60),
+        since,
+        filter,
+        tail,
+    )
+    .await?;
     let human = if context.output.format == Format::Table && !context.output.quiet {
         Some(transcript(&items, tail)?)
     } else {
@@ -260,7 +339,16 @@ pub(super) async fn follow(
     tail: Option<usize>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let items = entries(client, context, id, Duration::from_secs(2), since, filter).await;
+    let items = entries(
+        client,
+        context,
+        id,
+        Duration::from_secs(2),
+        since,
+        filter,
+        tail,
+    )
+    .await;
     match items {
         Ok(items) => {
             if context.output.format == Format::Json {
@@ -357,7 +445,7 @@ pub(super) async fn attach_stream(
         ))?;
     }
     let mut writer = Writer::new(View::Attach, output::stdout_chunk);
-    match history(client, context, id, Duration::from_secs(2)).await {
+    match history(client, context, id, Duration::from_secs(2), None).await {
         Ok(items) => {
             for item in items {
                 if structured {
@@ -495,6 +583,100 @@ mod tests {
             "[Thought] one two\n[Thought] three\n[Thought] four\n"
         );
     }
+    /// Serves `rows` like the host: newest page for `tail`, older ones by cursor.
+    fn pages(rows: &[Value], epochs: &mut impl FnMut() -> &'static str, request: &Value) -> Value {
+        let limit = request["limit"].as_u64().unwrap() as usize;
+        let end = match request["direction"].as_str().unwrap() {
+            "tail" => rows.len(),
+            "before" => request["cursor"].as_u64().unwrap() as usize,
+            other => panic!("unexpected direction {other}"),
+        };
+        let start = end.saturating_sub(limit);
+        json!({"epoch":epochs(),"entries":rows[start..end],"hasOlder":start > 0,"startCursor":start})
+    }
+
+    fn rows(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|i| {
+                let item = if i % 3 == 2 {
+                    json!({"type":"reasoning","ompRequest":{"totalTokens":1}})
+                } else {
+                    json!({"type":"assistant_message","text":format!("row {i}")})
+                };
+                json!({"timestamp":format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60),"item":item})
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn logs_page_back_only_as_far_as_the_tail_or_since_needs() {
+        let all = rows(PAGE_ROWS * 3 + 17);
+        let mut requests = 0;
+        let read = async |since, keep, requests: &mut usize| {
+            read_pages("a", since, None, keep, async |request| {
+                *requests += 1;
+                Ok(pages(&all, &mut || "e", &request))
+            })
+            .await
+            .unwrap()
+        };
+        let tail = read(None, Some(PAGE_ROWS + 5), &mut requests).await;
+        assert_eq!(requests, 2, "usage-only rows do not count toward the tail");
+        assert_eq!(tail.last(), all.last().map(|row| &row["item"]));
+        let shown = transcript(&tail, Some(PAGE_ROWS + 5)).unwrap();
+        assert_eq!(shown.lines().count(), PAGE_ROWS + 5);
+        assert_eq!(
+            shown.lines().last(),
+            Some(format!("row {}", all.len() - 1).as_str())
+        );
+
+        requests = 0;
+        let everything = read(None, None, &mut requests).await;
+        assert_eq!(requests, 4);
+        assert_eq!(everything.len(), all.len());
+        assert!(
+            everything
+                .iter()
+                .zip(&all)
+                .all(|(item, row)| *item == row["item"])
+        );
+
+        requests = 0;
+        let since = timestamp("2026-01-01T00:10:00Z").unwrap();
+        let recent = read(Some(since), None, &mut requests).await;
+        assert_eq!(requests, 1);
+        assert_eq!(recent.len(), all.len() - 600);
+    }
+
+    #[tokio::test]
+    async fn logs_restart_when_history_is_replaced_between_pages() {
+        let all = rows(PAGE_ROWS * 2);
+        let epochs = ["old", "new", "new", "new"];
+        let mut served = 0;
+        let read = read_pages("a", None, None, None, async |request| {
+            let mut next = || {
+                served += 1;
+                epochs[served - 1]
+            };
+            Ok(pages(&all, &mut next, &request))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            served, 4,
+            "the replaced history is read again from its tail"
+        );
+        assert_eq!(read.len(), all.len());
+
+        let mut flips = ["a", "b"].into_iter().cycle();
+        let error = read_pages("a", None, None, None, async |request| {
+            Ok(pages(&all, &mut || flips.next().unwrap(), &request))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("kept changing"), "{error}");
+    }
+
     #[test]
     fn since_accepts_date_or_rfc3339() {
         assert_eq!(

@@ -532,7 +532,7 @@ async fn execute_connected(
             };
             if matches!(status, "idle" | "timeout")
                 && let Ok(items) =
-                    stream::history(client, context, id, Duration::from_secs(2)).await
+                    stream::history(client, context, id, Duration::from_secs(2), Some(5)).await
             {
                 let transcript = stream::transcript(&items, Some(5))?;
                 if !transcript.is_empty() && transcript != "No activity to display." {

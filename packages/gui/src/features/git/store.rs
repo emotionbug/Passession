@@ -407,10 +407,13 @@ impl GitStore {
         } else {
             state.headers += 1;
         }
-        self.connected
+        // The store applies Connected even while suspended. A panel attached on
+        // resume can run before the UI snapshot catches up with that event.
+        let connected = *self
+            .connected
             .entry(host_id.to_owned())
             .or_insert_with(|| host::connected(ui, host_id));
-        if first && !self.suspended && host::connected(ui, host_id) {
+        if first && !self.suspended && connected {
             if live && host::supports(ui, host_id, "checkoutObservation") {
                 self.observe_checkout(&checkout);
             }
@@ -1194,6 +1197,53 @@ mod tests {
         store.release_header("host", "/repo");
         assert!(!store.checkouts.contains_key(&checkout));
         assert!(store.pending.is_empty());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panel_attached_on_resume_uses_a_reconnect_seen_while_suspended() {
+        use psess_gui_core::{CoreConfig, CoreState, GuiCore};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("psess-git-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        // The UI snapshot still shows the disconnect; only the event is newer.
+        ui.state = Arc::new(CoreState::new(json!({"hosts":[{
+            "serverId":"host", "status":"disconnected",
+            "serverInfo":{"features":{"checkoutObservation":true}}
+        }]})));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut store = GitStore::default();
+        let checkout = key("host", "/repo");
+        ui.events.push(CoreEvent::Disconnected {
+            host_id: "host".into(),
+            error: None,
+        });
+        store.handle_event(&mut cx, &Event::Signal, &mut ui);
+        store.handle_event(&mut cx, &Event::Background, &mut ui);
+        ui.events.push(CoreEvent::Connected {
+            host_id: "host".into(),
+            server_info: json!({"features":{"checkoutObservation":true}}),
+        });
+        store.handle_event(&mut cx, &Event::Signal, &mut ui);
+        store.handle_event(&mut cx, &Event::Foreground, &mut ui);
+        store.acquire_checkout(&mut cx, &ui, "host", "/repo");
+        let state = &store.checkouts[&checkout];
+        assert_eq!(state.read_seq, 1);
+        assert!(state.observation.is_some());
+        store.release_checkout("host", "/repo");
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

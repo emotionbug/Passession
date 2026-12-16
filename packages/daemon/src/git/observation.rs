@@ -354,6 +354,22 @@ impl GitService {
         Ok(())
     }
 
+    /// Whether a watcher currently keeps `cwd`'s cached snapshot current.
+    pub(super) async fn observed(&self, cwd: &Path) -> Result<bool> {
+        let key = self.key(cwd).await?;
+        for observer in self.observers.lock().await.values() {
+            if observer
+                .demands
+                .lock()
+                .map_err(|_| anyhow!("Git observation state poisoned"))?
+                .contains_key(&key)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub async fn release_observation(&self, cwd: &Path) -> Result<()> {
         // Release the alias that was retained, even if it has since moved or disappeared.
         let mut observers = self.observers.lock().await;
@@ -684,6 +700,9 @@ impl Actor {
         let mut desired = BTreeMap::new();
         let mut roots = HashSet::new();
         let now = Instant::now();
+        // Worktrees share their repository's remote. Visiting a sibling keeps
+        // the schedule the observed ones already follow.
+        let idle = self.clocks.is_empty();
         for demand in demands.values() {
             if roots.insert(demand.root.clone()) && !self.clocks.contains_key(&demand.root) {
                 let mut clock = CheckoutClock {
@@ -694,7 +713,9 @@ impl Actor {
                 self.clocks.insert(demand.root.clone(), clock);
                 // Refresh local status immediately. A quick tab switch should
                 // not start (and then cancel) a remote fetch on every visit.
-                self.next_fetch = now + DEBOUNCE;
+                if idle {
+                    self.next_fetch = now + DEBOUNCE;
+                }
             }
             desired.insert(demand.root.clone(), Kind::Worktree);
             if demand.is_git {
@@ -2184,6 +2205,45 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn one_shot_status_sees_edits_made_while_nothing_observes_the_checkout() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("checkout");
+        tokio::fs::create_dir(&cwd).await?;
+        let app = AppState::new(
+            root.path().join("home"),
+            cwd.clone(),
+            std::env::current_exe()?,
+        );
+        app.config.initialize().await?;
+        let git = &app.git;
+        let cancel = CancellationToken::new();
+        let env = git.environment()?;
+        let run = |args: &'static [&'static str]| command::text(&cwd, args, &env, cancel.clone());
+        run(&["init", "-b", "main"]).await?;
+        run(&["config", "status.showUntrackedFiles", "all"]).await?;
+        let status = async || {
+            git.operation(
+                "checkout_status_request",
+                &json!({}),
+                &cwd,
+                None,
+                cancel.clone(),
+            )
+            .await
+        };
+        assert_eq!(status().await?["isDirty"], false);
+        tokio::fs::write(cwd.join("edited.txt"), "edited without a watcher\n").await?;
+        assert_eq!(status().await?["isDirty"], true);
+        // A watched checkout keeps serving its maintained snapshot.
+        git.retain_observation(&cwd).await?;
+        assert!(git.observed(&cwd).await?);
+        assert_eq!(status().await?["isDirty"], true);
+        git.release_observation(&cwd).await?;
+        assert!(!git.observed(&cwd).await?);
+        git.shutdown().await
+    }
+
+    #[tokio::test]
     async fn last_consumer_stops_both_watchers_and_reopening_reads_hidden_edits() -> Result<()> {
         let root = tempfile::tempdir()?;
         let cwd = root.path().join("checkout");
@@ -2450,6 +2510,37 @@ mod directory_tests {
             .await?;
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_sibling_worktree_visit_keeps_the_shared_fetch_schedule() -> Result<()> {
+        let mut repo = TestRepo::new(&[], "").await?;
+        assert!(
+            repo.actor.next_fetch > Instant::now(),
+            "the first worktree debounces"
+        );
+        let scheduled = Instant::now() + FETCH_INTERVAL;
+        repo.actor.next_fetch = scheduled;
+        let sibling = repo.demand.root.join("sibling");
+        tokio::fs::create_dir_all(&sibling).await?;
+        let demand = Demand {
+            root: sibling.clone(),
+            git_dir: repo.demand.git_dir.join("worktrees/sibling"),
+            ..repo.demand.clone()
+        };
+        repo.actor
+            .demands
+            .lock()
+            .unwrap()
+            .insert(sibling.clone(), demand);
+        repo.actor.reconcile_demands();
+        assert!(repo.actor.clocks.contains_key(&sibling));
+        assert_eq!(repo.actor.next_fetch, scheduled);
+        repo.actor.demands.lock().unwrap().remove(&sibling);
+        repo.actor.reconcile_demands();
+        assert!(!repo.actor.clocks.contains_key(&sibling));
+        assert_eq!(repo.actor.next_fetch, scheduled);
+        Ok(())
     }
 
     #[tokio::test]

@@ -559,8 +559,23 @@ impl Mapper {
             .collect()
     }
     pub(super) fn undispatched_requests(&mut self) -> Vec<Value> {
-        let items = self.omp_streams.undispatched();
-        self.stream_events(items)
+        let mut out = Vec::new();
+        for (id, request) in self.omp_streams.undispatched() {
+            let call = ToolCall {
+                id: &id,
+                name: &request.name,
+                args: &request.args,
+            };
+            let mut events = self.tool_events(call, "canceled", &Value::Null, &Value::Null, false);
+            if let Some(event) = events
+                .iter_mut()
+                .find(|event| event["item"]["type"] == "tool_call")
+            {
+                event["item"]["ompRequest"] = request.facts;
+            }
+            out.extend(events);
+        }
+        out
     }
     fn stream_events(&self, items: Vec<Value>) -> Vec<Value> {
         items
@@ -1267,7 +1282,7 @@ impl Mapper {
                         )
                     });
                 let request = if self.family == "omp" {
-                    self.omp_streams.request(message, &id)
+                    self.omp_streams.request(message)
                 } else {
                     None
                 };

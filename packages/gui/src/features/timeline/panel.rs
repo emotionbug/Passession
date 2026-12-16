@@ -7975,6 +7975,76 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_running_wait_group_opens_in_the_compact_detail_sheet() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "waits".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            let mut paint = painter(&mut cx);
+            let wait = |seq: i64, call: &str, status: &str, open: bool| {
+                Rc::new(json!({
+                    "seqStart": seq, "seqEnd": seq, "turnId": "t",
+                    "item": {"type": "tool_call", "callId": call, "name": "wait", "status": status,
+                        "detail": {"type": "plain_text", "label": "bash running: sleep 70",
+                            "text": "bash running: sleep 70"},
+                        "metadata": {"ompWaitOpen": open}}
+                }))
+            };
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.epoch = Some("e".into());
+                session.agent = Arc::new(json!({"provider": "omp", "status": "running",
+                    "activeTurn": {"turnId": "t"}}));
+                session.timeline = Rc::new(vec![
+                    Rc::new(json!({"seqStart": 1, "seqEnd": 1, "turnId": "t",
+                        "item": {"type": "user_message", "text": "wait"}})),
+                    wait(2, "first", "completed", true),
+                    wait(3, "second", "running", true),
+                ]);
+                session.touch();
+            });
+            paint(&mut cx, &mut panel, &mut ui);
+            let row = panel
+                .items
+                .iter()
+                .find(|item| item.id == "stream:group:first")
+                .map(|item| item.id.clone())
+                .expect("consecutive waits share a group row");
+            panel.modal = Some(Modal::Sheet {
+                row,
+                kind: "group".into(),
+            });
+            paint(&mut cx, &mut panel, &mut ui);
+            assert!(matches!(panel.modal, Some(Modal::Sheet { .. })));
+            // Each call in the sheet opens on tap, above the sheet's own body.
+            let toggles: Vec<_> = panel
+                .modal_canvas
+                .hits
+                .iter()
+                .filter_map(|(rect, target)| match target {
+                    HitTarget::Toggle(key) => Some((rect.center(), key.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(toggles.len(), 2);
+            for (center, key) in toggles {
+                assert!(matches!(
+                    panel.modal_canvas.hit_at(center),
+                    Some(HitTarget::Toggle(hit)) if *hit == key
+                ));
+            }
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_second_prepend_must_not_fold_away_the_selected_match() {
         with_native_panel(|mut cx, mut panel, mut ui| {
             let target = ChatTarget {

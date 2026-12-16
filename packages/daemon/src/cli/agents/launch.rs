@@ -551,8 +551,14 @@ pub(super) async fn chat(
         None
     };
     if let Some(agent) = &agent {
-        for item in
-            stream::history(client, context, text(agent, "id"), Duration::from_secs(60)).await?
+        for item in stream::history(
+            client,
+            context,
+            text(agent, "id"),
+            Duration::from_secs(60),
+            None,
+        )
+        .await?
         {
             if let Some(line) = chat_line(text(agent, "provider"), &item) {
                 super::super::output::stdout(&line)?;

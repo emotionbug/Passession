@@ -988,14 +988,21 @@ impl Canvas {
         }
     }
 
-    /// A hit region beneath everything registered so far in this widget
-    /// (a badge header under its open-file glyph).
-    pub fn add_hit_under(&mut self, r: Rect, target: HitTarget) {
+    /// Hits registered so far; a later [`add_hit_under`](Self::add_hit_under)
+    /// can slide beneath the ones registered after this mark.
+    pub fn hit_count(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// A hit region beneath those registered since `mark` (a badge header
+    /// under its open-file glyph), but above an enclosing surface such as a
+    /// detail sheet's body.
+    pub fn add_hit_under(&mut self, mark: usize, r: Rect, target: HitTarget) {
         let before = self.hits.len();
         self.add_hit(r, target);
         if self.hits.len() > before {
             let hit = self.hits.pop().expect("pushed above");
-            self.hits.insert(0, hit);
+            self.hits.insert(mark.min(before), hit);
         }
     }
 

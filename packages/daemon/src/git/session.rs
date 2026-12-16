@@ -303,8 +303,11 @@ impl GitService {
         let env = self.environment()?;
         match kind {
             "checkout_status_request" => {
+                // A header reads status once. Without a watcher nothing expires
+                // the cached snapshot, so it must look at the checkout again.
+                let observed = self.observed(cwd).await?;
                 return Ok(super::status_projection(
-                    &self.snapshot(cwd, false, cancel).await?,
+                    &self.snapshot(cwd, !observed, cancel).await?,
                 ));
             }
             "checkout.diff.get.request" => {

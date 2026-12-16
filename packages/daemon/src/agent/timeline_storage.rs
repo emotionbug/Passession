@@ -1356,14 +1356,42 @@ impl Timeline {
                     .as_str()
                     .is_some_and(|text| text.trim_start().is_empty())
         };
+        // The answer belongs to the latest prompt's turn: an earlier turn's
+        // reply must not stand in for one that wrote only accounting.
+        let resident_prompt = self
+            .rows
+            .iter()
+            .rev()
+            .find(|row| row["item"]["type"] == "user_message");
+        let stored_prompt = match resident_prompt {
+            None if self.base > 0 => self
+                .store()?
+                .find(
+                    LAST_OF_KIND,
+                    params![self.base as i64, "user_message", 0i64],
+                )?
+                .map(|(_, row)| row),
+            _ => None,
+        };
+        let turn = resident_prompt
+            .or(stored_prompt.as_ref())
+            .and_then(|row| row["turnId"].as_str());
+        let other_turn =
+            |row: &Value| turn.is_some_and(|turn| row["turnId"].as_str() != Some(turn));
         if let Some(row) = self
             .rows
             .get(start.saturating_sub(self.base)..)
             .unwrap_or_default()
             .iter()
             .rev()
-            .find(|row| row["item"]["type"] == "assistant_message" && !usage_only(&row["item"]))
+            .find(|row| {
+                row["item"]["type"] == "assistant_message"
+                    && (other_turn(row) || !usage_only(&row["item"]))
+            })
         {
+            if other_turn(row) {
+                return Ok(None);
+            }
             return Ok(row["item"]["text"].as_str().map(str::to_owned));
         }
         let mut end = self.base;
@@ -1375,6 +1403,9 @@ impl Timeline {
             else {
                 break;
             };
+            if other_turn(&row) {
+                return Ok(None);
+            }
             if !usage_only(&row["item"]) {
                 return Ok(match row["item"]["text"].take() {
                     Value::String(text) => Some(text),

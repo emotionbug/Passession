@@ -10,7 +10,14 @@ pub(super) struct Streams {
     // Older OMP sends no RPC message ID and has only one foreground message.
     anonymous: Option<Message>,
     // A tool-only response ends before dispatch; just one of its calls owns the request.
-    tool_requests: HashMap<String, (String, Value)>,
+    tool_requests: HashMap<String, ToolRequest>,
+}
+
+/// The call that hosts a tool-only response's usage until OMP starts it.
+pub(super) struct ToolRequest {
+    pub(super) name: String,
+    pub(super) args: Value,
+    pub(super) facts: Value,
 }
 
 struct Message {
@@ -358,25 +365,18 @@ impl Streams {
     }
 
     pub(super) fn take_tool_request(&mut self, id: &str) -> Option<Value> {
-        self.tool_requests.remove(id).map(|(_, facts)| facts)
+        self.tool_requests.remove(id).map(|request| request.facts)
     }
 
-    /// An interrupt can land between message_end and dispatch. Keep the
-    /// request on its own message without inventing a running tool.
-    pub(super) fn undispatched(&mut self) -> Vec<Value> {
-        self.tool_requests
-            .drain()
-            .map(|(_, (id, facts))| {
-                let mut item = text_item(&id, true, "");
-                item["ompRequest"] = facts;
-                item
-            })
-            .collect()
+    /// An interrupt can land between message_end and dispatch. Native replay
+    /// shows such a call as a tool that never ran, so live closes it the same way.
+    pub(super) fn undispatched(&mut self) -> Vec<(String, ToolRequest)> {
+        self.tool_requests.drain().collect()
     }
 
     /// Live and replay choose the same host: the final text/thought, otherwise
     /// the first visible call. A todo is hidden and poll cards can be reused.
-    pub(super) fn request(&mut self, message: &Value, message_id: &str) -> Option<Value> {
+    pub(super) fn request(&mut self, message: &Value) -> Option<Value> {
         let facts = request_usage(message)?;
         let content = array(&message["content"]);
         if !content.iter().any(|block| match string(&block["type"]) {
@@ -386,17 +386,21 @@ impl Streams {
         }) && !matches!(
             string(&message["stopReason"]),
             "error" | "aborted" | "length"
-        ) && let Some(id) = content.iter().find_map(|block| {
+        ) && let Some((id, block)) = content.iter().find_map(|block| {
             if block["type"] != "toolCall"
                 || block["name"] == "todo"
                 || (block["name"] == "subagent" && block["arguments"]["poll"].is_array())
             {
                 return None;
             }
-            first(&[&block["id"]])
+            Some((first(&[&block["id"]])?, block))
         }) {
-            self.tool_requests
-                .insert(id.into(), (message_id.into(), facts));
+            let request = ToolRequest {
+                name: string(&block["name"]).into(),
+                args: block["arguments"].clone(),
+                facts,
+            };
+            self.tool_requests.insert(id.into(), request);
             return None;
         }
         Some(facts)
@@ -475,7 +479,7 @@ impl Streams {
             None => self.anonymous.take(),
         }
         .unwrap_or_else(|| Message::new(&frame["message"]));
-        let mut request = self.request(&frame["message"], &message.id);
+        let mut request = self.request(&frame["message"]);
         let mut items = message.snapshot(&frame["message"], true);
         if !message.conflicts.is_empty() {
             let content = frame["message"]["content"].as_array();
@@ -647,18 +651,32 @@ mod tests {
     fn omp_request_interrupted_before_tool_dispatch_is_closed_once() {
         let mut mapper = Mapper::new("omp", "omp");
         mapper.begin_turn("turn");
-        let mut frame = end("id", json!([{"type":"toolCall","name":"read","id":"call"}]));
+        let mut frame = end(
+            "id",
+            json!([{"type":"toolCall","name":"read","id":"call","arguments":{"path":"a.rs"}}]),
+        );
         frame["message"]["stopReason"] = json!("toolUse");
         frame["message"]["usage"] = json!({"input":17});
         assert!(mapper.map(&frame).is_empty());
         let events = mapper.cancel_work();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["turnId"], "turn");
+        // Native replay shows this call as a tool row; the same identity lets
+        // a later history refresh reconcile instead of rejecting the replay.
         let item = &events[0]["item"];
-        assert_eq!(item["type"], "reasoning");
-        assert_eq!(item["text"], "");
-        assert_eq!(item["metadata"]["ompStreamMessageId"], "late-response");
+        assert_eq!(item["type"], "tool_call");
+        assert_eq!(item["callId"], "call");
+        assert_eq!(item["name"], "read");
+        assert_eq!(item["status"], "canceled");
         assert_eq!(item["ompRequest"]["inputTokens"], 17);
+        let mut replay = Mapper::new("omp", "omp");
+        replay.begin_turn("turn");
+        let replayed = replay.replay_message(&frame["message"], Some("id"));
+        let replayed = replayed
+            .iter()
+            .find(|event| event["item"]["callId"] == "call")
+            .unwrap();
+        assert_eq!(replayed["item"]["ompRequest"], item["ompRequest"]);
         assert!(mapper.cancel_work().is_empty());
 
         mapper.map(&frame);

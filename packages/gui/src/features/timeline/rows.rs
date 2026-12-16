@@ -1554,6 +1554,7 @@ pub fn draw_badge(
 ) -> f64 {
     let look = ctx.look;
     let p = look.palette;
+    let hits = d.canvas.hit_count();
     let inline = badge.force_inline || !look.compact;
     let interactive = badge.can_open;
     let expanded = interactive
@@ -1778,7 +1779,7 @@ pub fn draw_badge(
         };
         // Registered first so the open-file glyph above wins.
         let header = rect_xywh(x, y, w, header_h);
-        d.canvas.add_hit_under(header, target);
+        d.canvas.add_hit_under(hits, header, target);
     }
     let mut height = if expanded {
         let h = details(cx, d, x + 1.0, y + header_h, w - 2.0);
