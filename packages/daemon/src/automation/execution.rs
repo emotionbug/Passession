@@ -81,7 +81,7 @@ pub(super) fn output(result: &Value, agent_id: &str, new_agent: bool) -> Result<
         return Ok(Some(s.to_owned()));
     }
     if let Some(timeline) = result["timeline"].as_array() {
-        let curated = crate::activity::curate(timeline, &json!({}))?;
+        let curated = crate::activity::curate_projected(timeline, &json!({}))?;
         let text = curated
             .iter()
             .filter_map(|v| v["text"].as_str())
@@ -225,6 +225,19 @@ mod tests {
         );
         let blank = json!({"status":"idle","lastMessage":" ","timeline":[{"type":"assistant_message","text":"older"}]});
         assert_eq!(output(&blank, "a", false).unwrap(), None);
+    }
+
+    #[test]
+    fn new_agent_output_preserves_already_projected_response_boundaries() {
+        let result = json!({"status":"idle","timeline":[
+            {"type":"assistant_message","text":"First."},
+            {"type":"assistant_message","text":"Second.","ompRequest":{"totalTokens":12}},
+            {"type":"reasoning","text":"","ompRequest":{"totalTokens":2}}
+        ]});
+        assert_eq!(
+            output(&result, "a", true).unwrap().as_deref(),
+            Some("First.\nSecond.")
+        );
     }
 
     #[test]

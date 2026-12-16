@@ -946,17 +946,17 @@ impl Timeline {
         Ok(())
     }
 
-    pub(super) fn history_row(&self, position: usize) -> Result<Value> {
+    pub(super) fn history_row(&self, position: usize) -> Result<Cow<'_, Value>> {
         if position >= self.base {
             return self
                 .rows
                 .get(position - self.base)
-                .cloned()
+                .map(Cow::Borrowed)
                 .context("Missing history row");
         }
         self.store()?
             .find(ROW_AT, [position as i64])?
-            .map(|(_, row)| row)
+            .map(|(_, row)| Cow::Owned(row))
             .context("Missing history row")
     }
 
@@ -987,8 +987,8 @@ impl Timeline {
     }
 
     /// One page with exactly the selection of a fully resident timeline.
-    /// Bounded saved pages use indexed ranges. Other modes select from
-    /// metadata-only stubs and fetch just the selected bodies.
+    /// Bounded pages use indexed ranges whenever the checkpoint is current.
+    /// Other modes select from metadata-only stubs.
     pub fn page(&self, options: &Value) -> Result<Value> {
         if self.base == 0 {
             return Ok(self.fetch_resident(options));
@@ -998,7 +998,7 @@ impl Timeline {
         }
         let store = self.store()?;
         let request = self.page_request(options);
-        if !store.writable && store.page_indexed && request.limit > 0 {
+        if !self.storage_dirty && store.page_indexed && request.limit > 0 {
             match request.mode {
                 "before" => return self.saved_before(store, &request),
                 "after" => return self.saved_after(store, &request),
@@ -1031,29 +1031,22 @@ impl Timeline {
                 .push(json!({"seqStart":row["seqStart"],"seqEnd":row["seqEnd"],
                 "sourceSeqRanges":row["sourceSeqRanges"],"position":self.base + offset}));
         }
-        let selected: Vec<usize> = stubs.fetch_resident(options)["rows"]
-            .as_array()
-            .expect("page rows")
-            .iter()
-            .map(|stub| stub["position"].as_u64().expect("stub position") as usize)
-            .collect();
-        for position in selected {
+        let mut page = stubs.fetch_resident(options);
+        for stub in page["rows"].as_array_mut().expect("page rows") {
+            let position = stub["position"].as_u64().expect("stub position") as usize;
             if position >= self.base {
-                stubs.rows[position] = self.rows[position - self.base].clone();
+                *stub = self.rows[position - self.base].clone();
                 continue;
             }
             let (_, row) = store
                 .find(ROW_AT, [position as i64])?
                 .context("Missing timeline row")?;
             for field in ["seqStart", "seqEnd", "sourceSeqRanges"] {
-                ensure!(
-                    row[field] == stubs.rows[position][field],
-                    "Invalid timeline row metadata"
-                );
+                ensure!(row[field] == stub[field], "Invalid timeline row metadata");
             }
-            stubs.rows[position] = row;
+            *stub = row;
         }
-        Ok(stubs.fetch_resident(options))
+        Ok(page)
     }
 
     fn check_saved_page_metadata(&self, store: &Store) -> Result<()> {
@@ -1080,7 +1073,7 @@ impl Timeline {
         }
 
         let limit = i64::try_from(request.limit).unwrap_or(i64::MAX);
-        let mut oldest = self.base as i64;
+        let mut oldest = self.len() as i64;
         let mut selected = Vec::new();
         let mut statement = store.connection.prepare_cached(STORED_BEFORE_ROWS)?;
         let mut rows = statement.query(params![oldest, end, limit])?;
@@ -1134,7 +1127,7 @@ impl Timeline {
                 .prepare_cached(&REGULAR_SPAN)?
                 .query_row([], |r| r.get(0))?;
             let mut statement = store.connection.prepare_cached(&EXCEPTIONAL_AFTER)?;
-            let mut rows = statement.query(params![width, self.base as i64, start, max])?;
+            let mut rows = statement.query(params![width, self.len() as i64, start, max])?;
             while let Some(row) = rows.next()? {
                 consider(&mut selected, row)?;
             }
@@ -1143,7 +1136,7 @@ impl Timeline {
             None
         };
         let mut statement = store.connection.prepare_cached(STORED_AFTER_CANDIDATES)?;
-        let mut candidates = statement.query(params![start, self.base as i64, max])?;
+        let mut candidates = statement.query(params![start, self.len() as i64, max])?;
         while let Some(row) = candidates.next()? {
             if let Some(span) = span {
                 let end: i64 = row.get(2)?;
@@ -1191,7 +1184,7 @@ impl Timeline {
             PAGE_METADATA_VISITS.with(|count| count.set(count.get() + 1));
             Ok(start_at.query_row([position as i64], |row| row.get(0))?)
         };
-        let mut begin = self.base.saturating_sub(request.limit);
+        let mut begin = self.len().saturating_sub(request.limit);
         let mut start = stored_start(begin)?;
         let mut previous_overlap = store.connection.prepare_cached(STORED_PREVIOUS_OVERLAP)?;
         while begin > 0
@@ -1204,15 +1197,15 @@ impl Timeline {
             start = stored_start(begin)?;
         }
 
-        let mut selected = Vec::with_capacity(self.base - begin);
+        let mut selected = Vec::with_capacity(self.len() - begin);
         let mut statement = store.connection.prepare_cached(STORED_TAIL_ROWS)?;
-        let mut rows = statement.query(params![begin as i64, self.base as i64])?;
+        let mut rows = statement.query(params![begin as i64, self.len() as i64])?;
         while let Some(row) = rows.next()? {
-            check_page_position(row, self.base - 1 - selected.len())?;
+            check_page_position(row, self.len() - 1 - selected.len())?;
             selected.push(decode_page_row(row)?);
         }
         ensure!(
-            selected.len() == self.base - begin,
+            selected.len() == self.len() - begin,
             "Invalid timeline row position"
         );
         selected.reverse();
@@ -1355,25 +1348,42 @@ impl Timeline {
         &self,
         start: usize,
     ) -> Result<Option<String>> {
-        let resident = self
+        // A tool or steering prompt can separate the request's closing
+        // accounting suffix from its already published answer.
+        let usage_only = |item: &Value| {
+            item.get("ompRequest").is_some()
+                && item["text"]
+                    .as_str()
+                    .is_some_and(|text| text.trim_start().is_empty())
+        };
+        if let Some(row) = self
             .rows
             .get(start.saturating_sub(self.base)..)
             .unwrap_or_default()
             .iter()
             .rev()
-            .find(|row| row["item"]["type"] == "assistant_message");
-        let row = match resident {
-            Some(row) => Cow::Borrowed(row),
-            None if start < self.base => match self.store()?.find(
+            .find(|row| row["item"]["type"] == "assistant_message" && !usage_only(&row["item"]))
+        {
+            return Ok(row["item"]["text"].as_str().map(str::to_owned));
+        }
+        let mut end = self.base;
+        while start < end {
+            let Some((position, mut row)) = self.store()?.find(
                 LAST_OF_KIND,
-                params![self.base as i64, "assistant_message", start as i64],
-            )? {
-                Some((_, row)) => Cow::Owned(row),
-                None => return Ok(None),
-            },
-            None => return Ok(None),
-        };
-        Ok(row["item"]["text"].as_str().map(str::to_owned))
+                params![end as i64, "assistant_message", start as i64],
+            )?
+            else {
+                break;
+            };
+            if !usage_only(&row["item"]) {
+                return Ok(match row["item"]["text"].take() {
+                    Value::String(text) => Some(text),
+                    _ => None,
+                });
+            }
+            end = position;
+        }
+        Ok(None)
     }
 
     /// The first user row submitted with client message `id`.

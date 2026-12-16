@@ -13,8 +13,10 @@ use crate::common::{FileLinkIntent, UiEffect};
 use makepad_widgets::{Cx, Timer};
 use psess_gui_core::{CoreError, CoreHandle, RequestId};
 use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 /// timeline-fetch-policy.ts TIMELINE_FETCH_PAGE_SIZE: projected items per page.
 pub const TIMELINE_FETCH_PAGE_SIZE: i64 = 40;
@@ -211,8 +213,8 @@ pub enum Pending {
         generation: u64,
     },
     Subagents,
-    /// `ChatController.action` callers; the outcome lands in `completions`.
-    Action(ActionKind),
+    /// The transcript is shared; action results belong to the initiating panel.
+    Action(ActionKind, Weak<RefCell<Vec<Completion>>>),
 }
 
 /// Mutations whose result a view reacts to.
@@ -282,7 +284,7 @@ pub struct Completion {
 enum LoadOp {
     CatchUp { generation: u64, gap: bool },
     Tail { force_replace: bool },
-    Older { reveal: Option<(i64, u64)> },
+    Older { reveal: Option<Reveal> },
 }
 
 #[derive(Clone, Debug)]
@@ -297,11 +299,20 @@ struct ActiveLoad {
     previous_start: Option<i64>,
 }
 
-/// Outcome of `reveal` (chat find, outline jumps): token → ok/failure.
+/// Dropping a find or outline jump stops its older-page chain. A page
+/// already on the wire still belongs to the shared transcript.
 #[derive(Clone, Debug)]
-pub struct RevealDone {
-    pub token: u64,
-    pub ok: bool,
+struct Reveal {
+    seq: i64,
+    result: Weak<Cell<Option<bool>>>,
+}
+
+impl Reveal {
+    fn finish(self, ok: bool) {
+        if let Some(result) = self.result.upgrade() {
+            result.set(Some(ok));
+        }
+    }
 }
 
 /// Where a host response goes back to.
@@ -319,6 +330,7 @@ pub struct Io<'a> {
     pub server_info: &'a Value,
     pub requests: &'a mut HashMap<RequestId, RequestRoute>,
     pub(super) timer_sessions: &'a mut HashMap<u64, SessionKey>,
+    pub(super) replies: Weak<RefCell<Vec<Completion>>>,
     pub effects: &'a mut Vec<UiEffect>,
     pub create_handoff: bool,
 }
@@ -344,6 +356,13 @@ impl Io<'_> {
     }
 }
 
+/// Live descriptor changes received after a list request take precedence
+/// over that list, including removals whose descriptor no longer exists.
+struct SubagentLoad {
+    request: RequestId,
+    changed: HashSet<String>,
+}
+
 pub struct ChatSession {
     pub key: SessionKey,
     rows: Vec<Value>,
@@ -359,16 +378,20 @@ pub struct ChatSession {
     history_held: bool,
     /// The projection length at which the next cut is attempted.
     trim_at: usize,
-    pub agent: Value,
+    /// Text-only frames share these inputs with every displaying panel.
+    pub agent: Arc<Value>,
     /// Pending permission requests by [pending_permission_key], in arrival order.
-    pub permissions: Vec<(String, Value)>,
-    pub subagents: Vec<Value>,
+    pub permissions: Rc<Vec<(String, Value)>>,
+    pub subagents: Rc<Vec<Value>>,
+    subagent_load: Option<SubagentLoad>,
     /// Turn starts by turn id; shared with every presented snapshot.
     pub turns: Rc<HashMap<String, Value>>,
     pub epoch: Option<String>,
     pub start_cursor: Option<Cursor>,
     pub end_cursor: Option<Cursor>,
     pub has_older: bool,
+    /// An intermediate catch-up page is not the end of the visible turn.
+    pub has_newer: bool,
     pub loading: bool,
     pub connected: bool,
     /// Authoritative history has been applied (session-store status "synced").
@@ -410,8 +433,6 @@ pub struct ChatSession {
     hidden_timer: Timer,
     disposed: bool,
 
-    pub completions: Vec<Completion>,
-    pub reveals: Vec<RevealDone>,
     /// Failed older-history pages (each owns a transient toast).
     pub older_failures: u32,
     /// Bumps on every observable change; views redraw when it moves.
@@ -433,14 +454,16 @@ impl ChatSession {
             tasks: None,
             history_held: false,
             trim_at: TRIM_ENTRIES,
-            agent: Value::Object(Default::default()),
-            permissions: Vec::new(),
-            subagents: Vec::new(),
+            agent: Arc::new(Value::Object(Default::default())),
+            permissions: Rc::default(),
+            subagents: Rc::default(),
+            subagent_load: None,
             turns: Rc::new(HashMap::new()),
             epoch: None,
             start_cursor: None,
             end_cursor: None,
             has_older: false,
+            has_newer: false,
             loading: false,
             connected,
             synced: false,
@@ -472,8 +495,6 @@ impl ChatSession {
             visibility: SubscriptionVisibility::new(),
             hidden_timer: Timer::empty(),
             disposed: false,
-            completions: Vec::new(),
-            reveals: Vec::new(),
             older_failures: 0,
             version: 1,
             initial_sync_failed: false,
@@ -538,6 +559,14 @@ impl ChatSession {
     }
 
     pub fn running(&self, create_handoff: bool) -> bool {
+        // A provider child's timeline shares the parent's agent updates,
+        // but not its execution lifetime.
+        if let Some(id) = self.key.subagent_id.as_deref() {
+            return self
+                .subagents
+                .iter()
+                .any(|child| child["id"] == id && child["status"] == "running");
+        }
         self.execution() == ExecutionStatus::Ready
             && ((self.agent["snapshotAvailability"] != "last_persisted"
                 && (self.agent["status"] == "running" || !self.agent["activeTurn"].is_null()))
@@ -605,8 +634,7 @@ impl ChatSession {
         id
     }
 
-    /// `ChatController.action`: the agent-scoped mutation; its result lands
-    /// in [completions] (and its `notice` becomes a toast).
+    /// Agent-scoped action; its notice becomes a toast.
     pub fn action(
         &mut self,
         io: &mut Io,
@@ -615,17 +643,18 @@ impl ChatSession {
         response: &str,
         fields: Value,
     ) -> RequestId {
-        let mut body = json!({"agentId": self.key.agent_id});
-        if let (Some(target), Some(source)) = (body.as_object_mut(), fields.as_object()) {
-            for (k, v) in source {
-                target.insert(k.clone(), v.clone());
-            }
-        }
-        self.send(io, Pending::Action(kind), ty, response, body)
+        let mut body = fields;
+        body["agentId"] = Value::String(self.key.agent_id.clone());
+        self.send(
+            io,
+            Pending::Action(kind, io.replies.clone()),
+            ty,
+            response,
+            body,
+        )
     }
 
-    /// Requests that are not scoped to this agent (subagent archive/detach,
-    /// file lookups); the outcome still lands in [completions].
+    /// Requests not scoped to this agent (subagent archive/detach, file lookups).
     pub fn host_request(
         &mut self,
         io: &mut Io,
@@ -634,7 +663,13 @@ impl ChatSession {
         response: &str,
         fields: Value,
     ) -> RequestId {
-        self.send(io, Pending::Action(kind), ty, response, fields)
+        self.send(
+            io,
+            Pending::Action(kind, io.replies.clone()),
+            ty,
+            response,
+            fields,
+        )
     }
 
     /// `agent.provider_subagents.delete.request` for this agent's children
@@ -643,7 +678,10 @@ impl ChatSession {
         let fields = json!({"parentAgentId": self.key.agent_id, "subagentIds": ids});
         self.send(
             io,
-            Pending::Action(ActionKind::DeleteProviderSubagents { ids }),
+            Pending::Action(
+                ActionKind::DeleteProviderSubagents { ids },
+                io.replies.clone(),
+            ),
             "agent.provider_subagents.delete.request",
             "agent.provider_subagents.delete.response",
             fields,
@@ -653,16 +691,19 @@ impl ChatSession {
     /// Drops deleted children at once; the daemon's `remove` updates that
     /// follow are then no-ops.
     pub fn drop_subagents(&mut self, ids: &[String]) {
-        let before = self.subagents.len();
-        self.subagents
-            .retain(|s| !ids.iter().any(|id| get(s, "id") == id.as_str()));
-        if self.subagents.len() != before {
+        if let Some(load) = &mut self.subagent_load {
+            load.changed.extend(ids.iter().cloned());
+        }
+        let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+        let deleted = |s: &Value| ids.contains(str_of(&s["id"]));
+        if self.subagents.iter().any(deleted) {
+            Rc::make_mut(&mut self.subagents).retain(|s| !deleted(s));
             self.notify();
         }
     }
 
     /// [host_request] sent to another host (a managed child that lives on a
-    /// different host); the outcome still lands in [completions] here.
+    /// different host).
     pub fn request_on_host(
         &mut self,
         io: &mut Io,
@@ -680,7 +721,7 @@ impl ChatSession {
             id.clone(),
             RequestRoute {
                 key: self.key.clone(),
-                pending: Pending::Action(kind),
+                pending: Pending::Action(kind, io.replies.clone()),
                 request_type: ty.to_owned(),
             },
         );
@@ -698,12 +739,9 @@ impl ChatSession {
         fields: Value,
         timeout: std::time::Duration,
     ) -> RequestId {
-        let mut body = json!({"agentId": self.key.agent_id, "type": ty});
-        if let (Some(target), Some(source)) = (body.as_object_mut(), fields.as_object()) {
-            for (k, v) in source {
-                target.insert(k.clone(), v.clone());
-            }
-        }
+        let mut body = fields;
+        body["agentId"] = Value::String(self.key.agent_id.clone());
+        body["type"] = Value::String(ty.to_owned());
         let id = io
             .core
             .request_with_timeout(&self.key.host_id, body, response, Some(timeout));
@@ -711,7 +749,7 @@ impl ChatSession {
             id.clone(),
             RequestRoute {
                 key: self.key.clone(),
-                pending: Pending::Action(kind),
+                pending: Pending::Action(kind, io.replies.clone()),
                 request_type: ty.to_owned(),
             },
         );
@@ -915,34 +953,18 @@ impl ChatSession {
             self.error = None;
             self.manual_retry = false;
             self.preparation_retry = false;
-            // In-flight loads died with the connection; their callers learn it.
-            let mut ops: Vec<LoadOp> = self.queue.drain(..).collect();
-            if let Some(active) = self.active.take() {
-                if let Some(request) = active.request {
-                    io.requests.remove(&request);
-                    io.core.cancel_request(&request);
-                }
-                ops.insert(0, active.op);
-            }
-            for op in ops {
-                if let LoadOp::Older {
-                    reveal: Some((_, token)),
-                } = op
-                {
-                    self.reveals.push(RevealDone { token, ok: false });
-                }
-            }
-            self.loading = false;
+            self.cancel_loads(io);
             self.flush_buffer();
+            self.cancel_subagent_load(io);
             // Reconnect establishes a bounded tail, even if the old socket
             // ended mid-gap. A queued snapshot cannot authorize the new link.
             self.gap_pending = false;
             self.live_observed = false;
-            if let Some(agent) = self.agent.as_object_mut() {
-                agent.remove("liveProviderTasks");
+            let agent = Arc::make_mut(&mut self.agent);
+            if let Some(fields) = agent.as_object_mut() {
+                fields.remove("liveProviderTasks");
             }
-            if let Some(extra) = self
-                .agent
+            if let Some(extra) = agent
                 .pointer_mut("/runtimeInfo/extra")
                 .and_then(Value::as_object_mut)
             {
@@ -1011,6 +1033,7 @@ impl ChatSession {
     }
 
     fn suspend_membership(&mut self, io: &mut Io) {
+        self.cancel_subagent_load(io);
         self.membership_generation += 1;
         self.subscribed = false;
         self.membership_needs_retry = false;
@@ -1087,39 +1110,78 @@ impl ChatSession {
         self.request_refresh(io);
     }
 
-    fn refresh_subagents(&mut self, io: &mut Io) {
-        if self.is_subagent() || self.disposed || !io.supports("providerSubagents") {
-            return;
-        }
-        self.load_subagents(io);
+    pub(super) fn child_status_pending(&self) -> bool {
+        self.key.subagent_id.as_ref().is_some_and(|id| {
+            self.subagent_load
+                .as_ref()
+                .is_some_and(|load| !load.changed.contains(id))
+        })
     }
 
-    /// subagents/select.ts: the provider subagents of this agent.
-    pub fn load_subagents(&mut self, io: &mut Io) {
-        let agent_id = self.key.agent_id.clone();
-        self.send(
+    fn cancel_subagent_load(&mut self, io: &mut Io) {
+        if let Some(load) = self.subagent_load.take() {
+            io.requests.remove(&load.request);
+            io.core.cancel_request(&load.request);
+        }
+    }
+
+    /// Refresh the parent list on every subscription, including child views:
+    /// it supplies the viewed child's own status after opening or resuming.
+    fn refresh_subagents(&mut self, io: &mut Io) {
+        if self.disposed || !io.supports("providerSubagents") {
+            return;
+        }
+        self.cancel_subagent_load(io);
+        let request = self.send(
             io,
             Pending::Subagents,
             "agent.provider_subagents.list.request",
             "agent.provider_subagents.list.response",
-            json!({"parentAgentId": agent_id}),
+            json!({"parentAgentId": self.key.agent_id}),
         );
+        self.subagent_load = Some(SubagentLoad {
+            request,
+            changed: HashSet::new(),
+        });
     }
 
-    pub fn on_subagents(&mut self, result: Result<Value, CoreError>) {
-        let Ok(body) = result else { return };
-        if self.disposed {
-            return;
-        }
-        self.subagents = list(get(&body, "subagents")).to_vec();
-        if let Some(id) = self.key.subagent_id.clone() {
-            for child in &self.subagents {
-                if get(child, "id") == id.as_str() {
-                    self.child_refresh = get(child, "nativeRefresh").clone();
-                }
+    pub fn on_subagents(
+        &mut self,
+        request: &RequestId,
+        result: Result<Value, CoreError>,
+    ) -> Option<Rc<Vec<Value>>> {
+        let load = self
+            .subagent_load
+            .take_if(|load| load.request == *request)?;
+        let Ok(mut body) = result else {
+            if self.is_subagent() {
+                self.notify();
             }
+            return None;
+        };
+        let mut children = body
+            .get_mut("subagents")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if !load.changed.is_empty() {
+            let changed = |child: &Value| load.changed.contains(str_of(&child["id"]));
+            children.retain(|child| !changed(child));
+            children.extend(
+                self.subagents
+                    .iter()
+                    .filter(|child| changed(child))
+                    .cloned(),
+            );
         }
+        if let Some(id) = self.key.subagent_id.as_deref()
+            && let Some(child) = children.iter().find(|child| child["id"] == id)
+        {
+            self.child_refresh = child["nativeRefresh"].clone();
+        }
+        self.subagents = Rc::new(children);
         self.notify();
+        Some(self.subagents.clone())
     }
 
     // ── catch-up ────────────────────────────────────────────────────────
@@ -1228,13 +1290,18 @@ impl ChatSession {
     }
 
     /// Page older history until [seq] is loaded (chat find, outline jumps).
-    pub fn reveal(&mut self, io: &mut Io, seq: i64, token: u64) {
+    pub fn reveal(&mut self, io: &mut Io, seq: i64) -> Rc<Cell<Option<bool>>> {
+        let result = Rc::new(Cell::new(None));
         self.enqueue(
             io,
             LoadOp::Older {
-                reveal: Some((seq, token)),
+                reveal: Some(Reveal {
+                    seq,
+                    result: Rc::downgrade(&result),
+                }),
             },
         );
+        result
     }
 
     fn enqueue(&mut self, io: &mut Io, op: LoadOp) {
@@ -1252,6 +1319,9 @@ impl ChatSession {
             if self.disposed {
                 self.queue.clear();
                 return;
+            }
+            if matches!(&op, LoadOp::Older { reveal: Some(r) } if r.result.strong_count() == 0) {
+                continue;
             }
             if !self.loading {
                 self.loading = true;
@@ -1282,21 +1352,20 @@ impl ChatSession {
                     active.request = Some(self.fetch(io, "tail", force_replace));
                 }
                 LoadOp::Older { reveal } => {
-                    let wanted = match reveal {
-                        None => self.start_cursor.is_some() && self.has_older,
-                        Some((seq, _)) => {
-                            self.has_older && self.start_cursor.as_ref().is_none_or(|c| c.seq > seq)
-                        }
-                    };
+                    let wanted = self.has_older
+                        && match &reveal {
+                            None => self.start_cursor.is_some(),
+                            Some(r) => self.start_cursor.as_ref().is_none_or(|c| c.seq > r.seq),
+                        };
                     if !wanted {
-                        if let Some((_, token)) = reveal {
-                            self.reveals.push(RevealDone { token, ok: true });
+                        if let Some(r) = reveal {
+                            r.finish(true);
                         }
                         self.finish_load(io);
                         continue;
                     }
                     active.previous_start = self.start_cursor.as_ref().map(|c| c.seq);
-                    active.request = Some(self.fetch_older(io, reveal.map(|(seq, _)| seq)));
+                    active.request = Some(self.fetch_older(io, reveal.map(|r| r.seq)));
                 }
             }
             self.active = Some(active);
@@ -1438,20 +1507,21 @@ impl ChatSession {
             }
             LoadOp::Tail { .. } => self.finish_load(io),
             LoadOp::Older { reveal } => {
-                if let Some((seq, token)) = reveal {
+                if let Some(reveal) = reveal {
                     let start = self.start_cursor.as_ref().map(|c| c.seq);
                     let more = !self.disposed
+                        && reveal.result.strong_count() != 0
                         && self.has_older
-                        && start.is_none_or(|s| s > seq)
+                        && start.is_none_or(|s| s > reveal.seq)
                         && start != active.previous_start;
                     if more {
                         self.projection_pending = true;
                         active.previous_start = start;
-                        active.request = Some(self.fetch_older(io, Some(seq)));
+                        active.request = Some(self.fetch_older(io, Some(reveal.seq)));
                         self.active = Some(active);
                         return;
                     }
-                    self.reveals.push(RevealDone { token, ok: true });
+                    reveal.finish(true);
                 }
                 self.finish_load(io);
             }
@@ -1484,7 +1554,7 @@ impl ChatSession {
             LoadOp::Tail { .. } => log_sync_failure(&self.key, &message),
             LoadOp::Older { reveal } => match reveal {
                 // A reveal's failure is its caller's (find / outline).
-                Some((_, token)) => self.reveals.push(RevealDone { token, ok: false }),
+                Some(reveal) => reveal.finish(false),
                 // A failed older page is a toast, never a timeline sync error.
                 None => self.older_failures += 1,
             },
@@ -1720,6 +1790,7 @@ impl ChatSession {
         }
         if direction != "before" {
             self.synced = true;
+            self.has_newer = is_true(get(result, "hasNewer"));
         }
         if !self.is_subagent() && direction != "before" {
             // A retried preparation settles with the fetch that restarted it.
@@ -1872,8 +1943,15 @@ impl ChatSession {
             if kind == "upsert" {
                 let child = get(p, "subagent");
                 if get(child, "parentAgentId") == id {
-                    self.subagents.retain(|s| get(s, "id") != get(child, "id"));
-                    self.subagents.push(child.clone());
+                    if let Some(load) = &mut self.subagent_load {
+                        load.changed.insert(str_of(&child["id"]).to_owned());
+                    }
+                    let children = Rc::make_mut(&mut self.subagents);
+                    if let Some(current) = children.iter_mut().find(|s| s["id"] == child["id"]) {
+                        *current = child.clone();
+                    } else {
+                        children.push(child.clone());
+                    }
                     if let Some(sub) = &self.key.subagent_id
                         && get(child, "id") == sub.as_str()
                     {
@@ -1881,15 +1959,21 @@ impl ChatSession {
                     }
                 }
             } else if get(p, "parentAgentId") == id && kind == "remove" {
-                self.subagents
-                    .retain(|s| get(s, "id") != get(p, "subagentId"));
+                let id = str_of(&p["subagentId"]);
+                if let Some(load) = &mut self.subagent_load {
+                    load.changed.insert(id.to_owned());
+                }
+                if let Some(index) = self.subagents.iter().position(|s| s["id"] == id) {
+                    Rc::make_mut(&mut self.subagents).remove(index);
+                }
             }
             if let Some(sub) = self.key.subagent_id.as_deref()
                 && get(p, "parentAgentId") == id
                 && get(p, "subagentId") == sub
                 && kind == "timeline"
             {
-                let event = json!({"type": "timeline", "item": get(p, "item"), "provider": get(p, "provider")});
+                let event = json!({"type": "timeline", "item": get(p, "item"),
+                    "provider": get(p, "provider"), "turnId": get(p, "turnId")});
                 self.live(p, &event);
             }
             self.notify();
@@ -1910,25 +1994,28 @@ impl ChatSession {
         if ty == "agent_permission_request" {
             let request = get(p, "request").clone();
             let key = pending_permission_key(&request);
-            if let Some(slot) = self.permissions.iter_mut().find(|(k, _)| *k == key) {
+            let permissions = Rc::make_mut(&mut self.permissions);
+            if let Some(slot) = permissions.iter_mut().find(|(k, _)| *k == key) {
                 slot.1 = request;
             } else {
-                self.permissions.push((key, request));
+                permissions.push((key, request));
             }
         }
         if ty == "agent_permission_resolved" {
             // session-context.tsx: the resolution removes the pending request.
             let request_id = get(p, "requestId");
-            let before = self.permissions.len();
             let as_key = value_key(request_id);
-            self.permissions.retain(|(k, _)| *k != as_key);
-            if self.permissions.len() == before
-                && let Some(index) = self
-                    .permissions
-                    .iter()
-                    .position(|(_, v)| get(v, "id") == request_id)
+            if let Some(index) = self
+                .permissions
+                .iter()
+                .position(|(k, _)| *k == as_key)
+                .or_else(|| {
+                    self.permissions
+                        .iter()
+                        .position(|(_, v)| get(v, "id") == request_id)
+                })
             {
-                self.permissions.remove(index);
+                Rc::make_mut(&mut self.permissions).remove(index);
             }
         }
         if get(p, "agent").is_object() {
@@ -1950,9 +2037,9 @@ impl ChatSession {
         {
             return;
         }
-        self.agent = value;
+        self.agent = Arc::new(value);
         if get(&self.agent, "preparation").is_object() {
-            self.permissions.clear();
+            self.permissions = Rc::default();
             self.live_refresh_done = false;
             self.live_observed = false;
             return;
@@ -1977,10 +2064,12 @@ impl ChatSession {
                 Rc::make_mut(&mut self.turns).insert(turn_id.to_owned(), record);
             }
         }
-        self.permissions = list(get(&self.agent, "pendingPermissions"))
-            .iter()
-            .map(|p| (pending_permission_key(p), p.clone()))
-            .collect();
+        self.permissions = Rc::new(
+            list(get(&self.agent, "pendingPermissions"))
+                .iter()
+                .map(|p| (pending_permission_key(p), p.clone()))
+                .collect(),
+        );
     }
 
     /// processTimelineSequencingGate + turn-liveness.ts for lifecycle events.
@@ -2060,7 +2149,7 @@ impl ChatSession {
             } else {
                 get(payload, "timestamp").clone()
             };
-            if let Some(obj) = self.agent.as_object_mut() {
+            if let Some(obj) = Arc::make_mut(&mut self.agent).as_object_mut() {
                 obj.remove("snapshotAvailability");
                 obj.insert("status".into(), json!("running"));
                 if !same_turn || !active.is_object() {
@@ -2082,11 +2171,11 @@ impl ChatSession {
                 Rc::make_mut(&mut self.turns).insert(turn_id, record);
             }
         } else if ty == "turn_waiting" {
-            if let Some(active) = self.agent.get_mut("activeTurn")
-                && active.is_object()
-                && active["turnId"] == event["turnId"]
+            if self.agent["activeTurn"].is_object()
+                && self.agent["activeTurn"]["turnId"] == event["turnId"]
             {
-                active["waitingFor"] = event["waitingFor"].clone();
+                Arc::make_mut(&mut self.agent)["activeTurn"]["waitingFor"] =
+                    event["waitingFor"].clone();
             }
         } else if matches!(ty, "turn_completed" | "turn_canceled" | "turn_failed") {
             // An identified terminal never closes a different identified turn.
@@ -2100,7 +2189,7 @@ impl ChatSession {
                 return;
             }
             self.ended_create_handoff = true;
-            if let Some(obj) = self.agent.as_object_mut() {
+            if let Some(obj) = Arc::make_mut(&mut self.agent).as_object_mut() {
                 obj.insert(
                     "status".into(),
                     json!(if ty == "turn_failed" { "error" } else { "idle" }),
@@ -2277,19 +2366,45 @@ impl ChatSession {
 
     // ── responses for agent-scoped actions ──────────────────────────────
 
-    pub fn on_action(&mut self, kind: ActionKind, result: Result<Value, CoreError>) {
+    pub(super) fn on_action(
+        &mut self,
+        kind: ActionKind,
+        result: Result<Value, CoreError>,
+        replies: &RefCell<Vec<Completion>>,
+    ) {
         if let Ok(body) = &result
             && let Some(message) = non_empty_str(get(get(body, "notice"), "message"))
         {
             self.notice = Some(message.to_owned());
+            self.notify();
         }
-        self.completions.push(Completion { kind, result });
-        self.notify();
+        replies.borrow_mut().push(Completion { kind, result });
+    }
+
+    fn cancel_loads(&mut self, io: &mut Io) {
+        let active = self.active.take().map(|load| {
+            if let Some(id) = load.request {
+                io.requests.remove(&id);
+                io.core.cancel_request(&id);
+            }
+            load.op
+        });
+        for op in active.into_iter().chain(self.queue.drain(..)) {
+            if let LoadOp::Older {
+                reveal: Some(reveal),
+            } = op
+            {
+                reveal.finish(false);
+            }
+        }
+        self.loading = false;
     }
 
     /// Closing the chat ends the obligation; the store releases membership.
     pub fn dispose(&mut self, io: &mut Io) {
         self.disposed = true;
+        self.cancel_loads(io);
+        self.cancel_subagent_load(io);
         self.generation += 1;
         self.membership_generation += 1;
         self.catch_up_generation += 1;
@@ -2377,6 +2492,35 @@ mod timer_ownership_tests {
 mod provider_subagent_removal_tests {
     use super::*;
 
+    #[test]
+    fn provider_child_turn_is_independent_of_parent_and_siblings() {
+        let mut session = ChatSession::new(
+            SessionKey {
+                host_id: "host".into(),
+                agent_id: "parent".into(),
+                subagent_id: Some("a".into()),
+            },
+            true,
+        );
+        session.subagents = Rc::new(vec![
+            json!({"id":"a","status":"running"}),
+            json!({"id":"b","status":"running"}),
+        ]);
+        assert!(session.running(false));
+        session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
+            "payload":{"parentAgentId":"parent","subagentId":"a","kind":"timeline",
+            "turnId":"child-turn","item":{"type":"assistant_message","text":"working"}}}));
+        session.project();
+        assert_eq!(session.timeline[0]["turnId"], "child-turn");
+        session.set_agent(json!({"status":"running","activeTurn":{"turnId":"parent-turn"}}));
+        for (status, expected) in [("completed", false), ("running", true), ("failed", false)] {
+            session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
+                "payload":{"kind":"upsert","subagent":{"parentAgentId":"parent",
+                "id":"a","status":status}}}));
+            assert_eq!(session.running(false), expected);
+        }
+    }
+
     /// Deleted provider children leave the session's list from the delete
     /// response and from the daemon's `remove` update alike; others stay.
     #[test]
@@ -2387,10 +2531,12 @@ mod provider_subagent_removal_tests {
             subagent_id: None,
         };
         let mut session = ChatSession::new(key, true);
-        session.subagents = ["a", "b", "c"]
-            .iter()
-            .map(|id| json!({"id": id, "parentAgentId": "parent", "status": "completed"}))
-            .collect();
+        session.subagents = Rc::new(
+            ["a", "b", "c"]
+                .iter()
+                .map(|id| json!({"id": id, "parentAgentId": "parent", "status": "completed"}))
+                .collect(),
+        );
         let version = session.version;
         session.drop_subagents(&["a".to_owned()]);
         assert!(session.version > version);
@@ -2435,11 +2581,74 @@ mod replica_tests {
             server_info: &Value::Null,
             requests: &mut HashMap::new(),
             timer_sessions: &mut HashMap::new(),
+            replies: Weak::new(),
             effects: &mut Vec::new(),
             create_handoff: false,
         });
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slow_child_list_cannot_reopen_a_finished_turn_or_restore_removed_children() {
+        with_io(|io| {
+            let mut session = ChatSession::new(
+                SessionKey {
+                    host_id: "host".into(),
+                    agent_id: "parent".into(),
+                    subagent_id: Some("a".into()),
+                },
+                true,
+            );
+            let info = json!({"features":{"providerSubagents":true}});
+            let mut local = Io {
+                cx: io.cx,
+                core: io.core,
+                server_info: &info,
+                requests: io.requests,
+                timer_sessions: io.timer_sessions,
+                replies: Weak::new(),
+                effects: io.effects,
+                create_handoff: false,
+            };
+            session.refresh_subagents(&mut local);
+            let stale = session.subagent_load.as_ref().unwrap().request.clone();
+            session.refresh_subagents(&mut local);
+            let current = session.subagent_load.as_ref().unwrap().request.clone();
+            assert!(
+                session
+                    .on_subagents(&stale, Ok(json!({"subagents":[]})))
+                    .is_none()
+            );
+            assert!(session.child_status_pending());
+            for (id, status) in [("a", "completed"), ("b", "running")] {
+                session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
+                    "payload":{"kind":"upsert","subagent":{"parentAgentId":"parent","id":id,"status":status}}}));
+            }
+            assert!(!session.child_status_pending());
+            session.apply_event_inner(&json!({"type":"agent.provider_subagents.update",
+                "payload":{"kind":"remove","parentAgentId":"parent","subagentId":"c"}}));
+            session.drop_subagents(&["d".into()]);
+            let list = session
+                .on_subagents(
+                    &current,
+                    Ok(json!({"subagents":[
+                        {"id":"a","status":"running"}, {"id":"b","status":"completed"},
+                        {"id":"c","status":"completed"}, {"id":"d","status":"completed"},
+                        {"id":"e","status":"failed"}
+                    ]})),
+                )
+                .unwrap();
+            assert!(!session.running(false));
+            let statuses: HashMap<_, _> = list
+                .iter()
+                .map(|child| (str_of(&child["id"]), str_of(&child["status"])))
+                .collect();
+            assert_eq!(
+                statuses,
+                HashMap::from([("a", "completed"), ("b", "running"), ("e", "failed")])
+            );
+        });
     }
 
     fn subscribe(io: &mut Io) -> ChatSession {
@@ -2928,6 +3137,7 @@ mod replica_tests {
             );
             session.project();
             assert_eq!(session.timeline[2]["item"]["text"], "second");
+            assert!(session.has_newer);
             page(
                 &mut session,
                 io,
@@ -2938,6 +3148,7 @@ mod replica_tests {
             );
             assert_eq!(session.start_cursor.unwrap().seq, 1);
             assert_eq!(session.timeline[3]["item"]["text"], "done");
+            assert!(!session.has_newer);
             assert!(io.requests.is_empty());
         });
     }
@@ -2994,6 +3205,31 @@ mod replica_tests {
             );
             assert_eq!(session.timeline[0]["item"]["text"], "first");
             assert_eq!(session.timeline[1]["item"]["text"], "missed");
+            assert!(io.requests.is_empty());
+        });
+    }
+
+    #[test]
+    fn dismissed_search_stops_paging_without_abandoning_a_second_readers_jump() {
+        with_io(|io| {
+            let mut session = open(io);
+            let batch = |seq| {
+                json!({"epoch":"e","hasOlder":true,"entries":[
+                    {"seqStart":seq,"seqEnd":seq,"item":{"type":"user_message","text":"prompt"}}
+                ]})
+            };
+            page(&mut session, io, "tail", batch(100));
+            let abandoned = session.reveal(io, 1);
+            let other = session.reveal(io, 99);
+            drop(abandoned);
+            page(&mut session, io, "before", batch(99));
+            assert_eq!(other.get(), Some(true));
+            assert!(io.requests.is_empty());
+            let active = session.reveal(io, 20);
+            let queued = session.reveal(io, 4);
+            session.connection_changed(io, false);
+            assert_eq!((active.get(), queued.get()), (Some(false), Some(false)));
+            assert_eq!(session.start_cursor.as_ref().unwrap().seq, 99);
             assert!(io.requests.is_empty());
         });
     }
@@ -3309,7 +3545,7 @@ mod history_retention_tests {
 
         // A call the open turn has not finished stays, however old.
         let mut session = synced();
-        session.agent = json!({"status": "running", "activeTurn": {"turnId": "turn"}});
+        session.agent = Arc::new(json!({"status": "running", "activeTurn": {"turnId": "turn"}}));
         for seq in 1..=TRIM_ENTRIES as i64 {
             live(
                 &mut session,

@@ -20,9 +20,10 @@ use serde_json::Value;
 
 use crate::common::{Route, UiContext};
 
-pub use panel::{SettingsPanel, SettingsPanelAction, SettingsPanelRef, SettingsPanelWidgetRefExt};
+pub use model::preferences::RequestUsageMode;
 pub(crate) use model::preferences::graphics_frame_rate;
 pub(crate) use model::usage as usage_model;
+pub use panel::{SettingsPanel, SettingsPanelAction, SettingsPanelRef, SettingsPanelWidgetRefExt};
 
 pub fn live_design(cx: &mut makepad_widgets::Cx) {
     ui::draw::live_design(cx);

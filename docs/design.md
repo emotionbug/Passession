@@ -42,6 +42,8 @@ Markdown and source editing are native. Historical commit diffs are summary-firs
 
 The chat shows a finished turn as its prompt, one summary row and the turn's last message: everything the agent did before that message (its earlier messages, reasoning and tool calls) folds behind the row, which counts the commands, reads, edits and searches, and tapping it shows the folded rows below it (`layout.rs` `fold_turns`, the `toolCallDetailLevel` preference unset or `turns`). The running turn stays unfolded, as do compaction markers and messages sent into a turn; a find or jump to a folded entry unfolds its turn. `overview` instead groups consecutive tool calls, and `detailed` shows every row.
 
+**Settings → Chat → Request usage** controls the usage lines independently of folding. By default a turn shows one summary after it ends, counting each reported request once. **Every request** keeps the details beside each request; **Hidden** removes them from chat without affecting usage tracking.
+
 Commit lists files owned by the current checkout. Git's opaque untracked nested
 repositories are not traversed; they must not block unrelated files. Directory
 and gitlink selections are rejected explicitly rather than implying that a

@@ -8,11 +8,7 @@ pub(super) async fn history(
     id: &str,
     timeout: Duration,
 ) -> Result<Vec<Value>> {
-    let payload=client.request_cancellable(json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":0,"projection":"projected"}),"fetch_agent_timeline_response",timeout,context.cancel.clone()).await?;
-    Ok(response_array(&payload, "entries")?
-        .iter()
-        .map(|e| e["item"].clone())
-        .collect())
+    entries(client, context, id, timeout, None, None).await
 }
 pub(super) fn transcript(items: &[Value], tail: Option<usize>) -> Result<String> {
     if tail == Some(0) {
@@ -21,7 +17,8 @@ pub(super) fn transcript(items: &[Value], tail: Option<usize>) -> Result<String>
     let options = tail
         .map(|max| json!({"maxItems":max}))
         .unwrap_or_else(|| json!({}));
-    let entries = crate::activity::curate(items, &options)?;
+    // The daemon has already projected these rows with their turn boundaries.
+    let entries = crate::activity::curate_projected(items, &options)?;
     if entries.is_empty() {
         return Ok("No activity to display.".into());
     }
@@ -74,16 +71,27 @@ async fn entries(
     since: Option<i64>,
     filter: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let payload=client.request_cancellable(json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":0,"projection":"projected"}),"fetch_agent_timeline_response",timeout,context.cancel.clone()).await?;
-    Ok(response_array(&payload, "entries")?
-        .iter()
-        .filter(|entry| {
-            since.is_none_or(|since| {
-                timestamp(text(entry, "timestamp")).is_ok_and(|date| date >= since)
-            }) && matches(&entry["item"], filter)
-        })
-        .map(|entry| entry["item"].clone())
-        .collect())
+    let mut payload=client.request_cancellable(json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":0,"projection":"projected"}),"fetch_agent_timeline_response",timeout,context.cancel.clone()).await?;
+    let entries = payload
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            error(
+                "DAEMON_INVALID_RESPONSE",
+                "Daemon response is missing the entries array",
+            )
+        })?;
+    entries.retain_mut(|entry| {
+        if since.is_some_and(|since| {
+            !timestamp(text(entry, "timestamp")).is_ok_and(|date| date >= since)
+        }) || !matches(&entry["item"], filter)
+        {
+            return false;
+        }
+        *entry = entry["item"].take();
+        true
+    });
+    Ok(std::mem::take(entries))
 }
 pub(super) async fn logs(
     m: &ArgMatches,
@@ -122,88 +130,123 @@ pub(super) async fn logs(
         .await?;
         return Ok(Output::new(Value::Null).silent());
     }
-    let items = entries(client, context, id, Duration::from_secs(60), since, filter).await?;
-    let human = transcript(&items, tail)?;
-    let items = if let Some(tail) = tail {
-        items
-            .into_iter()
-            .rev()
-            .take(tail)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
+    let mut items = entries(client, context, id, Duration::from_secs(60), since, filter).await?;
+    let human = if context.output.format == Format::Table && !context.output.quiet {
+        Some(transcript(&items, tail)?)
     } else {
-        items
+        None
     };
-    Ok(Output::new(json!(items)).human(human))
+    if let Some(tail) = tail {
+        items.drain(..items.len().saturating_sub(tail));
+    }
+    let mut output = Output::new(Value::Array(items));
+    output.human = human;
+    Ok(output)
 }
 struct Chain {
-    kind: String,
+    reasoning: bool,
     turn: Value,
     message: Value,
-    buffer: String,
+    stream: Value,
+    trailing: String,
     emitted: bool,
+    newline: bool,
 }
-#[derive(Default)]
-struct Writer {
+enum View<'a> {
+    Logs(Option<&'a str>),
+    Attach,
+}
+struct Writer<'a, F> {
+    view: View<'a>,
     chain: Option<Chain>,
+    write: F,
 }
-impl Writer {
+impl<'a, F: FnMut(&str) -> Result<()>> Writer<'a, F> {
+    fn new(view: View<'a>, write: F) -> Self {
+        Self {
+            view,
+            chain: None,
+            write,
+        }
+    }
     fn end(&mut self) -> Result<()> {
         if let Some(chain) = self.chain.take()
             && chain.emitted
+            && !chain.newline
         {
-            output::stdout_chunk("\n")?;
+            (self.write)("\n")?;
         }
         Ok(())
     }
-    fn push(&mut self, item: &Value, turn: &Value, filter: Option<&str>) -> Result<()> {
-        if !matches(item, filter) {
+    fn push(&mut self, item: &Value, turn: &Value) -> Result<()> {
+        if let View::Logs(filter) = self.view
+            && !matches(item, filter)
+        {
             return self.end();
         }
         let kind = text(item, "type");
         if !matches!(kind, "assistant_message" | "reasoning") {
             self.end()?;
+            if matches!(self.view, View::Attach) {
+                return attached_item(item);
+            }
             let rendered = transcript(std::slice::from_ref(item), None)?;
             if rendered != "No activity to display." {
                 output::stdout(&rendered)?;
             }
             return Ok(());
         }
+        // An accounting suffix closes the run even when the next request reuses its id.
+        if crate::activity::usage_only(item) {
+            return self.end();
+        }
+        let reasoning = kind == "reasoning";
+        let stream = &item["metadata"]["ompStreamMessageId"];
         let same = self.chain.as_ref().is_some_and(|chain| {
-            chain.kind == kind
+            chain.reasoning == reasoning
                 && chain.turn == *turn
-                && (kind != "assistant_message"
-                    || item["messageId"].is_null()
-                    || chain.message == item["messageId"])
+                && chain.stream == *stream
+                && (reasoning || item["messageId"].is_null() || chain.message == item["messageId"])
         });
         if !same {
             self.end()?;
             self.chain = Some(Chain {
-                kind: kind.into(),
+                reasoning,
                 turn: turn.clone(),
                 message: item["messageId"].clone(),
-                buffer: String::new(),
+                stream: stream.clone(),
+                trailing: String::new(),
                 emitted: false,
+                newline: false,
             });
         }
         let chain = self.chain.as_mut().unwrap();
-        chain.buffer.push_str(text(item, "text"));
-        if !chain.emitted {
-            let trimmed = chain.buffer.trim_start();
-            if trimmed.len() != chain.buffer.len() {
-                chain.buffer = trimmed.into();
+        let chunk = text(item, "text");
+        let content = match self.view {
+            View::Attach => chunk,
+            View::Logs(_) if chain.emitted => chunk.trim_end(),
+            View::Logs(_) => chunk.trim(),
+        };
+        if !content.is_empty() {
+            if !chain.emitted && reasoning {
+                (self.write)(match self.view {
+                    View::Attach => "\n[Reasoning] ",
+                    View::Logs(_) => "[Thought] ",
+                })?;
             }
-        }
-        let content = chain.buffer.trim_end().len();
-        if content > 0 {
-            if !chain.emitted && kind == "reasoning" {
-                output::stdout_chunk("[Thought] ")?;
+            if !chain.trailing.is_empty() {
+                (self.write)(&chain.trailing)?;
+                chain.trailing.clear();
             }
-            output::stdout_chunk(&chain.buffer[..content])?;
+            (self.write)(content)?;
             chain.emitted = true;
-            chain.buffer.drain(..content);
+            chain.newline = content.ends_with('\n');
+        }
+        if item.get("ompRequest").is_some() {
+            return self.end();
+        }
+        if chain.emitted && matches!(self.view, View::Logs(_)) {
+            chain.trailing.push_str(&chunk[chunk.trim_end().len()..]);
         }
         Ok(())
     }
@@ -245,7 +288,7 @@ pub(super) async fn follow(
     let subscription_id = subscription["subscriptionId"]
         .as_str()
         .ok_or_else(|| anyhow!("Host did not assign timeline subscription ownership"))?;
-    let mut writer = Writer::default();
+    let mut writer = Writer::new(View::Logs(filter), output::stdout_chunk);
     let result:Result<()>=async{
         if context.output.format!=Format::Json{
             let count=tail.unwrap_or(10);let label=if count==0{"no history".into()}else{format!("last {count} entr{}",if count==1{"y"}else{"ies"})};
@@ -257,8 +300,17 @@ pub(super) async fn follow(
         if event["type"]=="agent.timeline.replacement"{writer.end()?;if context.output.format==Format::Json{output::stdout(&serde_json::to_string(&event)?)?;}else{output::stdout("\n[Timeline replaced; earlier output is no longer current]")?;}continue;}
         if event["type"]!="agent_stream"||event["payload"]["agentId"]!=id{continue;}let update=&event["payload"]["event"];
         if update["type"]=="timeline"{if since.is_some_and(|since|!timestamp(text(&event["payload"],"timestamp")).is_ok_and(|date|date>=since)){continue;}
-            if context.output.format==Format::Json{if matches(&update["item"],filter){output::stdout(&serde_json::to_string(&update["item"])?)?;}}else{writer.push(&update["item"],&update["turnId"],filter)?;}
-        }else if matches!(text(update,"type"),"turn_completed"|"turn_failed"|"turn_canceled"){writer.end()?;}
+            if context.output.format==Format::Json{if matches(&update["item"],filter){output::stdout(&serde_json::to_string(&update["item"])?)?;}}else{writer.push(&update["item"],&update["turnId"])?;}
+        }else if matches!(text(update,"type"),"turn_completed"|"turn_failed"|"turn_canceled"){
+            writer.end()?;
+            if context.output.format != Format::Json {
+                if update["type"] == "turn_canceled" && filter.is_none() {
+                    eprintln!("[Turn Canceled] {}", text(update,"reason"));
+                } else if update["type"] == "turn_failed" && filter.is_some_and(|f| f.eq_ignore_ascii_case("errors")) {
+                    eprintln!("[Turn Failed] {}", text(update,"error"));
+                }
+            }
+        }
     }Ok(())}.await;
     let flush = writer.end();
     let released = client.release_subscription(subscription_id).await;
@@ -272,8 +324,6 @@ pub(super) async fn follow(
 }
 fn attached_item(item: &Value) -> Result<()> {
     match text(item, "type") {
-        "assistant_message" => output::stdout_chunk(text(item, "text"))?,
-        "reasoning" => output::stdout(&format!("\n[Reasoning] {}", text(item, "text")))?,
         "tool_call" => output::stdout(&format!(
             "\n[Tool: {}] {}",
             text(item, "name"),
@@ -306,13 +356,15 @@ pub(super) async fn attach_stream(
             short(id)
         ))?;
     }
+    let mut writer = Writer::new(View::Attach, output::stdout_chunk);
     match history(client, context, id, Duration::from_secs(2)).await {
         Ok(items) => {
             for item in items {
                 if structured {
                     output::stdout(&serde_json::to_string(&item)?)?;
                 } else {
-                    attached_item(&item)?;
+                    writer.push(&item, &Value::Null)?;
+                    writer.end()?;
                 }
             }
         }
@@ -334,16 +386,22 @@ pub(super) async fn attach_stream(
         loop{
             let message=tokio::select!{_=stop.cancelled()=>break,_=context.cancel.cancelled()=>break,message=receiver.recv()=>message?};
             if message["payload"]["subscriptionId"]!=ownership{continue;}
-            if structured{output::stdout(&serde_json::to_string(&message)?)?;continue;}
-            if message["type"]=="agent.timeline.replacement"{output::stdout("\n[Timeline replaced; earlier output is no longer current]")?;continue;}
+            if structured{output::stdout(&serde_json::to_string(&message)?)?;}
             if message["type"]=="subscription.error"{return Err(anyhow!("Timeline observation stopped: {}",text(&message["payload"],"error")));}
+            if structured{continue;}
+            if message["type"]=="agent.timeline.replacement"{writer.end()?;output::stdout("\n[Timeline replaced; earlier output is no longer current]")?;continue;}
             if message["type"]!="agent_stream"{continue;}
             let event=&message["payload"]["event"];
+            if event["type"]=="timeline" {
+                writer.push(&event["item"], &event["turnId"])?;
+                continue;
+            }
+            writer.end()?;
             match text(event,"type"){
-                "timeline"=>attached_item(&event["item"])?,
                 "permission_requested"=>{output::stdout(&format!("\n[Permission Required] {}",text(&event["request"],"name")))?;if let Some(description)=event["request"]["description"].as_str(){output::stdout(&format!("  {description}"))?;}},
                 "permission_resolved"=>output::stdout(&format!("\n[Permission {}]",text(&event["resolution"],"behavior")))?,
                 "turn_failed"=>eprintln!("\n[Turn Failed] {}",text(event,"error")),
+                "turn_canceled"=>eprintln!("\n[Turn Canceled] {}",text(event,"reason")),
                 "attention_required"=>output::stdout(&format!("\n[Attention Required: {}]",text(event,"reason")))?,
                 _=>{}
             }
@@ -351,6 +409,7 @@ pub(super) async fn attach_stream(
     }.await;
     let released = client.release_subscription(ownership).await;
     if !structured {
+        writer.end()?;
         output::stdout("\n\nDetaching from agent...")?;
     }
     if context.cancel.is_cancelled() {
@@ -375,6 +434,66 @@ mod tests {
     #[test]
     fn tail_zero_has_no_activity_sentinel() {
         assert_eq!(transcript(&[], Some(0)).unwrap(), "");
+    }
+    #[test]
+    fn projected_logs_keep_independent_answers_across_filtered_boundaries() {
+        let items = [
+            json!({"type":"assistant_message","text":"first"}),
+            json!({"type":"assistant_message","text":"second"}),
+            json!({"type":"reasoning","ompRequest":{"totalTokens":3}}),
+        ];
+        assert_eq!(transcript(&items, None).unwrap(), "first\nsecond");
+        assert_eq!(transcript(&items, Some(1)).unwrap(), "second");
+    }
+    #[test]
+    fn omp_request_boundaries_survive_reused_and_missing_ids_in_live_output() {
+        for view in [View::Logs(None), View::Attach] {
+            let mut rendered = String::new();
+            let mut writer = Writer::new(view, |chunk: &str| {
+                rendered.push_str(chunk);
+                Ok(())
+            });
+            let turn = json!("t");
+            for item in [
+                json!({"type":"assistant_message","messageId":"m","text":"first "}),
+                json!({"type":"assistant_message","messageId":"m","text":"answer"}),
+                json!({"type":"assistant_message","messageId":"m","text":" \n","ompRequest":{}}),
+                json!({"type":"assistant_message","messageId":"m","text":"second","ompRequest":{}}),
+                json!({"type":"assistant_message","text":"third","ompRequest":{}}),
+                json!({"type":"assistant_message","text":"fourth"}),
+                json!({"type":"reasoning","ompRequest":{}}),
+            ] {
+                writer.push(&item, &turn).unwrap();
+            }
+            writer.end().unwrap();
+            assert_eq!(rendered, "first answer\nsecond\nthird\nfourth\n");
+        }
+    }
+    #[test]
+    fn reasoning_uses_native_message_and_turn_boundaries() {
+        let mut rendered = String::new();
+        let mut writer = Writer::new(View::Logs(None), |chunk: &str| {
+            rendered.push_str(chunk);
+            Ok(())
+        });
+        for (turn, id, chunk) in [
+            ("a", "1", " one "),
+            ("a", "1", "two"),
+            ("a", "2", "three"),
+            ("b", "2", "four"),
+        ] {
+            writer
+                .push(
+                    &json!({"type":"reasoning","text":chunk,"metadata":{"ompStreamMessageId":id}}),
+                    &json!(turn),
+                )
+                .unwrap();
+        }
+        writer.end().unwrap();
+        assert_eq!(
+            rendered,
+            "[Thought] one two\n[Thought] three\n[Thought] four\n"
+        );
     }
     #[test]
     fn since_accepts_date_or_rfc3339() {

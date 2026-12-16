@@ -46,7 +46,7 @@ pub use panel::{
     ChatPanel, ChatPanelRef, ChatPanelWidgetExt, ChatPanelWidgetRefExt, ChatTarget,
     conversation_actions,
 };
-pub use store::{handle_event, release_session, release_subagent};
+pub use store::handle_event;
 pub use tool_sheet::{
     close_tool_call_sheet, draw_tool_call_sheets, handle_tool_call_sheets, show_tool_call_sheet,
     tool_call_sheet_settled,

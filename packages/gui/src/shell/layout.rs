@@ -2,7 +2,7 @@
 //! of panes, the Explorer column, sidebar/explorer geometry and the compact destination,
 //! persisted as layout v2 JSON (byte-compatible with the Flutter client).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -861,18 +861,44 @@ impl Layout {
     }
 
     /// `_remapTargets`: host identity changed or hosts merged.
-    pub fn remap_server(&mut self, old_id: &str, new_id: &str) {
-        let mut keys: HashMap<String, String> = HashMap::new();
-        for tab in self.tabs.iter_mut() {
-            if tab.server_id != old_id {
-                continue;
-            }
-            let replacement = tab.copy_with_server(new_id);
-            keys.insert(tab.key(), replacement.key());
-            *tab = replacement;
+    pub fn remap_server(&mut self, old_id: &str, new_id: &str) -> HashMap<String, String> {
+        let mut keys = HashMap::new();
+        if old_id == new_id {
+            return keys;
+        }
+        for tab in self.tabs.iter().filter(|tab| tab.server_id == old_id) {
+            keys.insert(tab.key(), tab.copy_with_server(new_id).key());
         }
         if keys.is_empty() {
-            return;
+            return keys;
+        }
+        // A resolved address can already be open in another pane. Remove its
+        // alias before rewriting keys so one root can never occupy two slots.
+        let existing: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.server_id == new_id)
+            .map(PanelTarget::key)
+            .collect();
+        let focus = self
+            .focused()
+            .selected
+            .as_ref()
+            .and_then(|k| keys.get(k))
+            .filter(|k| existing.contains(*k));
+        for (old, next) in &keys {
+            if existing.contains(next) {
+                if self.selected_explorer.as_ref() == Some(old) {
+                    self.selected_explorer = Some(next.clone());
+                }
+                self.remove_tab(old);
+            }
+        }
+        if let Some(key) = focus {
+            self.select_tab(key);
+        }
+        for tab in self.tabs.iter_mut().filter(|tab| tab.server_id == old_id) {
+            tab.server_id = new_id.to_owned();
         }
         let map = |key: &mut String| {
             if let Some(next) = keys.get(key) {
@@ -908,6 +934,7 @@ impl Layout {
             }
         }
         self.changed();
+        keys
     }
 
     /// `_restoreLayout`.
@@ -1408,6 +1435,23 @@ mod tests {
         assert_eq!(layout.adjacent_pane(Direction::Left), None);
         layout.move_focused_tab(Direction::Right);
         assert_eq!(layout.focused().id, right);
+    }
+
+    #[test]
+    fn merging_a_focused_alias_keeps_one_tab_and_its_canonical_selection() {
+        let mut layout = Layout::default();
+        let canonical = agent("a");
+        layout.open(canonical.clone(), false);
+        layout.open(agent("b"), false);
+        let alias = canonical.copy_with_server("address");
+        layout.open(alias.clone(), true);
+        let moved = layout.remap_server("address", "srv");
+        assert_eq!(moved[&alias.key()], canonical.key());
+        assert_eq!(layout.selected(), Some(&canonical));
+        assert_eq!(layout.panes().len(), 1);
+        assert_eq!(layout.focused().tabs, [canonical.key(), agent("b").key()]);
+        layout.close_tab(&canonical.key());
+        assert_eq!(layout.selected(), Some(&agent("b")));
     }
 
     #[test]

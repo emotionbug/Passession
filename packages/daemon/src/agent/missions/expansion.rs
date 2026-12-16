@@ -72,18 +72,27 @@ struct Request {
 }
 
 fn final_reply<'a>(page: &'a Value, run: &Attempt) -> Option<&'a str> {
-    let row = page["rows"].as_array()?.last()?;
-    let item = &row["item"];
+    if page["hasNewer"] == true {
+        return None;
+    }
     let turn = run.turn_id.as_deref().filter(|id| !id.is_empty())?;
-    if page["hasNewer"] == true
-        || row["turnId"] != turn
-        || item["type"] != "assistant_message"
-        || item["daemonOwned"] == true
-        || item["messageId"].as_str().is_none_or(str::is_empty)
-        || !item["childAgentId"].is_null()
-        || item.get("agentId").is_some_and(|id| *id != run.agent_id)
-        || row.get("agentId").is_some_and(|id| *id != run.agent_id)
-    {
+    let mut rows = page["rows"].as_array()?.iter().rev();
+    let item = loop {
+        let row = rows.next()?;
+        let item = &row["item"];
+        if row["turnId"] != turn
+            || item["daemonOwned"] == true
+            || !item["childAgentId"].is_null()
+            || item.get("agentId").is_some_and(|id| *id != run.agent_id)
+            || row.get("agentId").is_some_and(|id| *id != run.agent_id)
+        {
+            return None;
+        }
+        if !crate::activity::usage_only(item) {
+            break item;
+        }
+    };
+    if item["type"] != "assistant_message" || item["messageId"].as_str().is_none_or(str::is_empty) {
         return None;
     }
     let body = item["text"].as_str()?;
@@ -167,10 +176,24 @@ async fn read_request(
     project: Option<&str>,
 ) -> Result<Option<(Request, String)>> {
     let id = &run.agent_id;
-    let page = app
-        .agents
-        .observe_timeline(id, &json!({"direction":"tail","limit":1}))
-        .await?;
+    // Usually the last row is sufficient. Widen only for a run of accounting
+    // rows, keeping the candidate and every suffix in one projection snapshot.
+    let mut limit = 1usize;
+    let page = loop {
+        let page = app
+            .agents
+            .observe_timeline(id, &json!({"direction":"before","limit":limit}))
+            .await?;
+        let rows = page["rows"].as_array().context(STALE)?;
+        if page["hasOlder"] != true
+            || rows
+                .iter()
+                .any(|r| !crate::activity::usage_only(&r["item"]))
+        {
+            break page;
+        }
+        limit *= 2;
+    };
     let Some(body) = final_reply(&page, run) else {
         return Ok(None);
     };

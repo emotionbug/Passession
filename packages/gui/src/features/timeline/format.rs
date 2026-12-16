@@ -3,9 +3,9 @@
 //! (_ElapsedLabel.formatDuration) and overview group summaries.
 
 use super::i18n::{t, ta};
+use super::layout::UsageFacts;
 use super::tools::OverviewSummary;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
-use serde_json::Value;
 use std::fmt::Write as _;
 
 fn korean() -> bool {
@@ -145,25 +145,32 @@ pub fn duration(millis: i64) -> String {
 
 // OMP reports fractional milliseconds from a monotonic clock. Discard the
 // floating-point noise of subtracting timestamps, not the raw request facts.
-fn request_millis(value: &Value) -> Option<f64> {
-    value.as_f64().map(|ms| (ms * 1000.0).round() / 1000.0)
+fn request_millis(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
 }
 
 /// The summary may be ellipsized. The expanded text always repeats the exact
 /// counts and cost so narrow screens never lose a fact.
-pub(super) fn request_summary(facts: &Value) -> String {
-    let mut title = t("message.requestUsage.title");
-    if let Some(total) = facts["totalTokens"].as_u64() {
+pub(super) fn request_summary(facts: &UsageFacts) -> String {
+    let mut title = if let Some(count) = facts.request_count {
+        ta(
+            "message.requestUsage.turn",
+            &[("count", &count.to_string())],
+        )
+    } else {
+        t("message.requestUsage.title")
+    };
+    if let Some(total) = facts.total {
         title.push_str(" · ");
         title.push_str(&ta(
             "message.requestUsage.tokens",
             &[("count", &total.to_string())],
         ));
     }
-    if let Some(cost) = facts["totalCostUsd"].as_f64() {
+    if let Some(cost) = facts.cost {
         write!(title, " · ${cost}").unwrap();
     }
-    if let Some(ms) = request_millis(&facts["durationMs"]) {
+    if let Some(ms) = facts.duration_ms.map(request_millis) {
         write!(title, " · {ms} ms").unwrap();
     }
     title
@@ -171,42 +178,45 @@ pub(super) fn request_summary(facts: &Value) -> String {
 
 /// Emit only reported metrics. A missing value is distinct from a measured zero.
 pub(super) fn request_details(
-    facts: &Value,
+    facts: &UsageFacts,
     mut add: impl FnMut(&'static str, std::fmt::Arguments<'_>),
 ) {
-    if let Some(total) = facts["totalTokens"].as_u64() {
+    if let Some(count) = facts.request_count {
+        add("message.requestUsage.requests", format_args!("{count}"));
+    }
+    if let Some(total) = facts.total {
         add("message.requestUsage.total", format_args!("{total}"));
     }
-    if let Some(cost) = facts["totalCostUsd"].as_f64() {
+    if let Some(cost) = facts.cost {
         add("agentPanel.usage.cost", format_args!("${cost}"));
     }
-    for (field, label) in [
-        ("inputTokens", "agentPanel.usage.inputTokens"),
-        ("outputTokens", "agentPanel.usage.outputTokens"),
-        ("cacheReadTokens", "agentPanel.usage.cachedInput"),
-        ("cacheWriteTokens", "message.requestUsage.cacheWrite"),
+    for (count, label) in [
+        (facts.input, "agentPanel.usage.inputTokens"),
+        (facts.output, "agentPanel.usage.outputTokens"),
+        (facts.cache_read, "agentPanel.usage.cachedInput"),
+        (facts.cache_write, "message.requestUsage.cacheWrite"),
     ] {
-        if let Some(count) = facts[field].as_u64() {
+        if let Some(count) = count {
             add(label, format_args!("{count}"));
         }
     }
-    if let Some(ratio) = facts["cacheHitRatio"].as_f64() {
+    if let Some(ratio) = facts.cache_hit {
         add(
             "message.requestUsage.cacheHit",
             format_args!("{:.2}%", ratio * 100.0),
         );
     }
-    if let Some(rate) = facts["tokensPerSecond"].as_f64() {
+    if let Some(rate) = facts.rate {
         add(
             "message.requestUsage.rate",
             format_args!("{rate:.1} {}", t("message.requestUsage.rateUnit")),
         );
     }
-    for (field, label) in [
-        ("durationMs", "message.requestUsage.duration"),
-        ("ttftMs", "message.requestUsage.ttft"),
+    for (duration, label) in [
+        (facts.duration_ms, "message.requestUsage.duration"),
+        (facts.ttft_ms, "message.requestUsage.ttft"),
     ] {
-        if let Some(ms) = request_millis(&facts[field]) {
+        if let Some(ms) = duration.map(request_millis) {
             add(label, format_args!("{ms} ms"));
         }
     }
@@ -275,7 +285,7 @@ pub fn compaction_label(status: &str, trigger: Option<&str>, pre_tokens: Option<
 
 #[cfg(test)]
 mod tests {
-    use super::date_label;
+    use super::{UsageFacts, date_label};
 
     #[test]
     fn omp_request_details_retain_small_costs_zero_counts_and_exact_timing() {
@@ -285,12 +295,12 @@ mod tests {
             "cacheHitRatio":0.990099,"tokensPerSecond":47.574});
         let metrics = |facts: &serde_json::Value| {
             let mut result = std::collections::HashMap::new();
-            super::request_details(facts, |label, value| {
+            super::request_details(&UsageFacts::request(facts), |label, value| {
                 result.insert(label, value.to_string());
             });
             result
         };
-        let summary = super::request_summary(&facts);
+        let summary = super::request_summary(&UsageFacts::request(&facts));
         for value in ["10201", "$0.000008", "2123 ms"] {
             assert!(summary.contains(value));
         }
@@ -306,7 +316,7 @@ mod tests {
         assert_eq!(detail["message.requestUsage.ttft"], "37.5 ms");
         assert!(detail["message.requestUsage.rate"].starts_with("47.6 "));
         let clock = serde_json::json!({"durationMs":24.698243000000048,"ttftMs":23.78516300000001});
-        assert!(super::request_summary(&clock).ends_with("24.698 ms"));
+        assert!(super::request_summary(&UsageFacts::request(&clock)).ends_with("24.698 ms"));
         let timing = metrics(&clock);
         assert_eq!(timing["message.requestUsage.duration"], "24.698 ms");
         assert_eq!(timing["message.requestUsage.ttft"], "23.785 ms");

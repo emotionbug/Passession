@@ -49,12 +49,43 @@ fn push(entries: &mut Vec<Value>, text: String) {
 fn str_field<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("")
 }
-fn curate_projected<'a>(
-    items: impl IntoIterator<Item = &'a Value>,
+// A request can close after its text has already been published. Only the
+// accounting row is invisible, not a tool or a message carrying both facts.
+pub(crate) fn usage_only(item: &Value) -> bool {
+    item["ompRequest"].is_object()
+        && matches!(
+            item["type"].as_str(),
+            Some("assistant_message" | "reasoning")
+        )
+        && item["text"]
+            .as_str()
+            .is_none_or(|s| s.trim_start().is_empty())
+}
+
+// Projected items have already been merged with their turn IDs available.
+// Projecting them again without their row envelopes can join unrelated turns.
+pub(crate) fn curate_projected<'a>(
+    items: impl IntoIterator<
+        Item = &'a Value,
+        IntoIter: DoubleEndedIterator + ExactSizeIterator + Clone,
+    >,
     options: &Value,
 ) -> Result<Vec<Value>> {
+    let items = items.into_iter();
+    let limit = options["maxItems"].as_f64().unwrap_or_default() as usize;
+    let start = if limit > 0 && limit < items.len() {
+        items
+            .clone()
+            .enumerate()
+            .rev()
+            .filter(|(_, item)| !usage_only(item))
+            .nth(limit - 1)
+            .map_or(0, |(index, _)| index)
+    } else {
+        0
+    };
     let mut entries = vec![];
-    for item in items {
+    for item in items.skip(start) {
         let kind = str_field(item, "type");
         if let Some(kinds) = options["includeKinds"].as_array()
             && !kinds.iter().any(|k| k == kind)
@@ -184,13 +215,7 @@ fn curate_projected<'a>(
 }
 pub fn curate(items: &[Value], options: &Value) -> Result<Vec<Value>> {
     let rows = projected(items);
-    let limit = options["maxItems"].as_f64().unwrap_or(0.0);
-    let start = if limit >= 1.0 && (rows.len() as f64) > limit {
-        rows.len().saturating_sub(limit.trunc() as usize)
-    } else {
-        0
-    };
-    curate_projected(rows[start..].iter().map(|r| &r["item"]), options)
+    curate_projected(rows.iter().map(|r| &r["item"]), options)
 }
 pub fn build_fork_context(input: &Value) -> Result<Value> {
     let rows = project_rows(
@@ -198,6 +223,10 @@ pub fn build_fork_context(input: &Value) -> Result<Value> {
             .as_array()
             .context("Fork context requires timeline rows")?,
     );
+    build_projected_fork_context(input, &rows)
+}
+
+pub(crate) fn build_projected_fork_context(input: &Value, rows: &[Value]) -> Result<Value> {
     let boundary = input.get("cursorBoundary").filter(|v| !v.is_null());
     let cursor = boundary
         .and_then(|b| b.get("cursor"))
@@ -218,6 +247,7 @@ pub fn build_fork_context(input: &Value) -> Result<Value> {
             rows.iter().rposition(|r| {
                 r["item"]["type"] == "assistant_message"
                     && r["item"]["messageId"].as_str() == message_id
+                    && !usage_only(&r["item"])
             })
         };
         let index = index.with_context(|| {
@@ -312,4 +342,46 @@ fn fit_entries(entries: &[Value], budget: usize) -> String {
     }
     selected.reverse();
     omitted.to_owned() + &selected.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omp_request_closures_do_not_use_up_the_activity_tail() -> Result<()> {
+        let items = [
+            json!({"type":"user_message","text":"older"}),
+            json!({"type":"assistant_message","text":"answer","ompRequest":{"totalTokens":12}}),
+            json!({"type":"tool_call","callId":"t","name":"read","detail":{"type":"read","filePath":"src/main.rs"}}),
+            json!({"type":"assistant_message","text":" \n","ompRequest":{"totalTokens":20}}),
+            json!({"type":"reasoning","ompRequest":{"totalTokens":2}}),
+        ];
+        let options = json!({"maxItems":2});
+        let expected = [
+            json!({"text":"answer"}),
+            json!({"text":"[Read] src/main.rs"}),
+        ];
+        assert_eq!(curate(&items, &options)?, expected);
+        assert_eq!(curate_projected(&items, &options)?, expected);
+        assert_eq!(
+            curate_projected(&items, &json!({"maxItems":1}))?,
+            &expected[1..]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn omp_request_closure_cannot_move_a_message_fork_past_a_steer() -> Result<()> {
+        let input = json!({"boundaryMessageId":"m","rows":[
+            {"seq":1,"item":{"type":"assistant_message","messageId":"m","text":"answer"}},
+            {"seq":2,"item":{"type":"user_message","text":"after the answer"}},
+            {"seq":3,"item":{"type":"assistant_message","messageId":"m","text":"","ompRequest":{"totalTokens":20}}}
+        ]});
+        let fork = build_fork_context(&input)?;
+        let text = fork["attachment"]["text"].as_str().unwrap();
+        assert!(text.contains("[Assistant] answer"));
+        assert!(!text.contains("after the answer"));
+        Ok(())
+    }
 }

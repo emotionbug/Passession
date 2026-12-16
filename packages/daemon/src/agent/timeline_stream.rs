@@ -15,6 +15,29 @@ struct Buffer {
     last_flush: Option<u64>,
     deadline: Option<u64>,
 }
+
+fn merge_buffered_text(previous: &mut Value, event: &Value) -> bool {
+    let ty = event["item"]["type"].as_str();
+    if ty != previous["item"]["type"].as_str()
+        || previous["item"].get("ompRequest").is_some()
+        || event.get("provider") != previous.get("provider")
+        || event.get("turnId") != previous.get("turnId")
+        || event["item"]["metadata"].get("ompStreamMessageId")
+            != previous["item"]["metadata"].get("ompStreamMessageId")
+        || (ty != Some("reasoning")
+            && event["item"].get("messageId") != previous["item"].get("messageId"))
+    {
+        return false;
+    }
+    if let Some(Value::String(text)) = previous["item"].get_mut("text") {
+        text.push_str(event["item"]["text"].as_str().unwrap_or(""));
+    }
+    if let Some(request) = event["item"].get("ompRequest") {
+        previous["item"]["ompRequest"] = request.clone();
+    }
+    true
+}
+
 /// Clock-driven coalescer. The manager schedules `flush_due` at `next_deadline`.
 /// Times are monotonic milliseconds; emitted values retain provider/turn metadata.
 pub struct StreamCoalescer {
@@ -49,7 +72,9 @@ impl StreamCoalescer {
         let buffer = self.buffers.entry(agent_id.into()).or_default();
         if tool {
             let id = event["item"]["callId"].as_str().unwrap_or("");
-            if let Some(&index) = buffer.tools.get(id) {
+            if let Some(&index) = buffer.tools.get(id)
+                && buffer.entries[index].get("turnId") == event.get("turnId")
+            {
                 let mut entry = event.clone();
                 entry["item"] = merge_tool_items(&buffer.entries[index]["item"], &event["item"]);
                 buffer.entries[index] = entry;
@@ -57,7 +82,11 @@ impl StreamCoalescer {
                 buffer.tools.insert(id.into(), buffer.entries.len());
                 buffer.entries.push(event.clone());
             }
-        } else {
+        } else if !buffer
+            .entries
+            .last_mut()
+            .is_some_and(|previous| merge_buffered_text(previous, event))
+        {
             buffer.entries.push(event.clone());
         }
         let terminal = tool
@@ -91,35 +120,13 @@ impl StreamCoalescer {
         }
         buffer.last_flush = Some(now_ms);
         buffer.tools.clear();
-        let mut output: Vec<Value> = Vec::with_capacity(buffer.entries.len());
-        for mut entry in std::mem::take(&mut buffer.entries) {
-            if let Some(previous) = output.last_mut() {
-                let ty = entry["item"]["type"].as_str();
-                if matches!(ty, Some("assistant_message" | "reasoning"))
-                    && ty == previous["item"]["type"].as_str()
-                    && previous["item"].get("ompRequest").is_none()
-                    && entry.get("provider") == previous.get("provider")
-                    && entry.get("turnId") == previous.get("turnId")
-                    && entry["item"]["metadata"].get("ompStreamMessageId")
-                        == previous["item"]["metadata"].get("ompStreamMessageId")
-                    && (ty == Some("reasoning")
-                        || entry["item"].get("messageId") == previous["item"].get("messageId"))
-                {
-                    if let Some(Value::String(text)) = previous["item"].get_mut("text") {
-                        text.push_str(entry["item"]["text"].as_str().unwrap_or(""));
-                    }
-                    if let Some(request) = entry["item"].get_mut("ompRequest") {
-                        previous["item"]["ompRequest"] = request.take();
-                    }
-                    continue;
-                }
-            }
+        let mut output = std::mem::take(&mut buffer.entries);
+        for entry in &mut output {
             entry
                 .as_object_mut()
                 .expect("timeline event")
                 .remove("type");
             entry["agentId"] = json!(agent_id);
-            output.push(entry);
         }
         output
     }
@@ -361,6 +368,28 @@ mod message_identity_tests {
             );
             assert_eq!(items[0]["ompRequest"]["totalTokens"], 10);
         }
+    }
+
+    #[test]
+    fn omp_request_tool_updates_do_not_cross_turns_in_one_flush() {
+        let mut coalescer = StreamCoalescer::default();
+        let tool = |turn, status| {
+            json!({"type":"timeline","provider":"omp","turnId":turn,
+                "item":{"type":"tool_call","callId":"same","status":status}})
+        };
+        coalescer.handle("agent", &tool("first", "running"), 0);
+        let mut next = tool("second", "running");
+        next["item"]["ompRequest"] = json!({"totalTokens":33});
+        coalescer.handle("agent", &next, 1);
+        let rows = coalescer
+            .handle("agent", &tool("first", "completed"), 2)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["turnId"], "second");
+        assert_eq!(rows[0]["item"]["status"], "running");
+        assert_eq!(rows[0]["item"]["ompRequest"]["totalTokens"], 33);
+        assert_eq!(rows[1]["turnId"], "first");
+        assert!(rows[1]["item"].get("ompRequest").is_none());
     }
 
     #[test]

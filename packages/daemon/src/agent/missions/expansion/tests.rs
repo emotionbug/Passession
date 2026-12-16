@@ -72,6 +72,30 @@ fn only_the_final_assistant_response_of_this_attempt_can_request_files() -> Resu
 }
 
 #[test]
+fn omp_request_closures_are_transparent_only_for_the_same_worker_and_turn() -> Result<()> {
+    let board = requested()?;
+    let run = &board.tasks[0].attempts[0];
+    let mut page = json!({"rows":[
+        {"turnId":"turn","item":{"type":"assistant_message","messageId":"m","text":format!("{MARKER}{} {BODY}",run.agent_id)}},
+        {"turnId":"turn","item":{"type":"reasoning","ompRequest":{"totalTokens":12}}},
+        {"turnId":"turn","item":{"type":"assistant_message","text":" \n","ompRequest":{"totalTokens":20}}}
+    ]});
+    assert_eq!(final_reply(&page, run), Some(BODY));
+    for barrier in [
+        json!({"turnId":"other","item":{"type":"assistant_message","text":"","ompRequest":{"totalTokens":1}}}),
+        json!({"turnId":"turn","item":{"type":"reasoning","childAgentId":"child","ompRequest":{"totalTokens":1}}}),
+        json!({"turnId":"turn","item":{"type":"user_message","text":"steer"}}),
+        json!({"turnId":"turn","item":{"type":"tool_call","ompRequest":{"totalTokens":1}}}),
+        json!({"turnId":"turn","item":{"type":"assistant_message","messageId":"later","text":"done","ompRequest":{"totalTokens":1}}}),
+        json!({"turnId":"turn","item":{"type":"assistant_message","text":""}}),
+    ] {
+        page["rows"][1] = barrier;
+        assert!(final_reply(&page, run).is_none(), "{page}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_matching_label_alone_is_not_a_mission_turn_receipt() -> Result<()> {
     let board = requested()?;
     let task = &board.tasks[0];

@@ -366,7 +366,9 @@ impl Content {
         let before = self.text + self.tools + self.attachments;
         match item["type"].as_str() {
             Some("user_message" | "assistant_message" | "reasoning") => {
-                self.text += bytes(&item["text"]);
+                if !crate::activity::usage_only(item) {
+                    self.text += bytes(&item["text"]);
+                }
                 self.images += array(&item["images"]).len();
                 for attachment in array(&item["attachments"]).iter().take(128) {
                     if attachment["type"] == "image" {
@@ -850,6 +852,20 @@ mod tests {
         assert_eq!(data["compactions"][0]["next"], 455);
         assert!(!data.to_string().contains("private"));
         assert!(!data.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn omp_request_rows_keep_measured_usage_without_inflating_conversation_size() {
+        let page = json!({"rows":[
+            {"seqStart":1,"turnId":"a","item":{"type":"assistant_message","text":"done","ompRequest":{"totalTokens":10}}},
+            {"seqStart":2,"turnId":"a","item":{"type":"reasoning","text":" \n","ompRequest":{"totalTokens":20}}}
+        ]});
+        let journal = json!({"turns":[{"id":"a","usage":{"contextWindowUsedTokens":55}}]});
+        let data = report(&page, &journal, "/repo");
+        assert_eq!(data["rows"], 2);
+        assert_eq!(data["conversation"], 1);
+        assert_eq!(data["turns"][0]["added"], 1);
+        assert_eq!(data["turns"][0]["used"], 55);
     }
 
     #[test]

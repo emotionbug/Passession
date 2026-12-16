@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Chat now shows one usage summary when a turn ends. In **Settings → Chat → Request usage**, choose **Every request** to see individual requests or **Hidden** to remove usage from chat without turning off tracking.
+- Long conversations update more efficiently while the assistant is streaming text.
+
+### Fixed
+
+- Usage-only updates no longer hide the final answer, add blank lines when copying it, or replace the reply in `psess` command output and activity summaries. Separate turns and subagents keep their own usage summaries.
+- Find in a conversation keeps a match in an older, folded turn open while more history loads, shows the match count beside the search field, and opens again with **Ctrl+F** after you close it with **Esc**.
+- The same conversation open in two windows keeps each window's searches and previews separate. Closing a window or reconnecting to a host no longer leaves duplicate tabs or background updates behind.
+
 ## 0.13.76 - 2026-12-16
 
 ### Added

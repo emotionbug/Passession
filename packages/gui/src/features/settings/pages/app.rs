@@ -9,7 +9,8 @@ use super::View;
 use crate::features::settings::i18n::{t, ta};
 use crate::features::settings::json::{arr, obj, str_of};
 use crate::features::settings::model::preferences::{
-    file_panel_rows, language_preference, nav_rows, selector_label, sidebar_nav_preferences,
+    RequestUsageMode, file_panel_rows, language_preference, nav_rows, selector_label,
+    sidebar_nav_preferences,
 };
 use crate::features::settings::platform::{DESKTOP, MOBILE};
 use crate::features::settings::rpc::{Env, handler};
@@ -368,6 +369,33 @@ fn draw_chat(ui: &mut Ui, v: &View) {
         ui.row(
             row(t("settings.general.toolCallDetail.label"))
                 .hint(t("settings.general.toolCallDetail.description"))
+                .control(ctl),
+        );
+        let label = t("message.requestUsage.title");
+        let options = [
+            RequestUsageMode::Turn,
+            RequestUsageMode::Each,
+            RequestUsageMode::Hidden,
+        ]
+        .map(|mode| {
+            let key = mode.key();
+            (
+                key.to_owned(),
+                t(&format!("settings.general.requestUsage.options.{key}")),
+            )
+        });
+        let ctl = select_ctl(
+            "pref.requestUsageDisplay",
+            label.clone(),
+            RequestUsageMode::from_preferences(&v.prefs).key(),
+            options.into(),
+            220.0,
+            true,
+            pref_pick(RequestUsageMode::KEY),
+        );
+        ui.row(
+            row(label)
+                .hint(t("settings.general.requestUsage.description"))
                 .control(ctl),
         );
         if !MOBILE {

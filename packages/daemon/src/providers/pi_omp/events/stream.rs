@@ -10,7 +10,7 @@ pub(super) struct Streams {
     // Older OMP sends no RPC message ID and has only one foreground message.
     anonymous: Option<Message>,
     // A tool-only response ends before dispatch; just one of its calls owns the request.
-    tool_requests: HashMap<String, Value>,
+    tool_requests: HashMap<String, (String, Value)>,
 }
 
 struct Message {
@@ -186,11 +186,10 @@ impl Message {
         }
         if authoritative {
             for (&index, block) in &mut self.blocks {
-                if !block.text.is_empty()
-                    && content.get(index).is_none_or(|value| {
-                        value["type"] != if block.thinking { "thinking" } else { "text" }
-                    })
-                {
+                // Even a bodyless start can block the drain of later text.
+                if content.get(index).is_none_or(|value| {
+                    value["type"] != if block.thinking { "thinking" } else { "text" }
+                }) {
                     if block.emitted != 0 {
                         block.record_conflict(
                             &mut self.conflicts,
@@ -359,12 +358,25 @@ impl Streams {
     }
 
     pub(super) fn take_tool_request(&mut self, id: &str) -> Option<Value> {
-        self.tool_requests.remove(id)
+        self.tool_requests.remove(id).map(|(_, facts)| facts)
+    }
+
+    /// An interrupt can land between message_end and dispatch. Keep the
+    /// request on its own message without inventing a running tool.
+    pub(super) fn undispatched(&mut self) -> Vec<Value> {
+        self.tool_requests
+            .drain()
+            .map(|(_, (id, facts))| {
+                let mut item = text_item(&id, true, "");
+                item["ompRequest"] = facts;
+                item
+            })
+            .collect()
     }
 
     /// Live and replay choose the same host: the final text/thought, otherwise
     /// the first visible call. A todo is hidden and poll cards can be reused.
-    pub(super) fn request(&mut self, message: &Value) -> Option<Value> {
+    pub(super) fn request(&mut self, message: &Value, message_id: &str) -> Option<Value> {
         let facts = request_usage(message)?;
         let content = array(&message["content"]);
         if !content.iter().any(|block| match string(&block["type"]) {
@@ -383,7 +395,8 @@ impl Streams {
             }
             first(&[&block["id"]])
         }) {
-            self.tool_requests.insert(id.into(), facts);
+            self.tool_requests
+                .insert(id.into(), (message_id.into(), facts));
             return None;
         }
         Some(facts)
@@ -457,8 +470,12 @@ impl Streams {
     }
 
     pub(super) fn finish(&mut self, frame: &Value) -> Vec<Value> {
-        let mut request = self.request(&frame["message"]);
-        let message = self.message(frame);
+        let mut message = match frame["messageId"].as_str() {
+            Some(id) => self.messages.remove(id),
+            None => self.anonymous.take(),
+        }
+        .unwrap_or_else(|| Message::new(&frame["message"]));
+        let mut request = self.request(&frame["message"], &message.id);
         let mut items = message.snapshot(&frame["message"], true);
         if !message.conflicts.is_empty() {
             let content = frame["message"]["content"].as_array();
@@ -482,10 +499,15 @@ impl Streams {
                         (!text.is_empty()).then(|| text_item(&message.id, thinking, text))
                     })
                     .collect();
-                if let Some(last) = authoritative.last_mut()
-                    && let Some(facts) = request.take()
-                {
-                    last["ompRequest"] = facts;
+                if let Some(facts) = request.take() {
+                    if authoritative.is_empty() {
+                        authoritative.push(text_item(&message.id, true, ""));
+                    }
+                    authoritative.last_mut().unwrap()["ompRequest"] = facts;
+                }
+                // A conflict in buffered fragments has no published repair anchor.
+                if message.last_emitted.is_none() {
+                    return authoritative;
                 }
                 let conflicts: Vec<_> = message.conflicts.values().take(8).collect();
                 items.push(json!({
@@ -503,22 +525,17 @@ impl Streams {
         if let Some(facts) = request {
             // Often every byte has streamed already. Close the same run with
             // an empty suffix; never repeat the answer to deliver its usage.
-            if items.is_empty()
-                || items
-                    .last()
-                    .is_some_and(|item| item["type"] == "omp_authoritative_message")
-            {
+            if items.is_empty() || !message.conflicts.is_empty() {
                 let thinking = message
                     .last_emitted
                     .is_none_or(|index| message.blocks[&index].thinking);
-                items.push(text_item(&message.id, thinking, ""));
+                let mut suffix = text_item(&message.id, thinking, "");
+                suffix["ompRequest"] = facts;
+                // Close the retained prefix before any invalid-body diagnostic.
+                items.insert(0, suffix);
+            } else {
+                items.last_mut().unwrap()["ompRequest"] = facts;
             }
-            items.last_mut().unwrap()["ompRequest"] = facts;
-        }
-        if let Some(id) = frame["messageId"].as_str() {
-            self.messages.remove(id);
-        } else {
-            self.anonymous = None;
         }
         items
     }
@@ -624,6 +641,120 @@ mod tests {
         assert_eq!(events[0]["event"]["item"]["ompRequest"]["totalTokens"], 12);
         let next = mapper.map(&end("id", json!([{"type":"text","text":"parent"}])));
         assert!(next[0]["item"].get("ompRequest").is_none());
+    }
+
+    #[test]
+    fn omp_request_interrupted_before_tool_dispatch_is_closed_once() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("turn");
+        let mut frame = end("id", json!([{"type":"toolCall","name":"read","id":"call"}]));
+        frame["message"]["stopReason"] = json!("toolUse");
+        frame["message"]["usage"] = json!({"input":17});
+        assert!(mapper.map(&frame).is_empty());
+        let events = mapper.cancel_work();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["turnId"], "turn");
+        let item = &events[0]["item"];
+        assert_eq!(item["type"], "reasoning");
+        assert_eq!(item["text"], "");
+        assert_eq!(item["metadata"]["ompStreamMessageId"], "late-response");
+        assert_eq!(item["ompRequest"]["inputTokens"], 17);
+        assert!(mapper.cancel_work().is_empty());
+
+        mapper.map(&frame);
+        let closed = mapper.map(&json!({"type":"turn_end"}));
+        assert_eq!(closed, events);
+        let next = mapper.map(&json!({"type":"tool_execution_start","toolCallId":"call",
+            "toolName":"read","args":{"path":"new"}}));
+        assert!(next[0]["item"].get("ompRequest").is_none());
+    }
+
+    #[test]
+    fn omp_request_terminal_text_overtakes_an_unpublished_shell() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.map(&update("id", 0, "text_start", ""));
+        let mut frame = end(
+            "id",
+            json!([
+                {"type":"toolCall","name":"read","id":"call"},
+                {"type":"text","text":"answer"}
+            ]),
+        );
+        frame["message"]["usage"] = json!({"output":4});
+        let events = mapper.map(&frame);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["item"]["text"], "answer");
+        assert_eq!(events[0]["item"]["ompRequest"]["outputTokens"], 4);
+
+        assert!(
+            mapper
+                .map(&update("id", 0, "thinking_delta", " "))
+                .is_empty()
+        );
+        assert!(
+            mapper
+                .map(&update("id", 0, "text_delta", "draft"))
+                .is_empty()
+        );
+        let events = mapper.map(&frame);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "timeline");
+        assert_eq!(events[0]["item"]["text"], "answer");
+        assert_eq!(events[0]["item"]["ompRequest"]["outputTokens"], 4);
+    }
+
+    #[test]
+    fn omp_request_failure_without_agent_end_messages_keeps_bounded_error_context() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("turn");
+        let mut frame = end(
+            "id",
+            json!([
+                {"type":"thinking","thinking":"not part of the error"},
+                {"type":"text","text":"  first"},
+                {"type":"text","text":"가".repeat(600)}
+            ]),
+        );
+        frame["message"]["stopReason"] = json!("error");
+        frame["message"]["usage"] = json!({"output":20});
+        let events = mapper.map(&frame);
+        assert_eq!(
+            events.last().unwrap()["item"]["ompRequest"]["outputTokens"],
+            20
+        );
+        let end = mapper.map(&json!({"type":"agent_end","messages":[]}));
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["type"], "turn_failed");
+        let error = end[0]["error"].as_str().unwrap();
+        assert!(error.ends_with(&format!("partial=\"first\\n\\n{}\")", "가".repeat(493))));
+    }
+
+    #[test]
+    fn omp_request_repair_to_empty_and_invalid_body_keep_a_text_host() {
+        let mut mapper = Mapper::new("omp", "omp");
+        for content in [json!([]), json!([{"type":"text","text":null}])] {
+            let prefix = mapper.map(&update("id", 0, "text_delta", "draft"));
+            let marker = &prefix[0]["item"]["metadata"]["ompStreamMessageId"];
+            let mut frame = end("id", content);
+            frame["message"]["usage"] = json!({"totalTokens":12});
+            frame["message"]["stopReason"] = json!("aborted");
+            let events = mapper.map(&frame);
+            let item = if frame["message"]["content"] == json!([]) {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["type"], "timeline_reconcile");
+                assert_eq!(events[0]["items"][0]["type"], "reasoning");
+                &events[0]["items"][0]
+            } else {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[1]["item"]["type"], "error");
+                assert!(events[1]["item"].get("ompRequest").is_none());
+                assert_eq!(events[0]["item"]["type"], "assistant_message");
+                &events[0]["item"]
+            };
+            assert_eq!(item["text"], "");
+            assert_eq!(item["metadata"]["ompStreamMessageId"], *marker);
+            assert_eq!(item["ompRequest"]["totalTokens"], 12);
+        }
     }
 
     #[test]

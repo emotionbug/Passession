@@ -222,7 +222,10 @@ impl App {
     /// Graphics changes do not require recomputing fonts, theme or locale.
     fn appearance(runtime: &mut Runtime, cx: &mut Cx) {
         let preferences = runtime.ui.state.get("preferences").unwrap_or(&Value::Null);
-        common::clock::set_frame_rate(cx, crate::features::settings::graphics_frame_rate(preferences));
+        common::clock::set_frame_rate(
+            cx,
+            crate::features::settings::graphics_frame_rate(preferences),
+        );
         let fields = [
             "theme",
             "uiFontFamily",
@@ -639,8 +642,10 @@ impl App {
             // families. Keep the current fallback chain and any worker in
             // flight when only the activity, palette or text scale changed.
             let preferences = runtime.ui.state.get("preferences").unwrap_or(&Value::Null);
-            self.system_fonts
-                .request(preferences, refresh_appearance && !cfg!(target_os = "android"));
+            self.system_fonts.request(
+                preferences,
+                refresh_appearance && !cfg!(target_os = "android"),
+            );
         }
         // After `appearance`: a language change relabels the presence.
         #[cfg(target_os = "android")]
@@ -728,6 +733,7 @@ impl App {
                     WindowAction::WindowClosed
                 );
                 if closed {
+                    crate::features::timeline::store::release_window(cx, id);
                     shell::unregister_window(id);
                 }
                 !closed

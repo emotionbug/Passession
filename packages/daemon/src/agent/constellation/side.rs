@@ -83,6 +83,7 @@ fn answer_delta<'a>(event: &'a Value, turn: &str) -> Option<&'a str> {
     let item = &event["item"];
     if event["turnId"] != turn
         || item["type"] != "assistant_message"
+        || crate::activity::usage_only(item)
         || item["daemonOwned"] == true
         || item["metadata"]["synthetic"] == true
         || !item["agentMessage"].is_null()
@@ -488,6 +489,10 @@ mod tests {
             json!({"turnId":"side","item":{"type":"assistant_message","text":"answer"}});
         assert_eq!(answer_delta(&event, "side"), Some("answer"));
         assert_eq!(answer_delta(&event, "another"), None);
+        let mut space = json!({"turnId":"side","item":{"type":"assistant_message","text":" "}});
+        assert_eq!(answer_delta(&space, "side"), Some(" "));
+        space["item"]["ompRequest"] = json!({"totalTokens":10});
+        assert_eq!(answer_delta(&space, "side"), None);
         event["item"]["metadata"] = json!({"synthetic":true});
         assert_eq!(answer_delta(&event, "side"), None);
         event["item"]["metadata"] = Value::Null;

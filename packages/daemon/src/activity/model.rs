@@ -582,7 +582,10 @@ pub(crate) fn activity(page: &Value, snapshot: &Value, input: &Value) -> Result<
                 entry[field] = preview(value, &format!("/{field}"), false)?;
             }
         }
-        if item["type"] == "reasoning" {
+        // Keep the exact detail address even when there was no reply to preview.
+        if super::usage_only(item) {
+            entry["omitted"] = json!("usage only");
+        } else if item["type"] == "reasoning" {
             entry["omitted"] = json!("reasoning");
         } else {
             for field in ["text", "message"] {

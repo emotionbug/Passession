@@ -26,7 +26,7 @@ use crate::shell::layout::{Axis, CompactDestination, Direction};
 use crate::shell::sheets::{self, history, host_connections, host_dialog, labels, shortcut_help};
 use crate::shell::ui::Press;
 use crate::shell::{
-    Page, PsessShell, Pending, WindowRequest, WindowState, chrome, overlays, panels, permissions,
+    Page, Pending, PsessShell, WindowRequest, WindowState, chrome, overlays, panels, permissions,
     platform, response_message, sidebar,
 };
 
@@ -1103,7 +1103,7 @@ fn remove_tab(shell: &mut PsessShell, cx: &mut Cx, ui: &UiContext, key: &str) {
     let target = shell.data.layout.target(key).cloned();
     if let Some(panel) = shell.data.panels.remove(key) {
         shell.data.dispatch_layout = None;
-        panels::release(cx, ui, &panel, &mut shell.data.focus_scope);
+        panels::release(cx, &panel, &mut shell.data.focus_scope);
         if shell.data.compact {
             shell.data.compact_navigation.keep_closed(key, panel);
         }
@@ -1980,7 +1980,7 @@ pub fn apply_effect(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, eff
             }
             if let Some(panel) = shell.data.panels.remove(&tab_key) {
                 shell.data.dispatch_layout = None;
-                panels::release(cx, ui, &panel, &mut shell.data.focus_scope);
+                panels::release(cx, &panel, &mut shell.data.focus_scope);
                 if shell.data.compact {
                     shell.data.compact_navigation.keep_closed(&tab_key, panel);
                 }
@@ -4979,8 +4979,11 @@ pub fn handle_window_events(
         Event::Background | Event::Pause | Event::AppLostFocus => {
             shell.data.app_inactive = true;
             // Desktop windows keep their live attention-notification connection.
-            if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
-                && matches!(event, Event::Background | Event::Pause)
+            if cfg!(any(
+                target_os = "android",
+                target_os = "ios",
+                target_arch = "wasm32"
+            )) && matches!(event, Event::Background | Event::Pause)
             {
                 ui.core.set_app_visible(false);
             }

@@ -2,6 +2,7 @@
 //! spacing.ts, layout.ts footer hosts and tool-calls/detail-level grouping).
 
 use super::json::*;
+use crate::features::settings::RequestUsageMode;
 use makepad_widgets::makepad_draw::text::substr::Substr;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -16,9 +17,90 @@ pub struct StreamRow {
     /// summary, a `turn_summary` item in the turn.
     pub entry: Rc<Value>,
     /// Every call of the run, oldest first.
-    pub group: Option<Vec<Rc<Value>>>,
+    pub group: Option<Rc<Vec<Rc<Value>>>>,
     /// Turn summary: the work it stands for.
     pub fold: Option<Rc<TurnFold>>,
+    pub usage: RowUsage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RowUsage {
+    #[default]
+    Hidden,
+    /// Individual requests, including those inside a tool group.
+    Each,
+    /// A single disclosure below the finished turn's last row.
+    Turn(Rc<UsageFacts>),
+}
+
+/// Numbers displayed in chat, not a copy of the provider's JSON payload.
+/// Missing measurements must stay distinct from reported zeros.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UsageFacts {
+    pub request_count: Option<usize>,
+    pub total: Option<u64>,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub cost: Option<f64>,
+    pub cache_hit: Option<f64>,
+    pub rate: Option<f64>,
+    pub duration_ms: Option<f64>,
+    pub ttft_ms: Option<f64>,
+}
+
+impl UsageFacts {
+    pub fn request(facts: &Value) -> Self {
+        Self {
+            request_count: None,
+            total: facts["totalTokens"].as_u64(),
+            input: facts["inputTokens"].as_u64(),
+            output: facts["outputTokens"].as_u64(),
+            cache_read: facts["cacheReadTokens"].as_u64(),
+            cache_write: facts["cacheWriteTokens"].as_u64(),
+            cost: facts["totalCostUsd"].as_f64(),
+            cache_hit: facts["cacheHitRatio"].as_f64(),
+            rate: facts["tokensPerSecond"].as_f64(),
+            duration_ms: facts["durationMs"].as_f64(),
+            ttft_ms: facts["ttftMs"].as_f64(),
+        }
+    }
+
+    /// Count the source requests before folding or grouping. A partial sum
+    /// isn't a total, and per-request rates and latencies aren't additive.
+    fn turn(turn: &[Rc<Value>]) -> Option<Self> {
+        fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            a?.checked_add(b?)
+        }
+        let mut requests = turn
+            .iter()
+            .filter_map(|entry| entry["item"].get("ompRequest"));
+        let mut total = Self::request(requests.next()?);
+        let mut count = 1;
+        for facts in requests {
+            let next = Self::request(facts);
+            count += 1;
+            total = Self {
+                total: sum(total.total, next.total),
+                input: sum(total.input, next.input),
+                output: sum(total.output, next.output),
+                cache_read: sum(total.cache_read, next.cache_read),
+                cache_write: sum(total.cache_write, next.cache_write),
+                cost: total.cost.zip(next.cost).map(|(a, b)| a + b),
+                ..Self::default()
+            };
+        }
+        if count > 1
+            && let Some(cost) = total.cost
+            && cost >= 1e-12
+        {
+            // Keep sub-cent costs without printing floating-point addition noise.
+            total.cost = Some((cost * 1e12).round() / 1e12);
+        }
+        total.request_count = Some(count);
+        Some(total)
+    }
 }
 
 /// A finished turn's work before its last reply, folded behind one row under
@@ -60,6 +142,22 @@ impl StreamRow {
         stream_kind(Some(&self.entry))
     }
 
+    pub(super) fn sources(&self) -> &[Rc<Value>] {
+        self.group
+            .as_deref()
+            .map_or_else(|| std::slice::from_ref(&self.entry), Vec::as_slice)
+    }
+
+    pub fn usage_facts(&self) -> Option<UsageFacts> {
+        match &self.usage {
+            RowUsage::Each if self.group.is_none() => self.entry["item"]
+                .get("ompRequest")
+                .map(UsageFacts::request),
+            RowUsage::Turn(facts) => Some(**facts),
+            _ => None,
+        }
+    }
+
     /// grouping.ts createRun: a run is identified by its first call.
     pub fn group_id(&self) -> String {
         match &self.group {
@@ -73,6 +171,21 @@ pub fn stream_kind(entry: Option<&Value>) -> &str {
     entry
         .map(|e| str_of(get(get(e, "item"), "type")))
         .unwrap_or("")
+}
+
+/// An OMP terminal suffix can arrive after a tool or steering message separated
+/// it from the text. Its disclosure is not a reply, copy source or fork target.
+pub(super) fn usage_only(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("assistant_message" | "reasoning")
+    ) && item.get("ompRequest").is_some()
+        && str_of(&item["text"]).trim_start().is_empty()
+}
+
+pub(super) fn is_reply(entry: &Value) -> bool {
+    let item = &entry["item"];
+    item["type"] == "assistant_message" && !usage_only(item)
 }
 
 /// projection.ts visibleToolCallItems: approval UI owns pending plans.
@@ -198,22 +311,126 @@ fn tool_run(
     overview.then_some(ToolRun::Overview)
 }
 
-/// Detailed level: fold only adjacent OMP waits and file changes. Overview
-/// also folds runs of other groupable calls. Turns level:
-/// detailed rows, with each finished turn folded (`fold_turns`); `open` holds
-/// the keys of turns shown unfolded and `turn_active` keeps the latest turn
-/// unfolded while it runs.
+/// An identified turn may start before its first row arrives. Only anonymous
+/// activity and a page with newer rows outstanding have to use the last row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamTail<'a> {
+    Complete,
+    Unfinished(Option<&'a str>),
+}
+
+fn turn_id(entry: &Value) -> Option<&str> {
+    non_empty_str(&entry["turnId"])
+}
+
+/// A notice without an ID neither starts a turn nor erases the last known ID.
+/// An unidentified user message still starts a legacy turn. Use these exact
+/// boundaries for folding, usage and timing.
+fn canonical_turns<'a, T>(
+    mut rows: &'a [T],
+    entry: fn(&T) -> &Value,
+    tail: StreamTail<'a>,
+) -> impl Iterator<Item = (&'a [T], bool)> {
+    // A queued prompt is not evidence that the previous turn ended.
+    let last_recorded = match tail {
+        StreamTail::Complete => None,
+        StreamTail::Unfinished(_) => rows.iter().rposition(|r| {
+            let e = entry(r);
+            e["seqStart"].is_i64() || stream_kind(Some(e)) != "user_message"
+        }),
+    };
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let mut id = turn_id(entry(rows.first()?));
+        let mut len = 1;
+        for row in &rows[1..] {
+            let next = entry(row);
+            let next_id = turn_id(next);
+            if match (id, next_id) {
+                (Some(a), Some(b)) => a != b,
+                _ => stream_kind(Some(next)) == "user_message",
+            } {
+                break;
+            }
+            id = id.or(next_id);
+            len += 1;
+        }
+        let (turn, rest) = rows.split_at(len);
+        rows = rest;
+        end += len;
+        let complete = match (tail, id) {
+            (StreamTail::Complete, _) => true,
+            (StreamTail::Unfinished(Some(active)), Some(id)) => active != id,
+            _ => last_recorded.is_some_and(|last| end <= last),
+        };
+        Some((turn, complete))
+    })
+}
+
 pub fn build_stream_rows(
     entries: &[Rc<Value>],
     level: DetailLevel,
     provider: &str,
-    open: &HashSet<String>,
-    turn_active: bool,
+    mut is_open: impl FnMut(&str, &[Rc<Value>]) -> bool,
+    tail: StreamTail<'_>,
+    usage: RequestUsageMode,
+    has_older: bool,
 ) -> Vec<StreamRow> {
     let overview = level == DetailLevel::Overview;
-    let mut rows: Vec<StreamRow> = Vec::new();
+    let each = usage == RequestUsageMode::Each;
+    let mut rows = Vec::with_capacity(entries.len());
+    if level != DetailLevel::Turns && usage != RequestUsageMode::Turn {
+        append_rows(&mut rows, entries, provider, overview, each);
+        return rows;
+    }
+
+    let mut start = 0;
+    for (turn, complete) in canonical_turns(entries, Rc::as_ref, tail) {
+        let first = rows.len();
+        append_rows(&mut rows, turn, provider, overview, each);
+        if complete {
+            // A single visible response may span multiple canonical turns.
+            // Folding one must never hide another turn's reply or summary.
+            if level == DetailLevel::Turns {
+                fold_turn(&mut rows, first, &mut is_open);
+            }
+            if usage == RequestUsageMode::Turn
+                && (start > 0 || !has_older || stream_kind(Some(&turn[0])) == "user_message")
+                && let Some(facts) = UsageFacts::turn(turn)
+            {
+                let usage = RowUsage::Turn(Rc::new(facts));
+                if let Some(host) = rows[first..].iter_mut().rfind(|r| r.kind() != "todo") {
+                    host.usage = usage;
+                } else if let Some(source) = turn.iter().rev().find(|e| usage_only(&e["item"])) {
+                    // A promptless, textless request still has a measured cost.
+                    rows.push(StreamRow {
+                        entry: source.clone(),
+                        group: None,
+                        fold: None,
+                        usage,
+                    });
+                }
+            }
+        }
+        start += turn.len();
+    }
+    rows
+}
+
+fn append_rows(
+    rows: &mut Vec<StreamRow>,
+    entries: &[Rc<Value>],
+    provider: &str,
+    overview: bool,
+    show_each: bool,
+) {
     let mut previous = None;
     for source in entries {
+        let item = &source["item"];
+        let has_usage = item.get("ompRequest").is_some();
+        if !show_each && has_usage && usage_only(item) {
+            continue;
+        }
         let Some(entry) = todo_write_as_todo(source, provider) else {
             previous = None;
             continue;
@@ -236,22 +453,27 @@ pub fn build_stream_rows(
                 || item["metadata"]["ompWaitOpen"] == false);
         if run.is_some() && previous == run {
             let row = rows.last_mut().expect("previous tool run");
-            let group = row.group.get_or_insert_with(|| vec![row.entry.clone()]);
-            group.push(entry.clone());
+            let group = row
+                .group
+                .get_or_insert_with(|| Rc::new(vec![row.entry.clone()]));
+            Rc::make_mut(group).push(entry.clone());
             row.entry = entry;
+            if show_each && has_usage {
+                row.usage = RowUsage::Each;
+            }
         } else {
             rows.push(StreamRow {
-                group: (overview && run.is_some()).then(|| vec![entry.clone()]),
+                group: (overview && run.is_some()).then(|| Rc::new(vec![entry.clone()])),
                 entry,
                 fold: None,
+                usage: if show_each && has_usage {
+                    RowUsage::Each
+                } else {
+                    RowUsage::Hidden
+                },
             });
         }
         previous = if sealed { None } else { run };
-    }
-    if level == DetailLevel::Turns {
-        fold_turns(rows, open, turn_active)
-    } else {
-        rows
     }
 }
 
@@ -289,85 +511,56 @@ pub fn turn_key(prompt: &Value) -> Option<String> {
         .map(|client| format!("client:{client}"))
 }
 
-/// agent-stream/turn-collapse/model.ts collapseTurns: everything a finished
-/// turn did before its last message folds into a summary row under its
-/// prompt, and the last message stays. A turn folds once it is finished and
-/// did something before its reply. Compaction markers and messages the user
-/// sent into the running turn stay visible. While the agent runs, the turn of
-/// the latest prompt the timeline recorded is unfinished, even with queued
-/// messages after it.
-fn fold_turns(rows: Vec<StreamRow>, open: &HashSet<String>, turn_active: bool) -> Vec<StreamRow> {
-    let prompts: Vec<usize> = rows
+/// Fold only the work before this finished turn's last reply. The caller
+/// appends one turn at a time, so insertion never shifts later turns.
+fn fold_turn(
+    rows: &mut Vec<StreamRow>,
+    start: usize,
+    is_open: &mut impl FnMut(&str, &[Rc<Value>]) -> bool,
+) {
+    let turn = &rows[start..];
+    if turn.len() < 3 || turn[0].kind() != "user_message" {
+        return;
+    }
+    let Some(reply) = turn
         .iter()
-        .enumerate()
-        .filter(|&(index, row)| {
-            row.kind() == "user_message"
-                && (index == 0 || !continues_turn(Some(&rows[index - 1].entry), Some(&row.entry)))
-        })
-        .map(|(index, _)| index)
+        .rposition(|row| is_reply(&row.entry))
+        .filter(|&i| i > 1)
+    else {
+        return;
+    };
+    let Some(key) = turn_key(&turn[0].entry) else {
+        return;
+    };
+    let work = |row: &StreamRow| !matches!(row.kind(), "compaction" | "user_message");
+    let entries: Vec<_> = turn[1..reply]
+        .iter()
+        .filter(|row| work(row))
+        .flat_map(StreamRow::sources)
+        .cloned()
         .collect();
-    let Some(&first) = prompts.first() else {
-        return rows;
-    };
-    let active_from = if turn_active {
-        prompts
-            .iter()
-            .rev()
-            .find(|&&prompt| get(&rows[prompt].entry, "seqStart").is_i64())
-            .or(prompts.last())
-            .copied()
-            .unwrap_or(first)
-    } else {
-        rows.len()
-    };
-    let stays = |row: &StreamRow| matches!(row.kind(), "compaction" | "user_message");
-    let mut out = Vec::with_capacity(rows.len());
-    out.extend(rows[..first].iter().cloned());
-    for (n, &prompt) in prompts.iter().enumerate() {
-        out.push(rows[prompt].clone());
-        let end = prompts.get(n + 1).copied().unwrap_or(rows.len());
-        let run = &rows[prompt + 1..end];
-        let finished = prompt < active_from;
-        let reply = run
-            .iter()
-            .rposition(|row| row.kind() == "assistant_message");
-        let key = turn_key(&rows[prompt].entry);
-        let (Some(reply), Some(key), true) = (reply.filter(|&r| r > 0), key, finished) else {
-            out.extend(run.iter().cloned());
-            continue;
-        };
-        let folded = &run[..reply];
-        let entries: Vec<Rc<Value>> = folded
-            .iter()
-            .filter(|row| !stays(row))
-            .flat_map(|row| {
-                row.group
-                    .as_deref()
-                    .unwrap_or(std::slice::from_ref(&row.entry))
-            })
-            .cloned()
-            .collect();
-        let Some(last) = entries.last() else {
-            out.extend(run.iter().cloned());
-            continue;
-        };
-        let mut summary = json!({"item": {"type": "turn_summary"}});
-        for field in ["turnId", "timestamp"] {
-            let source = if field == "turnId" { &entries[0] } else { last };
-            if !get(source, field).is_null() {
-                summary[field] = get(source, field).clone();
-            }
+    let Some(last) = entries.last() else { return };
+    let mut summary = json!({"item": {"type": "turn_summary"}});
+    for field in ["turnId", "timestamp"] {
+        let source = if field == "turnId" { &entries[0] } else { last };
+        if !get(source, field).is_null() {
+            summary[field] = get(source, field).clone();
         }
-        let open = open.contains(&key);
-        out.push(StreamRow {
+    }
+    let open = is_open(&key, &entries);
+    if !open {
+        rows.extract_if(start + 1..start + reply, |row| work(row))
+            .for_each(drop);
+    }
+    rows.insert(
+        start + 1,
+        StreamRow {
             entry: Rc::new(summary),
             group: None,
             fold: Some(Rc::new(TurnFold { key, entries, open })),
-        });
-        out.extend(folded.iter().filter(|row| open || stays(row)).cloned());
-        out.extend(run[reply..].iter().cloned());
-    }
-    out
+            usage: RowUsage::Hidden,
+        },
+    );
 }
 
 /// The assistant messages of `rows`, oldest first, including those a closed
@@ -382,7 +575,7 @@ pub fn response_messages(rows: &[StreamRow]) -> impl Iterator<Item = &Rc<Value>>
                 .map_or(&[][..], |fold| fold.entries.as_slice());
             folded.iter().chain(std::iter::once(&row.entry))
         })
-        .filter(|entry| stream_kind(Some(entry)) == "assistant_message")
+        .filter(|entry| is_reply(entry))
 }
 
 pub fn is_tool_sequence_entry(entry: Option<&Value>) -> bool {
@@ -392,23 +585,37 @@ pub fn is_tool_sequence_entry(entry: Option<&Value>) -> bool {
     )
 }
 
-/// turn-membership.ts continuesTurn.
-pub fn continues_turn(previous: Option<&Value>, next: Option<&Value>) -> bool {
-    let (Some(previous), Some(next)) = (previous, next) else {
+/// A visible response crosses autonomous turns, not human prompts. A
+/// steering message stays in that response even after an unlabelled notice.
+fn continues_response(rows: &[StreamRow], next: usize) -> bool {
+    if rows[next].kind() != "user_message" {
+        return true;
+    }
+    let Some(id) = turn_id(&rows[next].entry) else {
         return false;
     };
-    if !get(previous, "turnId").is_null() && !get(next, "turnId").is_null() {
-        return get(previous, "turnId") == get(next, "turnId");
+    for row in rows[..next].iter().rev() {
+        if let Some(previous) = turn_id(&row.entry) {
+            return previous == id;
+        }
+        if row.kind() == "user_message" {
+            break;
+        }
     }
-    stream_kind(Some(next)) != "user_message"
+    false
 }
 
-/// A visible response spans turns whose prompts are absent from the timeline.
-pub fn continues_response(previous: Option<&Value>, next: Option<&Value>) -> bool {
-    let (Some(_), Some(n)) = (previous, next) else {
-        return false;
-    };
-    continues_turn(previous, next) || stream_kind(Some(n)) != "user_message"
+/// Clipboard and presentation-cache equality must see the same sources.
+pub(super) fn response_sources(
+    rows: &[StreamRow],
+    host: usize,
+) -> impl Iterator<Item = &Rc<Value>> + Clone {
+    let response = rows.get(..=host).unwrap_or_default();
+    let mut first = response.len().saturating_sub(1);
+    while first > 0 && continues_response(response, first) {
+        first -= 1;
+    }
+    response_messages(&response[first..])
 }
 
 /// spacing.ts getGapBetweenStreamItems.
@@ -441,18 +648,13 @@ pub fn gap_between_stream_items(entry: Option<&Value>, below: Option<&Value>) ->
 
 /// layout.ts findLatestAssistantInResponse.
 pub fn latest_assistant_in_response(rows: &[StreamRow], start: usize) -> Option<usize> {
-    let mut later: Option<&Value> = None;
-    let mut index = start as isize;
-    while index >= 0 && (index as usize) < rows.len() {
-        let entry: &Value = &rows[index as usize].entry;
-        if later.is_some() && !continues_response(Some(entry), later) {
-            return None;
+    for (index, row) in rows.get(..=start)?.iter().enumerate().rev() {
+        if is_reply(&row.entry) {
+            return Some(index);
         }
-        if stream_kind(Some(entry)) == "assistant_message" {
-            return Some(index as usize);
+        if !continues_response(rows, index) {
+            break;
         }
-        later = Some(entry);
-        index -= 1;
     }
     None
 }
@@ -476,18 +678,7 @@ impl ResponseCopyCache {
         {
             return text.clone();
         }
-        let response = if host < rows.len() {
-            let mut first = host;
-            while first > 0
-                && continues_response(Some(&rows[first - 1].entry), Some(&rows[first].entry))
-            {
-                first -= 1;
-            }
-            &rows[first..=host]
-        } else {
-            &rows[..0]
-        };
-        let entries = response_messages(response);
+        let entries = response_sources(rows, host);
         let mut previous = self.sources.iter();
         let unchanged = entries
             .clone()
@@ -526,11 +717,9 @@ pub fn completed_footer_host(
     index: usize,
     auxiliary_host: Option<usize>,
 ) -> Option<usize> {
-    let row = &rows[index];
-    let below = rows.get(index + 1).map(|r| &*r.entry);
-    if row.kind() == "user_message"
-        || below.is_none()
-        || continues_response(Some(&row.entry), below)
+    if rows[index].kind() == "user_message"
+        || index + 1 == rows.len()
+        || continues_response(rows, index + 1)
     {
         return None;
     }
@@ -566,15 +755,15 @@ pub fn parse_time(value: &Value) -> Option<i64> {
 }
 
 /// timeline/turn-time.ts deriveStreamTurnTiming.
-pub fn derive_turn_timing(rows: &[StreamRow], turn_active: bool) -> HashMap<usize, TurnTiming> {
+pub fn derive_turn_timing(rows: &[StreamRow], tail: StreamTail<'_>) -> HashMap<usize, TurnTiming> {
     let mut timing = HashMap::new();
     let mut end = 0;
     let timestamp = |row: &StreamRow| parse_time(get(&row.entry, "timestamp"));
-    for turn in rows.chunk_by(|a, b| continues_turn(Some(&a.entry), Some(&b.entry))) {
+    for (turn, complete) in canonical_turns(rows, |row| &row.entry, tail) {
         let start = end;
         end += turn.len();
-        if turn_active && end == rows.len() {
-            break;
+        if !complete {
+            continue;
         }
 
         // This runs on every stream rebuild. Only a finished turn with a reply
@@ -582,7 +771,7 @@ pub fn derive_turn_timing(rows: &[StreamRow], turn_active: bool) -> HashMap<usiz
         let mut assistants = turn
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.kind() == "assistant_message")
+            .filter(|(_, row)| is_reply(&row.entry))
             .peekable();
         if assistants.peek().is_none() {
             continue;
@@ -615,6 +804,7 @@ mod response_copy_tests {
             entry: Rc::new(json!({"turnId": turn, "item": {"type": kind, "text": text}})),
             group: None,
             fold: None,
+            usage: RowUsage::Hidden,
         }
     }
 
@@ -671,8 +861,19 @@ mod turn_fold_tests {
     }
 
     fn build(entries: &[Rc<Value>], open: &[&str], running: bool) -> Vec<StreamRow> {
-        let open = open.iter().map(|key| key.to_string()).collect();
-        build_stream_rows(entries, DetailLevel::Turns, "omp", &open, running)
+        build_stream_rows(
+            entries,
+            DetailLevel::Turns,
+            "omp",
+            |key, _| open.contains(&key),
+            if running {
+                StreamTail::Unfinished(None)
+            } else {
+                StreamTail::Complete
+            },
+            RequestUsageMode::Turn,
+            false,
+        )
     }
 
     fn omp_call(id: &str, turn: &str, name: &str, status: &str, metadata: Value) -> Rc<Value> {
@@ -712,13 +913,19 @@ mod turn_fold_tests {
             DetailLevel::Turns,
             DetailLevel::Overview,
         ] {
-            let rows = build_stream_rows(&entries, level, "omp", &HashSet::new(), true);
+            let rows = build_stream_rows(
+                &entries,
+                level,
+                "omp",
+                |_, _| false,
+                StreamTail::Unfinished(None),
+                RequestUsageMode::Turn,
+                false,
+            );
             let members: Vec<_> = rows
                 .iter()
                 .map(|row| {
-                    row.group
-                        .as_deref()
-                        .unwrap_or(std::slice::from_ref(&row.entry))
+                    row.sources()
                         .iter()
                         .map(|entry| str_of(&entry["item"]["callId"]))
                         .collect::<Vec<_>>()
@@ -746,7 +953,15 @@ mod turn_fold_tests {
             assert_eq!(last.entry["item"]["status"], "running");
             assert!(super::super::tools::build_overview_summary(last.group.as_deref().unwrap()).1);
         }
-        let other = build_stream_rows(&entries, DetailLevel::Detailed, "pi", &HashSet::new(), true);
+        let other = build_stream_rows(
+            &entries,
+            DetailLevel::Detailed,
+            "pi",
+            |_, _| false,
+            StreamTail::Unfinished(None),
+            RequestUsageMode::Turn,
+            false,
+        );
         assert!(other.iter().all(|row| row.group.is_none()));
     }
 
@@ -787,6 +1002,186 @@ mod turn_fold_tests {
             entry(Some(6), "a", "tool_call", "edit"),
             entry(Some(7), "a", "assistant_message", "done"),
         ]
+    }
+
+    #[test]
+    fn usage_waits_for_completion_and_counts_grouped_and_folded_requests_once() {
+        let mut entries = finished_turn();
+        Rc::make_mut(&mut entries[2])["item"]["ompRequest"] = json!({
+            "totalTokens": 35, "inputTokens": 0, "totalCostUsd": 0.1, "durationMs": 500,
+            "cacheReadTokens": 8, "tokensPerSecond": 10, "cacheHitRatio": 0.4
+        });
+        let mut second = omp_call("next", "a", "bash", "completed", Value::Null);
+        Rc::make_mut(&mut second)["item"]["ompRequest"] = json!({
+            "totalTokens": 65, "inputTokens": 9, "totalCostUsd": 0.2, "durationMs": 200
+        });
+        entries.insert(3, second);
+        entries.push(entry(None, "", "user_message", "queued"));
+        assert!(
+            build(&entries, &[], true)
+                .iter()
+                .all(|r| r.usage_facts().is_none())
+        );
+        let expected = UsageFacts {
+            request_count: Some(2),
+            total: Some(100),
+            input: Some(9),
+            cost: Some(0.3),
+            ..UsageFacts::default()
+        };
+        for level in [
+            DetailLevel::Turns,
+            DetailLevel::Overview,
+            DetailLevel::Detailed,
+        ] {
+            for open in [false, true] {
+                let rows = build_stream_rows(
+                    &entries,
+                    level,
+                    "omp",
+                    |key, _| open && key == "seq:1",
+                    StreamTail::Complete,
+                    RequestUsageMode::Turn,
+                    false,
+                );
+                assert_eq!(
+                    rows.iter()
+                        .filter_map(StreamRow::usage_facts)
+                        .collect::<Vec<_>>(),
+                    [expected]
+                );
+                assert_eq!(rows[rows.len() - 2].usage_facts(), Some(expected));
+            }
+        }
+        let rows = build_stream_rows(
+            &entries,
+            DetailLevel::Overview,
+            "omp",
+            |_, _| false,
+            StreamTail::Unfinished(None),
+            RequestUsageMode::Each,
+            false,
+        );
+        let group = rows
+            .iter()
+            .find(|r| r.group.as_ref().is_some_and(|g| g.len() == 2))
+            .unwrap();
+        assert_eq!(group.usage, RowUsage::Each);
+        assert!(
+            group.usage_facts().is_none(),
+            "don't repeat the last call on its group"
+        );
+    }
+
+    #[test]
+    fn autonomous_turn_keeps_the_previous_summary_and_its_own_live_boundary() {
+        let mut entries = finished_turn();
+        Rc::make_mut(&mut entries[6])["item"]["ompRequest"] = json!({"totalTokens": 5});
+        let project = |entries: &[Rc<Value>], tail| {
+            build_stream_rows(
+                entries,
+                DetailLevel::Turns,
+                "omp",
+                |_, _| false,
+                tail,
+                RequestUsageMode::Turn,
+                false,
+            )
+        };
+        let active = StreamTail::Unfinished(Some("autonomous"));
+        let before = project(&entries, active);
+        assert_eq!(before.last().unwrap().usage_facts().unwrap().total, Some(5));
+        assert!(before[1].fold.is_some());
+
+        let mut next = entry(Some(8), "autonomous", "assistant_message", "second");
+        Rc::make_mut(&mut next)["item"]["ompRequest"] = json!({"totalTokens": 7});
+        entries.push(next);
+        let during = project(&entries, active);
+        assert!(during.last().unwrap().usage_facts().is_none());
+        let finished = Rc::new(project(&entries, StreamTail::Complete));
+        let totals = finished
+            .iter()
+            .filter_map(|r| r.usage_facts()?.total)
+            .collect::<Vec<_>>();
+        assert_eq!(totals, [5, 7]);
+        assert_eq!(
+            &*ResponseCopyCache::default().text(&finished, finished.len() - 1),
+            "looking\n\ndone\n\nsecond"
+        );
+    }
+
+    #[test]
+    fn usage_suffix_is_not_an_empty_reply_or_a_copy_or_fork_target() {
+        let mut entries = finished_turn();
+        let mut end = entry(Some(8), "a", "assistant_message", "  \n");
+        Rc::make_mut(&mut end)["item"]["ompRequest"] = json!({"totalTokens": 12});
+        entries.push(end);
+        for mode in [
+            RequestUsageMode::Turn,
+            RequestUsageMode::Each,
+            RequestUsageMode::Hidden,
+        ] {
+            let rows = Rc::new(build_stream_rows(
+                &entries,
+                DetailLevel::Turns,
+                "omp",
+                |_, _| false,
+                StreamTail::Complete,
+                mode,
+                false,
+            ));
+            let host = auxiliary_footer_host(&rows, false).unwrap();
+            assert_eq!(rows[host].entry["seqStart"], 7);
+            assert_eq!(
+                &*ResponseCopyCache::default().text(&rows, host),
+                "looking\n\ndone"
+            );
+            assert_eq!(
+                rows.iter().filter_map(StreamRow::usage_facts).count(),
+                usize::from(mode != RequestUsageMode::Hidden)
+            );
+        }
+        let alone = build(&entries[7..], &[], false);
+        assert_eq!(alone[0].usage_facts().unwrap().total, Some(12));
+        assert_eq!(auxiliary_footer_host(&alone, false), None);
+    }
+
+    #[test]
+    fn usage_only_rows_leave_no_empty_badge_or_incomplete_totals() {
+        let mut entries = [
+            entry(Some(1), "a", "user_message", "ask"),
+            entry(Some(2), "a", "reasoning", ""),
+            entry(Some(3), "a", "assistant_message", "reply"),
+            entry(Some(4), "b", "user_message", "next"),
+            entry(Some(5), "b", "assistant_message", "in progress"),
+        ];
+        for index in [1, 4] {
+            Rc::make_mut(&mut entries[index])["item"]["ompRequest"] =
+                json!({"totalTokens":10, "ttftMs":3});
+        }
+        let project = |start, mode, older| {
+            build_stream_rows(
+                &entries[start..],
+                DetailLevel::Detailed,
+                "omp",
+                |_, _| false,
+                StreamTail::Unfinished(None),
+                mode,
+                older,
+            )
+        };
+        let turn = project(0, RequestUsageMode::Turn, false);
+        assert_eq!(turn[1].entry["item"]["text"], "reply");
+        assert_eq!(turn[1].usage_facts().unwrap().ttft_ms, Some(3.0));
+        assert!(turn.last().unwrap().usage_facts().is_none());
+        let hidden = project(0, RequestUsageMode::Hidden, false);
+        assert_eq!(shape(&hidden), shape(&turn));
+        assert!(hidden.iter().all(|r| r.usage == RowUsage::Hidden));
+        let each = project(0, RequestUsageMode::Each, false);
+        assert_eq!(each[1].usage_facts().unwrap().total, Some(10));
+        assert_eq!(each.last().unwrap().usage_facts().unwrap().total, Some(10));
+        let partial = project(1, RequestUsageMode::Turn, true);
+        assert!(partial.iter().all(|r| r.usage_facts().is_none()));
     }
 
     #[test]
@@ -866,6 +1261,7 @@ mod turn_fold_tests {
             })),
             group: None,
             fold: None,
+            usage: RowUsage::Hidden,
         }
     }
 
@@ -885,18 +1281,67 @@ mod turn_fold_tests {
             completed_at: 5000,
         };
         assert_eq!(
-            derive_turn_timing(&rows, true),
+            derive_turn_timing(&rows, StreamTail::Unfinished(None)),
             HashMap::from([(1, finished), (3, finished)])
         );
         // A new canonical turn without a visible prompt shares the response
         // but not its start time.
         assert_eq!(
-            derive_turn_timing(&rows, false)[&6],
+            derive_turn_timing(&rows, StreamTail::Complete)[&6],
             TurnTiming {
                 started_at: None,
                 completed_at: 6000,
             }
         );
+    }
+
+    #[test]
+    fn unlabelled_markers_keep_steering_and_autonomous_turns_distinct() {
+        let mut history = vec![
+            entry(Some(1), "a", "user_message", "start"),
+            entry(Some(2), "a", "assistant_message", "first"),
+            entry(Some(3), "", "compaction", ""),
+            entry(Some(4), "a", "user_message", "steer"),
+            entry(Some(5), "a", "assistant_message", "second"),
+            entry(Some(6), "", "notification", "notice"),
+            entry(Some(7), "b", "assistant_message", "third"),
+        ];
+        for (i, total) in [(1, 10), (4, 20), (6, 40)] {
+            let row = Rc::make_mut(&mut history[i]);
+            row["item"]["ompRequest"] = json!({"totalTokens":total});
+            row["timestamp"] = json!(format!("1970-01-01T00:00:0{i}Z"));
+        }
+        for level in [DetailLevel::Detailed, DetailLevel::Turns] {
+            for (tail, expected) in [
+                (StreamTail::Unfinished(Some("b")), vec![30]),
+                (StreamTail::Unfinished(Some("c")), vec![30, 40]),
+                (StreamTail::Complete, vec![30, 40]),
+            ] {
+                let rows = Rc::new(build_stream_rows(
+                    &history,
+                    level,
+                    "omp",
+                    |_, _| false,
+                    tail,
+                    RequestUsageMode::Turn,
+                    false,
+                ));
+                assert_eq!(
+                    rows.iter()
+                        .filter_map(|r| r.usage_facts()?.total)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let host = rows.len() - 1;
+                let timing = derive_turn_timing(&rows, tail);
+                assert_eq!(timing[&(host - 2)].completed_at, 4000);
+                assert_eq!(timing.contains_key(&host), expected.len() == 2);
+                assert_eq!(
+                    &*ResponseCopyCache::default().text(&rows, host),
+                    "first\n\nsecond\n\nthird"
+                );
+            }
+        }
     }
 
     #[test]
@@ -917,7 +1362,7 @@ mod turn_fold_tests {
             completed_at: 4000,
         };
         assert_eq!(
-            derive_turn_timing(&rows, false),
+            derive_turn_timing(&rows, StreamTail::Complete),
             HashMap::from([(0, partial), (4, prompt_only)])
         );
     }

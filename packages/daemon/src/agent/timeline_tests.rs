@@ -304,6 +304,37 @@ fn fork_budget_and_checkpoint_crossing_are_enforced() {
     assert_eq!(fork["itemCount"], 1);
 }
 #[test]
+fn prompt_previews_collapse_whitespace_and_respect_utf16_boundaries() {
+    let prefix = "가".repeat(118);
+    let exact = format!("{prefix}𐐀");
+    let timeline = Timeline::seed(&json!({"items":[
+        {"type":"user_message","text":" \t하나\n \u{2003}둘 \r\n"},
+        {"type":"user_message","text":format!("{exact}\t ")},
+        {"type":"user_message","text":format!("{exact}x")},
+        {"type":"user_message","text":"\n\t "},
+        {"type":"user_message","text":format!("{prefix}  long {}", "tail ".repeat(1000))}
+    ]}))
+    .unwrap();
+    let result = timeline.prompts().unwrap();
+    let previews = result["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["preview"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        previews,
+        [
+            "하나 둘",
+            &exact,
+            &format!("{prefix}…"),
+            "",
+            &format!("{prefix} …")
+        ]
+    );
+}
+
+#[test]
 fn search_counts_rendered_blocks_and_preserves_literal_user_text() {
     let timeline=Timeline::seed(&json!({"items":[{"type":"assistant_message","text":"hello &amp; **world**\nnext line\n\n- target one\n- target two"},{"type":"user_message","text":"hello **world**"}]})).unwrap();
     assert_eq!(
@@ -832,14 +863,19 @@ fn perf_saved_before_page() {
     for seq in 1..=8192 {
         timeline.append(json!({"type":"user_message","text":seq.to_string()}), &opts);
     }
-    let request = json!({"direction":"before","cursor":{"epoch":timeline.epoch(),"seq":8000},"limit":20});
+    let request =
+        json!({"direction":"before","cursor":{"epoch":timeline.epoch(),"seq":8000},"limit":20});
     let expected = timeline.fetch(&request);
     timeline.persist(&path, "agent").unwrap();
     for _ in 0..5 {
         storage::take_read_counts();
         let start = std::time::Instant::now();
         let actual = Timeline::fetch_saved(&path, "agent", &request).unwrap();
-        eprintln!("saved 20 of 8192: {:?}, decoded/metadata {:?}", start.elapsed(), storage::take_read_counts());
+        eprintln!(
+            "saved 20 of 8192: {:?}, decoded/metadata {:?}",
+            start.elapsed(),
+            storage::take_read_counts()
+        );
         assert_eq!(actual, expected);
     }
 }
@@ -854,7 +890,8 @@ fn perf_saved_after_page() {
     for seq in 1..=8192 {
         timeline.append(json!({"type":"user_message","text":seq.to_string()}), &opts);
     }
-    let request = json!({"direction":"after","cursor":{"epoch":timeline.epoch(),"seq":8184},"limit":2});
+    let request =
+        json!({"direction":"after","cursor":{"epoch":timeline.epoch(),"seq":8184},"limit":2});
     let expected = timeline.fetch(&request);
     timeline.persist(&path, "agent").unwrap();
     for _ in 0..5 {
@@ -862,7 +899,10 @@ fn perf_saved_after_page() {
         let start = std::time::Instant::now();
         let actual = Timeline::fetch_saved(&path, "agent", &request).unwrap();
         let elapsed = start.elapsed();
-        eprintln!("saved after 2 of 8192: {elapsed:?}, decoded/metadata {:?}", storage::take_read_counts());
+        eprintln!(
+            "saved after 2 of 8192: {elapsed:?}, decoded/metadata {:?}",
+            storage::take_read_counts()
+        );
         assert_eq!(actual, expected);
     }
 }
@@ -878,18 +918,55 @@ fn perf_saved_distant_cursors() {
         timeline.append(json!({"type":"user_message","text":seq.to_string()}), &opts);
     }
     timeline.persist(&path, "agent").unwrap();
-    for (direction, seq) in [("after", 0), ("after", 4096), ("before", 4), ("before", 4096)] {
-        let request = json!({"direction":direction,"cursor":{"epoch":timeline.epoch(),"seq":seq},"limit":2});
+    for (direction, seq) in [
+        ("after", 0),
+        ("after", 4096),
+        ("before", 4),
+        ("before", 4096),
+    ] {
+        let request =
+            json!({"direction":direction,"cursor":{"epoch":timeline.epoch(),"seq":seq},"limit":2});
         let expected = timeline.fetch(&request);
         for _ in 0..5 {
             storage::take_read_counts();
             let start = std::time::Instant::now();
             let actual = Timeline::fetch_saved(&path, "agent", &request).unwrap();
             let elapsed = start.elapsed();
-            eprintln!("saved {direction} at {seq}/8192: {elapsed:?}, decoded/metadata {:?}", storage::take_read_counts());
+            eprintln!(
+                "saved {direction} at {seq}/8192: {elapsed:?}, decoded/metadata {:?}",
+                storage::take_read_counts()
+            );
             assert_eq!(actual, expected);
         }
     }
+}
+
+#[test]
+fn omp_request_suffix_does_not_hide_the_last_answer_or_escape_the_turn_boundary() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("timeline.sqlite3");
+    let mut full = Timeline::new();
+    full.append(
+        json!({"type":"assistant_message","text":"answer","messageId":"m"}),
+        &options(),
+    );
+    for _ in 0..RESIDENT_ROWS {
+        full.append(json!({"type":"user_message","text":"steer"}), &options());
+    }
+    full.append(
+        json!({"type":"assistant_message","text":"","messageId":"m",
+        "ompRequest":{"totalTokens":72}}),
+        &options(),
+    );
+    full.persist(&path, "agent")?;
+    let loaded = Timeline::load(&path, "agent")?;
+    let saved = Timeline::open_saved(&path, "agent")?;
+    for view in [&full, &loaded, &saved] {
+        assert_eq!(view.last_assistant_message()?.as_deref(), Some("answer"));
+        assert_eq!(view.last_assistant_message_from(1)?, None);
+        assert_eq!(view.last_item()?.unwrap()["ompRequest"]["totalTokens"], 72);
+    }
+    Ok(())
 }
 
 #[test]
@@ -898,21 +975,39 @@ fn projected_size_and_repair_answer_use_positions_not_source_sequences() {
     let path = dir.path().join("timeline.sqlite3");
     let opts = options();
     let mut full = Timeline::new();
-    full.append(json!({"type":"tool_call","callId":"build","status":"running"}), &opts);
-    full.append(json!({"type":"assistant_message","text":"first answer"}), &opts);
+    full.append(
+        json!({"type":"tool_call","callId":"build","status":"running"}),
+        &opts,
+    );
+    full.append(
+        json!({"type":"assistant_message","text":"first answer"}),
+        &opts,
+    );
     for _ in 0..RESIDENT_ROWS + 4 {
         full.append(json!({"type":"user_message","text":"retry"}), &opts);
     }
-    full.append(json!({"type":"tool_call","callId":"build","status":"completed"}), &opts);
+    full.append(
+        json!({"type":"tool_call","callId":"build","status":"completed"}),
+        &opts,
+    );
     let count = full.items().len();
     assert!(count < (full.next_seq() - 1) as usize);
     full.persist(&path, "agent").unwrap();
     let loaded = Timeline::load(&path, "agent").unwrap();
     for (sql, expected) in [
-        ("UPDATE timeline_rows SET row_json=json_set(row_json,'$.timestamp',null) WHERE position=0", false),
-        ("UPDATE timeline_rows SET row_json=json_set(row_json,'$.timestamp','fixed') WHERE position=0", true),
+        (
+            "UPDATE timeline_rows SET row_json=json_set(row_json,'$.timestamp',null) WHERE position=0",
+            false,
+        ),
+        (
+            "UPDATE timeline_rows SET row_json=json_set(row_json,'$.timestamp','fixed') WHERE position=0",
+            true,
+        ),
     ] {
-        rusqlite::Connection::open(&path).unwrap().execute(sql, []).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(sql, [])
+            .unwrap();
         let snapshot = Timeline::open_saved(&path, "agent").unwrap();
         assert_eq!(snapshot.checked_len().is_ok(), expected);
         assert_eq!(snapshot.all_items().is_ok(), expected);
@@ -920,13 +1015,19 @@ fn projected_size_and_repair_answer_use_positions_not_source_sequences() {
     let saved = Timeline::open_saved(&path, "agent").unwrap();
     for view in [&full, &loaded, &saved] {
         assert_eq!(view.checked_len().unwrap(), count);
-        assert_eq!(view.last_assistant_message_from(1).unwrap().as_deref(), Some("first answer"));
+        assert_eq!(
+            view.last_assistant_message_from(1).unwrap().as_deref(),
+            Some("first answer")
+        );
         for after in [2, count, count + 1] {
             assert_eq!(view.last_assistant_message_from(after).unwrap(), None);
         }
     }
     full.append(json!({"type":"assistant_message","text":"repaired"}), &opts);
-    assert_eq!(full.last_assistant_message_from(count).unwrap().as_deref(), Some("repaired"));
+    assert_eq!(
+        full.last_assistant_message_from(count).unwrap().as_deref(),
+        Some("repaired")
+    );
 }
 
 #[test]
@@ -944,7 +1045,8 @@ fn saved_after_keeps_late_tools_and_disordered_ranges_across_span_cutoff() {
     let snapshot = Timeline::open_saved(&path, "agent").unwrap();
     for seq in (0..=132).step_by(3) {
         for limit in [1, 2, 8, 16] {
-            let page = json!({"direction":"after","cursor":{"epoch":"spans","seq":seq},"limit":limit});
+            let page =
+                json!({"direction":"after","cursor":{"epoch":"spans","seq":seq},"limit":limit});
             assert_eq!(snapshot.page(&page).unwrap(), full.fetch(&page), "{page}");
         }
     }
@@ -958,7 +1060,10 @@ fn perf_saved_projection_count() {
     let opts = options();
     let mut timeline = Timeline::new();
     for n in 0..4096 {
-        timeline.append(json!({"type":"user_message","text":format!("prompt {n}")}), &opts);
+        timeline.append(
+            json!({"type":"user_message","text":format!("prompt {n}")}),
+            &opts,
+        );
     }
     timeline.persist(&path, "agent").unwrap();
     for trial in 0..5 {
@@ -966,7 +1071,11 @@ fn perf_saved_projection_count() {
             storage::take_read_counts();
             let start = std::time::Instant::now();
             let saved = Timeline::open_saved(&path, "agent").unwrap();
-            let count = if materialize { saved.all_items().unwrap().len() } else { saved.checked_len().unwrap() };
+            let count = if materialize {
+                saved.all_items().unwrap().len()
+            } else {
+                saved.checked_len().unwrap()
+            };
             let elapsed = start.elapsed();
             let (decoded, _) = storage::take_read_counts();
             eprintln!("saved count materialize={materialize}: {elapsed:?}, decoded {decoded}");
@@ -976,7 +1085,8 @@ fn perf_saved_projection_count() {
     }
     let db = rusqlite::Connection::open(&path).unwrap();
     for _ in 0..5 {
-        db.execute_batch("DROP INDEX timeline_wide_spans; DROP INDEX timeline_invalid_items").unwrap();
+        db.execute_batch("DROP INDEX timeline_wide_spans; DROP INDEX timeline_invalid_items")
+            .unwrap();
         let start = std::time::Instant::now();
         let saved = Timeline::open_saved(&path, "agent").unwrap();
         let elapsed = start.elapsed();
@@ -998,7 +1108,7 @@ fn saved_after_uses_first_qualifying_range_and_preserves_display_order() {
         (15, 14, 21, &[(14, 21)]), // Range reaches past the checkpoint's max.
         (15, 4, 19, &[(4, 5), (18, 19)]), // Both sides of the catch-up window.
         (15, 16, 17, &[(16, 17)]), // Wholly beyond max.
-        (2, 1, 2, &[(1, 2)]), // Wholly before min.
+        (2, 1, 2, &[(1, 2)]),      // Wholly before min.
     ];
     let rows: Vec<_> = inputs
         .iter()
@@ -1041,7 +1151,11 @@ fn saved_after_uses_first_qualifying_range_and_preserves_display_order() {
             .collect();
         assert_eq!(selected, positions, "{page}");
         assert_eq!(
-            (actual["startSeq"].as_i64(), actual["endSeq"].as_i64(), actual["hasNewer"].as_bool().unwrap()),
+            (
+                actual["startSeq"].as_i64(),
+                actual["endSeq"].as_i64(),
+                actual["hasNewer"].as_bool().unwrap()
+            ),
             bounds,
             "{page}"
         );
@@ -1056,11 +1170,13 @@ fn saved_before_decodes_only_page_rows_even_with_nonmonotonic_starts() {
         .into_iter()
         .chain((20..620).map(|seq| (seq, seq)))
         .chain([(7, 100), (11, 11), (5, 5), (9, 9), (13, 13)])
-        .map(|(start, end)| json!({
-            "seq":end,"seqStart":start,"seqEnd":end,
-            "sourceSeqRanges":[{"startSeq":start,"endSeq":end}],
-            "timestamp":"time","item":{"type":"user_message","text":start.to_string()}
-        }))
+        .map(|(start, end)| {
+            json!({
+                "seq":end,"seqStart":start,"seqEnd":end,
+                "sourceSeqRanges":[{"startSeq":start,"endSeq":end}],
+                "timestamp":"time","item":{"type":"user_message","text":start.to_string()}
+            })
+        })
         .collect();
     let mut timeline = Timeline::seed(&json!({"epoch":"ranges","rows":rows})).unwrap();
     timeline.persist(&path, "agent").unwrap();
@@ -1074,7 +1190,8 @@ fn saved_before_decodes_only_page_rows_even_with_nonmonotonic_starts() {
         (10, u64::MAX, 4),
         (i64::MAX, 2, 2),
     ] {
-        let page = json!({"direction":"before","cursor":{"epoch":"ranges","seq":seq},"limit":limit});
+        let page =
+            json!({"direction":"before","cursor":{"epoch":"ranges","seq":seq},"limit":limit});
         storage::take_read_counts();
         assert_eq!(saved.page(&page).unwrap(), timeline.fetch(&page), "{page}");
         assert_eq!(storage::take_read_counts(), (count, count), "{page}");
@@ -1163,7 +1280,8 @@ fn legacy_checkpoint_page_upgrade_preserves_snapshot_and_checks_skipped_metadata
         expected
     );
     assert_eq!(storage::take_read_counts(), (1, 12));
-    let before = json!({"direction":"before","cursor":{"epoch":timeline.epoch(),"seq":10},"limit":1});
+    let before =
+        json!({"direction":"before","cursor":{"epoch":timeline.epoch(),"seq":10},"limit":1});
     assert_eq!(
         Timeline::fetch_saved(&path, "agent", &before).unwrap(),
         timeline.fetch(&before)
@@ -1310,26 +1428,33 @@ fn saved_page_index_rejects_corrupt_current_metadata() {
     assert!(Timeline::load(&path, "agent").is_err());
 
     // An older candidate needs valid metadata, but its body is not read.
-    database.execute(
-        "UPDATE timeline_rows SET row_json = json_set(?1, '$.timestamp', 0) WHERE position = 0",
-        [original.to_string()],
-    ).unwrap();
+    database
+        .execute(
+            "UPDATE timeline_rows SET row_json = json_set(?1, '$.timestamp', 0) WHERE position = 0",
+            [original.to_string()],
+        )
+        .unwrap();
     assert_eq!(
         Timeline::fetch_saved(&path, "agent", &before).unwrap(),
         timeline.fetch(&before)
     );
-    let selects_corrupt = json!({"direction":"before","cursor":{"epoch":"epoch","seq":2},"limit":1});
+    let selects_corrupt =
+        json!({"direction":"before","cursor":{"epoch":"epoch","seq":2},"limit":1});
     assert!(Timeline::fetch_saved(&path, "agent", &selects_corrupt).is_err());
 
     // A negative position can hide a gap from the maximum/count check alone.
-    database.execute(
-        "UPDATE timeline_rows SET row_json = ?1 WHERE position = 0",
-        [original.to_string()],
-    ).unwrap();
-    database.execute_batch(
-        "PRAGMA ignore_check_constraints = ON;
+    database
+        .execute(
+            "UPDATE timeline_rows SET row_json = ?1 WHERE position = 0",
+            [original.to_string()],
+        )
+        .unwrap();
+    database
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
          UPDATE timeline_rows SET position = -1 WHERE position = 0;",
-    ).unwrap();
+        )
+        .unwrap();
     assert!(Timeline::fetch_saved(&path, "agent", &before).is_err());
 }
 
@@ -1436,6 +1561,10 @@ fn bounded_agent_timeline_reads_older_rows_from_storage() {
     ] {
         assert_eq!(bounded.page(&page).unwrap(), full.fetch(&page), "{page}");
     }
+    let distant = json!({"direction":"before","cursor":{"epoch":"epoch","seq":10},"limit":2});
+    storage::take_read_counts();
+    assert_eq!(bounded.page(&distant).unwrap(), full.fetch(&distant));
+    assert_eq!(storage::take_read_counts(), (2, 2));
     let search = json!({"query":"target"});
     assert_eq!(
         bounded.search(&search).unwrap(),

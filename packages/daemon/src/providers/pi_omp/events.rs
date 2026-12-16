@@ -184,6 +184,28 @@ impl BackgroundTool {
     }
 }
 
+// agent_end may omit messages. Keep the outcome, not the entire last
+// response and its tool arguments, while the tools run.
+enum AssistantOutcome {
+    Completed,
+    Interrupted,
+    Failed(String),
+}
+
+impl AssistantOutcome {
+    fn from_message(family: &str, message: &Value) -> Self {
+        if family == "omp" && string(&message["stopReason"]).eq_ignore_ascii_case("aborted") {
+            Self::Interrupted
+        } else if first(&[&message["errorMessage"]]).is_some()
+            || (family == "omp" && message["stopReason"] == "error")
+        {
+            Self::Failed(terminal_error(family, message))
+        } else {
+            Self::Completed
+        }
+    }
+}
+
 pub struct Mapper {
     family: String,
     provider: String,
@@ -199,7 +221,7 @@ pub struct Mapper {
     /// Effective descriptor patches last sent on this runtime's event stream.
     subagent_descriptors: HashMap<String, serde_json::Map<String, Value>>,
     settled: Vec<Value>,
-    terminal: Option<Value>,
+    terminal: Option<AssistantOutcome>,
     /// OMP can stop before a follow-up model call, leaving a successful
     /// tool call as the last assistant message instead of a provider error.
     cost_refusal: Option<String>,
@@ -536,6 +558,10 @@ impl Mapper {
             .map(|row| self.timeline(row))
             .collect()
     }
+    pub(super) fn undispatched_requests(&mut self) -> Vec<Value> {
+        let items = self.omp_streams.undispatched();
+        self.stream_events(items)
+    }
     fn stream_events(&self, items: Vec<Value>) -> Vec<Value> {
         items
             .into_iter()
@@ -857,7 +883,20 @@ impl Mapper {
                 out.push(event);
             }
             "agent_start"=>{self.started=true;out.extend(self.take_no_turn_rows());if let Some(id)=frame["sessionId"].as_str(){out.push(json!({"type":"thread_started","provider":self.provider,"sessionId":id}));}},
-            "turn_start"=>{if self.suppress_next_start{self.suppress_next_start=false;}else if self.family=="omp"||!self.turn_started{out.push(self.event("turn_started"));}self.started=true;self.turn_started=true;out.extend(self.take_no_turn_rows());},
+            "turn_end" if self.family == "omp" => out.extend(self.undispatched_requests()),
+            "turn_start"=>{
+                if self.family == "omp" {
+                    out.extend(self.undispatched_requests());
+                }
+                if self.suppress_next_start {
+                    self.suppress_next_start = false;
+                } else if self.family == "omp" || !self.turn_started {
+                    out.push(self.event("turn_started"));
+                }
+                self.started = true;
+                self.turn_started = true;
+                out.extend(self.take_no_turn_rows());
+            },
             "thinking_level_changed" => {
                 let omp = self.family == "omp";
                 let level = if omp { super::thinking_selector(frame) } else { &frame["level"] };
@@ -890,7 +929,18 @@ impl Mapper {
                     return out;
                 }
                 match string(&message["role"]){
-                    "assistant"=>{if self.family=="omp"{let items=self.omp_streams.finish(frame);out.extend(self.stream_events(items));}else{out.extend(self.cumulative(message));self.assistant=None;self.stream_text.clear();self.stream_thinking.clear();}self.terminal=Some(message.clone());},
+                    "assistant"=>{
+                        if self.family == "omp" {
+                            let items = self.omp_streams.finish(frame);
+                            out.extend(self.stream_events(items));
+                        } else {
+                            out.extend(self.cumulative(message));
+                            self.assistant = None;
+                            self.stream_text.clear();
+                            self.stream_thinking.clear();
+                        }
+                        self.terminal = Some(AssistantOutcome::from_message(&self.family, message));
+                    },
                     "custom"=>{let changes=if self.family=="omp"{self.extensions.omp_custom(message)}else{self.extensions.custom(message)};out.extend(self.subagents(changes));let id=format!("{}-custom-{}",self.provider,Uuid::new_v4());if let Some(mut item)=custom_item(&self.family,message,&id){if self.family=="omp"&&item["type"]=="user_message"{if let Some((text,client))=self.take_omp_client(string(&item["text"])){item["text"]=json!(text);put(&mut item,"clientMessageId",client.as_deref());}else{return out;}}
                         // What an extension posts while its command runs is that command's reply.
                         if self.turn.is_some()&&!self.started&&item["metadata"]["customType"].is_string(){let text=string(&item["detail"]["text"]).to_owned();self.no_turn_output.push((text,Some(item)));}else{out.push(self.timeline(item));}}},
@@ -1036,7 +1086,8 @@ impl Mapper {
                 if self.family!="omp"&&kind=="agent_end"&&frame.get("willRetry").is_some(){self.settled=array(&frame["messages"]).to_vec();return out;}
                 let messages=if kind=="agent_settled"{&self.settled[..]}else{array(&frame["messages"])};
                 let last = messages.iter().rev().find(|m| m["role"] == "assistant")
-                    .or(self.terminal.as_ref());
+                    .map(|message| AssistantOutcome::from_message(&self.family, message))
+                    .or(self.terminal.take());
                 if self.family == "omp" && last.is_none() && !self.started {
                     return out;
                 }
@@ -1044,16 +1095,20 @@ impl Mapper {
                 if let Some(refusal) = self.cost_refusal.take() {
                     e["type"] = json!("turn_failed");
                     e["error"] = Value::String(refusal);
-                } else if let Some(last) = last {
-                    if self.family == "omp" && string(&last["stopReason"]).eq_ignore_ascii_case("aborted") {
-                        e["type"] = json!("turn_canceled");
-                        e["reason"] = json!("interrupted");
-                    } else if first(&[&last["errorMessage"]]).is_some() || (self.family == "omp" && last["stopReason"] == "error") {
-                        e["type"] = json!("turn_failed");
-                        e["error"] = json!(terminal_error(&self.family, last));
-                    }
+                } else if let Some(AssistantOutcome::Failed(error)) = last {
+                    e["type"] = json!("turn_failed");
+                    e["error"] = Value::String(error);
+                } else if matches!(last, Some(AssistantOutcome::Interrupted)) {
+                    e["type"] = json!("turn_canceled");
+                    e["reason"] = json!("interrupted");
                 }
-                if e["type"]!="turn_completed"{out.extend(self.cancel_work());}self.end_turn();out.push(e);
+                if e["type"] == "turn_completed" {
+                    out.extend(self.undispatched_requests());
+                } else {
+                    out.extend(self.cancel_work());
+                }
+                self.end_turn();
+                out.push(e);
             }
             "process_exit"=>{let mut e=self.event("turn_failed");e["sessionEnded"]=json!(true);e["error"]=json!(frame["error"].as_str().unwrap_or("Provider process exited"));out.extend(self.close_work());self.end_turn();out.push(e);},
             _ if self.family == "omp" => {
@@ -1077,7 +1132,7 @@ impl Mapper {
             self.permissions.withdraw_all();
         }
         let calls: Vec<_> = self.tools.drain().collect();
-        let mut out = Vec::new();
+        let mut out = self.undispatched_requests();
         for (id, (name, args)) in calls {
             out.extend(self.tool_events(
                 ToolCall {
@@ -1212,7 +1267,7 @@ impl Mapper {
                         )
                     });
                 let request = if self.family == "omp" {
-                    self.omp_streams.request(message)
+                    self.omp_streams.request(message, &id)
                 } else {
                     None
                 };
@@ -1228,9 +1283,12 @@ impl Mapper {
                     }) {
                         event["item"]["ompRequest"] = facts;
                     } else {
-                        out.push(
-                            self.timeline(json!({"type":"reasoning","text":"","ompRequest":facts})),
-                        );
+                        let mut item = json!({"type":"reasoning","text":""});
+                        item["ompRequest"] = facts;
+                        if self.native_ids {
+                            item["messageId"] = Value::String(id);
+                        }
+                        out.push(self.timeline(item));
                     }
                 }
             }
@@ -1329,19 +1387,26 @@ fn terminal_error(family: &str, message: &Value) -> String {
     if let (Some(p), Some(m)) = (first(&[&message["provider"]]), first(&[&message["model"]])) {
         details.insert(usize::min(1, details.len()), format!("model={p}/{m}"));
     }
-    let partial = array(&message["content"])
+    let mut chars = array(&message["content"])
         .iter()
-        .filter_map(|b| match string(&b["type"]) {
-            "text" => b["text"].as_str(),
-            _ => None,
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .enumerate()
+        .flat_map(|(index, text)| {
+            let separator = if index == 0 { "" } else { "\n\n" };
+            separator.chars().chain(text.chars())
         })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !partial.trim().is_empty() {
-        details.push(format!(
-            "partial={}",
-            json!(partial.trim().chars().take(500).collect::<String>())
-        ));
+        .skip_while(|c| c.is_whitespace());
+    let partial: String = chars.by_ref().take(500).collect();
+    if !partial.is_empty() {
+        // Retain separators at the clipping boundary only for internal whitespace.
+        let partial =
+            if partial.ends_with(char::is_whitespace) && !chars.any(|c| !c.is_whitespace()) {
+                partial.trim_end()
+            } else {
+                &partial
+            };
+        details.push(format!("partial={}", json!(partial)));
     }
     let headline = first(&[&message["errorMessage"]])
         .map(str::trim)

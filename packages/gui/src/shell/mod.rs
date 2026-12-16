@@ -610,7 +610,27 @@ impl PsessShell {
                         let previous = j::text(payload, "previousHostId");
                         let next = j::text(payload, "hostId");
                         if !previous.is_empty() && !next.is_empty() {
-                            self.data.layout.remap_server(previous, next);
+                            let moved = self.data.layout.remap_server(previous, next);
+                            for (old, new) in moved {
+                                if self.data.marked_child_tabs.remove(&old) {
+                                    self.data.marked_child_tabs.insert(new.clone());
+                                }
+                                if self.data.dirty.remove(&old) {
+                                    self.data.dirty.insert(new.clone());
+                                }
+                                let Some(mut panel) = self.data.panels.remove(&old) else {
+                                    continue;
+                                };
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    self.data.panels.entry(new)
+                                {
+                                    panel.target.server_id = next.to_owned();
+                                    panels::retarget(cx, &panel);
+                                    slot.insert(panel);
+                                } else {
+                                    panels::release(cx, &panel, &mut self.data.focus_scope);
+                                }
+                            }
                             self.invalidate_layout(cx);
                         }
                     }
@@ -983,7 +1003,10 @@ impl PsessShell {
         for widget in [
             self.data.search.as_ref(),
             self.data.header_git.as_ref().filter(|_| shown),
-            self.data.header_open_in.as_ref().filter(|_| shown || completion),
+            self.data
+                .header_open_in
+                .as_ref()
+                .filter(|_| shown || completion),
         ]
         .into_iter()
         .flatten()
@@ -1392,7 +1415,8 @@ pub fn response_message(result: &Result<Value, CoreError>) -> Option<String> {
 
 impl Data {
     fn window_hidden(&self) -> bool {
-        self.zero_sized || self.close_approved
+        self.zero_sized
+            || self.close_approved
             || window_state(&self.window_id) == Some(WindowState::Dormant)
     }
 
@@ -1426,13 +1450,20 @@ impl Data {
         let mut visible = chrome::visible_tabs(self, explorer.as_deref());
         if revision.window_hidden || revision.asleep {
             visible.retain(|key| {
-                let kind = self.layout.target(key).and_then(|t| panels::root_kind(&t.kind));
+                let kind = self
+                    .layout
+                    .target(key)
+                    .and_then(|t| panels::root_kind(&t.kind));
                 match kind {
                     Some(panels::RootKind::Git) => false,
                     Some(panels::RootKind::Logs | panels::RootKind::Terminal) => {
                         // A real app switch, not focus loss to a permission dialog.
                         !revision.window_hidden
-                            && !cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
+                            && !cfg!(any(
+                                target_os = "android",
+                                target_os = "ios",
+                                target_arch = "wasm32"
+                            ))
                     }
                     _ => true,
                 }

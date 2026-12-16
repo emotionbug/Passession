@@ -279,7 +279,19 @@ pub(super) fn set_output_visible(cx: &mut Cx, panel: &Panel, visible: bool) {
 }
 
 /// Presentation changes (`PanelActivity` visible/focused), applied only on change.
-pub fn set_activity(cx: &mut Cx, panel: &mut Panel, visible: bool, focused: bool) {
+pub fn set_activity(
+    cx: &mut Cx,
+    panel: &mut Panel,
+    visible: bool,
+    focused: bool,
+    focus_scope: &mut super::shortcuts::FocusScope,
+) {
+    if panel.kind == RootKind::Chat
+        && ((panel.visible && !visible) || (panel.focused && !focused))
+        && let Some(owner) = panel.widget.as_chat_panel().release_find_focus(cx)
+    {
+        focus_scope.update(owner, None);
+    }
     if panel.visible != visible {
         panel.visible = visible;
         match panel.kind {
@@ -311,12 +323,7 @@ pub fn set_activity(cx: &mut Cx, panel: &mut Panel, visible: bool, focused: bool
 }
 
 /// Tab close: release terminal input or a chat tab's selective subscription and create handoff.
-pub fn release(
-    cx: &mut Cx,
-    ui: &UiContext,
-    panel: &Panel,
-    focus_scope: &mut super::shortcuts::FocusScope,
-) {
+pub fn release(cx: &mut Cx, panel: &Panel, focus_scope: &mut super::shortcuts::FocusScope) {
     if panel.kind == RootKind::Git {
         panel.widget.as_git_panel().set_visible(cx, false);
         return;
@@ -329,23 +336,12 @@ pub fn release(
         }
         return;
     }
-    let target = &panel.target;
-    if panel.kind != RootKind::Chat {
-        return;
-    }
-    // Also release any nested sheet views before the root is dropped.
-    panel.widget.as_chat_panel().set_visible(cx, false);
-    let id = target.id.clone().unwrap_or_default();
-    if target.kind == "provider_subagent" {
-        timeline::release_subagent(
-            cx,
-            ui,
-            &target.server_id,
-            j::text(&target.data, "parentAgentId"),
-            &id,
-        );
-    } else {
-        timeline::release_session(cx, ui, &target.server_id, &id);
+    if panel.kind == RootKind::Chat {
+        let chat = panel.widget.as_chat_panel();
+        if let Some(owner) = chat.release_find_focus(cx) {
+            focus_scope.update(owner, None);
+        }
+        chat.release(cx);
     }
 }
 

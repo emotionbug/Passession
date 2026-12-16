@@ -19,8 +19,8 @@ struct HostRecord {
     server_info: Value,
 }
 
-/// `(host, parent agent, provider subagent)`.
-type SubagentKey = (String, String, String);
+/// Lookups during painting borrow all three keys: host, parent, child.
+type HiddenSubagents = HashMap<String, HashMap<String, HashSet<String>>>;
 
 struct SessionView {
     key: SessionKey,
@@ -45,7 +45,7 @@ pub struct TimelineStore {
     /// "Delete finished subagents" could only hide, because their daemon lacks
     /// `providerSubagentDelete`. App-wide for this app session; a later
     /// `running` descriptor for the child (it ran again) brings it back.
-    hidden_subagents: HashSet<SubagentKey>,
+    hidden_subagents: HiddenSubagents,
 }
 
 thread_local! {
@@ -89,7 +89,7 @@ impl TimelineStore {
             app_visible: true,
             views: HashMap::new(),
             windows: HashMap::new(),
-            hidden_subagents: HashSet::new(),
+            hidden_subagents: HashMap::new(),
         }
     }
 
@@ -113,30 +113,33 @@ impl TimelineStore {
             agent_id: parent_agent_id.to_owned(),
             subagent_id: None,
         };
-        let descriptors = self
+        let running: HashSet<_> = self
             .sessions
             .get(&parent)
-            .map(|s| s.subagents.as_slice())
-            .unwrap_or_default();
-        for id in ids {
-            let running = descriptors
-                .iter()
-                .any(|d| get(d, "id") == id && get(d, "status") == "running");
-            if !running {
-                self.hidden_subagents.insert((
-                    host_id.to_owned(),
-                    parent_agent_id.to_owned(),
-                    id.to_owned(),
-                ));
-            }
+            .into_iter()
+            .flat_map(|s| s.subagents.iter())
+            .filter(|child| child["status"] == "running")
+            .filter_map(|child| child["id"].as_str())
+            .collect();
+        let mut hidden = ids
+            .into_iter()
+            .filter(|id| !running.contains(id))
+            .peekable();
+        if hidden.peek().is_some() {
+            self.hidden_subagents
+                .entry(parent.host_id)
+                .or_default()
+                .entry(parent.agent_id)
+                .or_default()
+                .extend(hidden.map(str::to_owned));
         }
     }
 
     pub fn subagent_hidden(&self, host_id: &str, parent_agent_id: &str, id: &str) -> bool {
-        // Borrowed lookup without building an owned key per row.
         self.hidden_subagents
-            .iter()
-            .any(|(h, p, s)| h == host_id && p == parent_agent_id && s == id)
+            .get(host_id)
+            .and_then(|parents| parents.get(parent_agent_id))
+            .is_some_and(|ids| ids.contains(id))
     }
 
     /// provider-store.ts `applyUpdate`: an upsert reporting `running` returns
@@ -151,17 +154,29 @@ impl TimelineStore {
     }
 
     /// provider-store.ts `replaceList`: the same rule for a listed child.
-    fn note_subagent_list(&mut self, host_id: &str, parent_agent_id: &str, body: &Value) {
-        for child in list(get(body, "subagents")) {
-            self.unhide_if_running(host_id, parent_agent_id, child);
+    fn note_subagent_list(&mut self, host_id: &str, parent_agent_id: &str, children: &[Value]) {
+        if self
+            .hidden_subagents
+            .get(host_id)
+            .is_some_and(|parents| parents.contains_key(parent_agent_id))
+        {
+            for child in children {
+                self.unhide_if_running(host_id, parent_agent_id, child);
+            }
         }
     }
 
     fn unhide_if_running(&mut self, host_id: &str, parent_agent_id: &str, child: &Value) {
-        if get(child, "status") == "running" && !self.hidden_subagents.is_empty() {
-            let id = str_of(get(child, "id"));
-            self.hidden_subagents
-                .retain(|(h, p, s)| !(h == host_id && p == parent_agent_id && s == id));
+        if child["status"] == "running"
+            && let Some(parents) = self.hidden_subagents.get_mut(host_id)
+            && let Some(ids) = parents.get_mut(parent_agent_id)
+            && ids.remove(str_of(&child["id"]))
+            && ids.is_empty()
+        {
+            parents.remove(parent_agent_id);
+            if parents.is_empty() {
+                self.hidden_subagents.remove(host_id);
+            }
         }
     }
 
@@ -174,7 +189,11 @@ impl TimelineStore {
         f: impl FnOnce(&mut ChatSession, &mut Io) -> R,
     ) -> Option<R> {
         let core = self.core.clone()?;
-        let server_info = self.server_info(&key.host_id);
+        let server_info = self
+            .hosts
+            .get(&key.host_id)
+            .map(|h| &h.server_info)
+            .unwrap_or(&Value::Null);
         let create_handoff = !key.is_subagent()
             && composer_bridge::create_handoff_active(&key.host_id, &key.agent_id);
         let session = self.sessions.get_mut(key)?;
@@ -182,9 +201,10 @@ impl TimelineStore {
         let mut io = Io {
             cx,
             core: &core,
-            server_info: &server_info,
+            server_info,
             requests: &mut self.requests,
             timer_sessions: &mut self.timer_sessions,
+            replies: Default::default(),
             effects,
             create_handoff,
         };
@@ -315,6 +335,10 @@ impl TimelineStore {
         }
     }
 
+    pub(super) fn view_matches(&self, view: u64, key: &SessionKey) -> bool {
+        self.views.get(&view).is_some_and(|v| &v.key == key)
+    }
+
     pub fn release_view(&mut self, cx: &mut Cx, view: u64) {
         let Some(view) = self.views.remove(&view) else {
             return;
@@ -331,10 +355,24 @@ impl TimelineStore {
         }
     }
 
-    fn release_window_session(&mut self, cx: &mut Cx, window: &str, key: &SessionKey) {
-        self.views
-            .retain(|_, view| view.window_id != window || view.key != *key);
-        self.release_unviewed(cx, key);
+    fn release_window(&mut self, cx: &mut Cx, window: &str) {
+        self.windows.remove(window);
+        let keys: HashSet<_> = self
+            .views
+            .extract_if(|_, view| view.window_id == window)
+            .map(|(_, view)| view.key)
+            .collect();
+        for key in keys {
+            self.release_unviewed(cx, &key);
+        }
+    }
+
+    pub(super) fn cancel_search(&mut self, id: &RequestId) {
+        if self.requests.remove(id).is_some()
+            && let Some(core) = &self.core
+        {
+            core.cancel_request(id);
+        }
     }
 
     fn set_window_visible(&mut self, cx: &mut Cx, window: &str, visible: bool) {
@@ -433,6 +471,10 @@ impl TimelineStore {
                 let Some(route) = self.requests.remove(request_id) else {
                     return;
                 };
+                if matches!(&route.pending, Pending::Action(_, replies) if replies.strong_count() == 0)
+                {
+                    return;
+                }
                 // Domain rejections (accepted:false, error, success:false) are failures.
                 let result = match result {
                     Ok(payload) => match response_error(payload, &route.request_type) {
@@ -441,24 +483,31 @@ impl TimelineStore {
                     },
                     Err(error) => Err(error.clone()),
                 };
-                let key = route.key.clone();
-                if matches!(route.pending, Pending::Subagents)
-                    && let Ok(body) = &result
-                {
-                    self.note_subagent_list(&key.host_id, &key.agent_id, body);
-                }
-                self.with_session(cx, effects, &key, |s, io| match route.pending {
-                    Pending::Membership { generation } => {
-                        s.on_membership_response(io, request_id, generation, result)
+                let key = route.key;
+                let listed = self.with_session(cx, effects, &key, |s, io| {
+                    match route.pending {
+                        Pending::Membership { generation } => {
+                            s.on_membership_response(io, request_id, generation, result)
+                        }
+                        Pending::Fetch {
+                            direction,
+                            force_replace,
+                            generation,
+                        } => {
+                            s.on_fetch(io, request_id, direction, force_replace, generation, result)
+                        }
+                        Pending::Subagents => return s.on_subagents(request_id, result),
+                        Pending::Action(kind, replies) => {
+                            if let Some(replies) = replies.upgrade() {
+                                s.on_action(kind, result, &replies);
+                            }
+                        }
                     }
-                    Pending::Fetch {
-                        direction,
-                        force_replace,
-                        generation,
-                    } => s.on_fetch(io, request_id, direction, force_replace, generation, result),
-                    Pending::Subagents => s.on_subagents(result),
-                    Pending::Action(kind) => s.on_action(kind, result),
+                    None
                 });
+                if let Some(Some(children)) = listed {
+                    self.note_subagent_list(&key.host_id, &key.agent_id, &children);
+                }
             }
             CoreEvent::State { .. } | CoreEvent::Error { .. } => {}
         }
@@ -484,24 +533,31 @@ impl TimelineStore {
                 view.key.host_id = next.to_owned();
             }
         }
-        if self.hidden_subagents.iter().any(|(h, _, _)| h == previous) {
-            self.hidden_subagents = std::mem::take(&mut self.hidden_subagents)
-                .into_iter()
-                .map(|(h, p, s)| (if h == previous { next.to_owned() } else { h }, p, s))
-                .collect();
+        if let Some(moved) = self.hidden_subagents.remove(previous) {
+            let parents = self.hidden_subagents.entry(next.to_owned()).or_default();
+            for (parent, ids) in moved {
+                parents.entry(parent).or_default().extend(ids);
+            }
         }
         let moved: Vec<SessionKey> = self.keys_for_host(previous);
         for key in moved {
-            if let Some(mut session) = self.sessions.remove(&key) {
-                let mut next_key = key.clone();
-                next_key.host_id = next.to_owned();
-                session.key = next_key.clone();
-                if let Some(replaced) = self.sessions.get(&next_key) {
-                    for timer in replaced.timers() {
-                        self.timer_sessions.remove(&timer.0);
-                        cx.stop_timer(timer);
+            let mut next_key = key.clone();
+            next_key.host_id = next.to_owned();
+            if self.sessions.contains_key(&next_key) {
+                // The canonical host already has its own observation. Retire
+                // the duplicate, not the connected reader and its in-flight page.
+                for route in self.requests.values_mut() {
+                    if route.key == key && matches!(route.pending, Pending::Action(..)) {
+                        route.key = next_key.clone();
                     }
                 }
+                self.release(cx, &key);
+                self.refresh_history_hold(&next_key);
+                self.refresh_visibility(cx, &mut Vec::new(), &next_key);
+                continue;
+            }
+            if let Some(mut session) = self.sessions.remove(&key) {
+                session.key = next_key.clone();
                 for timer in session.timers() {
                     if !timer.is_empty() {
                         self.timer_sessions.insert(timer.0, next_key.clone());
@@ -611,30 +667,10 @@ pub fn set_window_visible(cx: &mut Cx, window: &str, visible: bool) {
     with_store(|store| store.set_window_visible(cx, window, visible));
 }
 
-/// Shell hook: a chat tab closed.
-pub fn release_session(cx: &mut Cx, ui: &UiContext, host_id: &str, agent_id: &str) {
-    let key = SessionKey {
-        host_id: host_id.to_owned(),
-        agent_id: agent_id.to_owned(),
-        subagent_id: None,
-    };
-    with_store(|store| store.release_window_session(cx, &ui.window_id, &key));
-}
-
-/// Shell hook: a provider-subagent tab closed.
-pub fn release_subagent(
-    cx: &mut Cx,
-    ui: &UiContext,
-    host_id: &str,
-    parent_agent_id: &str,
-    subagent_id: &str,
-) {
-    let key = SessionKey {
-        host_id: host_id.to_owned(),
-        agent_id: parent_agent_id.to_owned(),
-        subagent_id: Some(subagent_id.to_owned()),
-    };
-    with_store(|store| store.release_window_session(cx, &ui.window_id, &key));
+/// A destroyed secondary window drops its roots without closing each tab.
+/// Tray-hidden and dormant windows keep their views for reuse.
+pub(crate) fn release_window(cx: &mut Cx, window: &str) {
+    with_store(|store| store.release_window(cx, window));
 }
 
 pub fn server_info(host_id: &str) -> Value {
@@ -664,19 +700,21 @@ mod hidden_subagent_tests {
 
         store.note_subagent_update("host", &upsert("parent", "a", "completed"));
         store.note_subagent_update("host", &upsert("parent", "c", "running"));
-        store.note_subagent_list("host", "parent", &json!({"subagents": [
-            {"id": "a", "status": "completed"}, {"id": "b", "status": "failed"}, {"id": "c", "status": "running"},
-        ]}));
+        store.note_subagent_list(
+            "host",
+            "parent",
+            &[
+                json!({"id": "a", "status": "completed"}),
+                json!({"id": "b", "status": "failed"}),
+                json!({"id": "c", "status": "running"}),
+            ],
+        );
         assert!(store.subagent_hidden("host", "parent", "a"));
         assert!(store.subagent_hidden("host", "parent", "b"));
 
         store.note_subagent_update("host", &upsert("parent", "a", "running"));
         assert!(!store.subagent_hidden("host", "parent", "a"));
-        store.note_subagent_list(
-            "host",
-            "parent",
-            &json!({"subagents": [{"id": "b", "status": "running"}]}),
-        );
+        store.note_subagent_list("host", "parent", &[json!({"id": "b", "status": "running"})]);
         assert!(!store.subagent_hidden("host", "parent", "b"));
     }
 
@@ -684,10 +722,16 @@ mod hidden_subagent_tests {
     fn hidden_provider_subagents_follow_a_rekeyed_host() {
         let mut store = TimelineStore::new();
         store.hide_subagents("address", "parent", ["a"]);
+        store.hide_subagents("server", "parent", ["b"]);
+        store.hide_subagents("address", "other", ["b"]);
         let mut cx = Cx::new(Box::new(|_, _| {}));
         store.remap_host(&mut cx, &json!({"type": "host.identity_changed", "payload": {"previousHostId": "address", "hostId": "server"}}));
         assert!(store.subagent_hidden("server", "parent", "a"));
         assert!(!store.subagent_hidden("address", "parent", "a"));
+        assert!(store.subagent_hidden("server", "parent", "b"));
+        store.note_subagent_update("server", &upsert("parent", "b", "running"));
+        assert!(!store.subagent_hidden("server", "parent", "b"));
+        assert!(store.subagent_hidden("server", "other", "b"));
     }
 
     #[test]
@@ -723,6 +767,104 @@ mod queue_recovery_tests {
     use psess_gui_core::{CoreConfig, GuiCore};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn two_windows_keep_separate_results_and_closing_one_releases_only_its_views() {
+        use super::super::session::ActionKind;
+        use std::rc::Rc;
+        let dir = std::env::temp_dir().join(format!("psess-timeline-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        let mut store = TimelineStore::new();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let parent = SessionKey {
+            host_id: "server".into(),
+            agent_id: "agent".into(),
+            subagent_id: None,
+        };
+        let alias = SessionKey {
+            host_id: "address".into(),
+            ..parent.clone()
+        };
+        let child = SessionKey {
+            subagent_id: Some("child".into()),
+            ..parent.clone()
+        };
+        ui.window_id = "main".into();
+        store.ensure(&mut cx, &mut ui, &parent, 1, true);
+        store.sessions.get_mut(&parent).unwrap().agent = Arc::new(json!({"title":"canonical"}));
+        ui.window_id = "second".into();
+        store.ensure(&mut cx, &mut ui, &alias, 2, true);
+        store.ensure(&mut cx, &mut ui, &child, 3, true);
+        store.ensure(&mut cx, &mut ui, &child, 4, true);
+        store.release_view(&mut cx, 3);
+        assert!(store.sessions.contains_key(&child));
+        let mut issue = |key: &SessionKey| {
+            let inbox = Rc::new(RefCell::new(Vec::new()));
+            let id = store
+                .with_session(&mut cx, &mut ui.effects, key, |s, io| {
+                    io.replies = Rc::downgrade(&inbox);
+                    s.action(
+                        io,
+                        ActionKind::Search { token: 1 },
+                        "agent.timeline.search.request",
+                        "agent.timeline.search.response",
+                        json!({"query":"query"}),
+                    )
+                })
+                .unwrap();
+            (id, inbox)
+        };
+        let (a, one) = issue(&parent);
+        let (b, two) = issue(&alias);
+        store.remap_host(
+            &mut cx,
+            &json!({"type":"host.identity_changed","payload":{
+            "previousHostId":"address","hostId":"server"}}),
+        );
+        assert_eq!(store.sessions[&parent].agent["title"], "canonical");
+        for (request_id, seq) in [(b, 2), (a, 1)] {
+            store.on_core_event(
+                &mut cx,
+                &mut ui.effects,
+                &CoreEvent::Response {
+                    host_id: "server".into(),
+                    request_id,
+                    result: Ok(json!({"locations":[{"seq":seq}]})),
+                },
+            );
+        }
+        for (inbox, seq) in [(one, 1), (two, 2)] {
+            let answers = inbox.take();
+            assert_eq!(answers.len(), 1);
+            assert_eq!(
+                answers[0].result.as_ref().unwrap()["locations"][0]["seq"],
+                seq
+            );
+        }
+        store.set_window_visible(&mut cx, "second", false);
+        assert!(
+            store.sessions.contains_key(&child),
+            "hidden is not destroyed"
+        );
+        store.release_window(&mut cx, "second");
+        assert!(!store.sessions.contains_key(&child));
+        assert!(store.sessions.contains_key(&parent));
+        store.release_window(&mut cx, "main");
+        assert!(store.sessions.is_empty());
+        assert!(store.requests.is_empty() && store.timer_sessions.is_empty());
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overflow_recovers_missing_rows_once_across_repeated_markers() {

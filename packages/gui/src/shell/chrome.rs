@@ -697,7 +697,9 @@ fn draw_header(
     let has_scripts = workspace
         .as_ref()
         .is_some_and(|w| !j::array(w, "scripts").is_empty());
-    let header_git = !compact && !shell.data.asleep && !shell.data.window_hidden()
+    let header_git = !compact
+        && !shell.data.asleep
+        && !shell.data.window_hidden()
         && target.as_ref().is_some_and(|t| !t.cwd.is_empty());
     let mut right_widgets: Option<Rect> = None;
     let git_natural = shell.data.chrome.header_git_w;
@@ -1380,7 +1382,7 @@ fn paint_root(shell: &mut PsessShell, cx: &mut Cx2d, scope: &mut Scope, key: &st
     };
     let previous = cx.set_timer_target(panel.widget.widget_uid().0);
     shell.data.visibility_sync_pending |= !panel.visible;
-    panels::set_activity(cx, panel, true, focused);
+    panels::set_activity(cx, panel, true, focused, &mut shell.data.focus_scope);
     // A notification route asked to show what this session waits on.
     if shell.data.reveal_attention.as_deref() == Some(key) {
         shell.data.reveal_attention = None;
@@ -1432,9 +1434,15 @@ pub(super) fn sync_panel_activity(shell: &mut PsessShell, cx: &mut Cx) {
     if !std::mem::take(&mut shell.data.visibility_sync_pending) {
         return;
     }
-    if layout.revision.window_hidden || layout.revision.asleep || shell.data.compact
+    if layout.revision.window_hidden
+        || layout.revision.asleep
+        || shell.data.compact
         || shell.data.page.is_some()
-        || shell.data.layout.selected().is_none_or(|target| target.cwd.is_empty())
+        || shell
+            .data
+            .layout
+            .selected()
+            .is_none_or(|target| target.cwd.is_empty())
     {
         shell.data.hide_header(cx);
     } else if !shell.data.header_shown && shell.data.header_git.is_some() {
@@ -1445,7 +1453,7 @@ pub(super) fn sync_panel_activity(shell: &mut PsessShell, cx: &mut Cx) {
         let focused = visible && layout.focused.as_ref() == Some(key);
         if panel.visible != visible || panel.focused != focused {
             let previous = cx.set_timer_target(panel.widget.widget_uid().0);
-            panels::set_activity(cx, panel, visible, focused);
+            panels::set_activity(cx, panel, visible, focused, &mut shell.data.focus_scope);
             cx.set_timer_owner(previous);
         }
     }

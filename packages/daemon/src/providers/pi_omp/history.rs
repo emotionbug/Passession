@@ -4123,6 +4123,52 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("unavailable"));
     }
 
+    #[test]
+    fn omp_request_empty_child_messages_match_replay_by_native_id() {
+        use crate::agent::timeline::{SubagentReplay, SubagentStore};
+
+        let mut live = Mapper::new("omp", "omp");
+        let mut replay = Mapper::new("omp", "omp").native_ids();
+        let mut store = SubagentStore::default();
+        let mut history = Vec::new();
+        for stamp in [1000, 2000] {
+            let message = json!({"role":"assistant","timestamp":stamp,"content":[],
+                "stopReason":"aborted","usage":{"output":0}});
+            if stamp == 2000 {
+                let events = live.map(&json!({"type":"subagent_event","payload":{"id":"child",
+                    "event":{"type":"message_end","message":message}}}));
+                store.apply("parent", "omp", &events[0]["event"]).unwrap();
+            }
+            let mut events = replay.replay_message(&message, None);
+            history.push(subagent_row(
+                "omp",
+                "child",
+                events[0]["item"].take(),
+                None,
+                HistoryCoverage::Complete,
+            ));
+        }
+        store
+            .replay_history(
+                None,
+                "parent",
+                history.into_iter().map(Ok),
+                SubagentReplay::Child {
+                    id: "child",
+                    authoritative: false,
+                },
+            )
+            .unwrap();
+        let page = store.fetch_timeline("parent", "child", &json!({})).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0]["item"]["messageId"], rows[1]["item"]["messageId"]);
+        assert!(
+            rows.iter()
+                .all(|row| row["item"]["ompRequest"]["outputTokens"] == 0)
+        );
+    }
+
     #[tokio::test]
     async fn omp_live_child_rows_and_file_replay_share_native_ids() {
         use crate::agent::timeline::{SubagentReplay, SubagentStore};

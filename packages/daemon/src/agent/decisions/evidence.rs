@@ -137,6 +137,24 @@ fn command_passed(rows: &[Value], turn: &str, command: &str) -> bool {
         .is_some_and(|r| r["item"]["status"] == "completed" && r["item"]["detail"]["exitCode"] == 0)
 }
 
+fn final_answer<'a>(rows: &'a [Value], turn: &str) -> Option<&'a str> {
+    for row in rows.iter().rev() {
+        let item = &row["item"];
+        if item["type"] == "user_message"
+            || text(row, "turnId").is_some_and(|id| !id.is_empty() && id != turn)
+        {
+            break;
+        }
+        if row["turnId"] == turn
+            && item["type"] == "assistant_message"
+            && let Some(answer) = text(item, "text").filter(|s| !s.trim_start().is_empty())
+        {
+            return Some(answer);
+        }
+    }
+    None
+}
+
 pub(super) async fn outcome(
     manager: &AgentManager,
     id: &str,
@@ -154,13 +172,7 @@ pub(super) async fn outcome(
     let page = manager.observe_timeline(id, &json!({"limit":128})).await?;
     tokio::task::spawn_blocking(move || {
         let rows = page["rows"].as_array().context("Missing timeline")?;
-        let answer = rows.iter().rev().find_map(|r| {
-            let item = &r["item"];
-            if r["turnId"] != turn || item["type"] != "assistant_message" {
-                return None;
-            }
-            text(item, "text").filter(|s| !s.trim().is_empty())
-        });
+        let answer = final_answer(rows, &turn);
         ensure!(
             answer.is_some() || !criteria.is_empty(),
             "Missing final answer"
@@ -239,6 +251,23 @@ pub(super) async fn review(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omp_request_after_a_steer_cannot_reuse_an_earlier_decision_answer() {
+        let answer = json!({"turnId":"t","item":{"type":"assistant_message","text":"answer"}});
+        let usage = json!({"turnId":"t","item":{"type":"assistant_message","text":" ","ompRequest":{"totalTokens":12}}});
+        let mut rows = [
+            answer,
+            json!({"turnId":"t","item":{"type":"tool_call"}}),
+            usage,
+        ];
+        assert_eq!(final_answer(&rows, "t"), Some("answer"));
+        rows[1] = json!({"turnId":"t","item":{"type":"user_message","text":"try again"}});
+        assert_eq!(final_answer(&rows, "t"), None);
+        rows[1] =
+            json!({"turnId":"other","item":{"type":"reasoning","ompRequest":{"totalTokens":8}}});
+        assert_eq!(final_answer(&rows, "t"), None);
+    }
 
     #[test]
     fn goal_needs_the_latest_exact_success_in_the_same_turn() {

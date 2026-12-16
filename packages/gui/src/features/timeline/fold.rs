@@ -425,6 +425,7 @@ impl TimelineFold {
                 if let Some(previous) = self.entries.last_mut() {
                     let old = get(previous, "item");
                     let extend = get(old, "type") == kind
+                        && previous["turnId"] == row["turnId"]
                         && old.get("ompRequest").is_none()
                         && old["metadata"].get("ompStreamMessageId")
                             == item["metadata"].get("ompStreamMessageId")
@@ -439,9 +440,17 @@ impl TimelineFold {
                 if chunk.trim().is_empty() && !closes_request {
                     return;
                 }
-                let mut m = map(item).clone();
-                m.insert("text".into(), Value::String(chunk.into_owned()));
-                next_item = Some(Value::Object(m));
+                // Unchanged text is already in `row`; only rebuild the item
+                // when carriage-return normalization allocated a replacement.
+                if let Cow::Owned(clean) = chunk {
+                    let mut fields = map(item)
+                        .iter()
+                        .filter(|(key, _)| *key != "text")
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect::<JsonMap>();
+                    fields.insert("text".into(), Value::String(clean));
+                    next_item = Some(Value::Object(fields));
+                }
             }
             _ => {}
         }
@@ -605,6 +614,23 @@ mod streaming_fold_tests {
         fold.add("host", "agent", &marker(1, "loading"));
         fold.add("host", "agent", &marker(2, "skipped"));
         assert_eq!(fold.entries[0]["item"]["status"], "skipped");
+    }
+
+    #[test]
+    fn a_new_turn_cannot_close_or_relabel_the_previous_turns_text() {
+        for kind in ["assistant_message", "reasoning"] {
+            let mut fold = TimelineFold::default();
+            let mut first = chunk(1, "original", "shared");
+            first["item"]["type"] = json!(kind);
+            let mut next = chunk(2, "next", "shared");
+            next["turnId"] = json!("autonomous");
+            next["item"]["type"] = json!(kind);
+            next["item"]["ompRequest"] = json!({"totalTokens": 42});
+            fold.add("host", "agent", &first);
+            fold.add("host", "agent", &next);
+            assert_eq!(*fold.entries[0], first);
+            assert_eq!(*fold.entries[1], next);
+        }
     }
 
     #[test]

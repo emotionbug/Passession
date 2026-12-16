@@ -137,6 +137,33 @@ pub fn normalized_theme(value: &Value) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestUsageMode {
+    Each,
+    Turn,
+    Hidden,
+}
+
+impl RequestUsageMode {
+    pub const KEY: &str = "requestUsageDisplay";
+
+    pub fn from_preferences(preferences: &Value) -> Self {
+        match str_of(preferences, Self::KEY) {
+            "each" => Self::Each,
+            "hidden" => Self::Hidden,
+            _ => Self::Turn,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Each => "each",
+            Self::Turn => "turn",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
 pub const GRAPHICS_MODE: &str = "graphicsMode";
 
 pub fn graphics_mode(preferences: &Value) -> &'static str {
@@ -316,7 +343,9 @@ mod tests {
         let mut settings = Settings::default();
         let mut prefs = json!({"theme": "dark", "graphicsMode": "basic"});
         for (mode, hz) in [("low", 10), ("high", 0), ("basic", 30)] {
-            settings.prefs_pending.insert(GRAPHICS_MODE.into(), Some(json!(mode)));
+            settings
+                .prefs_pending
+                .insert(GRAPHICS_MODE.into(), Some(json!(mode)));
             settings.settle_prefs(&prefs);
             let pending = settings.prefs(&prefs);
             assert_eq!(graphics_frame_rate(&pending), hz);

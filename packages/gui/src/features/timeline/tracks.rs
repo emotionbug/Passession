@@ -17,6 +17,7 @@ use crate::common::widgets::{
 use makepad_widgets::*;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const PILL_MIN_HEIGHT: f64 = 32.0;
 
@@ -61,7 +62,7 @@ pub struct SubagentRow {
     pub workspace_id: Option<String>,
     pub cwd: Option<String>,
     pub parent_agent_id: Option<String>,
-    pub agent: Value,
+    pub directory_row: Option<Arc<Value>>,
 }
 
 /// track-presentation.ts resolveRowLabel.
@@ -161,31 +162,29 @@ pub fn facts_line(providers: &[Value], agent: &Value) -> Option<String> {
         format_agent_mode_label, format_thinking_option_label, model_label,
     };
     let runtime = get(agent, "runtimeInfo");
-    let runtime_model = str_of(get(runtime, "model")).trim().to_owned();
-    let configured = str_of(get(agent, "model")).trim().to_owned();
+    let runtime_model = str_of(get(runtime, "model")).trim();
+    let configured = str_of(get(agent, "model")).trim();
     if runtime_model.is_empty() && configured.is_empty() {
         return None;
     }
     let provider = str_of(get(agent, "provider"));
-    let model = super::composer_bridge::model_entry(providers, provider, &runtime_model)
-        .or_else(|| super::composer_bridge::model_entry(providers, provider, &configured));
-    let mut parts = vec![match &model {
+    let model = super::composer_bridge::model_entry(providers, provider, runtime_model)
+        .or_else(|| super::composer_bridge::model_entry(providers, provider, configured));
+    let mut parts = vec![match model {
         Some(m) => model_label(m),
-        None if !runtime_model.is_empty() => runtime_model.clone(),
-        None => configured.clone(),
+        None if !runtime_model.is_empty() => runtime_model.to_owned(),
+        None => configured.to_owned(),
     }];
     let thinking_id = get(runtime, "thinkingOptionId")
         .as_str()
         .or_else(|| get(agent, "thinkingOptionId").as_str())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
     let options = model
-        .as_ref()
-        .map(|m| list(get(m, "thinkingOptions")).to_vec())
+        .map(|m| list(get(m, "thinkingOptions")))
         .unwrap_or_default();
     let thinking = options
         .iter()
-        .find(|o| get(o, "id") == thinking_id.as_str())
+        .find(|o| get(o, "id") == thinking_id)
         .or_else(|| {
             if thinking_id.is_empty() {
                 options.iter().find(|o| is_true(get(o, "isDefault")))
@@ -198,7 +197,7 @@ pub fn facts_line(providers: &[Value], agent: &Value) -> Option<String> {
             option,
             &t("agentControls.thinking.extraHigh"),
         )),
-        None if !thinking_id.is_empty() => parts.push(thinking_id),
+        None if !thinking_id.is_empty() => parts.push(thinking_id.to_owned()),
         None => {}
     }
     let modes = list(get(agent, "availableModes"));
@@ -278,13 +277,18 @@ pub fn visible(model: &TrackModel) -> bool {
 
 /// track-presentation.ts buildSubagentPillPresentation.
 fn subagent_segments(rows: &[SubagentRow]) -> Vec<(Option<StatusBucket>, String)> {
-    let buckets: Vec<StatusBucket> = rows.iter().map(SubagentRow::bucket).collect();
+    let mut counts = [0usize; STATUS_BUCKET_ORDER.len()];
+    for row in rows {
+        let bucket = row.bucket();
+        if let Some(index) = STATUS_BUCKET_ORDER.iter().position(|b| *b == bucket) {
+            counts[index] += 1;
+        }
+    }
     let mut segments = Vec::new();
-    for bucket in STATUS_BUCKET_ORDER {
+    for (bucket, count) in STATUS_BUCKET_ORDER.into_iter().zip(counts) {
         if bucket == StatusBucket::Done {
             continue;
         }
-        let count = buckets.iter().filter(|b| **b == bucket).count();
         if count == 0 {
             continue;
         }
@@ -740,7 +744,9 @@ fn panel_rows(
                     [
                         (row.server_id != model.host_id)
                             .then(|| (model.host_label)(&row.server_id)),
-                        facts_line(model.providers, &row.agent),
+                        row.directory_row.as_deref().and_then(|raw| {
+                            facts_line(model.providers, crate::common::json::agent_of(raw))
+                        }),
                     ]
                 } else {
                     [row.row_subtitle(), None]

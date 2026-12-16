@@ -1110,6 +1110,9 @@
     },
     "requestUsage": {
       "title": "Request usage",
+      "turn_one": "Turn usage · {{count}} request",
+      "turn_other": "Turn usage · {{count}} requests",
+      "requests": "Requests",
       "tokens_one": "{{count}} token",
       "tokens_other": "{{count}} tokens",
       "total": "Total tokens",
@@ -5408,6 +5411,14 @@
       "autoExpandReasoning": {
         "label": "Always expand reasoning",
         "description": "Show agent thinking and chain-of-thought blocks fully expanded by default"
+      },
+      "requestUsage": {
+        "description": "Show usage for each request or a total when the turn ends. Hiding it in chat doesn't affect tracking.",
+        "options": {
+          "turn": "At turn end only",
+          "each": "Every request",
+          "hidden": "Hidden"
+        }
       },
       "toolCallDetail": {
         "label": "Chat display",

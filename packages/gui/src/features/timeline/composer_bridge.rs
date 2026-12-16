@@ -4,6 +4,7 @@
 use crate::features::composer;
 use makepad_widgets::{Cx, Texture};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -32,8 +33,13 @@ pub(super) fn project_outgoing(
     agent_id: &str,
     agent: &Value,
     running: bool,
-    entries: &mut Vec<Rc<Value>>,
+    entries: &mut Cow<'_, [Rc<Value>]>,
 ) -> Vec<Value> {
+    if agent["queuedMessages"].as_array().is_none_or(Vec::is_empty)
+        && !has_pending_delivery(host_id, workspace_id, agent_id)
+    {
+        return Vec::new();
+    }
     let mut seen: HashSet<String> = entries
         .iter()
         .filter(|row| row["item"]["type"] == "user_message")
@@ -63,7 +69,7 @@ pub(super) fn project_outgoing(
         if running || !queued.is_empty() {
             queued.push(row);
         } else {
-            entries.push(Rc::new(row));
+            entries.to_mut().push(Rc::new(row));
         }
     }
     queued
@@ -83,10 +89,11 @@ fn interjection_projection_never_splits_a_stream_or_duplicates_an_echo() {
             }),
         );
     });
-    let mut entries = vec![
+    let history = [
         Rc::new(json!({"item":{"type":"user_message","messageId":"echoed"}})),
         Rc::new(json!({"item":{"type":"assistant_message","text":"still streaming"}})),
     ];
+    let mut entries = Cow::Borrowed(history.as_slice());
     let provider = json!({"queuedMessages":[
         {"clientMessageId":"echoed","text":"echoed"},
         {"clientMessageId":"old","text":"old"},
@@ -99,7 +106,11 @@ fn interjection_projection_never_splits_a_stream_or_duplicates_an_echo() {
         assert_eq!(queue[0]["item"]["text"], "old");
         assert_eq!(queue[1]["item"]["text"], "new");
     }
-    entries.push(Rc::new(
+    let mut idle = Cow::Borrowed(history.as_slice());
+    let queue = project_outgoing("host", "ws", &agent, &Value::Null, false, &mut idle);
+    assert!(queue.is_empty());
+    assert_eq!(idle.last().unwrap()["item"]["text"], "new");
+    entries.to_mut().push(Rc::new(
         json!({"item":{"type":"user_message","clientMessageId":"new"}}),
     ));
     let queue = project_outgoing("host", "ws", &agent, &provider, true, &mut entries);
@@ -145,7 +156,11 @@ pub fn attachment_label(attachment: &Value) -> (String, Option<String>) {
 
 /// The catalog model `model_id` of `provider` (label, thinkingOptions) in the
 /// panel's providers snapshot (AgentControlsModel.modelLabel source).
-pub fn model_entry(providers: &[Value], provider: &str, model_id: &str) -> Option<Value> {
+pub fn model_entry<'a>(
+    providers: &'a [Value],
+    provider: &str,
+    model_id: &str,
+) -> Option<&'a Value> {
     if model_id.is_empty() {
         return None;
     }
@@ -153,7 +168,6 @@ pub fn model_entry(providers: &[Value], provider: &str, model_id: &str) -> Optio
     composer::controls_model::models_of(entry)
         .into_iter()
         .find(|m| m.get("id").and_then(Value::as_str) == Some(model_id))
-        .cloned()
 }
 
 /// The provider snapshot's icon SVG (`iconSvg`) for ProviderIcon.

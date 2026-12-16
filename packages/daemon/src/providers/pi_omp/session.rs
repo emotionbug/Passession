@@ -695,16 +695,19 @@ impl Inner {
             };
             if refreshed.is_none() {
                 let _frames = self.frame_gate.lock().await;
+                let mut events = Vec::new();
                 {
                     let mut state = self.state.lock().unwrap();
                     if !owned(self.as_ref(), &state) {
                         return;
                     }
                     if state.mapper.active_turn_id() == turn.as_deref() {
+                        events = state.mapper.undispatched_requests();
                         state.mapper.end_turn();
                     }
                 }
-                let _=self.accept_events(vec![json!({"type":"turn_failed","provider":self.spec.id,"turnId":turn,"error":"OMP provider idle deadline exceeded"})]).await;
+                events.push(json!({"type":"turn_failed","provider":self.spec.id,"turnId":turn,"error":"OMP provider idle deadline exceeded"}));
+                let _ = self.accept_events(events).await;
                 return;
             }
             if let Some(Ok(native)) = refreshed
@@ -3085,10 +3088,22 @@ impl Session {
                     }
                 }
                 Err(error) => {
-                    if !owns(&inner.state.lock().unwrap()) {
-                        return;
-                    }
-                    let _=inner.accept_events(vec![json!({"type":if error.to_string().to_lowercase().contains("abort"){"turn_canceled"}else{"turn_failed"},"provider":inner.spec.id,"turnId":turn,"error":error.to_string(),"reason":error.to_string()})]).await;
+                    let mut events = {
+                        let mut state = inner.state.lock().unwrap();
+                        if !owns(&state) {
+                            return;
+                        }
+                        state.mapper.undispatched_requests()
+                    };
+                    let reason = error.to_string();
+                    let kind = if reason.to_lowercase().contains("abort") {
+                        "turn_canceled"
+                    } else {
+                        "turn_failed"
+                    };
+                    events.push(json!({"type":kind,"provider":inner.spec.id,
+                        "turnId":turn,"error":reason,"reason":reason}));
+                    let _ = inner.accept_events(events).await;
                     // accept_events released this turn; a newer prompt may have
                     // begun its mapper turn during that await.
                     let mut state = inner.state.lock().unwrap();

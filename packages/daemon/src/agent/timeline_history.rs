@@ -185,6 +185,7 @@ impl Timeline {
             Ok(true)
         })?;
         let mut used = HashSet::new();
+        let mut insertions = Vec::new();
         let mut previous_index = None;
         let mut accepted = true;
         previous.scan(&[], |row| {
@@ -209,15 +210,18 @@ impl Timeline {
                 return Ok(true);
             }
             let mut resolved = HashSet::new();
+            let mut exact = None;
             for key in keys(&row) {
                 if let Some(index) = candidates.get(&key).copied().flatten() {
                     // Digests bound key residency, but never authorize a match
                     // without exact content equality.
-                    if !key.starts_with("content:")
-                        || same_content(&row["item"], &self.history_row(index)?["item"])
-                    {
-                        resolved.insert(index);
+                    if key.starts_with("content:") {
+                        if !same_content(item, &self.history_row(index)?["item"]) {
+                            continue;
+                        }
+                        exact = Some(index);
                     }
+                    resolved.insert(index);
                 }
             }
             let matched = redaction
@@ -231,6 +235,7 @@ impl Timeline {
             if !allow_removal
                 && redaction.is_none()
                 && let Some(index) = matched
+                && exact != Some(index)
                 && let Some(text) = row["item"]["text"].as_str().filter(|text| !text.is_empty())
                 && !self.history_row(index)?["item"]["text"]
                     .as_str()
@@ -244,10 +249,17 @@ impl Timeline {
             }
             match matched.filter(|index| used.insert(*index)) {
                 Some(index) => {
-                    edits.execute(
+                    let inserted = edits.execute(
                         "UPDATE notices SET position = ?1 WHERE position IS NULL",
                         [index as i64],
                     )?;
+                    if inserted != 0 {
+                        let anchor = self.history_row(index)?;
+                        insertions.extend(std::iter::repeat_n(
+                            super::num(&anchor, "seqStart"),
+                            inserted,
+                        ));
+                    }
                     let mut restore = json!({"item":{}});
                     for key in ["turnId", "providerMessageId"] {
                         if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
@@ -305,6 +317,10 @@ impl Timeline {
         rebuilt.epoch = self.epoch.clone();
         rebuilt.next_seq = self.next_seq;
         rebuilt.storage_dirty = !staged;
+        // A tool displayed before a retained notice can complete after it.
+        // Shift each source endpoint, not the entire row at its display offset.
+        insertions.sort_unstable();
+        let shifted = |seq: i64| seq + insertions.partition_point(|&at| at <= seq) as i64;
         let mut shift = 0i64;
         let mut index = 0;
         let mut notices =
@@ -353,13 +369,13 @@ impl Timeline {
                 append_reconciled(&mut rebuilt, notice, staged)?;
                 shift += 1;
             }
-            if shift != 0 {
+            if !insertions.is_empty() {
                 for key in ["seq", "seqStart", "seqEnd"] {
-                    row[key] = json!(super::num(&row, key) + shift);
+                    row[key] = json!(shifted(super::num(&row, key)));
                 }
                 for range in row["sourceSeqRanges"].as_array_mut().unwrap() {
                     for key in ["startSeq", "endSeq"] {
-                        range[key] = json!(super::num(range, key) + shift);
+                        range[key] = json!(shifted(super::num(range, key)));
                     }
                 }
             }
@@ -422,6 +438,46 @@ mod tests {
             partial.items()[0]["ompRequest"],
             json!({"totalTokens":50,"durationMs":0})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn omp_request_replay_keeps_tool_completion_reachable_across_a_retained_notice() -> Result<()> {
+        let mut previous = Timeline::new();
+        let turn = json!({"turnId":"turn"});
+        let mut call = json!({"type":"tool_call","callId":"tool","status":"running"});
+        let answer = json!({"type":"assistant_message","text":"answer"});
+        let mut replay = Timeline::history_stage()?;
+        replay.append_history_item(call.clone(), &json!({}))?;
+        call["ompRequest"] = json!({"totalTokens":42});
+        previous.append(call, &turn);
+        previous.append(json!({"type":"notification","message":"notice"}), &turn);
+        previous.append(answer.clone(), &turn);
+        replay.append_history_item(answer, &json!({}))?;
+        let done = json!({"type":"tool_call","callId":"tool","status":"completed"});
+        previous.append(done.clone(), &turn);
+        replay.append_history_item(done, &json!({}))?;
+        assert!(replay.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("timeline.sqlite3");
+        replay.commit_history(&path, "agent")?;
+        let saved = Timeline::open_saved(&path, "agent")?;
+        for timeline in [&replay, &saved] {
+            let page = timeline.page(&json!({"direction":"after","limit":1,
+                "cursor":{"epoch":timeline.epoch(),"seq":3}}))?;
+            assert_eq!(page["endSeq"], 4);
+            let row = &page["rows"][0];
+            assert_eq!(row["turnId"], "turn");
+            assert_eq!(row["item"]["ompRequest"]["totalTokens"], 42);
+            assert_eq!(row["item"]["status"], "completed");
+            assert_eq!(
+                row["sourceSeqRanges"],
+                json!([
+                    {"startSeq":1,"endSeq":1},{"startSeq":4,"endSeq":4}
+                ])
+            );
+        }
         Ok(())
     }
 

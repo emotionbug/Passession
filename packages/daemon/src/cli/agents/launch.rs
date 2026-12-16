@@ -252,6 +252,46 @@ async fn send_turn(client: &DaemonClient, context: &Context, id: &str, prompt: &
     rpc(client,context,json!({"type":"send_agent_message_request","agentId":id,"text":prompt,"messageId":uuid::Uuid::new_v4().to_string()}),"send_agent_message_response").await?;
     Ok(())
 }
+fn history_reply<'a>(entries: &'a [Value], mut turn: Option<&'a str>) -> Option<&'a str> {
+    for entry in entries.iter().rev() {
+        if let Some(id) = entry["turnId"].as_str() {
+            if turn.is_some_and(|turn| turn != id) {
+                break;
+            }
+            turn = Some(id);
+        }
+        let item = &entry["item"];
+        match text(item, "type") {
+            "user_message" => break,
+            "assistant_message" if !crate::activity::usage_only(item) => {
+                return item["text"].as_str().filter(|s| !s.trim().is_empty());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+async fn finished_reply<'a>(
+    client: &DaemonClient,
+    context: &Context,
+    id: &str,
+    state: &'a Value,
+) -> Result<Option<std::borrow::Cow<'a, str>>> {
+    if let Some(reply) = state["lastMessage"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Ok(Some(reply.into()));
+    }
+    // Hosts without a usable lastMessage can still have an answer followed by
+    // tool activity and a request accounting row. Never search past this prompt.
+    let history = rpc(client,context,json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":200,"projection":"projected"}),"fetch_agent_timeline_response").await?;
+    let entries = response_array(&history, "entries")?;
+    Ok(
+        history_reply(entries, state["final"]["lastTurnId"].as_str())
+            .map(|reply| std::borrow::Cow::Owned(reply.to_owned())),
+    )
+}
 pub(super) async fn run(
     m: &ArgMatches,
     context: &Context,
@@ -363,32 +403,14 @@ pub(super) async fn run(
                     },
                 ));
             }
-            let response = if let Some(text) = state["lastMessage"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-            {
-                text.to_owned()
-            } else {
-                let history=rpc(client,context,json!({"type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","limit":200}),"fetch_agent_timeline_response").await?;
-                array(&history["entries"])
-                    .iter()
-                    .rev()
-                    .find_map(|e| {
-                        if e["item"]["type"] == "assistant_message" {
-                            e["item"]["text"].as_str().filter(|s| !s.trim().is_empty())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            if response.trim().is_empty() {
-                return Err(error(
-                    "OUTPUT_SCHEMA_FAILED",
-                    "Agent finished without a structured output message",
-                ));
-            }
+            let response = finished_reply(client, context, id, &state)
+                .await?
+                .ok_or_else(|| {
+                    error(
+                        "OUTPUT_SCHEMA_FAILED",
+                        "Agent finished without a structured output message",
+                    )
+                })?;
             let errors = match crate::agent::validate_response(&response, &validator) {
                 Ok(value) => {
                     let mut output = presentation::run_result(
@@ -505,6 +527,14 @@ pub(super) async fn import(
     }
     Ok(presentation::run_result(&result["agent"], None))
 }
+fn chat_line(provider: &str, item: &Value) -> Option<String> {
+    let speaker = match text(item, "type") {
+        "user_message" => "You",
+        "assistant_message" if !text(item, "text").trim().is_empty() => provider,
+        _ => return None,
+    };
+    Some(format!("{speaker}: {}", text(item, "text")))
+}
 pub(super) async fn chat(
     m: &ArgMatches,
     context: &Context,
@@ -524,16 +554,8 @@ pub(super) async fn chat(
         for item in
             stream::history(client, context, text(agent, "id"), Duration::from_secs(60)).await?
         {
-            if matches!(text(&item, "type"), "user_message" | "assistant_message") {
-                super::super::output::stdout(&format!(
-                    "{}: {}",
-                    if item["type"] == "user_message" {
-                        "You"
-                    } else {
-                        text(agent, "provider")
-                    },
-                    text(&item, "text")
-                ))?;
+            if let Some(line) = chat_line(text(agent, "provider"), &item) {
+                super::super::output::stdout(&line)?;
             }
         }
     }
@@ -574,7 +596,48 @@ pub(super) async fn chat(
         let subscription_id = subscription["subscriptionId"]
             .as_str()
             .ok_or_else(|| anyhow!("Host did not assign timeline ownership"))?;
-        let turn:Result<()>=async{send_turn(client,context,id,message).await?;let waiting=wait(client,context,id,Duration::ZERO);tokio::pin!(waiting);loop{tokio::select!{state=&mut waiting=>{let state=state?;if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&state)?)?;}else{if let Some(message)=state["lastMessage"].as_str(){super::super::output::stdout(&format!("{}: {message}",text(current,"provider")))?;}match text(&state,"status"){"error"=>eprintln!("{}",state["error"].as_str().unwrap_or("Agent failed")),"permission"=>super::super::output::stdout("Respond to the permission request in PSESS.")?,"timeout"=>super::super::output::stdout("Agent is still running; follow it in PSESS.")?,_=>{}}}break;},event=events.recv()=>{let event=event?;if event["payload"]["subscriptionId"]!=subscription_id{continue;}let update=&event["payload"]["event"];if context.output.format==super::super::output::Format::Json{super::super::output::stdout(&serde_json::to_string(&event)?)?;}else if update["type"]=="timeline"&&update["item"]["type"]=="tool_call"{super::super::output::stdout(&format!("[{}] {}",text(&update["item"],"name"),update["item"]["status"].as_str().unwrap_or("started")))?;}else if update["type"]=="permission_requested"{super::super::output::stdout(&format!("Permission needed: {}. Respond in PSESS.",text(&update["request"],"name")))?;}}}}Ok(())}.await;
+        let turn: Result<()> = async {
+            use super::super::output::{Format, stdout};
+            send_turn(client, context, id, message).await?;
+            let waiting = wait(client, context, id, Duration::ZERO);
+            tokio::pin!(waiting);
+            loop {
+                tokio::select! {
+                    state = &mut waiting => {
+                        let state = state?;
+                        if context.output.format == Format::Json {
+                            stdout(&serde_json::to_string(&state)?)?;
+                        } else {
+                            match text(&state, "status") {
+                                "idle" => {
+                                    if let Some(reply) = finished_reply(client, context, id, &state).await? {
+                                        stdout(&format!("{}: {reply}", text(current, "provider")))?;
+                                    }
+                                }
+                                "error" => eprintln!("{}", state["error"].as_str().unwrap_or("Agent failed")),
+                                "permission" => stdout("Respond to the permission request in PSESS.")?,
+                                "timeout" => stdout("Agent is still running; follow it in PSESS.")?,
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                    event = events.recv() => {
+                        let event = event?;
+                        if event["payload"]["subscriptionId"] != subscription_id { continue; }
+                        let update = &event["payload"]["event"];
+                        if context.output.format == Format::Json {
+                            stdout(&serde_json::to_string(&event)?)?;
+                        } else if update["type"] == "timeline" && update["item"]["type"] == "tool_call" {
+                            stdout(&format!("[{}] {}", text(&update["item"], "name"), update["item"]["status"].as_str().unwrap_or("started")))?;
+                        } else if update["type"] == "permission_requested" {
+                            stdout(&format!("Permission needed: {}. Respond in PSESS.", text(&update["request"], "name")))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }.await;
         let released = client.release_subscription(subscription_id).await;
         if context.cancel.is_cancelled() {
             break;
@@ -587,6 +650,36 @@ pub(super) async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reply_recovery_skips_accounting_but_stops_at_prompts_and_known_turns() {
+        let mut entries = vec![
+            json!({"turnId":"t","item":{"type":"assistant_message","text":"answer"}}),
+            json!({"item":{"type":"tool_call"}}),
+            json!({"turnId":"t","item":{"type":"assistant_message","ompRequest":{"totalTokens":4}}}),
+            json!({"item":{"type":"reasoning","text":"  ","ompRequest":{"totalTokens":2}}}),
+        ];
+        assert_eq!(history_reply(&entries, None), Some("answer"));
+        assert_eq!(history_reply(&entries, Some("different")), None);
+        entries[0]["turnId"] = json!("previous");
+        assert_eq!(history_reply(&entries, None), None);
+        entries[0]["turnId"] = Value::Null;
+        entries[1]["item"] = json!({"type":"user_message","text":"new prompt"});
+        assert_eq!(history_reply(&entries, None), None);
+    }
+    #[test]
+    fn resumed_chat_does_not_label_usage_as_a_reply() {
+        let items = [
+            json!({"type":"user_message","text":"question"}),
+            json!({"type":"assistant_message","text":"answer","ompRequest":{}}),
+            json!({"type":"assistant_message","text":" \n","ompRequest":{}}),
+            json!({"type":"assistant_message","ompRequest":{}}),
+        ];
+        let lines: Vec<_> = items
+            .iter()
+            .filter_map(|item| chat_line("omp", item))
+            .collect();
+        assert_eq!(lines, ["You: question", "omp: answer"]);
+    }
     #[test]
     fn structured_json_extraction_uses_shared_validator() {
         let schema = crate::agent::compile_schema(&json!({"type":"object"})).unwrap();

@@ -189,12 +189,14 @@ impl FindController {
     }
 
     pub fn close(&mut self) {
-        self.cancel();
-        self.open = false;
-        self.phase = Phase::Idle;
-        self.selected_row = None;
-        self.count = 0;
-        self.failure = None;
+        // Keep the field text and generations, not every hit in a long session.
+        *self = Self {
+            query: std::mem::take(&mut self.query),
+            search_token: self.search_token + 1,
+            navigation_token: self.navigation_token + 1,
+            focus_requests: self.focus_requests,
+            ..Self::default()
+        };
     }
 
     pub fn retry(&mut self) {
@@ -372,8 +374,10 @@ impl FindController {
             direction,
             remaining,
         };
-        self.requests.push(Request::WaitDeadline { token });
         self.history_changed(epoch, rows);
+        if token == self.navigation_token && matches!(self.pending, Pending::Wait { .. }) {
+            self.requests.push(Request::WaitDeadline { token });
+        }
     }
 
     /// model.ts target: the loaded row of the location's role holding it.
@@ -393,6 +397,9 @@ impl FindController {
             let seq = row_seq(row);
             if seq < location.seq {
                 before = before.max(seq);
+                continue;
+            }
+            if super::layout::usage_only(&row["item"]) {
                 continue;
             }
             let kind = str_of(get(get(row, "item"), "type"));
@@ -720,6 +727,34 @@ mod tests {
         assert_eq!(find.phase, Phase::Ready);
         assert_eq!(find.selected_row, Some(11));
         assert_eq!(find.count, 1);
+    }
+
+    #[test]
+    fn older_result_skips_a_detached_usage_suffix_and_reveals_the_loaded_answer() {
+        let mut find = FindController::default();
+        let token = start(&mut find, "needle");
+        let result = json!({"epoch":"a","locations":[{"role":"assistant","seq":8,"count":1}]});
+        find.on_search(
+            token,
+            Ok(result),
+            Some("a"),
+            &[row(11, 11, "next question")],
+        );
+        let [Request::Load { token, seq: 8 }] = find.requests.as_slice() else {
+            panic!("the result is before the loaded window");
+        };
+        let load = *token;
+        find.requests.clear();
+        let loaded = [
+            Rc::new(json!({"seqStart":8,"seqEnd":8,"item":{
+                "type":"assistant_message","text":"","ompRequest":{"totalTokens":40}}})),
+            Rc::new(json!({"seqStart":9,"seqEnd":9,"item":{
+                "type":"assistant_message","text":"**needle**"}})),
+            row(11, 11, "next question"),
+        ];
+        find.on_load(load, true, Some("a"), &loaded);
+        assert_eq!(find.highlight(), Some(("needle".into(), 9, 0)));
+        assert_eq!(find.requests, [Request::ScrollTo { row: 9 }]);
     }
 
     #[test]

@@ -12,7 +12,9 @@ use super::i18n::{t, ta};
 use super::images::{self, ImageState};
 use super::indicator::Indicator;
 use super::json::*;
-use super::layout::{StreamRow, TurnTiming, parse_time};
+use super::layout::{
+    RowUsage, StreamRow, TurnTiming, UsageFacts, parse_time, response_sources, usage_only,
+};
 use super::markdown::{self, FindMark, MdOpts};
 use super::paint::{Draw, Look};
 use super::permission::{self, CardField};
@@ -321,22 +323,25 @@ fn same_value(a: &Rc<Value>, b: &Rc<Value>) -> bool {
 
 fn same_stream_row(a: &StreamRow, b: &StreamRow) -> bool {
     same_value(&a.entry, &b.entry)
+        && a.usage == b.usage
         && match (&a.group, &b.group) {
             (Some(a), Some(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
+                Rc::ptr_eq(a, b)
+                    || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_value(a, b)))
             }
             (None, None) => true,
             _ => false,
         }
         && match (&a.fold, &b.fold) {
             (Some(a), Some(b)) => {
-                a.key == b.key
-                    && a.open == b.open
-                    && a.entries.len() == b.entries.len()
-                    && a.entries
-                        .iter()
-                        .zip(&b.entries)
-                        .all(|(a, b)| same_value(a, b))
+                Rc::ptr_eq(a, b)
+                    || a.key == b.key
+                        && a.open == b.open
+                        && a.entries.len() == b.entries.len()
+                        && a.entries
+                            .iter()
+                            .zip(&b.entries)
+                            .all(|(a, b)| same_value(a, b))
             }
             (None, None) => true,
             _ => false,
@@ -353,18 +358,6 @@ fn same_response(a: &[StreamRow], ah: usize, b: &[StreamRow], bh: usize) -> bool
             _ => return false,
         }
     }
-}
-
-/// Same response boundary and assistant sources as ResponseCopyCache::text,
-/// without allocating clipboard text during every cache-validity check.
-fn response_sources(rows: &[StreamRow], host: usize) -> impl Iterator<Item = &Rc<Value>> {
-    let mut first = host;
-    while first > 0
-        && super::layout::continues_response(Some(&rows[first - 1].entry), Some(&rows[first].entry))
-    {
-        first -= 1;
-    }
-    super::layout::response_messages(&rows[first..=host])
 }
 
 fn glyph_icon(glyph: ToolGlyph) -> &'static str {
@@ -448,9 +441,8 @@ pub fn draw_row(
         } => {
             let row = &rows[*index];
             let source = &row.entry["item"];
-            // A group paints each request with its own call, not again with its host.
-            let request = source.get("ompRequest").filter(|_| row.group.is_none());
-            let facts_only = request.is_some() && source["text"] == "";
+            let request = row.usage_facts();
+            let facts_only = request.is_some() && usage_only(source);
             let mut h = if facts_only {
                 *gap_below
             } else {
@@ -472,7 +464,7 @@ pub fn draw_row(
             };
             if let Some(facts) = request {
                 let (left, width) = content_box(&look, x, w, false);
-                h += request_usage(cx, d, &item.id, facts, left, y + h - gap_below, width);
+                h += request_usage(cx, d, &item.id, &facts, left, y + h - gap_below, width);
             }
             (h, None)
         }
@@ -630,16 +622,7 @@ fn entry(
         }
         "tool_call" if row.group.is_some() => {
             let (cx0, cw) = content_box(&look, x, w, true);
-            overview_group(
-                cx,
-                d,
-                ctx,
-                id,
-                row.group.as_deref().unwrap_or(&[]),
-                cx0,
-                y,
-                cw,
-            ) + gap_below
+            overview_group(cx, d, ctx, id, row, cx0, y, cw) + gap_below
         }
         "turn_summary" => {
             let Some(fold) = row.fold.as_deref() else {
@@ -1872,11 +1855,12 @@ fn overview_group(
     d: &mut Draw,
     ctx: &RowContext,
     id: &str,
-    calls: &[Rc<Value>],
+    row: &StreamRow,
     x: f64,
     y: f64,
     w: f64,
 ) -> f64 {
+    let calls = row.sources();
     let (summary, loading) = tools::build_overview_summary(calls);
     let label = format::overview_summary(&summary);
     let group_id = calls
@@ -1918,7 +1902,7 @@ fn overview_group(
     draw_badge(cx, d, ctx, &badge, x, y, w, |cx, d, x, y, w| {
         // 400px scroll pinned to the latest call, 4 top.
         let key = format!("{id}:group:y");
-        let content = d.measure(|d| embedded_calls(cx, d, ctx, id, calls, x, y + 4.0, w));
+        let content = d.measure(|d| embedded_calls(cx, d, ctx, id, row, x, y + 4.0, w));
         let h = (content + 4.0).min(400.0);
         if d.dry() {
             return h;
@@ -1953,7 +1937,7 @@ fn overview_group(
             Layout::default(),
         );
         d.canvas.push_clip(view);
-        embedded_calls(cx, d, ctx, id, calls, x, y + 4.0 - sy, w);
+        embedded_calls(cx, d, ctx, id, row, x, y + 4.0 - sy, w);
         d.canvas.pop_clip();
         cx.end_turtle();
         super::scrollbar::draw(
@@ -1975,16 +1959,17 @@ fn overview_group(
 /// Calls inside an overview group (or its sheet): no stream wrapper, 4px
 /// between calls of one sequence, 16 after the last; details capped at 200.
 #[allow(clippy::too_many_arguments)]
-pub fn embedded_calls(
+fn embedded_calls(
     cx: &mut Cx2d,
     d: &mut Draw,
     ctx: &RowContext,
     id: &str,
-    calls: &[Rc<Value>],
+    row: &StreamRow,
     x: f64,
     y: f64,
     w: f64,
 ) -> f64 {
+    let calls = row.sources();
     let mut cy = y;
     for (i, call) in calls.iter().enumerate() {
         let item = get(call, "item");
@@ -2026,8 +2011,18 @@ pub fn embedded_calls(
                 None,
             )
         });
-        if let Some(facts) = item.get("ompRequest") {
-            cy += request_usage(cx, d, &call_id, facts, x + 8.0, cy, (w - 16.0).max(1.0));
+        if row.usage == RowUsage::Each
+            && let Some(facts) = item.get("ompRequest")
+        {
+            cy += request_usage(
+                cx,
+                d,
+                &call_id,
+                &UsageFacts::request(facts),
+                x + 8.0,
+                cy,
+                (w - 16.0).max(1.0),
+            );
         }
         cy += if i + 1 == calls.len() { 16.0 } else { 4.0 };
     }
@@ -2039,13 +2034,17 @@ fn request_usage(
     cx: &mut Cx2d,
     d: &mut Draw,
     id: &str,
-    facts: &Value,
+    facts: &UsageFacts,
     x: f64,
     y: f64,
     w: f64,
 ) -> f64 {
-    let key = format!("request:{id}");
-    let expanded = d.state.is_expanded(&key, false);
+    let key = if facts.request_count.is_some() {
+        format!("turn-usage:{id}")
+    } else {
+        format!("request:{id}")
+    };
+    let expanded = d.state.expanded.get(&key).copied().unwrap_or(false);
     let target = HitTarget::Toggle(key);
     let hovered = d
         .state
@@ -2107,7 +2106,7 @@ fn request_usage(
 
 /// Pair related figures when both columns fit. Measure translated labels and
 /// exact values, not a window breakpoint: a wide window can have narrow panes.
-fn request_grid(cx: &mut Cx2d, d: &mut Draw, facts: &Value, x: f64, y: f64, w: f64) -> f64 {
+fn request_grid(cx: &mut Cx2d, d: &mut Draw, facts: &UsageFacts, x: f64, y: f64, w: f64) -> f64 {
     use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
     use std::fmt::Write;
 
@@ -2124,7 +2123,7 @@ fn request_grid(cx: &mut Cx2d, d: &mut Draw, facts: &Value, x: f64, y: f64, w: f
     let inset = 12.0_f64.min(w * 0.08);
     let inner = (w - inset * 2.0).max(1.0);
     let gap = 28.0;
-    let mut cells = Vec::with_capacity(10);
+    let mut cells = Vec::with_capacity(11);
     let mut text = String::new();
     let mut widest = 0.0_f64;
     format::request_details(facts, |key, value| {
@@ -2568,7 +2567,7 @@ pub fn sheet_body(
                 d,
                 ctx,
                 &format!("{id}:sheet"),
-                row.group.as_deref().unwrap_or_default(),
+                row,
                 x + 13.0,
                 y + 8.0,
                 (w - 26.0).max(1.0),
@@ -2616,6 +2615,7 @@ mod cache_input_tests {
             })),
             group: None,
             fold: None,
+            usage: RowUsage::Hidden,
         }
     }
 
@@ -2669,6 +2669,24 @@ mod cache_input_tests {
     }
 
     #[test]
+    fn changing_or_hiding_usage_remeasures_an_unchanged_reply() {
+        let mut reply = stream_row(1, "assistant_message", "done", "a");
+        let hidden = entry(Rc::new(vec![reply.clone()]), 0);
+        let usage = |total| {
+            RowUsage::Turn(Rc::new(UsageFacts {
+                request_count: Some(2),
+                total: Some(total),
+                ..UsageFacts::default()
+            }))
+        };
+        reply.usage = usage(20);
+        let total = entry(Rc::new(vec![reply.clone()]), 0);
+        assert!(!hidden.same_content(&total));
+        reply.usage = usage(30);
+        assert!(!total.same_content(&entry(Rc::new(vec![reply]), 0)));
+    }
+
+    #[test]
     fn entry_equality_ignores_other_rows_but_detects_same_length_replacement() {
         let first = stream_row(1, "assistant_message", "first", "a");
         let rows = Rc::new(vec![first.clone()]);
@@ -2692,23 +2710,26 @@ mod cache_input_tests {
         let latest = stream_row(2, "tool_call", "last", "a").entry;
         let grouped = StreamRow {
             entry: latest.clone(),
-            group: Some(vec![earlier.clone(), latest.clone()]),
+            group: Some(Rc::new(vec![earlier.clone(), latest.clone()])),
             fold: None,
+            usage: RowUsage::Hidden,
         };
         let original = entry(Rc::new(vec![grouped.clone()]), 0);
         let mut changed = grouped.clone();
-        changed.group.as_mut().unwrap()[0] = stream_row(1, "tool_call", "changed", "a").entry;
+        Rc::make_mut(changed.group.as_mut().unwrap())[0] =
+            stream_row(1, "tool_call", "changed", "a").entry;
         assert!(!original.same_content(&entry(Rc::new(vec![changed]), 0)));
         let mut changed = grouped.clone();
-        changed.group.as_mut().unwrap().remove(0);
+        Rc::make_mut(changed.group.as_mut().unwrap()).remove(0);
         assert!(!original.same_content(&entry(Rc::new(vec![changed]), 0)));
         let reconstructed = StreamRow {
             entry: Rc::new((*latest).clone()),
-            group: Some(vec![
+            group: Some(Rc::new(vec![
                 Rc::new((*earlier).clone()),
                 Rc::new((*latest).clone()),
-            ]),
+            ])),
             fold: None,
+            usage: RowUsage::Hidden,
         };
         assert!(original.same_content(&entry(Rc::new(vec![reconstructed]), 0)));
 

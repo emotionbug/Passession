@@ -103,6 +103,35 @@ fn defaults_bound_large_activity_status_and_permissions_without_reasoning() {
 }
 
 #[test]
+fn omp_request_only_activity_preserves_detail_and_page_coverage_without_a_blank_reply() {
+    let mut timeline = Timeline::new();
+    timeline.append(
+        json!({"type":"assistant_message","text":"done","messageId":"a"}),
+        &json!({}),
+    );
+    let suffix = json!({"type":"assistant_message","text":" \n","messageId":"b","ompRequest":{"totalTokens":17}});
+    timeline.append(suffix.clone(), &json!({}));
+    let latest = read(
+        &timeline,
+        &snapshot(),
+        &json!({"agentId":"agent","limit":1}),
+    );
+    let entry = &latest["entries"][0];
+    assert_eq!(entry["omitted"], "usage only");
+    assert!(entry.get("text").is_none());
+    assert_eq!(
+        recover_item(&timeline, item_reference(&latest, entry)),
+        suffix
+    );
+    let older = read(
+        &timeline,
+        &snapshot(),
+        &json!({"agentId":"agent","cursor":latest["nextCursor"]}),
+    );
+    assert_eq!(older["entries"][0]["text"], "done");
+}
+
+#[test]
 fn failure_pages_discover_old_errors_and_recover_every_item_byte() {
     let failure = json!({"type":"tool_call","callId":"old-failure","name":"external",
         "status":"failed","errorText":"raw error 界\n".repeat(1500),
