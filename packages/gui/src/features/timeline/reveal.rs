@@ -1,32 +1,9 @@
-//! Port of `stream/text_reveal.dart` (agent-stream/text-reveal.ts +
-//! use-revealed-text.ts): streamed text is painted at a pace derived from the
-//! backlog, so 60ms coalesced deltas do not show up as jagged jumps.
+//! Smooth 60 ms stream batches without replaying an animation queue.
 
 use unicode_segmentation::GraphemeCursor;
 
-/// Backlog is drained over this horizon.
-pub const TEXT_REVEAL_HORIZON_MS: f64 = 150.0;
-/// What the first frame after growth counts as (text-reveal.ts
-/// `nextTextRevealFrame` without a previous frame): one 60Hz interval, so
-/// arriving text starts to show on the frame that first sees it.
-pub const TEXT_REVEAL_FRAME_INTERVAL_S: f64 = 1.0 / 60.0;
-const MAX_ELAPSED_MS: f64 = 250.0;
-
-/// Characters to reveal on this frame: proportional to the backlog, at least one.
-pub fn compute_reveal_step(backlog: usize, elapsed_ms: f64) -> usize {
-    if backlog == 0 {
-        return 0;
-    }
-    let elapsed = elapsed_ms.clamp(0.0, MAX_ELAPSED_MS);
-    if elapsed <= 0.0 {
-        return 0;
-    }
-    if elapsed >= TEXT_REVEAL_HORIZON_MS {
-        return backlog;
-    }
-    let step = (backlog as f64 * elapsed / TEXT_REVEAL_HORIZON_MS).ceil() as usize;
-    step.clamp(1, backlog)
-}
+const HORIZON_S: f64 = 0.1;
+const FIRST_FRAME_S: f64 = 1.0 / 60.0;
 
 /// Pull a cut back to the start of the extended grapheme cluster containing `index`.
 pub fn clamp_to_safe_reveal_boundary(text: &str, index: usize) -> usize {
@@ -76,59 +53,39 @@ pub fn trim_incomplete_trailing_cluster(text: &str) -> &str {
     text
 }
 
-/// One paced text (use-revealed-text.ts). First sight shows the text whole;
-/// only growth while streaming is paced; a completed phase releases everything.
+/// The peak belongs to one uninterrupted burst. Never slow down to animate
+/// its last few bytes or let a new batch postpone an older one.
 #[derive(Clone, Debug, Default)]
 pub struct Reveal {
-    target_len: usize,
     revealed: usize,
+    peak: usize,
     last_step: Option<f64>,
 }
 
 impl Reveal {
     pub fn new(text: &str) -> Self {
         Self {
-            target_len: text.len(),
             revealed: text.len(),
-            last_step: None,
+            ..Self::default()
         }
     }
 
-    /// Syncs with the latest text; returns whether pacing needs another frame.
-    pub fn sync(&mut self, text: &str, streaming: bool, paced: bool) -> bool {
-        if text.len() != self.target_len {
-            self.target_len = text.len();
-            // A shorter string means this slot shows a different message.
-            if self.revealed > self.target_len {
-                self.revealed = self.target_len;
+    pub fn advance(&mut self, target: usize, paced: bool, now: f64) -> usize {
+        let backlog = target.saturating_sub(self.revealed);
+        if paced && backlog > 0 {
+            self.peak = self.peak.max(backlog);
+            let elapsed = self.last_step.map_or(FIRST_FRAME_S, |last| now - last);
+            let step = (self.peak as f64 * elapsed / HORIZON_S).ceil() as usize;
+            if step < backlog {
+                self.revealed += step;
+                self.last_step = Some(now);
+                return self.revealed;
             }
         }
-        if !streaming || !paced {
-            self.revealed = self.target_len;
-            self.last_step = None;
-            return false;
-        }
-        self.revealed < self.target_len
-    }
-
-    /// Advances one paced step at `now` (seconds); returns whether it changed.
-    pub fn step(&mut self, now: f64) -> bool {
-        let Some(previous) = self.last_step.replace(now) else {
-            return false;
-        };
-        let step = compute_reveal_step(
-            self.target_len.saturating_sub(self.revealed),
-            (now - previous) * 1000.0,
-        );
-        if step == 0 {
-            return false;
-        }
-        self.revealed = (self.revealed + step).min(self.target_len);
-        true
-    }
-
-    pub fn settled(&self) -> bool {
-        self.revealed >= self.target_len
+        self.revealed = target;
+        self.peak = 0;
+        self.last_step = None;
+        target
     }
 
     pub fn visible<'a>(&self, text: &'a str, streaming: bool) -> &'a str {
@@ -140,13 +97,6 @@ impl Reveal {
             };
         }
         &text[..clamp_to_safe_reveal_boundary(text, self.revealed)]
-    }
-
-    /// Starts the pacing clock (the first frame after growth).
-    pub fn arm(&mut self, now: f64) {
-        if self.last_step.is_none() {
-            self.last_step = Some(now - TEXT_REVEAL_FRAME_INTERVAL_S);
-        }
     }
 }
 
@@ -192,64 +142,48 @@ mod tests {
         let first = format!("{prefix}👩");
         let mut reveal = Reveal::new(&first);
         let extended = format!("{first}🏽‍💻");
-        assert!(reveal.sync(&extended, true, true));
+        reveal.advance(extended.len(), true, 0.0);
         assert_eq!(reveal.visible(&extended, true), prefix);
-        assert!(!reveal.sync(&extended, false, true));
+        reveal.advance(extended.len(), false, 0.0);
         assert_eq!(reveal.visible(&extended, false), extended);
     }
 
-    /// One frame of rows.rs' pacing; returns whether text is still held back.
-    fn frame(reveal: &mut Reveal, text: &str, now: f64) -> bool {
-        if reveal.sync(text, true, true) {
-            reveal.arm(now);
-            reveal.step(now);
-        }
-        !reveal.settled()
-    }
-
     #[test]
-    fn backlog_drains_geometrically_and_starts_on_its_first_frame() {
-        let grown = "a".repeat(10_001);
-        let mut reveal = Reveal::new("a");
-        let mut now = 100.0;
-        assert!(frame(&mut reveal, &grown, now));
-        // A ninth of the backlog (one 60Hz interval of the 150ms horizon).
-        assert_eq!(reveal.revealed, 1 + 10_000_usize.div_ceil(9));
-        let mut frames = 1;
-        loop {
-            now += 1.0 / 60.0;
-            frames += 1;
-            if !frame(&mut reveal, &grown, now) {
-                break;
+    fn bursts_drain_smoothly_within_a_tenth_of_a_second_at_different_frame_rates() {
+        for fps in [30, 60, 120] {
+            let mut reveal = Reveal::new("a");
+            let mut shown = 1;
+            for frame in 0..=fps / 10 {
+                let now = frame as f64 / fps as f64;
+                let next = reveal.advance(10_001, true, now);
+                assert!(next > shown || next == 10_001);
+                if frame == 0 {
+                    assert!(next < 10_001);
+                }
+                assert_eq!(reveal.advance(10_001, true, now), next);
+                shown = next;
             }
-            assert!(
-                frames < 70,
-                "10 kB must not trail the stream for more than about 1.1s"
-            );
+            assert_eq!(shown, 10_001);
         }
-        assert_eq!(reveal.visible(&grown, true), grown);
     }
 
     #[test]
-    fn a_stalled_frame_releases_the_whole_backlog() {
-        let grown = "a".repeat(50_000);
-        let mut reveal = Reveal::new("a");
-        assert!(frame(&mut reveal, &grown, 10.0));
-        // No frame for longer than the horizon (hidden tab, busy UI thread).
-        assert!(!frame(
-            &mut reveal,
-            &grown,
-            10.0 + 2.0 * TEXT_REVEAL_HORIZON_MS / 1000.0
-        ));
+    fn more_input_does_not_postpone_existing_output_or_speed_up_the_next_burst() {
+        let mut reveal = Reveal::default();
+        reveal.advance(10_000, true, 1.0);
+        for frame in 1..=6 {
+            reveal.advance(10_000 + frame * 10, true, 1.0 + frame as f64 / 60.0);
+        }
+        assert!(reveal.revealed >= 10_000);
+        assert_eq!(reveal.advance(10_060, true, 1.4), 10_060);
+        assert!(reveal.advance(10_120, true, 2.0) < 10_120);
+        assert_eq!(reveal.advance(10_120, false, 2.0), 10_120);
     }
 
     #[test]
-    fn completion_releases_what_pacing_still_held_back() {
-        let grown = "a".repeat(50_000);
+    fn stalled_frame_shows_the_latest_text_even_when_more_arrives() {
         let mut reveal = Reveal::new("a");
-        assert!(frame(&mut reveal, &grown, 10.0));
-        assert!(!reveal.sync(&grown, false, true));
-        assert!(reveal.settled());
-        assert_eq!(reveal.visible(&grown, false), grown);
+        assert!(reveal.advance(50_000, true, 10.0) < 50_000);
+        assert_eq!(reveal.advance(90_000, true, 10.5), 90_000);
     }
 }

@@ -2107,18 +2107,16 @@ impl ChatPanel {
         let running = snap.running;
         let auxiliary = auxiliary_footer_host(&rows, running || snap.has_newer);
         let has_auxiliary = running || auxiliary.is_some();
-        let live_from = if running && !snap.has_newer {
-            rows.iter()
-                .rposition(|r| {
-                    r.kind() == "user_message"
-                        || matches!(tail, StreamTail::Unfinished(Some(id))
-                        if non_empty_str(&r.entry["turnId"]).is_some_and(|other| other != id))
-                })
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        } else {
-            rows.len()
-        };
+        // Only the current tail can still be streaming. A tool, another
+        // message or a wait releases earlier text even while the turn runs.
+        let streaming_tail = running
+            && !snap.has_newer
+            && !snap.awaiting_work(target.is_subagent())
+            && rows.last().is_some_and(|row| {
+                row.kind() != "user_message"
+                    && !matches!(tail, StreamTail::Unfinished(Some(id))
+                        if non_empty_str(&row.entry["turnId"]).is_some_and(|other| other != id))
+            });
         let mut timing = derive_turn_timing(&rows, tail);
         // The oldest loaded turn can have its prompt in history that is not loaded
         // (a page boundary, or rows the session let go): it still has the start
@@ -2198,10 +2196,7 @@ impl ChatPanel {
                     index: i,
                     previous_tasks: previous,
                     footer_below,
-                    streaming: i >= live_from
-                        && i + 1 == rows.len()
-                        && !snap.awaiting_work(target.is_subagent()),
-                    live: i >= live_from,
+                    streaming: streaming_tail && i + 1 == rows.len(),
                     gap_below,
                 },
             });
@@ -2279,7 +2274,6 @@ impl ChatPanel {
                         previous_tasks: None,
                         footer_below: false,
                         streaming: false,
-                        live: false,
                         gap_below: gap_between_stream_items(Some(entry), below),
                     },
                 });
@@ -8541,7 +8535,6 @@ mod reading_hold_tests {
                 r.kind,
                 RowKind::Entry {
                     streaming: false,
-                    live: false,
                     ..
                 }
             )));
@@ -8560,6 +8553,47 @@ mod reading_hold_tests {
             ),
             false,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_last_text_streams_until_the_model_waits_for_background_work() {
+        with_native_panel(|mut cx, mut panel, _| {
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "agent".into(),
+                    ..Default::default()
+                },
+            );
+            let mut snap = snapshot();
+            snap.running = true;
+            snap.agent = Arc::new(json!({"provider":"omp","activeTurn":{"turnId":"t"}}));
+            snap.timeline = Rc::new(vec![
+                Rc::new(json!({"seqStart":1,"turnId":"t",
+                    "item":{"type":"assistant_message","text":"already received"}})),
+                Rc::new(json!({"seqStart":2,"turnId":"t",
+                    "item":{"type":"reasoning","text":"working"}})),
+            ]);
+            let look = panel.look(420.0);
+            let mut pacing = |snap: &Snap| {
+                panel.snap = Some(Rc::new(snap.clone()));
+                panel.rebuild_items(look, 0.0);
+                panel
+                    .items
+                    .iter()
+                    .filter_map(|item| match item.kind {
+                        RowKind::Entry { streaming, .. } => Some(streaming),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(pacing(&snap), [false, true]);
+            snap.version += 1;
+            Arc::make_mut(&mut snap.agent)["activeTurn"]["waitingFor"] = json!("background_work");
+            assert_eq!(pacing(&snap), [false, false]);
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -8731,7 +8765,6 @@ mod reading_hold_tests {
                     previous_tasks: None,
                     footer_below: false,
                     streaming: false,
-                    live: false,
                     gap_below: 0.0,
                 },
             }

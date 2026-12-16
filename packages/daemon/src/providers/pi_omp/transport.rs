@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -190,12 +190,22 @@ pub struct Transport {
     cancel: CancellationToken,
     timeout: Duration,
     host_tools: Mutex<Weak<super::host_tools::Router>>,
+    child_messages: OnceLock<bool>,
 }
 impl Transport {
     pub async fn spawn(
         spec: CommandSpec,
         timeout: Duration,
         cancel: CancellationToken,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<Value>)> {
+        Self::spawn_session(spec, timeout, cancel, None).await
+    }
+
+    pub(super) async fn spawn_session(
+        spec: CommandSpec,
+        timeout: Duration,
+        cancel: CancellationToken,
+        extension: Option<String>,
     ) -> Result<(Arc<Self>, mpsc::Receiver<Value>)> {
         if cancel.is_cancelled() {
             bail!("JSONL provider startup cancelled");
@@ -212,6 +222,7 @@ impl Transport {
             cancel,
             timeout,
             host_tools: Mutex::new(Weak::new()),
+            child_messages: OnceLock::new(),
         });
         // Cancellation means "stop the process", never "discard its output": the
         // reader drains stdout to EOF and the event queue delivers every accepted
@@ -269,6 +280,32 @@ impl Transport {
                 input.clear_line();
                 match decoded {
                     Ok(Some(mut frame)) => {
+                        if frame["type"] == "psess_omp_child" {
+                            let Some(key) = extension.as_deref() else {
+                                continue;
+                            };
+                            if frame["key"] != key {
+                                continue;
+                            }
+                            if frame["ready"] == true {
+                                reader.child_messages.get_or_init(|| true);
+                                continue;
+                            }
+                            if reader.child_messages.get() != Some(&true) {
+                                continue;
+                            }
+                            // Only a completed child message can enter the normal
+                            // event FIFO, never an arbitrary embedded RPC frame.
+                            frame["type"] = json!("subagent_event");
+                            frame.as_object_mut().unwrap().remove("key");
+                        }
+                        if frame["type"] == "subagent_event"
+                            && frame["payload"]["event"]["type"] != "message_end"
+                        {
+                            // Native fallback: do not spill unused cumulative
+                            // child snapshots behind a slow transcript consumer.
+                            continue;
+                        }
                         if frame["type"] == "ready" {
                             reader.finish_startup(|| Ok(frame.clone()));
                         } else if frame["type"] == "notice"
@@ -384,6 +421,12 @@ impl Transport {
         });
         Ok((transport, receiver))
     }
+    /// Freeze this process's route before subscribing. A late extension
+    /// announcement must not duplicate messages already sent by native events.
+    pub(super) fn use_child_messages(&self) -> bool {
+        *self.child_messages.get_or_init(|| false)
+    }
+
     pub(super) fn set_host_tools(&self, router: Weak<super::host_tools::Router>) {
         *self.host_tools.lock().unwrap() = router;
     }

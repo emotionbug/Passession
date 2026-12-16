@@ -21,6 +21,9 @@
 - Reopening an OMP conversation can recover newer messages even when its saved history condensed task updates, omitted a compaction start, or recorded a follow-up after the tool it interrupted.
 - A tool call whose ID the model reuses in a later turn now updates its own entry instead of adding a duplicate.
 - Opening the latest messages of a long conversation stays fast when many tool calls overlap.
+- Reduced OMP output backlogs that could end a conversation mid-message during busy shell commands or parallel subagent work.
+- Streaming answers and reasoning catch up faster after bursts, without waiting for the whole turn to finish.
+- Running shell commands show the latest output line. OMP shell cards keep updating after the command moves to the background.
 
 ## 0.13.76 - 2026-12-16
 

@@ -14,14 +14,13 @@ A tool row for a completed read of an image file (`png`, `jpg`/`jpeg`, `gif`, `w
 
 ## Streaming work
 
-Assistant messages retain grapheme-safe paced reveal rather than waiting to
-accumulate a minimum batch. The rule is the original `text-reveal.ts`: a first
-sight shows the text whole; growth while the turn runs releases
-`ceil(backlog × elapsed / 150 ms)` bytes per frame (at least one, the whole
-backlog once 150 ms passed without a frame, the first frame after growth
-counting as 1/60 s), so the backlog decays geometrically and settles in about
-`150 ms × ln(backlog bytes)` plus nine frames (10 kB in about 1.1 s at 60 Hz);
-the end of the turn releases everything. Text that arrived while the
+Assistant messages and reasoning share a grapheme-safe reveal clock. First
+sight shows the text whole. A growing tail starts on its first frame and drains
+at the peak backlog of the current burst per 100 ms, without slowing as the
+backlog shrinks. This bounds animation delay, not parsing or layout time.
+Large Markdown tails that already need background preparation skip intermediate
+animation steps. A later row, a wait for background work or the end of the
+turn releases earlier text immediately. Text that arrived while the
 conversation was off screen (hidden tab or pane, app in the background) is
 released whole when it is shown again. Short completed messages can use the
 same inline parser and layout as small live updates. Historical rows share a

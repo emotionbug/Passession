@@ -5,7 +5,7 @@ use crate::agent::{
 };
 use anyhow::{Context, Result, ensure};
 use psess_protocol::agent_team::Role;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf};
 
 impl Policy {
@@ -64,7 +64,7 @@ impl Policy {
 
     pub(super) fn settings(
         &self,
-        assets: &Assets,
+        overlay: &mut Value,
         argv: &mut Vec<String>,
         prompt: &mut String,
     ) -> Result<()> {
@@ -113,7 +113,6 @@ impl Policy {
                 "Skills are disabled by the OMP command"
             );
         }
-        let mut overlay = json!({});
         if p.context > 0 {
             overlay["compaction"] =
                 json!({"enabled":true,"thresholdTokens":p.context,"modelThresholdsEnabled":false});
@@ -131,18 +130,6 @@ impl Policy {
             overlay["task"]["perCallModel"] = json!("off");
             overlay["task"]["enableEffort"] = json!(false);
             overlay["eval"]["tools"]["enabled"] = json!(false);
-        }
-        if overlay.as_object().is_some_and(|map| !map.is_empty()) {
-            let file = assets
-                .directory
-                .path()
-                .join(format!("profile-{}.yml", uuid::Uuid::new_v4()));
-            // JSON is a YAML subset. No scalar interpolation in overlays.
-            private_write(&file, &serde_json::to_vec(&overlay)?)?;
-            argv.extend([
-                "--config".into(),
-                file.to_str().context("Invalid OMP overlay path")?.into(),
-            ]);
         }
         if !p.skills {
             argv.push("--no-skills".into());

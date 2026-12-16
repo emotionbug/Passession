@@ -161,23 +161,35 @@ pub(super) fn omp_task_completions(message: &Value) -> impl Iterator<Item = (&st
     })
 }
 
-/// A returned OMP call may still report its final output and file changes, even in
-/// another turn. Keep only its request, never the stream of progress snapshots.
+/// Job IDs outlive a turn; the next turn can reuse the call ID. Keep the
+/// original request, not the stream of cumulative output snapshots.
 struct BackgroundTool {
     name: String,
     args: Value,
-    job_id: String,
+    call_id: String,
     turn: Option<String>,
 }
 
 impl BackgroundTool {
-    fn settled(self, provider: &str, id: &str, result: &Value, status: &str) -> Value {
+    fn matches(&self, frame: &Value) -> bool {
+        frame["toolCallId"] == self.call_id && frame["toolName"] == self.name
+    }
+
+    fn event(&self, provider: &str, result: &Value, status: &str) -> Value {
         let error = if status == "failed" {
             Value::String(tools::failure(&self.name, result))
         } else {
             Value::Null
         };
-        let item = tool_item("omp", id, &self.name, &self.args, status, result, &error);
+        let item = tool_item(
+            "omp",
+            &self.call_id,
+            &self.name,
+            &self.args,
+            status,
+            result,
+            &error,
+        );
         let mut event = json!({"type":"timeline","provider":provider});
         event["item"] = item;
         put(&mut event, "turnId", self.turn.as_deref());
@@ -649,11 +661,8 @@ impl Mapper {
     }
     pub(super) fn has_background_tool(&self, frame: &Value) -> bool {
         self.background_tools
-            .get(string(&frame["toolCallId"]))
-            .is_some_and(|tool| {
-                frame["toolName"] == tool.name
-                    && frame["partialResult"]["details"]["async"]["jobId"] == tool.job_id
-            })
+            .get(string(&frame["partialResult"]["details"]["async"]["jobId"]))
+            .is_some_and(|tool| tool.matches(frame))
     }
 
     /// OMP sends the same settled job frame in a live update and a journal
@@ -661,6 +670,7 @@ impl Mapper {
     pub(super) fn job_result(&mut self, frame: &Value, result: &Value) -> Option<Value> {
         let job = &result["details"]["async"];
         let status = match string(&job["state"]) {
+            "running" => "running",
             "completed" => "completed",
             "failed" => "failed",
             "cancelled" => "canceled",
@@ -673,17 +683,21 @@ impl Mapper {
         }
         let id = first(&[&frame["toolCallId"]])?;
         let job_id = first(&[&job["jobId"]])?;
-        if self.tools.get(id).is_some_and(|(tool, _)| tool == name) {
+        if let Some(tool) = self.background_tools.get(job_id) {
+            if !tool.matches(frame) {
+                return None;
+            }
+            let event = tool.event(&self.provider, result, status);
+            if status != "running" {
+                self.background_tools.remove(job_id);
+            }
+            return Some(event);
+        }
+        if status != "running" && self.tools.get(id).is_some_and(|(tool, _)| tool == name) {
             self.early_job_results
                 .insert(id.into(), (status, result.clone()));
-            return None;
         }
-        let tool = self.background_tools.get(id)?;
-        if tool.name != name || tool.job_id != job_id {
-            return None;
-        }
-        let tool = self.background_tools.remove(id)?;
-        Some(tool.settled(&self.provider, id, result, status))
+        None
     }
 
     fn returned_tool(
@@ -708,26 +722,28 @@ impl Mapper {
             let tool = BackgroundTool {
                 name,
                 args,
-                job_id: job_id.into(),
+                call_id: id.into(),
                 turn: self.turn.clone(),
             };
             if let Some((status, final_result)) = early
                 && final_result["details"]["async"]["jobId"] == job_id
             {
-                return vec![tool.settled(&self.provider, id, &final_result, status)];
+                return vec![tool.event(&self.provider, &final_result, status)];
             }
+            // Returning control to the model isn't a job exit. A historical
+            // handoff, on the other hand, cannot establish a live job.
             let events = self.tool_events(
                 ToolCall {
                     id,
                     name: &tool.name,
                     args: &tool.args,
                 },
-                status,
+                if replay { "completed" } else { "running" },
                 result,
                 error,
                 replay,
             );
-            self.background_tools.insert(id.into(), tool);
+            self.background_tools.insert(job_id.into(), tool);
             return events;
         }
         self.tool_events(
@@ -994,8 +1010,11 @@ impl Mapper {
             "tool_execution_update" => {
                 let id = string(&frame["toolCallId"]);
                 let partial = &frame["partialResult"];
-                out.extend(self.job_result(frame, partial));
-                if let Some((name, args)) = self.tools.get(id).cloned() {
+                if self.family == "omp" && matches!(string(&frame["toolName"]), "bash" | "eval")
+                    && partial["details"]["async"]["jobId"].is_string()
+                {
+                    out.extend(self.job_result(frame, partial));
+                } else if let Some((name, args)) = self.tools.get(id).cloned() {
                     out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },
                         "running", partial, &Value::Null, false));
                 }
@@ -1221,6 +1240,9 @@ impl Mapper {
         let mut out = self.cancel_work();
         if self.family == "omp" {
             self.permissions.withdraw_all();
+            for (_, tool) in self.background_tools.drain() {
+                out.push(tool.event(&self.provider, &Value::Null, "canceled"));
+            }
             let events = self.extensions.cancel();
             out.extend(self.subagents(events));
         } else {
@@ -1580,6 +1602,87 @@ mod tests {
             assert_eq!(done["detail"]["filePath"], "/w/b");
             assert_eq!(done["metadata"]["ompSourcePath"], "/w/a");
         }
+    }
+
+    #[test]
+    fn background_output_follows_the_job_even_when_a_new_turn_reuses_the_call() {
+        let mut mapper = Mapper::new("omp", "omp");
+        let start = |command: &str| {
+            json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash",
+                "args":{"command":command}})
+        };
+        let result = |job: &str, state: &str, output: &str| {
+            json!({"details":{"async":{"jobId":job,"state":state}},
+                "content":[{"type":"text","text":output}]})
+        };
+        let handoff = |job: &str| {
+            json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash",
+                "result":result(job,"running","started"),"isError":false})
+        };
+        let update = |job: &str, state: &str, output: &str| {
+            json!({"type":"tool_execution_update","toolCallId":"c","toolName":"bash",
+                "partialResult":result(job,state,output)})
+        };
+        mapper.begin_turn("first");
+        mapper.map(&start("build"));
+        let foreground = mapper.map(&json!({"type":"tool_execution_update","toolCallId":"c",
+            "toolName":"bash","partialResult":{"content":[{"type":"text","text":"ready"}]}}));
+        assert_eq!(foreground[0]["item"]["detail"]["output"], "ready");
+        assert_eq!(foreground[0]["item"]["status"], "running");
+        assert_eq!(mapper.map(&handoff("a"))[0]["item"]["status"], "running");
+        mapper.end_turn();
+
+        let progress = update("a", "running", "started\nall output\n");
+        assert!(mapper.has_background_tool(&progress));
+        let idle = mapper.map(&progress);
+        assert_eq!(idle[0]["turnId"], "first");
+        assert_eq!(idle[0]["item"]["status"], "running");
+        assert_eq!(idle[0]["item"]["detail"]["output"], "started\nall output\n");
+
+        mapper.begin_turn("second");
+        mapper.map(&start("deploy"));
+        assert!(mapper.map(&update("other", "running", "wrong")).is_empty());
+        let next = mapper.map(&update("a", "running", "flushing"));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["item"]["detail"]["command"], "build");
+        assert_eq!(next[0]["item"]["detail"]["output"], "flushing");
+        mapper.map(&handoff("b"));
+        let end = update("a", "completed", "done");
+        let done = mapper.map(&end);
+        assert_eq!(done[0]["turnId"], "first");
+        assert_eq!(done[0]["item"]["status"], "completed");
+        assert!(!mapper.has_background_tool(&progress));
+        assert!(mapper.map(&progress).is_empty());
+        assert!(mapper.map(&end).is_empty());
+        let closed = mapper.close_work();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["turnId"], "second");
+        assert_eq!(closed[0]["item"]["detail"]["command"], "deploy");
+        assert_eq!(closed[0]["item"]["status"], "canceled");
+    }
+
+    #[test]
+    fn background_eval_replaces_progress_and_settles_on_cancellation() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.map(
+            &json!({"type":"tool_execution_start","toolName":"eval","toolCallId":"c",
+            "args":{"language":"py","code":"run()"}}),
+        );
+        let mut frame = json!({"type":"tool_execution_end","toolName":"eval","toolCallId":"c",
+            "result":{"details":{"async":{"jobId":"e","state":"running"}},"content":[]}});
+        assert_eq!(mapper.map(&frame)[0]["item"]["status"], "running");
+        frame["type"] = json!("tool_execution_update");
+        frame["partialResult"] = frame["result"].take();
+        frame["partialResult"]["content"] = json!([{"type":"text","text":"step 2"}]);
+        let update = mapper.map(&frame);
+        assert_eq!(update[0]["item"]["status"], "running");
+        assert_eq!(
+            update[0]["item"]["detail"]["output"]["content"][0]["text"],
+            "step 2"
+        );
+        frame["partialResult"]["details"]["async"]["state"] = json!("cancelled");
+        assert_eq!(mapper.map(&frame)[0]["item"]["status"], "canceled");
+        assert!(mapper.close_work().is_empty());
     }
 
     #[test]

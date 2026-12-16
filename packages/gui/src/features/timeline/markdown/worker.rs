@@ -6,8 +6,7 @@
 use super::super::canvas::CHIP_PADDING;
 use super::super::links::FileLinkSourceType;
 use super::super::reveal::{
-    TEXT_REVEAL_FRAME_INTERVAL_S, clamp_to_safe_reveal_boundary, compute_reveal_step,
-    trim_incomplete_trailing_cluster,
+    Reveal, clamp_to_safe_reveal_boundary, trim_incomplete_trailing_cluster,
 };
 use super::model::{self, Block, Inline, Style};
 use regex::Regex;
@@ -408,8 +407,7 @@ pub struct MarkdownWorker {
     published: Option<Rc<ParsedSnapshot>>,
     revision: u64,
     epoch: u64,
-    paced_bytes: usize,
-    last_step: Option<f64>,
+    reveal: Reveal,
     release: bool,
 }
 
@@ -466,28 +464,13 @@ impl MarkdownWorker {
             .unwrap_or("");
         let target = text.len();
         let release = std::mem::take(&mut self.release);
-        if self.latest.is_none() || !live || release {
-            self.paced_bytes = target;
-            self.last_step = None;
-        } else {
-            self.paced_bytes = self.paced_bytes.min(target);
-            if self.paced_bytes < target {
-                // use-revealed-text.ts: the first frame after growth counts as one interval.
-                let previous = self
-                    .last_step
-                    .replace(now)
-                    .unwrap_or(now - TEXT_REVEAL_FRAME_INTERVAL_S);
-                self.paced_bytes +=
-                    compute_reveal_step(target - self.paced_bytes, (now - previous) * 1000.0);
-            } else {
-                self.last_step = None;
-            }
-        }
-        self.latest = Some(Demand {
-            entry,
-            bytes: self.paced_bytes,
-            live,
-        });
+        // A worker-bound tail already spans preparation frames. Don't queue
+        // extra full parses for intermediate animation positions.
+        let stable = self.published.as_ref().map_or(0, |old| old.stable_end);
+        let inline_tail = target.saturating_sub(stable) <= INTERACTIVE_SOURCE_BYTES;
+        let paced = live && !release && self.latest.is_some() && inline_tail;
+        let bytes = self.reveal.advance(target, paced, now);
+        self.latest = Some(Demand { entry, bytes, live });
 
         if let Some(parser) = &self.parser
             && let Ok(document) = parser.results.try_recv()
@@ -1258,44 +1241,53 @@ mod tests {
     }
 
     #[test]
-    fn live_backlog_reaches_the_received_text_within_the_horizon_rule() {
+    fn live_burst_publishes_the_full_paragraph_while_the_turn_is_still_running() {
         let mut worker = MarkdownWorker::default();
-        worker.update(OWNER, message("a"), true, OPTIONS, 100.0, |_| false);
-        assert_eq!(worker.paced_bytes, 1, "first sight is whole");
-        let grown = message(&"a".repeat(10_001));
-        let mut now = 100.5;
-        worker.update(OWNER, grown.clone(), true, OPTIONS, now, |_| false);
-        assert_eq!(
-            worker.paced_bytes,
-            1 + 10_000_usize.div_ceil(9),
-            "growth starts on the frame that sees it"
-        );
-        let mut frames = 1;
-        while worker.paced_bytes < 10_001 {
-            now += 1.0 / 60.0;
-            frames += 1;
-            assert!(
-                worker.update(OWNER, grown.clone(), true, OPTIONS, now, |_| false),
-                "held-back text keeps frames scheduled"
-            );
-            assert!(
-                frames < 70,
-                "10 kB must not trail the stream for more than about 1.1s"
-            );
+        worker.update(OWNER, message("a"), true, OPTIONS, 0.0, |_| false);
+        assert!(worker.publish(worker.candidate().unwrap().revision));
+        let text = format!("a{}", "한글".repeat(1600));
+        let grown = message(&text);
+        for frame in 0..=6 {
+            let now = 1.0 + frame as f64 / 60.0;
+            worker.update(OWNER, grown.clone(), true, OPTIONS, now, |_| false);
+            if let Some(next) = worker.candidate() {
+                assert!(worker.publish(next.revision));
+            }
+            let published = worker.published().unwrap();
+            let shown = &published.tail.paragraphs.values().next().unwrap().text;
+            assert!(text.starts_with(shown.as_ref()));
+            if frame == 0 {
+                assert!(shown.len() > 1 && shown.len() < text.len());
+            }
+            if frame == 6 {
+                assert_eq!(shown.as_ref(), text);
+                assert!(!worker.is_pending());
+            }
         }
-        assert_eq!(worker.latest.as_ref().unwrap().bytes, 10_001);
+    }
+
+    #[test]
+    fn large_open_paragraph_does_not_capture_an_animation_prefix() {
+        let mut worker = MarkdownWorker::default();
+        worker.update(OWNER, message("a"), true, OPTIONS, 0.0, |_| false);
+        assert!(worker.publish(worker.candidate().unwrap().revision));
+        let text = "a".repeat(2 * CAPTURE_BYTES);
+        worker.update(OWNER, message(&text), true, OPTIONS, 1.0, |_| false);
+        let capture = worker.capture.as_ref().unwrap();
+        assert_eq!(capture.revision.reveal_bytes, text.len());
+        assert_eq!(capture.offset, CAPTURE_BYTES);
     }
 
     #[test]
     fn completion_releases_the_backlog_at_once() {
         let mut worker = MarkdownWorker::default();
         worker.update(OWNER, message("a"), true, OPTIONS, 0.0, |_| false);
-        let grown = message(&"a".repeat(50_000));
+        let grown = message(&"a".repeat(10_000));
         worker.update(OWNER, grown.clone(), true, OPTIONS, 1.0, |_| false);
-        assert!(worker.paced_bytes < 50_000);
+        assert!(worker.latest.as_ref().unwrap().bytes < 10_000);
         worker.update(OWNER, grown, false, OPTIONS, 1.01, |_| false);
         let latest = worker.latest.as_ref().unwrap();
-        assert_eq!((latest.bytes, latest.live), (50_000, false));
+        assert_eq!((latest.bytes, latest.live), (10_000, false));
     }
 
     #[test]
@@ -1304,26 +1296,22 @@ mod tests {
         worker.update(OWNER, message("a"), true, OPTIONS, 0.0, |_| false);
         // Hidden: no preparation pass ran while the text arrived.
         worker.release_backlog();
-        worker.update(
-            OWNER,
-            message(&"a".repeat(50_000)),
-            true,
-            OPTIONS,
-            60.0,
-            |_| false,
-        );
-        assert_eq!(worker.latest.as_ref().unwrap().bytes, 50_000);
+        let hidden = message(&"a".repeat(5000));
+        worker.update(OWNER, hidden, true, OPTIONS, 60.0, |_| false);
+        assert_eq!(worker.latest.as_ref().unwrap().bytes, 5000);
         // Growth the reader watches is paced again.
-        worker.update(
-            OWNER,
-            message(&"a".repeat(60_000)),
-            true,
-            OPTIONS,
-            60.02,
-            |_| false,
-        );
+        let next = message(&"a".repeat(6000));
+        worker.update(OWNER, next, true, OPTIONS, 60.02, |_| false);
         let bytes = worker.latest.as_ref().unwrap().bytes;
-        assert!(bytes > 50_000 && bytes < 60_000, "{bytes}");
+        assert!(bytes > 5000 && bytes < 6000, "{bytes}");
+
+        worker.release_backlog();
+        let large = message(&"a".repeat(50_000));
+        worker.update(OWNER, large, true, OPTIONS, 120.0, |_| false);
+        assert_eq!(worker.latest.as_ref().unwrap().bytes, 50_000);
+        let next = message(&"a".repeat(60_000));
+        worker.update(OWNER, next, true, OPTIONS, 120.02, |_| false);
+        assert_eq!(worker.latest.as_ref().unwrap().bytes, 60_000);
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSp
 /// Whether the session may load Passession's account and background job controls.
 /// `--no-tools` rules it out since OMP 19.2: that flag loads no extension and refuses to start
 /// together with `--extension`.
-pub(super) fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
+fn allows_omp_account_bridge(spec: &ProviderSpec) -> bool {
     !spec.command.iter().skip(1).any(|arg| {
         let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
         matches!(
@@ -308,13 +308,35 @@ pub(super) fn command(
     }
     let mut guard = None;
     let mut extension_flag = "--extension";
+    let extension = assets.filter(|assets| !omp || assets.account_command.is_some());
     if omp && !matches!(session, Some(Source::Fork(..))) {
         let mut prompt = system_prompt(config);
+        // OMP repeats the entire live shell execution graph on each update.
+        // RPC clients use the text, exit status and file changes, not the graph.
+        let mut overlay = json!({"display":{"shellVisualization":false}});
         if let Some(policy) = &policy {
-            let assets = assets.context("This OMP command disables Passession extensions. Disable the project profile or change the provider command.")?;
-            policy.settings(assets, &mut argv, &mut prompt)?;
+            extension.context("This OMP command disables Passession extensions. Disable the project profile or change the provider command.")?;
+            policy.settings(&mut overlay, &mut argv, &mut prompt)?;
         }
-        if let (Some(project), Some(assets)) = (context.env.get(teams::PROJECT_CONTEXT), assets) {
+        if let Some(assets) = assets {
+            let file = assets
+                .directory
+                .path()
+                .join(format!("profile-{}.yml", uuid::Uuid::new_v4()));
+            // JSON is a YAML subset. Keep user configuration intact and layer
+            // the RPC settings last, before any literal command arguments.
+            private_write(&file, &serde_json::to_vec(&overlay)?)?;
+            let end = argv.iter().position(|s| s == "--").unwrap_or(argv.len());
+            argv.splice(
+                end..end,
+                [
+                    "--config".into(),
+                    file.to_str().context("Invalid OMP overlay path")?.into(),
+                ],
+            );
+        }
+        if let (Some(project), Some(assets)) = (context.env.get(teams::PROJECT_CONTEXT), extension)
+        {
             let roles = policy.as_ref().map_or(&Role::ALL[..], Policy::team_roles);
             let team = if task_enabled(&argv) {
                 teams::prepare_omp(
@@ -361,7 +383,7 @@ pub(super) fn command(
             argv.extend(["--append-system-prompt".into(), prompt]);
         }
     }
-    if let Some(assets) = assets {
+    if let Some(assets) = extension {
         if !omp {
             let mcp = assets.directory.path().join("mcp.json");
             if mcp.exists() {
@@ -408,15 +430,14 @@ pub(super) fn command(
     })
 }
 
-pub fn omp_assets() -> Result<Assets> {
-    let directory = tempfile::Builder::new()
-        .prefix("psess-omp-extension-")
-        .tempdir()?;
-    let account_command = format!("psess-account-{}", uuid::Uuid::new_v4().simple());
+pub(super) fn omp_assets(spec: &ProviderSpec) -> Result<Assets> {
+    let directory = tempfile::Builder::new().prefix("psess-omp-").tempdir()?;
+    let account_command = allows_omp_account_bridge(spec)
+        .then(|| format!("psess-account-{}", uuid::Uuid::new_v4().simple()));
     Ok(Assets {
         directory,
         mcp: false,
-        account_command: Some(account_command),
+        account_command,
     })
 }
 pub fn system_prompt(config: &Value) -> String {
@@ -885,7 +906,7 @@ mod tests {
             "project":{"enabled":true,"instructions":"Use Korean","model":"provider/project","effort":"high",
             "maxParallel":4,"maxRepairs":1,"finalChecks":["cargo test"]}
         }).to_string());
-        let assets = super::omp_assets()?;
+        let assets = super::omp_assets(&spec)?;
         let config = json!({"cwd":home.path(),"thinkingOptionId":"low"});
         let launch = command(&spec, &config, &context, None, Some(&assets))?;
         assert!(!launch.args.iter().any(|arg| arg == "provider/project"));
@@ -953,7 +974,7 @@ mod tests {
             }})
             .to_string(),
         );
-        let assets = super::omp_assets()?;
+        let assets = super::omp_assets(&spec)?;
         let config =
             json!({"cwd":home.path(),"model":"provider/original","thinkingOptionId":"low"});
         let launch = command(&spec, &config, &context, None, Some(&assets))?;
@@ -974,6 +995,7 @@ mod tests {
         assert_eq!(value("--only-mcp"), "reference,search");
         assert!(!launch.env.contains_key(super::PROFILE_CONTEXT));
         let overlay: Value = serde_json::from_slice(&std::fs::read(value("--config"))?)?;
+        assert_eq!(overlay["display"]["shellVisualization"], false);
         assert_eq!(overlay["task"]["softRequestBudget"], 18);
         assert_eq!(overlay["task"]["maxConcurrency"], 3);
         assert_eq!(overlay["compaction"]["thresholdTokens"], 50000);
@@ -1017,6 +1039,47 @@ mod tests {
     }
 
     #[test]
+    fn headless_omp_keeps_user_settings_and_limits_shell_output_across_resume() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let user = home.path().join("user.yml");
+        let original = "display:\n  shellVisualization: true\n  showImages: false\n";
+        std::fs::write(&user, original)?;
+        let spec = ProviderSpec {
+            id: "custom".into(),
+            family: "omp".into(),
+            command: vec![
+                "omp".into(),
+                "--no-extensions".into(),
+                "--config".into(),
+                user.to_string_lossy().into_owned(),
+            ],
+            env: BTreeMap::new(),
+            options: json!({}),
+            defaults: json!({}),
+            runtime_settings: json!({}),
+            configured_models: vec![],
+        };
+        let context = super::super::JsonlProvider::new(spec.clone()).context(Default::default());
+        let assets = super::omp_assets(&spec)?;
+        let config = json!({"cwd":home.path()});
+        for source in [None, Some(Source::Resume("session.jsonl", None))] {
+            let launch = command(&spec, &config, &context, source, Some(&assets))?;
+            assert!(!launch.args.iter().any(|arg| arg == "--extension"));
+            let mut files = launch
+                .args
+                .windows(2)
+                .filter(|args| args[0] == "--config")
+                .map(|args| Path::new(&args[1]));
+            assert_eq!(files.next(), Some(user.as_path()));
+            let overlay: Value = serde_json::from_slice(&std::fs::read(files.next().unwrap())?)?;
+            assert_eq!(overlay, json!({"display":{"shellVisualization":false}}));
+            assert!(files.next().is_none());
+        }
+        assert_eq!(std::fs::read_to_string(user)?, original);
+        Ok(())
+    }
+    #[test]
     fn project_policy_keeps_team_and_write_authority_with_the_assigned_role() -> anyhow::Result<()>
     {
         let spec = ProviderSpec {
@@ -1036,7 +1099,7 @@ mod tests {
         context
             .env
             .insert(super::teams::PROJECT_CONTEXT.into(), "project".into());
-        let assets = super::omp_assets()?;
+        let assets = super::omp_assets(&spec)?;
         let config = json!({"cwd":home.path(),"modeId":"write"});
         let profile = json!({"name":"Scoped","role":"orchestrator","files":["src/lib.rs"]});
         for (worker, tools) in [
@@ -1108,7 +1171,7 @@ mod tests {
             super::PROFILE_CONTEXT.into(),
             json!({"profile":{"name":"Review","role":"review","model":"provider/new","effort":"high"}}).to_string(),
         );
-        let assets = super::omp_assets()?;
+        let assets = super::omp_assets(&spec)?;
         let source = Some(Source::Empty(id));
         let config = json!({"cwd":home.path(),"modeId":"ask","model":"provider/stored","thinkingOptionId":"low"});
         let launch = command(&spec, &config, &context, source, Some(&assets))?;

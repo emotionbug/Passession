@@ -187,8 +187,9 @@ permission pending if that prerequisite fails, so the user can retry or deny the
 
 Provider-owned children are separate from managed PSESS agents, including those created through
 `create_remote_agent`.
-OMP reports them through `subagent_lifecycle`, `subagent_progress`, and `subagent_event`; PSESS stores
-their descriptors and timelines under the managed parent rather than creating another managed agent.
+OMP reports lifecycle and progress directly. Completed child messages arrive through the
+[session integration or native events](agent-stream-performance.md). PSESS stores descriptors
+and timelines under the managed parent rather than creating another managed agent.
 Opening a child reads its transcript. It does not grant independent prompt, archive, or detach control.
 See [the subagents track](#the-subagents-track) for the shared presentation and ownership boundary.
 
@@ -346,6 +347,7 @@ Claude Code announces subagent lifecycle on its stream (`task_started` / `task_u
 **Background work** appears next to **Tasks** and **Subagents**. **Stop** on a job cancels only that run. The session keeps the 24 most recent confirmed outcomes and up to 24 unreviewed failures, including the last 4 KiB of output when available. Mark a failure reviewed to clear its alert. A missing job is not proof it finished. Reopening a transcript cannot revive a stop action.
 
 - OMP 19.5+ reports its live background jobs through the Passession extension. Task agents stay in **Subagents**. Launches that disable this extension (`--trusted-extension`, `--no-extensions`, `--no-tools` or `--no-ui`) do not provide this list.
+- Returning control to the model does not finish a background OMP shell or eval job. Its original tool card keeps showing output until the job settles, even during a later turn. A running shell badge shows the latest output line when there is no explicit progress message. Opening the card still shows the command and output.
 - Claude Code 2.1.330 or newer in the same major series reports background shells, monitors and MCP tasks. Other individually stoppable tasks stay under **Tasks**. Claude can reuse a `task_id` on resume; only a newly declared `run_id` gets a new stop action. A control acknowledgement is not a terminal task update.
 
 A running job needs a live `providerTaskStop` offer. A `providerJobHistory` host can also offer to run a completed OMP shell command again. Check the full command and working directory before confirming: this starts new work. The work inbox shows counts, not commands or output.

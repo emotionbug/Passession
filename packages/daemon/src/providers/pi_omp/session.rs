@@ -1895,10 +1895,11 @@ impl Inner {
                 .env
                 .insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
         }
-        let (next, mut receiver) = Transport::spawn(
+        let (next, mut receiver) = Transport::spawn_session(
             command,
             launch::timeout(&self.spec, config),
             self.context.cancel.child_token(),
+            self.account_command(),
         )
         .await?;
         // Discard the new process's transcript replay, but retain its keyed
@@ -2190,13 +2191,17 @@ async fn configure_message_updates(runtime: &Transport) -> Result<()> {
 }
 
 async fn subscribe(runtime: &Transport) {
-    if runtime
-        .request(json!({"type":"set_subagent_subscription","level":"events"}))
-        .await
-        .is_err()
-        && let Err(error) = runtime
-            .request(json!({"type":"set_subagent_subscription","level":"progress"}))
+    if !runtime.use_child_messages()
+        && runtime
+            .request(json!({"type":"set_subagent_subscription","level":"events"}))
             .await
+            .is_ok()
+    {
+        return;
+    }
+    if let Err(error) = runtime
+        .request(json!({"type":"set_subagent_subscription","level":"progress"}))
+        .await
     {
         tracing::debug!(%error,"OMP subagent subscriptions unavailable");
     }
@@ -2613,9 +2618,7 @@ impl Session {
         let assets = if history_only {
             None
         } else if omp {
-            launch::allows_omp_account_bridge(&spec)
-                .then(launch::omp_assets)
-                .transpose()?
+            Some(launch::omp_assets(&spec)?)
         } else {
             Some(launch::pi_assets(&spec, &config, &context, probes).await?)
         };
@@ -2759,10 +2762,11 @@ impl Session {
                     .env
                     .insert(launch::CATALOG_COMMAND_ENV.into(), name.clone());
             }
-            let (runtime, receiver) = Transport::spawn(
+            let (runtime, receiver) = Transport::spawn_session(
                 command,
                 launch::timeout(&inner.spec, &config),
                 inner.context.cancel.child_token(),
+                inner.account_command(),
             )
             .await?;
             *inner.runtime.lock().unwrap() = Some(runtime.clone());

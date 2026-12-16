@@ -194,6 +194,14 @@ fn fake_native_omp() {
         commands
     };
     println!("{}", json!({"type":"ready"}));
+    let child_stream = args.lines().any(|s| s == "--psess-child-stream");
+    if child_stream && !secondary {
+        println!(
+            "{}",
+            json!({"type":"psess_omp_child","key":bridge,"ready":true})
+        );
+    }
+    let mut child_level = Value::Null;
     let job_token = uuid::Uuid::new_v4();
     let inventory = |jobs: Value| {
         println!(
@@ -691,6 +699,43 @@ fn fake_native_omp() {
                 is_settled = Some(true);
                 fixture_usage = Some(4u32);
                 println!("{}", json!({"type":"session_settled"}));
+                respond(&q, Value::Null);
+            }
+            "fixture_child_stream" => {
+                let payload = |text: &str| {
+                    json!({"id":"parent.nested","parentToolCallId":"task-1",
+                        "event":{"type":"message_end","message":{"role":"assistant",
+                        "content":[{"type":"text","text":text}]}}})
+                };
+                println!(
+                    "{}",
+                    json!({"type":"subagent_lifecycle","payload":{"id":"parent.nested",
+                        "parentToolCallId":"task-1","status":"started"}})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"psess_omp_child","key":"other","payload":payload("wrong session")})
+                );
+                // A late announcement after restart cannot change the chosen route.
+                println!(
+                    "{}",
+                    json!({"type":"psess_omp_child","key":bridge,"ready":true})
+                );
+                println!(
+                    "{}",
+                    json!({"type":"psess_omp_child","key":bridge,"payload":payload("projected")})
+                );
+                if child_level == "events" {
+                    println!(
+                        "{}",
+                        json!({"type":"subagent_event","payload":payload("native")})
+                    );
+                }
+                println!(
+                    "{}",
+                    json!({"type":"subagent_lifecycle","payload":{"id":"parent.nested",
+                        "parentToolCallId":"task-1","status":"completed"}})
+                );
                 respond(&q, Value::Null);
             }
             "fixture_stale_child" => {
@@ -1191,7 +1236,11 @@ fn fake_native_omp() {
                 std::fs::write(&file, format!("{slot}\n{header}\n{row}\n")).unwrap();
                 respond(&q, json!({"cancelled":false}));
             }
-            "abort_retry" | "set_subagent_subscription" => respond(&q, Value::Null),
+            "set_subagent_subscription" => {
+                child_level = q["level"].clone();
+                respond(&q, json!({"level":child_level}));
+            }
+            "abort_retry" => respond(&q, Value::Null),
             _ => error(&q, &format!("Unknown command: {native_command}")),
         }
     }
@@ -1311,6 +1360,40 @@ async fn until(
     })
     .await
     .expect("expected session event")
+}
+
+#[tokio::test]
+async fn omp_child_messages_use_one_ordered_route_per_process() {
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &["--psess-child-stream"]).await;
+    for expected in ["projected", "native"] {
+        if expected == "native" {
+            session.set_mode("ask").await.unwrap();
+        }
+        session
+            .inner
+            .runtime()
+            .unwrap()
+            .request(json!({"type":"fixture_child_stream"}))
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        until(&mut events, |frame| {
+            let event = &frame["event"];
+            if event["id"] != "parent.nested" {
+                return false;
+            }
+            if let Some(text) = event["item"]["text"].as_str() {
+                received.push(text.to_owned());
+            } else if let Some(status) = event["status"].as_str() {
+                received.push(status.to_owned());
+            }
+            event["status"] == "completed"
+        })
+        .await;
+        assert_eq!(received, ["running", expected, "completed"]);
+    }
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2467,7 +2550,7 @@ async fn omp_account_bridge_skips_trusted_and_disabled_extension_launches() {
                 .await
                 .expect("must not wait for an extension UI result");
         assert!(session.features().is_empty());
-        assert!(session.inner.assets.lock().unwrap().is_none());
+        assert!(session.inner.account_command().is_none());
         tokio::time::timeout(Duration::from_secs(5), oob(&session, "/next-thinking"))
             .await
             .unwrap()
@@ -3014,7 +3097,7 @@ async fn omp_model_switch_syncs_new_pin_in_trusted_extension_session() {
         ],
     )
     .await;
-    assert!(session.inner.assets.lock().unwrap().is_none());
+    assert!(session.inner.account_command().is_none());
     let catalog_command = session.inner.catalog_command.as_deref().unwrap();
     assert!(
         session

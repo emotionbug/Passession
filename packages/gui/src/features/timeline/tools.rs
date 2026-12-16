@@ -33,6 +33,17 @@ pub fn to_summary_text(value: &str) -> Option<String> {
     Some(collapsed)
 }
 
+/// A running badge follows the last line, including in-place progress. Do
+/// not scan or copy a whole log just to measure a collapsed row.
+fn shell_progress(output: &str) -> Option<String> {
+    let start = output.ceil_char_boundary(output.len().saturating_sub(SCAN_WINDOW_CHARS * 4));
+    let line = output[start..].trim_end().rsplit(['\r', '\n']).next()?;
+    if line.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    to_summary_text(line)
+}
+
 // ---- path-utils.ts ----
 
 pub fn strip_cwd_prefix(file_path: &str, cwd: Option<&str>) -> String {
@@ -1238,12 +1249,18 @@ pub fn build_tool_call_presentation<'a>(
     if summary.as_deref() == Some("") {
         summary = None;
     }
-    if matches!(status.as_str(), "running" | "executing")
-        && let Some(progress) = get(metadata, "progressMessage")
+    if matches!(status.as_str(), "running" | "executing") {
+        if let Some(progress) = get(metadata, "progressMessage")
             .as_str()
             .and_then(to_summary_text)
-    {
-        summary = Some(progress);
+        {
+            summary = Some(progress);
+        } else if get(&detail, "type") == "shell"
+            && let Some(output) = get(&detail, "output").as_str()
+            && let Some(line) = shell_progress(output)
+        {
+            summary = Some(line);
+        }
     }
     let changes = file_summary(metadata, cwd);
     let loading_details = changes.is_none() && is_pending_tool_call_detail(&detail, &status, error);
@@ -1930,6 +1947,30 @@ fn multi_file_edit_names_each_path_and_counts_distinct_files_across_calls() {
     assert_eq!(single.open_file_path.as_deref(), Some("/work/b.txt"));
     let calls = [edit, write].map(|item| std::rc::Rc::new(json!({"item":item})));
     assert_eq!(build_overview_summary(&calls).0.edited_file_count, 2);
+}
+
+#[test]
+fn running_shell_shows_the_latest_line_without_replacing_the_command_or_output() {
+    let output = "building\n1/2\r테스트 완료\n\n";
+    let mut item = json!({"name":"bash","status":"running",
+        "detail":{"type":"shell","command":"build","output":output}});
+    let preview = build_tool_call_presentation(&item, None, None);
+    assert_eq!(preview.summary.as_deref(), Some("테스트 완료"));
+    assert_eq!(preview.detail["command"], "build");
+    assert_eq!(preview.detail["output"], output);
+    item["metadata"] = json!({"progressMessage":"Checking"});
+    let summary = |item: &Value| build_tool_call_presentation(item, None, None).summary;
+    assert_eq!(summary(&item).as_deref(), Some("Checking"));
+    item["status"] = json!("completed");
+    assert_eq!(summary(&item).as_deref(), Some("build"));
+    item["status"] = json!("running");
+    item["metadata"] = Value::Null;
+    for empty in ["", "  \n", "\x1b[2K"] {
+        item["detail"]["output"] = json!(empty);
+        assert_eq!(summary(&item).as_deref(), Some("build"));
+    }
+    item["detail"]["output"] = json!("한".repeat(10_000));
+    assert_eq!(summary(&item).unwrap().chars().count(), MAX_SUMMARY_CHARS);
 }
 
 #[test]

@@ -206,7 +206,6 @@ pub enum RowKind {
         previous_tasks: Option<Rc<Value>>,
         footer_below: bool,
         streaming: bool,
-        live: bool,
         gap_below: f64,
     },
     Footer {
@@ -265,7 +264,6 @@ impl RowItem {
                     previous_tasks: ap,
                     footer_below: af,
                     streaming: ast,
-                    live: al,
                     gap_below: ag,
                 },
                 RowKind::Entry {
@@ -274,13 +272,11 @@ impl RowItem {
                     previous_tasks: bp,
                     footer_below: bf,
                     streaming: bst,
-                    live: bl,
                     gap_below: bg,
                 },
             ) => {
                 af == bf
                     && ast == bst
-                    && al == bl
                     && ag == bg
                     && match (ap, bp) {
                         (Some(a), Some(b)) => same_value(a, b),
@@ -436,7 +432,6 @@ pub fn draw_row(
             previous_tasks,
             footer_below,
             streaming,
-            live,
             gap_below,
         } => {
             let row = &rows[*index];
@@ -455,7 +450,6 @@ pub fn draw_row(
                     previous_tasks.as_deref(),
                     *footer_below || request.is_some(),
                     *streaming,
-                    *live,
                     *gap_below,
                     x,
                     y,
@@ -512,7 +506,6 @@ fn entry(
     previous_tasks: Option<&Value>,
     footer_below: bool,
     streaming: bool,
-    live: bool,
     gap_below: f64,
     x: f64,
     y: f64,
@@ -553,7 +546,7 @@ fn entry(
                 d.state.markdown_worker.update(
                     (id, &ctx.host_id, &ctx.agent_id),
                     row.entry.clone(),
-                    live,
+                    streaming,
                     options,
                     d.now,
                     |bytes| markdown::view::admit_history_inline(cx, bytes),
@@ -572,11 +565,7 @@ fn entry(
                 .reveals
                 .entry("thinking".into())
                 .or_insert_with(|| super::reveal::Reveal::new(text));
-            if reveal.sync(text, streaming, true) {
-                reveal.arm(d.now);
-                reveal.step(d.now);
-                d.animating = true;
-            }
+            d.animating |= reveal.advance(text.len(), streaming, d.now) < text.len();
             let visible = reveal.visible(text, streaming);
             let meaningful = !visible.trim().is_empty();
             let skeleton = !meaningful && streaming;
@@ -2634,7 +2623,6 @@ mod cache_input_tests {
             previous_tasks: None,
             footer_below: false,
             streaming: false,
-            live: false,
             gap_below: 12.0,
         })
     }
@@ -2734,13 +2722,12 @@ mod cache_input_tests {
         };
         assert!(original.same_content(&entry(Rc::new(vec![reconstructed]), 0)));
 
-        for field in 0..5 {
+        for field in 0..4 {
             let mut changed = original.clone();
             let RowKind::Entry {
                 previous_tasks,
                 footer_below,
                 streaming,
-                live,
                 gap_below,
                 ..
             } = &mut changed.kind
@@ -2751,7 +2738,6 @@ mod cache_input_tests {
                 0 => *previous_tasks = Some(Rc::new(json!({"items": []}))),
                 1 => *footer_below = true,
                 2 => *streaming = true,
-                3 => *live = true,
                 _ => *gap_below = 16.0,
             }
             assert!(!original.same_content(&changed));

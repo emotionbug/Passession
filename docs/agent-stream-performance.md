@@ -38,6 +38,15 @@ on initial open and runtime restart. Only an echoed `"delta"` enables that
 capability; without the acknowledgement, Passession uses full snapshots. Invalid
 acknowledgements and transport failures remain errors. Pi is unchanged.
 
+That filter does not apply to subagents. When the bundled integration can observe
+the root session's subagent bus and use its RPC writer, it forwards only completed
+child messages. Passession asks OMP for native lifecycle and progress in that case.
+Without a matching startup announcement it keeps the native events subscription.
+The choice is per process, including after an approval-mode change. Live OMP
+sessions also disable shell graph visualization in their private configuration
+overlay: shell text, exit status and file changes do not require the cumulative
+graph. This does not change the user's standalone OMP settings.
+
 OMP reconstruction tracks RPC message IDs and content-block indices independently,
 preserving Unicode and text/thinking order. `message_start` only opens a message:
 OMP clones its partial when its loop reaches the start, possibly after the provider

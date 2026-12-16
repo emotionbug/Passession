@@ -109,6 +109,24 @@ export default function psessOmp(pi) {
     if (session?.sessionManager === ctx.sessionManager) return session;
   }
 
+  // OMP's delta filter covers the main session only. Use the same root bus
+  // (including nested workers) and RPC writer as its native events subscription.
+  // Neither handle is guaranteed by the SDK; without both, keep native events.
+  let unsubscribeChildren;
+  function watchChildren(ctx) {
+    const tools = ownedSession(ctx)?.getToolByName?.("task")?.session;
+    const channel = omp.TASK_SUBAGENT_EVENT_CHANNEL;
+    if (tools?.sessionManager !== ctx.sessionManager || typeof tools?.subagentEventBus?.on !== "function" ||
+        typeof channel !== "string" || typeof ctx.ui.output !== "function") return;
+    const sessionId = ctx.sessionManager.getSessionId();
+    unsubscribeChildren?.();
+    unsubscribeChildren = tools.subagentEventBus.on(channel, payload => {
+      if (payload?.event?.type !== "message_end" || ctx.sessionManager.getSessionId() !== sessionId) return;
+      ctx.ui.output({ type: "psess_omp_child", key: command, payload });
+    });
+    ctx.ui.output({ type: "psess_omp_child", key: command, ready: true });
+  }
+
   function recordedMode(manager) {
     return manager.getBranch().findLast(entry => entry.type === "mode_change")?.mode;
   }
@@ -577,7 +595,10 @@ export default function psessOmp(pi) {
   // The RPC runner binds the real UI (or a no-op context for headless hosts)
   // before session_start. Do not advertise a command that cannot reply.
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.hasUI && ctx.agent.kind === "main") pi.registerCommand(command, control);
+    if (ctx.hasUI && ctx.agent.kind === "main") {
+      pi.registerCommand(command, control);
+      watchChildren(ctx);
+    }
     watch(_event, ctx);
   });
   pi.on("session_switch", watch);
@@ -586,7 +607,11 @@ export default function psessOmp(pi) {
   pi.on("auto_compaction_start", clearCompaction);
   pi.on("session_compact", clearCompaction);
   pi.on("agent_start", clearCompaction);
-  pi.on("session_shutdown", () => { ++pendingGeneration; });
+  pi.on("session_shutdown", () => {
+    ++pendingGeneration;
+    unsubscribeChildren?.();
+    unsubscribeChildren = undefined;
+  });
   pi.on("before_agent_start", (event, ctx) => {
     if (ctx.agent.kind !== "main" || !ctx.hasUI) return;
     restorePrecise(ctx, ownedSession(ctx));
