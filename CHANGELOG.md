@@ -18,6 +18,9 @@
 - A tool call interrupted before it starts now shows as canceled and no longer keeps the conversation from refreshing its history.
 - The Git status in a session header stays current while the Git panel is closed, and opening another worktree of the same repository no longer triggers extra fetches.
 - The Git panel resumes its updates when you return to the app after the host reconnected in the background.
+- Reopening an OMP conversation can recover newer messages even when its saved history condensed task updates, omitted a compaction start, or recorded a follow-up after the tool it interrupted.
+- A tool call whose ID the model reuses in a later turn now updates its own entry instead of adding a duplicate.
+- Opening the latest messages of a long conversation stays fast when many tool calls overlap.
 
 ## 0.13.76 - 2026-12-16
 

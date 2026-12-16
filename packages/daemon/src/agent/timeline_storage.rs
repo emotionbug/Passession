@@ -62,6 +62,13 @@ const STORED_AFTER_CANDIDATES: &str = "SELECT p.position, json_extract(p.row_jso
 const STORED_PREVIOUS_OVERLAP: &str = "SELECT MAX(position) \
     FROM timeline_rows INDEXED BY timeline_rows_end \
     WHERE json_extract(row_json, '$.seqEnd') >= ?1 AND position < ?2";
+/// Each overlap probe visits every row ending inside the window, which grows
+/// as the window does. A longer chain of overlapping lifecycles takes one
+/// reverse pass over the earlier rows' sequence bounds instead.
+const OVERLAP_PROBES: usize = 8;
+const STORED_BOUNDS_BEFORE: &str = "SELECT position, json_extract(row_json, '$.seqStart'), \
+    json_extract(row_json, '$.seqEnd') \
+    FROM timeline_rows INDEXED BY timeline_rows_page WHERE position < ?1 ORDER BY position DESC";
 const MESSAGE_KINDS: &str =
     "json_extract(row_json, '$.item.type') IN ('user_message', 'assistant_message')";
 static SEARCH_ROWS_ORDERED: LazyLock<String> = LazyLock::new(|| {
@@ -98,7 +105,8 @@ const LAST_OF_KIND: &str = "SELECT position, row_json FROM timeline_rows WHERE p
     AND position >= ?3 AND json_extract(row_json, '$.item.type') = ?2 ORDER BY position DESC LIMIT 1";
 const ENDING_AT: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
     AND json_extract(row_json, '$.seqEnd') = ?2 ORDER BY position LIMIT 1";
-/// `super::identity` in SQL: a tool call's string `callId`, or `pluginId/id`.
+/// The on-disk index stores a bare `callId` or `pluginId/id`. Resolve the
+/// scope in the lookup so existing checkpoints need no index rebuild.
 const IDENTITY_KEY: &str = "CASE json_extract(row_json, '$.item.type') \
     WHEN 'tool_call' THEN CASE json_type(row_json, '$.item.callId') \
     WHEN 'text' THEN json_extract(row_json, '$.item.callId') END \
@@ -131,7 +139,9 @@ static LOOKUP_INDEXES: LazyLock<[(&str, String); 2]> = LazyLock::new(|| {
 static FIND_IDENTITY: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT position, row_json FROM timeline_rows WHERE {IDENTITY_KEY} = ?1 \
-        AND position < ?2 ORDER BY position DESC LIMIT 1"
+        AND position < ?2 AND json_extract(row_json, '$.item.type') = ?3 \
+        AND CASE ?3 WHEN 'tool_call' THEN json_extract(row_json, '$.turnId') \
+        ELSE json_extract(row_json, '$.item.pluginId') END IS ?4 ORDER BY position DESC LIMIT 1"
     )
 });
 /// The first stored submission of a client message: `submitted` keeps the first.
@@ -834,7 +844,7 @@ fn hydrate(path: &Path, agent_id: &str, bounded: bool) -> Result<(Timeline, u64)
     timeline.sizes.reverse();
     for (offset, row) in timeline.rows.iter().enumerate() {
         let position = timeline.base + offset;
-        if let Some(id) = super::identity(&row["item"]) {
+        if let Some(id) = super::identity(row) {
             timeline.identities.insert(id, position);
         }
         if row["item"]["type"] == "user_message"
@@ -1187,7 +1197,9 @@ impl Timeline {
         let mut begin = self.len().saturating_sub(request.limit);
         let mut start = stored_start(begin)?;
         let mut previous_overlap = store.connection.prepare_cached(STORED_PREVIOUS_OVERLAP)?;
+        let mut probes = 0;
         while begin > 0
+            && probes < OVERLAP_PROBES
             && let Some(position) = previous_overlap
                 .query_row(params![start, begin as i64], |row| {
                     row.get::<_, Option<i64>>(0)
@@ -1195,6 +1207,26 @@ impl Timeline {
         {
             begin = usize::try_from(position)?;
             start = stored_start(begin)?;
+            probes += 1;
+        }
+        if probes == OVERLAP_PROBES {
+            // The probes' walk in one pass: the nearest earlier row ending at or
+            // after the window's start extends the window to that row.
+            let mut bounds = store.connection.prepare_cached(STORED_BOUNDS_BEFORE)?;
+            let mut rows = bounds.query([begin as i64])?;
+            while let Some(row) = rows.next()? {
+                #[cfg(test)]
+                PAGE_METADATA_VISITS.with(|count| count.set(count.get() + 1));
+                let (Some(row_start), Some(row_end)) =
+                    (row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?)
+                else {
+                    bail!("Invalid timeline row metadata");
+                };
+                if row_end >= start {
+                    begin = usize::try_from(row.get::<_, i64>(0)?)?;
+                    start = row_start;
+                }
+            }
         }
 
         let mut selected = Vec::with_capacity(self.len() - begin);
@@ -1720,7 +1752,7 @@ fn project_row_with(
     row: Value,
     batch: Option<(&Connection, &mut Vec<RowUndo>)>,
 ) -> Result<Value> {
-    let id = super::identity(&row["item"]);
+    let id = super::identity(&row);
     // A lifecycle update of a tool or plugin row older than the resident tail
     // merges into its stored row in place; the tail is unchanged.
     let stored = match &id {
@@ -1729,10 +1761,21 @@ fn project_row_with(
                 Some((connection, _)) => *connection,
                 None => &timeline.store()?.connection,
             };
+            let item = &row["item"];
+            let (key, scope) = if item["type"] == "tool_call" {
+                (
+                    Cow::Borrowed(item["callId"].as_str().unwrap()),
+                    &row["turnId"],
+                )
+            } else {
+                let plugin = item["pluginId"].as_str().unwrap();
+                let id = item["id"].as_str().unwrap();
+                (Cow::Owned(format!("{plugin}/{id}")), &item["pluginId"])
+            };
             find_row(
                 connection,
                 &FIND_IDENTITY,
-                params![id, timeline.base as i64],
+                params![key, timeline.base as i64, super::kind(item), scope.as_str()],
             )?
         }
         _ => None,

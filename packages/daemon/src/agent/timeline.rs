@@ -61,16 +61,20 @@ fn after_end<'a>(
 fn kind(item: &Value) -> &str {
     item["type"].as_str().unwrap_or("")
 }
-fn identity(item: &Value) -> Option<String> {
-    match kind(item) {
-        "tool_call" => item["callId"].as_str().map(str::to_owned),
-        "plugin" => Some(format!(
-            "{}/{}",
-            item["pluginId"].as_str()?,
-            item["id"].as_str()?
-        )),
-        _ => None,
-    }
+/// Tool calls belong to a turn, plugin updates to a plugin. Length-prefix
+/// the scope because both parts of either identity are opaque strings.
+fn identity(row: &Value) -> Option<String> {
+    let item = &row["item"];
+    let (kind, scope, id) = match kind(item) {
+        "tool_call" => (
+            't',
+            row["turnId"].as_str().unwrap_or_default(),
+            item["callId"].as_str()?,
+        ),
+        "plugin" => ('p', item["pluginId"].as_str()?, item["id"].as_str()?),
+        _ => return None,
+    };
+    Some(format!("{kind}{}:{scope}{id}", scope.len()))
 }
 
 pub fn merge_tool_items(existing: &Value, incoming: &Value) -> Value {
@@ -218,7 +222,7 @@ pub fn project_rows(rows: &[Value]) -> Vec<Value> {
     let mut identities = HashMap::new();
     for row in rows {
         let entry = canonical(row.clone());
-        if let Some(id) = identity(&entry["item"]) {
+        if let Some(id) = identity(&entry) {
             if let Some(&index) = identities.get(&id)
                 && merge_identity(&mut collapsed[index], &entry)
             {
@@ -412,7 +416,7 @@ impl Timeline {
         if self.min_seq == 0 {
             self.min_seq = num(&entry, "seqStart");
         }
-        if let Some(id) = identity(&entry["item"]) {
+        if let Some(id) = identity(&entry) {
             if let Some(&position) = self.identities.get(&id)
                 && merge_identity(&mut self.rows[position - self.base], &entry)
             {
@@ -462,7 +466,7 @@ impl Timeline {
         for (offset, row) in self.rows.drain(..evict).enumerate() {
             let position = self.base + offset;
             self.evicted_seq_end = self.evicted_seq_end.max(num(&row, "seqEnd"));
-            if let Some(id) = identity(&row["item"])
+            if let Some(id) = identity(&row)
                 && self.identities.get(&id) == Some(&position)
             {
                 self.identities.remove(&id);

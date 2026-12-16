@@ -284,7 +284,7 @@ impl Timeline {
         row["seqEnd"] = json!(seq);
         row["sourceSeqRanges"] = json!([{"startSeq":seq,"endSeq":seq}]);
         row["collapsed"] = json!([]);
-        if let Some(id) = identity(&row["item"]) {
+        if let Some(id) = identity(&row) {
             self.identities.insert(id, self.rows.len());
         }
         if kind(&row["item"]) == "user_message"

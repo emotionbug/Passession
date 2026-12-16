@@ -71,15 +71,13 @@ impl StreamCoalescer {
         }
         let buffer = self.buffers.entry(agent_id.into()).or_default();
         if tool {
-            let id = event["item"]["callId"].as_str().unwrap_or("");
-            if let Some(&index) = buffer.tools.get(id)
-                && buffer.entries[index].get("turnId") == event.get("turnId")
-            {
+            let index = super::identity(event)
+                .map(|id| *buffer.tools.entry(id).or_insert(buffer.entries.len()));
+            if let Some(previous) = index.and_then(|i| buffer.entries.get_mut(i)) {
                 let mut entry = event.clone();
-                entry["item"] = merge_tool_items(&buffer.entries[index]["item"], &event["item"]);
-                buffer.entries[index] = entry;
+                entry["item"] = merge_tool_items(&previous["item"], &event["item"]);
+                *previous = entry;
             } else {
-                buffer.tools.insert(id.into(), buffer.entries.len());
                 buffer.entries.push(event.clone());
             }
         } else if !buffer
@@ -378,18 +376,22 @@ mod message_identity_tests {
                 "item":{"type":"tool_call","callId":"same","status":status}})
         };
         coalescer.handle("agent", &tool("first", "running"), 0);
+        let mut first = tool("first", "running");
+        first["item"]["ompRequest"] = json!({"totalTokens":11});
+        coalescer.handle("agent", &first, 1);
         let mut next = tool("second", "running");
         next["item"]["ompRequest"] = json!({"totalTokens":33});
-        coalescer.handle("agent", &next, 1);
+        coalescer.handle("agent", &next, 2);
         let rows = coalescer
-            .handle("agent", &tool("first", "completed"), 2)
+            .handle("agent", &tool("first", "completed"), 3)
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["turnId"], "second");
-        assert_eq!(rows[0]["item"]["status"], "running");
-        assert_eq!(rows[0]["item"]["ompRequest"]["totalTokens"], 33);
-        assert_eq!(rows[1]["turnId"], "first");
-        assert!(rows[1]["item"].get("ompRequest").is_none());
+        assert_eq!(rows[0]["turnId"], "first");
+        assert_eq!(rows[0]["item"]["status"], "completed");
+        assert_eq!(rows[0]["item"]["ompRequest"]["totalTokens"], 11);
+        assert_eq!(rows[1]["turnId"], "second");
+        assert_eq!(rows[1]["item"]["status"], "running");
+        assert_eq!(rows[1]["item"]["ompRequest"]["totalTokens"], 33);
     }
 
     #[test]

@@ -109,6 +109,12 @@ fn omp_message_reconcile_reorders_changes_and_drops_blocks_preserving_neighbors(
     let empty = authority("message", vec![]);
     timeline.reconcile_message(&empty, None).unwrap().unwrap();
     assert_eq!(timeline.items(), vec![user, tool]);
+    timeline.append(
+        json!({"type":"tool_call","callId":"tool","status":"failed"}),
+        &options(),
+    );
+    assert_eq!(timeline.len(), 2);
+    assert_eq!(timeline.items()[1]["status"], "failed");
     let epoch = timeline.epoch().to_owned();
     assert!(timeline.reconcile_message(&empty, None).unwrap().is_none());
     assert_eq!(timeline.epoch(), epoch);

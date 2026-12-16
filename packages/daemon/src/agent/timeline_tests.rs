@@ -131,6 +131,60 @@ fn tool_identity_does_not_merge_across_turns() {
     assert_eq!(timeline.items().len(), 2);
 }
 #[test]
+fn a_call_id_reused_by_the_next_turn_keeps_each_lifecycle() {
+    let turn = |id: &str| json!({"timestamp":"2026-10-01T00:00:00.000Z","turnId":id});
+    let lifecycles = |rows: Vec<Value>| {
+        rows.iter()
+            .filter(|row| row["item"]["type"] == "tool_call")
+            .map(|row| {
+                (
+                    row["turnId"].as_str().unwrap().to_owned(),
+                    row["item"]["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let completed = vec![
+        ("first".to_owned(), "completed".to_owned()),
+        ("second".to_owned(), "completed".to_owned()),
+    ];
+    // A background call of the first turn completes after the next turn
+    // started a call with the same ID.
+    let mut timeline = Timeline::new();
+    for (status, id) in [
+        ("running", "first"),
+        ("running", "second"),
+        ("completed", "first"),
+        ("completed", "second"),
+    ] {
+        timeline.append(tool(status), &turn(id));
+    }
+    assert_eq!(lifecycles(timeline.rows()), completed);
+
+    // The same when both calls were evicted from the resident tail.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    timeline.append(tool("running"), &turn("first"));
+    timeline.append(tool("running"), &turn("second"));
+    for _ in 0..RESIDENT_ROWS {
+        timeline.append(
+            json!({"type":"user_message","text":"later"}),
+            &turn("later"),
+        );
+    }
+    timeline.persist(&path, "agent").unwrap();
+    let mut timeline = Timeline::load(&path, "agent").unwrap();
+    assert!(timeline.base > 1, "both calls are stored only");
+    for id in ["first", "second"] {
+        timeline
+            .append_persisted(&path, "agent", tool("completed"), &turn(id))
+            .unwrap();
+    }
+    let saved = Timeline::load(&path, "agent").unwrap();
+    assert_eq!(lifecycles(saved.all_rows().unwrap()), completed);
+}
+#[test]
 fn checkpoint_recovery_retains_cursor_ranges_and_user_enrichment() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("timeline.sqlite3");
@@ -1276,6 +1330,35 @@ fn saved_tail_visits_only_the_window_and_overlap_anchors() {
         timeline.fetch(&page)
     );
     assert_eq!(storage::take_read_counts(), (6, 8));
+}
+
+#[test]
+fn saved_tail_follows_a_long_chain_of_overlapping_tools() {
+    // Each call completes after the next one starts, so the newest row's
+    // window reaches back through every earlier call.
+    let call = |index: usize, status: &str| {
+        json!({"type":"tool_call","callId":format!("call-{index}"),"name":"read",
+            "status":status,"detail":{"type":"read","filePath":"file"}})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    for _ in 0..30 {
+        timeline.append(json!({"type":"user_message","text":"before"}), &options());
+    }
+    timeline.append(call(0, "running"), &options());
+    for index in 1..40 {
+        timeline.append(call(index, "running"), &options());
+        timeline.append(call(index - 1, "completed"), &options());
+    }
+    timeline.append(call(39, "completed"), &options());
+    timeline.persist(&path, "agent").unwrap();
+    for limit in [1, 3, 39, 41] {
+        let page = json!({"limit":limit});
+        let saved = Timeline::fetch_saved(&path, "agent", &page).unwrap();
+        assert_eq!(saved, timeline.fetch(&page), "{page}");
+        assert_eq!(saved["rows"].as_array().unwrap().len(), limit.max(40));
+    }
 }
 
 #[test]

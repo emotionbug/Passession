@@ -3,6 +3,7 @@ mod event_queue;
 mod events;
 #[cfg(test)]
 pub(crate) use events::Mapper;
+pub(crate) use events::{OMP_USER_PREFIX, omp_user_digest};
 pub(crate) mod extension_ui;
 mod history;
 pub(crate) use history::{

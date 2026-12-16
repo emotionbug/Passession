@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use tools::tool_item;
 use uuid::Uuid;
 
-pub(super) const OMP_USER_PREFIX: &str = "omp:user:";
+pub(crate) const OMP_USER_PREFIX: &str = "omp:user:";
 
 /// OMP stamps RPC frames with a stream id, not the journal entry id required
 /// by `branch`. The native user timestamp and content survive both projections.
@@ -31,12 +31,16 @@ pub(super) fn omp_user_locator(message: &Value) -> Option<String> {
         return None;
     }
     let timestamp = message["timestamp"].as_u64()?;
+    let digest = omp_user_digest(&message["content"])?;
+    Some(format!("{OMP_USER_PREFIX}{timestamp}:{digest}"))
+}
+
+pub(crate) fn omp_user_digest(content: &Value) -> Option<String> {
     let mut digest = Sha256::new();
     let mut text = |s: &str| {
         digest.update((s.len() as u64).to_be_bytes());
         digest.update(s);
     };
-    let content = &message["content"];
     if let Some(s) = content.as_str() {
         text("text");
         text(s);
@@ -51,10 +55,7 @@ pub(super) fn omp_user_locator(message: &Value) -> Option<String> {
             }
         }
     }
-    Some(format!(
-        "{OMP_USER_PREFIX}{timestamp}:{}",
-        hex::encode(digest.finalize())
-    ))
+    Some(hex::encode(digest.finalize()))
 }
 
 // The live frame carries base64; OMP may persist only the decoded blob's hash.

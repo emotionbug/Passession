@@ -1471,7 +1471,8 @@ impl AgentManager {
                         snapshot["lastError"] = event["error"].clone();
                         // appendSystemErrorTimelineMessage: the failure is an assistant row,
                         // skipped when it repeats the latest item.
-                        let item = json!({"type":"assistant_message","text":format!("{SYSTEM_ERROR_PREFIX} {}", turn_failed_message(&event))});
+                        let item = json!({"type":"assistant_message","daemonOwned":true,
+                            "text":format!("{SYSTEM_ERROR_PREFIX} {}", turn_failed_message(&event))});
                         let repeated = cell
                             .read_timeline(|timeline| timeline.last_item())
                             .await?
@@ -2170,7 +2171,7 @@ fn unqueue(snapshot: &mut Value, id: &str) {
 }
 
 /// agent-manager.ts SYSTEM_ERROR_PREFIX.
-const SYSTEM_ERROR_PREFIX: &str = "[System Error]";
+pub(super) const SYSTEM_ERROR_PREFIX: &str = "[System Error]";
 
 /// agent-manager.ts formatTurnFailedMessage.
 pub(super) fn turn_failed_message(event: &Value) -> String {
