@@ -212,6 +212,7 @@ static const NSUInteger MiB = 1024 * 1024;
     NSItemProvider *provider = self.providers[index];
     void (^next)(NSString *) = ^(NSString *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.progress = nil;
             if (self.cancelled) return;
             if (error) [self fail:error];
             else [self load:index + 1];
@@ -223,8 +224,9 @@ static const NSUInteger MiB = 1024 * 1024;
         && [provider hasItemConformingToTypeIdentifier:UTTypePlainText.identifier];
     if (link || plain) {
         UTType *type = link ? UTTypeURL : UTTypePlainText;
-        self.progress = [provider loadItemForTypeIdentifier:type.identifier options:nil
+        [provider loadItemForTypeIdentifier:type.identifier options:nil
             completionHandler:^(id<NSSecureCoding> value, NSError *error) {
+                if (self.cancelled) return;
                 id item = value;
                 if ([item isKindOfClass:NSURL.class] && ![item isFileURL]) item = [item absoluteString];
                 if ([item isKindOfClass:NSData.class] && [item length] <= 65536) {
@@ -244,8 +246,9 @@ static const NSUInteger MiB = 1024 * 1024;
         return;
     }
     if (file) {
-        self.progress = [provider loadItemForTypeIdentifier:UTTypeFileURL.identifier options:nil
+        [provider loadItemForTypeIdentifier:UTTypeFileURL.identifier options:nil
             completionHandler:^(id<NSSecureCoding> value, NSError *error) {
+                if (self.cancelled) return;
                 NSURL *url = (NSURL *)value;
                 if (![url isKindOfClass:NSURL.class] || !url.isFileURL) { next(@"unreadable"); return; }
                 BOOL scoped = [url startAccessingSecurityScopedResource];

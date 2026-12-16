@@ -22,6 +22,9 @@ unmodified. The layout assertions use bindgen 0.72.1 values for both native and
 - 32-bit Android fails with an explicit message: the checked-in bindings assert a
   64-bit layout.
 - The Ghostty clone enables `core.longpaths` for Windows.
+- MSVC builds on Windows use Ghostty's portable VT decoder. Visual Studio 2026's
+  C++ headers require Clang 22 or newer, beyond Zig 0.15.2's bundled compiler.
+  Cross-builds from Linux keep SIMD with the pinned Visual Studio 2022 headers.
 - Cargo debug profiles (`dev`, `dev-fast`) build Ghostty `ReleaseSafe` instead of
   `Debug`. Ghostty's Debug mode runs page-list integrity scans on every mutation,
   which stalled a PTY printing a few thousand lines past a 10-second test timeout;

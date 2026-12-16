@@ -224,6 +224,13 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
         build.arg(format!("-j{jobs}"));
     }
 
+    // Native MSVC picks up the host STL. VS 2026 requires a newer Clang
+    // than Zig 0.15.2 ships. Ghostty's portable VT path needs no C++ headers.
+    // The Linux cross-build uses a pinned, compatible MSVC SDK.
+    if host.contains("-windows-") && target.ends_with("-windows-msvc") {
+        build.arg("-Dsimd=false");
+    }
+
     // Package managers can provide Ghostty's Zig package cache ahead of time
     // and ask Zig to resolve packages from that immutable store path instead
     // of fetching during this Cargo build script.
