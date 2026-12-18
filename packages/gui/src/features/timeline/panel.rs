@@ -7,13 +7,14 @@
 //! sheets, the image lightbox and the subagent sheet. Session state lives in
 //! the module-level store (`store.rs`); the panel only presents it.
 
+use super::aside::{self, Aside};
 use super::attachment_export::{Export as LightboxExport, HostRoute, Mode as ExportMode, Original};
 use super::attention::{self, AttentionClear};
 use super::canvas::*;
 use super::chat_row::{ChatRowEvent, ChatRowWidgetRefExt, RowEventKind, RowModel};
 use super::chrome::{self, Callout, NonReady, Toast, ToastVariant};
 use super::composer_bridge as bridge;
-use super::context_menu::{self, ContextMenu};
+use super::context_menu::{self, ContextMenu, Picked};
 use super::extension_ui::ExtensionDock;
 use super::find::{self, FindController, Phase as FindPhase};
 use super::i18n::{t, ta};
@@ -96,6 +97,8 @@ live_design! {
         composer: <ComposerPanel> {}
         file_drop: <FileDropZone> {}
         find_field: <PTextField> { width: Fill, height: Fit, focus_scope: "editable" }
+        // The side thread draws the box; the field is only the text inside it.
+        aside_field: <PTextField> { width: Fill, height: Fit, focus_scope: "editable", plain: true }
     }
 
     // Re-exported as `crate::features::timeline::ChatPanel` (timeline/mod.rs).
@@ -909,6 +912,8 @@ pub struct ChatPanel {
     composer: WidgetRef,
     #[live]
     find_field: WidgetRef,
+    #[live]
+    aside_field: WidgetRef,
     /// agent-panel.tsx ChatSurface: the whole pane takes dropped files for its composer.
     #[live]
     file_drop: FileDropZone,
@@ -933,6 +938,18 @@ pub struct ChatPanel {
     cover_area: Area,
     #[rust(DrawList2d::new(cx))]
     find_list: DrawList2d,
+    /// Side questions: the thread beside (or, on a narrow pane, over) the conversation.
+    #[rust]
+    aside: Aside,
+    #[rust(DrawList2d::new(cx))]
+    aside_list: DrawList2d,
+    #[rust(DrawList2d::new(cx))]
+    aside_overlay: DrawList2d,
+    #[rust(crate::common::widgets::touch_scroll())]
+    aside_touch_scroll: TouchScroll,
+    /// The whole pane, including a docked side thread.
+    #[rust]
+    pane_rect: Rect,
     #[rust(DrawList2d::new(cx))]
     modal_list: DrawList2d,
     #[rust]
@@ -1253,6 +1270,7 @@ impl ChatPanel {
     fn redraw_session(&self, cx: &mut Cx) {
         self.redraw_timeline(cx);
         self.composer_list.redraw(cx);
+        self.aside_list.redraw(cx);
         self.redraw_chrome(cx);
         self.redraw_modal(cx);
     }
@@ -1314,6 +1332,10 @@ impl ChatPanel {
     fn reset_session_state(&mut self, cx: &mut Cx) {
         self.pressed.cancel();
         self.dismiss_modal(cx);
+        self.close_aside_now(cx);
+        self.aside = Aside::default();
+        self.aside_touch_scroll.reset();
+        self.aside_field.set_text(cx, "");
         self.snap = None;
         self.snapshot_stale = true;
         self.host = HostFacts::default();
@@ -1391,6 +1413,12 @@ impl ChatPanel {
                 self.asks.retain(|_, ask| !matches!(ask, Ask::Context(_)));
                 self.rail.hide(cx);
                 self.dismiss_modal(cx);
+                // A sheet is transient; the docked thread returns with the pane.
+                if self.aside.sheet {
+                    self.close_aside_now(cx);
+                } else {
+                    self.aside_field.as_ptext_field().release_focus(cx);
+                }
                 self.presentations.release(cx, &self.list);
             }
             self.redraw_session(cx);
@@ -1425,6 +1453,11 @@ impl ChatPanel {
     }
 
     fn input_is_modal(&self) -> bool {
+        self.modal_blocks() || self.aside.modal()
+    }
+
+    /// One of this panel's own modals holds the input, the side thread's sheet aside.
+    fn modal_blocks(&self) -> bool {
         match self.modal {
             Some(Modal::Sheet { .. }) => self.detail_motion.open,
             Some(_) => self.track_popover.is_none(),
@@ -1668,6 +1701,7 @@ impl ChatPanel {
                     task_controls::has_offer(task_controls::offered(&snap.agent), token)
                 });
                 self.snap = Some(Rc::new(snap));
+                self.sync_aside(cx);
                 true
             }
             None => false,
@@ -2146,17 +2180,18 @@ impl ChatPanel {
         ));
         let running = snap.running;
         let auxiliary = auxiliary_footer_host(&rows, running || snap.has_newer);
-        let has_auxiliary = running || auxiliary.is_some();
-        // Only the current tail can still be streaming. A tool, another
-        // message or a wait releases earlier text even while the turn runs.
-        let streaming_tail = running
-            && !snap.has_newer
-            && !snap.awaiting_work(target.is_subagent())
-            && rows.last().is_some_and(|row| {
-                row.kind() != "user_message"
-                    && !matches!(tail, StreamTail::Unfinished(Some(id))
-                        if non_empty_str(&row.entry["turnId"]).is_some_and(|other| other != id))
-            });
+        let foreground_tail = rows.iter().rposition(|row| !row.out_of_band());
+        let auxiliary_after = auxiliary.and(foreground_tail);
+        // Only a foreground tool, another message or a wait releases
+        // streaming text. A simultaneous side question doesn't.
+        let streaming_tail = foreground_tail.filter(|&i| {
+            running
+                && !snap.has_newer
+                && !snap.awaiting_work(target.is_subagent())
+                && rows[i].kind() != "user_message"
+                && !matches!(tail, StreamTail::Unfinished(Some(id))
+                    if non_empty_str(&rows[i].entry["turnId"]).is_some_and(|other| other != id))
+        });
         let mut timing = derive_turn_timing(&rows, tail);
         // The oldest loaded turn can have its prompt in history that is not loaded
         // (a page boundary, or rows the session let go): it still has the start
@@ -2221,8 +2256,12 @@ impl ChatPanel {
             if is_reply(&rows[i].entry) {
                 last_reply_id.clone_from(&id);
             }
-            let host = completed_footer_host(&rows, i, auxiliary);
-            let footer_below = host.is_some() || (has_auxiliary && i + 1 == rows.len());
+            let host = if auxiliary_after == Some(i) {
+                auxiliary
+            } else {
+                completed_footer_host(&rows, i, auxiliary)
+            };
+            let footer_below = host.is_some() || (running && i + 1 == rows.len());
             let below = rows.get(i + 1).map(|r| &*r.entry);
             let gap_below = if footer_below && below.is_some() {
                 0.0
@@ -2236,7 +2275,7 @@ impl ChatPanel {
                     index: i,
                     previous_tasks: previous,
                     footer_below,
-                    streaming: streaming_tail && i + 1 == rows.len(),
+                    streaming: streaming_tail == Some(i),
                     gap_below,
                 },
             });
@@ -2258,15 +2297,6 @@ impl ChatPanel {
                     rows: rows.clone(),
                     host: None,
                     timing: None,
-                },
-            });
-        } else if let Some(host) = auxiliary {
-            items.push(RowItem {
-                id: format!("footer:{last_reply_id}"),
-                kind: RowKind::Footer {
-                    rows: rows.clone(),
-                    host: Some(host),
-                    timing: timing.get(&host).copied(),
                 },
             });
         }
@@ -2335,7 +2365,7 @@ impl ChatPanel {
             }
         }
         // The tail inset keeps the newest rows clear of the floating track bar.
-        let footer_at_end = has_auxiliary;
+        let footer_at_end = running || auxiliary_after.is_some_and(|i| i + 1 == rows.len());
         let existing = if footer_at_end && permission_count == 0 && !queued_shown {
             32.0
         } else {
@@ -3335,7 +3365,9 @@ impl ChatPanel {
     }
 
     fn close_modal(&mut self, cx: &mut Cx, _ui: &mut UiContext) {
-        if matches!(self.modal, Some(Modal::Track(_))) {
+        if !self.modal_blocks() && self.aside.modal() {
+            self.close_aside(cx);
+        } else if matches!(self.modal, Some(Modal::Track(_))) {
             self.close_track(cx);
         } else if matches!(self.modal, Some(Modal::Sheet { .. })) {
             self.detail_motion.set_open(cx, false);
@@ -3543,6 +3575,20 @@ impl ChatPanel {
             _ => {}
         }
         match kind {
+            ActionKind::SideQuestion | ActionKind::SideQuestionStop => {
+                let failure = match result {
+                    Ok(body) => error_text(get(&body, "error")),
+                    Err(error) => Some(error.message),
+                };
+                if let Some(message) = failure {
+                    // Nothing was asked: the question returns to the field's side as an error.
+                    if matches!(kind, ActionKind::SideQuestion) {
+                        self.aside.pending = None;
+                    }
+                    self.aside.error = Some(message);
+                    self.aside_list.redraw(cx);
+                }
+            }
             ActionKind::RerunProviderJob => match result {
                 Ok(body) => {
                     if let Some(message) = error_text(get(&body, "error")) {
@@ -3913,9 +3959,21 @@ impl ChatPanel {
         let cancelled = is_true(get(args, "cancelled"));
         match ask {
             Ask::Context(menu) => {
-                if !cancelled && let Some(destination) = menu.select(ui, str_of(get(args, "value")))
-                {
-                    self.open_link(cx, ui, destination, FileLinkIntent::Internal);
+                if cancelled {
+                    return;
+                }
+                match menu.select(ui, str_of(get(args, "value"))) {
+                    Some(Picked::Open(destination)) => {
+                        self.open_link(cx, ui, destination, FileLinkIntent::Internal);
+                    }
+                    Some(Picked::Ask(text)) => {
+                        // Text picked from the conversation starts its own topic.
+                        self.aside.quote = Some(aside::excerpt(&text));
+                        self.aside.new_topic = true;
+                        self.aside.follow();
+                        self.open_aside(cx, true);
+                    }
+                    None => {}
                 }
             }
             Ask::Rename => {
@@ -4189,7 +4247,9 @@ impl ChatPanel {
                 };
                 let menu = match link {
                     Some(link) => ContextMenu::link(link, chat.cwd()),
-                    None => ContextMenu::text(selection, self.entry_of(&row)),
+                    None => {
+                        ContextMenu::text(selection, self.entry_of(&row), self.aside_available())
+                    }
                 };
                 if let Some(menu) = menu {
                     let id = menu.show(ui, at);
@@ -4223,13 +4283,27 @@ impl ChatPanel {
                 }
                 HitTarget::FoldTurn(key) => self.toggle_turn(cx, key),
                 HitTarget::OpenSheet(sheet) => {
-                    let (kind, _) = sheet.split_once(':').unwrap_or((sheet.as_str(), ""));
-                    self.modal = Some(Modal::Sheet {
-                        row: row.clone(),
-                        kind: kind.to_owned(),
-                    });
-                    self.detail_motion.set_open(cx, true);
-                    self.modal_state = RowState::default();
+                    let side = sheet.strip_prefix("aside:");
+                    if let Some(call) = side
+                        && self.aside_available()
+                    {
+                        self.aside.reveal = Some(call.to_owned());
+                        self.open_aside(cx, false);
+                    } else {
+                        // Without the thread (an archived agent), a side answer opens as a detail.
+                        let kind = match side {
+                            Some(_) => "tool",
+                            None => sheet
+                                .split_once(':')
+                                .map_or(sheet.as_str(), |(kind, _)| kind),
+                        };
+                        self.modal = Some(Modal::Sheet {
+                            row: row.clone(),
+                            kind: kind.to_owned(),
+                        });
+                        self.detail_motion.set_open(cx, true);
+                        self.modal_state = RowState::default();
+                    }
                 }
                 HitTarget::RewindMenu => {
                     let Some(entry) = self.entry_of(&row) else {
@@ -4760,6 +4834,530 @@ impl ChatPanel {
     }
 }
 
+// ── side questions ──────────────────────────────────────────────────────
+impl ChatPanel {
+    /// The main agent can be asked beside its turn, from a pane with a composer.
+    fn aside_available(&self) -> bool {
+        self.composer_shown()
+            && self.snap.as_ref().is_some_and(|snap| {
+                is_true(get(
+                    get(&snap.agent, "capabilities"),
+                    "supportsSideQuestions",
+                ))
+            })
+    }
+
+    /// A narrow pane has no room for a column: the thread rises as a sheet.
+    fn aside_as_sheet(&self) -> bool {
+        self.pane_rect.size.x < aside::DOCK_MIN_PANE
+    }
+
+    /// The conversation's share of the pane beside a docked thread.
+    fn main_rect(&self, pane: Rect) -> Rect {
+        if self.aside.open && !self.aside.sheet {
+            Rect {
+                pos: pane.pos,
+                size: dvec2(pane.size.x - aside::dock_width(pane.size.x), pane.size.y),
+            }
+        } else {
+            pane
+        }
+    }
+
+    /// Follows the session's side turns: the thread, its unread mark and the
+    /// echo of a question sent from here.
+    fn sync_aside(&mut self, cx: &mut Cx) {
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        if self.aside.absorbed == Some(snap.version) || !self.aside_available() {
+            return;
+        }
+        self.aside.absorbed = Some(snap.version);
+        let seen = self.aside.threads.absorb(&snap.timeline, snap.hydrated);
+        let mut changed = seen.changed;
+        if let Some(pending) = &self.aside.pending {
+            if seen.started || seen.finished {
+                self.aside.pending = None;
+                changed = true;
+            } else if let Some(error) = aside::failure_after(&snap.timeline, pending.floor) {
+                self.aside.pending = None;
+                self.aside.error = Some(error);
+                changed = true;
+            }
+        }
+        if seen.started {
+            self.aside.follow();
+        }
+        let watching = self.visible && self.aside.badge().open;
+        if seen.started && !watching {
+            // A question typed as a command gets the same place as one asked here.
+            let free = self.visible
+                && self.pane_rect.size.x > 0.0
+                && !self.modal_blocks()
+                && !self.composer.as_composer_panel().captures_input();
+            if free {
+                self.open_aside(cx, false);
+            } else {
+                self.aside.unread = true;
+            }
+        } else if seen.finished && !watching {
+            self.aside.unread = true;
+        }
+        if changed {
+            self.aside_list.redraw(cx);
+            self.composer_list.redraw(cx);
+        }
+    }
+
+    /// `focus`: the question field takes the keyboard.
+    fn open_aside(&mut self, cx: &mut Cx, focus: bool) {
+        if !self.aside_available() {
+            return;
+        }
+        if !self.aside.open {
+            let sheet = self.aside_as_sheet();
+            if sheet {
+                // One sheet at a time over a narrow pane.
+                self.dismiss_modal(cx);
+            }
+            self.aside.open = true;
+            self.aside.sheet = sheet;
+            self.aside.motion = SheetMotion::default();
+            self.aside.follow();
+        }
+        if self.aside.sheet && !self.aside.motion.open {
+            self.aside.motion.set_open(cx, true);
+        }
+        self.aside.unread = false;
+        self.aside.focus = focus;
+        self.redraw_session(cx);
+    }
+
+    fn toggle_aside(&mut self, cx: &mut Cx) {
+        if self.aside.badge().open {
+            self.close_aside(cx);
+        } else {
+            // A sheet opened to read an answer keeps its room; a phone's keyboard
+            // rises by itself for a first question only.
+            let reading = self.aside.unread || self.aside.busy();
+            let phone = self.painted_look.is_some_and(|look| look.typo.mobile);
+            let started = !self.aside.threads.turns().is_empty();
+            self.open_aside(
+                cx,
+                !(self.aside_as_sheet() && reading) && !(phone && started),
+            );
+        }
+    }
+
+    /// Closes the thread; its sheet first slides away.
+    fn close_aside(&mut self, cx: &mut Cx) {
+        if !self.aside.open {
+            return;
+        }
+        if self.aside.sheet {
+            self.aside.focus = false;
+            self.aside_field.as_ptext_field().release_focus(cx);
+            self.aside.pressed.cancel();
+            self.aside_touch_scroll.reset();
+            self.aside.bar_drag = None;
+            self.aside.motion.set_open(cx, false);
+            self.window_modal = None;
+            self.area.redraw(cx);
+            if self.aside.motion.is_moving() {
+                return;
+            }
+        }
+        self.close_aside_now(cx);
+    }
+
+    fn close_aside_now(&mut self, cx: &mut Cx) {
+        if !self.aside.open {
+            return;
+        }
+        self.aside.open = false;
+        self.aside.motion = SheetMotion::default();
+        self.aside.focus = false;
+        self.aside.focused = false;
+        self.aside.reveal = None;
+        self.aside.field = None;
+        self.aside.pressed.cancel();
+        self.aside.bar_drag = None;
+        self.aside.state.hover_hit = None;
+        self.aside_touch_scroll.reset();
+        self.aside_field.as_ptext_field().release_focus(cx);
+        self.redraw_session(cx);
+    }
+
+    /// The pane's width and the agent decide whether an open thread can stay.
+    fn reconcile_aside(&mut self, cx: &mut Cx) {
+        if self.aside.open && (!self.aside_available() || self.aside.sheet != self.aside_as_sheet())
+        {
+            self.close_aside_now(cx);
+        }
+    }
+
+    fn send_side_command(
+        &mut self,
+        cx: &mut Cx,
+        ui: &mut UiContext,
+        kind: ActionKind,
+        text: String,
+    ) {
+        self.with_session(cx, ui, |s, io| {
+            s.action(
+                io,
+                kind,
+                "send_agent_message_request",
+                "send_agent_message_response",
+                json!({"text": text, "messageId": uuid::Uuid::new_v4().to_string(),
+                    "unarchive": false, "activeTurnBehavior": "steer"}),
+            )
+        });
+    }
+
+    fn ask_aside(&mut self, cx: &mut Cx, ui: &mut UiContext) {
+        let typed = self.aside_field.text();
+        let question = typed.trim();
+        if question.is_empty() || self.aside.busy() || !self.aside_available() {
+            return;
+        }
+        let text = aside::compose(question, self.aside.quote.as_deref());
+        let command = aside::command(self.aside.topic(), &text);
+        self.send_side_command(cx, ui, ActionKind::SideQuestion, command);
+        self.aside.pending = Some(aside::Pending {
+            text,
+            floor: self.aside.threads.tail(),
+        });
+        self.aside.error = None;
+        self.aside.quote = None;
+        self.aside.new_topic = false;
+        self.aside.has_text = false;
+        self.aside.follow();
+        self.aside_field.set_text(cx, "");
+        self.aside_list.redraw(cx);
+        self.composer_list.redraw(cx);
+    }
+
+    fn on_aside_tap(&mut self, cx: &mut Cx, ui: &mut UiContext, id: &str) {
+        match id {
+            "aside:close" | "aside:scrim" => self.close_aside(cx),
+            "aside:new" => {
+                self.aside.new_topic = true;
+                self.aside.focus = true;
+                self.aside.follow();
+            }
+            "aside:send" => self.ask_aside(cx, ui),
+            "aside:stop" => {
+                self.send_side_command(cx, ui, ActionKind::SideQuestionStop, "/btw-stop".into());
+            }
+            "aside:quote-clear" => self.aside.quote = None,
+            "aside:error-clear" => self.aside.error = None,
+            _ => {
+                if let Some(call) = id.strip_prefix("aside:copy:") {
+                    if let Some(turn) = self.aside.threads.find(call) {
+                        cx.copy_to_clipboard(turn.answer());
+                        self.aside
+                            .state
+                            .copied
+                            .insert(id.to_owned(), std::time::Instant::now());
+                    }
+                } else if let Some(call) = id.strip_prefix("aside:forward:")
+                    && let Some(turn) = self.aside.threads.find(call)
+                {
+                    // The operator reviews and sends it: nothing reaches the main turn unseen.
+                    let text = aside::forward_text(turn.question(), turn.answer());
+                    self.composer.as_composer_panel().insert(cx, text);
+                    if self.aside.sheet {
+                        self.close_aside(cx);
+                    }
+                }
+            }
+        }
+        self.aside_list.redraw(cx);
+    }
+
+    fn aside_hover(&mut self, cx: &mut Cx, abs: Option<DVec2>) {
+        let target = abs.and_then(|abs| self.aside.hit(abs));
+        let passive = matches!(
+            &target,
+            None | Some(HitTarget::ScrollY(_) | HitTarget::ScrollX(_))
+        ) || matches!(&target, Some(HitTarget::Chrome(id)) if id == "aside:surface" || id == "aside:scrim");
+        let key = target
+            .filter(|_| !passive)
+            .map(|target| super::chat_row::hover_key(&target));
+        if self.aside.state.hover_hit != key {
+            self.aside.state.hover_hit = key;
+            self.aside_list.redraw(cx);
+        }
+        if abs.is_some() {
+            cx.set_cursor(if passive {
+                MouseCursor::Default
+            } else {
+                MouseCursor::Hand
+            });
+        }
+    }
+
+    /// The side thread's input; returns the control a tap activated.
+    fn handle_aside(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) -> Option<String> {
+        // An outgoing sheet is paint only.
+        if !self.aside.open || (self.aside.sheet && !self.aside.motion.open) {
+            return None;
+        }
+        self.aside_field.handle_event(cx, event, scope);
+        if let Event::Scroll(se) = event
+            && self.aside.surface.contains(se.abs)
+            && (self.aside.sheet || !cx.pointer_shielded(self.area, se.abs))
+        {
+            self.aside.pressed.cancel();
+            self.aside_touch_scroll.reset();
+            if self.aside.scroll(se.abs, se.scroll) {
+                self.aside_list.redraw(cx);
+            }
+        }
+        let bounds = self.aside.bounds;
+        let field = self.aside.field;
+        let hit = event.hits_with_test(cx, self.aside.area, |abs, _, _| {
+            bounds.contains(abs) && !field.is_some_and(|field| field.contains(abs))
+        });
+        if self.aside.bar_drag.is_some() {
+            self.aside_touch_scroll.reset();
+        } else if let Some(delta) = self.aside_touch_scroll.handle_event(cx, event, &hit) {
+            self.aside.pressed.cancel();
+            let origin = self.aside_touch_scroll.origin();
+            if self.aside.scroll(origin, dvec2(0.0, delta)) {
+                self.aside_list.redraw(cx);
+            } else {
+                self.aside_touch_scroll.stop_at_edge();
+            }
+        }
+        match hit {
+            Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => self.aside_hover(cx, Some(e.abs)),
+            Hit::FingerHoverOut(_) => self.aside_hover(cx, None),
+            Hit::FingerDown(e) => {
+                if !e.device.is_primary_hit() {
+                    self.aside.pressed.cancel();
+                    return None;
+                }
+                let target = self.aside.hit(e.abs);
+                let rel = self.aside.rel(e.abs);
+                let drag = target.as_ref().and_then(|target| {
+                    super::scrollbar::BarDrag::press(target, rel, &mut self.aside.state)
+                });
+                if drag.is_some() {
+                    self.aside.bar_drag = drag;
+                    self.aside.detach();
+                    self.aside.pressed.cancel();
+                    self.aside_list.redraw(cx);
+                } else {
+                    self.aside.pressed.press(target);
+                }
+            }
+            Hit::FingerMove(e) => {
+                let rel = self.aside.rel(e.abs);
+                if let Some(drag) = self.aside.bar_drag.clone()
+                    && drag.drag_to(rel, &mut self.aside.state)
+                {
+                    self.aside.detach();
+                    self.aside_list.redraw(cx);
+                }
+            }
+            Hit::FingerUp(e) => {
+                if self.aside.bar_drag.take().is_some() {
+                    self.aside.state.dragging_bar = None;
+                    self.aside_list.redraw(cx);
+                }
+                let valid = e.is_over
+                    && !e.has_long_press_occurred
+                    && (!e.device.is_touch() || e.was_tap());
+                let target = self.aside.hit(e.abs);
+                let target = self.aside.pressed.release(target, valid)?;
+                self.aside_list.redraw(cx);
+                match target {
+                    HitTarget::Chrome(id) if id != "aside:surface" => return Some(id),
+                    HitTarget::Copy { key, text } => {
+                        cx.copy_to_clipboard(&text);
+                        self.aside
+                            .state
+                            .copied
+                            .insert(key, std::time::Instant::now());
+                    }
+                    HitTarget::Toggle(key) => self.aside.state.toggle(&key),
+                    HitTarget::MarkdownTab { key, index } => {
+                        self.aside.state.select_markdown_tab(&key, index);
+                    }
+                    HitTarget::Link { .. } | HitTarget::OpenFile(_) => {
+                        cx.action(ChatRowEvent {
+                            panel: self.uid,
+                            row: String::new(),
+                            kind: RowEventKind::Tap {
+                                target,
+                                rect: Rect::default(),
+                                intent: FileLinkIntent::from_pointer(
+                                    e.modifiers,
+                                    e.device.is_touch(),
+                                ),
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Paints the thread and its field into the list that is open.
+    fn paint_aside(
+        &mut self,
+        cx: &mut Cx2d,
+        scope: &mut Scope,
+        look: Look,
+        bounds: Rect,
+        mode: aside::Mode,
+    ) {
+        let target = self.target.clone().unwrap_or_default();
+        let core = scope
+            .data
+            .get::<UiContext>()
+            .map(|ui| ui.core.clone())
+            .or_else(|| self.core.clone());
+        let kit = match mode {
+            aside::Mode::Sheet => &mut self.modal_kit,
+            aside::Mode::Dock => &mut self.kit,
+        };
+        kit.begin_layer(cx);
+        cx.add_aligned_rect_area(&mut self.aside.ink, bounds);
+        let (painted, animating) = {
+            let Aside {
+                threads,
+                canvas,
+                state,
+                heights,
+                pending,
+                error,
+                quote,
+                reveal,
+                new_topic,
+                has_text,
+                focused,
+                ink,
+                ..
+            } = &mut self.aside;
+            canvas.begin(bounds.pos);
+            let mut d = Draw {
+                kit,
+                canvas,
+                look,
+                state,
+                owner: None,
+                now: now_seconds(),
+                area: *ink,
+                animating: false,
+                indicators: None,
+            };
+            let mut view = aside::View {
+                mode,
+                threads: &*threads,
+                pending: pending.as_ref().map(|pending| pending.text.as_str()),
+                error: error.as_deref(),
+                quote: quote.as_deref(),
+                new_topic: *new_topic,
+                can_send: *has_text,
+                focused: *focused,
+                reveal: reveal.as_deref(),
+                heights,
+                env: aside::Env {
+                    core: core.as_ref(),
+                    host_id: &target.host_id,
+                    cwd: Some(target.cwd()).filter(|cwd| !cwd.is_empty()),
+                },
+            };
+            let painted = aside::paint(cx, &mut d, bounds, &mut view);
+            (painted, d.animating)
+        };
+        if painted.revealed {
+            self.aside.reveal = None;
+        }
+        self.aside.surface = painted.surface;
+        self.aside.field = Some(painted.field);
+        let field = self.aside_field.as_ptext_field();
+        field.set_placeholder(
+            cx,
+            &t(if self.aside.topic().is_some() {
+                "sideQuestions.followUp"
+            } else {
+                "sideQuestions.placeholder"
+            }),
+        );
+        let _ = self.aside_field.draw_walk(
+            cx,
+            scope,
+            Walk {
+                abs_pos: Some(painted.field.pos),
+                margin: Margin::default(),
+                width: Size::Fixed(painted.field.size.x),
+                height: Size::Fixed(painted.field.size.y),
+            },
+        );
+        if animating {
+            crate::common::clock::register_every(
+                cx,
+                self.aside.ink,
+                crate::common::clock::MOTION_PERIOD,
+            );
+        }
+    }
+
+    /// The docked thread beside the conversation, or its sheet over the pane.
+    fn draw_aside(&mut self, cx: &mut Cx2d, scope: &mut Scope, look: Look, pane: Rect) {
+        if !self.aside.open {
+            self.aside_list.release(cx);
+            return;
+        }
+        if self.aside.sheet {
+            self.aside_overlay.begin_overlay_last(cx);
+            cx.begin_pass_sized_turtle(Layout::flow_overlay());
+            self.aside.bounds = pane;
+            self.aside
+                .motion
+                .draw_scrim(cx, &mut self.track_scrim, pane);
+            cx.add_aligned_rect_area(&mut self.aside.area, pane);
+            if self.aside_list.begin(cx, Walk::abs_rect(pane)).is_ok() {
+                self.paint_aside(cx, scope, look, pane, aside::Mode::Sheet);
+                self.aside_list.end(cx);
+            }
+            self.aside
+                .motion
+                .compose_travel(cx, &self.aside_list, pane, aside::SHEET_TRAVEL);
+            if self.aside.modal() {
+                overlay::modal_float(self.widget_uid().0, self.aside.area);
+            }
+            cx.end_pass_sized_turtle();
+            self.aside_overlay.end(cx);
+        } else {
+            let width = aside::dock_width(pane.size.x);
+            let dock = rect_xywh(
+                pane.pos.x + pane.size.x - width,
+                pane.pos.y,
+                width,
+                pane.size.y,
+            );
+            self.aside.bounds = dock;
+            if self.aside_list.begin(cx, Walk::abs_rect(dock)).is_ok() {
+                self.paint_aside(cx, scope, look, dock, aside::Mode::Dock);
+                self.aside.area = self.aside.ink;
+                self.aside_list.end(cx);
+            }
+        }
+        if std::mem::take(&mut self.aside.focus) {
+            self.aside_field.as_ptext_field().set_key_focus(cx);
+        }
+    }
+}
+
 impl Widget for ChatPanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.rail.advance(cx, event);
@@ -4768,6 +5366,15 @@ impl Widget for ChatPanel {
         }
         let composer_visible = self.visible && self.composer_shown();
         self.advance_tracks(cx, event);
+        if self.aside.motion.advance(cx, event) && self.aside.open && self.aside.sheet {
+            let bounds = self.aside.bounds;
+            self.aside
+                .motion
+                .compose_travel(cx, &self.aside_list, bounds, aside::SHEET_TRAVEL);
+            if !self.aside.motion.open && !self.aside.motion.is_moving() {
+                self.close_aside_now(cx);
+            }
+        }
         if self.detail_motion.advance(cx, event) && matches!(self.modal, Some(Modal::Sheet { .. }))
         {
             self.detail_motion
@@ -4793,6 +5400,7 @@ impl Widget for ChatPanel {
         }
         self.reconcile_track_popover(cx);
         let modal_open = self.input_is_modal();
+        let own_modal = self.modal_blocks();
         if let Event::KeyFocus(e) = event
             && self
                 .track_anchors
@@ -4815,6 +5423,8 @@ impl Widget for ChatPanel {
             self.modal_touch_scroll.reset();
             self.modal_horizontal_scroll.reset();
             self.lightbox_drag = None;
+            self.aside.pressed.cancel();
+            self.aside_touch_scroll.reset();
         }
         if modal_input
             && scope
@@ -4826,6 +5436,8 @@ impl Widget for ChatPanel {
             self.modal_pressed.cancel();
             self.modal_touch_scroll.reset();
             self.modal_horizontal_scroll.reset();
+            self.aside.pressed.cancel();
+            self.aside_touch_scroll.reset();
             return;
         }
         // Composer sheets are painted above the stream. Dispatch them before
@@ -4916,7 +5528,9 @@ impl Widget for ChatPanel {
                 && !cx.pointer_shielded(self.track_popover_area, se.abs);
             if modal_open || over_popover {
                 swallow_scroll = true;
-                self.modal_scroll(cx, se.abs, se.scroll);
+                if own_modal || over_popover {
+                    self.modal_scroll(cx, se.abs, se.scroll);
+                }
             } else if self.stream_rect.contains(se.abs) && !cx.pointer_shielded(self.area, se.abs) {
                 let list = self.list.as_portal_list();
                 let first = list.first_id();
@@ -4976,9 +5590,15 @@ impl Widget for ChatPanel {
         if self.find_open && !block_pointer {
             self.find_field.handle_event(cx, event, scope);
         }
+        // The side thread: a column beside the stream, or the sheet that holds the pane's input.
+        let aside_tap = if own_modal {
+            None
+        } else {
+            self.handle_aside(cx, event, scope)
+        };
         // Modal hit testing covers its backdrop; an anchored popover only hits the card.
         // Releasing an outside click can still activate its original press target.
-        let hit = if modal_open {
+        let hit = if own_modal {
             let rect = self.modal_rect;
             let child =
                 matches!(self.modal, Some(Modal::Subagent { .. })).then_some(self.sheet_content);
@@ -5087,14 +5707,18 @@ impl Widget for ChatPanel {
         let input_focused = ui.effects[effects_before.min(ui.effects.len())..]
             .iter()
             .any(|e| matches!(e, UiEffect::SetFocusScope { scope: Some(s), .. } if s == "message-input"));
+        if let Some(id) = aside_tap {
+            self.on_aside_tap(cx, ui, &id);
+        }
         self.ui_pass(cx, event, ui, chrome_tap, input_focused);
         self.sync_window_modal(cx, ui);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
-        let rect = cx.turtle().rect();
-        self.content_rect = rect;
+        let pane = cx.turtle().rect();
+        self.pane_rect = pane;
+        self.content_rect = self.main_rect(pane);
         while self.chrome_layers.len() < CHROME_LAYERS {
             self.chrome_layers.push(ChromeLayer::new(cx));
         }
@@ -5113,6 +5737,10 @@ impl Widget for ChatPanel {
             self.snapshot_stale = false;
             self.on_session_changed(cx, ui);
         }
+        // A docked side thread takes its column before anything else is laid out.
+        self.reconcile_aside(cx);
+        let rect = self.main_rect(pane);
+        self.content_rect = rect;
         let look = self.look(rect.size.x);
         self.reconcile_track_popover(cx);
         if self.track_motion.panel.is_some() && look.compact != self.track_motion.compact {
@@ -5176,6 +5804,7 @@ impl Widget for ChatPanel {
             self.timeline_list.release(cx);
             self.composer_list.release(cx);
             self.find_list.release(cx);
+            self.aside_list.release(cx);
             self.modal_content_list.release(cx);
             self.finish_chrome(cx);
             cx.end_turtle_with_area(&mut self.area);
@@ -5279,6 +5908,8 @@ impl Widget for ChatPanel {
         let composer_shown = self.composer_shown();
         if composer_shown {
             self.sync_composer(cx);
+            let badge = self.aside_available().then(|| self.aside.badge());
+            self.composer.as_composer_panel().set_side_badge(cx, badge);
             let extension = snap
                 .as_ref()
                 .filter(|_| connected && !subagent)
@@ -5741,6 +6372,9 @@ impl Widget for ChatPanel {
 
         // ── the file drop backdrop, over the stream and the composer ────
         self.file_drop.draw(cx, rect);
+
+        // ── the side thread ─────────────────────────────────────────────
+        self.draw_aside(cx, scope, look, pane);
 
         if self.pending_background
             && !self.track_anchors[TrackPanel::Background as usize].is_empty()
@@ -6580,6 +7214,38 @@ impl ChatPanel {
             }
             if composer.reload_agent(actions).is_some() {
                 self.with_session(cx, ui, |s, io| s.reload(io));
+            }
+            if composer.side_questions(actions) {
+                self.toggle_aside(cx);
+            }
+            if self.aside.open {
+                let field = self.aside_field.as_ptext_field();
+                if let Some(text) = field.changed(actions) {
+                    let has_text = !text.trim().is_empty();
+                    if self.aside.has_text != has_text {
+                        self.aside.has_text = has_text;
+                        self.aside_list.redraw(cx);
+                    }
+                }
+                if field.returned(actions).is_some() {
+                    self.ask_aside(cx, ui);
+                    // A phone gives the answer the keyboard's room.
+                    if self.painted_look.is_some_and(|look| look.typo.mobile) {
+                        field.release_focus(cx);
+                    } else {
+                        field.set_key_focus(cx);
+                    }
+                }
+                if let Some(focused) = field.focus_changed(actions)
+                    && self.aside.focused != focused
+                {
+                    self.aside.focused = focused;
+                    self.aside_list.redraw(cx);
+                }
+                if field.escaped(actions) {
+                    self.close_aside(cx);
+                    composer.command(cx, bridge::ComposerCommand::Focus);
+                }
             }
             if self.find_open {
                 let field = self.find_field.as_ptext_field();
@@ -7738,6 +8404,16 @@ fn lightbox(
 }
 
 impl ChatPanelRef {
+    pub(crate) fn composer_consumes_escape(&self, cx: &Cx, event: &Event) -> bool {
+        self.borrow().is_some_and(|panel| {
+            panel.composer_shown()
+                && panel
+                    .composer
+                    .as_composer_panel()
+                    .consumes_escape(cx, event)
+        })
+    }
+
     pub fn open_background_work(&self, cx: &mut Cx, ui: &mut UiContext, target: &PanelTarget) {
         if let Some(mut panel) = self.borrow_mut()
             && panel.target.as_ref().is_some_and(|chat| {
@@ -9010,6 +9686,68 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn omp_btw_does_not_extend_the_main_turn_or_take_its_usage_and_footer() {
+        with_native_panel(|mut cx, mut panel, _| {
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "agent".into(),
+                    ..Default::default()
+                },
+            );
+            let mut snap = snapshot();
+            snap.agent = Arc::new(json!({"provider":"omp"}));
+            snap.timeline = Rc::new(vec![
+                Rc::new(
+                    json!({"turnId":"main","seqStart":1,"timestamp":"1970-01-01T00:00:01Z",
+                    "item":{"type":"user_message","text":"ask"}}),
+                ),
+                Rc::new(
+                    json!({"turnId":"main","seqStart":2,"timestamp":"1970-01-01T00:00:04Z",
+                    "item":{"type":"assistant_message","text":"done","ompRequest":{"totalTokens":42}}}),
+                ),
+                Rc::new(json!({"seqStart":3,"timestamp":"1970-01-01T00:00:30Z",
+                    "item":{"type":"notification","message":"/btw why","metadata":{"outOfBand":true}}})),
+                Rc::new(json!({"seqStart":4,"timestamp":"1970-01-01T00:00:55Z",
+                    "item":{"type":"tool_call","name":"BTW","callId":"q","status":"completed",
+                        "metadata":{"source":"omp_btw","outOfBand":true}}})),
+            ]);
+            for next in [false, true] {
+                if next {
+                    Rc::make_mut(&mut snap.timeline)
+                        .push(Rc::new(json!({"turnId":"next","seqStart":5,
+                        "item":{"type":"user_message","text":"next"}})));
+                    snap.version += 1;
+                }
+                panel.snap = Some(Rc::new(snap.clone()));
+                panel.rebuild_items(panel.look(420.0), 0.0);
+                assert_eq!(panel.stream_rows[1].usage_facts().unwrap().total, Some(42));
+                let footers = panel
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| match &item.kind {
+                        RowKind::Footer {
+                            host: Some(host),
+                            timing: Some(t),
+                            ..
+                        } => Some((i, *host, t.completed_at)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let answer = panel
+                    .items
+                    .iter()
+                    .position(|item| matches!(item.kind, RowKind::Entry { index: 1, .. }))
+                    .unwrap();
+                assert_eq!(footers, [(answer + 1, 1, 4000)]);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn waiting_for_an_autonomous_turn_does_not_reopen_the_previous_reply() {
         with_native_panel(|mut cx, mut panel, _| {
             panel.set_target(
@@ -9157,8 +9895,12 @@ mod reading_hold_tests {
             };
             assert_eq!(pacing(&snap), [false, true]);
             snap.version += 1;
+            Rc::make_mut(&mut snap.timeline).push(Rc::new(json!({"seqStart":3,
+                "item":{"type":"notification","message":"/queue","metadata":{"outOfBand":true}}})));
+            assert_eq!(pacing(&snap), [false, true, false]);
+            snap.version += 1;
             Arc::make_mut(&mut snap.agent)["activeTurn"]["waitingFor"] = json!("background_work");
-            assert_eq!(pacing(&snap), [false, false]);
+            assert_eq!(pacing(&snap), [false, false, false]);
         });
     }
 

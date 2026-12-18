@@ -100,6 +100,7 @@ fn fake_native_omp() {
         for id in ["precise_mode", "wait_watchdog"] {
             controls[id] = initial[id].clone();
         }
+        controls["text_tool_calls"] = json!(initial["text_tool_calls"].as_bool().unwrap_or(true));
     }
     let mut queued_compaction = true;
     let mut context_tokens = None::<u32>;
@@ -156,6 +157,7 @@ fn fake_native_omp() {
     let mut models_changed = false;
     let mut login = None;
     let mut bash = None;
+    let mut btw = None;
     let mut removed = false;
     let mut promoted = false;
     let mut todo_phases = json!([]);
@@ -229,11 +231,15 @@ fn fake_native_omp() {
     let release_account = || {
         println!(
             "{}",
-            notice("accounts", format!("PSESS_COMMAND_RESULT {startup_account}"))
+            notice(
+                "accounts",
+                format!("PSESS_COMMAND_RESULT {startup_account}")
+            )
         );
     };
     if let Some(key) = &bridge {
-        let mut registration = json!({"requestId":key,"sessionId":native_id,"provider":provider,"controls":{}});
+        let mut registration =
+            json!({"requestId":key,"sessionId":native_id,"provider":provider,"controls":{}});
         if session_controls {
             registration["controls"] = controls.clone();
         }
@@ -1331,6 +1337,49 @@ fn fake_native_omp() {
                 child_level = q["level"].clone();
                 respond(&q, json!({"level":child_level}));
             }
+            "get_btw_history" => respond(
+                &q,
+                json!({"records":[
+                    {"id":"newer","question":"new topic","answer":"no","status":"complete","updatedAt":10},
+                    {"id":"older","question":"first","answer":"yes","status":"complete","updatedAt":1,
+                        "followUps":[{"question":"later","answer":"two","status":"complete","updatedAt":20}]}
+                ]}),
+            ),
+            "btw" if btw.is_some() => error(&q, "A /btw question is still running"),
+            "btw" => {
+                assert_ne!(q["inject"], true);
+                let mut record =
+                    json!({"id":"topic","question":q["question"],"answer":"","status":"running"});
+                if let Some(id) = q["recordId"].as_str() {
+                    record = json!({"id":id,"question":"first","status":"complete","answer":"old",
+                        "followUps":[{"question":q["question"],"answer":"","status":"running"}]});
+                }
+                println!("{}", json!({"type":"btw_record","record":record}));
+                respond(&q, json!({"record":record}));
+                println!(
+                    "{}",
+                    json!({"type":"btw_delta","recordId":record["id"],"delta":"partial answer"})
+                );
+                if let Some(id) = q["recordId"].as_str() {
+                    record["followUps"][0]["status"] = json!("complete");
+                    record["followUps"][0]["answer"] = json!(format!("answered on {id}"));
+                    println!(
+                        "{}",
+                        json!({"type":"btw_record","record":record,"inject":"never submit this"})
+                    );
+                } else {
+                    btw = Some(record);
+                }
+            }
+            "btw_cancel" => {
+                let cancelled = btw.is_some();
+                if let Some(mut record) = btw.take() {
+                    record["status"] = json!("cancelled");
+                    record["answer"] = json!("partial answer");
+                    println!("{}", json!({"type":"btw_record","record":record}));
+                }
+                respond(&q, json!({"cancelled":cancelled}));
+            }
             "abort_retry" => respond(&q, Value::Null),
             _ => error(&q, &format!("Unknown command: {native_command}")),
         }
@@ -1531,7 +1580,10 @@ async fn omp_mode_handoff_retries_discovery_without_reusing_the_old_catalog() ->
     std::fs::write(&unavailable, "")?;
     std::fs::write(root.path().join("reload-supported"), "")?;
     session.set_mode("ask").await?;
-    assert_eq!(session.usage_session().unwrap()["activeUsageCredential"], 22);
+    assert_eq!(
+        session.usage_session().unwrap()["activeUsageCredential"],
+        22
+    );
     assert!(session.list_commands().await.is_err());
     std::fs::remove_file(unavailable)?;
     let commands = session.list_commands().await?;
@@ -1552,10 +1604,28 @@ async fn omp_deferred_picker_does_not_own_startup_prompt_or_permission() -> Resu
     // Both processes hold back the account result. Only the replacement's
     // first prompt and permission response can release it.
     session.set_mode("ask").await?;
-    assert!(!session.features().iter().any(|f| f["id"] == "oauth_account"));
-    assert!(session.features().iter().any(|f| f["id"] == "wait_watchdog" && f["value"] == true));
+    assert!(
+        !session
+            .features()
+            .iter()
+            .any(|f| f["id"] == "oauth_account")
+    );
+    assert!(
+        session
+            .features()
+            .iter()
+            .any(|f| f["id"] == "wait_watchdog" && f["value"] == true)
+    );
     session.set_feature("wait_watchdog", json!(false)).await?;
-    session.start_turn(json!("queue fixture"), json!({})).await?;
+    session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await?;
+    assert!(
+        session
+            .set_feature("text_tool_calls", json!(false))
+            .await
+            .is_err()
+    );
     session
         .inner
         .runtime()?
@@ -1567,10 +1637,30 @@ async fn omp_deferred_picker_does_not_own_startup_prompt_or_permission() -> Resu
         .await?;
     let changed = until(&mut events, |e| e["type"] == "model_changed").await;
     let features = changed["runtimeInfo"]["features"].as_array().unwrap();
-    assert!(features.iter().any(|f| f["id"] == "oauth_account" && f["value"] == "kiro/22"));
-    assert!(features.iter().any(|f| f["id"] == "wait_watchdog" && f["value"] == false));
-    assert!(features.iter().any(|f| f["id"] == "precise_mode" && f["value"] == true));
-    assert_eq!(session.usage_session().unwrap()["activeUsageCredential"], 22);
+    assert!(
+        features
+            .iter()
+            .any(|f| f["id"] == "oauth_account" && f["value"] == "kiro/22")
+    );
+    assert!(
+        features
+            .iter()
+            .any(|f| f["id"] == "wait_watchdog" && f["value"] == false)
+    );
+    assert!(
+        features
+            .iter()
+            .any(|f| f["id"] == "precise_mode" && f["value"] == true)
+    );
+    assert!(
+        features
+            .iter()
+            .any(|f| f["id"] == "text_tool_calls" && f["value"] == true)
+    );
+    assert_eq!(
+        session.usage_session().unwrap()["activeUsageCredential"],
+        22
+    );
     assert!(session.pending_permissions().is_empty());
     session.close().await
 }
@@ -2882,6 +2972,70 @@ async fn omp_native_controls_queue_never_edits_ambiguous_or_claimed_entries() {
 }
 
 #[tokio::test]
+async fn omp_btw_resumes_last_updated_topic_and_streams_without_steering() -> Result<()> {
+    let (_root, session, mut events) = open_fixture(true).await;
+    for command in [
+        "/btw",
+        "/btw-reply @older",
+        "/steer /btw nested",
+        "/follow-up /btw-stop",
+    ] {
+        assert!(oob(&session, command).await.is_err(), "{command}");
+    }
+    let main = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await?;
+    until(&mut events, |e| e["item"]["text"] == "queue fixture").await;
+    for (command, topic) in [
+        ("/btw-reply explain  more", "older"),
+        ("/btw-reply @newer explain  more", "newer"),
+    ] {
+        oob(&session, command).await?;
+        let done = until(&mut events, |e| {
+            assert!(!terminal_event(e));
+            assert_ne!(e["item"]["type"], "user_message");
+            e["item"]["metadata"]["source"] == "omp_btw" && e["item"]["status"] == "completed"
+        })
+        .await;
+        assert_eq!(done["item"]["detail"]["label"], "explain  more");
+        assert_eq!(
+            done["item"]["detail"]["text"],
+            format!("answered on {topic}")
+        );
+    }
+    oob(&session, "/btw-history @older").await?;
+    let history = until(&mut events, |e| {
+        e["item"]["message"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("BTW @older"))
+    })
+    .await;
+    let text = history["item"]["message"].as_str().unwrap();
+    assert!(text.contains("first") && text.contains("two") && !text.contains("new topic"));
+    oob(&session, "/btw still running").await?;
+    assert!(
+        oob(&session, "/btw duplicate")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("still running")
+    );
+    let partial = until(&mut events, |e| {
+        e["item"]["detail"]["text"] == "partial answer"
+    })
+    .await;
+    assert_eq!(partial["item"]["status"], "running");
+    assert_eq!(
+        session.inner.state.lock().unwrap().active.as_deref(),
+        main["turnId"].as_str()
+    );
+    session.close().await?;
+    let canceled = until(&mut events, |e| e["item"]["status"] == "canceled").await;
+    assert_eq!(canceled["item"]["callId"], partial["item"]["callId"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn omp_native_controls_retry_subagents_and_cancelled_shell_row() {
     let (_root, session, mut events) = open_fixture(false).await;
     oob(&session, "/autoretry off").await.unwrap();
@@ -2948,7 +3102,12 @@ async fn omp_operator_text_blocks_route_controls_without_running_attachments() -
     session.clone().prepare_out_of_band(&cycle).unwrap().await?;
     assert_eq!(session.runtime_info().await?["thinkingOptionId"], "high");
 
-    for command in ["/next-thinking", "/todo edit 1.1 changed", "/reload tree"] {
+    for command in [
+        "/next-thinking",
+        "/todo edit 1.1 changed",
+        "/reload tree",
+        "/btw attached",
+    ] {
         let attached = json!([
             {"type":"text","contextKind":"chat_history","text":"previous conversation"},
             {"type":"text","text":command}
@@ -3160,14 +3319,18 @@ async fn omp_session_controls_and_efforts_follow_the_native_session() -> Result<
         session.runtime_info().await?["thinkingOptionId"],
         "deep-next"
     );
-    for id in ["precise_mode", "wait_watchdog"] {
+    for (id, enabled) in [
+        ("precise_mode", true),
+        ("wait_watchdog", true),
+        ("text_tool_calls", false),
+    ] {
         assert!(session.set_feature(id, json!("true")).await.is_err());
-        session.set_feature(id, json!(true)).await?;
+        session.set_feature(id, json!(enabled)).await?;
         assert!(
             session
                 .features()
                 .iter()
-                .any(|f| f["id"] == id && f["value"] == true)
+                .any(|f| f["id"] == id && f["value"] == enabled)
         );
     }
     session.set_feature("precise_mode", json!(false)).await?;
@@ -3176,9 +3339,29 @@ async fn omp_session_controls_and_efforts_follow_the_native_session() -> Result<
         session
             .features()
             .iter()
+            .any(|f| f["id"] == "text_tool_calls" && f["value"] == false)
+    );
+    assert!(
+        session
+            .features()
+            .iter()
             .any(|f| f["id"] == "wait_watchdog" && f["value"] == true)
     );
     session.close().await?;
+    let (_root, legacy, _events) = open_fixture(false).await;
+    assert!(
+        !legacy
+            .features()
+            .iter()
+            .any(|f| f["id"] == "text_tool_calls")
+    );
+    assert!(
+        legacy
+            .set_feature("text_tool_calls", json!(true))
+            .await
+            .is_err()
+    );
+    legacy.close().await?;
     let (_root, other, _events) = open_fixture(true).await;
     assert!(
         other

@@ -323,6 +323,20 @@ pub fn set_activity(
     }
 }
 
+pub(super) fn composer_consumes_escape(panel: &Panel, cx: &Cx, event: &Event) -> bool {
+    match panel.kind {
+        RootKind::Chat => panel
+            .widget
+            .as_chat_panel()
+            .composer_consumes_escape(cx, event),
+        RootKind::Creation => panel
+            .widget
+            .as_creation_panel()
+            .composer_consumes_escape(cx, event),
+        _ => false,
+    }
+}
+
 /// Tab close: release terminal input or a chat tab's selective subscription and create handoff.
 pub fn release(cx: &mut Cx, panel: &Panel, focus_scope: &mut super::shortcuts::FocusScope) {
     if panel.kind == RootKind::Git {

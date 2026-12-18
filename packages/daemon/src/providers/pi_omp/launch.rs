@@ -417,13 +417,16 @@ pub(super) fn command(
             // initialized_state restores the exact requested provider.
             let resume_provider = config["model"]
                 .as_str()
-                .filter(|model| matches!(session, Some(Source::Resume(..))) && !model.starts_with('@'))
+                .filter(|model| {
+                    matches!(session, Some(Source::Resume(..))) && !model.starts_with('@')
+                })
                 .and_then(|model| model.split_once('/').or_else(|| model.split_once(':')))
                 .map(|(provider, _)| provider);
             env.insert(
                 INITIAL_CONTROLS_ENV.into(),
                 json!({
                     "precise_mode": features["precise_mode"] == true,
+                    "text_tool_calls": features["text_tool_calls"].as_bool(),
                     "wait_watchdog": features["wait_watchdog"] == true,
                     "resumeProvider": resume_provider,
                 })
@@ -687,8 +690,15 @@ async fn probe_key(launch: &CommandSpec, omp: Option<super::history::OmpCommandP
         let workspace = launch.cwd.as_ref().map(|cwd| cwd.join(".omp"));
         for dir in std::iter::once(&omp.agent).chain(workspace.as_ref()) {
             paths.extend(
-                ["extensions", "skills", "settings.json", "config.yml", "config.yaml", "models.json"]
-                    .map(|name| dir.join(name)),
+                [
+                    "extensions",
+                    "skills",
+                    "settings.json",
+                    "config.yml",
+                    "config.yaml",
+                    "models.json",
+                ]
+                .map(|name| dir.join(name)),
             );
         }
         paths
@@ -1516,7 +1526,8 @@ mod tests {
             probe_key(&launch(other.path(), "a", agent_dir.path()), None).await
         );
         std::fs::create_dir_all(project.path().join(".pi/extensions")).unwrap();
-        let project_extension = probe_key(&launch(project.path(), "a", agent_dir.path()), None).await;
+        let project_extension =
+            probe_key(&launch(project.path(), "a", agent_dir.path()), None).await;
         assert_ne!(first, project_extension);
         std::fs::create_dir_all(agent_dir.path().join("extensions")).unwrap();
         assert_ne!(

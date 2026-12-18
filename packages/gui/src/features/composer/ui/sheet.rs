@@ -6,7 +6,7 @@
 
 use crate::features::composer::controller::Controller;
 use crate::features::composer::controls_model::*;
-use crate::features::composer::i18n::{t, t_args};
+use crate::features::composer::i18n::{t, t_args, with_translation};
 use crate::features::composer::json::*;
 use crate::features::composer::model_picks::{
     Availability, Group, ModelPicks, ModelRef, Pick, ProviderState, QuickKind, quick_switch,
@@ -14,6 +14,8 @@ use crate::features::composer::model_picks::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -85,6 +87,87 @@ pub struct Trailing {
     pub active: bool,
 }
 
+/// Keep numbers, not formatted labels, for the off-screen part of a large catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ModelFacts {
+    context: Option<NonZeroU64>,
+    remote_compaction: bool,
+    pub included: bool,
+    pub list_price: Option<[f64; 2]>,
+}
+
+impl ModelFacts {
+    fn read(model: &Value) -> Self {
+        let metadata = &model["metadata"];
+        let included = metadata["ompIncludedInPlan"] == true;
+        let rates = &metadata["ompListPriceUsdPerMillion"];
+        let list_price = if included
+            && let (Some(input), Some(output)) = (rates["input"].as_f64(), rates["output"].as_f64())
+        {
+            Some([input, output])
+        } else {
+            None
+        };
+        Self {
+            context: model["contextWindowMaxTokens"]
+                .as_u64()
+                .and_then(NonZeroU64::new),
+            remote_compaction: metadata["ompRemoteCompaction"] == true,
+            included,
+            list_price,
+        }
+    }
+
+    /// A context window alone fits the trailing value slot. A plan badge owns that
+    /// slot when present; longer details go below the model ID and action buttons.
+    pub fn context_line(&self, compact: bool) -> bool {
+        self.remote_compaction || ((compact || self.included) && self.context.is_some())
+    }
+
+    pub fn trailing_context(&self, compact: bool) -> bool {
+        self.context.is_some() && !self.context_line(compact)
+    }
+
+    pub fn write_context(&self, text: &mut String) {
+        text.clear();
+        if let Some(tokens) = self.context {
+            with_translation("modelSelector.context", |label| text.push_str(label));
+            let n = tokens.get();
+            if n.is_multiple_of(1_000_000) {
+                write!(text, " {}m", n / 1_000_000).unwrap();
+            } else if n.is_multiple_of(1_000) {
+                write!(text, " {}k", n / 1_000).unwrap();
+            } else {
+                let start = text.len() + 1;
+                write!(text, " {n}").unwrap();
+                let mut end = text.len();
+                while end > start + 3 {
+                    end -= 3;
+                    text.insert(end, ',');
+                }
+            }
+        }
+        if self.remote_compaction {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            with_translation("modelSelector.remoteCompaction", |label| {
+                text.push_str(label)
+            });
+        }
+    }
+
+    pub fn write_list_price(text: &mut String, [input, output]: [f64; 2]) {
+        text.clear();
+        with_translation("modelSelector.listPrice", |label| text.push_str(label));
+        text.push_str(" · ");
+        with_translation("modelSelector.input", |label| text.push_str(label));
+        write!(text, " ${input} / ").unwrap();
+        with_translation("modelSelector.output", |label| text.push_str(label));
+        write!(text, " ${output}").unwrap();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub heading: bool,
@@ -97,6 +180,7 @@ pub struct Row {
     /// Shown but not selectable (unavailable model or provider): muted, no row hit.
     pub disabled: bool,
     pub description: String,
+    pub(super) facts: ModelFacts,
     /// Settings-row value (`_SheetRow`) or provider-row trailing text.
     pub value: String,
     pub chevron: bool,
@@ -126,6 +210,7 @@ impl Row {
             strong: false,
             disabled: false,
             description: String::new(),
+            facts: ModelFacts::default(),
             value: String::new(),
             chevron: false,
             expanded: None,
@@ -698,14 +783,15 @@ fn model_row(rc: &RowCtx, pick: Pick, flags: RowFlags) -> Row {
     match pick.availability {
         Availability::Ready => {
             row.description = format!("{qualifier}{model_id}");
-            if let Some(description) = pick
-                .model
-                .as_ref()
-                .and_then(|m| get(m, "description").as_str())
-                .filter(|s| !s.is_empty() && *s != model_id.as_str())
-            {
-                row.description.push_str(" · ");
-                row.description.push_str(description);
+            if let Some(model) = pick.model {
+                row.facts = ModelFacts::read(model);
+                if let Some(description) = model["description"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && *s != model_id.as_str())
+                {
+                    row.description.push_str(" · ");
+                    row.description.push_str(description);
+                }
             }
             row.selected = rc.selected.as_ref() == Some(&pick.r);
             row.action = Some(RowAction::SelectModel {
@@ -826,6 +912,44 @@ mod tests {
         .into();
         sheet.build(&ctl, "", true, ModelPicks::default());
         assert!(sheet.rows.is_empty());
+    }
+
+    #[test]
+    fn omp_plan_rows_follow_catalog_refresh_without_changing_the_selection() {
+        let mut ctl = Controller::new(0);
+        ctl.agent.agent = json!({"provider":"custom","model":"gateway/vendor/one"}).into();
+        let catalog = |metadata: Value| -> Rc<[Value]> {
+            Rc::from([json!({"provider":"custom","models":[
+                {"id":"gateway/vendor/one","label":"One","contextWindowMaxTokens":1_048_576,"metadata":metadata}
+            ]})])
+        };
+        ctl.providers = catalog(json!({"ompIncludedInPlan":true,"ompRemoteCompaction":true,
+            "ompListPriceUsdPerMillion":{"input":0.15,"output":0.6}}));
+        let mut sheet = SheetState::new(&ctl);
+        sheet.build(&ctl, "one", true, ModelPicks::default());
+        let row = &sheet.rows[0];
+        assert!(row.selected && row.facts.included && row.facts.context_line(false));
+        assert_eq!(row.description, "gateway/vendor/one");
+        assert_eq!(
+            row.action,
+            Some(RowAction::SelectModel {
+                provider: "custom".into(),
+                model: "gateway/vendor/one".into(),
+            })
+        );
+        let mut text = String::new();
+        row.facts.write_context(&mut text);
+        assert!(text.contains("1,048,576") && text.contains(&t("modelSelector.remoteCompaction")));
+        ModelFacts::write_list_price(&mut text, row.facts.list_price.unwrap());
+        assert!(text.starts_with(&t("modelSelector.listPrice")));
+        assert!(text.contains("$0.15") && text.contains("$0.6"));
+
+        ctl.providers = catalog(json!({"ompListPriceUsdPerMillion":{"input":2,"output":10}}));
+        sheet.build(&ctl, "one", true, ModelPicks::default());
+        let row = &sheet.rows[0];
+        assert!(row.selected && row.facts.trailing_context(false));
+        assert!(row.facts.context_line(true) && !row.facts.trailing_context(true));
+        assert!(!row.facts.included && row.facts.list_price.is_none());
     }
 
     #[test]

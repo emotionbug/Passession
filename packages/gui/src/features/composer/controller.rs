@@ -682,6 +682,9 @@ impl Controller {
         let draft = self.draft();
         let text = s(get(&draft, "text"));
         if text != self.editor_text {
+            // An external replacement (including send) invalidates both
+            // command and file completion ranges from the previous draft.
+            self.autocomplete.update("", 0);
             text.clone_into(&mut self.editor_text);
             out.set_editor = Some((text.to_owned(), text.len()));
             out.redraw = true;
@@ -784,6 +787,10 @@ impl Controller {
                     "precise_mode" => {
                         ("agentControls.omp.precise", "agentControls.omp.preciseHint")
                     }
+                    "text_tool_calls" => (
+                        "agentControls.omp.textToolCalls",
+                        "agentControls.omp.textToolCallsHint",
+                    ),
                     "wait_watchdog" => (
                         "agentControls.omp.watchdog",
                         "agentControls.omp.watchdogHint",
@@ -971,7 +978,10 @@ impl Controller {
                 if before.get(id) == Some(feature_value) {
                     continue;
                 }
-                if !matches!(id.as_str(), "precise_mode" | "wait_watchdog") {
+                if !matches!(
+                    id.as_str(),
+                    "precise_mode" | "text_tool_calls" | "wait_watchdog"
+                ) {
                     let mut map = serde_json::Map::new();
                     map.insert(id.clone(), feature_value.clone());
                     remembered = merge_provider_preferences(
@@ -2563,6 +2573,30 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_editor_does_not_leave_the_submitted_command_selectable() {
+        let mut composer = Controller::new(1);
+        composer.target.host_id = uuid::Uuid::new_v4().to_string();
+        composer.target.id = "agent".into();
+        composer.key = composer.target.draft_key();
+        composer
+            .autocomplete
+            .set_commands(vec![json!({"name":"btw-stop"})], false, None);
+        composer.editor_changed("/btw-stop", 9);
+        let mut out = Outputs::default();
+        composer.sync_editor(&mut out);
+        assert!(composer.autocomplete.visible());
+        composer.update_draft(json!({"text":""}));
+        composer.sync_editor(&mut out);
+        assert!(!composer.autocomplete.visible());
+        assert!(matches!(
+            composer
+                .autocomplete
+                .handle_key(super::super::autocomplete::NavKey::Enter, false),
+            super::super::autocomplete::AutocompleteKey::Ignored
+        ));
+    }
+
+    #[test]
     fn model_selection_does_not_store_an_implicit_reset_for_the_new_model() {
         let (dir, core, mut ui) = test_ui();
         let mut composer = Controller::new(1);
@@ -2590,6 +2624,32 @@ mod tests {
             json!({"provider":"custom","model":"new","thinkingOptionId":"low"}),
         );
         assert_eq!(preference(&ui)["thinkingByModel"]["new"], "low");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn omp_text_tool_calls_do_not_become_a_provider_default() {
+        let (dir, core, mut ui) = test_ui();
+        let mut composer = Controller::new(1);
+        composer.target.host_id = uuid::Uuid::new_v4().to_string();
+        composer.target.id = "agent".into();
+        composer.agent.execution_authorized = true;
+        composer.agent.agent = json!({"provider":"custom","features":[
+            {"id":"text_tool_calls","type":"toggle","value":false},
+            {"id":"fast_mode","type":"toggle","value":false}
+        ]})
+        .into();
+        let mut config = composer.config();
+        config["featureValues"] = json!({"text_tool_calls":true,"fast_mode":true});
+        composer.save_config(&mut ui, config);
+        let remembered = ui.effects.iter().find_map(|effect| match effect {
+            UiEffect::SetPreference { key, value } if key == FORM_PREFERENCES_KEY => {
+                Some(&value["providerPreferences"]["custom"]["featureValues"])
+            }
+            _ => None,
+        });
+        assert_eq!(remembered, Some(&json!({"fast_mode":true})));
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
     }

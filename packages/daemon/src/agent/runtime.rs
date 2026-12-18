@@ -897,7 +897,10 @@ impl AgentManager {
             (data.snapshot.clone(), data.ready)
         };
         for event in &mut events {
+            // Out-of-band cards can span several foreground turns. Their
+            // snapshots must keep one unscoped (turnId, callId) identity.
             if text(event, "turnId").is_none()
+                && event["item"]["metadata"]["outOfBand"] != true
                 && let Some(turn) = text(&snapshot, "activeTurnId")
             {
                 event["turnId"] = json!(turn);
@@ -1337,6 +1340,7 @@ impl AgentManager {
         let mut turn = text(&event, "turnId").map(str::to_owned);
         if turn.is_none()
             && !from_history
+            && (kind != "timeline" || event["item"]["metadata"]["outOfBand"] != true)
             && matches!(
                 kind.as_str(),
                 "turn_started"
@@ -2729,6 +2733,55 @@ pub(super) mod tests {
         );
         let cell = manager.cell(&id).await?;
         manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_btw_keeps_one_card_across_a_foreground_start_and_stops_only_the_side_turn()
+    -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let owner = json!({"kind":"owner"});
+        let ask = manager
+            .send_immediate(
+                &owner,
+                &id,
+                json!({"prompt":"/btw why  now?","clientMessageId":"aside"}),
+            )
+            .await?;
+        assert_eq!(ask["disposition"], "out_of_band");
+        assert!(manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"].is_null());
+        manager
+            .send_immediate(
+                &owner,
+                &id,
+                json!({"prompt":"queue fixture","clientMessageId":"main"}),
+            )
+            .await?;
+        let active = manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"].clone();
+        assert!(active.is_string());
+        let stop = manager.send_immediate(&owner, &id,
+            json!({"prompt":"/btw-stop","clientMessageId":"stop-aside","activeTurnBehavior":"interrupt"})).await?;
+        assert_eq!(stop["disposition"], "out_of_band");
+        assert_eq!(
+            manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"],
+            active
+        );
+        let items = manager.timeline_items(&id).await?;
+        let mut answers = items
+            .iter()
+            .filter(|i| i["metadata"]["source"] == "omp_btw");
+        let answer = answers.next().unwrap();
+        assert_eq!(answer["status"], "canceled");
+        assert_eq!(answer["detail"]["text"], "partial answer");
+        assert_eq!(answer["detail"]["label"], "why  now?");
+        assert!(answers.next().is_none());
+        assert!(!items.iter().any(|i| i["type"] == "user_message"
+            && i["text"].as_str().is_some_and(|s| s.starts_with("/btw"))));
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
         app.providers.catalogs.shutdown().await;
         app.transport.shutdown().await?;
         Ok(())

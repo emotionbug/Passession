@@ -171,6 +171,10 @@ pub struct TimelineFold {
     pub consumed: usize,
 }
 
+pub(super) fn out_of_band(entry: &Value) -> bool {
+    entry["item"]["metadata"]["outOfBand"] == true
+}
+
 /// Consecutive chunks cover consecutive sequences: their ranges coalesce.
 fn append_ranges(joined: &mut Vec<Value>, next: &Value) {
     for range in list(next) {
@@ -459,7 +463,11 @@ impl TimelineFold {
                 if chunk.is_empty() && !closes_request {
                     return;
                 }
-                if let Some(previous) = self.entries.last_mut() {
+                // Side activity doesn't close the foreground stream. Preserve the
+                // first fragment's position and only claim its actual source ranges.
+                if !out_of_band(row)
+                    && let Some(previous) = self.entries.iter_mut().rev().find(|e| !out_of_band(e))
+                {
                     let old = get(previous, "item");
                     let extend = get(old, "type") == kind
                         && previous["turnId"] == row["turnId"]
@@ -686,6 +694,51 @@ mod streaming_fold_tests {
         fold.add("host", "agent", &Rc::new(marker(1, "loading")));
         fold.add("host", "agent", &Rc::new(marker(2, "skipped")));
         assert_eq!(fold.entries[0]["item"]["status"], "skipped");
+    }
+
+    #[test]
+    fn omp_btw_interrupts_neither_the_text_nor_its_final_usage_chunk() {
+        for kind in ["assistant_message", "reasoning"] {
+            let mut fold = TimelineFold::default();
+            let fragment = |seq, text, id| {
+                let mut row = chunk(seq, text, id);
+                row["item"]["type"] = json!(kind);
+                row["item"]["metadata"] = json!({"ompStreamMessageId":id});
+                row
+            };
+            let note = |seq| {
+                Rc::new(json!({"seqStart":seq,"seqEnd":seq,
+                "item":{"type":"notification","message":"/btw","metadata":{"outOfBand":true}}}))
+            };
+            let reply = Rc::new(json!({"seqStart":3,"seqEnd":3,"item":{
+                "type":"tool_call","name":"BTW","callId":"side","status":"completed",
+                "metadata":{"source":"omp_btw","outOfBand":true},"detail":{"type":"plain_text","text":"side answer"}
+            }}));
+            let original = Rc::new(fragment(1, "par", "a"));
+            fold.add("host", "agent", &original);
+            fold.add("host", "agent", &note(2));
+            fold.add("host", "agent", &reply);
+            fold.add("host", "agent", &Rc::new(fragment(4, "tial", "a")));
+            fold.add("host", "agent", &note(5));
+            let mut end = fragment(6, "", "a");
+            end["item"]["ompRequest"] = json!({"totalTokens":23});
+            fold.add("host", "agent", &Rc::new(end));
+            assert_eq!(original["item"]["text"], "par");
+            assert_eq!(fold.entries[0]["item"]["text"], "partial");
+            assert_eq!(fold.entries[0]["item"]["ompRequest"]["totalTokens"], 23);
+            assert_eq!(
+                fold.entries[0]["sourceSeqRanges"],
+                json!([
+                    {"startSeq":1,"endSeq":1},{"startSeq":4,"endSeq":4},{"startSeq":6,"endSeq":6}
+                ])
+            );
+            assert_eq!(fold.entries[2]["item"]["detail"]["text"], "side answer");
+            fold.add("host", "agent", &Rc::new(fragment(7, "new", "b")));
+            fold.add("host", "agent", &note(8));
+            fold.add("host", "agent", &Rc::new(fragment(9, "different", "c")));
+            assert_eq!(fold.entries[4]["item"]["text"], "new");
+            assert_eq!(fold.entries[6]["item"]["text"], "different");
+        }
     }
 
     #[test]

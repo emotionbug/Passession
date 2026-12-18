@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
 };
 
-use super::events::{Mapper, omp_task_completions, omp_task_status};
+use super::events::{Mapper, omp_task_completions, omp_task_rows, omp_task_status};
 use crate::providers::api::{EventSink, HistoryCoverage, SubagentHistoryRequest, subagent_row};
 
 static TITLE_PREFIX: LazyLock<regex::Regex> =
@@ -1684,6 +1684,8 @@ impl OmpReplay {
         let (events, message) = replay_entry(&mut self.mapper, "omp", provider, &entry);
         if let Some(message) = message {
             self.children.observe(&message, path);
+        } else if entry["type"] == "custom" && entry["customType"] == "job_result" {
+            self.children.job_labels(&entry["data"]);
         }
         if entry["message"]["role"] == "toolResult"
             && let Some(timestamp) = replay_timestamp(&entry["timestamp"])
@@ -2164,6 +2166,8 @@ async fn pi_child_history(
 struct Transcript {
     id: String,
     title: String,
+    description: Option<String>,
+    index: Option<u64>,
     tool_call: String,
     path: PathBuf,
     status: &'static str,
@@ -2179,6 +2183,9 @@ impl Transcript {
         let mut event = json!({"type":"upsert","id":self.id,"title":title,"status":status,
             "toolCallId":self.tool_call,
             "source":{"path":self.path.to_string_lossy(),"title":self.title}});
+        if let Some(description) = &self.description {
+            event["description"] = json!(description);
+        }
         if let Some(timestamp) = timestamp {
             event["timestamp"] = json!(timestamp);
         }
@@ -2213,6 +2220,36 @@ struct TranscriptCollector {
 }
 
 impl TranscriptCollector {
+    // The final background snapshot may be the only record of the label.
+    // It cannot introduce a new child or settle a different spawn.
+    fn job_labels(&mut self, frame: &Value) {
+        let details = &frame["result"]["details"];
+        if frame["toolName"] != "task"
+            || details["async"]["type"] != "task"
+            || !matches!(
+                details["async"]["state"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            )
+        {
+            return;
+        }
+        for (row, _, label) in omp_task_rows(details) {
+            if let Some(description) = label
+                && let Some(index) = row["id"].as_str().and_then(|id| self.children.get(id))
+            {
+                let child = &mut self.out[*index];
+                if frame["toolCallId"] == child.tool_call
+                    && child
+                        .index
+                        .zip(row["index"].as_u64())
+                        .is_none_or(|(a, b)| a == b)
+                {
+                    child.description = Some(description.to_owned());
+                }
+            }
+        }
+    }
+
     fn observe(&mut self, message: &Value, parent: &Path) {
         let Self {
             calls,
@@ -2251,49 +2288,48 @@ impl TranscriptCollector {
             .get("details")
             .filter(|v| !v.is_null())
             .unwrap_or(&message["content"]["details"]);
-        // Results take precedence when both arrays describe the same child.
-        for (rows, terminal) in [(&details["results"], true), (&details["progress"], false)] {
-            for result in rows.as_array().into_iter().flatten() {
-                let Some(child_id) = result["id"].as_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let existing = children.get(child_id).copied();
-                if existing.is_some_and(|index| out[index].tool_call == id) {
-                    continue;
-                }
-                // An interrupted task can report both an abort and an error.
-                // Keep its live cancellation outcome when replaying the file.
-                let status = omp_task_status(result, terminal);
-                let status = if terminal
-                    && status != "canceled"
-                    && (message["isError"] == true || truthy(&result["error"]))
-                {
-                    "failed"
-                } else {
-                    status
-                };
-                let basename = Path::new(child_id)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                let path = result["sessionFile"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| parent.with_extension("").join(format!("{basename}.jsonl")));
-                let transcript = Transcript {
-                    id: child_id.to_owned(),
-                    title: result["agent"].as_str().unwrap_or(title).to_owned(),
-                    tool_call: id.to_owned(),
-                    path,
-                    status,
-                };
-                if let Some(index) = existing {
-                    out[index] = transcript;
-                } else {
-                    children.insert(child_id.to_owned(), out.len());
-                    out.push(transcript);
-                }
+        for (result, terminal, description) in omp_task_rows(details) {
+            let Some(child_id) = result["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let existing = children.get(child_id).copied();
+            if existing.is_some_and(|index| out[index].tool_call == id) {
+                continue;
+            }
+            // An interrupted task can report both an abort and an error.
+            // Keep its live cancellation outcome when replaying the file.
+            let status = omp_task_status(result, terminal);
+            let status = if terminal
+                && status != "canceled"
+                && (message["isError"] == true || truthy(&result["error"]))
+            {
+                "failed"
+            } else {
+                status
+            };
+            let basename = Path::new(child_id)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let path = result["sessionFile"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| parent.with_extension("").join(format!("{basename}.jsonl")));
+            let transcript = Transcript {
+                id: child_id.to_owned(),
+                title: result["agent"].as_str().unwrap_or(title).to_owned(),
+                description: description.map(str::to_owned),
+                index: result["index"].as_u64(),
+                tool_call: id.to_owned(),
+                path,
+                status,
+            };
+            if let Some(index) = existing {
+                out[index] = transcript;
+            } else {
+                children.insert(child_id.to_owned(), out.len());
+                out.push(transcript);
             }
         }
     }
@@ -3704,8 +3740,8 @@ mod tests {
         let parent = directory.path().join("parent.jsonl");
         let explicit = directory.path().join("explicit.jsonl");
         fs::write(&parent, omp_background_session("parent", json!([
-            {"id":"Exact.Child","agent":"scout","status":"pending","index":0},
-            {"id":"failed-child","agent":"reviewer","status":"running","index":1,"sessionFile":explicit},
+            {"id":"Exact.Child","agent":"scout","status":"pending","index":0,"description":"Trace retries"},
+            {"id":"failed-child","agent":"reviewer","status":"running","index":1,"sessionFile":explicit,"description":"Check backoff"},
             {"id":"still-running","agent":"worker","status":"queued","index":2},
             {"id":"aborted-child","agent":"worker","status":"pending","index":3}
         ]), json!([
@@ -3746,6 +3782,14 @@ mod tests {
             json!(parent.with_extension("").join("Exact.Child.jsonl"))
         );
         assert_eq!(children[1]["source"]["path"], json!(explicit));
+        assert_eq!(children[0]["description"], "Trace retries");
+        assert_eq!(children[1]["description"], "Check backoff");
+        let card = history
+            .timeline()
+            .rev()
+            .find(|item| item["callId"] == "task-1")
+            .unwrap();
+        assert_eq!(card["detail"]["description"], "Trace retries");
     }
 
     #[tokio::test]
@@ -3932,6 +3976,43 @@ mod tests {
             assert_eq!(children[0].status, "running");
             assert_eq!(children[0].tool_call, "second");
         }
+    }
+
+    #[test]
+    fn omp_task_history_restores_generated_labels_without_reassigning_children() {
+        let mut replay = OmpReplay::new("omp", None, false, false);
+        let path = Path::new("/tmp/parent.jsonl");
+        let mut message =
+            |message| replay.entry("omp", path, json!({"type":"message","message":message}));
+        message(json!({"role":"assistant","content":[
+            {"type":"toolCall","id":"spawn","name":"task","arguments":{"task":"Review the patch carefully"}}]}));
+        let queued = message(
+            json!({"role":"toolResult","toolCallId":"spawn","toolName":"task",
+            "content":text("queued"),"details":{"async":{"type":"task","jobId":"a","state":"running"},
+            "results":[{"id":"b","index":1,"description":"Run tests"}],
+            "progress":[{"id":"a","index":0,"status":"running"},{"id":"b","index":1,"description":"stale"}]}}),
+        );
+        assert_eq!(
+            queued[0]["item"]["detail"]["description"],
+            "Review the patch carefully"
+        );
+        let job = |owner: &str, index: u64| {
+            json!({"type":"custom","customType":"job_result",
+            "data":{"toolCallId":owner,"toolName":"task","result":{"details":{
+                "async":{"type":"task","jobId":"a","state":"completed"},
+                "progress":[{"id":"a","index":index,"status":"completed","description":"Review patch"}]}}}})
+        };
+        assert!(replay.entry("omp", path, job("old", 0)).is_empty());
+        assert!(replay.entry("omp", path, job("spawn", 1)).is_empty());
+        let updated = replay.entry("omp", path, job("spawn", 0));
+        let detail = &updated[0]["item"]["detail"];
+        assert_eq!(detail["description"], "Review patch");
+        assert_eq!(detail["log"], "Review the patch carefully\nqueued");
+        let children = replay.finish("omp").collect::<Vec<_>>();
+        assert_eq!(children[0]["event"]["id"], "b");
+        assert_eq!(children[0]["event"]["description"], "Run tests");
+        assert_eq!(children[1]["event"]["id"], "a");
+        assert_eq!(children[1]["event"]["description"], "Review patch");
     }
 
     #[test]

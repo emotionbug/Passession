@@ -591,6 +591,11 @@ database directly; Claude and Codex rows come only from those tools' own logins.
 
 ##### Accounts and controls in OMP agents
 
+For models OMP marks as included in a plan, the picker shows the reported
+context window, remote compaction support and any published input/output
+list rates per million tokens. List rates are for comparison, not charges
+against your plan or this session's reported spend.
+
 The model picker shows the thinking levels OMP reports for each model. An
 open session uses its own list, so a project or worker ceiling can make it
 shorter. **Persistent** is available only when OMP offers it. Reopening a
@@ -600,13 +605,17 @@ or after a model switch, the composer shows the method and token counts.
 An arrow points to the target size; a slash separates the current size from
 the trigger threshold when OMP doesn't provide a target.
 
-The feature menu can also offer two session controls:
+The feature menu can also offer these session controls:
 
 - **Precise** lets OMP check for unfinished work and continue before ending
   a turn. This can use extra tokens. Exit plan, vibe or goal mode first.
 - **Quiet job alerts** displays background jobs with no observed progress
   for at least five minutes. This is a PSESS indicator, not a timeout: a
   quiet job can still be working. It never cancels jobs or sends messages.
+- **Text tool calls** (OMP 19.8.2+) lets OMP interpret model-written text
+  as tool calls or inline edits. Turn it off to allow only structured tool
+  calls. The session starts with OMP's configured value; changing it here
+  does not edit your project or global settings.
 
 These controls require the bundled extension. A control is hidden if the
 running OMP version doesn't provide the necessary session or job APIs.
@@ -642,6 +651,10 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/reload [tree] [keep]` | OMP 19.7.1 and later: reread context sources and apply changes now. This can break the prompt cache once. Add `keep` to defer changes until the next prompt refresh or `tree` to include live subagents. You can combine both options. Extension hooks and tools still require a restart. |
 | `/refresh`, `/reload-plugins` | On OMP 19.7.1 and later these run `/reload` and `/reload keep`, respectively. On earlier versions, `/refresh` applies held changes and `/reload-plugins` reloads plugin sources only when OMP offers those commands. |
 | `/compact-cancel` | Cancel the next queued compaction in an idle session. This requires the bundled extension and OMP's cancellation API. It doesn't interrupt a running pass or disable future automatic compaction. |
+| `/btw <question>` | Ask a side question without steering the main agent. OMP can read the current conversation and, on 19.8.2, look up files with `read`, `grep` and `glob`. The answer streams in the **Side questions** panel and is not sent to the main agent. |
+| `/btw-reply [@topic] <question>` | Ask a follow-up on the most recently answered topic, or use a topic ID from `/btw-history`. |
+| `/btw-history [@topic]` | List OMP's saved side questions or display one conversation, including follow-ups. |
+| `/btw-stop` | Cancel the running side question without interrupting the main agent. Only one side question can run per session. |
 | `/retry-stop`, `/autoretry [on\|off]` | Stops a pending automatic retry, or shows and sets automatic retry for this session. |
 | `/subagents`, `/subagent-steer <id> <message>`, `/subagent-cancel <id>` | Lists OMP's native subagents, sends one guidance, or cancels one. |
 | `/bash <command>`, `/bash-stop` | Runs a shell command through OMP; the output is shown as a shell row and added to OMP's context. `/bash-stop` cancels it. |
@@ -651,6 +664,16 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/handoff [instructions]` | Replaces the conversation's context with an OMP summary in the same session. The agent shows a "Context handed off" marker, or OMP's reason if it fails. |
 | `/handoff --local` | Saves a brief of the conversation to a file on the host without calling a model, and replies with its path. The conversation and its context are unchanged. |
 | `/clear` | Clears the model's context when the agent is idle without changing sessions or deleting the transcript. The conversation shows a "Context cleared" marker (`clear` on the compaction item's `trigger`), including on reopen or import. |
+
+You don't need to type the side question commands. The speech bubble button in
+the composer opens **Side questions**: a column beside the conversation in a
+wide pane, or a sheet over it in a narrow pane or on a phone. Questions typed
+there continue the latest topic until you choose **New topic**. Right-click
+message text, or press and hold it on a touchscreen, to ask about the selection
+or the whole message. **Quote in main** copies a question and its answer into
+the composer so you can review it before sending it to the main agent. The
+conversation itself shows one line per side question; select it to open the
+answer.
 
 OMP commands that would replace or delete the session behind an agent
 (`/fresh`, `/resume`, `/new`, `/delete`, `/branch`, `/rewind`, `/tree`, and

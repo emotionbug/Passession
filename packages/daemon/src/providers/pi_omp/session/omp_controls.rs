@@ -13,6 +13,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct SessionControls {
     precise: Option<bool>,
+    text_tool_calls: Option<bool>,
     watchdog: Option<bool>,
     cancel_compaction: bool,
     preset: Option<String>,
@@ -31,6 +32,7 @@ impl SessionControls {
         let data = &reply["controls"];
         Self {
             precise: data["precise_mode"].as_bool(),
+            text_tool_calls: data["text_tool_calls"].as_bool(),
             watchdog: data["wait_watchdog"].as_bool(),
             cancel_compaction: data["cancelCompaction"] == true,
             preset: data["preset"]
@@ -53,6 +55,12 @@ impl SessionControls {
     pub(super) fn add_features(&self, features: &mut Vec<Value>) {
         for (id, label, icon, enabled) in [
             ("precise_mode", "Precise", "crosshair", self.precise),
+            (
+                "text_tool_calls",
+                "Text tool calls",
+                "settings-2",
+                self.text_tool_calls,
+            ),
             (
                 "wait_watchdog",
                 "Quiet job alerts",
@@ -90,6 +98,22 @@ pub(in crate::providers::pi_omp) const COMMANDS: &[(&str, &str, &str)] = &[
         "Inspect or change the OMP message queue",
         "[remove <n>|promote <n>|mode <steering|follow-up> <all|one>]",
     ),
+    (
+        "btw",
+        "Ask a side question without steering the main agent",
+        "<question>",
+    ),
+    (
+        "btw-reply",
+        "Continue the last side question or a specific topic",
+        "[@topic] <question>",
+    ),
+    (
+        "btw-history",
+        "List side questions or read a topic",
+        "[@topic]",
+    ),
+    ("btw-stop", "Cancel only the running side question", ""),
     ("retry-stop", "Stop the pending OMP retry", ""),
     (
         "autoretry",
@@ -241,6 +265,12 @@ pub(super) fn todo_edit(name: &str, args: &str) -> bool {
             .is_some_and(|verb| verb.eq_ignore_ascii_case("edit"))
 }
 
+pub(super) fn side_command(name: &str) -> bool {
+    ["btw", "btw-reply", "btw-history", "btw-stop"]
+        .iter()
+        .any(|cmd| name.eq_ignore_ascii_case(cmd))
+}
+
 pub(super) fn is_control(name: &str, args: &str) -> bool {
     if local_handoff(name, args) {
         return false;
@@ -367,7 +397,10 @@ impl Inner {
 
     /// Only a command picker or a missing model in a manual catalog needs the
     /// full list. Never replace an intervening native update or a new runtime.
-    pub(super) async fn load_omp_commands(&self, timeout: Option<std::time::Duration>) -> Result<()> {
+    pub(super) async fn load_omp_commands(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         if self.state.lock().unwrap().commands.is_some() {
             return Ok(());
@@ -375,7 +408,12 @@ impl Inner {
         let runtime = self.runtime()?;
         let request = json!({"type":"get_available_commands"});
         let result = match timeout {
-            Some(timeout) => runtime.request_with_timeout(request, Some(timeout)).await?.1,
+            Some(timeout) => {
+                runtime
+                    .request_with_timeout(request, Some(timeout))
+                    .await?
+                    .1
+            }
             None => runtime.request(request).await?,
         };
         let mut state = self.state.lock().unwrap();
@@ -905,6 +943,22 @@ impl Session {
                 let _gate = self.inner.lock_operation().await?;
                 let runtime = self.inner.runtime()?;
                 queue_command(&self.inner, &runtime, words).await?
+            }
+            ("btw" | "btw-reply", [_, ..]) => {
+                return self.inner.ask_btw(args, name == "btw-reply").await;
+            }
+            ("btw-history", [] | [_]) => self.inner.btw_history(words.first().copied()).await?,
+            ("btw-stop", []) => {
+                let result = self
+                    .inner
+                    .runtime()?
+                    .request(json!({"type":"btw_cancel"}))
+                    .await?;
+                match result["cancelled"].as_bool() {
+                    Some(true) => return Ok(()), // The terminal record updates the side answer.
+                    Some(false) => "No side question is running.".into(),
+                    None => bail!("OMP did not confirm side question cancellation"),
+                }
             }
             ("retry-stop", []) => {
                 self.inner

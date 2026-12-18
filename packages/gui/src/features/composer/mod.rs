@@ -29,7 +29,7 @@ pub use ui::creation_panel::{
 };
 pub use ui::panel::{
     ComposerAction, ComposerPanel, ComposerPanelRef, ComposerPanelWidgetExt,
-    ComposerPanelWidgetRefExt,
+    ComposerPanelWidgetRefExt, SideBadge,
 };
 
 use crate::common::UiContext;

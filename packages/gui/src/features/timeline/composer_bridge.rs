@@ -14,7 +14,7 @@ pub(super) use composer::{request_stop, seed_fork_draft};
 
 pub use composer::{
     AgentSnapshot, ComposerAction, ComposerCommand, ComposerKind, ComposerPanelWidgetRefExt,
-    ComposerTarget,
+    ComposerTarget, SideBadge,
 };
 
 /// stream.ts produceUserMessage "existing" (SentUserMessages.lookup).

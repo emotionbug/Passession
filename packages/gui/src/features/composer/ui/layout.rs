@@ -1249,6 +1249,55 @@ impl ComposerPanel {
             self.tip(quick, t("quickPrompts.title"));
             controls_x += quick.size.x;
         }
+        if let Some(badge) = self.st.side_badge
+            && controls_x + 28.0 <= right
+        {
+            let side = rect(controls_x, r.pos.y, 28.0, 28.0);
+            let hovered = self.st.hover == Some(Item::SideQuestions);
+            if badge.open {
+                self.painter.fill(cx, side, fade(p.accent, 0.16), 14.0);
+            } else if hovered {
+                self.painter.fill(cx, side, p.surface2, 14.0);
+            }
+            self.painter.icon(
+                cx,
+                side,
+                "message-circle-question",
+                glyph,
+                if badge.open {
+                    p.accent
+                } else if hovered {
+                    p.foreground
+                } else {
+                    p.muted
+                },
+            );
+            if badge.running {
+                // Above the glyph's corner, where the unread dot also sits.
+                self.spinner(
+                    cx,
+                    rect(side.pos.x + 17.0, side.pos.y + 2.0, 9.0, 9.0),
+                    p.accent,
+                );
+            } else if badge.unread {
+                let dot = rect(side.pos.x + 18.0, side.pos.y + 3.0, 8.0, 8.0);
+                let ring = rect(dot.pos.x - 1.5, dot.pos.y - 1.5, 11.0, 11.0);
+                self.painter.fill(cx, ring, p.surface1, 5.5);
+                self.painter.fill(cx, dot, p.accent, 4.0);
+            }
+            self.st.hits.push(side, Item::SideQuestions);
+            self.tip(
+                side,
+                t(if badge.running {
+                    "sideQuestions.openRunning"
+                } else if badge.unread {
+                    "sideQuestions.openUnread"
+                } else {
+                    "sideQuestions.open"
+                }),
+            );
+            controls_x += side.size.x;
+        }
         let controls = rect(
             controls_x,
             r.pos.y,

@@ -307,8 +307,10 @@ impl Transport {
                                 announced = true;
                                 let (send, account) = oneshot::channel();
                                 account_reply = Some(send);
-                                *reader.omp_startup.lock().unwrap() =
-                                    Some(OmpStartup { controls: value, account });
+                                *reader.omp_startup.lock().unwrap() = Some(OmpStartup {
+                                    controls: value,
+                                    account,
+                                });
                             } else if value.get("result").is_some()
                                 && let Some(reply) = account_reply.take()
                             {
@@ -368,6 +370,8 @@ impl Transport {
                                         | "steer"
                                         | "get_subagents"
                                         | "cancel_subagent"
+                                        | "btw"
+                                        | "btw_cancel"
                                 )
                             )
                             && frame["success"] == true

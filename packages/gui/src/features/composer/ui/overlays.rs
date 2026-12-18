@@ -5,7 +5,7 @@
 use super::layout::{format_session_cost, format_token_count};
 use super::look::Look;
 use super::panel::{ComposerPanel, Item, OItem, Overlay};
-use super::sheet::{Leading, Page, RowAction};
+use super::sheet::{Leading, ModelFacts, Page, RowAction};
 use crate::common::overlay::{dropdown_frame, fit_in_viewport, take_dismissal};
 use crate::common::paint::{Font, TextSpec, inset, rect};
 use crate::common::{Route, UiContext, UiEffect};
@@ -976,6 +976,11 @@ impl ComposerPanel {
         };
         let help_width = (sheet_width - 2.0 * inset - 24.0).max(1.0);
         let feature_head = (body_h + 4.0).max(small_h + 8.0);
+        let model_detail_h = |facts: &ModelFacts| {
+            (usize::from(facts.context_line(look.compact))
+                + usize::from(facts.list_price.is_some())) as f64
+                * small_h
+        };
         let heights: Vec<f64> = rows
             .iter()
             .map(|row| {
@@ -990,7 +995,7 @@ impl ComposerPanel {
                             .paragraph_height(cx, help_width, small, &row.description)
                         + 14.0
                 } else if !row.description.is_empty() {
-                    (row_base + 16.0).max(body_h + small_h + 12.0)
+                    (row_base + 16.0).max(body_h + small_h + 12.0) + model_detail_h(&row.facts)
                 } else {
                     row_base
                 }
@@ -1098,8 +1103,11 @@ impl ComposerPanel {
         }
         // Trailing icon buttons are touch-sized on phones.
         let button_w = if look.compact { 40.0 } else { 28.0 };
+        let button_height = if look.compact { 44.0 } else { 28.0 };
         // The hovered row action's label, drawn over the list once it is painted.
         let mut action_tip: Option<(String, Rect)> = None;
+        let mut included_label = None;
+        let mut model_text = String::new();
         for (index, (row, h)) in rows.iter().zip(heights.iter()).enumerate() {
             let r = rect(list.pos.x, ry, list.size.x, *h);
             ry += h;
@@ -1147,7 +1155,35 @@ impl ComposerPanel {
                 );
             }
             let wrapped = feature_help(row);
-            let r = if wrapped {
+            let details = model_detail_h(&row.facts);
+            let r = if details > 0.0 {
+                let head = rect(r.pos.x, r.pos.y, r.size.x, r.size.y - details);
+                let x = head.pos.x + inset + 24.0;
+                let mut y =
+                    head.pos.y + (head.size.y + (body_h + small_h).max(button_height)) * 0.5;
+                if row.facts.context_line(look.compact) {
+                    row.facts.write_context(&mut model_text);
+                    self.painter.text_in(
+                        cx,
+                        rect(x, y, help_width, small_h),
+                        small,
+                        &model_text,
+                        0.0,
+                    );
+                    y += small_h;
+                }
+                if let Some(price) = row.facts.list_price {
+                    ModelFacts::write_list_price(&mut model_text, price);
+                    self.painter.text_in(
+                        cx,
+                        rect(x, y, help_width, small_h),
+                        small,
+                        &model_text,
+                        0.0,
+                    );
+                }
+                head
+            } else if wrapped {
                 let head = rect(r.pos.x, r.pos.y + 6.0, r.size.x, feature_head);
                 self.painter.paragraph(
                     cx,
@@ -1222,21 +1258,32 @@ impl ComposerPanel {
                 }
                 right -= 20.0;
             }
-            let button_h = r.size.y.min(if look.compact { 44.0 } else { 28.0 });
+            let button_h = r.size.y.min(button_height);
             for (slot, button) in row.trailing.iter().enumerate() {
                 let b = rect(right - button_w, mid - button_h * 0.5, button_w, button_h);
                 self.sheet_row_button(cx, look, b, button, (index, slot), &mut action_tip);
                 right -= button_w + 4.0;
             }
-            if !row.value.is_empty() {
-                let spec = if active {
+            let value = if row.facts.included {
+                included_label
+                    .get_or_insert_with(|| t("modelSelector.includedInPlan"))
+                    .as_str()
+            } else if row.facts.trailing_context(look.compact) {
+                row.facts.write_context(&mut model_text);
+                model_text.as_str()
+            } else {
+                row.value.as_str()
+            };
+            if !value.is_empty() {
+                let highlighted = active || row.facts.included;
+                let spec = if highlighted {
                     TextSpec::new(Font::Medium, look.small(), p.accent)
                 } else {
                     small
                 };
-                let measured = self.painter.measure(cx, spec, &row.value);
+                let measured = self.painter.measure(cx, spec, value);
                 let available = ((right - x) * 0.5).max(0.0);
-                let pad = if active && measured.x + 14.0 <= available {
+                let pad = if highlighted && measured.x + 14.0 <= available {
                     7.0
                 } else {
                     0.0
@@ -1255,7 +1302,7 @@ impl ComposerPanel {
                     cx,
                     rect(right - w + pad, r.pos.y, w - pad * 2.0, r.size.y),
                     spec,
-                    &row.value,
+                    value,
                     1.0,
                 );
                 right -= w + 4.0;

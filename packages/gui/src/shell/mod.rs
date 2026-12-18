@@ -1234,10 +1234,27 @@ impl Widget for PsessShell {
             sidebar::animate(self, cx, event);
         }
 
-        // Keyboard shortcuts (not while a modal overlay is open).
+        // Autocomplete is not modal. Snapshot its keyboard ownership before
+        // dispatch so one Escape can't also interrupt an agent or navigate back.
+        let composer_escape = !modal
+            && !popover_key
+            && matches!(
+                event,
+                Event::KeyDown(KeyEvent {
+                    key_code: KeyCode::Escape,
+                    ..
+                })
+            )
+            && self.dispatch_layout().visible.iter().any(|key| {
+                self.data
+                    .panels
+                    .get(key)
+                    .is_some_and(|panel| panels::composer_consumes_escape(panel, cx, event))
+            });
         let mut key_consumed = popover_key;
         if !modal
             && !key_consumed
+            && !composer_escape
             && let Event::KeyDown(key) = event
             && let Some(ui) = Self::ui(scope)
         {
@@ -1253,6 +1270,7 @@ impl Widget for PsessShell {
         {
             self.dispatch_panels(cx, event, scope, window_modal);
         }
+        key_consumed |= composer_escape;
         // Feature-owned modal/editor layers must see Back before shell navigation.
         // Keep the arrival-time modal lock even when that event closes its owner.
         if !modal

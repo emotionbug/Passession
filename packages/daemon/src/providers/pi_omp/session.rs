@@ -30,6 +30,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod btw;
 pub(super) mod omp_controls;
 
 const MAPPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -38,9 +39,9 @@ const MAX_ROSTER_POLL_INTERVAL: Duration = Duration::from_secs(24);
 const FIRST_SETTLE_RETRY: Duration = Duration::from_millis(100);
 const OMP_CANCEL_TIMEOUT: Duration = Duration::from_secs(12);
 
-// Older projections omitted option notes and partial edit rejections.
+// Reproject native task descriptions and requests forwarded from OMP asides.
 fn omp_revision(native: Value) -> Value {
-    json!({"native":native, "projectionVersion":3})
+    json!({"native":native, "projectionVersion":4})
 }
 
 fn next_settle_retry(delay: Duration) -> Duration {
@@ -159,6 +160,7 @@ struct State {
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
     omp_compaction: Option<oneshot::Sender<Result<()>>>,
     omp_reload: Option<ReloadOutput>,
+    btw: btw::Btw,
     features: Arc<[Value]>,
     controls: omp_controls::SessionControls,
     account: Option<(String, Value)>,
@@ -221,6 +223,7 @@ impl State {
             || self.mapper.has_pending_permissions()
             || !self.extension_results.is_empty()
             || self.omp_reload.is_some()
+            || self.btw.running()
             || !self.background_jobs.is_empty()
     }
 
@@ -232,6 +235,7 @@ impl State {
         }
         if self.native["sessionId"] != native["sessionId"] {
             self.account = None;
+            self.btw = Default::default();
             self.controls = Default::default();
         }
         self.native = native;
@@ -693,7 +697,7 @@ impl Inner {
         Ok(())
     }
     async fn out_of_band_message(&self, text: String) -> Result<()> {
-        self.emit(json!({"type":"timeline","provider":self.spec.id,"item":{"type":"notification","level":"info","message":text}})).await
+        self.emit(json!({"type":"timeline","provider":self.spec.id,"item":{"type":"notification","level":"info","message":text,"metadata":{"outOfBand":true}}})).await
     }
     async fn warn(&self, message: String) -> Result<()> {
         self.emit(json!({"type":"timeline","provider":self.spec.id,"item":{"type":"notification","level":"warning","message":message}})).await
@@ -896,7 +900,7 @@ impl Inner {
                     } else {
                         None
                     };
-                    (state.mapper.has_pending_poll(), kind)
+                    (state.btw.pending() || state.mapper.has_pending_poll(), kind)
                 }
             };
             let now = Instant::now();
@@ -948,7 +952,9 @@ impl Inner {
             if self.closed.load(Ordering::Acquire) || state.dead {
                 return Ok(());
             }
-            (state.mapper.poll(), state.mapper.drain_child_sessions())
+            let mut events = state.mapper.poll();
+            events.extend(state.btw.poll(&self.spec.id));
+            (events, state.mapper.drain_child_sessions())
         };
         let generation = self.generation.load(Ordering::Acquire);
         for child in children {
@@ -1034,6 +1040,29 @@ impl Inner {
             }
             let _ = reply.send(Ok(frame["data"].take()));
             return Ok(());
+        }
+        if self.spec.family == "omp" {
+            match frame["type"].as_str() {
+                Some("btw_delta") => {
+                    if self.state.lock().unwrap().btw.delta(&frame) {
+                        self.maintenance_wake.notify_one();
+                    }
+                    return Ok(());
+                }
+                Some("btw_record") => {
+                    let event = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .btw
+                        .record(&self.spec.id, &frame["record"]);
+                    if let Some(event) = event {
+                        self.emit(event).await?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         if self.spec.family == "omp" && frame["type"] == "manual_compaction_end" {
             self.compaction_ends.send_modify(|ends| *ends += 1);
@@ -1312,7 +1341,7 @@ impl Inner {
             self.schedule_control_refresh(generation, false);
         }
         if frame["type"] == "process_exit" {
-            {
+            let interrupted = {
                 let mut state = self.state.lock().unwrap();
                 if state.dead {
                     return Ok(());
@@ -1327,6 +1356,10 @@ impl Inner {
                 for (_, reply) in state.extension_results.drain() {
                     let _ = reply.send(Err(anyhow!("Provider process exited")));
                 }
+                state.btw.interrupt(&self.spec.id)
+            };
+            if let Some(event) = interrupted {
+                self.emit(event).await?;
             }
             let router = self.host_tools.lock().unwrap().take();
             if let Some(router) = router {
@@ -2800,6 +2833,7 @@ impl Session {
                 extension_results: HashMap::new(),
                 omp_compaction: None,
                 omp_reload: None,
+                btw: Default::default(),
                 features: Arc::from([]),
                 controls: omp_controls::SessionControls::from_history(&history_descriptor),
                 account: None,
@@ -3077,10 +3111,10 @@ impl Session {
                     "Use /handoff as a standalone Passession command.",
                 ));
             }
-            if name.eq_ignore_ascii_case("compact-cancel") {
-                return Err(PromptDeliveryError::not_delivered(
-                    "Use /compact-cancel as a standalone Passession command.",
-                ));
+            if name.eq_ignore_ascii_case("compact-cancel") || omp_controls::side_command(name) {
+                return Err(PromptDeliveryError::not_delivered(format!(
+                    "Use /{name} as a standalone Passession command."
+                )));
             }
             if let Some(reload) = omp_controls::Reload::parse(name, args) {
                 if !omp_controls::standalone(&prompt) || behavior.is_some() {
@@ -3910,7 +3944,12 @@ impl AgentSession for Session {
         result?;
         // Closing suppresses transport frames, so process_exit cannot settle children here.
         let _frames = self.inner.frame_gate.lock().await;
-        let events = self.inner.state.lock().unwrap().mapper.close_work();
+        let events = {
+            let mut state = self.inner.state.lock().unwrap();
+            let mut events = state.mapper.close_work();
+            events.extend(state.btw.interrupt(self.provider()));
+            events
+        };
         self.inner.accept_events(events).await?;
         Ok(())
     }
@@ -4022,7 +4061,12 @@ impl AgentSession for Session {
         if self.inner.spec.family == "omp" && feature == "oauth_account" {
             return self.inner.set_oauth_account(&value).await;
         }
-        if self.inner.spec.family == "omp" && matches!(feature, "precise_mode" | "wait_watchdog") {
+        if self.inner.spec.family == "omp"
+            && matches!(
+                feature,
+                "precise_mode" | "text_tool_calls" | "wait_watchdog"
+            )
+        {
             return self.inner.set_session_control(feature, &value).await;
         }
         if self.inner.spec.family != "omp" || feature != "fast_mode" {
@@ -4264,10 +4308,13 @@ impl AgentSession for Session {
                 }
                 Command::OmpControl => self.command(&name, &args).await?,
                 Command::Prompt(behavior) => {
-                    if omp_controls::slash(&args)
-                        .is_some_and(|(name, _)| omp_controls::reload_name(name).is_some())
-                    {
-                        bail!("Use OMP reload commands on their own, not as queued messages.");
+                    if let Some((name, _)) = omp_controls::slash(&args) {
+                        if omp_controls::reload_name(name).is_some() {
+                            bail!("Use OMP reload commands on their own, not as queued messages.");
+                        }
+                        if omp_controls::side_command(name) {
+                            bail!("Use /{name} on its own, not as a queued message.");
+                        }
                     }
                     let turn = self.inner.state.lock().unwrap().active.clone();
                     if turn.is_none() {
@@ -4305,6 +4352,7 @@ impl AgentSession for Session {
             omp_controls::reload_name(name).is_some()
                 || omp_controls::todo_edit(name, args)
                 || name.eq_ignore_ascii_case("queue")
+                || omp_controls::side_command(name)
                 || if args.is_empty() {
                     name.eq_ignore_ascii_case("clear")
                         || name.eq_ignore_ascii_case("compact-cancel")

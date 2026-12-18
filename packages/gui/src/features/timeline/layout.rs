@@ -142,6 +142,12 @@ impl StreamRow {
         stream_kind(Some(&self.entry))
     }
 
+    /// A side answer or command notice can arrive long after the last model
+    /// turn. It isn't the end of that turn or a host for its usage and actions.
+    pub(super) fn out_of_band(&self) -> bool {
+        super::fold::out_of_band(&self.entry)
+    }
+
     pub(super) fn sources(&self) -> &[Rc<Value>] {
         self.group
             .as_deref()
@@ -189,16 +195,24 @@ pub(super) fn is_reply(entry: &Value) -> bool {
 }
 
 /// projection.ts visibleToolCallItems: approval UI owns pending plans.
+/// A side question's command receipt repeats what its marker already shows.
 pub fn is_visible_stream_entry(entry: &Value) -> bool {
     let item = get(entry, "item");
     if get(item, "type") != "tool_call" {
-        return true;
+        return !super::aside::is_receipt(item);
     }
     let name = get(item, "name");
     name != "ExitPlanMode" && !(name == "plan_approval" && get(item, "status") == "running")
 }
 
-/// grouping.ts isGroupableToolCall: plans and speak calls stay standalone.
+pub(super) fn side_answer(item: &Value) -> bool {
+    matches!(
+        item["metadata"]["source"].as_str(),
+        Some("omp_btw" | "omp_btw_inject")
+    )
+}
+
+/// Plans, side answers and speak calls stay standalone, including in overview.
 pub fn is_groupable_tool_call(entry: &Value) -> bool {
     let item = get(entry, "item");
     if get(item, "type") != "tool_call" {
@@ -208,6 +222,7 @@ pub fn is_groupable_tool_call(entry: &Value) -> bool {
         && !str_of(get(item, "name"))
             .trim()
             .eq_ignore_ascii_case("speak")
+        && !side_answer(item)
 }
 
 /// stream.ts reduceTimelineToolCall: a Claude `TodoWrite` call becomes a task
@@ -282,6 +297,8 @@ enum ToolRun {
     Wait,
     Files,
     Overview,
+    /// Side questions asked back to back share one marker.
+    Aside,
 }
 
 fn tool_run(
@@ -290,10 +307,13 @@ fn tool_run(
     overview: bool,
     previous: Option<ToolRun>,
 ) -> Option<ToolRun> {
+    let item = &entry["item"];
+    if super::aside::is_turn(item) {
+        return Some(ToolRun::Aside);
+    }
     if !is_groupable_tool_call(entry) {
         return None;
     }
-    let item = &entry["item"];
     if omp {
         let metadata = &item["metadata"];
         if item["name"] == "wait"
@@ -399,7 +419,10 @@ pub fn build_stream_rows(
                 && let Some(facts) = UsageFacts::turn(turn)
             {
                 let usage = RowUsage::Turn(Rc::new(facts));
-                if let Some(host) = rows[first..].iter_mut().rfind(|r| r.kind() != "todo") {
+                if let Some(host) = rows[first..]
+                    .iter_mut()
+                    .rfind(|r| r.kind() != "todo" && !r.out_of_band())
+                {
                     host.usage = usage;
                 } else if let Some(source) = turn.iter().rev().find(|e| usage_only(&e["item"])) {
                     // A promptless, textless request still has a measured cost.
@@ -436,7 +459,10 @@ fn append_rows(
             continue;
         };
         if !is_visible_stream_entry(&entry) {
-            previous = None;
+            // A side question's hidden receipt sits between it and the one before.
+            if !super::aside::is_receipt(&entry["item"]) {
+                previous = None;
+            }
             continue;
         }
         if let Some(row) = rows.last()
@@ -463,7 +489,8 @@ fn append_rows(
             }
         } else {
             rows.push(StreamRow {
-                group: (overview && run.is_some()).then(|| Rc::new(vec![entry.clone()])),
+                group: (overview && run.is_some_and(|run| run != ToolRun::Aside))
+                    .then(|| Rc::new(vec![entry.clone()])),
                 entry,
                 fold: None,
                 usage: if show_each && has_usage {
@@ -532,7 +559,11 @@ fn fold_turn(
     let Some(key) = turn_key(&turn[0].entry) else {
         return;
     };
-    let work = |row: &StreamRow| !matches!(row.kind(), "compaction" | "user_message");
+    let work = |row: &StreamRow| {
+        !matches!(row.kind(), "compaction" | "user_message")
+            && !row.out_of_band()
+            && !side_answer(&row.entry["item"])
+    };
     let entries: Vec<_> = turn[1..reply]
         .iter()
         .filter(|row| work(row))
@@ -717,10 +748,14 @@ pub fn completed_footer_host(
     index: usize,
     auxiliary_host: Option<usize>,
 ) -> Option<usize> {
-    if rows[index].kind() == "user_message"
-        || index + 1 == rows.len()
-        || continues_response(rows, index + 1)
-    {
+    if rows[index].kind() == "user_message" || rows[index].out_of_band() {
+        return None;
+    }
+    let mut next = index + 1;
+    while rows.get(next).is_some_and(StreamRow::out_of_band) {
+        next += 1;
+    }
+    if next == rows.len() || continues_response(rows, next) {
         return None;
     }
     let host = latest_assistant_in_response(rows, index)?;
@@ -776,7 +811,12 @@ pub fn derive_turn_timing(rows: &[StreamRow], tail: StreamTail<'_>) -> HashMap<u
         if assistants.peek().is_none() {
             continue;
         }
-        let Some(completed_at) = turn.iter().rev().find_map(timestamp) else {
+        let Some(completed_at) = turn
+            .iter()
+            .rev()
+            .filter(|row| !row.out_of_band())
+            .find_map(timestamp)
+        else {
             continue;
         };
         let started_at = if turn[0].kind() == "user_message" {
@@ -885,6 +925,92 @@ mod turn_fold_tests {
         };
         Rc::new(json!({"turnId":turn,"item":{"type":"tool_call","callId":id,
             "name":name,"status":status,"metadata":metadata,"detail":{"type":kind,"filePath":id}}}))
+    }
+
+    #[test]
+    fn omp_btw_answers_are_visible_between_grouped_tools_and_after_the_turn_folds() {
+        let entries = [
+            entry(Some(1), "main", "user_message", "build"),
+            omp_call("a", "main", "read", "completed", Value::Null),
+            omp_call("q", "", "BTW", "completed", json!({"source":"omp_btw"})),
+            omp_call("b", "main", "bash", "completed", Value::Null),
+            omp_call(
+                "i",
+                "main",
+                "BTW → main",
+                "completed",
+                json!({"source":"omp_btw_inject"}),
+            ),
+            entry(Some(6), "main", "assistant_message", "done"),
+        ];
+        for level in [DetailLevel::Turns, DetailLevel::Overview] {
+            let rows = build_stream_rows(
+                &entries,
+                level,
+                "omp",
+                |_, _| false,
+                StreamTail::Complete,
+                RequestUsageMode::Turn,
+                false,
+            );
+            for aside in [&entries[2], &entries[4]] {
+                assert!(
+                    rows.iter()
+                        .any(|r| Rc::ptr_eq(&r.entry, aside) && r.group.is_none())
+                );
+            }
+            if level == DetailLevel::Turns {
+                assert_eq!(
+                    rows[1].fold.as_ref().unwrap().entries,
+                    [entries[1].clone(), entries[3].clone()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn side_questions_asked_back_to_back_share_one_marker_across_their_hidden_receipts() {
+        let side = |id| omp_call(id, "", "BTW", "completed", json!({"source":"omp_btw"}));
+        let receipt = |text: &str| {
+            Rc::new(
+                json!({"turnId":"","item":{"type":"notification","level":"info",
+                "message":text,"metadata":{"outOfBand":true}}}),
+            )
+        };
+        let entries = [
+            entry(Some(1), "main", "user_message", "build"),
+            entry(Some(2), "main", "assistant_message", "done"),
+            receipt("/btw why"),
+            side("q1"),
+            receipt("/btw-reply @t more"),
+            side("q2"),
+            receipt("/btw-history"),
+            side("q3"),
+        ];
+        for level in [DetailLevel::Turns, DetailLevel::Overview] {
+            let rows = build_stream_rows(
+                &entries,
+                level,
+                "omp",
+                |_, _| false,
+                StreamTail::Complete,
+                RequestUsageMode::Turn,
+                false,
+            );
+            let sides: Vec<_> = rows
+                .iter()
+                .filter(|row| crate::features::timeline::aside::is_turn(&row.entry["item"]))
+                .map(|row| row.sources().len())
+                .collect();
+            // The history listing keeps its row and so ends the run.
+            assert_eq!(sides, [2, 1]);
+            assert!(Rc::ptr_eq(&rows[2].entry, &entries[5]));
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.entry["item"]["message"] == "/btw why")
+            );
+        }
     }
 
     #[test]

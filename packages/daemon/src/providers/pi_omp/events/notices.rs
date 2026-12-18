@@ -31,6 +31,16 @@ pub fn custom_item(family: &str, message: &Value, call_id: &str) -> Option<Value
                 json!({"type":"user_message","text":format!("/skill:{name}{}",if args.is_empty(){String::new()}else{format!(" {args}")})}),
             );
         }
+        if kind == "btw-inject" {
+            // OMP attributes this to the user for model context. It is a request
+            // drafted by the side model, not an echo of operator input.
+            return Some(
+                json!({"type":"tool_call","callId":call_id,"name":"BTW → main",
+                "status":"completed","error":null,
+                "detail":{"type":"plain_text","text":text,"icon":"sparkles"},
+                "metadata":{"synthetic":true,"customType":kind,"source":"omp_btw_inject"}}),
+            );
+        }
         if kind == "advisor" {
             let notes: Vec<&Value> = array(&message["details"]["notes"])
                 .iter()
@@ -323,5 +333,32 @@ pub fn runtime(event: &Value) -> Option<Value> {
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Mapper;
+    use serde_json::json;
+
+    #[test]
+    fn omp_btw_handoff_is_not_a_user_echo_or_a_system_notice_live_or_on_replay() {
+        let text = "<system-notice>review the build</system-notice>";
+        let message = json!({"role":"custom","customType":"btw-inject","display":true,
+            "attribution":"user","content":[{"type":"text","text":text},{"type":"image","data":"AA=="}]});
+        let mut live = Mapper::new("omp", "omp");
+        live.begin_turn("turn");
+        live.map(&json!({"type":"agent_start"}));
+        live.queue_client_message(text, Some("mine"));
+        let handoff = live.map(&json!({"type":"message_end","message":message}));
+        let replay = Mapper::new("omp", "omp").replay_message(&message, None);
+        for events in [handoff, replay] {
+            let item = &events.iter().find(|e| e["type"] == "timeline").unwrap()["item"];
+            assert_eq!(item["metadata"]["source"], "omp_btw_inject");
+            assert_eq!(item["detail"]["text"], text);
+            assert!(item["clientMessageId"].is_null());
+        }
+        let own = live.map(&json!({"type":"message_end","message":{"role":"user","content":text}}));
+        assert!(own.iter().any(|e| e["item"]["clientMessageId"] == "mine"));
     }
 }

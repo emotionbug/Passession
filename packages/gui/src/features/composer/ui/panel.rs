@@ -105,7 +105,16 @@ pub enum Item {
     Suggest(usize),
     Reply(Reply),
     QuickPrompts,
+    SideQuestions,
     DismissError,
+}
+
+/// The host's side-question thread, as its entry button shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SideBadge {
+    pub open: bool,
+    pub running: bool,
+    pub unread: bool,
 }
 
 /// Interactive items of the modal overlays.
@@ -151,8 +160,14 @@ pub enum Menu {
 
 #[derive(Clone, Debug, DefaultNone)]
 pub enum ComposerAction {
-    PromptSubmitted { agent_id: String },
-    ReloadAgent { agent_id: String },
+    PromptSubmitted {
+        agent_id: String,
+    },
+    ReloadAgent {
+        agent_id: String,
+    },
+    /// The entry button of the host's side-question thread.
+    SideQuestions,
     None,
 }
 
@@ -162,6 +177,10 @@ pub struct PanelState {
     pub pending_target: Option<ComposerTarget>,
     pub pending_agent: Option<AgentSnapshot>,
     pub pending_commands: Vec<ComposerCommand>,
+    /// Text the host hands over for the operator to review and send.
+    pub pending_inserts: Vec<String>,
+    /// `None` while the host has no side-question thread for this agent.
+    pub side_badge: Option<SideBadge>,
     pub hidden: bool,
     pub clear_focus_scope: bool,
     pub search_focused: bool,
@@ -647,6 +666,7 @@ impl ComposerPanel {
         self.st.menus.clear();
         self.st.usage_confirm = None;
         self.st.pending_commands.clear();
+        self.st.pending_inserts.clear();
         self.st.meter_hover = false;
         self.st.over_meter = false;
         self.st.card_hover = false;
@@ -740,6 +760,17 @@ impl ComposerPanel {
         }
         for command in std::mem::take(&mut self.st.pending_commands) {
             self.run_command(cx, ui, &path, uid, command);
+        }
+        for text in std::mem::take(&mut self.st.pending_inserts) {
+            if self.st.hidden || self.ctl_ref().is_subagent() {
+                break;
+            }
+            let out = Outputs {
+                insert: Some(EditorInsert::Text(text)),
+                focus: true,
+                ..Default::default()
+            };
+            self.apply(cx, ui, &path, uid, out);
         }
     }
 
@@ -1699,6 +1730,10 @@ impl ComposerPanel {
                 }
                 Outputs::default()
             }
+            Item::SideQuestions => {
+                cx.widget_action(uid, path, ComposerAction::SideQuestions);
+                Outputs::default()
+            }
             Item::Suggest(index) => match self.ctl_ref().autocomplete.options.get(index).cloned() {
                 Some(option) => self.ctl().apply_autocomplete(ui, &option),
                 None => Outputs::default(),
@@ -2011,6 +2046,34 @@ impl ComposerPanelRef {
         {
             ComposerAction::PromptSubmitted { agent_id } => Some(agent_id.clone()),
             _ => None,
+        }
+    }
+
+    pub fn side_questions(&self, actions: &Actions) -> bool {
+        self.borrow().is_some_and(|inner| {
+            matches!(
+                actions
+                    .find_widget_action(inner.widget_uid())
+                    .cast_ref::<ComposerAction>(),
+                ComposerAction::SideQuestions
+            )
+        })
+    }
+
+    pub fn set_side_badge(&self, cx: &mut Cx, badge: Option<SideBadge>) {
+        if let Some(mut inner) = self.borrow_mut()
+            && inner.st.side_badge != badge
+        {
+            inner.st.side_badge = badge;
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
+    /// Adds `text` at the caret of the draft and focuses it.
+    pub fn insert(&self, cx: &mut Cx, text: String) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.st.pending_inserts.push(text);
+            inner.draw_bg.redraw(cx);
         }
     }
 

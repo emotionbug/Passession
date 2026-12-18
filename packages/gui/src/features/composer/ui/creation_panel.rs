@@ -227,6 +227,15 @@ impl Widget for CreationPanel {
 }
 
 impl CreationPanelRef {
+    pub(crate) fn composer_consumes_escape(&self, cx: &Cx, event: &Event) -> bool {
+        self.borrow().is_some_and(|panel| {
+            panel
+                .view
+                .composer_panel(id!(composer))
+                .consumes_escape(cx, event)
+        })
+    }
+
     pub fn set_target(&self, cx: &mut Cx, target: ComposerTarget) {
         if let Some(inner) = self.borrow() {
             inner

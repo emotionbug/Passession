@@ -119,6 +119,28 @@ pub(super) fn command_output(frame: &Value) -> String {
         .to_owned()
 }
 
+/// Mixed blocking/background calls contain both arrays. A blocking result
+/// owns its child's outcome and label; progress can supply a missing label.
+pub(super) fn omp_task_rows(details: &Value) -> impl Iterator<Item = (&Value, bool, Option<&str>)> {
+    let results = array(&details["results"]);
+    let progress = array(&details["progress"]);
+    let finished = results.iter().map(move |row| {
+        let label = first(&[&row["description"]]).or_else(|| {
+            let snapshot = progress
+                .iter()
+                .find(|p| p["id"] == row["id"] && p["index"] == row["index"])?;
+            first(&[&snapshot["description"]])
+        });
+        (row, true, label)
+    });
+    finished.chain(
+        progress
+            .iter()
+            .filter(move |row| !results.iter().any(|result| result["id"] == row["id"]))
+            .map(|row| (row, false, first(&[&row["description"]]))),
+    )
+}
+
 pub(super) fn omp_task_status(row: &Value, terminal: bool) -> &'static str {
     if row["aborted"] == true
         || matches!(
@@ -667,6 +689,12 @@ impl Mapper {
         Some(self.timeline(item))
     }
     pub(super) fn has_background_tool(&self, frame: &Value) -> bool {
+        if self.family == "omp" && frame["toolName"] == "task" {
+            return self.extensions.has_task_update(
+                string(&frame["toolCallId"]),
+                &frame["partialResult"]["details"],
+            );
+        }
         self.background_tools
             .get(string(&frame["partialResult"]["details"]["async"]["jobId"]))
             .is_some_and(|tool| tool.matches(frame))
@@ -684,6 +712,11 @@ impl Mapper {
             _ => return None,
         };
         let name = string(&frame["toolName"]);
+        if self.family == "omp" && name == "task" && job["type"] == "task" && status != "running" {
+            return self
+                .extensions
+                .task_card_update(first(&[&frame["toolCallId"]])?, &result["details"]);
+        }
         if self.family != "omp" || !matches!(name, "bash" | "eval") || !result["content"].is_array()
         {
             return None;
@@ -808,7 +841,15 @@ impl Mapper {
         }
         let mut out = Vec::new();
         if !item.is_null() {
-            out.push(self.timeline(item));
+            let mut event = self.timeline(item);
+            if self.family == "omp" && name == "task" && status != "running" {
+                let details = result
+                    .get("details")
+                    .filter(|d| !d.is_null())
+                    .unwrap_or(&result["content"]["details"]);
+                self.extensions.returned_task(&mut event, details, replay);
+            }
+            out.push(event);
         }
         out.extend(self.subagents(extension_events));
         if !(replay && self.family == "omp")
@@ -1020,6 +1061,17 @@ impl Mapper {
                     && partial["details"]["async"]["jobId"].is_string()
                 {
                     out.extend(self.job_result(frame, partial));
+                } else if self.family == "omp" && frame["toolName"] == "task"
+                    && self.tools.get(id).is_none_or(|(name, _)| name != "task")
+                {
+                    // The spawning call has already returned. Its job snapshots
+                    // can name known children, never start them or reopen the call.
+                    let details = &partial["details"];
+                    if self.extensions.has_task_update(id, details) {
+                        out.extend(self.extensions.task_card_update(id, details));
+                        let changes = self.extensions.task_labels(id, details);
+                        out.extend(self.subagents(changes));
+                    }
                 } else if let Some((name, args)) = self.tools.get(id).cloned() {
                     out.extend(self.tool_events(ToolCall { id, name: &name, args: &args },
                         "running", partial, &Value::Null, false));
@@ -1108,7 +1160,10 @@ impl Mapper {
                     let now=std::time::Instant::now();let emit=if let Some((last,dirty))=self.card_updates.get_mut(parent){if last.elapsed()>=std::time::Duration::from_millis(500){*last=now;*dirty=false;true}else{*dirty=true;false}}else{self.card_updates.insert(parent.into(),(now,false));true};
                     if emit{out.extend(self.tool_events(ToolCall { id: parent, name: &name, args: &args },"running",&Value::Null,&Value::Null,false));}
                 }
-                if let Some(e)=mapped{out.extend(self.subagents(vec![e]));}
+                if let Some(e)=mapped{
+                    out.extend(self.extensions.native_task_label(parent, payload));
+                    out.extend(self.subagents(vec![e]));
+                }
             },
             "subagent_event" if self.family=="omp"=>{
                 let p = &frame["payload"];
@@ -2402,6 +2457,90 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0]["event"]["id"], "second");
         assert_eq!(closed[0]["event"]["status"], "canceled");
+    }
+
+    #[test]
+    fn omp_task_labels_refine_a_running_card_and_survive_sparse_terminal_frames() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.map(
+            &json!({"type":"tool_execution_start","toolName":"task","toolCallId":"spawn",
+            "args":{"tasks":[{"name":"scout","task":"Trace the flaky retry"}]}}),
+        );
+        mapper.map(&json!({"type":"subagent_lifecycle","payload":{"id":"child",
+            "parentToolCallId":"spawn","index":0,"agent":"scout","status":"started"}}));
+        let update = json!({"type":"tool_execution_update","toolName":"task","toolCallId":"spawn",
+            "partialResult":{"details":{"progress":[{"id":"child","index":0,"status":"pending",
+                "description":"Trace retries"}]}}});
+        let labeled = mapper.map(&update);
+        assert_eq!(labeled[0]["item"]["detail"]["description"], "Trace retries");
+        assert!(
+            labeled[0]["item"]["detail"]["log"]
+                .as_str()
+                .unwrap()
+                .contains("Trace the flaky retry")
+        );
+        assert_eq!(labeled[1]["event"]["description"], "Trace retries");
+        assert!(
+            !mapper
+                .map(&update)
+                .iter()
+                .any(|e| e["type"] == "provider_subagent")
+        );
+        mapper.map(
+            &json!({"type":"subagent_progress","payload":{"parentToolCallId":"spawn",
+            "assignment":"Trace the flaky retry","progress":{"id":"child","status":"running"}}}),
+        );
+        let ended = mapper.map(&json!({"type":"tool_execution_end","toolCallId":"spawn",
+            "toolName":"task","result":{"details":{"results":[{"id":"child","description":null}]}}}));
+        assert_eq!(ended[0]["item"]["detail"]["description"], "Trace retries");
+        assert_eq!(ended[1]["event"]["description"], "Trace retries");
+        assert_eq!(ended[1]["event"]["title"], "scout");
+        assert_eq!(ended[1]["event"]["status"], "completed");
+    }
+
+    #[test]
+    fn omp_task_late_label_keeps_the_original_turn_and_terminal_outcome() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.begin_turn("original");
+        mapper.map(
+            &json!({"type":"tool_execution_start","toolName":"task","toolCallId":"spawn",
+            "args":{"task":"Check the parser"}}),
+        );
+        mapper.map(
+            &json!({"type":"tool_execution_end","toolName":"task","toolCallId":"spawn",
+            "result":{"details":{"async":{"type":"task","jobId":"child","state":"running"},
+                "progress":[{"id":"child","index":0,"status":"running"}]}}}),
+        );
+        mapper.end_turn();
+        mapper.map(
+            &json!({"type":"subagent_lifecycle","payload":{"id":"child","index":0,
+            "parentToolCallId":"spawn","status":"failed"}}),
+        );
+        let update = |index: u64| {
+            json!({"type":"tool_execution_update","toolCallId":"spawn",
+            "toolName":"task","partialResult":{"details":{"async":{"type":"task","jobId":"child",
+            "state":"completed"},"progress":[{"id":"child","status":"running","index":index,
+            "description":"Check parsing"}]}}})
+        };
+        assert!(mapper.has_background_tool(&update(0)));
+        assert!(mapper.map(&update(1)).is_empty());
+        let events = mapper.map(&update(0));
+        assert_eq!(events[0]["turnId"], "original");
+        assert_eq!(events[0]["item"]["status"], "completed");
+        assert_eq!(events[0]["item"]["detail"]["description"], "Check parsing");
+        assert_eq!(
+            events[1]["event"],
+            json!({"type":"upsert","id":"child","description":"Check parsing"})
+        );
+        assert!(!mapper.has_running_omp_children());
+        assert!(mapper.map(&update(0)).is_empty());
+        mapper.map(
+            &json!({"type":"subagent_lifecycle","payload":{"id":"child","index":1,
+            "parentToolCallId":"next","status":"started"}}),
+        );
+        assert!(!mapper.has_background_tool(&update(0)));
+        assert!(mapper.map(&update(0)).is_empty());
+        assert_eq!(mapper.omp_owner("child"), Some("next"));
     }
 
     #[test]

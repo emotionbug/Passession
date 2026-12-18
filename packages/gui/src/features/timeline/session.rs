@@ -262,6 +262,9 @@ pub enum ActionKind {
     },
     RerunProviderJob,
     AcknowledgeProviderJob,
+    /// A question asked beside the turn (OMP `/btw`).
+    SideQuestion,
+    SideQuestionStop,
     LookupFile {
         token: String,
         target: super::links::InlinePathTarget,

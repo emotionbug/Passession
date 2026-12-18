@@ -100,7 +100,12 @@ impl SheetMotion {
     }
 
     pub fn compose(&mut self, cx: &mut Cx, list: &DrawList2d, bounds: Rect) {
-        let size = dvec2(bounds.size.x, bounds.size.y * 0.6);
+        self.compose_travel(cx, list, bounds, 0.6);
+    }
+
+    /// `travel`: the share of `bounds` the sheet rises through.
+    pub fn compose_travel(&mut self, cx: &mut Cx, list: &DrawList2d, bounds: Rect, travel: f64) {
+        let size = dvec2(bounds.size.x, bounds.size.y * travel);
         let frame = self.intent().resolve().sample(self.progress.value(), size);
         self.offset = frame.incoming.offset;
         overlay::place_layer(

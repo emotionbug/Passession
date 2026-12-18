@@ -693,6 +693,26 @@ mod tests {
     }
 
     #[test]
+    fn holding_escape_after_dismissing_suggestions_does_not_interrupt_the_agent() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut router = Router::default();
+        router.update(&Value::Null);
+        let mut escape = key(KeyCode::Escape, false, false);
+        escape.is_repeat = true;
+        assert!(
+            router
+                .handle_key(&mut cx, &escape, "message-input", false)
+                .is_none()
+        );
+        escape.is_repeat = false;
+        let action = router
+            .handle_key(&mut cx, &escape, "message-input", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.action, "agent.interrupt");
+    }
+
+    #[test]
     fn palette_is_global_and_honors_remaps_inside_the_dialog() {
         let mut router = Router::default();
         router.update(&Value::Null);

@@ -13,7 +13,8 @@ use super::images::{self, ImageState};
 use super::indicator::Indicator;
 use super::json::*;
 use super::layout::{
-    RowUsage, StreamRow, TurnTiming, UsageFacts, parse_time, response_sources, usage_only,
+    RowUsage, StreamRow, TurnTiming, UsageFacts, parse_time, response_sources, side_answer,
+    usage_only,
 };
 use super::markdown::{self, FindMark, MdOpts};
 use super::paint::{Draw, Look};
@@ -613,6 +614,11 @@ fn entry(
                 )
             }) + gap_below
         }
+        "tool_call" if super::aside::is_turn(item) => {
+            // The side thread owns the answers; the conversation keeps their place.
+            let (cx0, cw) = content_box(&look, x, w, false);
+            super::aside::marker(cx, d, item, row.sources().len(), cx0, y, cw) + gap_below
+        }
         "tool_call" if row.group.is_some() => {
             let (cx0, cw) = content_box(&look, x, w, true);
             overview_group(cx, d, ctx, id, row, cx0, y, cw) + gap_below
@@ -679,6 +685,7 @@ fn entry(
             }
             let (cx0, cw) = content_box(&look, x, w, true);
             let call = str_of(get(item, "callId")).to_owned();
+            let aside = side_answer(item);
             let badge = Badge {
                 key: format!("tool:{call}:{}", ctx.expanded_tools),
                 glyph: presentation.icon,
@@ -686,11 +693,12 @@ fn entry(
                 secondary: presentation.summary.clone(),
                 loading: presentation.is_loading(),
                 error: presentation.is_error(),
-                can_open: presentation.can_open_details
+                can_open: (presentation.can_open_details
+                    && (!aside || !str_of(get(detail, "text")).is_empty()))
                     || tools::tool_call_error_text("failed", get(item, "error")).is_some()
                         && !get(item, "error").is_null(),
-                initially_expanded: ctx.expanded_tools,
-                force_inline: false,
+                initially_expanded: ctx.expanded_tools || aside,
+                force_inline: aside,
                 open_file: presentation.open_file_path.clone(),
                 image: presentation.read_image_path().map(|path| BadgeImage {
                     path: path.to_owned(),

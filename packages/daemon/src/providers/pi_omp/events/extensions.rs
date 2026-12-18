@@ -19,6 +19,10 @@ pub struct Extensions {
     interrupted: HashMap<String, String>,
     superseded: HashMap<String, HashSet<String>>,
     cards: HashMap<String, BTreeMap<usize, Card>>,
+    // Only the first child labels a batch. Until its one-shot generated
+    // description arrives, keep the returned card, not the task arguments
+    // or the cumulative progress snapshots.
+    unlabeled_tasks: HashMap<String, Value>,
 }
 
 struct AsyncRun {
@@ -350,38 +354,172 @@ impl Extensions {
     pub fn omp_task(&mut self, owner: &str, result: &Value) -> Vec<Value> {
         let mut out = Vec::new();
         let details = &result["details"];
-        for (rows, terminal) in [(&details["results"], true), (&details["progress"], false)] {
-            for row in array(rows) {
-                let Some(id) = first(&[&row["id"]]) else {
-                    continue;
-                };
-                if self.interrupted.get(id).is_some_and(|prior| prior == owner) {
-                    continue;
+        for (row, terminal, label) in super::omp_task_rows(details) {
+            let Some(id) = first(&[&row["id"]]) else {
+                continue;
+            };
+            if self.interrupted.get(id).is_some_and(|prior| prior == owner) {
+                continue;
+            }
+            // Queued snapshots may be older than the native lifecycle. They
+            // can still be the first frame to carry the generated description.
+            if let Some(state) = self.states.get(id)
+                && state["toolCallId"]
+                    .as_str()
+                    .is_none_or(|prior| prior == owner)
+                && (!terminal
+                    || !matches!(state["status"].as_str(), Some("running" | "unobserved")))
+            {
+                if let Some(label) = label {
+                    out.extend(self.task_label(owner, row, label));
                 }
-                // A queued tool result may arrive after a newer native lifecycle event.
-                // It discovers missing children, but cannot regress those already observed.
-                if let Some(state) = self.states.get(id)
-                    && state["toolCallId"].as_str().is_none_or(|id| id == owner)
-                    && (!terminal
-                        || !matches!(state["status"].as_str(), Some("running" | "unobserved")))
-                {
-                    continue;
-                }
-                let payload = json!({
-                    "id":id,
-                    "agent":first(&[&row["agent"]]).unwrap_or("OMP subagent"),
-                    "parentToolCallId":owner,
-                    "index":row["index"],
-                    "description":row["description"],
-                    "sessionFile":row["sessionFile"],
-                    "status":super::omp_task_status(row, terminal)
-                });
-                if let Some(event) = self.omp_event("task", &payload) {
-                    out.push(event);
-                }
+                continue;
+            }
+            let payload = json!({
+                "id":id,
+                "agent":row["agent"],
+                "parentToolCallId":owner,
+                "index":row["index"],
+                "description":label,
+                "sessionFile":row["sessionFile"],
+                "status":super::omp_task_status(row, terminal)
+            });
+            if let Some(event) = self.omp_event("task", &payload) {
+                out.push(event);
             }
         }
         out
+    }
+
+    fn task_label(&mut self, owner: &str, row: &Value, description: &str) -> Option<Value> {
+        let id = first(&[&row["id"]])?;
+        let state = self.states.get_mut(id)?;
+        if state["description"] == description
+            || !same_task(state, owner, row)
+            || self.interrupted.get(id).is_some_and(|prior| prior == owner)
+        {
+            return None;
+        }
+        let index = state["taskIndex"]
+            .as_u64()
+            .or_else(|| row["index"].as_u64())
+            .unwrap_or(0);
+        state["description"] = json!(description);
+        if let Some(card) = self
+            .cards
+            .get_mut(owner)
+            .and_then(|cards| cards.get_mut(&(index as usize)))
+        {
+            card.description = Some(description.into());
+        }
+        Some(json!({"type":"upsert","id":id,"description":description}))
+    }
+
+    pub fn has_task_update(&self, owner: &str, details: &Value) -> bool {
+        details["async"]["type"] == "task"
+            && array(&details["progress"]).iter().any(|row| {
+                let id = string(&row["id"]);
+                self.interrupted.get(id).is_none_or(|prior| prior != owner)
+                    && self.states.get(id).is_some_and(|state| {
+                        same_task(state, owner, row)
+                            && (self.unlabeled_tasks.contains_key(id)
+                                || first(&[&row["description"]])
+                                    .is_some_and(|label| state["description"] != label))
+                    })
+            })
+    }
+
+    pub fn task_labels(&mut self, owner: &str, details: &Value) -> Vec<Value> {
+        super::omp_task_rows(details)
+            .filter_map(|(row, _, label)| self.task_label(owner, row, label?))
+            .collect()
+    }
+
+    pub fn returned_task(&mut self, event: &mut Value, details: &Value, replay: bool) {
+        let item = &mut event["item"];
+        if item["detail"]["type"] != "sub_agent" {
+            return;
+        }
+        let background = item["status"] == "completed" && details["async"]["state"] == "running";
+        if !replay && !background {
+            return;
+        }
+        let mut primary = None;
+        for (row, terminal, label) in super::omp_task_rows(details) {
+            let Some(id) = first(&[&row["id"]]) else {
+                continue;
+            };
+            if replay {
+                self.unlabeled_tasks.remove(id);
+            }
+            if primary.is_none() && row["index"].as_u64().unwrap_or(0) == 0 {
+                primary = Some((id, row, terminal, label));
+            }
+        }
+        let Some((id, row, terminal, label)) = primary else {
+            return;
+        };
+        if let Some(label) = label {
+            if replay {
+                label_task(&mut item["detail"], label);
+            }
+            return;
+        }
+        if !background || terminal || super::omp_task_status(row, false) != "running" {
+            return;
+        }
+        if !replay {
+            let owner = string(&item["callId"]);
+            if !self
+                .states
+                .get(id)
+                .is_some_and(|state| same_task(state, owner, row))
+                || self.omp_stopped(id)
+                || self
+                    .cards
+                    .get(owner)
+                    .and_then(|cards| cards.get(&0))
+                    .is_some_and(|card| card.description.is_some())
+            {
+                return;
+            }
+        }
+        self.unlabeled_tasks.insert(id.into(), event.clone());
+    }
+
+    pub fn task_card_update(&mut self, owner: &str, details: &Value) -> Option<Value> {
+        let done = matches!(
+            details["async"]["state"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        );
+        for row in array(&details["progress"]) {
+            if let Some(event) = self.take_task_label(owner, row, done) {
+                return Some(event);
+            }
+        }
+        None
+    }
+
+    pub fn native_task_label(&mut self, owner: &str, payload: &Value) -> Option<Value> {
+        let row = payload.get("progress").unwrap_or(payload);
+        if payload["index"].as_u64().is_some_and(|index| index != 0) {
+            return None;
+        }
+        self.take_task_label(owner, row, false)
+    }
+
+    fn take_task_label(&mut self, owner: &str, row: &Value, done: bool) -> Option<Value> {
+        let id = first(&[&row["id"]])?;
+        let label = first(&[&row["description"]]);
+        if (!done && label.is_none())
+            || row["index"].as_u64().is_some_and(|index| index != 0)
+            || self.unlabeled_tasks.get(id)?["item"]["callId"] != owner
+        {
+            return None;
+        }
+        let mut event = self.unlabeled_tasks.remove(id)?;
+        label_task(&mut event["item"]["detail"], label?);
+        Some(event)
     }
     pub fn interrupted_delivery(&self, message: &Value) -> bool {
         if self.interrupted.is_empty() || message["customType"] != "async-result" {
@@ -407,6 +545,7 @@ impl Extensions {
             let Some(state) = self.states.get_mut(id) else {
                 continue;
             };
+            self.unlabeled_tasks.remove(id);
             // Native lifecycle is authoritative once terminal; a late delivery is
             // only needed when that lifecycle event was missed.
             if !matches!(state["status"].as_str(), Some("running" | "unobserved")) {
@@ -436,6 +575,7 @@ impl Extensions {
             return None;
         }
         self.interrupted.insert(id.into(), owner.into());
+        self.unlabeled_tasks.remove(id);
         let state = self.states.get_mut(id)?;
         if !matches!(state["status"].as_str(), Some("running" | "unobserved")) {
             return None;
@@ -470,6 +610,7 @@ impl Extensions {
             {
                 // A late native result can still refine the unknown outcome.
                 state["status"] = json!("unobserved");
+                self.unlabeled_tasks.remove(id);
                 out.push(json!({"type":"upsert","id":id,"status":"canceled"}));
             }
         }
@@ -525,6 +666,7 @@ impl Extensions {
                 .or_default()
                 .insert(prior.into());
             self.states.remove(id);
+            self.unlabeled_tasks.remove(id);
         }
         // Queued progress cannot reopen a finished run. A fresh lifecycle
         // start can, including when OMP revives an existing subagent ID.
@@ -546,11 +688,15 @@ impl Extensions {
         } else {
             payload
         };
-        if let Some(v) = data
-            .get("description")
-            .or_else(|| payload.get("assignment"))
+        if state["taskIndex"].is_null()
+            && let Some(index) = payload["index"].as_u64().or_else(|| data["index"].as_u64())
         {
-            state["description"] = v.clone();
+            state["taskIndex"] = json!(index);
+        }
+        if let Some(description) = first(&[&data["description"]]) {
+            state["description"] = json!(description);
+        } else if state["description"].is_null() {
+            put(state, "description", first(&[&payload["assignment"]]));
         }
         if let Some(owner) = owner {
             state["toolCallId"] = json!(owner);
@@ -575,8 +721,9 @@ impl Extensions {
             event["title"] = json!(format!("{} · {}", string(&state["title"]).trim(), model));
         }
         event.as_object_mut().unwrap().remove("resolvedModel");
-        if let Some(parent) = first(&[&payload["parentToolCallId"]]) {
-            let i = payload["index"].as_u64().unwrap_or(0) as usize;
+        event.as_object_mut().unwrap().remove("taskIndex");
+        if let Some(parent) = owner {
+            let i = state["taskIndex"].as_u64().unwrap_or(0) as usize;
             let card = self
                 .cards
                 .entry(parent.into())
@@ -655,9 +802,6 @@ impl Extensions {
         let Some((_, first)) = cards.first_key_value() else {
             return;
         };
-        if detail["description"].is_null() {
-            put(detail, "description", first.description.as_deref());
-        }
         put(detail, "childSessionId", first.session.as_deref());
         let count = cards.keys().max().copied().unwrap_or(0) + 1;
         let lines: Vec<String> = cards
@@ -675,6 +819,9 @@ impl Extensions {
         if !lines.is_empty() {
             detail["log"] = json!(lines.join("\n"));
         }
+        if let Some(label) = cards.get(&0).and_then(|card| card.description.as_deref()) {
+            label_task(detail, label);
+        }
     }
     pub fn finish_card(&mut self, id: &str) {
         if !self
@@ -688,18 +835,47 @@ impl Extensions {
     pub fn cancel(&mut self) -> Vec<Value> {
         self.interrupted.clear();
         self.superseded.clear();
+        self.unlabeled_tasks.clear();
         let mut out = Vec::new();
         for state in self.states.values_mut() {
             if state["status"] == "running" {
                 state["status"] = json!("canceled");
                 let mut v = state.clone();
                 v.as_object_mut().unwrap().remove("resolvedModel");
+                v.as_object_mut().unwrap().remove("taskIndex");
                 out.push(v);
             }
         }
         self.cards.clear();
         out
     }
+}
+
+fn same_task(state: &Value, owner: &str, row: &Value) -> bool {
+    state["toolCallId"] == owner
+        && state["taskIndex"]
+            .as_u64()
+            .zip(row["index"].as_u64())
+            .is_none_or(|(a, b)| a == b)
+}
+
+/// The card's original description is the visible assignment. Keep it in
+/// the expanded log when OMP supplies a short label for the collapsed row.
+fn label_task(detail: &mut Value, label: &str) {
+    if detail["description"] == label {
+        return;
+    }
+    if let Value::String(mut assignment) = detail["description"].take()
+        && !assignment.trim().is_empty()
+    {
+        let log = string(&detail["log"]);
+        if !log.is_empty() {
+            assignment.push('\n');
+            assignment.push_str(log);
+        }
+        detail["log"] = Value::String(assignment);
+    }
+    detail["description"] = json!(label);
 }
 
 fn register_child(

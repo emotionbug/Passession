@@ -51,7 +51,16 @@ pub(super) enum ContextMenu {
     Text {
         selection: Option<Arc<str>>,
         message: Option<Rc<Value>>,
+        /// The conversation can be asked a side question about this text.
+        ask: bool,
     },
+}
+
+/// What a picked entry asks of the panel; copying is done here.
+pub(super) enum Picked {
+    Open(Resolution),
+    /// Ask beside the turn, quoting this text.
+    Ask(String),
 }
 
 impl ContextMenu {
@@ -72,7 +81,11 @@ impl ContextMenu {
         })
     }
 
-    pub(super) fn text(selection: Option<Arc<str>>, entry: Option<Rc<Value>>) -> Option<Self> {
+    pub(super) fn text(
+        selection: Option<Arc<str>>,
+        entry: Option<Rc<Value>>,
+        ask: bool,
+    ) -> Option<Self> {
         let message = entry.filter(|entry| {
             let item = &entry["item"];
             matches!(
@@ -80,7 +93,11 @@ impl ContextMenu {
                 Some("user_message" | "assistant_message")
             ) && item["text"].as_str().is_some_and(|text| !text.is_empty())
         });
-        (message.is_some() || selection.is_some()).then_some(Self::Text { selection, message })
+        (message.is_some() || selection.is_some()).then_some(Self::Text {
+            selection,
+            message,
+            ask,
+        })
     }
 
     fn entries(&self) -> Vec<MenuEntry> {
@@ -118,7 +135,11 @@ impl ContextMenu {
                 entries.push(MenuEntry::Separator);
                 entries.push(open);
             }
-            Self::Text { selection, message } => {
+            Self::Text {
+                selection,
+                message,
+                ask,
+            } => {
                 if selection.is_some() {
                     entries.push(item(
                         "selection",
@@ -128,6 +149,18 @@ impl ContextMenu {
                 }
                 if message.is_some() {
                     entries.push(item("message", "agentPanel.context.copyMessage", "copy"));
+                }
+                if *ask {
+                    entries.push(MenuEntry::Separator);
+                    entries.push(item(
+                        "ask",
+                        if selection.is_some() {
+                            "sideQuestions.askSelection"
+                        } else {
+                            "sideQuestions.askMessage"
+                        },
+                        "message-circle-question",
+                    ));
                 }
             }
         }
@@ -151,9 +184,22 @@ impl ContextMenu {
         )
     }
 
-    pub(super) fn select(self, ui: &mut UiContext, action: &str) -> Option<Resolution> {
+    pub(super) fn select(self, ui: &mut UiContext, action: &str) -> Option<Picked> {
         let text = match (self, action) {
-            (Self::Link { destination, .. }, "open") => return Some(destination),
+            (Self::Link { destination, .. }, "open") => return Some(Picked::Open(destination)),
+            (
+                Self::Text {
+                    selection, message, ..
+                },
+                "ask",
+            ) => {
+                // The selection is the narrower context when both exist.
+                let text = match selection {
+                    Some(text) => text.to_string(),
+                    None => message?["item"]["text"].as_str()?.to_owned(),
+                };
+                return Some(Picked::Ask(text));
+            }
             (Self::Link { href, .. }, "address") => href.to_string(),
             (
                 Self::Link {

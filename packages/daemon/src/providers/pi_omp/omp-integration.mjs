@@ -83,6 +83,16 @@ async function guard({ toolName, input }, ctx) {
 const command = "__PSESS_ACCOUNT_COMMAND__";
 const initial = JSON.parse(process.env.PSESS_OMP_INITIAL_CONTROLS ?? "{}");
 
+// Older hosts may lack the registry export or this particular setting. Use
+// the host's own handle so OMP's live tool-call listeners see the override.
+const registry = typeof omp.Settings?.prototype?.onEffectiveChange === "function"
+  ? await import("@oh-my-pi/pi-coding-agent/config/registry").catch(() => undefined)
+  : undefined;
+const textToolCalls = registry?.lookup?.("tools.textToolCalls");
+const supportsTextToolCalls = session => textToolCalls?.type === "boolean" &&
+  typeof textToolCalls.get === "function" && typeof textToolCalls.override === "function" &&
+  typeof session?.settings?.hasRuntimeOverride === "function";
+
 export default function psessOmp(pi) {
   if (projectApprovals) pi.on("tool_call", requireProjectReview);
   if (policy) {
@@ -227,6 +237,7 @@ export default function psessOmp(pi) {
     refreshCompaction(ctx, session);
     return {
       ...(supportsPrecise(session) ? { precise_mode: !!session.getPreciseModeState()?.enabled } : {}),
+      ...(supportsTextToolCalls(session) ? { text_tool_calls: textToolCalls.get(session) } : {}),
       ...(typeof ctx.getAsyncJobSnapshot === "function" ? { wait_watchdog: watchdog } : {}),
       ...(canCancelCompaction(session) ? { cancelCompaction: true } : {}),
       ...(typeof preset === "string" ? { preset } : {}),
@@ -589,6 +600,8 @@ export default function psessOmp(pi) {
             ctx.sessionManager.appendModeChange(enabled ? "precise" : "none");
             session.setPreciseModeState(enabled ? { enabled: true } : undefined);
           }
+        } else if (control === "text_tool_calls" && supportsTextToolCalls(session)) {
+          textToolCalls.override(session, enabled);
         } else if (control === "wait_watchdog" && typeof ctx.getAsyncJobSnapshot === "function") {
           watchdog = enabled;
           nextCheck = 0;
@@ -616,6 +629,11 @@ export default function psessOmp(pi) {
     watch(_event, ctx);
     const session = ownedSession(ctx);
     restorePrecise(ctx, session, initial.precise_mode === true);
+    // A reload can rebind this extension after a newer in-session selection.
+    if (typeof initial.text_tool_calls === "boolean" && supportsTextToolCalls(session) &&
+        !session.settings.hasRuntimeOverride(textToolCalls)) {
+      textToolCalls.override(session, initial.text_tool_calls);
+    }
     const sessionId = ctx.sessionManager.getSessionId();
     const provider = initial.resumeProvider ?? ctx.model?.provider;
     // Registration and prompt-affecting controls are synchronous. Never submit

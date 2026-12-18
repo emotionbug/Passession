@@ -1197,6 +1197,9 @@ pub fn build_tool_call_presentation<'a>(
     };
     let (display_name, mut summary) = match psess {
         Some(p) => p,
+        // Operator input already appears in the command receipt above this
+        // card. Keep the native heading and do not repeat the question.
+        None if super::layout::side_answer(item) => (name.clone(), None),
         None => {
             let (canonical_name, canonical_summary) = canonical_display(&detail, metadata, cwd);
             let lower = name.trim().to_lowercase();

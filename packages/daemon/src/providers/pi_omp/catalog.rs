@@ -5,6 +5,8 @@ pub fn capabilities(omp: bool, mcp: bool) -> Value {
     let mut result = json!({"supportsStreaming":true,"supportsSessionPersistence":true,"supportsSessionListing":true,"supportsDynamicModes":true,"supportsMcpServers":mcp,"supportsReasoningStream":true,"supportsToolInvocations":true,"supportsRewindConversation":true,"supportsRewindFiles":false,"supportsRewindBoth":false});
     if omp {
         result["supportsNativePaseoTools"] = json!(true);
+        // `/btw` answers beside the turn; clients may give it a surface of its own.
+        result["supportsSideQuestions"] = json!(true);
     }
     result
 }
@@ -134,8 +136,32 @@ pub(super) fn model(model: &Value, provider: &str, omp: bool, slider: Option<&Va
         .map_or(label.as_str(), |(_, label)| label)
         .trim();
     let mut result = json!({"provider":provider,"id":format!("{native}/{id}"),"label":label,"description":format!("{native}/{id}"),"metadata":{"provider":native,"modelId":id}});
-    if omp && slider.is_some_and(|row| row["current"] == true) {
-        result["isDefault"] = json!(true);
+    if omp {
+        // get_available_models carries the resolved catalog facts, even for models
+        // missing from get_model_picker. Its overContext flag is session-specific.
+        if let Some(window) = model["contextWindow"].as_u64().filter(|n| *n > 0) {
+            result["contextWindowMaxTokens"] = window.into();
+        }
+        let metadata = &mut result["metadata"];
+        if model["remoteCompaction"]["enabled"] == true {
+            metadata["ompRemoteCompaction"] = true.into();
+        }
+        if model["pricingStatus"] == "included" {
+            metadata["ompIncludedInPlan"] = true.into();
+            // A nonzero card here is a reference price, never session spend.
+            // Project only the two displayed legs, not the native model or endpoints.
+            let cost = &model["cost"];
+            if let (Some(input), Some(output)) = (cost["input"].as_f64(), cost["output"].as_f64())
+                && input >= 0.0
+                && output >= 0.0
+                && (input > 0.0 || output > 0.0)
+            {
+                metadata["ompListPriceUsdPerMillion"] = json!({"input":input,"output":output});
+            }
+        }
+        if slider.is_some_and(|row| row["current"] == true) {
+            result["isDefault"] = json!(true);
+        }
     }
     if model["reasoning"] != true {
         return result;
@@ -281,6 +307,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_omp_offers_side_questions_including_for_history_only_sessions() {
+        assert_eq!(capabilities(true, true)["supportsSideQuestions"], true);
+        assert_eq!(
+            session_capabilities(true, true, false)["supportsSideQuestions"],
+            true
+        );
+        assert!(
+            capabilities(false, false)
+                .get("supportsSideQuestions")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn todo_hints_follow_the_runtime_without_advertising_terminal_controls() {
         let hints = |command| {
             commands(&[command], true)
@@ -304,6 +344,59 @@ mod tests {
             hints(json!({"name":"todo","source":"extension","input":{"hint":"<list>"}})),
             "<list>"
         );
+    }
+
+    #[test]
+    fn omp_plan_facts_use_the_available_model_without_exposing_native_configuration() {
+        let native = json!({
+            "id":"vendor/one","provider":"gateway","reasoning":false,
+            "pricingStatus":"included","cost":{"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0},
+            "contextWindow":1_048_576,"maxContextWindow":2_000_000,"maxTokens":8192,
+            "headers":{"Authorization":"private"},"remoteCompaction":{"enabled":true,"endpoint":"private"}
+        });
+        let entry = model(&native, "custom", true, None);
+        assert_eq!(entry["id"], "gateway/vendor/one");
+        assert_eq!(entry["contextWindowMaxTokens"], 1_048_576);
+        assert_eq!(
+            entry["metadata"],
+            json!({
+                "provider":"gateway","modelId":"vendor/one","ompIncludedInPlan":true,
+                "ompListPriceUsdPerMillion":{"input":0.15,"output":0.6},"ompRemoteCompaction":true
+            })
+        );
+        assert!(!entry.to_string().contains("private"));
+        let pi = model(&native, "pi", false, None);
+        assert_eq!(
+            pi["metadata"],
+            json!({"provider":"gateway","modelId":"vendor/one"})
+        );
+        assert!(pi.get("contextWindowMaxTokens").is_none());
+    }
+
+    #[test]
+    fn omp_plan_inclusion_is_explicit_and_independent_of_a_valid_rate_card() {
+        let mut native = json!({"id":"one","provider":"gateway","cost":{"input":2,"output":10},
+            "remoteCompaction":{"enabled":false},"contextWindow":0});
+        let entry = model(&native, "omp", true, Some(&json!({"overContext":true})));
+        assert_eq!(
+            entry["metadata"],
+            json!({"provider":"gateway","modelId":"one"})
+        );
+        assert!(entry.get("contextWindowMaxTokens").is_none());
+
+        native["pricingStatus"] = json!("included");
+        for cost in [
+            Value::Null,
+            json!({"input":0,"output":0}),
+            json!({"input":1}),
+            json!({"input":-1,"output":10}),
+            json!({"input":"2","output":10}),
+        ] {
+            native["cost"] = cost;
+            let entry = model(&native, "omp", true, None);
+            assert_eq!(entry["metadata"]["ompIncludedInPlan"], true);
+            assert!(entry["metadata"].get("ompListPriceUsdPerMillion").is_none());
+        }
     }
 
     #[test]

@@ -761,10 +761,11 @@
     "id": "agent-interrupt",
     "action": "agent.interrupt",
     "combo": "Escape",
+    "repeat": false,
     "when": { "commandCenter": false, "focusScope": ["message-input", "other"] },
     "preventDefault": false,
     "stopPropagation": false,
     "help": { "id": "agent-interrupt", "section": "agent-input", "label": "Interrupt agent" },
-    "parsedChord": [{ "code": "Escape" }]
+    "parsedChord": [{ "code": "Escape", "repeat": false }]
   }
 ]

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Ask OMP a side question while the main agent keeps working. The speech bubble button in the composer opens **Side questions** beside the conversation, or as a sheet in a narrow pane and on phones. You can ask follow-ups, start a new topic, stop an answer, ask about selected text from the message menu, and quote an answer into the composer. `/btw`, `/btw-reply`, `/btw-history` and `/btw-stop` work too.
+- On OMP 19.8.2 and later, turn off text-based tool calls for one session without disabling structured calls or changing project settings.
+- OMP's model picker distinguishes models included in a plan from their published list rates and shows available context and remote compaction details.
+
+### Fixed
+
+- OMP background tasks keep their short descriptions when progress arrives late or you reopen the conversation. Requests forwarded by OMP's side assistant are labeled separately from your own messages.
+- Asking a side question no longer splits a streaming answer, moves its usage and copy controls, or adds time to a previous answer.
+- Sending a command clears its suggestions. Pressing Escape to dismiss suggestions no longer interrupts the running task.
+
 ## 0.13.78 - 2026-12-19
 
 ### Added
