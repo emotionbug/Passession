@@ -2,6 +2,7 @@
 //! resolver.ts, use-file-link.ts, path-open.ts): which assistant-message text,
 //! inline code and markdown links name workspace files, and how a press opens them.
 
+use crate::common::web_links;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -525,13 +526,14 @@ fn is_home_relative_path(path: &str) -> bool {
 }
 
 fn is_external_href(value: &str) -> bool {
-    if value.contains("://") {
-        return !value.to_lowercase().starts_with("file://");
+    if let Some((scheme, _)) = value.split_once("://") {
+        return !scheme.eq_ignore_ascii_case("file");
     }
-    if parse_inline_path_token(value).is_some() {
-        return false;
-    }
-    SCHEME.is_match(value) && !DRIVE_ABSOLUTE.is_match(value)
+    // A file's line suffix can resemble a scheme (`main.rs:12`). If the
+    // scheme survives removal of the suffix, it was part of the destination.
+    SCHEME.is_match(value)
+        && !DRIVE_ABSOLUTE.is_match(value)
+        && parse_inline_path_token(value).is_none_or(|file| file.path.contains(':'))
 }
 
 fn is_ambiguous_workspace_candidate(
@@ -730,7 +732,8 @@ pub static ASSISTANT_LINKIFY_PATTERN: LazyLock<fancy_regex::Regex> = LazyLock::n
         r"(?:{path_prefix}{has_path_letter}{separated_path}|{has_path_letter}(?:{path_segment}(?:[\\/]{path_segment})*[\\/]{file_name}|{path_segment}(?:[\\/]{path_segment}){{2,}}|{separated_path}(?=:)))"
     );
     let pattern = format!(
-        r"(?:https?://[^\s<>]+|(?<![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@.%+~:/\\-])(?!(?i:www\.))(?:(?:{prose_path}|{file_name})(?:{position})?|{LOCATION}{position})(?![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+:/\\-]|\.{path_character}))"
+        r"(?:{}|(?<![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@.%+~:/\\-])(?!(?i:www\.))(?:(?:{prose_path}|{file_name})(?:{position})?|{LOCATION}{position})(?![a-zA-Z0-9\x{{80}}-\x{{FFFF}}_@%+:/\\-]|\.{path_character}))",
+        web_links::PATTERN
     );
     fancy_regex::Regex::new(&pattern).expect("linkify pattern")
 });
@@ -754,7 +757,13 @@ pub fn linkify_ranges(text: &str) -> Vec<(usize, usize)> {
     ASSISTANT_LINKIFY_PATTERN
         .find_iter(text)
         .filter_map(Result::ok)
-        .map(|m| (m.start(), m.end()))
+        .filter_map(|m| {
+            if m.as_str().contains("://") {
+                web_links::bare_range(text, m.start(), m.end())
+            } else {
+                Some((m.start(), m.end()))
+            }
+        })
         .collect()
 }
 

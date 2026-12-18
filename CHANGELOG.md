@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Right-click a chat link or press and hold it on a touchscreen to copy its address or label, open it, or copy a file path. Web addresses in your own messages are clickable too. On desktop, right-click message text to copy the selection or the whole message.
+
 ### Changed
 
 - OMP 19.7.1 agents support `/reload`, including `tree` for live subagents and `keep` to preserve the prompt cache. `/refresh` and `/reload-plugins` still work without interrupting the conversation.

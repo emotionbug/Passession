@@ -179,6 +179,21 @@ impl Builder {
         }
     }
 
+    fn current_inlines(&mut self) -> Option<&mut Vec<Inline>> {
+        if let Some((_, _, children)) = self.links.last_mut() {
+            return Some(children);
+        }
+        match self.stack.last_mut() {
+            Some(
+                Frame::Paragraph(inlines)
+                | Frame::Heading(_, inlines)
+                | Frame::Cell(inlines)
+                | Frame::Item(_, _, inlines),
+            ) => Some(inlines),
+            _ => None,
+        }
+    }
+
     fn push_inline(&mut self, inline: Inline) {
         if let Some(image) = &mut self.image {
             // Image alt text collects its text children.
@@ -189,20 +204,12 @@ impl Builder {
             }
             return;
         }
-        if let Some((_, _, children)) = self.links.last_mut() {
-            children.push(inline);
-            return;
-        }
-        match self.stack.last_mut() {
-            Some(Frame::Paragraph(inlines))
-            | Some(Frame::Heading(_, inlines))
-            | Some(Frame::Cell(inlines)) => inlines.push(inline),
-            Some(Frame::Item(_, _, inlines)) => inlines.push(inline),
-            _ => {
-                // Tight content outside any paragraph: open one implicitly.
-                self.stack.push(Frame::Paragraph(vec![inline]));
-                self.close_paragraph();
-            }
+        if let Some(inlines) = self.current_inlines() {
+            inlines.push(inline);
+        } else {
+            // Tight content outside any paragraph: open one implicitly.
+            self.stack.push(Frame::Paragraph(vec![inline]));
+            self.close_paragraph();
         }
     }
 
@@ -220,9 +227,30 @@ impl Builder {
             code.push_str(text);
             return;
         }
+        // CommonMark can split a bare URL at a literal `_` or an entity. Join
+        // adjacent text before link detection, never across a style or code span.
+        let style = self.style;
+        if self.image.is_none()
+            && let Some(inlines) = self.current_inlines()
+        {
+            if let Some(Inline::Text {
+                text: tail,
+                style: previous,
+            }) = inlines.last_mut()
+                && *previous == style
+            {
+                tail.push_str(text);
+            } else {
+                inlines.push(Inline::Text {
+                    text: text.to_owned(),
+                    style,
+                });
+            }
+            return;
+        }
         self.push_inline(Inline::Text {
             text: text.to_owned(),
-            style: self.style,
+            style,
         });
     }
 
@@ -1048,6 +1076,36 @@ mod tests {
         );
         assert!(
             matches!(&blocks[2], Block::Panels { kind: Group::Cards, panels } if panels.len() == 2)
+        );
+    }
+
+    #[test]
+    fn bare_links_leave_sentence_punctuation_while_authored_links_keep_it() {
+        let blocks = parse(
+            "한글 (https://example.org/book_(v2)). [문서](https://example.org/literal!)",
+            None,
+            true,
+        );
+        let [Block::Paragraph(inlines)] = blocks.as_slice() else {
+            panic!("missing paragraph")
+        };
+        let hrefs: Vec<_> = inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Link { href, .. } => Some(href.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hrefs,
+            [
+                "https://example.org/book_(v2)",
+                "https://example.org/literal!"
+            ]
+        );
+        assert_eq!(
+            inline_text(inlines),
+            "한글 (https://example.org/book_(v2)). 문서"
         );
     }
 

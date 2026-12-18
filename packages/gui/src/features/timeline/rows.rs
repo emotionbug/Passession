@@ -28,7 +28,8 @@ use psess_gui_core::CoreHandle;
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 pub const STREAM_METADATA_SIZE: f64 = 13.0;
 
@@ -767,13 +768,33 @@ fn entry(
 
 // ---- UserMessage ----
 
+/// Keep prompts literal. Only bare URLs gain targets, without re-parsing Markdown
+/// or scanning a long prompt again on hover, selection and scroll.
+#[derive(Default)]
+pub(super) struct PromptLinks {
+    source: Weak<Value>,
+    links: Vec<(usize, Arc<str>)>,
+}
+
+impl PromptLinks {
+    fn get(&mut self, entry: &Rc<Value>, text: &str) -> &[(usize, Arc<str>)] {
+        if self.source.as_ptr() != Rc::as_ptr(entry) {
+            self.source = Rc::downgrade(entry);
+            self.links = crate::common::web_links::ranges(text)
+                .map(|(start, end)| (start, Arc::from(&text[start..end])))
+                .collect();
+        }
+        &self.links
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn user_message(
     cx: &mut Cx2d,
     d: &mut Draw,
     ctx: &RowContext,
     id: &str,
-    entry: &Value,
+    entry: &Rc<Value>,
     item: &Value,
     x: f64,
     y: f64,
@@ -968,6 +989,35 @@ fn user_message(
         }
         d.kit
             .draw_laidout(cx, Font::Regular, p.foreground, pos, &laid);
+        if !d.dry() && text.contains("://") {
+            let hovered = d.state.hover_link.clone();
+            for (start, href) in d.state.prompt_links.get(entry, text) {
+                let color = if hovered.as_deref() == Some(href.as_ref()) {
+                    p.accent_bright
+                } else {
+                    p.muted
+                };
+                for r in
+                    range_rects_visible(&laid, *start, *start + href.len(), pos, d.kit.viewport)
+                {
+                    let r = r.translate(pos);
+                    d.kit.rect(
+                        cx,
+                        rect_xywh(r.pos.x, r.pos.y + r.size.y - 2.0, r.size.x, 1.0),
+                        color,
+                        0.0,
+                    );
+                    d.canvas.add_hit(
+                        r,
+                        HitTarget::Link {
+                            href: href.clone(),
+                            text: href.clone(),
+                            kind: super::links::FileLinkSourceType::Linkify,
+                        },
+                    );
+                }
+            }
+        }
         d.canvas.add_run(laid, pos, Some('\n'));
     }
     let mut h = bubble_h;

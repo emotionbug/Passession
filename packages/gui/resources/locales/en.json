@@ -907,6 +907,15 @@
     }
   },
   "agentPanel": {
+    "context": {
+      "link": "Link",
+      "message": "Message",
+      "copyAddress": "Copy link address",
+      "copyLabel": "Copy link text",
+      "openBrowser": "Open in browser",
+      "copySelection": "Copy selection",
+      "copyMessage": "Copy message"
+    },
     "states": {
       "notFound": "Agent not found",
       "failedToLoad": "Failed to load agent",

@@ -13,15 +13,14 @@ use super::canvas::*;
 use super::chat_row::{ChatRowEvent, ChatRowWidgetRefExt, RowEventKind, RowModel};
 use super::chrome::{self, Callout, NonReady, Toast, ToastVariant};
 use super::composer_bridge as bridge;
+use super::context_menu::{self, ContextMenu};
 use super::extension_ui::ExtensionDock;
 use super::find::{self, FindController, Phase as FindPhase};
 use super::i18n::{t, ta};
 use super::images::{self, ImageState};
 use super::json::*;
 use super::layout::*;
-use super::links::{
-    self, AssistantFileLinkSource, FileLinkSourceType, InlinePathTarget, Resolution,
-};
+use super::links::{self, InlinePathTarget, Resolution};
 use super::outline::{self, Rail, RailEvent};
 use super::paint::{Draw, Look, MOBILE, RowState, now_seconds};
 use super::permission;
@@ -582,6 +581,7 @@ struct HostFacts {
 
 /// Overlay answers the panel waits for.
 enum Ask {
+    Context(ContextMenu),
     Rename,
     Confirm(&'static str),
     ArchiveSubagent(SubagentRow),
@@ -1280,6 +1280,14 @@ impl ChatPanel {
         }
         let key = target.key();
         let changed_session = self.target.as_ref().is_none_or(|old| old.key() != key);
+        let changed_location = self.target.as_ref().is_some_and(|old| {
+            old.workspace_id != target.workspace_id
+                || old.cwd != target.cwd
+                || old.tab_key != target.tab_key
+        });
+        if changed_session || changed_location {
+            self.asks.retain(|_, ask| !matches!(ask, Ask::Context(_)));
+        }
         if changed_session && self.ensured && with_store(|store| store.view_matches(self.uid, &key))
         {
             // The core resolved the address to the host's permanent identity.
@@ -1294,13 +1302,7 @@ impl ChatPanel {
             self.reset_session_state(cx);
             // A new conversation opens at its latest edge.
             self.list.as_portal_list().set_tail_range(true);
-        } else if matches!(self.modal, Some(Modal::Lightbox { .. }))
-            && self.target.as_ref().is_some_and(|old| {
-                old.cwd != target.cwd
-                    || old.workspace_id != target.workspace_id
-                    || old.tab_key != target.tab_key
-            })
-        {
+        } else if changed_location && matches!(self.modal, Some(Modal::Lightbox { .. })) {
             self.dismiss_modal(cx);
         }
         self.target = Some(target);
@@ -1386,6 +1388,7 @@ impl ChatPanel {
                 self.release_reveal_backlog();
             } else {
                 self.pressed.cancel();
+                self.asks.retain(|_, ask| !matches!(ask, Ask::Context(_)));
                 self.rail.hide(cx);
                 self.dismiss_modal(cx);
                 self.presentations.release(cx, &self.list);
@@ -3099,37 +3102,22 @@ impl ChatPanel {
         &mut self,
         cx: &mut Cx,
         ui: &mut UiContext,
-        href: &str,
-        text: &str,
-        kind: FileLinkSourceType,
+        destination: Resolution,
         intent: FileLinkIntent,
     ) {
-        let Some(target) = self.target.clone() else {
-            return;
-        };
-        let root = target.cwd().to_owned();
-        let source = AssistantFileLinkSource {
-            href: href.to_owned(),
-            text: (!text.is_empty()).then(|| text.to_owned()),
-            kind,
-        };
-        match links::classify_for_resolution(&source, Some(&root)) {
+        match destination {
             Resolution::Ignored => {}
-            Resolution::External(url) => {
-                let lower = url.to_lowercase();
-                if lower.starts_with("http://") || lower.starts_with("https://") {
-                    ui.push(UiEffect::OpenExternal { url });
-                }
-            }
+            Resolution::External(url) => ui.push(UiEffect::OpenExternal { url }),
             Resolution::File(path) => self.open_inline_path(cx, ui, path, intent),
             Resolution::NeedsLookup {
                 query,
                 token,
                 target: path,
             } => {
+                let Some(chat) = &self.target else { return };
                 let fields = json!({
                     "query": query,
-                    "cwd": root.trim(),
+                    "cwd": chat.cwd().trim(),
                     "includeFiles": true,
                     "includeDirectories": false,
                     "matchMode": "suffix",
@@ -3924,6 +3912,12 @@ impl ChatPanel {
         };
         let cancelled = is_true(get(args, "cancelled"));
         match ask {
+            Ask::Context(menu) => {
+                if !cancelled && let Some(destination) = menu.select(ui, str_of(get(args, "value")))
+                {
+                    self.open_link(cx, ui, destination, FileLinkIntent::Internal);
+                }
+            }
             Ask::Rename => {
                 if cancelled {
                     return;
@@ -4185,22 +4179,37 @@ impl ChatPanel {
                     response,
                 );
             }
+            RowEventKind::ContextMenu {
+                at,
+                link,
+                selection,
+            } => {
+                let Some(chat) = self.target.as_ref().filter(|_| self.visible) else {
+                    return;
+                };
+                let menu = match link {
+                    Some(link) => ContextMenu::link(link, chat.cwd()),
+                    None => ContextMenu::text(selection, self.entry_of(&row)),
+                };
+                if let Some(menu) = menu {
+                    let id = menu.show(ui, at);
+                    self.asks.insert(id, Ask::Context(menu));
+                }
+                return;
+            }
             RowEventKind::Tap {
                 target,
                 rect,
                 intent,
             } => match target {
-                HitTarget::Link { href, kind, text } => {
-                    self.open_link(cx, ui, &href, &text, kind, intent)
-                }
-                HitTarget::OpenFile(path) => {
-                    let target = InlinePathTarget {
-                        raw: path.clone(),
-                        path,
-                        line_start: None,
-                        line_end: None,
-                    };
-                    self.open_inline_path(cx, ui, target, intent);
+                HitTarget::Link { .. } | HitTarget::OpenFile(_) => {
+                    let Some(chat) = &self.target else { return };
+                    self.open_link(
+                        cx,
+                        ui,
+                        context_menu::destination(&target, chat.cwd()),
+                        intent,
+                    );
                 }
                 HitTarget::Image { key } => {
                     self.open_lightbox(ui, LightboxSource::Assistant { url: key, row });
@@ -6101,6 +6110,18 @@ impl ChatPanel {
             .cloned()
     }
 
+    fn post_sheet_link(&self, cx: &mut Cx, kind: RowEventKind) {
+        let row = match &self.modal {
+            Some(Modal::Sheet { row, .. }) => row.clone(),
+            _ => String::new(),
+        };
+        cx.action(ChatRowEvent {
+            panel: self.uid,
+            row,
+            kind,
+        });
+    }
+
     fn handle_chrome_hit(&mut self, cx: &mut Cx, hit: Hit, modal: bool) -> Option<String> {
         match hit {
             Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => {
@@ -6109,6 +6130,26 @@ impl ChatPanel {
             Hit::FingerHoverOut(_) => self.chrome_hover(cx, None, modal),
             Hit::FingerDown(e) => {
                 let target = self.modal_tap_target(e.abs, modal);
+                if !e.device.is_primary_hit() {
+                    if modal {
+                        self.modal_pressed.cancel();
+                    } else {
+                        self.pressed.cancel();
+                    }
+                    if e.mouse_button().is_some_and(|b| b.is_secondary())
+                        && let Some(link) = target.filter(HitTarget::is_link)
+                    {
+                        self.post_sheet_link(
+                            cx,
+                            RowEventKind::ContextMenu {
+                                at: e.abs,
+                                link: Some(link),
+                                selection: None,
+                            },
+                        );
+                    }
+                    return None;
+                }
                 let pos = if modal {
                     self.modal_content_pos(e.abs)
                 } else {
@@ -6178,11 +6219,24 @@ impl ChatPanel {
                     self.redraw_modal(cx);
                 }
             }
-            Hit::FingerLongPress(_) => {
-                if modal {
-                    self.modal_pressed.cancel();
+            Hit::FingerLongPress(e) => {
+                let target = self
+                    .modal_tap_target(e.abs, modal)
+                    .filter(HitTarget::is_link);
+                let pressed = if modal {
+                    &mut self.modal_pressed
                 } else {
-                    self.pressed.cancel();
+                    &mut self.pressed
+                };
+                if let Some(link) = pressed.release(target, true) {
+                    self.post_sheet_link(
+                        cx,
+                        RowEventKind::ContextMenu {
+                            at: e.abs,
+                            link: Some(link),
+                            selection: None,
+                        },
+                    );
                 }
             }
             Hit::FingerUp(e) => {
@@ -6238,24 +6292,18 @@ impl ChatPanel {
                             .insert(key, std::time::Instant::now());
                     }
                     HitTarget::Toggle(key) => self.modal_state.toggle(&key),
-                    HitTarget::OpenFile(path) => {
-                        // The row tap path opens it once the UiContext is at hand.
-                        let row = match &self.modal {
-                            Some(Modal::Sheet { row, .. }) => row.clone(),
-                            _ => String::new(),
-                        };
-                        cx.action(ChatRowEvent {
-                            panel: self.uid,
-                            row,
-                            kind: RowEventKind::Tap {
-                                target: HitTarget::OpenFile(path),
+                    HitTarget::Link { .. } | HitTarget::OpenFile(_) => {
+                        self.post_sheet_link(
+                            cx,
+                            RowEventKind::Tap {
+                                target,
                                 rect: Rect::default(),
                                 intent: FileLinkIntent::from_pointer(
                                     e.modifiers,
                                     e.device.is_touch(),
                                 ),
                             },
-                        });
+                        );
                     }
                     _ => {}
                 }
@@ -8033,6 +8081,207 @@ mod reading_hold_tests {
             window.end(&mut draw);
             draw.end_pass(&pass);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holding_a_link_opens_its_menu_once_and_never_follows_on_release() {
+        use makepad_widgets::makepad_draw::event::{
+            LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent,
+        };
+        // Android supplies the original ID, iOS reports zero. A cancelled
+        // touch has no recognizer event and must not become a short tap.
+        for gesture_id in [Some(1), Some(0), None] {
+            with_native_panel(|mut cx, mut panel, mut ui| {
+                let chat = ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "hold".into(),
+                    tab_key: "held-tab".into(),
+                    ..Default::default()
+                };
+                ui.tab_key = Some(chat.tab_key.clone());
+                ui.window_id = "hold-window".into();
+                let key = chat.key();
+                panel.set_target(&mut cx, chat);
+                panel.set_visible(&mut cx, true);
+                panel.ensure_session(&mut cx, &mut ui, true);
+                let url = "https://example.org/guide_(2)?q=%2F#목차";
+                with_store(|store| {
+                    let session = store.sessions.get_mut(&key).unwrap();
+                    session.timeline = Rc::new(vec![Rc::new(json!({
+                        "seqStart":1, "seqEnd":1, "turnId":"t",
+                        "item":{"type":"user_message","text":format!("확인 ({url}).")}
+                    }))]);
+                    session.touch();
+                });
+                painter(&mut cx)(&mut cx, &mut panel, &mut ui);
+                let index = panel
+                    .items
+                    .iter()
+                    .position(|row| row.seq() == Some(1))
+                    .unwrap();
+                let (_, widget) = panel.list.as_portal_list().get_item(index).unwrap();
+                let abs = widget
+                    .as_chat_row()
+                    .link_point(&cx, url)
+                    .expect("visible URL without sentence punctuation");
+                let window_id = WindowId(0, 0);
+                let touch = |state, time| {
+                    Event::TouchUpdate(TouchUpdateEvent {
+                        window_id,
+                        time,
+                        cancelled: gesture_id.is_none() && matches!(state, TouchState::Stop),
+                        modifiers: Default::default(),
+                        touches: vec![TouchPoint {
+                            uid: 1,
+                            state,
+                            time,
+                            abs,
+                            radius: DVec2::default(),
+                            force: 1.0,
+                            rotation_angle: 0.0,
+                            handled: Cell::default(),
+                            sweep_lock: Cell::default(),
+                        }],
+                    })
+                };
+                ui.effects.clear();
+                let mut dispatch = |event: Event| {
+                    let mut scope = Scope::with_data(&mut ui);
+                    let actions =
+                        cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut scope));
+                    if !actions.is_empty() {
+                        panel.handle_event(&mut cx, &Event::Actions(actions), &mut scope);
+                    }
+                };
+                dispatch(touch(TouchState::Start, 1.0));
+                if let Some(uid) = gesture_id {
+                    dispatch(Event::LongPress(LongPressEvent {
+                        window_id,
+                        abs,
+                        uid,
+                        time: 1.6,
+                    }));
+                }
+                dispatch(touch(
+                    TouchState::Stop,
+                    if gesture_id.is_some() { 1.7 } else { 1.2 },
+                ));
+                assert!(
+                    !ui.effects.iter().any(|effect| matches!(
+                        effect,
+                        UiEffect::OpenExternal { .. }
+                            | UiEffect::OpenFileLink { .. }
+                            | UiEffect::CopyText { .. }
+                    )),
+                    "a hold or cancellation must not activate the link: {:?}",
+                    ui.effects
+                );
+                ui.effects.clear();
+                let menus = overlay::take_requests(&ui.window_id);
+                if gesture_id.is_some() {
+                    assert_eq!(menus.len(), 1);
+                    assert_eq!(menus[0].owner, "held-tab");
+                    panel.on_overlay(&mut cx, &mut ui, menus[0].id, &json!({"value":"address"}));
+                    assert!(
+                        matches!(ui.effects.as_slice(), [UiEffect::CopyText {text, ..}] if text == url)
+                    );
+                } else {
+                    assert!(menus.is_empty());
+                }
+                with_store(|store| store.release_view(&mut cx, panel.uid));
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_menu_keeps_the_original_destination_and_discards_stale_answers() {
+        use super::super::links::FileLinkSourceType;
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let mut target = ChatTarget {
+                host_id: "source".into(),
+                agent_id: "chat".into(),
+                workspace_id: "workspace".into(),
+                cwd: Some("/project".into()),
+                tab_key: "chat".into(),
+                ..Default::default()
+            };
+            panel.set_target(&mut cx, target.clone());
+            panel.set_visible(&mut cx, true);
+            ui.window_id = "link-menu-window".into();
+            let show = |panel: &mut ChatPanel, cx: &mut Cx, ui: &mut UiContext, href: &str| {
+                panel.on_row_event(
+                    cx,
+                    ui,
+                    ChatRowEvent {
+                        panel: panel.uid,
+                        row: "row".into(),
+                        kind: RowEventKind::ContextMenu {
+                            at: dvec2(20., 30.),
+                            selection: None,
+                            link: Some(HitTarget::Link {
+                                kind: FileLinkSourceType::Markdown,
+                                href: href.into(),
+                                text: "한글 문서".into(),
+                            }),
+                        },
+                    },
+                );
+                assert!(
+                    ui.effects
+                        .iter()
+                        .all(|e| matches!(e, UiEffect::RedrawOverlays)),
+                    "unexpected activation: {:?}",
+                    ui.effects
+                );
+                ui.effects.clear();
+                overlay::take_requests(&ui.window_id).pop().unwrap().id
+            };
+            let url = "https://example.org/path%20name?lang=ko&n=1#item";
+            let file = "src/a%20b.rs#L5-L8";
+            for (href, key, text) in [
+                (url, "address", url),
+                (url, "label", "한글 문서"),
+                (file, "address", file),
+                (file, "path", "/project/src/a b.rs"),
+            ] {
+                let id = show(&mut panel, &mut cx, &mut ui, href);
+                panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":key}));
+                assert!(
+                    matches!(ui.effects.as_slice(), [UiEffect::CopyText {text: value, ..}] if value == text)
+                );
+                ui.effects.clear();
+            }
+            let id = show(&mut panel, &mut cx, &mut ui, file);
+            panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"open"}));
+            assert!(
+                matches!(ui.effects.as_slice(), [UiEffect::OpenFileLink { target, .. }]
+                if target.server_id == "source" && target.workspace_id == "workspace"
+                && target.data["path"] == "src/a b.rs" && target.data["line"] == 5 && target.data["lineEnd"] == 8)
+            );
+            ui.effects.clear();
+            let id = show(&mut panel, &mut cx, &mut ui, url);
+            panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"open"}));
+            assert!(
+                matches!(ui.effects.as_slice(), [UiEffect::OpenExternal {url: value}] if value == url)
+            );
+            ui.effects.clear();
+            let id = show(&mut panel, &mut cx, &mut ui, "javascript:alert(1)");
+            panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"open"}));
+            let id = show(&mut panel, &mut cx, &mut ui, url);
+            panel.on_overlay(
+                &mut cx,
+                &mut ui,
+                id,
+                &json!({"cancelled":true,"value":"open"}),
+            );
+            let id = show(&mut panel, &mut cx, &mut ui, file);
+            target.cwd = Some("/other".into());
+            panel.set_target(&mut cx, target);
+            panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"open"}));
+            assert!(ui.effects.is_empty());
+        });
     }
 
     #[cfg(target_os = "linux")]

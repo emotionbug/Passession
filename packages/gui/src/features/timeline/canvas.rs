@@ -843,7 +843,7 @@ pub enum HitTarget {
 
 impl HitTarget {
     pub fn is_link(&self) -> bool {
-        matches!(self, HitTarget::Link { .. })
+        matches!(self, HitTarget::Link { .. } | HitTarget::OpenFile(_))
     }
 
     /// Scroll regions pass clicks through to selection.
@@ -1024,11 +1024,14 @@ impl Canvas {
 
     /// Topmost hit target at `rel` (relative to the widget rect).
     pub fn hit_at(&self, rel: DVec2) -> Option<&HitTarget> {
+        self.hit_region_at(rel).map(|(_, target)| target)
+    }
+
+    pub(super) fn hit_region_at(&self, rel: DVec2) -> Option<&(Rect, HitTarget)> {
         self.hits
             .iter()
             .rev()
             .find(|(r, t)| r.contains(rel) && !t.is_scroll_region())
-            .map(|(_, t)| t)
     }
 
     /// The deepest scroll region at `rel` along the axis.

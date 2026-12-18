@@ -17,6 +17,7 @@ pub mod paint;
 pub mod provider_icon;
 pub mod state_delta;
 pub mod transition;
+pub(crate) mod web_links;
 pub mod widgets;
 
 use std::collections::HashMap;

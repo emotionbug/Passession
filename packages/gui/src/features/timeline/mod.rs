@@ -14,6 +14,7 @@ pub mod canvas;
 pub mod chat_row;
 pub mod chrome;
 pub mod composer_bridge;
+mod context_menu;
 pub mod details;
 mod extension_ui;
 pub mod find;

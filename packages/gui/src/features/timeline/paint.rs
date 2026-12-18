@@ -95,6 +95,7 @@ pub struct RowState {
 /// Disposable content ownership, separate from persistent interaction state.
 #[derive(Default)]
 pub struct RowPresentation {
+    pub(super) prompt_links: super::rows::PromptLinks,
     pub markdown_worker: super::markdown::worker::MarkdownWorker,
     pub markdown_presentation: super::markdown::view::MarkdownPresentation,
     pub response_copy: super::layout::ResponseCopyCache,

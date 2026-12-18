@@ -66,6 +66,11 @@ pub enum RowEventKind {
         rect: Rect,
         intent: FileLinkIntent,
     },
+    ContextMenu {
+        at: DVec2,
+        link: Option<HitTarget>,
+        selection: Option<std::sync::Arc<str>>,
+    },
     /// The question card's primary button on its last question / dismiss.
     Answer { key: String, dismiss: bool },
     /// Content-signed edge movement while a row-owned selection handle is captured.
@@ -167,7 +172,7 @@ pub struct ChatRow {
     #[rust]
     form: Option<FormView>,
     #[rust]
-    pressed: Option<(HitTarget, Rect)>,
+    pressed: Option<(HitTarget, Rect, Option<u64>)>,
     #[rust(Drag::None)]
     drag: Drag,
     #[rust]
@@ -791,6 +796,28 @@ impl ChatRow {
         }
     }
 
+    fn context_menu(&self, cx: &mut Cx, at: DVec2, link: Option<HitTarget>) {
+        let selection = if link.is_none()
+            && let Some((a, b)) = self.canvas.selected_range()
+            && self
+                .canvas
+                .offset_at(self.rel(cx, at))
+                .is_some_and(|i| (a..=b).contains(&i))
+        {
+            self.canvas.selected_text().map(Into::into)
+        } else {
+            None
+        };
+        self.post(
+            cx,
+            RowEventKind::ContextMenu {
+                at,
+                link,
+                selection,
+            },
+        );
+    }
+
     fn set_hover(&mut self, cx: &mut Cx, rel: Option<DVec2>) {
         let Some(model) = &self.model else { return };
         let (hit, link) = match rel {
@@ -953,7 +980,9 @@ impl Widget for ChatRow {
                     cx.stop_timer(std::mem::take(&mut form.pump));
                 }
                 #[cfg(any(target_os = "android", target_os = "ios"))]
-                Event::Foreground | Event::Resume if form.pump.is_empty() && form.expiry.is_empty() => {
+                Event::Foreground | Event::Resume
+                    if form.pump.is_empty() && form.expiry.is_empty() =>
+                {
                     form.pump = cx.start_interval(0.016);
                 }
                 Event::Signal => self.pump_form(cx),
@@ -965,7 +994,14 @@ impl Widget for ChatRow {
         if self.handle_selection_event(cx, event) {
             return;
         }
-        if !self.area.is_valid(cx) {
+        if !self.area.is_valid(cx)
+            || matches!(
+                event,
+                Event::AppLostFocus | Event::Pause | Event::Background
+            )
+            || matches!(event, Event::TouchUpdate(update) if update.cancelled)
+        {
+            self.pressed = None;
             self.touch_scroll.reset();
         }
         if let Some(delta) = self.touch_scroll.frame(cx, event) {
@@ -1052,11 +1088,26 @@ impl Widget for ChatRow {
                 let rel = self.rel(cx, e.abs);
                 self.drag = Drag::None;
                 self.pressed = None;
-                if let Some(target) = self.canvas.hit_at(rel).cloned() {
+                let region = self.canvas.hit_region_at(rel);
+                if !e.device.is_primary_hit() {
+                    if e.mouse_button().is_some_and(|b| b.is_secondary()) {
+                        match region {
+                            Some((_, link)) if link.is_link() => {
+                                self.context_menu(cx, e.abs, Some(link.clone()))
+                            }
+                            None if !self.canvas.runs.is_empty() => {
+                                self.context_menu(cx, e.abs, None)
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if let Some((rect, target)) = region {
                     // A scroll bar: grab its thumb (or page its track) and drag it.
                     if let Some(model) = self.model.clone() {
                         let mut state = model.state.borrow_mut();
-                        if let Some(drag) = scrollbar::BarDrag::press(&target, rel, &mut state) {
+                        if let Some(drag) = scrollbar::BarDrag::press(target, rel, &mut state) {
                             if drag.vertical {
                                 detach_group(&mut state, &drag.key);
                             }
@@ -1066,16 +1117,14 @@ impl Widget for ChatRow {
                             return;
                         }
                     }
-                    let rect = self
-                        .canvas
-                        .hits
-                        .iter()
-                        .rev()
-                        .find(|(r, t)| *t == target && r.contains(rel))
-                        .map(|(r, _)| r.translate(self.area.rect(cx).pos))
-                        .unwrap_or_default();
-                    self.pressed = Some((target, rect));
-                    return;
+                    self.pressed = Some((
+                        target.clone(),
+                        rect.translate(self.area.rect(cx).pos),
+                        e.device.touch_uid(),
+                    ));
+                    if !target.is_link() || !e.device.is_touch() {
+                        return;
+                    }
                 }
                 if e.device.is_touch() {
                     // An inner region takes the drag only along an axis it can
@@ -1106,11 +1155,23 @@ impl Widget for ChatRow {
             }
             Hit::FingerLongPress(e) => {
                 self.touch_scroll.reset();
-                self.touch_selection = true;
-                // Touch selection: the word under the finger, extended by moving.
                 let rel = self.rel(cx, e.abs);
+                // Makepad captures one touch per area. iOS's gesture recognizer
+                // doesn't report its touch ID; validate the captured link instead.
+                if let Some((target, _, Some(_))) = self.pressed.take()
+                    && target.is_link()
+                {
+                    if viewport.is_some_and(|r| r.contains(e.abs))
+                        && self.canvas.hit_at(rel) == Some(&target)
+                    {
+                        self.clear_selection(cx);
+                        self.context_menu(cx, e.abs, Some(target));
+                    }
+                    return;
+                }
+                // Touch selection: the word under the finger, extended by moving.
                 if let Some(offset) = self.canvas.offset_at(rel) {
-                    self.pressed = None;
+                    self.touch_selection = true;
                     self.drag = Drag::Select;
                     let word = self.canvas.word_at(offset);
                     self.set_selection(cx, Some(word));
@@ -1180,14 +1241,32 @@ impl Widget for ChatRow {
                         self.area.redraw(cx);
                     }
                 }
-                Drag::None => {}
+                Drag::None => {
+                    if self.pressed.as_ref().is_some_and(|(t, _, _)| t.is_link())
+                        && e.move_distance() >= TAP_COUNT_DISTANCE
+                    {
+                        // Starting a text drag on a URL must not open it on release.
+                        self.pressed = None;
+                        if e.device.is_mouse()
+                            && let Some(start) = self.canvas.offset_at(self.rel(cx, e.abs_start))
+                            && let Some(end) = self.canvas.offset_at(self.rel(cx, e.abs))
+                        {
+                            self.touch_selection = false;
+                            self.drag = Drag::Select;
+                            self.set_selection(cx, Some((start, end)));
+                        }
+                    }
+                }
             },
             Hit::FingerUp(e) => {
                 self.touch_scroll.release(e.time);
                 self.touch_scroll.schedule(cx);
-                if let Some((target, rect)) = self.pressed.take() {
+                if let Some((target, rect, uid)) = self.pressed.take() {
                     let rel = self.rel(cx, e.abs);
                     if e.is_over
+                        && e.device.is_primary_hit()
+                        && e.device.touch_uid() == uid
+                        && !e.has_long_press_occurred
                         && (!e.device.is_touch() || e.was_tap())
                         && self.canvas.hit_at(rel) == Some(&target)
                     {
@@ -1468,6 +1547,15 @@ impl ChatRowRef {
         self.borrow()
             .map(|row| row.area.rect(cx))
             .unwrap_or_default()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn link_point(&self, cx: &Cx, url: &str) -> Option<DVec2> {
+        let row = self.borrow()?;
+        row.canvas.hits.iter().find_map(|(rect, hit)| {
+            matches!(hit, HitTarget::Link { href, .. } if &**href == url)
+                .then(|| row.area.rect(cx).pos + rect.center())
+        })
     }
 }
 

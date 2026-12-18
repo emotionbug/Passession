@@ -7,88 +7,16 @@ use unicode_width::UnicodeWidthChar;
 
 use super::stream::Stream;
 
-const SCHEMES: [&str; 2] = ["https://", "http://"];
+use crate::common::web_links;
 
 /// Rows a wrapped logical line is followed across, either way, when resolving a link.
 pub const MAX_WRAPPED_ROWS: usize = 32;
 
-/// Characters that end a URL in terminal output.
-fn ends_url(ch: char) -> bool {
-    ch.is_whitespace()
-        || ch.is_control()
-        || matches!(
-            ch,
-            '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '\\' | '^'
-        )
-}
-
-/// Trailing punctuation that belongs to the sentence, and closers without an opener in the
-/// URL (`(see https://x.dev)`).
-fn trim_end(chars: &[char]) -> usize {
-    let mut end = chars.len();
-    loop {
-        let Some(&last) = chars[..end].last() else {
-            return end;
-        };
-        let unbalanced = |open: char, close: char| {
-            last == close
-                && chars[..end].iter().filter(|c| **c == close).count()
-                    > chars[..end].iter().filter(|c| **c == open).count()
-        };
-        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '*')
-            || unbalanced('(', ')')
-            || unbalanced('[', ']')
-        {
-            end -= 1;
-        } else {
-            return end;
-        }
-    }
-}
-
-/// Every URL in `text` as char ranges `start..end`.
-pub fn url_ranges(text: &str) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut ranges = Vec::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let scheme = SCHEMES.iter().find(|scheme| {
-            let len = scheme.len();
-            index + len <= chars.len()
-                && chars[index..index + len]
-                    .iter()
-                    .zip(scheme.chars())
-                    .all(|(a, b)| a.to_ascii_lowercase() == b)
-        });
-        let Some(scheme) = scheme else {
-            index += 1;
-            continue;
-        };
-        // A scheme glued to a word (`xhttp://`) is not a link start.
-        if index > 0 && chars[index - 1].is_alphanumeric() {
-            index += 1;
-            continue;
-        }
-        let body_start = index + scheme.len();
-        let mut end = body_start;
-        while end < chars.len() && !ends_url(chars[end]) {
-            end += 1;
-        }
-        let end = index + trim_end(&chars[index..end]);
-        if end > body_start {
-            ranges.push((index, end));
-        }
-        index = end.max(index + 1);
-    }
-    ranges
-}
-
-/// The URL covering char `offset` of `text`.
+/// Terminal cell mapping yields a character index; layout links use byte offsets.
 pub fn url_at(text: &str, offset: usize) -> Option<String> {
-    let (start, end) = url_ranges(text)
-        .into_iter()
-        .find(|(start, end)| (*start..*end).contains(&offset))?;
-    Some(text.chars().skip(start).take(end - start).collect())
+    let (byte, _) = text.char_indices().nth(offset)?;
+    let (start, end) = web_links::ranges(text).find(|(s, e)| (*s..*e).contains(&byte))?;
+    Some(text[start..end].to_owned())
 }
 
 /// The char index of `line` drawn in cell column `col` (a wide glyph covers two columns).
@@ -173,10 +101,7 @@ mod tests {
     fn urls_end_at_spaces_and_sentence_punctuation() {
         let text =
             "Local:   http://localhost:5173/ (or https://example.com/a_(b)), see https://x.dev.";
-        let urls: Vec<String> = url_ranges(text)
-            .into_iter()
-            .map(|(s, e)| text.chars().skip(s).take(e - s).collect())
-            .collect();
+        let urls: Vec<_> = web_links::ranges(text).map(|(s, e)| &text[s..e]).collect();
         assert_eq!(
             urls,
             [
@@ -187,7 +112,12 @@ mod tests {
         );
         assert_eq!(url_at(text, 12).as_deref(), Some("http://localhost:5173/"));
         assert_eq!(url_at(text, 2), None);
-        assert!(url_ranges("xhttp://nope https://").is_empty());
+        assert!(web_links::ranges("xhttp://nope https://").next().is_none());
+        assert_eq!(
+            url_at("한글 (https://x.dev).", 4).as_deref(),
+            Some("https://x.dev")
+        );
+        assert_eq!(url_at("한글 (https://x.dev).", 17), None);
         assert_eq!(
             url_at("<HTTPS://A.B/c>", 3).as_deref(),
             Some("HTTPS://A.B/c")
