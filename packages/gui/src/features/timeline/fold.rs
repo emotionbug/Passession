@@ -29,14 +29,33 @@ pub fn merge_tool_call_status(existing: &str, incoming: &str) -> &'static str {
     "running"
 }
 
-fn merge_unknown_value(existing: &Value, incoming: &Value) -> Value {
-    if incoming.is_null() {
-        return existing.clone();
+fn merge_unknown_value<'a>(existing: &'a Value, incoming: &'a Value) -> &'a Value {
+    if incoming.is_null() || (!non_empty_map(incoming) && non_empty_map(existing)) {
+        existing
+    } else {
+        incoming
     }
-    if !non_empty_map(incoming) && non_empty_map(existing) {
-        return existing.clone();
+}
+
+// Keep insertion order, but only copy the winning value. A tool update
+// often replaces a large output; computed fields get their original slot
+// without first cloning both versions of the field.
+fn overlay_fields(existing: &Value, incoming: &Value, computed: &[&str]) -> JsonMap {
+    let old = map(existing);
+    let new = map(incoming);
+    let mut fields = JsonMap::with_capacity(old.len().max(new.len()));
+    for (key, value) in old.iter().chain(new) {
+        if fields.contains_key(key) {
+            continue;
+        }
+        let value = if computed.contains(&key.as_str()) {
+            Value::Null
+        } else {
+            new.get(key).unwrap_or(value).clone()
+        };
+        fields.insert(key.clone(), value);
     }
-    incoming.clone()
+    fields
 }
 
 /// stream.ts mergeToolCallDetail: a typed detail is never replaced by an
@@ -63,11 +82,7 @@ pub fn merge_tool_call_detail(existing: &Value, incoming: &Value) -> Value {
         });
     }
     if from == to {
-        let mut merged = existing_map.clone();
-        for (k, v) in incoming_map {
-            merged.insert(k.clone(), v.clone());
-        }
-        return Value::Object(merged);
+        return Value::Object(overlay_fields(existing, incoming, &[]));
     }
     incoming.clone()
 }
@@ -78,10 +93,11 @@ pub fn merge_tool_call_item(existing: &Value, incoming: &Value) -> Value {
         str_or(get(existing, "status"), "running"),
         str_or(get(incoming, "status"), "running"),
     );
-    let mut merged = map(existing).clone();
-    for (k, v) in map(incoming) {
-        merged.insert(k.clone(), v.clone());
-    }
+    let mut merged = overlay_fields(
+        existing,
+        incoming,
+        &["status", "error", "detail", "metadata"],
+    );
     merged.insert("status".into(), Value::String(status.into()));
     let error = if status == "failed" {
         let incoming_error = get(incoming, "error");
@@ -108,11 +124,7 @@ pub fn merge_tool_call_item(existing: &Value, incoming: &Value) -> Value {
     } else if !existing_metadata.is_object() {
         incoming_metadata.clone()
     } else {
-        let mut m = map(existing_metadata).clone();
-        for (k, v) in map(incoming_metadata) {
-            m.insert(k.clone(), v.clone());
-        }
-        Value::Object(m)
+        Value::Object(overlay_fields(existing_metadata, incoming_metadata, &[]))
     };
     merged.insert("metadata".into(), metadata);
     Value::Object(merged)
@@ -170,7 +182,7 @@ fn append_ranges(joined: &mut Vec<Value>, next: &Value) {
         if extend {
             let last = joined.last_mut().expect("checked above");
             if end > int_of(get(last, "endSeq")) {
-                *last = json!({"startSeq": get(last, "startSeq").clone(), "endSeq": end});
+                last["endSeq"] = Value::from(end);
             }
         } else {
             joined.push(range.clone());
@@ -199,9 +211,28 @@ fn grow<'a>(previous: &'a mut Rc<Value>, row: &Value) -> &'a mut JsonMap {
     entry
 }
 
+fn with_item(row: &Value, item: Value) -> Value {
+    let mut fields = map(row)
+        .iter()
+        .filter(|(key, _)| *key != "item")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<JsonMap>();
+    fields.insert("item".into(), item);
+    Value::Object(fields)
+}
+
+fn replace_item(previous: &mut Rc<Value>, item: Value) {
+    if let Some(unique) = Rc::get_mut(previous) {
+        unique["item"] = item;
+    } else {
+        // Don't clone the previous item just to discard it in a shared snapshot.
+        *previous = Rc::new(with_item(previous, item));
+    }
+}
+
 fn update_item(previous: &mut Rc<Value>, row: &Value, item: Value) {
+    replace_item(previous, item);
     let entry = grow(previous, row);
-    entry.insert("item".into(), item);
     if !get(row, "turnId").is_null() {
         entry.insert("turnId".into(), get(row, "turnId").clone());
     }
@@ -264,7 +295,8 @@ impl TimelineFold {
         self.consumed = rows;
     }
 
-    pub(super) fn add(&mut self, host_id: &str, agent_id: &str, row: &Value) {
+    pub(super) fn add(&mut self, host_id: &str, agent_id: &str, source: &Rc<Value>) {
+        let row = source.as_ref();
         let item = get(row, "item");
         let kind = str_of(get(item, "type"));
         let mut next_item = None;
@@ -274,8 +306,8 @@ impl TimelineFold {
                 if let Some(&index) = self.tools.get(&identity) {
                     let previous = &mut self.entries[index];
                     let merged = merge_tool_call_item(get(previous, "item"), item);
+                    replace_item(previous, merged);
                     let entry = grow(previous, row);
-                    entry.insert("item".into(), merged);
                     // A tool retains the original turn, including its absence.
                     if entry.get("turnId").is_some_and(Value::is_null) {
                         entry.remove("turnId");
@@ -283,14 +315,13 @@ impl TimelineFold {
                     return;
                 }
                 self.tools.insert(identity, self.entries.len());
-                let mut m = map(item).clone();
-                let error = if get(item, "status") == "failed" {
-                    get(item, "error").clone()
-                } else {
-                    Value::Null
-                };
-                m.insert("error".into(), error);
-                next_item = Some(Value::Object(m));
+                if item.get("error").is_none()
+                    || (item["status"] != "failed" && !item["error"].is_null())
+                {
+                    let mut normalized = item.clone();
+                    normalized["error"] = Value::Null;
+                    next_item = Some(normalized);
+                }
             }
             "plugin" => {
                 let identity = format!(
@@ -350,10 +381,9 @@ impl TimelineFold {
                     } else {
                         client
                     }
-                }
-                .to_owned();
+                };
                 if !id.is_empty() {
-                    if let Some(&index) = self.users.get(&id) {
+                    if let Some(&index) = self.users.get(id) {
                         // produceUserMessage "existing": the shown row keeps its text,
                         // time, images and attachments; the echo adds identity and seq.
                         let previous = self.entries[index].clone();
@@ -367,18 +397,17 @@ impl TimelineFold {
                             merged_item
                                 .insert("attachments".into(), get(shown, "attachments").clone());
                         }
-                        let mut merged = map(row).clone();
-                        merged.insert("item".into(), Value::Object(merged_item));
+                        let mut merged = with_item(row, Value::Object(merged_item));
                         let timestamp = if get(&previous, "timestamp").is_null() {
                             get(row, "timestamp").clone()
                         } else {
                             get(&previous, "timestamp").clone()
                         };
-                        merged.insert("timestamp".into(), timestamp);
-                        self.entries[index] = Rc::new(Value::Object(merged));
+                        merged["timestamp"] = timestamp;
+                        self.entries[index] = Rc::new(merged);
                         return;
                     }
-                    self.users.insert(id, self.entries.len());
+                    self.users.insert(id.to_owned(), self.entries.len());
                 }
             }
             "compaction"
@@ -465,19 +494,10 @@ impl TimelineFold {
         if kind == "todo" {
             self.todo = Some(self.entries.len());
         }
-        let next = match next_item {
-            Some(item) => {
-                let mut fields = map(row)
-                    .iter()
-                    .filter(|(key, _)| *key != "item")
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<JsonMap>();
-                fields.insert("item".into(), item);
-                Value::Object(fields)
-            }
-            None => row.clone(),
-        };
-        self.entries.push(Rc::new(next));
+        self.entries.push(match next_item {
+            Some(item) => Rc::new(with_item(row, item)),
+            None => Rc::clone(source),
+        });
     }
 }
 
@@ -500,10 +520,10 @@ mod streaming_fold_tests {
         fold.add(
             "host",
             "agent",
-            &json!({"item": {"type": "user_message", "images": [
+            &Rc::new(json!({"item": {"type": "user_message", "images": [
                 {"blobId": "another-hosts-local-blob"},
                 {"blobId": "some-other-blob", "data": "aW1hZ2U=", "mimeType": "image/png"}
-            ]}}),
+            ]}})),
         );
         let images = &fold.entries[0]["item"]["images"];
         assert!(images[0].get("blobId").is_none());
@@ -525,10 +545,10 @@ mod streaming_fold_tests {
     #[test]
     fn omp_request_closes_streamed_reply_without_repeating_text_or_merging_thoughts() {
         let mut fold = TimelineFold::default();
-        fold.add("host", "agent", &chunk(1, "already visible", "id"));
+        fold.add("host", "agent", &Rc::new(chunk(1, "already visible", "id")));
         let mut end = chunk(2, "", "id");
         end["item"]["ompRequest"] = json!({"totalTokens":22});
-        fold.add("host", "agent", &end);
+        fold.add("host", "agent", &Rc::new(end));
         assert_eq!(fold.entries.len(), 1);
         assert_eq!(fold.entries[0]["seqEnd"], 2);
         assert_eq!(fold.entries[0]["item"]["text"], "already visible");
@@ -537,7 +557,7 @@ mod streaming_fold_tests {
             let mut row = chunk(seq, "", "");
             row["item"] =
                 json!({"type":"reasoning","text":"thought","ompRequest":{"totalTokens":seq}});
-            fold.add("host", "agent", &row);
+            fold.add("host", "agent", &Rc::new(row));
         }
         assert_eq!(fold.entries.len(), 3);
         assert_eq!(fold.entries[1]["item"]["ompRequest"]["totalTokens"], 3);
@@ -547,11 +567,15 @@ mod streaming_fold_tests {
     #[test]
     fn streaming_append_preserves_published_snapshot_and_source_ranges() {
         let mut fold = TimelineFold::default();
-        fold.add("host", "agent", &chunk(1, "한", "message"));
+        fold.add("host", "agent", &Rc::new(chunk(1, "한", "message")));
         let published = fold.entries[0].clone();
-        fold.add("host", "agent", &chunk(3, "\r글", "message"));
-        fold.add("host", "agent", &chunk(4, "\u{1f469}\u{200d}", "message"));
-        fold.add("host", "agent", &chunk(5, "\u{1f4bb}", "message"));
+        fold.add("host", "agent", &Rc::new(chunk(3, "\r글", "message")));
+        fold.add(
+            "host",
+            "agent",
+            &Rc::new(chunk(4, "\u{1f469}\u{200d}", "message")),
+        );
+        fold.add("host", "agent", &Rc::new(chunk(5, "\u{1f4bb}", "message")));
 
         assert_eq!(published["item"]["text"], "한");
         assert_eq!(published["seqEnd"], 1);
@@ -578,12 +602,12 @@ mod streaming_fold_tests {
                 "type": "tool_call", "callId": format!("call-{}", seq % 2),
                 "status": "running", "detail": {"type":"unknown", "input": {"seq":seq}}
             });
-            fold.add("host", "agent", &event);
+            fold.add("host", "agent", &Rc::new(event));
         }
         let before = fold.entries[0].clone();
         let mut done = chunk(11, "", "");
         done["item"] = json!({"type":"tool_call","callId":"call-1","status":"completed"});
-        fold.add("host", "agent", &done);
+        fold.add("host", "agent", &Rc::new(done));
         assert_eq!(before["item"]["status"], "running");
         assert_eq!(before["seqEnd"], 9);
         assert_eq!(list(&before["sourceSeqRanges"]).len(), 5);
@@ -595,6 +619,46 @@ mod streaming_fold_tests {
             after["sourceSeqRanges"][5],
             json!({"startSeq":11,"endSeq":11})
         );
+    }
+
+    #[test]
+    fn typed_tool_updates_keep_earlier_fields_and_never_reopen_a_failed_call() {
+        let mut fold = TimelineFold::default();
+        let first = Rc::new(json!({"seqStart":1,"seqEnd":1,"turnId":"t","item":{
+            "type":"tool_call","callId":"one","status":"running","error":null,
+            "detail":{"type":"bash","command":"build","output":"pending"},
+            "metadata":{"cwd":"repo","attempt":1},"pluginField":[1,2]
+        }}));
+        fold.add("host", "agent", &first);
+        for (seq, item) in [
+            (
+                2,
+                json!({"type":"tool_call","callId":"one","status":"failed",
+                "error":{"message":"build failed"},"detail":{"type":"bash","output":"failure"},
+                "metadata":{"attempt":2}}),
+            ),
+            (
+                3,
+                json!({"type":"tool_call","callId":"one","status":"running",
+                "detail":{"type":"unknown","output":"incomplete"}}),
+            ),
+        ] {
+            fold.add(
+                "host",
+                "agent",
+                &Rc::new(json!({"seqStart":seq,"seqEnd":seq,"turnId":"t","item":item})),
+            );
+        }
+        let result = &fold.entries[0]["item"];
+        assert_eq!(
+            result["detail"],
+            json!({"type":"bash","command":"build","output":"failure"})
+        );
+        assert_eq!(result["metadata"], json!({"cwd":"repo","attempt":2}));
+        assert_eq!(result["pluginField"], json!([1, 2]));
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["message"], "build failed");
+        assert_eq!(first["item"]["detail"]["output"], "pending");
     }
 
     #[test]
@@ -611,16 +675,16 @@ mod streaming_fold_tests {
             (3, "loading"),
             (4, "failed"),
         ] {
-            fold.add("host", "agent", &marker(seq, status));
+            fold.add("host", "agent", &Rc::new(marker(seq, status)));
         }
         assert_eq!(fold.entries[1]["item"]["status"], "failed");
         fold.drop_front(1, 3);
-        fold.add("host", "agent", &marker(5, "completed"));
+        fold.add("host", "agent", &Rc::new(marker(5, "completed")));
         assert_eq!(fold.entries[1]["seqStart"], 3);
         assert_eq!(fold.entries[1]["seqEnd"], 5);
         fold.reset();
-        fold.add("host", "agent", &marker(1, "loading"));
-        fold.add("host", "agent", &marker(2, "skipped"));
+        fold.add("host", "agent", &Rc::new(marker(1, "loading")));
+        fold.add("host", "agent", &Rc::new(marker(2, "skipped")));
         assert_eq!(fold.entries[0]["item"]["status"], "skipped");
     }
 
@@ -634,19 +698,21 @@ mod streaming_fold_tests {
             next["turnId"] = json!("autonomous");
             next["item"]["type"] = json!(kind);
             next["item"]["ompRequest"] = json!({"totalTokens": 42});
+            let first = Rc::new(first);
+            let next = Rc::new(next);
             fold.add("host", "agent", &first);
             fold.add("host", "agent", &next);
-            assert_eq!(*fold.entries[0], first);
-            assert_eq!(*fold.entries[1], next);
+            assert_eq!(fold.entries[0], first);
+            assert_eq!(fold.entries[1], next);
         }
     }
 
     #[test]
     fn distinct_message_identity_is_not_joined_by_batching() {
         let mut fold = TimelineFold::default();
-        fold.add("host", "agent", &chunk(1, "first", "one"));
-        fold.add("host", "agent", &chunk(2, "second", "two"));
-        fold.add("host", "agent", &chunk(3, " continued", "two"));
+        fold.add("host", "agent", &Rc::new(chunk(1, "first", "one")));
+        fold.add("host", "agent", &Rc::new(chunk(2, "second", "two")));
+        fold.add("host", "agent", &Rc::new(chunk(3, " continued", "two")));
         assert_eq!(
             fold.entries
                 .iter()

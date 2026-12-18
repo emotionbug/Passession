@@ -192,11 +192,28 @@ fn expand_home(path: &str, home: Option<&str>) -> Option<String> {
     Some(style.normalize(&style.join(home, rest)))
 }
 
-/// One visible row of the flattened tree.
-#[derive(Clone, Debug)]
+/// One visible row of the flattened tree. Keep its original listing index even when
+/// hidden files are filtered or expanded children separate adjacent siblings.
+#[derive(Clone)]
 pub struct Row {
-    pub entry: Entry,
+    listing: Arc<Vec<Entry>>,
+    index: usize,
     pub depth: usize,
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("entry", self.entry())
+            .field("depth", &self.depth)
+            .finish()
+    }
+}
+
+impl Row {
+    pub fn entry(&self) -> &Entry {
+        &self.listing[self.index]
+    }
 }
 
 /// One successful `file_explorer_response` list result.
@@ -539,12 +556,13 @@ impl ExplorerState {
         }
         ancestors.push(path);
         if let Some(entries) = self.directories.get(path) {
-            for entry in entries.iter() {
+            for (index, entry) in entries.iter().enumerate() {
                 if !self.hidden && entry.name.starts_with('.') {
                     continue;
                 }
                 rows.push(Row {
-                    entry: entry.clone(),
+                    listing: Arc::clone(entries),
+                    index,
                     depth,
                 });
                 // The picker lists one level: rows open their folder instead of expanding.
@@ -945,11 +963,12 @@ impl ExplorerState {
     pub fn cycle_sort(&mut self) {
         self.sort = self.sort.next();
         let sort = self.sort;
+        // Release the row references before sorting the listings in place.
+        self.rows.take();
         for entries in self.directories.values_mut() {
             // An in-progress restore retains the listing order it received.
             sort_entries(Arc::make_mut(entries).as_mut_slice(), sort);
         }
-        self.rows.take();
         self.changed();
         self.save_preference("explorerSortOption", Value::String(sort.id().to_owned()));
     }
@@ -1167,7 +1186,7 @@ mod tests {
         let names: Vec<&str> = state
             .rows()
             .iter()
-            .map(|row| row.entry.name.as_str())
+            .map(|row| row.entry().name.as_str())
             .collect();
         assert_eq!(
             names,
@@ -1197,7 +1216,7 @@ mod tests {
             state
                 .rows()
                 .iter()
-                .map(|row| row.entry.path.clone())
+                .map(|row| row.entry().path.clone())
                 .collect::<Vec<_>>()
         };
         let by_name = ["z", "a", "new", "Z", "upper", "lower", "first", "second"];
@@ -1238,14 +1257,48 @@ mod tests {
             state
                 .rows()
                 .iter()
-                .all(|row| !row.entry.name.starts_with('.'))
+                .all(|row| !row.entry().name.starts_with('.'))
         );
         // The hidden persisted directory stays expanded while hidden files are off.
         assert!(state.is_expanded(".git"));
         state.toggle_hidden();
         let listed = run(&mut state, &tree());
         assert_eq!(listed, vec![".git"]);
-        assert!(state.rows().iter().any(|row| row.entry.name == "HEAD"));
+        assert!(state.rows().iter().any(|row| row.entry().name == "HEAD"));
+    }
+
+    #[test]
+    fn collapsed_child_refresh_uses_latest_listing_when_reopened_with_hidden_rows() {
+        let mut state = ExplorerState::new("/repo", ".", false, None, &json!({}));
+        let mut tree = tree();
+        state.start(&json!({}));
+        run(&mut state, &tree);
+        state.toggle_hidden();
+        state.toggle("src");
+        assert_eq!(run(&mut state, &tree), ["src"]);
+        assert_eq!(state.rows()[2].entry().path, "src/b.rs");
+
+        state.reload("src");
+        state.toggle("src");
+        assert_eq!(state.rows().len(), 2);
+        tree.insert(
+            "src",
+            vec![
+                entry(".env", "src/.env", "file"),
+                entry("한.rs", "src/한.rs", "file"),
+            ],
+        );
+        run(&mut state, &tree);
+        assert_eq!(state.rows().len(), 2);
+        state.toggle("src");
+        assert!(run(&mut state, &tree).is_empty());
+        let rows: Vec<_> = state
+            .rows()
+            .iter()
+            .map(|row| (row.depth, row.entry().path.as_str()))
+            .collect();
+        assert_eq!(rows, [(0, "src"), (1, "src/한.rs"), (0, "README.md")]);
+        assert_eq!(state.selected.as_deref(), Some("src"));
     }
 
     #[test]
@@ -1336,12 +1389,12 @@ mod tests {
         let names: Vec<&str> = state
             .rows()
             .iter()
-            .map(|row| row.entry.name.as_str())
+            .map(|row| row.entry().name.as_str())
             .collect();
         assert_eq!(names, vec![".config", "work"]);
-        let work = state.rows()[1].entry.clone();
-        assert_eq!(state.child_directory(&work), "/home/me/work");
-        state.navigate(&state.child_directory(&work), true);
+        let work = state.child_directory(state.rows()[1].entry());
+        assert_eq!(work, "/home/me/work");
+        state.navigate(&work, true);
         // A nested listing stays flat: opening never expands rows.
         answer_absolute(
             &mut state,
@@ -1542,8 +1595,7 @@ mod tests {
         );
         assert_eq!(state.current_directory(), "~");
         assert!(!state.can_go_up());
-        let work = state.rows()[0].entry.clone();
-        assert_eq!(state.child_directory(&work), "~/work");
+        assert_eq!(state.child_directory(state.rows()[0].entry()), "~/work");
         state.navigate("~/work", true);
         assert_eq!(state.parent_directory().as_deref(), Some("~"));
     }

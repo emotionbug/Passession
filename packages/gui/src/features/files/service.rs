@@ -49,7 +49,7 @@ impl Stash {
 }
 
 fn contents_from_download(file: psess_client::DownloadedFile) -> FileContents {
-    let mime = file.metadata.mime.clone();
+    let mime = file.metadata.mime;
     let text = matches!(
         file.metadata.encoding,
         psess_protocol::binary_frames::FileEncoding::Utf8
@@ -63,11 +63,11 @@ fn contents_from_download(file: psess_client::DownloadedFile) -> FileContents {
     };
     FileContents {
         size: file.metadata.size,
-        modified_at: file.metadata.modified_at.clone(),
-        revision: file.metadata.revision.clone(),
+        modified_at: file.metadata.modified_at,
+        revision: file.metadata.revision,
         kind: kind.to_owned(),
         mime_type: mime,
-        bytes: Arc::new(file.bytes.to_vec()),
+        bytes: Arc::new(file.bytes.into()),
     }
 }
 

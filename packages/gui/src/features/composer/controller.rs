@@ -1051,19 +1051,19 @@ impl Controller {
             return out;
         }
         let provider = owned(get(&self.agent.agent, "provider"));
-        let Some(entry) = provider_entry(&self.providers, &provider).cloned() else {
+        let Some(entry) = provider_entry(&self.providers, &provider) else {
             return out;
         };
         if s(get(&materialized, "provider")) != provider {
             return out;
         }
-        let mode_ids: Vec<String> = maps(get(&entry, "modes"))
-            .iter()
-            .map(|m| owned(get(m, "id")))
-            .collect();
         let model = owned(get(&materialized, "model"));
         let mut mode = owned(get(&materialized, "modeId"));
-        if !mode.is_empty() && !mode_ids.contains(&mode) {
+        if !mode.is_empty()
+            && !list_ref(get(entry, "modes"))
+                .iter()
+                .any(|m| s(get(m, "id")) == mode)
+        {
             mode.clear();
         }
         let thinking = owned(get(&materialized, "thinkingOptionId"));

@@ -1282,6 +1282,50 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn inline_children_link_in_replay_order_when_the_owner_appears_later() {
+        let calls = |a, b| {
+            json!({"type":"assistant","message":{"content":[
+                task(a, "reviewer", "Review"), task(b, "scout", "Scout")
+            ]}})
+        };
+        let child = |id: &str, entries| ReplaySubagent {
+            agent_id: id.into(),
+            meta: Some(json!({"toolUseId":id})),
+            entries,
+            file: None,
+        };
+        let history = ReplayHistory {
+            parent_entries: vec![calls("owner", "sibling")],
+            subagents: vec![
+                child("early", vec![]),
+                child("owner", vec![calls("early", "late")]),
+                child("late", vec![]),
+                child("sibling", vec![]),
+            ],
+            ..Default::default()
+        };
+        let events = projection::project_history("claude", &history);
+        let links: Vec<_> = children(&events)
+            .into_iter()
+            .filter_map(|event| {
+                Some((
+                    event["toolCallId"].as_str()?,
+                    event["parentSubagentId"].as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("owner", None),
+                ("late", Some("owner")),
+                ("sibling", None),
+                ("early", Some("owner")),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn split_children_keep_first_seen_order_and_file_only_siblings_stay_lazy() -> Result<()> {
         let (_directory, path) = family().await;

@@ -69,13 +69,17 @@ impl StreamCoalescer {
         if !tool && event["item"]["text"] == "" && event["item"].get("ompRequest").is_none() {
             return Some(vec![]);
         }
-        let buffer = self.buffers.entry(agent_id.into()).or_default();
+        let buffer = match self.buffers.get_mut(agent_id) {
+            Some(buffer) => buffer,
+            None => self.buffers.entry(agent_id.into()).or_default(),
+        };
         if tool {
             let index = super::identity(event)
                 .map(|id| *buffer.tools.entry(id).or_insert(buffer.entries.len()));
             if let Some(previous) = index.and_then(|i| buffer.entries.get_mut(i)) {
                 let mut entry = event.clone();
-                entry["item"] = merge_tool_items(&previous["item"], &event["item"]);
+                merge_tool_items(&mut previous["item"], entry["item"].take());
+                entry["item"] = previous["item"].take();
                 *previous = entry;
             } else {
                 buffer.entries.push(event.clone());

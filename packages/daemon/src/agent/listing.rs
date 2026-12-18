@@ -1,5 +1,16 @@
 use super::*;
 
+/// Reuse the request's buffer for ASCII without losing context-sensitive Unicode casing.
+pub(super) fn lowercase_for_search<'a>(value: &str, buffer: &'a mut String) -> &'a str {
+    if value.is_ascii() {
+        value.clone_into(buffer);
+        buffer.make_ascii_lowercase();
+    } else {
+        *buffer = value.to_lowercase();
+    }
+    buffer
+}
+
 fn timestamp(value: &Value) -> i64 {
     value
         .as_str()
@@ -45,7 +56,10 @@ fn list_item(mut snapshot: Value) -> Value {
         "lastUserMessageAt",
         "labels",
     ] {
-        item[key] = snapshot.get_mut(key).map(Value::take).unwrap_or(Value::Null);
+        item[key] = snapshot
+            .get_mut(key)
+            .map(Value::take)
+            .unwrap_or(Value::Null);
     }
     if snapshot["providerUnavailable"] == true {
         item["providerUnavailable"] = json!(true);
@@ -557,7 +571,10 @@ impl AgentManager {
         result["providerErrors"] = Value::Array(listing.errors);
         Ok(result)
     }
-    pub(super) async fn recent_provider_sessions(&self, options: &Value) -> Result<SessionListings> {
+    pub(super) async fn recent_provider_sessions(
+        &self,
+        options: &Value,
+    ) -> Result<SessionListings> {
         let app = self.app()?;
         let filter = options["providers"].as_array();
         let limit = options["limit"].as_u64().unwrap_or(20) as usize;
@@ -600,7 +617,10 @@ impl AgentManager {
         let listing_limit = if search.is_some() {
             500
         } else {
-            let imported_sessions = imported.values().map(|handles| handles.sessions.len()).sum();
+            let imported_sessions = imported
+                .values()
+                .map(|handles| handles.sessions.len())
+                .sum();
             limit.saturating_add(imported_sessions)
         };
         let mut query = json!({"limit":listing_limit});
@@ -650,18 +670,7 @@ impl AgentManager {
             }
         }
         if let Some(query) = &search {
-            listing.sessions.retain(|session| {
-                let cwd = session["cwd"].as_str().unwrap();
-                let basename = cwd
-                    .rsplit(['/', '\\'])
-                    .find(|part| !part.is_empty())
-                    .unwrap_or("");
-                ["title", "firstPromptPreview", "lastPromptPreview"]
-                    .iter()
-                    .filter_map(|key| text(session, key))
-                    .chain(std::iter::once(basename))
-                    .any(|value| value.to_lowercase().contains(query))
-            });
+            listing.retain_search_matches(query);
         }
         listing
             .sessions
@@ -810,7 +819,9 @@ impl SessionListings {
                     ]
                     .into_iter()
                     .filter_map(|key| {
-                        session.get_mut(key).map(|value| (key.to_owned(), value.take()))
+                        session
+                            .get_mut(key)
+                            .map(|value| (key.to_owned(), value.take()))
                     })
                     .collect(),
                 )
@@ -825,6 +836,22 @@ impl SessionListings {
             payload["providerErrors"] = Value::Array(self.errors);
         }
         payload
+    }
+
+    fn retain_search_matches(&mut self, query: &str) {
+        let mut buffer = String::new();
+        self.sessions.retain(|session| {
+            let cwd = session["cwd"].as_str().unwrap();
+            let basename = cwd
+                .rsplit(['/', '\\'])
+                .find(|part| !part.is_empty())
+                .unwrap_or("");
+            ["title", "firstPromptPreview", "lastPromptPreview"]
+                .iter()
+                .filter_map(|key| text(session, key))
+                .chain(std::iter::once(basename))
+                .any(|value| lowercase_for_search(value, &mut buffer).contains(query))
+        });
     }
 
     fn error(&mut self, provider: &str, message: String) {
@@ -906,6 +933,28 @@ mod tests {
             listing.errors,
             [
                 json!({"provider":"first","message":"Invalid providerHandleId in provider session row 1"})
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_search_matches_previews_and_only_the_cwd_basename_in_source_order() {
+        let mut listing = SessionListings {
+            sessions: vec![
+                json!({"cwd":"/other", "title":"other", "lastPromptPreview":"ΟΣ"}),
+                json!({"cwd":"/ΟΣ/other", "firstPromptPreview":"ΟΣΑ"}),
+                json!({"cwd":"C:\\root\\ΟΣ\\"}),
+                json!({"cwd":"/other", "title":"ΟΣ"}),
+            ],
+            ..SessionListings::default()
+        };
+        listing.retain_search_matches("ος");
+        assert_eq!(
+            listing.sessions,
+            [
+                json!({"cwd":"/other", "title":"other", "lastPromptPreview":"ΟΣ"}),
+                json!({"cwd":"C:\\root\\ΟΣ\\"}),
+                json!({"cwd":"/other", "title":"ΟΣ"}),
             ]
         );
     }

@@ -344,19 +344,20 @@ impl ExplorerView {
             let hot = Hot::Row(index);
             let hovered = self.hovered.as_ref() == Some(&hot);
             let pressed = self.pressed.as_ref() == Some(&hot);
-            let selected = state.selected.as_deref() == Some(row.entry.path.as_str());
+            let entry = row.entry();
+            let selected = state.selected.as_deref() == Some(entry.path.as_str());
             if hovered || pressed || selected {
                 kit.fill(cx, r, ui::sidebar_hover(p), 0.0);
             }
             let x = r.pos.x + ui::tree_row_padding_left(row.depth);
             let slot = rect(x, y + (row_h - 16.0) / 2.0, 16.0, 16.0);
-            if row.entry.is_directory() {
-                if state.is_loading(&row.entry.path) {
+            if entry.is_directory() {
+                if state.is_loading(&entry.path) {
                     ui::spinner(cx, kit, slot, 14.0, p.muted);
                 } else {
-                    ui::chevron(cx, kit, slot, state.is_expanded(&row.entry.path), p);
+                    ui::chevron(cx, kit, slot, state.is_expanded(&entry.path), p);
                 }
-            } else if let Some(texture) = images::file_icon(&row.entry.name) {
+            } else if let Some(texture) = images::file_icon(&entry.name) {
                 kit.texture(cx, slot, &texture, 0.0, 1.0);
             }
             let name_x = x + 16.0 + 8.0;
@@ -374,7 +375,7 @@ impl ExplorerView {
                     row_h,
                 ),
                 spec(Font::Regular, base, name_color),
-                &row.entry.name,
+                &entry.name,
                 0.0,
             );
             self.hits.push(r, hot);
@@ -473,7 +474,7 @@ impl ExplorerView {
                 self.pressed = hot.clone();
                 if secondary {
                     if let Some(Hot::Row(index)) = hot
-                        && let Some(entry) = state.rows().get(index).map(|row| row.entry.clone())
+                        && let Some(entry) = state.rows().get(index).map(|row| row.entry().clone())
                     {
                         state.selected = Some(entry.path.clone());
                         *changed = true;
@@ -529,12 +530,13 @@ impl ExplorerView {
                 *changed = true;
                 match hot {
                     Some(Hot::Row(index)) => {
-                        let Some(row) = state.rows().get(index).cloned() else {
+                        let Some(row) = state.rows().get(index) else {
                             return ExplorerEvent::None;
                         };
-                        state.selected = Some(row.entry.path.clone());
+                        let entry = row.entry().clone();
+                        state.selected = Some(entry.path.clone());
                         return ExplorerEvent::EntryMenu {
-                            entry: row.entry,
+                            entry,
                             at: None,
                             row: self.row_rect(index).unwrap_or_default(),
                         };
@@ -592,11 +594,12 @@ impl ExplorerView {
                 let Some(row) = state.rows().get(index).cloned() else {
                     return ExplorerEvent::None;
                 };
-                if row.entry.is_directory() {
-                    state.toggle(&row.entry.path);
+                let entry = row.entry();
+                if entry.is_directory() {
+                    state.toggle(&entry.path);
                 } else {
-                    state.selected = Some(row.entry.path.clone());
-                    return ExplorerEvent::FileSelected(row.entry);
+                    state.selected = Some(entry.path.clone());
+                    return ExplorerEvent::FileSelected(entry.clone());
                 }
             }
             _ => {}

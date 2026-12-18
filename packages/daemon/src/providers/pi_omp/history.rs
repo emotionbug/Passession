@@ -24,14 +24,29 @@ static WINDOWS_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[a-zA-Z]:[\\/]|^[/\\]{2}\?[/\\]|^\\{2}[^/\\]+[/\\][^/\\]+").unwrap()
 });
 
+#[derive(Default)]
 pub struct History {
     pub descriptor: Value,
-    pub timeline: Vec<Value>,
-    pub subagent_events: Vec<Value>,
-    /// Stream envelopes retain replay timestamps, unlike initial timeline items.
     pub events: Vec<Value>,
     /// False for a torn/invalid record, missing branch/ancestor, or missing file.
     pub complete: bool,
+}
+
+impl History {
+    pub(super) fn subagent_events(&self) -> impl Iterator<Item = &Value> {
+        self.events
+            .iter()
+            .filter(|event| event["type"] == "provider_subagent")
+            .map(|event| &event["event"])
+    }
+
+    #[cfg(test)]
+    fn timeline(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.events
+            .iter()
+            .filter(|event| event["type"] == "timeline")
+            .map(|event| &event["item"])
+    }
 }
 
 fn nonempty(value: &Value) -> Option<&str> {
@@ -344,20 +359,19 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
         }
         return Ok(journal.descriptor(path, metadata));
     }
-    describe_listing(family, path).await
+    Ok(describe_listing(family, path).await)
 }
 
 /// Discovery keeps the same bounded preview windows as OMP's session picker.
 /// A selected file is described from its actual branch when imported or reopened.
-async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
-    let (bytes, mtime) = match preview_bytes(path).await {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
+async fn describe_listing(family: &str, path: &Path) -> Option<Value> {
+    let (bytes, mtime) = preview_bytes(path).await.ok()?;
+    listing_from_bytes(family, path, &bytes, mtime)
+}
+
+fn listing_from_bytes(family: &str, path: &Path, bytes: &[u8], mtime: SystemTime) -> Option<Value> {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(PREVIEW_HEAD)]);
-    let Some(header) = header(family, &head) else {
-        return Ok(None);
-    };
+    let header = header(family, &head)?;
     let (mut head_title, mut first, mut head_model, mut head_thinking) = (None, None, None, None);
     for (index, line) in head.lines().enumerate() {
         let Some(entry) = record(line) else { continue };
@@ -424,14 +438,14 @@ async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
         config["thinkingOptionId"] = json!(thinking);
     }
     let mtime: DateTime<Utc> = mtime.into();
-    Ok(Some(json!({
+    Some(json!({
         "sessionId":header["id"], "sessionFile":path, "cwd":header["cwd"],
         "title":tail_title.or(head_title).or(omp_title).or_else(|| first.clone()),
         "firstUserMessage":first, "lastUserMessage":last,
         "lastActivityAt":iso(activity.or(fallback).unwrap_or(mtime.timestamp_millis())),
         "model":model, "thinkingOptionId":thinking, "importConfig":config,
         "header":header
-    })))
+    }))
 }
 
 fn resolve_path(value: &str, base: &Path, home: &Path) -> PathBuf {
@@ -793,7 +807,6 @@ async fn files(root: &Path, omp: bool) -> Vec<PathBuf> {
             }
         }
     }
-    out.sort();
     out
 }
 
@@ -829,10 +842,10 @@ pub async fn discover(
         if let Ok(meta) = fs::metadata(&file).await
             && let Ok(mtime) = meta.modified()
         {
-            ranked.push((file, mtime));
+            // File order breaks mtime ties, including at the scan boundary.
+            ranked.push((std::cmp::Reverse(mtime), file));
         }
     }
-    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let scan = options["scanLimit"]
         .as_u64()
         .map(|n| n as usize)
@@ -844,13 +857,15 @@ pub async fn discover(
     } else {
         None
     };
-    if options.get("scanLimit").is_some() || cwd.is_none() {
+    if (options.get("scanLimit").is_some() || cwd.is_none()) && scan < ranked.len() {
+        ranked.select_nth_unstable(scan);
         ranked.truncate(scan);
     }
+    ranked.sort_unstable();
     let mut out = Vec::new();
     let mut cwd_matches = HashMap::new();
-    for (file, _) in ranked {
-        let Some(desc) = describe_listing(family, &file).await? else {
+    for (_, file) in ranked {
+        let Some(desc) = describe_listing(family, &file).await else {
             continue;
         };
         if let Some(cwd) = cwd {
@@ -909,6 +924,7 @@ pub async fn resolve_session_file(
     }
     let root = sessions_dir(family, command, env, options).await?;
     let mut files = files(&root, true).await;
+    files.sort_unstable();
     let suffix = format!("_{handle}.jsonl");
     files.sort_by_key(|p| {
         !p.file_name()
@@ -989,11 +1005,24 @@ fn active_chain<'a>(
     (chain, complete)
 }
 
-async fn active_entries_with_coverage(
-    path: &Path,
-    active_entry_id: Option<&str>,
-) -> Result<(Vec<Value>, bool)> {
-    let content = fs::read(path).await?;
+/// Derive the picker windows and the active branch from the same open file.
+fn read_pi(path: &Path, active_entry_id: Option<&str>) -> Result<(Value, Vec<Value>, bool)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata().ok();
+    let mut content = Vec::new();
+    if let Some(meta) = &metadata {
+        content.try_reserve_exact(usize::try_from(meta.len())?)?;
+    }
+    file.read_to_end(&mut content)?;
+    let descriptor = metadata
+        .and_then(|meta| {
+            let bytes = content.get(..meta.len() as usize)?;
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            listing_from_bytes("pi", path, bytes, modified)
+        })
+        .unwrap_or(Value::Null);
     let text = String::from_utf8_lossy(&content);
     let mut complete = matches!(text, std::borrow::Cow::Borrowed(_));
     let mut entries = Vec::new();
@@ -1016,10 +1045,9 @@ async fn active_entries_with_coverage(
         active_entry_id,
         complete,
     );
-    Ok((
-        chain.into_iter().map(|i| entries[i].clone()).collect(),
-        complete,
-    ))
+    // active_chain stops at repeated IDs, so every selected entry moves only once.
+    let selected = chain.into_iter().map(|i| entries[i].take()).collect();
+    Ok((descriptor, selected, complete))
 }
 
 fn fallback_message(role: &str, value: &Value) -> Value {
@@ -1786,16 +1814,6 @@ pub async fn verified_pi_live(
     )
 }
 
-fn push_event(history: &mut History, event: Value) {
-    if event["type"] == "timeline" {
-        history.timeline.push(event["item"].clone());
-    }
-    if event["type"] == "provider_subagent" {
-        history.subagent_events.push(event.clone());
-    }
-    history.events.push(event);
-}
-
 /// Reads only `path`. The children it spawned are announced by descriptor with a
 /// `source` locator; a child transcript is read only when that child is opened.
 async fn load_inner(
@@ -1809,10 +1827,10 @@ async fn load_inner(
     if family == "omp" {
         let mut journal = match OmpJournal::open(path, active_entry_id).await {
             Ok(journal) => journal,
-            Err(error) if missing_file(&error) => return Ok(empty_history(Value::Null)),
+            Err(error) if missing_file(&error) => return Ok(History::default()),
             Err(error) => return Err(error),
         };
-        let mut history = empty_history(Value::Null);
+        let mut history = History::default();
         let mut metadata = BranchMetadata::default();
         let mut replay = OmpReplay::new(provider, bridged_tools, append_todo, false);
         for i in 0..journal.chain.len() {
@@ -1822,28 +1840,24 @@ async fn load_inner(
             } else {
                 metadata.previous_fallback = false;
             }
-            for event in replay.entry(provider, path, entry) {
-                push_event(&mut history, event);
-            }
+            history.events.extend(replay.entry(provider, path, entry));
         }
-        for event in replay.finish(provider) {
-            push_event(&mut history, event);
-        }
+        history.events.extend(replay.finish(provider));
         history.complete = journal.complete;
         history.descriptor = journal.descriptor(path, metadata).unwrap_or(Value::Null);
         return Ok(history);
     }
 
-    let descriptor = describe(family, path).await?.unwrap_or(Value::Null);
-    let mut history = empty_history(descriptor);
-    let (entries, complete) = match active_entries_with_coverage(path, active_entry_id).await {
+    let path = path.to_owned();
+    let active_entry_id = active_entry_id.map(str::to_owned);
+    let read = tokio::task::spawn_blocking(move || read_pi(&path, active_entry_id.as_deref()));
+    let (mut descriptor, entries, complete) = match read.await? {
         Ok(result) => result,
-        Err(error) if missing_file(&error) => return Ok(history),
+        Err(error) if missing_file(&error) => return Ok(History::default()),
         Err(error) => return Err(error),
     };
-    history.complete = complete && history.descriptor.is_object();
-    if history.descriptor.is_object() {
-        history.descriptor["activeBranchEntryId"] = entries
+    if descriptor.is_object() {
+        descriptor["activeBranchEntryId"] = entries
             .last()
             .map(|entry| entry["id"].clone())
             .unwrap_or(Value::Null);
@@ -1852,23 +1866,15 @@ async fn load_inner(
     if let Some(tools) = bridged_tools {
         mapper.set_bridged_tools(tools);
     }
-    for entry in &entries {
-        let (events, _) = replay_entry(&mut mapper, family, provider, entry);
-        for event in events {
-            push_event(&mut history, event);
-        }
+    let mut events = Vec::new();
+    for entry in entries {
+        events.extend(replay_entry(&mut mapper, family, provider, &entry).0);
     }
-    Ok(history)
-}
-
-fn empty_history(descriptor: Value) -> History {
-    History {
+    Ok(History {
+        complete: complete && descriptor.is_object(),
         descriptor,
-        timeline: Vec::new(),
-        subagent_events: Vec::new(),
-        events: Vec::new(),
-        complete: false,
-    }
+        events,
+    })
 }
 
 /// The context reduction a display-only OMP record stands for: the marker message of an idle
@@ -1987,9 +1993,7 @@ pub async fn child_history(
             .ok_or_else(|| anyhow!("Subagent parent has no native session file"))?;
         let parent = load_inner(family, provider, Path::new(parent), None, false, None).await?;
         parent
-            .subagent_events
-            .iter()
-            .map(|event| &event["event"])
+            .subagent_events()
             .find(|event| event["id"] == request.child_id.as_str() && event["source"].is_object())
             .map(|event| event["source"].clone())
             .ok_or_else(|| {
@@ -2470,7 +2474,7 @@ mod tests {
                 "{header}\n{first}\n\"{filler}\"\n{model}\n{thinking}\n{title}\n{last}\n{reply}\n"
             )).await?;
             for family in ["omp", "pi"] {
-                let desc = describe_listing(family, &path).await?.unwrap();
+                let desc = describe_listing(family, &path).await.unwrap();
                 assert_eq!(desc["firstUserMessage"], "first");
                 assert_eq!(desc["lastUserMessage"], "last");
                 assert_eq!(desc["lastActivityAt"], "1970-01-01T00:00:02.000Z");
@@ -2487,6 +2491,34 @@ mod tests {
                 .await?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_resume_keeps_picker_windows_separate_from_the_selected_branch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("session.jsonl");
+        let entries = [
+            json!({"type":"session","id":"s","cwd":temp.path()}),
+            json!({"type":"message","id":"first","message":{"role":"user","content":text("first")}}),
+            json!({"type":"custom","id":"head","data":"감".repeat(PREVIEW_HEAD / 3)}),
+            json!({"type":"model_change","id":"middle","provider":"p","modelId":"in-gap"}),
+            json!({"type":"custom","id":"tail","data":"감".repeat(PREVIEW_TAIL / 3)}),
+            json!({"type":"message","id":"reply","parentId":"first","message":{"role":"assistant","content":text("reply")}}),
+            json!({"type":"message","id":"other","parentId":"first","message":{"role":"user","content":text("other")}}),
+        ];
+        fs::write(&path, lines(&entries)).await?;
+        let history = load_live("pi", "pi", &path, Some("reply"), &Value::Null).await?;
+        assert!(history.complete);
+        assert_eq!(history.descriptor["firstUserMessage"], "first");
+        assert_eq!(history.descriptor["lastUserMessage"], "other");
+        assert!(history.descriptor["model"].is_null());
+        assert_eq!(history.descriptor["activeBranchEntryId"], "reply");
+        let texts: Vec<_> = history
+            .timeline()
+            .filter_map(|row| row["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["first", "reply"]);
         Ok(())
     }
 
@@ -2514,6 +2546,43 @@ mod tests {
         assert!(sessions.contains(&child));
         assert!(!sessions.contains(&log));
         assert!(files(root, false).await.contains(&log));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn omp_scan_breaks_mtime_ties_by_path_but_uuid_import_prefers_verified_suffixes()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let id = uuid::Uuid::new_v4().to_string();
+        let suffix = root.join(format!("y_{id}.jsonl"));
+        let first = root.join("a.jsonl");
+        let second = root.join("b.jsonl");
+        for (path, session_id) in [
+            (root.join(format!("z_{id}.jsonl")), id.as_str()),
+            (suffix.clone(), id.as_str()),
+            (root.join(format!("x_{id}.jsonl")), "different"),
+            (second.clone(), "second"),
+            (first.clone(), id.as_str()),
+        ] {
+            let header = json!({"type":"session","id":session_id,"cwd":root});
+            fs::write(&path, format!("{header}\n")).await?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+                )?;
+        }
+        let options = json!({"providerOptions":{"sessionDir":root},"scanLimit":2});
+        let env = BTreeMap::new();
+        let found = discover("omp", &[], &env, &options).await?;
+        let handles: Vec<_> = found.iter().map(|item| &item["providerHandleId"]).collect();
+        assert_eq!(handles, [&json!(first), &json!(second)]);
+        assert_eq!(
+            resolve_session_file("omp", &id, &[], &env, &options).await?,
+            Some(suffix)
+        );
         Ok(())
     }
 
@@ -2616,12 +2685,11 @@ mod tests {
             .unwrap()
             .expect("a complete file ending at the live leaf is authoritative");
         let texts: Vec<_> = history
-            .timeline
-            .iter()
+            .timeline()
             .filter_map(|item| item["text"].as_str())
             .collect();
         assert_eq!(texts, ["first", "one"]);
-        assert_eq!(history.timeline[0]["messageId"], "u1");
+        assert_eq!(history.timeline().next().unwrap()["messageId"], "u1");
     }
 
     #[tokio::test]
@@ -2928,8 +2996,7 @@ mod tests {
             json!(expected_leaf)
         );
         let texts: Vec<_> = history
-            .timeline
-            .iter()
+            .timeline()
             .map(|item| item["text"].as_str().unwrap_or_default())
             .collect();
         assert_eq!(texts, expected_texts);
@@ -3199,7 +3266,7 @@ mod tests {
         let history = load_with_metadata("omp", "custom", &path, None, &Value::Null)
             .await
             .unwrap();
-        assert_eq!(history.timeline.len(), 4);
+        assert_eq!(history.timeline().count(), 4);
         let mut live = Mapper::new("omp", "custom");
         live.begin_turn("turn");
         let mut timeline = Timeline::new();
@@ -3230,7 +3297,7 @@ mod tests {
             items[2]["ompRequest"],
             json!({"totalTokens":99,"durationMs":1500.0})
         );
-        for (item, replayed) in items.iter().zip(&history.timeline[1..]) {
+        for (item, replayed) in items.iter().zip(history.timeline().skip(1)) {
             assert_eq!(item.get("ompRequest"), replayed.get("ompRequest"));
         }
     }
@@ -3344,19 +3411,17 @@ mod tests {
         assert!(restored.complete);
         assert_eq!(restored.descriptor["activeBranchEntryId"], "hidden");
         assert_eq!(
-            restored.timeline.last().unwrap()["items"][0]["text"],
+            restored.timeline().next_back().unwrap()["items"][0]["text"],
             "keep"
         );
         assert!(
             restored
-                .timeline
-                .iter()
+                .timeline()
                 .any(|item| item["detail"]["text"] == "Rewind report")
         );
         assert!(
             !restored
-                .timeline
-                .iter()
+                .timeline()
                 .any(|item| item["detail"]["text"] == "Hidden recap")
         );
 
@@ -3398,7 +3463,7 @@ mod tests {
         let cleared = load_with_metadata("omp", "omp", &path, None, &Value::Null)
             .await
             .unwrap();
-        assert!(!cleared.timeline.iter().any(|item| item["type"] == "todo"));
+        assert!(!cleared.timeline().any(|item| item["type"] == "todo"));
     }
 
     #[tokio::test]
@@ -3587,7 +3652,7 @@ mod tests {
             );
             assert_eq!(
                 childless,
-                expected.subagent_events.is_empty(),
+                expected.subagent_events().next().is_none(),
                 "case {index}"
             );
         }
@@ -3662,11 +3727,7 @@ mod tests {
         let history = load_live("omp", "custom-omp", &parent, None, &Value::Null)
             .await
             .unwrap();
-        let children: Vec<_> = history
-            .subagent_events
-            .iter()
-            .map(|e| &e["event"])
-            .collect();
+        let children: Vec<_> = history.subagent_events().collect();
         assert_eq!(children.len(), 4);
         for (child, (id, title, status)) in children.iter().zip([
             ("Exact.Child", "scout", "completed"),
@@ -3717,14 +3778,8 @@ mod tests {
             .await
             .unwrap();
         let children: Vec<_> = history
-            .subagent_events
-            .iter()
-            .map(|e| {
-                (
-                    e["event"]["id"].as_str().unwrap(),
-                    e["event"]["status"].as_str().unwrap(),
-                )
-            })
+            .subagent_events()
+            .map(|e| (e["id"].as_str().unwrap(), e["status"].as_str().unwrap()))
             .collect();
         assert_eq!(
             children,
@@ -3962,17 +4017,8 @@ mod tests {
             .await
             .unwrap();
         assert!(history.complete);
-        assert!(
-            history
-                .timeline
-                .iter()
-                .any(|item| item["text"] == "parent text")
-        );
-        let descriptors: Vec<_> = history
-            .subagent_events
-            .iter()
-            .map(|e| &e["event"])
-            .collect();
+        assert!(history.timeline().any(|item| item["text"] == "parent text"));
+        let descriptors: Vec<_> = history.subagent_events().collect();
         assert!(
             descriptors.iter().all(|e| e["type"] == "upsert"),
             "{descriptors:?}"
@@ -4038,12 +4084,15 @@ mod tests {
         let history = load_live("omp", "omp", &parent, None, &Value::Null)
             .await
             .unwrap();
-        assert!(child_rows(&history.subagent_events).next().is_none());
+        assert!(history.subagent_events().all(|e| e["type"] != "timeline"));
         let standalone = load_live("omp", "omp", &path, None, &Value::Null)
             .await
             .unwrap();
-        assert_eq!(standalone.timeline[0]["type"], "user_message");
-        let source = history.subagent_events[0]["event"]["source"].clone();
+        assert_eq!(
+            standalone.timeline().next().unwrap()["type"],
+            "user_message"
+        );
+        let source = history.subagent_events().next().unwrap()["source"].clone();
         let mut grand_source = Value::Null;
         for source in [source, Value::Null] {
             let events = child_history("omp", "omp", &request("child-a", &parent, source))
@@ -4199,16 +4248,11 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            history
-                .subagent_events
-                .iter()
-                .all(|e| e["event"]["type"] != "timeline"),
+            history.subagent_events().all(|e| e["type"] != "timeline"),
             "parent recovery never replays the child file"
         );
         let source = history
-            .subagent_events
-            .iter()
-            .map(|e| &e["event"])
+            .subagent_events()
             .find(|e| e["id"] == "spawn" && e["source"].is_object())
             .expect("child file attached")["source"]
             .clone();

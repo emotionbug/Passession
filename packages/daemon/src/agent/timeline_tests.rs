@@ -117,11 +117,45 @@ fn tool_merge_keeps_known_details_opaque_metadata_and_terminal_error_rules() {
     existing["error"] = json!({"content":"failed"});
     existing["metadata"] = json!({"a":1,"clear":true});
     let incoming = json!({"type":"tool_call","callId":"call","status":"completed","detail":{"type":"unknown","input":null},"metadata":{"b":2,"clear":null}});
-    let merged = merge_tool_items(&existing, &incoming);
-    assert_eq!(merged["detail"]["type"], "read");
-    assert_eq!(merged["error"], Value::Null);
-    assert_eq!(merged["metadata"], json!({"a":1,"clear":null,"b":2}));
-    assert_eq!(merged["opaque"], json!({"keep":true}));
+    merge_tool_items(&mut existing, incoming);
+    assert_eq!(existing["detail"]["type"], "read");
+    assert_eq!(existing["error"], Value::Null);
+    assert_eq!(existing["metadata"], json!({"a":1,"clear":null,"b":2}));
+    assert_eq!(existing["opaque"], json!({"keep":true}));
+    merge_tool_items(&mut existing, json!({"status":"failed","metadata":null}));
+    assert!(existing.get("error").is_none());
+    assert_eq!(existing["metadata"]["b"], 2);
+}
+#[test]
+fn replay_keeps_plugin_anchor_and_uses_only_the_newest_snapshot() {
+    let update = |seq, title| {
+        json!({"seq":seq,"item":{
+            "type":"plugin","pluginId":"editor","id":"tab","title":title
+        }})
+    };
+    let mut initial = update(1, "old");
+    initial["item"]["obsolete"] = json!(true);
+    let rows = project_rows(
+        [
+            initial,
+            json!({"seq":2,"item":{"type":"user_message","text":"between"}}),
+            update(3, "updated"),
+            update(4, "latest"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(rows[0]["seqStart"], 1);
+    assert_eq!(rows[0]["seqEnd"], 4);
+    assert_eq!(rows[0]["item"]["title"], "latest");
+    assert!(rows[0]["item"].get("obsolete").is_none());
+    assert_eq!(
+        rows[0]["sourceSeqRanges"],
+        json!([
+            {"startSeq":1,"endSeq":1},{"startSeq":3,"endSeq":4}
+        ])
+    );
+    assert_eq!(rows[0]["collapsed"], json!(["identity"]));
+    assert_eq!(rows[1]["item"]["text"], "between");
 }
 #[test]
 fn tool_identity_does_not_merge_across_turns() {

@@ -38,12 +38,11 @@ fn utf16_suffix(text: &str, limit: usize) -> &str {
     &text[start..]
 }
 fn projected(items: &[Value]) -> Vec<Value> {
-    let rows: Vec<Value> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| json!({"seq":i+1,"timestamp":"","item":item}))
-        .collect();
-    project_rows(&rows)
+    project_rows(items.iter().enumerate().map(|(i, item)| {
+        let mut row = json!({"seq":i+1,"timestamp":""});
+        row["item"] = item.clone();
+        row
+    }))
 }
 fn push(entries: &mut Vec<Value>, text: String) {
     let mut entry = json!({});

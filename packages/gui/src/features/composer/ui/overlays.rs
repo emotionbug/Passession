@@ -898,9 +898,17 @@ impl ComposerPanel {
             return;
         };
         let profiles_supported = self.profiles_supported(ui);
-        let query = self.st.search_text.clone();
-        let picks = self.ctl_ref().model_picks(ui);
-        let view = state.build(self.ctl_ref(), &query, profiles_supported, &picks);
+        let picks = if matches!(state.page(), Page::Root | Page::Models) {
+            self.ctl_ref().model_picks(ui)
+        } else {
+            Default::default()
+        };
+        let view = state.build(
+            self.ctl_ref(),
+            &self.st.search_text,
+            profiles_supported,
+            picks,
+        );
         let rows = std::mem::take(&mut state.rows);
         self.st.overlay = Some(Overlay::Sheet(state));
         let error = self.sheet_feature_error();

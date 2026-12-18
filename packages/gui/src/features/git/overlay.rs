@@ -216,8 +216,52 @@ enum SheetKind {
         title: String,
         files: Vec<Value>,
         selected: Option<String>,
-        collapsed: HashSet<String>,
+        tree: JumpTree,
     },
+}
+
+/// The sheet owns one immutable snapshot. Hits index its sorted rows, while
+/// collapsing a directory only changes which rows occupy the viewport.
+struct JumpTree {
+    rows: Vec<TreeRow>,
+    visible: Vec<usize>,
+    collapsed: HashSet<String>,
+}
+
+impl JumpTree {
+    fn new(files: &[Value]) -> Self {
+        let collapsed = HashSet::new();
+        let rows = changed_tree_rows(files, &collapsed);
+        Self {
+            visible: (0..rows.len()).collect(),
+            rows,
+            collapsed,
+        }
+    }
+
+    fn toggle(&mut self, index: usize) {
+        let TreeRow::Folder { path, .. } = &self.rows[index] else {
+            return;
+        };
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.clone());
+        }
+        self.visible.clear();
+        let mut hidden_below = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            let depth = match row {
+                TreeRow::Folder { depth, .. } | TreeRow::File { depth, .. } => *depth,
+            };
+            if hidden_below.is_some_and(|parent| depth > parent) {
+                continue;
+            }
+            self.visible.push(index);
+            hidden_below = match row {
+                TreeRow::Folder { path, .. } if self.collapsed.contains(path) => Some(depth),
+                _ => None,
+            };
+        }
+    }
 }
 
 struct Sheet<P> {
@@ -452,9 +496,9 @@ impl<P> OverlayHost<P> {
                 selected,
             } => SheetKind::Tree {
                 title,
+                tree: JumpTree::new(&files),
                 files,
                 selected,
-                collapsed: HashSet::new(),
             },
         };
         self.sheet = Some(Sheet { purpose, kind });
@@ -654,19 +698,15 @@ impl<P> OverlayHost<P> {
     /// A folder row toggles (the transient collapsed set); a file row answers its path.
     fn tap_row(&mut self, cx: &mut Cx, index: usize) -> Option<OverlayResult<P>> {
         let Some(Sheet {
-            kind: SheetKind::Tree {
-                files, collapsed, ..
-            },
+            kind: SheetKind::Tree { files, tree, .. },
             ..
         }) = self.sheet.as_mut()
         else {
             return None;
         };
-        match changed_tree_rows(files, collapsed).get(index)? {
-            TreeRow::Folder { path, .. } => {
-                if !collapsed.remove(path) {
-                    collapsed.insert(path.clone());
-                }
+        match tree.rows.get(index)? {
+            TreeRow::Folder { .. } => {
+                tree.toggle(index);
                 self.changed = true;
                 None
             }
@@ -730,9 +770,8 @@ impl<P> OverlayHost<P> {
         self.hits
             .push(rect(0.0, 0.0, window.x, window.y), SheetHit::Backdrop);
         let icons_pending = match &sheet.kind {
-            SheetKind::Comment { title, subtitle } => {
-                let (title, subtitle) = (title.clone(), subtitle.clone());
-                self.draw_comment(cx, paint, window, compact, &title, &subtitle, input);
+            SheetKind::Comment { .. } => {
+                self.draw_comment(cx, paint, window, compact, input);
                 false
             }
             SheetKind::Tree { .. } => self.draw_tree(cx, paint, window, compact),
@@ -809,11 +848,13 @@ impl<P> OverlayHost<P> {
         paint: &mut GitPaint,
         card: Rect,
         top: f64,
-        title: &str,
-        subtitle: Option<&str>,
-    ) -> f64 {
+        height: f64,
+    ) {
+        let (title, subtitle) = match &self.sheet.as_ref().expect("open sheet").kind {
+            SheetKind::Comment { title, subtitle } => (title, Some(subtitle)),
+            SheetKind::Tree { title, .. } => (title, None),
+        };
         let colors = palette();
-        let height = Self::header_height(cx, paint, subtitle.is_some());
         let row = rect(
             card.pos.x + 24.0,
             top + 16.0,
@@ -865,20 +906,16 @@ impl<P> OverlayHost<P> {
             rect(card.pos.x, top + height - 1.0, card.size.x, 1.0),
             colors.surface2,
         );
-        height
     }
 
     /// Original `_ReviewCommentSheet` in `SheetContents`: the 5–12 line field
     /// (ui 14 at 1.4) in 24px body insets, then Cancel and the primary Save.
-    #[allow(clippy::too_many_arguments)]
     fn draw_comment(
         &mut self,
         cx: &mut Cx2d,
         paint: &mut GitPaint,
         window: DVec2,
         compact: bool,
-        title: &str,
-        subtitle: &str,
         input: &mut TextInput,
     ) {
         let colors = palette();
@@ -901,7 +938,7 @@ impl<P> OverlayHost<P> {
         let field_height = lines * line + 24.0;
         let content = header + 24.0 + field_height + 24.0 + footer;
         let (card, top) = self.sheet_frame(cx, paint, window, compact, content);
-        let header = self.draw_header(cx, paint, card, top, title, Some(subtitle));
+        self.draw_header(cx, paint, card, top, header);
         let field = rect(
             card.pos.x + 24.0,
             top + header + 24.0,
@@ -1041,55 +1078,50 @@ impl<P> OverlayHost<P> {
         window: DVec2,
         compact: bool,
     ) -> bool {
+        let header = Self::header_height(cx, paint, false);
+        let list_height = (window.y * 0.6).round();
+        let (card, top) = self.sheet_frame(cx, paint, window, compact, header + list_height);
+        self.draw_header(cx, paint, card, top, header);
         let Some(Sheet {
             kind:
                 SheetKind::Tree {
-                    title,
                     files,
                     selected,
-                    collapsed,
+                    tree,
+                    ..
                 },
             ..
         }) = &self.sheet
         else {
             return false;
         };
-        let (title, files, selected, collapsed) = (
-            title.clone(),
-            files.clone(),
-            selected.clone(),
-            collapsed.clone(),
-        );
-        let header = Self::header_height(cx, paint, false);
-        let list_height = (window.y * 0.6).round();
-        let (card, top) = self.sheet_frame(cx, paint, window, compact, header + list_height);
-        let header = self.draw_header(cx, paint, card, top, &title, None);
         let list = rect(
             card.pos.x,
             top + header,
             card.size.x,
             list_height.min(card.pos.y + card.size.y - top - header),
         );
-        let rows = changed_tree_rows(&files, &collapsed);
         self.list_rect = list;
         let metrics = tree_row_metrics(cx, paint);
         let row_height = metrics.height(tree_row_height(compact), 4.0, 16.0);
-        self.content_height = 8.0 + rows.len() as f64 * row_height + 32.0;
+        self.content_height = 8.0 + tree.visible.len() as f64 * row_height + 32.0;
         self.scroll = self
             .scroll
             .clamp(0.0, (self.content_height - list.size.y).max(0.0));
         paint.begin_clip(cx, list);
         let mut pending = false;
-        for (index, row) in rows.iter().enumerate() {
+        let first = ((self.scroll - 8.0) / row_height).floor().max(0.0) as usize;
+        for (pos, &index) in tree.visible.iter().enumerate().skip(first) {
             let band = rect(
                 list.pos.x + 12.0,
-                list.pos.y + 8.0 + index as f64 * row_height - self.scroll,
+                list.pos.y + 8.0 + pos as f64 * row_height - self.scroll,
                 list.size.x - 12.0 - 24.0,
                 row_height,
             );
-            if band.pos.y + band.size.y < list.pos.y || band.pos.y > list.pos.y + list.size.y {
-                continue;
+            if band.pos.y > list.pos.y + list.size.y {
+                break;
             }
+            let row = &tree.rows[index];
             let path = match row {
                 TreeRow::Folder { path, .. } => path.as_str(),
                 TreeRow::File { index, .. } => text(&files[*index], "path"),
@@ -1102,8 +1134,8 @@ impl<P> OverlayHost<P> {
                 band,
                 metrics,
                 row,
-                &files,
-                &collapsed,
+                files,
+                &tree.collapsed,
                 hovered,
                 selected.as_deref() == Some(path),
             ) {
@@ -1119,6 +1151,31 @@ impl<P> OverlayHost<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_tree_preserves_nested_collapses_and_file_targets() {
+        let files = [
+            serde_json::json!({"path":"root.txt"}),
+            serde_json::json!({"path":"src/lib/a.rs"}),
+            serde_json::json!({"path":"src/main.rs"}),
+        ];
+        let mut tree = JumpTree::new(&files);
+        tree.toggle(1);
+        tree.toggle(0);
+        assert_eq!(tree.visible, [0, 4]);
+        assert_eq!(
+            tree.rows[tree.visible[1]],
+            TreeRow::File { index: 0, depth: 0 }
+        );
+        tree.toggle(0);
+        assert_eq!(tree.visible, [0, 1, 3, 4]);
+        assert_eq!(
+            tree.rows[tree.visible[2]],
+            TreeRow::File { index: 2, depth: 1 }
+        );
+        tree.toggle(1);
+        assert_eq!(tree.visible, [0, 1, 2, 3, 4]);
+    }
 
     #[test]
     fn deleting_comment_text_still_requires_discard_confirmation() {

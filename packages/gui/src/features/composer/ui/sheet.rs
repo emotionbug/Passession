@@ -13,7 +13,7 @@ use crate::features::composer::model_picks::{
     search, sections, starts_collapsed,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -261,13 +261,21 @@ impl SheetState {
         ctl: &Controller,
         query: &str,
         profiles_supported: bool,
-        picks: &ModelPicks,
+        picks: ModelPicks,
     ) -> SheetView {
         let recovery = ctl.model_recovery();
         let profiles_supported = profiles_supported && !recovery;
         let config = self.config(ctl);
-        let features = ctl.features();
-        let modes = self.modes(ctl, &config);
+        let page = self.page();
+        let searchable = matches!(page, Page::Root | Page::Models);
+        let query = query.trim();
+        let root = page == Page::Root && query.is_empty();
+        let features = if root { ctl.features() } else { Vec::new() };
+        let modes = if root || page == Page::Mode {
+            self.modes(ctl, &config)
+        } else {
+            Vec::new()
+        };
         let providers: &[Value] = &ctl.providers;
         let model = ControlsModel {
             providers,
@@ -275,34 +283,29 @@ impl SheetState {
             modes: &modes,
             features: &features,
         };
-        let (select_model, loading_label, error_label, unknown, extra_high) = labels();
-        let model_labels = ModelLabels {
-            select_model: &select_model,
-            loading: &loading_label,
-            error: &error_label,
-            thinking_unknown: &unknown,
-            extra_high: &extra_high,
-        };
-        let page = self.page();
         let scope = self.scope(&config);
         let qualified = scope.is_none() && providers.len() > 1;
         // The model in use counts as recent, so the quick switch is never empty.
-        let current = if recovery {
+        let current = if recovery || !searchable {
             None
         } else {
             model
                 .selected_model()
                 .map(|m| ModelRef::new(owned(get(&config, "provider")), owned(get(m, "id"))))
         };
-        let seeded = picks.clone().seeded(current.as_ref());
-        let picks = &seeded;
+        let picks = picks.seeded(current.as_ref());
+        let mut profiles = HashMap::new();
+        if profiles_supported && searchable && !root {
+            for profile in &ctl.profiles {
+                let key = (s(get(profile, "provider")), s(get(profile, "model")));
+                profiles.entry(key).or_insert((profile, 0)).1 += 1;
+            }
+        }
         let rc = RowCtx {
-            ctl,
-            picks,
+            profiles,
+            favorites: picks.favorites.iter().collect(),
             selected: current,
         };
-        let query = query.trim().to_lowercase();
-        let searchable = matches!(page, Page::Root | Page::Models);
         let mut view = SheetView {
             title: match page {
                 Page::Root => t("modelSelector.selectModel"),
@@ -333,15 +336,15 @@ impl SheetState {
                 profiles: profiles_supported,
                 section: "search",
             };
-            for pick in search(providers, picks, scope, &query) {
-                rows.push(model_row(&rc, &pick, flags));
+            for pick in search(providers, &picks, scope, query) {
+                rows.push(model_row(&rc, pick, flags));
             }
             if rows.is_empty() {
                 view.empty = Some((
                     "search",
                     t_args(
                         "modelSelector.noMatchesForQuery",
-                        &[("query", query.as_str())],
+                        &[("query", &query.to_lowercase())],
                     ),
                 ));
             }
@@ -351,8 +354,7 @@ impl SheetState {
         match page {
             Page::Root => {
                 let profiles = self.profile_rows(&mut rows, ctl, &config, profiles_supported);
-                let sections = sections(providers, picks, scope);
-                if let Some((kind, quick)) = quick_switch(&sections) {
+                if let Some((kind, quick)) = quick_switch(providers, &picks, scope) {
                     if !rows.is_empty() {
                         rows.push(Row::divider());
                     }
@@ -365,14 +367,14 @@ impl SheetState {
                         profiles: false,
                         section: "quick",
                     };
-                    for pick in &quick {
+                    for pick in quick {
                         rows.push(model_row(&rc, pick, flags));
                     }
                 }
                 if !rows.is_empty() {
                     rows.push(Row::divider());
                 }
-                settings_rows(&mut rows, &model, &model_labels, &features);
+                settings_rows(&mut rows, &model);
                 // With no profiles yet, creating one stays offered below the controls.
                 if profiles == 0 && profiles_supported {
                     rows.push(Row::divider());
@@ -384,7 +386,7 @@ impl SheetState {
                 }
             }
             Page::Models => {
-                let sections = sections(providers, picks, scope);
+                let sections = sections(providers, &picks, scope);
                 if sections.groups.is_empty() {
                     if ctl.providers_loaded {
                         view.empty = Some(("bot", t("modelSelector.noProviders")));
@@ -399,13 +401,13 @@ impl SheetState {
                 };
                 if !sections.favorites.is_empty() {
                     rows.push(Row::heading(t("modelSelector.favorites")));
-                    for pick in &sections.favorites {
+                    for pick in sections.favorites {
                         rows.push(model_row(&rc, pick, pinned("favorites")));
                     }
                 }
                 if !sections.recents.is_empty() {
                     rows.push(Row::heading(t("modelSelector.recent")));
-                    for pick in &sections.recents {
+                    for pick in sections.recents {
                         rows.push(model_row(&rc, pick, pinned("recent")));
                     }
                 }
@@ -418,6 +420,7 @@ impl SheetState {
                 }
             }
             Page::Thinking => {
+                let extra_high = t("agentControls.thinking.extraHigh");
                 let options = model.thinking_options();
                 let selected = model.selected_thinking(options).map(|o| &o["id"]);
                 for option in options {
@@ -591,18 +594,21 @@ impl SheetState {
             section: "group",
         };
         for entry in &group.models {
-            rows.push(model_row(rc, &Pick::ready(group.provider, entry), flags));
+            rows.push(model_row(rc, Pick::ready(group.provider, entry), flags));
         }
     }
 }
 
 /// The root page's control rows: model (opens the full list), thinking, mode, features.
-fn settings_rows(
-    rows: &mut Vec<Row>,
-    model: &ControlsModel,
-    labels: &ModelLabels,
-    features: &[Value],
-) {
+fn settings_rows(rows: &mut Vec<Row>, model: &ControlsModel) {
+    let (select_model, loading_label, error_label, unknown, extra_high) = labels();
+    let labels = ModelLabels {
+        select_model: &select_model,
+        loading: &loading_label,
+        error: &error_label,
+        thinking_unknown: &unknown,
+        extra_high: &extra_high,
+    };
     let provider = owned(get(model.config, "provider"));
     let mut row = Row::new(t("modelSelector.model"));
     row.leading = Leading::Provider(
@@ -612,30 +618,32 @@ fn settings_rows(
             .map(|entry| owned(get(entry, "iconSvg")))
             .unwrap_or_default(),
     );
-    row.value = model.selected_model_label(labels);
+    row.value = model.selected_model_label(&labels);
     if let Some(name) = model.config["_ompModelPreset"].as_str() {
         row.description = t_args("agentControls.omp.preset", &[("name", name)]);
     }
     row.chevron = true;
     row.action = Some(RowAction::OpenModels);
     rows.push(row);
-    if !model.thinking_options().is_empty() {
+    let options = model.thinking_options();
+    if !options.is_empty() {
         let mut row = Row::new(t("agentControls.thinking.title"));
         row.leading = Leading::Icon("brain");
-        row.value = model.thinking_label(labels);
+        row.value = model.thinking_label(options, &labels);
         row.chevron = true;
         row.action = Some(RowAction::Push(Page::Thinking));
         rows.push(row);
     }
     if !model.modes.is_empty() {
         let mut row = Row::new(t("agentControls.mode.title"));
-        row.leading = Leading::Icon(mode_icon(model.selected_mode()));
-        row.value = format_agent_mode_label(model.selected_mode().unwrap_or(&Value::Null));
+        let mode = model.selected_mode();
+        row.leading = Leading::Icon(mode_icon(mode));
+        row.value = format_agent_mode_label(mode.unwrap_or(&Value::Null));
         row.chevron = true;
         row.action = Some(RowAction::Push(Page::Mode));
         rows.push(row);
     }
-    for feature in features {
+    for feature in model.features {
         let kind = s(get(feature, "type"));
         if kind != "toggle" && kind != "select" {
             continue;
@@ -668,17 +676,16 @@ fn settings_rows(
     }
 }
 
-/// What every model row of one build reads: the controller (profiles), the saved picks and
-/// the model in use.
+/// Look up the favorite star and matching profile count once per displayed model.
 struct RowCtx<'a> {
-    ctl: &'a Controller,
-    picks: &'a ModelPicks,
+    profiles: HashMap<(&'a str, &'a str), (&'a Value, usize)>,
+    favorites: HashSet<&'a ModelRef>,
     selected: Option<ModelRef>,
 }
 
-fn model_row(rc: &RowCtx, pick: &Pick, flags: RowFlags) -> Row {
-    let provider_id = pick.r.provider.clone();
-    let model_id = pick.r.model.clone();
+fn model_row(rc: &RowCtx, pick: Pick, flags: RowFlags) -> Row {
+    let provider_id = &pick.r.provider;
+    let model_id = &pick.r.model;
     let mut row = Row::new(pick.label());
     row.leading = Leading::Provider(provider_id.clone(), pick.provider_icon());
     row.check_slot = true;
@@ -717,50 +724,32 @@ fn model_row(rc: &RowCtx, pick: &Pick, flags: RowFlags) -> Row {
             row.description = format!("{qualifier}{}", t("modelSelector.unavailable"));
         }
     }
-    let favorite = rc.picks.is_favorite(&provider_id, &model_id);
-    row.trailing.push(Trailing {
-        icon: "star",
-        action: RowAction::ToggleFavorite {
-            provider: provider_id.clone(),
-            model: model_id.clone(),
-        },
-        label: t(if favorite {
-            "modelSelector.removeFavorite"
-        } else {
-            "modelSelector.addFavorite"
-        }),
-        active: favorite,
-    });
+    let favorite = rc.favorites.contains(&pick.r);
     // model-browser.tsx SelectableModelRow profileAction.
-    if flags.profiles && pick.selectable() && !model_id.is_empty() {
-        let profiled: Vec<&Value> = rc
-            .ctl
-            .profiles
-            .iter()
-            .filter(|p| s(get(p, "provider")) == provider_id && s(get(p, "model")) == model_id)
-            .collect();
-        row.trailing.push(match profiled.len() {
-            0 => Trailing {
+    let profile_action = if flags.profiles && pick.selectable() && !model_id.is_empty() {
+        let key = (provider_id.as_str(), model_id.as_str());
+        Some(match rc.profiles.get(&key).copied() {
+            None => Trailing {
                 icon: "plus",
                 action: RowAction::CreateProfileFromModel(serde_json::json!({
                     "provider": provider_id,
                     "model": model_id,
-                    "name": pick.label(),
+                    "name": row.label,
                 })),
                 label: t("modelSelector.createProfileFromModel"),
                 active: false,
             },
-            1 => Trailing {
+            Some((profile, 1)) => Trailing {
                 icon: "pencil",
-                action: RowAction::EditProfile(profiled[0].clone()),
+                action: RowAction::EditProfile(profile.clone()),
                 label: t_args(
                     "modelSelector.editProfileLabel",
-                    &[("name", s(get(profiled[0], "name")))],
+                    &[("name", s(get(profile, "name")))],
                 ),
                 active: false,
             },
-            n => {
-                let count = n.to_string();
+            Some((_, count)) => {
+                let count = count.to_string();
                 Trailing {
                     icon: "pencil",
                     action: RowAction::OpenProfiles,
@@ -771,8 +760,24 @@ fn model_row(rc: &RowCtx, pick: &Pick, flags: RowFlags) -> Row {
                     active: false,
                 }
             }
-        });
-    }
+        })
+    } else {
+        None
+    };
+    row.trailing.push(Trailing {
+        icon: "star",
+        action: RowAction::ToggleFavorite {
+            provider: pick.r.provider,
+            model: pick.r.model,
+        },
+        label: t(if favorite {
+            "modelSelector.removeFavorite"
+        } else {
+            "modelSelector.addFavorite"
+        }),
+        active: favorite,
+    });
+    row.trailing.extend(profile_action);
     row
 }
 
@@ -795,8 +800,7 @@ mod tests {
         ]})]);
         let mut sheet = SheetState::new(&ctl);
         sheet.push(Page::Thinking);
-        let picks = ModelPicks::default();
-        sheet.build(&ctl, "", true, &picks);
+        sheet.build(&ctl, "", true, ModelPicks::default());
         let selected = |s: &SheetState| {
             s.rows
                 .iter()
@@ -815,13 +819,51 @@ mod tests {
             features: &[],
         };
         sheet.config = Some(model.with_model("custom", "local/two"));
-        sheet.build(&ctl, "", true, &picks);
+        sheet.build(&ctl, "", true, ModelPicks::default());
         assert_eq!(selected(&sheet), ["new"]);
         ctl.agent.agent = json!({"provider":"custom","runtimeInfo":{"model":"local/two",
             "extra":{"ompThinkingOptions":[]}}})
         .into();
-        sheet.build(&ctl, "", true, &picks);
+        sheet.build(&ctl, "", true, ModelPicks::default());
         assert!(sheet.rows.is_empty());
+    }
+
+    #[test]
+    fn search_rows_follow_profile_counts_and_favorites_across_refreshes() {
+        let mut ctl = Controller::new(0);
+        ctl.agent.agent = json!({"provider":"p","model":"first"}).into();
+        ctl.providers = Rc::from([json!({"provider":"p","models":[
+            {"id":"first","label":"First model"},
+            {"id":"second","label":"Second model"}
+        ]})]);
+        let profile = json!({"provider":"p","model":"second","name":"Profile"});
+        ctl.profiles = vec![
+            profile.clone(),
+            json!({"provider":"other","model":"second"}),
+        ];
+        let mut sheet = SheetState::new(&ctl);
+        let picks = ModelPicks {
+            favorites: vec![ModelRef::new("p", "second")],
+            recents: Vec::new(),
+        };
+        sheet.build(&ctl, "MODEL", true, picks);
+        let [second, first] = sheet.rows.as_slice() else {
+            panic!("expected one search row per model");
+        };
+        assert!(second.trailing[0].active);
+        assert_eq!(second.trailing[1].action, RowAction::EditProfile(profile));
+        assert!(first.selected);
+        assert_eq!(
+            first.trailing[1].action,
+            RowAction::CreateProfileFromModel(
+                json!({"provider":"p","model":"first","name":"First model"})
+            )
+        );
+        ctl.profiles
+            .push(json!({"provider":"p","model":"second","name":"More"}));
+        sheet.build(&ctl, "second", true, ModelPicks::default());
+        assert!(!sheet.rows[0].trailing[0].active);
+        assert_eq!(sheet.rows[0].trailing[1].action, RowAction::OpenProfiles);
     }
 
     #[test]
@@ -856,8 +898,7 @@ mod tests {
 
         let mut sheet = SheetState::new(&ctl);
         assert_eq!(sheet.page(), Page::Models);
-        let picks = ModelPicks::default();
-        let view = sheet.build(&ctl, "", true, &picks);
+        let view = sheet.build(&ctl, "", true, ModelPicks::default());
         assert!(!view.back);
         let choices: Vec<_> = sheet
             .rows
@@ -875,11 +916,16 @@ mod tests {
         // When the daemon does not have a stored model ID, the catalog default
         // is still just an option, not a selected replacement.
         std::sync::Arc::make_mut(&mut ctl.agent.agent)["model"] = Value::Null;
-        sheet.build(&ctl, "", true, &picks);
+        sheet.build(&ctl, "", true, ModelPicks::default());
         assert!(sheet.rows.iter().all(|row| !row.selected));
 
         ctl.providers = Rc::from([other]);
-        assert!(sheet.build(&ctl, "", true, &picks).empty.is_some());
+        assert!(
+            sheet
+                .build(&ctl, "", true, ModelPicks::default())
+                .empty
+                .is_some()
+        );
         assert!(sheet.rows.is_empty());
 
         ctl.agent.agent = json!({"preparation":{"status":"failed"}}).into();

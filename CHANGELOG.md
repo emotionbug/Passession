@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.78 - 2026-12-19
 
 ### Added
 
@@ -8,6 +8,8 @@
 
 ### Changed
 
+- Long conversations use less memory when loading earlier messages and updating large tool outputs. Reopening Pi, OMP and Claude Code sessions also does less work.
+- Session search and model selection do less work on large catalogs. The file explorer and Git change list reuse more of the existing view when browsing large workspaces.
 - OMP 19.7.1 agents support `/reload`, including `tree` for live subagents and `keep` to preserve the prompt cache. `/refresh` and `/reload-plugins` still work without interrupting the conversation.
 - OMP tool approvals appear below the call they control, including the enclosing Eval or Bash call for nested tools. `psess inspect` shows the call IDs so you can tell simultaneous requests apart.
 

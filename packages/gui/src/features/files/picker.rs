@@ -866,7 +866,7 @@ impl PickerView {
                 cx,
                 rect(name_x, y, chevron_x - 8.0 - name_x, row_h),
                 spec(Font::Regular, base, p.foreground),
-                &row.entry.name,
+                &row.entry().name,
                 0.0,
             );
             kit.icon(
@@ -1326,7 +1326,7 @@ impl PickerView {
                     && let Some(row) = state.rows().get(index)
                 {
                     self.pressed = None;
-                    return PickerEvent::Selected(state.child_directory(&row.entry));
+                    return PickerEvent::Selected(state.child_directory(row.entry()));
                 }
             }
             Hit::FingerUp(fe) => {
@@ -1413,7 +1413,7 @@ impl PickerView {
             }
             KeyCode::ReturnKey | KeyCode::NumpadEnter => {
                 if let Some(row) = self.highlight.and_then(|index| state.rows().get(index)) {
-                    let target = state.child_directory(&row.entry);
+                    let target = state.child_directory(row.entry());
                     state.navigate(&target, true);
                 }
             }
@@ -1450,7 +1450,7 @@ impl PickerView {
             Hot::Refresh if !state.refreshing() => state.refresh(),
             Hot::Row(index) => {
                 if let Some(row) = state.rows().get(index) {
-                    let target = state.child_directory(&row.entry);
+                    let target = state.child_directory(row.entry());
                     state.navigate(&target, true);
                 }
             }

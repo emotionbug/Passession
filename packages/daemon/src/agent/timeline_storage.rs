@@ -1841,7 +1841,7 @@ fn project_row(
     row: Value,
     batch: Option<(&Connection, &mut Vec<RowUndo>)>,
 ) -> Result<()> {
-    let row = super::canonical(row);
+    let mut row = super::canonical(row);
     let id = super::identity(&row);
     // A lifecycle update of a tool or plugin row older than the resident tail
     // merges into its stored row in place; the tail is unchanged.
@@ -1871,7 +1871,7 @@ fn project_row(
         _ => None,
     };
     if let Some((position, mut stored)) = stored
-        && super::merge_identity(&mut stored, &row)
+        && super::merge_identity(&mut stored, &mut row)
     {
         timeline.next_seq += 1;
         let committed = serde_json::to_string(&stored)

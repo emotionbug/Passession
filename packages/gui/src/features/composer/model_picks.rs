@@ -7,10 +7,11 @@
 //! `{ "provider": "<id>", "model": "<id>" }`. Favorites survive a model leaving the catalog
 //! (they show as unavailable until unpinned); recents only ever show what can be picked now.
 
+use super::agent_form::selectable;
 use super::controls_model::{model_label, models_of};
 use super::json::*;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Client preference holding the per-host favorites and recents.
 pub const MODEL_PICKS_KEY: &str = "modelSelectorPicks";
@@ -148,7 +149,7 @@ pub fn provider_state(provider: &Value) -> ProviderState {
     if get(provider, "enabled") == &Value::Bool(false) {
         return ProviderState::Disabled;
     }
-    if !models_of(provider).is_empty() {
+    if selectable(provider).next().is_some() {
         return ProviderState::Ready;
     }
     let status = s(get(provider, "status"));
@@ -213,68 +214,104 @@ impl<'a> Pick<'a> {
             .map(|p| owned(get(p, "iconSvg")))
             .unwrap_or_default()
     }
+}
 
-    /// Case-insensitive match of a lowercased query on label, id, provider and description.
-    fn matches(&self, query: &str) -> bool {
-        let description = self.model.map_or("", |m| s(get(m, "description")));
-        [
-            self.label().as_str(),
-            self.r.model.as_str(),
-            self.provider_label(),
-            description,
-        ]
-        .iter()
-        .any(|field| field.to_lowercase().contains(query))
+/// Remember only requested IDs, not the whole catalog. An unresolved pin keeps its
+/// original position among other unavailable pins; a loading pin follows provider order.
+struct Remembered<'a, 'p> {
+    reference: &'p ModelRef,
+    provider: Option<&'a Value>,
+    model: Option<&'a Value>,
+    rank: (usize, usize),
+}
+
+impl<'a, 'p> Remembered<'a, 'p> {
+    fn new(reference: &'p ModelRef) -> Self {
+        Self {
+            reference,
+            provider: None,
+            model: None,
+            rank: (usize::MAX, usize::MAX),
+        }
+    }
+
+    fn pick(self) -> Pick<'a> {
+        let availability = if self.model.is_some() {
+            Availability::Ready
+        } else if self.rank.0 != usize::MAX {
+            Availability::Loading
+        } else {
+            Availability::Unavailable
+        };
+        Pick {
+            r: self.reference.clone(),
+            provider: self.provider,
+            model: self.model,
+            availability,
+        }
     }
 }
 
-fn find_provider<'a>(providers: &'a [Value], id: &str) -> Option<(usize, &'a Value)> {
-    providers
+fn remembered<'a>(providers: &'a [Value], picks: &ModelPicks, scope: Option<&str>) -> Sections<'a> {
+    let mut favorites: Vec<_> = picks
+        .favorites
         .iter()
-        .enumerate()
-        .find(|(_, p)| s(get(p, "provider")) == id)
-}
-
-fn resolve<'a>(providers: &'a [Value], r: &ModelRef) -> Pick<'a> {
-    let mut pick = Pick {
-        r: r.clone(),
-        provider: None,
-        model: None,
-        availability: Availability::Unavailable,
-    };
-    let Some((_, provider)) = find_provider(providers, &r.provider) else {
-        return pick;
-    };
-    pick.provider = Some(provider);
-    match provider_state(provider) {
-        ProviderState::Loading => pick.availability = Availability::Loading,
-        ProviderState::Ready => {
-            if let Some(model) = models_of(provider)
-                .into_iter()
-                .find(|m| s(get(m, "id")) == r.model)
-            {
-                pick.model = Some(model);
-                pick.availability = Availability::Ready;
+        .filter(|r| in_scope(scope, &r.provider))
+        .map(Remembered::new)
+        .collect();
+    let mut recents: Vec<_> = picks
+        .recents
+        .iter()
+        .filter(|r| in_scope(scope, &r.provider) && !picks.favorites.contains(r))
+        .map(Remembered::new)
+        .collect();
+    let mut pending = HashMap::<_, HashMap<_, _>>::new();
+    for row in favorites.iter_mut().chain(&mut recents) {
+        let r = row.reference;
+        pending
+            .entry(r.provider.as_str())
+            .or_default()
+            .insert(r.model.as_str(), row);
+    }
+    for (provider_index, provider) in providers.iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        // Only the first provider, and the first selectable instance of each ID, count.
+        let Some(mut wanted) = pending.remove(s(get(provider, "provider"))) else {
+            continue;
+        };
+        let state = provider_state(provider);
+        if state == ProviderState::Ready {
+            for (index, model) in selectable(provider).enumerate() {
+                if let Some(row) = wanted.remove(s(get(model, "id"))) {
+                    row.provider = Some(provider);
+                    row.model = Some(model);
+                    row.rank = (provider_index, index);
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
             }
         }
-        ProviderState::Failed | ProviderState::Disabled => {}
+        for row in wanted.into_values() {
+            row.provider = Some(provider);
+            if state == ProviderState::Loading {
+                row.rank.0 = provider_index;
+            }
+        }
     }
-    pick
-}
-
-/// Catalog position of a pick: provider order, then model order; unresolved picks after.
-fn rank(providers: &[Value], pick: &Pick) -> (usize, usize) {
-    let Some((provider_index, provider)) = find_provider(providers, &pick.r.provider) else {
-        return (usize::MAX, usize::MAX);
-    };
-    if pick.availability == Availability::Unavailable {
-        return (usize::MAX, usize::MAX);
+    favorites.sort_by_key(|row| row.rank);
+    Sections {
+        favorites: favorites.into_iter().map(Remembered::pick).collect(),
+        recents: recents
+            .into_iter()
+            .filter(|row| row.model.is_some())
+            .take(RECENT_SHOWN)
+            .map(Remembered::pick)
+            .collect(),
+        groups: Vec::new(),
     }
-    let model_index = models_of(provider)
-        .iter()
-        .position(|m| s(get(m, "id")) == pick.r.model)
-        .unwrap_or(usize::MAX);
-    (provider_index, model_index)
 }
 
 /// One provider of the full list.
@@ -331,25 +368,9 @@ pub fn sections<'a>(
             }
         })
         .collect();
-    let mut favorites: Vec<Pick> = picks
-        .favorites
-        .iter()
-        .filter(|r| in_scope(scope, &r.provider))
-        .map(|r| resolve(providers, r))
-        .collect();
-    favorites.sort_by_key(|pick| rank(providers, pick));
-    let recents = picks
-        .recents
-        .iter()
-        .filter(|r| in_scope(scope, &r.provider) && !picks.favorites.contains(r))
-        .map(|r| resolve(providers, r))
-        .filter(Pick::selectable)
-        .take(RECENT_SHOWN)
-        .collect();
     Sections {
-        favorites,
-        recents,
         groups,
+        ..remembered(providers, picks, scope)
     }
 }
 
@@ -362,18 +383,18 @@ pub enum QuickKind {
 
 /// The root page's one-tap rows: selectable favorites, or recents when no favorite can be
 /// picked; `None` when there is nothing to offer.
-pub fn quick_switch<'a>(sections: &Sections<'a>) -> Option<(QuickKind, Vec<Pick<'a>>)> {
-    let favorites: Vec<Pick> = sections
-        .favorites
-        .iter()
-        .filter(|p| p.selectable())
-        .take(QUICK_MAX)
-        .cloned()
-        .collect();
-    if !favorites.is_empty() {
-        return Some((QuickKind::Favorites, favorites));
+pub fn quick_switch<'a>(
+    providers: &'a [Value],
+    picks: &ModelPicks,
+    scope: Option<&str>,
+) -> Option<(QuickKind, Vec<Pick<'a>>)> {
+    let mut rows = remembered(providers, picks, scope);
+    rows.favorites.retain(Pick::selectable);
+    if !rows.favorites.is_empty() {
+        rows.favorites.truncate(QUICK_MAX);
+        return Some((QuickKind::Favorites, rows.favorites));
     }
-    (!sections.recents.is_empty()).then(|| (QuickKind::Recents, sections.recents.clone()))
+    (!rows.recents.is_empty()).then_some((QuickKind::Recents, rows.recents))
 }
 
 /// Cross-provider search: selectable matches, favorites first, then recents, then the rest
@@ -385,25 +406,33 @@ pub fn search<'a>(
     query: &str,
 ) -> Vec<Pick<'a>> {
     let query = query.trim().to_lowercase();
-    let sections = sections(providers, picks, scope);
-    let mut out: Vec<Pick> = Vec::new();
+    let rows = remembered(providers, picks, scope);
+    let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let catalog = sections.groups.iter().flat_map(|group| {
-        group
-            .models
-            .iter()
-            .map(|model| Pick::ready(group.provider, model))
-    });
-    let candidates = sections
-        .favorites
-        .iter()
-        .filter(|pick| pick.selectable())
-        .cloned()
-        .chain(sections.recents.iter().cloned())
-        .chain(catalog);
-    for pick in candidates {
-        if pick.matches(&query) && seen.insert(pick.r.clone()) {
+    let matches = |field: &str| query.is_empty() || field.to_lowercase().contains(&query);
+    let matches_model = |model: &Value| {
+        matches(s(get(model, "id")))
+            || matches(s(get(model, "label")))
+            || matches(s(get(model, "description")))
+    };
+    for pick in rows.favorites.into_iter().chain(rows.recents) {
+        if let (Some(provider), Some(model)) = (pick.provider, pick.model)
+            && (matches(pick.provider_label()) || matches_model(model))
+            && seen.insert((s(get(provider, "provider")), s(get(model, "id"))))
+        {
             out.push(pick);
+        }
+    }
+    for provider in providers {
+        let id = s(get(provider, "provider"));
+        if !in_scope(scope, id) || get(provider, "enabled") == false {
+            continue;
+        }
+        let provider_match = matches(s_or(get(provider, "label"), id));
+        for model in selectable(provider) {
+            if (provider_match || matches_model(model)) && seen.insert((id, s(get(model, "id")))) {
+                out.push(Pick::ready(provider, model));
+            }
         }
     }
     out
@@ -496,12 +525,8 @@ mod tests {
         let providers = [provider("a", &["1", "2", "3"])];
         let current = ModelRef::new("a", "1");
         // First use: nothing saved, the model in use still fills the quick switch.
-        let s = sections(
-            &providers,
-            &ModelPicks::default().seeded(Some(&current)),
-            None,
-        );
-        let (kind, rows) = quick_switch(&s).unwrap();
+        let p = ModelPicks::default().seeded(Some(&current));
+        let (kind, rows) = quick_switch(&providers, &p, None).unwrap();
         assert_eq!(kind, QuickKind::Recents);
         assert_eq!(ids(&rows), ["a/1"]);
         // Seeding never reorders an already listed model and still yields to favorites.
@@ -583,7 +608,7 @@ mod tests {
             ]
         );
         assert!(s.groups.iter().all(|g| g.models.is_empty()));
-        assert_eq!(quick_switch(&s), None);
+        assert_eq!(quick_switch(&providers, &p, None), None);
     }
 
     #[test]
@@ -593,13 +618,12 @@ mod tests {
             .iter()
             .map(|m| ("a", *m))
             .collect();
-        let s = sections(&providers, &picks(&all, &[]), None);
-        let (kind, rows) = quick_switch(&s).unwrap();
+        let (kind, rows) = quick_switch(&providers, &picks(&all, &[]), None).unwrap();
         assert_eq!(kind, QuickKind::Favorites);
         assert_eq!(rows.len(), QUICK_MAX);
 
-        let s = sections(&providers, &picks(&[("a", "gone")], &[("a", "3")]), None);
-        let (kind, rows) = quick_switch(&s).unwrap();
+        let p = picks(&[("a", "gone")], &[("a", "3")]);
+        let (kind, rows) = quick_switch(&providers, &p, None).unwrap();
         assert_eq!(kind, QuickKind::Recents);
         assert_eq!(ids(&rows), ["a/3"]);
     }
@@ -647,6 +671,60 @@ mod tests {
         ];
         let p = picks(&[("b", "opus"), ("a", "gone-opus")], &[]);
         assert_eq!(ids(&search(&providers, &p, None, "opus")), ["a/opus"]);
+    }
+
+    #[test]
+    fn pins_use_first_provider_and_first_visible_id_even_while_loading() {
+        let providers = [
+            json!({"provider":"a","status":"loading","models":[{"id":"x","isSelectable":false}]}),
+            provider("a", &["x"]),
+            json!({"provider":"b","models":[
+                {"id":"x","isSelectable":false},
+                {"id":"x","label":"First"},
+                {"id":"x","label":"Second"},
+                {"id":"other"}
+            ]}),
+        ];
+        let p = picks(
+            &[
+                ("b", "absent"),
+                ("b", "x"),
+                ("a", "y"),
+                ("a", "x"),
+                ("gone", "x"),
+            ],
+            &[("a", "x"), ("b", "other")],
+        );
+        let rows = sections(&providers, &p, None);
+        assert_eq!(
+            ids(&rows.favorites),
+            ["a/y", "a/x", "b/x", "b/absent", "gone/x"]
+        );
+        assert_eq!(rows.favorites[1].availability, Availability::Loading);
+        assert_eq!(rows.favorites[2].label(), "First");
+        assert_eq!(ids(&rows.recents), ["b/other"]);
+        let (kind, quick) = quick_switch(&providers, &p, None).unwrap();
+        assert_eq!(kind, QuickKind::Favorites);
+        assert_eq!(ids(&quick), ["b/x"]);
+    }
+
+    #[test]
+    fn search_deduplicates_only_matching_visible_rows_and_folds_unicode() {
+        let providers = [
+            json!({"provider":"a","label":"Ärger","models":[
+                {"id":"one","label":"First"},
+                {"id":"one","label":"Visible","description":"ΔΟΚΙΜΉ"},
+                {"id":"two","label":"ΔΟΚΙΜΉ","isSelectable":false}
+            ]}),
+            provider("b", &["one"]),
+        ];
+        let p = picks(&[("a", "one")], &[("b", "one")]);
+        let matches = search(&providers, &p, None, "  δοκιμή ");
+        assert_eq!(ids(&matches), ["a/one"]);
+        assert_eq!(matches[0].label(), "Visible");
+        let matches = search(&providers, &p, None, "ÄRGER");
+        assert_eq!(ids(&matches), ["a/one"]);
+        assert_eq!(matches[0].label(), "First");
     }
 
     #[test]

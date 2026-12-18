@@ -1,0 +1,4 @@
+Added
+- Right-click a chat link or press and hold it on a touchscreen to copy its address or label, open it, or copy a file path. Web addresses in your own messages are clickable too. On desktop, right-click message text to copy the selection or the whole message.
+
+Full notes: https://github.com/emotionbug/Passession/releases

@@ -21,7 +21,7 @@ const CSP: &str = "default-src 'self' data:; script-src 'none'; object-src 'none
 
 /// A started preview; `url` is known once the server thread bound its port.
 pub struct HtmlPreview {
-    content: Arc<Mutex<String>>,
+    content: Arc<Mutex<Arc<String>>>,
     closed: Arc<AtomicBool>,
     port: Option<u16>,
     pub url: Option<String>,
@@ -63,7 +63,7 @@ impl HtmlPreview {
         let ready = ToUIReceiver::default();
         let errors = ToUIReceiver::default();
         let preview = HtmlPreview {
-            content: Arc::new(Mutex::new(content)),
+            content: Arc::new(Mutex::new(Arc::new(content))),
             closed: Arc::new(AtomicBool::new(false)),
             port: None,
             url: None,
@@ -137,8 +137,12 @@ impl HtmlPreview {
 
     pub fn update(&self, content: &str) {
         let mut current = self.content.lock().unwrap();
-        if *current != content {
-            *current = content.to_owned();
+        if current.as_str() != content {
+            if let Some(text) = Arc::get_mut(&mut current) {
+                content.clone_into(text);
+            } else {
+                *current = Arc::new(content.to_owned());
+            }
         }
     }
 
@@ -195,7 +199,7 @@ struct Request {
     asset_root: String,
     absolute: String,
     prefix: String,
-    content: Arc<Mutex<String>>,
+    content: Arc<Mutex<Arc<String>>>,
     closed: Arc<AtomicBool>,
     errors: ToUISender<String>,
 }
@@ -287,7 +291,7 @@ impl Request {
         let path = if self.windows {
             requested.replace('/', "\\")
         } else {
-            requested.clone()
+            requested
         };
         let cwd = self.cwd.clone();
         self.core
@@ -299,7 +303,7 @@ impl Request {
                 let result = client
                     .read_file(&cwd, &path, super::service::PREVIEW_MAX_BYTES, options)
                     .await
-                    .map(|file| (file.metadata.mime, file.bytes.to_vec()))
+                    .map(|file| (file.metadata.mime, file.bytes))
                     .map_err(|error| error.to_string());
                 let failed = result.as_ref().err().cloned();
                 let _ = sender.send(result);

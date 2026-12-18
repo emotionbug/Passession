@@ -77,34 +77,39 @@ fn identity(row: &Value) -> Option<String> {
     Some(format!("{kind}{}:{scope}{id}", scope.len()))
 }
 
-pub fn merge_tool_items(existing: &Value, incoming: &Value) -> Value {
-    let mut result = existing.clone();
-    if let (Some(out), Some(next)) = (result.as_object_mut(), incoming.as_object()) {
-        out.extend(next.iter().map(|(k, v)| (k.clone(), v.clone())));
-        if incoming["detail"]["type"] == "unknown" && existing["detail"]["type"] != "unknown" {
-            out.insert("detail".into(), existing["detail"].clone());
-        }
-        if existing["metadata"].is_object() || incoming["metadata"].is_object() {
-            let mut metadata = existing["metadata"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            if let Some(next) = incoming["metadata"].as_object() {
-                metadata.extend(next.clone());
+/// Both the projection and the stream coalescer own their pending tool
+/// snapshots. Merge in place so a new output doesn't copy the previous one.
+fn merge_tool_items(existing: &mut Value, incoming: Value) {
+    let (Some(out), Value::Object(next)) = (existing.as_object_mut(), incoming) else {
+        return;
+    };
+    let clear_error = matches!(
+        next.get("status").and_then(Value::as_str),
+        Some("completed" | "canceled")
+    );
+    let remove_error =
+        next.get("status").is_some_and(|s| s == "failed") && !next.contains_key("error");
+    for (key, value) in next {
+        if key == "detail" && value["type"] == "unknown" {
+            let detail = out.entry(key).or_insert(Value::Null);
+            if detail["type"] == "unknown" {
+                *detail = value;
             }
-            out.insert("metadata".into(), Value::Object(metadata));
-        }
-        match incoming["status"].as_str() {
-            Some("completed" | "canceled") => {
-                out.insert("error".into(), Value::Null);
+        } else if key == "metadata"
+            && let Some(Value::Object(metadata)) = out.get_mut("metadata")
+        {
+            if let Value::Object(fields) = value {
+                metadata.extend(fields);
             }
-            Some("failed") if incoming.get("error").is_none() => {
-                out.remove("error");
-            }
-            _ => {}
+        } else {
+            out.insert(key, value);
         }
     }
-    result
+    if clear_error {
+        out.insert("error".into(), Value::Null);
+    } else if remove_error {
+        out.remove("error");
+    }
 }
 
 fn canonical(mut row: Value) -> Value {
@@ -147,25 +152,27 @@ fn merge_metadata(target: &mut Value, incoming: &Value, collapse: &str) {
         collapsed.push(json!(collapse));
     }
 }
-fn merge_identity(existing: &mut Value, incoming: &Value) -> bool {
+fn merge_identity(existing: &mut Value, incoming: &mut Value) -> bool {
     let collapse = match kind(&incoming["item"]) {
         "tool_call"
             if kind(&existing["item"]) == "tool_call"
                 && existing.get("turnId") == incoming.get("turnId") =>
         {
-            existing["item"] = merge_tool_items(&existing["item"], &incoming["item"]);
-            existing["timestamp"] = incoming["timestamp"].clone();
+            merge_tool_items(&mut existing["item"], incoming["item"].take());
+            existing["timestamp"] = incoming
+                .get_mut("timestamp")
+                .map(Value::take)
+                .unwrap_or_default();
             existing["seqEnd"] = json!(num(existing, "seqEnd").max(num(incoming, "seqEnd")));
             "tool_lifecycle"
         }
         "plugin" if kind(&existing["item"]) == "plugin" => {
-            let start = existing["seqStart"].clone();
-            let ranges = existing["sourceSeqRanges"].clone();
-            let collapsed = existing["collapsed"].clone();
-            *existing = incoming.clone();
-            existing["seqStart"] = start;
-            existing["sourceSeqRanges"] = ranges;
-            existing["collapsed"] = collapsed;
+            // The latest plugin snapshot wins, but its display anchor and
+            // accumulated ranges stay put. Leave the new ranges for merge_metadata.
+            std::mem::swap(existing, incoming);
+            for key in ["seqStart", "sourceSeqRanges", "collapsed"] {
+                std::mem::swap(&mut existing[key], &mut incoming[key]);
+            }
             "identity"
         }
         _ => return false,
@@ -217,14 +224,14 @@ fn merge_text_with(previous: &mut Value, next: &Value, before_merge: impl FnOnce
 }
 
 /// Batch projection uses identity collapse before adjacent text merges, matching the SDK curator.
-pub fn project_rows(rows: &[Value]) -> Vec<Value> {
+pub(crate) fn project_rows(rows: impl ExactSizeIterator<Item = Value>) -> Vec<Value> {
     let mut collapsed: Vec<Value> = Vec::with_capacity(rows.len());
     let mut identities = HashMap::new();
     for row in rows {
-        let entry = canonical(row.clone());
+        let mut entry = canonical(row);
         if let Some(id) = identity(&entry) {
             if let Some(&index) = identities.get(&id)
-                && merge_identity(&mut collapsed[index], &entry)
+                && merge_identity(&mut collapsed[index], &mut entry)
             {
                 continue;
             }
@@ -232,17 +239,8 @@ pub fn project_rows(rows: &[Value]) -> Vec<Value> {
         }
         collapsed.push(entry);
     }
-    let mut output: Vec<Value> = Vec::with_capacity(collapsed.len());
-    for entry in collapsed {
-        if output
-            .last_mut()
-            .is_some_and(|previous| merge_text(previous, &entry))
-        {
-            continue;
-        }
-        output.push(entry);
-    }
-    output
+    collapsed.dedup_by(|next, previous| merge_text(previous, next));
+    collapsed
 }
 
 /// Rows a loaded agent keeps in memory. A client opens a chat with a 40-item
@@ -314,7 +312,7 @@ impl Timeline {
     /// Keep the temporary projection read-only.
     pub(crate) fn with_projected_rows<T>(rows: &[Value], read: impl FnOnce(&Self) -> T) -> T {
         read(&Self {
-            rows: project_rows(rows),
+            rows: project_rows(rows.iter().cloned()),
             ..Self::new()
         })
     }
@@ -417,7 +415,7 @@ impl Timeline {
 
     fn append_canonical(
         &mut self,
-        entry: Value,
+        mut entry: Value,
         before_text_merge: impl FnOnce(usize, &Value),
     ) -> usize {
         if self.min_seq == 0 {
@@ -425,7 +423,7 @@ impl Timeline {
         }
         if let Some(id) = identity(&entry) {
             if let Some(&position) = self.identities.get(&id)
-                && merge_identity(&mut self.rows[position - self.base], &entry)
+                && merge_identity(&mut self.rows[position - self.base], &mut entry)
             {
                 return position;
             }
@@ -569,12 +567,15 @@ impl Timeline {
                 if end >= min {
                     // Stored rows precede every resident row; more resident
                     // candidates than the limit leave them unselected.
-                    let eligible = self
-                        .rows
-                        .iter()
-                        .filter(|row| num(row, "seqStart") <= end)
-                        .count();
-                    if request.limit == 0 || eligible <= request.limit {
+                    if request.limit == 0
+                        || self
+                            .rows
+                            .iter()
+                            .rev()
+                            .filter(|row| num(row, "seqStart") <= end)
+                            .nth(request.limit)
+                            .is_none()
+                    {
                         return None;
                     }
                 }
@@ -635,11 +636,13 @@ impl Timeline {
                     after_key(&row["sourceSeqRanges"], start, max).map(|s| (i, s))
                 })
                 .collect();
-            eligible.sort_unstable_by_key(|&(i, s)| (s, i));
-            if limit > 0 {
+            if limit > 0 && limit < eligible.len() {
+                // A late tool update can qualify an early display row. Pick
+                // the first range hits, then restore just that page's order.
+                eligible.select_nth_unstable_by_key(limit, |&(i, s)| (s, i));
                 eligible.truncate(limit);
+                eligible.sort_unstable_by_key(|&(i, _)| i);
             }
-            eligible.sort_unstable_by_key(|&(i, _)| i);
             let selected: Vec<&Value> = eligible.iter().map(|&(i, _)| &self.rows[i]).collect();
             let end = after_end(selected.iter().copied(), start, max);
             return (
@@ -655,19 +658,15 @@ impl Timeline {
             if end < min {
                 return (vec![], None, None, false, end < max);
             }
-            let eligible: Vec<&Value> = self
-                .rows
-                .iter()
-                .filter(|r| num(r, "seqStart") <= end)
-                .collect();
-            let begin = if limit == 0 {
-                0
-            } else {
-                eligible.len().saturating_sub(limit)
-            };
-            let selected = eligible[begin..].to_vec();
+            // Anchors aren't necessarily monotonic. Scan from the display
+            // end, stopping as soon as one more matching row proves hasOlder.
+            let mut eligible = self.rows.iter().rev().filter(|r| num(r, "seqStart") <= end);
+            let count = if limit == 0 { self.rows.len() } else { limit };
+            let mut selected: Vec<_> = eligible.by_ref().take(count).collect();
+            let older = eligible.next().is_some();
+            selected.reverse();
             let start = selected.first().map(|r| num(r, "seqStart"));
-            return (selected, start, Some(end), begin > 0, end < max);
+            return (selected, start, Some(end), older, end < max);
         }
         let mut begin = if limit == 0 {
             0

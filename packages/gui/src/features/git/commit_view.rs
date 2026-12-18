@@ -19,11 +19,12 @@ use crate::common::layer::inputs;
 use crate::common::overlay::tooltip_at;
 use crate::common::paint::TextSpec;
 use crate::common::{PanelTarget, UiContext};
+use indexmap::IndexMap;
 use makepad_widgets::scroll_bars::TouchScroll;
 use makepad_widgets::*;
 use psess_gui_core::{CoreError, CoreEvent, RequestId};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 pub const FEATURE: &str = "gitSelectedCommit";
@@ -70,7 +71,7 @@ fn file_status(file: &Value) -> Status {
 }
 
 fn bucket_of(file: &Value) -> Bucket {
-    if file_status(file) == Status::Untracked {
+    if flag(file, "untracked") {
         Bucket::Unversioned
     } else {
         Bucket::Changes
@@ -154,22 +155,9 @@ struct Tree {
 }
 
 #[derive(Default)]
-struct DirBuild {
-    dirs: BTreeMap<String, DirBuild>,
-    files: Vec<usize>,
-}
-
-impl DirBuild {
-    fn insert(&mut self, segments: &[&str], index: usize) {
-        match segments.split_first() {
-            None => self.files.push(index),
-            Some((first, rest)) => self
-                .dirs
-                .entry((*first).to_owned())
-                .or_default()
-                .insert(rest, index),
-        }
-    }
+struct DirBuild<'a> {
+    dirs: IndexMap<&'a str, Self>,
+    files: Vec<(&'a str, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,30 +184,40 @@ impl Tree {
     /// files in code-unit order, single-child directory chains compacted. A flat
     /// tree lists each root's files by path.
     fn build(files: &[Value], group: bool) -> Self {
-        let mut tree = Tree::default();
-        for bucket in [Bucket::Changes, Bucket::Unversioned] {
-            let mut members: Vec<usize> = (0..files.len())
-                .filter(|&index| bucket_of(&files[index]) == bucket)
-                .collect();
-            if members.is_empty() {
+        if files.is_empty() {
+            return Self::default();
+        }
+        let mut changes = DirBuild::default();
+        let mut unversioned = DirBuild::default();
+        for (index, file) in files.iter().enumerate() {
+            let mut dir = match bucket_of(file) {
+                Bucket::Changes => &mut changes,
+                Bucket::Unversioned => &mut unversioned,
+            };
+            let path = text(file, "path");
+            if group {
+                let mut rest = path;
+                while let Some((name, tail)) = rest.split_once('/') {
+                    dir = dir.dirs.entry(name).or_default();
+                    rest = tail;
+                }
+            }
+            dir.files.push((path, index));
+        }
+        let mut tree = Tree {
+            nodes: Vec::with_capacity(files.len() + 2),
+            order: Vec::with_capacity(files.len()),
+        };
+        let mut path = String::new();
+        for (bucket, dir) in [
+            (Bucket::Changes, changes),
+            (Bucket::Unversioned, unversioned),
+        ] {
+            if dir.files.is_empty() && dir.dirs.is_empty() {
                 continue;
             }
             let root = tree.open(NodeId::Bucket(bucket), NodeKind::Bucket(bucket), 0);
-            if group {
-                let mut dirs = DirBuild::default();
-                for index in members {
-                    let path = text(&files[index], "path");
-                    let segments: Vec<&str> = path.split('/').collect();
-                    dirs.insert(&segments[..segments.len() - 1], index);
-                }
-                tree.emit(&dirs, bucket, "", 1, files);
-            } else {
-                members
-                    .sort_by(|&a, &b| utf16_cmp(text(&files[a], "path"), text(&files[b], "path")));
-                for index in members {
-                    tree.leaf(index, 1, files);
-                }
-            }
+            tree.emit(dir, bucket, &mut path, 1);
             tree.close(root);
         }
         tree
@@ -242,49 +240,39 @@ impl Tree {
         self.nodes[at].end = self.nodes.len();
     }
 
-    fn leaf(&mut self, index: usize, depth: usize, files: &[Value]) {
-        let id = NodeId::File(text(&files[index], "path").to_owned());
-        let at = self.open(id, NodeKind::File { index }, depth);
-        self.order.push(index);
-        self.close(at);
-    }
-
-    fn emit(
-        &mut self,
-        dir: &DirBuild,
-        bucket: Bucket,
-        prefix: &str,
-        depth: usize,
-        files: &[Value],
-    ) {
-        let mut names: Vec<&String> = dir.dirs.keys().collect();
-        names.sort_by(|a, b| utf16_cmp(a, b));
-        for name in names {
-            let mut child = &dir.dirs[name];
-            let mut label = name.clone();
-            let mut path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
+    fn emit(&mut self, mut dir: DirBuild<'_>, bucket: Bucket, path: &mut String, depth: usize) {
+        let prefix_len = path.len();
+        dir.dirs.sort_unstable_by(|a, _, b, _| utf16_cmp(a, b));
+        for (name, mut child) in dir.dirs {
+            let mut label = name.to_owned();
             while child.files.is_empty() && child.dirs.len() == 1 {
-                let (next, grandchild) = child.dirs.iter().next().expect("one child");
-                label = format!("{label}/{next}");
-                path = format!("{path}/{next}");
+                let (next, grandchild) = child.dirs.pop().expect("one child");
+                label.push('/');
+                label.push_str(next);
                 child = grandchild;
             }
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&label);
             let at = self.open(
                 NodeId::Dir(bucket, path.clone()),
                 NodeKind::Dir { label },
                 depth,
             );
-            self.emit(child, bucket, &path, depth + 1, files);
+            self.emit(child, bucket, path, depth + 1);
             self.close(at);
+            path.truncate(prefix_len);
         }
-        let mut leaves = dir.files.clone();
-        leaves.sort_by(|&a, &b| utf16_cmp(text(&files[a], "path"), text(&files[b], "path")));
-        for index in leaves {
-            self.leaf(index, depth, files);
+        dir.files.sort_by(|a, b| utf16_cmp(a.0, b.0));
+        for (path, index) in dir.files {
+            let at = self.open(
+                NodeId::File(path.to_owned()),
+                NodeKind::File { index },
+                depth,
+            );
+            self.order.push(index);
+            self.close(at);
         }
     }
 
@@ -310,6 +298,21 @@ impl Tree {
 
     fn find(&self, id: &NodeId) -> Option<usize> {
         self.nodes.iter().position(|node| &node.id == id)
+    }
+
+    /// In preorder, the row preceding a hidden node is its collapsed ancestor.
+    fn focus_position(&self, visible: &[usize], id: &NodeId) -> Option<usize> {
+        let index = self.find(id)?;
+        match visible.binary_search(&index) {
+            Ok(pos) => Some(pos),
+            Err(after) => {
+                let ancestor = &self.nodes[visible[after - 1]].id;
+                // Repeated separators can give two directories the same ID.
+                visible[..after]
+                    .iter()
+                    .position(|&row| &self.nodes[row].id == ancestor)
+            }
+        }
     }
 
     fn paths<'a>(&'a self, index: usize, files: &'a [Value]) -> impl Iterator<Item = &'a str> + 'a {
@@ -523,7 +526,6 @@ struct RowPaint {
     row: Retained<Action>,
     icon: Retained<Action>,
     pending: bool,
-    visible: bool,
 }
 
 pub struct CommitView {
@@ -551,6 +553,8 @@ pub struct CommitView {
     tree: Tree,
     selection_prefix: Vec<usize>,
     visible_nodes: Vec<usize>,
+    /// Viewport slice of `visible_nodes` from the last tree draw.
+    painted: Range<usize>,
     visible_generation: Option<u64>,
     group_by_dir: bool,
     collapsed: HashSet<NodeId>,
@@ -611,6 +615,7 @@ impl CommitView {
             tree: Tree::default(),
             selection_prefix: vec![0],
             visible_nodes: Vec::new(),
+            painted: 0..0,
             visible_generation: None,
             group_by_dir: true,
             collapsed: HashSet::new(),
@@ -807,28 +812,28 @@ impl CommitView {
         if !std::mem::take(&mut self.rows_dirty) && !transition {
             return;
         }
-        let prefix = &self.selection_prefix;
-        for (index, node) in self.tree.nodes.iter().enumerate() {
-            if let Some(row) = self.rows.get(&node.id)
-                && (row.visible || transition)
-            {
-                if transition {
-                    row.row.invalidate(cx);
-                } else {
-                    row.row.invalidate_if_changed(
-                        cx,
-                        self.row_key(index, prefix[node.files.end] - prefix[node.files.start]),
-                    );
-                }
+        if transition {
+            for row in self.rows.values() {
+                row.row.invalidate(cx);
             }
+            return;
+        }
+        let prefix = &self.selection_prefix;
+        for &index in &self.visible_nodes[self.painted.clone()] {
+            let node = &self.tree.nodes[index];
+            self.rows[&node.id].row.invalidate_if_changed(
+                cx,
+                self.row_key(index, prefix[node.files.end] - prefix[node.files.start]),
+            );
         }
     }
 
     pub fn invalidate_media(&mut self, cx: &mut Cx) {
-        for (id, row) in &self.rows {
+        for &index in &self.visible_nodes[self.painted.clone()] {
+            let id = &self.tree.nodes[index].id;
+            let row = &self.rows[id];
             if row.pending
                 && let NodeId::File(path) = id
-                && row.visible
                 && crate::features::files::file_icon(file_name(path)).is_some()
             {
                 row.icon.invalidate(cx);
@@ -898,7 +903,12 @@ impl CommitView {
                 return;
             }
         }
+        self.rebuild_tree();
+    }
+
+    fn rebuild_tree(&mut self) {
         self.rows_dirty = true;
+        self.painted = 0..0;
         self.tree = Tree::build(&self.selection.files, self.group_by_dir);
         self.tree_generation = self.tree_generation.wrapping_add(1);
         self.tree.selected_prefix(
@@ -906,8 +916,10 @@ impl CommitView {
             &self.selection.selected,
             &mut self.selection_prefix,
         );
-        let ids: HashSet<_> = self.tree.nodes.iter().map(|node| &node.id).collect();
-        self.rows.retain(|id, _| ids.contains(id));
+        if !self.rows.is_empty() {
+            let ids: HashSet<_> = self.tree.nodes.iter().map(|node| &node.id).collect();
+            self.rows.retain(|id, _| ids.contains(id));
+        }
     }
 
     pub fn process(
@@ -1133,15 +1145,7 @@ impl CommitView {
             }
             Action::GroupByDirectory => {
                 self.group_by_dir = !self.group_by_dir;
-                self.tree = Tree::build(&self.selection.files, self.group_by_dir);
-                self.tree_generation = self.tree_generation.wrapping_add(1);
-                self.tree.selected_prefix(
-                    &self.selection.files,
-                    &self.selection.selected,
-                    &mut self.selection_prefix,
-                );
-                let ids: HashSet<_> = self.tree.nodes.iter().map(|node| &node.id).collect();
-                self.rows.retain(|id, _| ids.contains(id));
+                self.rebuild_tree();
                 self.reveal_focus = true;
             }
             Action::Attribution => super::changes::attribution(ui, &self.target, Value::Null),
@@ -1170,13 +1174,22 @@ impl CommitView {
         }
     }
 
+    fn sync_visible_nodes(&mut self) {
+        if self.visible_generation != Some(self.tree_generation) {
+            self.painted = 0..0;
+            self.visible_nodes = self.tree.visible(&self.collapsed);
+            self.visible_generation = Some(self.tree_generation);
+        }
+    }
+
     /// Desktop tree keys: arrows move, Left/Right collapse/expand or walk to
     /// the parent/first child, Space toggles inclusion.
     fn handle_key(&mut self, key: &KeyEvent) -> bool {
         if self.compact || !self.form_visible || key.modifiers.is_primary() {
             return false;
         }
-        let visible = self.tree.visible(&self.collapsed);
+        self.sync_visible_nodes();
+        let visible = &self.visible_nodes;
         if visible.is_empty() {
             return false;
         }
@@ -1201,7 +1214,7 @@ impl CommitView {
                 } else {
                     self.tree
                         .parent(visible[at])
-                        .and_then(|parent| visible.iter().position(|&index| index == parent))
+                        .and_then(|parent| visible.binary_search(&parent).ok())
                         .unwrap_or(at)
                 }
             }
@@ -1227,7 +1240,7 @@ impl CommitView {
             }
             _ => return false,
         };
-        self.focus = Some(self.tree.nodes[visible[next]].id.clone());
+        self.focus = Some(self.tree.nodes[self.visible_nodes[next]].id.clone());
         self.reveal_focus = true;
         self.rows_dirty = true;
         true
@@ -1428,9 +1441,7 @@ impl CommitView {
         self.form_visible = display == Display::Files;
         if !self.form_visible {
             self.icons_pending = false;
-            for row in self.rows.values_mut() {
-                row.visible = false;
-            }
+            self.painted = 0..0;
         }
         let colors = palette();
         if self.begin_part(cx, paint, Part::Background, area) {
@@ -1871,38 +1882,18 @@ impl CommitView {
         let colors = palette();
         self.list = list;
         self.icons_pending = false;
-        for row in self.rows.values_mut() {
-            row.visible = false;
-        }
         let row_h = self.row_height;
         let top_pad = 4.0;
-        if self.visible_generation != Some(self.tree_generation) {
-            self.visible_nodes = self.tree.visible(&self.collapsed);
-            self.visible_generation = Some(self.tree_generation);
-        }
+        self.sync_visible_nodes();
         let visible = &self.visible_nodes;
-        // A collapsed ancestor takes over the cursor of a hidden node.
-        if self.focus.is_some() {
-            match self.focus.as_ref().and_then(|id| self.tree.find(id)) {
-                None => self.focus = None,
-                Some(mut index) => {
-                    while !visible.contains(&index) {
-                        match self.tree.parent(index) {
-                            Some(parent) => index = parent,
-                            None => break,
-                        }
-                    }
-                    if self.focus.as_ref() != Some(&self.tree.nodes[index].id) {
-                        self.focus = Some(self.tree.nodes[index].id.clone());
-                    }
-                }
-            }
+        let focus_pos = self
+            .focus
+            .as_ref()
+            .and_then(|id| self.tree.focus_position(visible, id));
+        let focused = focus_pos.map(|pos| &self.tree.nodes[visible[pos]].id);
+        if self.focus.as_ref() != focused {
+            self.focus = focused.cloned();
         }
-        let focus_pos = self.focus.as_ref().and_then(|id| {
-            visible
-                .iter()
-                .position(|&index| &self.tree.nodes[index].id == id)
-        });
         self.max_scroll = (visible.len() as f64 * row_h + top_pad * 2.0 - list.size.y).max(0.0);
         if std::mem::take(&mut self.reveal_focus)
             && let Some(pos) = focus_pos
@@ -1919,7 +1910,9 @@ impl CommitView {
         let interactive = self.commit.is_none();
         let indent = if compact { 16.0 } else { 14.0 };
         let font = ui_px(14.0);
-        let first = ((self.offset - top_pad) / row_h).floor().max(0.0) as usize;
+        let first =
+            (((self.offset - top_pad) / row_h).floor().max(0.0) as usize).min(visible.len());
+        self.painted = first..first;
         paint.begin_clip(cx, list);
         for (pos, &index) in visible.iter().enumerate().skip(first) {
             let band = rect(
@@ -1939,7 +1932,7 @@ impl CommitView {
                 self.rows.insert(node.id.clone(), RowPaint::default());
             }
             let retained = self.rows.get_mut(&node.id).unwrap();
-            retained.visible = true;
+            self.painted.end = pos + 1;
             if retained.row.begin(cx, band, key, &mut self.hits, paint) {
                 let row_action = Action::Row(node.id.clone());
                 let check_action = Action::Check(node.id.clone());
@@ -2578,6 +2571,30 @@ mod tests {
     }
 
     #[test]
+    fn grouped_and_flat_trees_preserve_equal_paths_and_utf16_order() {
+        let files = [
+            json!({"path":"\u{e000}/file"}),
+            json!({"path":"\u{10000}/nested//a"}),
+            json!({"path":"\u{10000}/nested//a", "untracked":true}),
+            json!({"path":"\u{10000}/nested//a", "isDeleted":true}),
+            json!({"path":"root"}),
+        ];
+        let tree = Tree::build(&files, true);
+        assert_eq!(tree.order, [1, 3, 0, 4, 2]);
+        assert_eq!(Tree::build(&files, false).order, [4, 1, 3, 0, 2]);
+        let dir = tree
+            .find(&NodeId::Dir(Bucket::Changes, "\u{10000}/nested/".into()))
+            .unwrap();
+        let mut selected = HashSet::new();
+        tree.toggle(dir, &files, &mut selected);
+        assert_eq!(tree.check(dir, &files, &selected), Check::Checked);
+        assert_eq!(tree.check(0, &files, &selected), Check::Partial);
+        let mut prefix = Vec::new();
+        tree.selected_prefix(&files, &selected, &mut prefix);
+        assert_eq!(prefix, [0, 1, 2, 2, 2, 3]);
+    }
+
+    #[test]
     fn tri_state_toggles_whole_subtrees_and_reports_partial() {
         let files = sample();
         let tree = Tree::build(&files, true);
@@ -2607,6 +2624,32 @@ mod tests {
         tree.selected_prefix(&files, &selected, &mut prefix);
         let root = &tree.nodes[0].files;
         assert_eq!(prefix[root.end] - prefix[root.start], 1);
+    }
+
+    #[test]
+    fn focus_moves_to_the_collapsed_ancestor_after_a_wide_sibling() {
+        let files = [
+            json!({"path":"a/first"}),
+            json!({"path":"a/second"}),
+            json!({"path":"b/sub/inner"}),
+            json!({"path":"b/other"}),
+            json!({"path":"last"}),
+        ];
+        let tree = Tree::build(&files, true);
+        let folder = NodeId::Dir(Bucket::Changes, "b".into());
+        let visible = tree.visible(&HashSet::from([folder.clone()]));
+        let focus = tree
+            .focus_position(&visible, &NodeId::File("b/sub/inner".into()))
+            .unwrap();
+        assert_eq!(tree.nodes[visible[focus]].id, folder);
+        assert_eq!(
+            tree.focus_position(&visible, &NodeId::File("last".into())),
+            Some(focus + 1)
+        );
+        assert_eq!(
+            tree.focus_position(&visible, &NodeId::File("gone".into())),
+            None
+        );
     }
 
     #[test]

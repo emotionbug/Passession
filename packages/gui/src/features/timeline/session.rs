@@ -365,7 +365,9 @@ struct SubagentLoad {
 
 pub struct ChatSession {
     pub key: SessionKey,
-    rows: Vec<Value>,
+    // Most projected rows are already display-ready. Share them with the
+    // fold until an update combines chunks or changes the displayed item.
+    rows: Vec<Rc<Value>>,
     fold: TimelineFold,
     projection_pending: bool,
     /// The projection (fold entries); a new Rc only when an entry changed.
@@ -1398,11 +1400,11 @@ impl ChatSession {
     ) -> RequestId {
         let generation = self.generation;
         let cursor = if direction == "before" {
-            self.start_cursor.clone()
+            self.start_cursor.as_ref()
         } else {
-            self.end_cursor.clone()
+            self.end_cursor.as_ref()
         };
-        let mut fields = if let Some(subagent) = self.key.subagent_id.clone() {
+        let mut fields = if let Some(subagent) = &self.key.subagent_id {
             json!({"parentAgentId": self.key.agent_id, "subagentId": subagent})
         } else {
             json!({"agentId": self.key.agent_id, "projection": "projected"})
@@ -1644,8 +1646,12 @@ impl ChatSession {
             }
             let start = int_or(get(row, "seqStart"), int_of(get(row, "seq")));
             let end = int_or(get(row, "seqEnd"), start);
-            row["seqStart"] = json!(start);
-            row["seqEnd"] = json!(end);
+            if row["seqStart"].as_i64() != Some(start) {
+                row["seqStart"] = json!(start);
+            }
+            if row["seqEnd"].as_i64() != Some(end) {
+                row["seqEnd"] = json!(end);
+            }
             true
         });
         let page_start = if get(result, "startCursor").is_object() {
@@ -1732,7 +1738,7 @@ impl ChatSession {
 
         match mode {
             Mode::Replace => {
-                self.rows = incoming;
+                self.rows = incoming.into_iter().map(Rc::new).collect();
                 self.fold = TimelineFold::default();
                 self.tasks = None;
                 self.trim_at = TRIM_ENTRIES;
@@ -1846,25 +1852,25 @@ impl ChatSession {
             && int_of(get(first, "seqStart")) > end.seq
             && incoming.is_sorted_by_key(|row| int_of(get(row, "seqStart")))
         {
-            self.rows.extend(incoming);
+            self.rows.extend(incoming.into_iter().map(Rc::new));
             return;
         }
         let mut coverage: Vec<(i64, i64)> = incoming.iter().flat_map(Self::ranges).collect();
         coverage.sort_unstable_by_key(|r| r.0);
-        let mut merged: Vec<(i64, i64)> = Vec::new();
-        for range in coverage {
-            match merged.last_mut() {
-                Some(last) if range.0 <= last.1 + 1 => last.1 = last.1.max(range.1),
-                _ => merged.push(range),
+        coverage.dedup_by(|next, last| {
+            if next.0 > last.1.saturating_add(1) {
+                return false;
             }
-        }
+            last.1 = last.1.max(next.1);
+            true
+        });
         self.rows.retain(|row| {
             !Self::ranges(row).any(|range| {
-                let i = merged.partition_point(|covered| covered.1 < range.0);
-                i < merged.len() && merged[i].0 <= range.1
+                let i = coverage.partition_point(|covered| covered.1 < range.0);
+                i < coverage.len() && coverage[i].0 <= range.1
             })
         });
-        self.rows.extend(incoming);
+        self.rows.extend(incoming.into_iter().map(Rc::new));
         // Stable sort (mergeSort).
         self.rows.sort_by_key(|row| int_of(get(row, "seqStart")));
         self.fold.reset();
@@ -2046,11 +2052,11 @@ impl ChatSession {
             return;
         }
         self.live_observed = true;
-        let active = get(&self.agent, "activeTurn").clone();
+        let active = get(&self.agent, "activeTurn");
         if let Some(turn_id) = active.get("turnId").and_then(Value::as_str) {
             let known = self.turns.get(turn_id).map(|t| get(t, "startedAt").clone());
             let mut record = json!({"type": "turn_started"});
-            for (k, v) in map(&active) {
+            for (k, v) in map(active) {
                 record[k] = v.clone();
             }
             // turn-liveness.ts openTurn: the same turn keeps its first start.
@@ -2088,12 +2094,12 @@ impl ChatSession {
             // Unsequenced (legacy) delivery applies without moving cursors.
             let mut r = row(self.end_cursor.as_ref().map_or(0, |c| c.seq));
             r["sourceSeqRanges"] = json!([]);
-            self.rows.push(r);
+            self.rows.push(Rc::new(r));
             return;
         };
         if !self.synced {
             // No authoritative baseline yet: a live overlay the first page replaces.
-            self.rows.push(row(seq));
+            self.rows.push(Rc::new(row(seq)));
             return;
         }
         // A buffered event from the prior epoch can arrive after a reset
@@ -2121,7 +2127,7 @@ impl ChatSession {
                 seq,
             });
         }
-        self.rows.push(row(seq));
+        self.rows.push(Rc::new(row(seq)));
         self.end_cursor = Some(Cursor {
             epoch: event_epoch.to_owned(),
             seq,
@@ -2349,14 +2355,15 @@ impl ChatSession {
     }
 
     fn keep_unchanged(&mut self) {
-        let previous: HashMap<i64, Rc<Value>> = self
+        let previous: HashMap<i64, _> = self
             .timeline
             .iter()
             .filter(|entry| is_int(get(entry, "seqStart")))
-            .map(|entry| (int_of(get(entry, "seqStart")), entry.clone()))
+            .map(|entry| (int_of(get(entry, "seqStart")), entry))
             .collect();
         for entry in self.fold.entries.iter_mut() {
-            if let Some(old) = previous.get(&int_of(get(entry, "seqStart")))
+            if let Some(&old) = previous.get(&int_of(get(entry, "seqStart")))
+                && !Rc::ptr_eq(old, entry)
                 && get(old, "seqEnd") == get(entry, "seqEnd")
                 && **old == **entry
             {
@@ -3378,6 +3385,41 @@ mod history_retention_tests {
             .iter()
             .map(|entry| int_of(get(entry, "seqStart")))
             .collect()
+    }
+
+    #[test]
+    fn refolding_an_older_page_preserves_published_text_and_sparse_tool_ranges() {
+        let mut session = synced();
+        let mut page = json!({"epoch":"epoch","hasOlder":true,"entries":[
+            {"seq":3,"item":{"type":"assistant_message","messageId":"text","text":"middle"}},
+            {"seq":4,"item":call(4, "running")},
+            {"seq":5,"item":call(5, "completed")},
+            {"seq":6,"item":call(4, "completed")}
+        ]});
+        session.apply_page("tail", &mut page, false);
+        session.project();
+        let original = session.timeline.clone();
+        let mut older = json!({"epoch":"epoch","entries":[
+            {"seq":1,"item":{"type":"user_message","text":"prompt"}},
+            {"seq":2,"item":{"type":"assistant_message","messageId":"text","text":"prefix "}}
+        ]});
+        session.apply_page("before", &mut older, false);
+        session.project();
+        assert_eq!(session.timeline[1]["item"]["text"], "prefix middle");
+        assert_eq!(original[0]["item"]["text"], "middle");
+        let mut replay = json!({"epoch":"epoch","entries":[
+            {"seqStart":4,"seqEnd":7,"sourceSeqRanges":[
+                {"startSeq":6,"endSeq":6},{"startSeq":4,"endSeq":4},
+                {"startSeq":7,"endSeq":7}
+            ],"item":call(4, "failed")}
+        ]});
+        session.apply_page("after", &mut replay, false);
+        session.project();
+        assert_eq!(starts(&session), [1, 2, 4, 5]);
+        assert_eq!(session.timeline[1]["item"]["text"], "prefix middle");
+        assert_eq!(session.timeline[2]["item"]["status"], "failed");
+        assert_eq!(session.timeline[3]["item"]["callId"], "call-5");
+        assert_eq!(original[1]["item"]["status"], "completed");
     }
 
     #[test]

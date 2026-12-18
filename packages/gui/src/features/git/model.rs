@@ -3,8 +3,10 @@
 use super::json::{array, flag, int, text};
 use super::text::{t, tr};
 use crate::common::tr_args;
+use indexmap::IndexMap;
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// One numbered diff row. `hunk` is the index of the hunk header row the line
 /// belongs to, so context never crosses hunks.
@@ -89,28 +91,21 @@ pub fn number_diff(file: &Value) -> Vec<DiffLine> {
 
 /// The original single ordering authority: directories before files within a
 /// level, then plain code-unit order (never locale dependent).
-pub fn compare_diff_paths(a: &str, b: &str) -> Ordering {
-    let left: Vec<&str> = a.split('/').collect();
-    let right: Vec<&str> = b.split('/').collect();
-    let mut i = 0;
+pub fn compare_diff_paths(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        let left_file = i + 1 == left.len();
-        let right_file = i + 1 == right.len();
-        if left_file != right_file {
-            return if left_file {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
+        match (a.split_once('/'), b.split_once('/')) {
+            (Some((left, rest_a)), Some((right, rest_b))) => {
+                let order = utf16_cmp(left, right);
+                if order != Ordering::Equal {
+                    return order;
+                }
+                a = rest_a;
+                b = rest_b;
+            }
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => return utf16_cmp(a, b),
         }
-        let order = utf16_cmp(left[i], right[i]);
-        if order != Ordering::Equal {
-            return order;
-        }
-        if left_file {
-            return Ordering::Equal;
-        }
-        i += 1;
     }
 }
 
@@ -213,15 +208,14 @@ pub fn absolute_path(cwd: &str, entry: &str) -> String {
 // ---------------------------------------------------------------------------
 // Changed files tree (original `ChangedFilesTree`).
 
-#[derive(Clone, Debug)]
-pub struct ChangeFolder {
-    pub path: String,
-    pub name: String,
-    pub folders: Vec<ChangeFolder>,
-    /// Indices into the controller's file list.
-    pub files: Vec<usize>,
-    pub additions: i64,
-    pub deletions: i64,
+#[derive(Default)]
+struct ChangeFolder<'a> {
+    path: &'a str,
+    name: &'a str,
+    folders: IndexMap<&'a str, Self>,
+    files: Vec<(&'a str, usize)>,
+    additions: i64,
+    deletions: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,47 +234,34 @@ pub enum TreeRow {
     },
 }
 
-impl ChangeFolder {
-    fn new(path: &str, name: &str) -> Self {
-        Self {
-            path: path.to_owned(),
-            name: name.to_owned(),
-            folders: Vec::new(),
-            files: Vec::new(),
-            additions: 0,
-            deletions: 0,
+impl<'a> ChangeFolder<'a> {
+    fn insert(&mut self, path: &'a str, index: usize) {
+        let mut folder = self;
+        // `/file` belongs to the root, but `/dir` and `dir` are distinct
+        // siblings with the same display name. Keep their first-seen order.
+        let mut rest = path.strip_prefix('/').unwrap_or(path);
+        while let Some((name, tail)) = rest.split_once('/') {
+            let prefix = &path[..path.len() - tail.len() - 1];
+            let key = if folder.path.is_empty() { prefix } else { name };
+            folder = folder.folders.entry(key).or_insert_with(|| Self {
+                path: prefix,
+                name,
+                ..Self::default()
+            });
+            rest = tail;
         }
-    }
-
-    fn insert_folder(&mut self, path: &str) -> &mut ChangeFolder {
-        if path.is_empty() {
-            return self;
-        }
-        let (parent, name) = match path.rfind('/') {
-            Some(slash) => (&path[..slash], &path[slash + 1..]),
-            None => ("", path),
-        };
-        let parent = self.insert_folder(parent);
-        let position = parent.folders.iter().position(|folder| folder.path == path);
-        let index = match position {
-            Some(index) => index,
-            None => {
-                parent.folders.push(ChangeFolder::new(path, name));
-                parent.folders.len() - 1
-            }
-        };
-        &mut parent.folders[index]
+        folder.files.push((path, index));
     }
 
     fn stats(&mut self, files: &[Value]) {
         self.additions = 0;
         self.deletions = 0;
-        for folder in &mut self.folders {
+        for folder in self.folders.values_mut() {
             folder.stats(files);
             self.additions += folder.additions;
             self.deletions += folder.deletions;
         }
-        for &index in &self.files {
+        for &(_, index) in &self.files {
             self.additions += int(&files[index], "additions");
             self.deletions += int(&files[index], "deletions");
         }
@@ -289,54 +270,48 @@ impl ChangeFolder {
 
 /// Original tree rows: compressed single-child folder chains, folders before
 /// files (each sorted by code unit), collapsed folders hide their subtree.
-pub fn changed_tree_rows(
-    files: &[Value],
-    collapsed: &std::collections::HashSet<String>,
-) -> Vec<TreeRow> {
-    let mut root = ChangeFolder::new("", "");
+pub fn changed_tree_rows(files: &[Value], collapsed: &HashSet<String>) -> Vec<TreeRow> {
+    let mut root = ChangeFolder::default();
     for (index, file) in files.iter().enumerate() {
-        let path = text(file, "path");
-        let folder = match path.rfind('/') {
-            Some(slash) => &path[..slash],
-            None => "",
-        };
-        root.insert_folder(folder).files.push(index);
+        root.insert(text(file, "path"), index);
     }
     root.stats(files);
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(files.len());
     fn walk(
-        node: &mut ChangeFolder,
+        node: ChangeFolder<'_>,
         depth: usize,
-        files: &[Value],
-        collapsed: &std::collections::HashSet<String>,
+        collapsed: &HashSet<String>,
         rows: &mut Vec<TreeRow>,
     ) {
-        node.folders.sort_by(|a, b| utf16_cmp(&a.name, &b.name));
-        node.files
-            .sort_by(|&a, &b| utf16_cmp(text(&files[a], "path"), text(&files[b], "path")));
-        for folder in &mut node.folders {
-            let mut display = folder.name.clone();
-            let mut current: &mut ChangeFolder = folder;
-            while current.folders.len() == 1 && current.files.is_empty() {
-                current = &mut current.folders[0];
-                display = format!("{display}/{}", current.name);
+        let mut folders = node.folders;
+        folders.sort_by(|_, a, _, b| utf16_cmp(a.name, b.name));
+        for mut folder in folders.into_values() {
+            let mut display = folder.name.to_owned();
+            while folder.folders.len() == 1 && folder.files.is_empty() {
+                folder = folder.folders.pop().expect("one child").1;
+                display.push('/');
+                display.push_str(folder.name);
             }
             rows.push(TreeRow::Folder {
-                path: current.path.clone(),
+                path: folder.path.to_owned(),
                 display,
                 depth,
-                additions: current.additions,
-                deletions: current.deletions,
+                additions: folder.additions,
+                deletions: folder.deletions,
             });
-            if !collapsed.contains(&current.path) {
-                walk(current, depth + 1, files, collapsed, rows);
+            if !collapsed.contains(folder.path) {
+                walk(folder, depth + 1, collapsed, rows);
             }
         }
-        for &index in &node.files {
-            rows.push(TreeRow::File { index, depth });
-        }
+        let mut leaves = node.files;
+        leaves.sort_by(|a, b| utf16_cmp(a.0, b.0));
+        rows.extend(
+            leaves
+                .into_iter()
+                .map(|(_, index)| TreeRow::File { index, depth }),
+        );
     }
-    walk(&mut root, 0, files, collapsed, &mut rows);
+    walk(root, 0, collapsed, &mut rows);
     rows
 }
 
@@ -432,7 +407,6 @@ pub fn parse_iso8601_ms(value: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::HashSet;
 
     #[test]
     fn pull_request_ages_and_durations_follow_the_active_locale() {
@@ -532,6 +506,94 @@ mod tests {
         assert_eq!(rows[3], TreeRow::File { index: 2, depth: 0 });
         let collapsed: HashSet<String> = ["src/lib".to_owned()].into();
         assert_eq!(changed_tree_rows(&files, &collapsed).len(), 2);
+    }
+
+    #[test]
+    fn tree_rejoins_interleaved_wide_siblings_before_collapsing() {
+        let mut files = Vec::new();
+        for i in (0..64).rev() {
+            files.push(json!({"path": format!("src/{i:02}/tests/b"), "additions": i}));
+        }
+        for i in 0..64 {
+            files.push(json!({"path": format!("src/{i:02}/tests/a"), "deletions": i + 1}));
+        }
+        let rows = changed_tree_rows(&files, &HashSet::from(["src/31/tests".to_owned()]));
+        let mut rows = rows.into_iter();
+        assert!(matches!(
+            rows.next(),
+            Some(TreeRow::Folder {
+                additions: 2016,
+                deletions: 2080,
+                ..
+            })
+        ));
+        for i in 0..64 {
+            assert_eq!(
+                rows.next(),
+                Some(TreeRow::Folder {
+                    path: format!("src/{i:02}/tests"),
+                    display: format!("{i:02}/tests"),
+                    depth: 1,
+                    additions: i as i64,
+                    deletions: i as i64 + 1,
+                })
+            );
+            if i != 31 {
+                assert_eq!(
+                    rows.next(),
+                    Some(TreeRow::File {
+                        index: 64 + i,
+                        depth: 2
+                    })
+                );
+                assert_eq!(
+                    rows.next(),
+                    Some(TreeRow::File {
+                        index: 63 - i,
+                        depth: 2
+                    })
+                );
+            }
+        }
+        assert_eq!(rows.next(), None);
+    }
+
+    #[test]
+    fn tree_keeps_raw_paths_duplicate_indices_and_utf16_sibling_order() {
+        let files = [
+            json!({"path":"/src//z", "additions":2}),
+            json!({"path":"src/x"}),
+            json!({"path":"/src//z", "deletions":5}),
+            json!({"path":"\u{e000}/x"}),
+            json!({"path":"\u{10000}/x"}),
+            json!({"path":"/root"}),
+            json!({}),
+        ];
+        let rows = changed_tree_rows(&files, &HashSet::new());
+        assert_eq!(
+            rows[0],
+            TreeRow::Folder {
+                path: "/src/".into(),
+                display: "src/".into(),
+                depth: 0,
+                additions: 2,
+                deletions: 5,
+            }
+        );
+        let indices: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::File { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, [0, 2, 1, 4, 3, 6, 5]);
+        assert_eq!(compare_diff_paths("a//z", "a/b"), Ordering::Less);
+        assert_eq!(compare_diff_paths("a/", "a"), Ordering::Less);
+        assert_eq!(
+            compare_diff_paths("a/\u{10000}", "a/\u{e000}"),
+            Ordering::Less
+        );
     }
 
     #[test]

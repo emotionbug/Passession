@@ -1464,9 +1464,11 @@ impl ComposerPanel {
             .provider()
             .map(|entry| owned(get(entry, "iconSvg")))
             .unwrap_or_default();
-        let model_text = short_model_label(&model.selected_model_label(&labels));
-        let thinking_text = model.thinking_label(&labels);
-        let mode_text = format_agent_mode_label(model.selected_mode().unwrap_or(&Value::Null));
+        let model_label = model.selected_model_label(&labels);
+        let model_text = short_model_label(&model_label);
+        let thinking_text = model.thinking_label(thinking, &labels);
+        let mode = model.selected_mode();
+        let mode_text = format_agent_mode_label(mode.unwrap_or(&Value::Null));
         let presentation_density = if look.compact {
             Density::Tight
         } else {
@@ -1646,7 +1648,6 @@ impl ComposerPanel {
                     fade(p.muted, alpha),
                 );
             }
-            let model_label = model.selected_model_label(&labels);
             self.tip(
                 trigger,
                 t_args(
@@ -1693,7 +1694,7 @@ impl ComposerPanel {
                 look,
                 mr,
                 Trigger {
-                    icon: mode_icon(model.selected_mode()),
+                    icon: mode_icon(mode),
                     active: false,
                     label,
                     caret,

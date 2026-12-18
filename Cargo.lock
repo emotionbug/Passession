@@ -4472,11 +4472,11 @@ dependencies = [
 
 [[package]]
 name = "psess-browser"
-version = "0.13.77"
+version = "0.13.78"
 
 [[package]]
 name = "psess-client"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4510,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "psess-daemon"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4595,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "psess-gui"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "psess-gui-core"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "psess-gui-platform"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -4710,14 +4710,14 @@ dependencies = [
 
 [[package]]
 name = "psess-gui-web"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "psess-gui",
 ]
 
 [[package]]
 name = "psess-highlight"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "arborium",
  "tree-sitter-astro-next",
@@ -4726,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "psess-plugin"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "psess-protocol"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -4769,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "psess-relay"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "axum",
  "clap",
@@ -4786,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "psess-relay-cloudflare"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "js-sys",
  "url",
@@ -4797,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "psess-tailnet"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "libc",
@@ -4813,14 +4813,14 @@ dependencies = [
 
 [[package]]
 name = "psess-terminal"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "libghostty-vt",
 ]
 
 [[package]]
 name = "psess-workspace-inspector"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "psess-plugin",
  "serde_json",
@@ -4831,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "psess-xtask"
-version = "0.13.77"
+version = "0.13.78"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

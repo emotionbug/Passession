@@ -174,22 +174,45 @@ fn default_model(models: &[Value]) -> Option<&Value> {
         .or_else(|| selectable.next())
 }
 
-/// resolve-agent-form.ts resolveDefaultModelId.
-pub fn resolve_default_model_id(models: Option<&[Value]>) -> String {
-    models
-        .and_then(default_model)
-        .map(|m| owned(&m["id"]))
-        .unwrap_or_default()
+enum MissingModel {
+    KeepRequested,
+    ProviderDefault,
 }
 
-fn canonical_model_id(models: Option<&[Value]>, model_id: &str) -> String {
-    let id = model_id.trim();
-    if id.is_empty() || models.is_none() {
-        return id.to_owned();
+struct ModelChoice<'a> {
+    id: &'a str,
+    row: Option<&'a Value>,
+}
+
+fn model_choice<'a>(
+    models: Option<&'a [Value]>,
+    requested: &'a str,
+    missing: MissingModel,
+) -> ModelChoice<'a> {
+    let requested = requested.trim();
+    let Some(models) = models else {
+        return ModelChoice {
+            id: requested,
+            row: None,
+        };
+    };
+    let row = find_model_by_reference(Some(models), requested);
+    let mut id = row.map_or("", |model| s(&model["id"]));
+    if id.is_empty() {
+        id = match missing {
+            MissingModel::KeepRequested if requested != "default" => requested,
+            MissingModel::KeepRequested => default_model(models).map_or(requested, |m| s(&m["id"])),
+            MissingModel::ProviderDefault => default_model(models).map_or("", |m| s(&m["id"])),
+        };
     }
-    find_model_by_reference(models, id)
-        .map(|model| owned(get(model, "id")))
-        .unwrap_or_default()
+    // Aliases and defaults can point at a later duplicate. Thinking always belongs
+    // to the first selectable row for the canonical ID.
+    let row = if id == requested {
+        row
+    } else {
+        find_model_by_reference(Some(models), id)
+    };
+    ModelChoice { id, row }
 }
 
 pub(crate) fn selected_thinking<'a>(
@@ -230,20 +253,18 @@ pub fn resolve_thinking_option_id(
         .unwrap_or_default()
 }
 
-fn preferred_thinking(models: Option<&[Value]>, provider_prefs: &Value, model_id: &str) -> String {
+fn preferred_thinking<'a>(choice: &ModelChoice, provider_prefs: &'a Value) -> &'a str {
     let by_model = get(provider_prefs, "thinkingByModel");
     if !non_empty_obj(by_model) {
-        return String::new();
+        return "";
     }
-    let model = find_model_by_reference(models, model_id);
-    let id = model.map_or(model_id, |m| s(&m["id"]));
-    let aliases = model.map_or(&[][..], |m| list_ref(&m["aliases"]));
+    let id = choice.row.map_or(choice.id, |m| s(&m["id"]));
+    let aliases = choice.row.map_or(&[][..], |m| list_ref(&m["aliases"]));
     std::iter::once(id)
         .chain(aliases.iter().filter_map(Value::as_str))
         .map(|reference| s(get(by_model, reference)).trim())
         .find(|id| !id.is_empty())
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// resolve-agent-form.ts resolvePreferredModeId.
@@ -350,62 +371,27 @@ pub fn resolve_initial_agent_config(
         s(get(initial, "modeId")),
         s(get(prefs, "mode")),
     );
-    let initial_model = s(get(initial, "model")).trim().to_owned();
-    let preferred_model = s(get(prefs, "model")).trim().to_owned();
-    let chosen = if initial_model.is_empty() {
-        &preferred_model
+    let initial_model = s(get(initial, "model")).trim();
+    let requested = if initial_model.is_empty() {
+        s(get(prefs, "model"))
     } else {
-        &initial_model
+        initial_model
     };
-    let model =
-        if chosen == "default" && models_ref.is_some_and(|m| selectable_rows(m).next().is_some()) {
-            let found = find_model_by_reference(models_ref, "default")
-                .map(|m| owned(get(m, "id")))
-                .unwrap_or_default();
-            if found.is_empty() {
-                resolve_default_model_id(models_ref)
-            } else {
-                found
-            }
-        } else if !initial_model.is_empty() {
-            let id = if models_ref.is_none() {
-                initial_model.clone()
-            } else {
-                canonical_model_id(models_ref, &initial_model)
-            };
-            if id.is_empty() {
-                initial_model.clone()
-            } else {
-                id
-            }
-        } else if !preferred_model.is_empty() {
-            let id = if models_ref.is_none() {
-                preferred_model.clone()
-            } else {
-                canonical_model_id(models_ref, &preferred_model)
-            };
-            if id.is_empty() {
-                preferred_model.clone()
-            } else {
-                id
-            }
-        } else {
-            String::new()
-        };
-    let initial_thinking = s(get(initial, "thinkingOptionId")).trim().to_owned();
+    let model = model_choice(models_ref, requested, MissingModel::KeepRequested);
+    let initial_thinking = s(get(initial, "thinkingOptionId")).trim();
     let mut thinking = if initial_thinking.is_empty() {
-        preferred_thinking(models_ref, prefs, &model)
+        preferred_thinking(&model, prefs)
     } else {
         initial_thinking
     };
     if models_ref.is_some() {
-        thinking = resolve_thinking_option_id(models_ref, &model, &thinking);
+        thinking = model.row.map_or("", |row| model_thinking(row, thinking));
     }
     config(
         Some(provider),
-        &model,
+        model.id,
         &mode_id,
-        &thinking,
+        thinking,
         get(initial, "featureValues"),
     )
 }
@@ -449,18 +435,21 @@ pub fn apply_user_model_choice(
 ) -> Value {
     let models_ref = ready_models(providers, provider);
     let prefs = provider_prefs(preferences, provider);
-    let mut model = canonical_model_id(models_ref, model_id);
-    if model.is_empty() {
-        model = resolve_default_model_id(models_ref);
-    }
-    let same_provider =
-        s(get(previous, "provider")) == provider && get(previous, "provider").is_string();
-    let requested_thinking =
-        if same_provider && canonical_model_id(models_ref, s(get(previous, "model"))) == model {
-            owned(get(previous, "thinkingOptionId"))
-        } else {
-            preferred_thinking(models_ref, prefs, &model)
-        };
+    let model = model_choice(models_ref, model_id, MissingModel::ProviderDefault);
+    let same_provider = get(previous, "provider").as_str() == Some(provider);
+    let previous_model = s(get(previous, "model")).trim();
+    let same_model = same_provider
+        && (previous_model == model.id
+            || models_ref.is_some_and(|models| {
+                find_model_by_reference(Some(models), previous_model)
+                    .map_or("", |row| s(&row["id"]))
+                    == model.id
+            }));
+    let requested_thinking = if same_model {
+        s(get(previous, "thinkingOptionId")).trim()
+    } else {
+        preferred_thinking(&model, prefs)
+    };
     let mode = preferred_mode_id(
         providers,
         provider,
@@ -472,52 +461,48 @@ pub fn apply_user_model_choice(
         s(&prefs["mode"]),
     );
     let features = if same_provider {
-        get(previous, "featureValues").clone()
+        get(previous, "featureValues")
     } else {
-        Value::Null
+        &Value::Null
     };
     config(
         Some(provider),
-        &model,
+        model.id,
         &mode,
-        &resolve_thinking_option_id(models_ref, &model, &requested_thinking),
-        &features,
+        model
+            .row
+            .map_or("", |row| model_thinking(row, requested_thinking)),
+        features,
     )
 }
 
 /// resolve-agent-form.ts applyProfile.
 pub fn apply_profile_choice(profile: &Value, preferences: &Value, providers: &[Value]) -> Value {
-    let provider = owned(get(profile, "provider"));
-    let models_ref = ready_models(providers, &provider);
-    let prefs = provider_prefs(preferences, &provider);
-    let preferred_model = s_or(get(profile, "model"), s(get(prefs, "model"))).to_owned();
-    let mut model = canonical_model_id(models_ref, &preferred_model);
-    if model.is_empty() {
-        model = resolve_default_model_id(models_ref);
-    }
+    let provider = s(get(profile, "provider"));
+    let models_ref = ready_models(providers, provider);
+    let prefs = provider_prefs(preferences, provider);
+    let preferred_model = s_or(get(profile, "model"), s(get(prefs, "model")));
+    let model = model_choice(models_ref, preferred_model, MissingModel::ProviderDefault);
     let mode_id = preferred_mode_id(
         providers,
-        &provider,
+        provider,
         s(&profile["modeId"]),
         s(&prefs["mode"]),
     );
     let profile_thinking = s(&profile["thinkingOptionId"]).trim();
-    let thinking = if profile_thinking.is_empty() {
-        resolve_thinking_option_id(
-            models_ref,
-            &model,
-            &preferred_thinking(models_ref, prefs, &model),
-        )
-    } else if let Some(row) = find_model_by_reference(models_ref, &model) {
-        model_thinking(row, profile_thinking).to_owned()
-    } else {
-        profile_thinking.to_owned()
-    };
+    let thinking = model.row.map_or(profile_thinking, |row| {
+        let requested = if profile_thinking.is_empty() {
+            preferred_thinking(&model, prefs)
+        } else {
+            profile_thinking
+        };
+        model_thinking(row, requested)
+    });
     config(
-        Some(&provider),
-        &model,
+        Some(provider),
+        model.id,
         &mode_id,
-        &thinking,
+        thinking,
         get(profile, "featureValues"),
     )
 }
@@ -790,6 +775,35 @@ fn unavailable_defaults_and_aliases_never_replace_a_selectable_model() {
         &providers,
     );
     assert_eq!(saved["providerPreferences"]["custom"]["model"], "available");
+}
+
+#[test]
+fn alias_and_default_choices_use_the_first_selectable_canonical_rows_options() {
+    let providers = [json!({"provider":"custom","status":"ready","models":[
+        {"id":"one","isSelectable":false,"defaultThinkingOptionId":"hidden"},
+        {"id":"one","aliases":["old"],"thinkingOptions":[{"id":"low"},{"id":"high"}]},
+        {"id":"one","aliases":["shortcut"],"isDefault":true,"defaultThinkingOptionId":"later"}
+    ]})];
+    let prefs = json!({"providerPreferences":{"custom":{"thinkingByModel":{"old":"high"}}}});
+    let initial = json!({"provider":"custom","model":"default"});
+    for selected in [
+        resolve_initial_agent_config(&initial, &prefs, &providers),
+        apply_user_model_choice(&Value::Null, "custom", "shortcut", &prefs, &providers),
+        apply_profile_choice(
+            &json!({"provider":"custom","model":"removed"}),
+            &prefs,
+            &providers,
+        ),
+    ] {
+        assert_eq!(selected["model"], "one");
+        assert_eq!(selected["thinkingOptionId"], "high");
+    }
+    let unknown = json!({"provider":"custom","model":"removed"});
+    assert_eq!(
+        resolve_initial_agent_config(&unknown, &prefs, &providers),
+        unknown
+    );
+    assert_eq!(resolve_initial_agent_config(&initial, &prefs, &[]), initial);
 }
 
 #[test]

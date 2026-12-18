@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt::Write,
     io::Read,
@@ -2568,7 +2569,7 @@ pub fn project_workflow(
     }
     let mut texts = HashSet::new();
     for row in notification_replay_entries(entries) {
-        let mapped = projection.history_entry(&row, Some(id));
+        let mapped = projection.history_entry(row, Some(id));
         for event in &mapped {
             if event["event"]["item"]["type"] == "assistant_message"
                 && let Some(text) = s(&event["event"]["item"], "text")
@@ -2645,6 +2646,9 @@ impl ReplayFacts {
                 }
             }
         }
+        if facts.tools.is_empty() {
+            return facts;
+        }
         for entry in entries {
             if let Some(blocks) = entry["message"]["content"].as_array() {
                 for block in blocks {
@@ -2687,14 +2691,13 @@ impl ReplayFacts {
         }
         facts
     }
-    fn child_id(&self, child: &super::storage::ReplaySubagent) -> Option<String> {
+    fn child_id<'a>(&'a self, child: &'a super::storage::ReplaySubagent) -> Option<&'a str> {
         child
             .meta
             .as_ref()
             .and_then(|meta| s(meta, "toolUseId"))
             .filter(|id| self.tools.contains_key(*id))
-            .map(str::to_owned)
-            .or_else(|| self.links.get(&child.agent_id).cloned())
+            .or_else(|| self.links.get(&child.agent_id).map(String::as_str))
     }
 }
 impl Projection {
@@ -2705,27 +2708,31 @@ impl Projection {
         self.end_turn();
         self.replaying = true;
         let mut events = Vec::new();
-        let root = ReplayFacts::read(&history.parent_entries);
-        let workflows = root.workflows.clone();
-        self.replay_subagents(vec![(None, root)], &history.subagents, &mut events);
-        for workflow in &history.workflows {
-            let Some(run_id) = s(workflow, "runId") else {
-                continue;
-            };
-            let Some(id) = workflows.get(run_id) else {
-                continue;
-            };
-            self.declare_workflow(id, workflow, &mut events);
-            let mut ending = Vec::new();
-            self.subtitle(id, &mut ending);
-            self.set_status(id, workflow_status(workflow), &mut ending);
-            stamp(&mut ending, workflow);
-            events.extend(ending);
+        if !history.subagents.is_empty() || !history.workflows.is_empty() {
+            let mut root = ReplayFacts::read(&history.parent_entries);
+            let workflows = std::mem::take(&mut root.workflows);
+            if !history.subagents.is_empty() {
+                self.replay_subagents(vec![(None, root)], &history.subagents, &mut events);
+            }
+            for workflow in &history.workflows {
+                let Some(run_id) = s(workflow, "runId") else {
+                    continue;
+                };
+                let Some(id) = workflows.get(run_id) else {
+                    continue;
+                };
+                self.declare_workflow(id, workflow, &mut events);
+                let mut ending = Vec::new();
+                self.subtitle(id, &mut ending);
+                self.set_status(id, workflow_status(workflow), &mut ending);
+                stamp(&mut ending, workflow);
+                events.extend(ending);
+            }
         }
         // Proven child tool owners were recorded before parent notifications are projected.
         for row in notification_replay_entries(&history.parent_entries) {
             if row["isSidechain"] != true {
-                events.extend(self.history_entry(&row, None));
+                events.extend(self.history_entry(row, None));
             }
         }
         self.replaying = false;
@@ -2747,42 +2754,33 @@ impl Projection {
                 .and_then(|m| m["spawnDepth"].as_u64())
                 .unwrap_or(1)
         });
-        loop {
-            let mut progress = false;
-            let mut index = 0;
-            while index < remaining.len() {
-                let child = remaining[index];
+        while !remaining.is_empty() {
+            let owners = resolved.len();
+            // Keep unresolved children in spawn order. Later siblings can use
+            // an inline owner's links immediately; earlier ones need another pass.
+            remaining.retain(|&child| {
                 let link = resolved.iter().find_map(|(owner, facts)| {
-                    let id = facts.child_id(child)?;
-                    Some((
-                        owner.clone(),
-                        facts.tools[&id]["input"].clone(),
-                        facts.started.get(&id).cloned().unwrap_or(Value::Null),
-                        facts.outcomes.get(&id).copied(),
-                        id,
-                    ))
+                    Some((owner.as_deref(), facts, facts.child_id(child)?))
                 });
-                let Some((owner, input, started, outcome, id)) = link else {
-                    index += 1;
-                    continue;
+                let Some((owner, facts, id)) = link else {
+                    return true;
                 };
-                let body = child.file.is_none();
-                if let Some(facts) = self.replay_child(
-                    &id,
-                    owner.as_deref(),
-                    &input,
-                    &started,
+                if let Some(nested) = self.replay_child(
+                    id,
+                    owner,
+                    &facts.tools[id]["input"],
+                    facts.started.get(id).unwrap_or(&Value::Null),
                     child,
-                    outcome,
-                    body,
+                    facts.outcomes.get(id).copied(),
+                    child.file.is_none(),
                     events,
-                ) {
-                    resolved.push((Some(id), facts));
+                ) && !nested.tools.is_empty()
+                {
+                    resolved.push((Some(id.to_owned()), nested));
                 }
-                remaining.remove(index);
-                progress = true;
-            }
-            if !progress {
+                false
+            });
+            if resolved.len() == owners {
                 break;
             }
         }
@@ -2875,7 +2873,7 @@ impl Projection {
                     self.tasks.get_mut(id).expect("declared child").tokens = Some(tokens);
                 }
             }
-            events.extend(self.history_entry(&row, Some(id)));
+            events.extend(self.history_entry(row, Some(id)));
         }
         let mut ending = Vec::new();
         self.subtitle(id, &mut ending);
@@ -2923,19 +2921,19 @@ impl Projection {
         }
         events.push(self.child_event(declaration));
     }
-    fn history_entry(&mut self, row: &Value, owner: Option<&str>) -> Vec<Value> {
+    fn history_entry(&mut self, mut row: Cow<'_, Value>, owner: Option<&str>) -> Vec<Value> {
         if row["isCompactSummary"] == true {
             return Vec::new();
         }
         if !matches!(
-            s(row, "type"),
+            s(&row, "type"),
             Some("user" | "assistant" | "system" | "queue-operation")
         ) {
             return Vec::new();
         }
         if row["type"] == "system"
             && !matches!(
-                s(row, "subtype"),
+                s(&row, "subtype"),
                 Some(
                     "compact_boundary"
                         | "task_notification"
@@ -2956,16 +2954,15 @@ impl Projection {
             copy(metadata, "preTokens", &mut item, "preTokens");
             copy(metadata, "pre_tokens", &mut item, "preTokens");
             let mut events = vec![self.timeline(item, owner)];
-            stamp(&mut events, row);
+            stamp(&mut events, &row);
             return events;
         }
-        let mut frame = row.clone();
         if let Some(owner) = owner {
-            frame["parent_tool_use_id"] = json!(owner);
+            row.to_mut()["parent_tool_use_id"] = json!(owner);
         }
         if row["type"] == "assistant" && !self.live_identity {
-            if let Some(id) = s(row, "uuid") {
-                frame["message_id"] = json!(id);
+            if let Some(id) = s(&row, "uuid") {
+                row.to_mut()["message_id"] = json!(id);
             }
             // History UUIDs are independent rows, not consecutive partial snapshots.
             self.lanes
@@ -2973,7 +2970,7 @@ impl Projection {
                 .or_default()
                 .active = None;
         }
-        let mut events = self.project(&frame);
+        let mut events = self.project(&row);
         events.retain(|e| matches!(s(e, "type"), Some("timeline" | "provider_subagent")));
         for event in &mut events {
             let item = if event["type"] == "timeline" {
@@ -2997,73 +2994,69 @@ impl Projection {
     }
 }
 
-fn notification_replay_entries(entries: &[Value]) -> Vec<Value> {
+fn notification_replay_entries(entries: &[Value]) -> impl Iterator<Item = Cow<'_, Value>> {
     let mut counts: HashMap<String, HashMap<String, u64>> = HashMap::new();
-    entries
-        .iter()
-        .map(|entry| {
-            let Some(fields) = notification_fields(entry).filter(|f| s(f, "taskId").is_some())
-            else {
-                return entry.clone();
-            };
-            let raw = s(&fields, "rawText").unwrap_or("");
-            let mut remainder = raw.to_owned();
-            for name in [
-                "task-id",
-                "tool-use-id",
-                "tool_use_id",
-                "status",
-                "summary",
-                "output-file",
-                "output_file",
-            ] {
-                loop {
-                    let lower = remainder.to_ascii_lowercase();
-                    let open = format!("<{name}>");
-                    let close = format!("</{name}>");
-                    let Some(start) = lower.find(&open) else {
-                        break;
-                    };
-                    let Some(end) = lower[start + open.len()..]
-                        .find(&close)
-                        .map(|i| start + open.len() + i + close.len())
-                    else {
-                        break;
-                    };
-                    remainder.replace_range(start..end, "");
-                }
+    entries.iter().map(move |entry| {
+        let Some(fields) = notification_fields(entry).filter(|f| s(f, "taskId").is_some()) else {
+            return Cow::Borrowed(entry);
+        };
+        let raw = s(&fields, "rawText").unwrap_or("");
+        let mut remainder = raw.to_owned();
+        for name in [
+            "task-id",
+            "tool-use-id",
+            "tool_use_id",
+            "status",
+            "summary",
+            "output-file",
+            "output_file",
+        ] {
+            loop {
+                let lower = remainder.to_ascii_lowercase();
+                let open = format!("<{name}>");
+                let close = format!("</{name}>");
+                let Some(start) = lower.find(&open) else {
+                    break;
+                };
+                let Some(end) = lower[start + open.len()..]
+                    .find(&close)
+                    .map(|i| start + open.len() + i + close.len())
+                else {
+                    break;
+                };
+                remainder.replace_range(start..end, "");
             }
-            for marker in ["<task-notification>", "</task-notification>"] {
-                while let Some(index) = remainder.to_ascii_lowercase().find(marker) {
-                    remainder.replace_range(index..index + marker.len(), "");
-                }
+        }
+        for marker in ["<task-notification>", "</task-notification>"] {
+            while let Some(index) = remainder.to_ascii_lowercase().find(marker) {
+                remainder.replace_range(index..index + marker.len(), "");
             }
-            let signature = json!([
-                fields["taskId"],
-                fields["toolUseId"],
-                fields["status"],
-                fields["summary"],
-                fields["outputFile"],
-                remainder.trim()
-            ])
-            .to_string();
-            let signature = hex::encode(Sha1::digest(signature.as_bytes()));
-            let source = if entry["type"] == "queue-operation" {
-                format!("queue-{}", s(entry, "operation").unwrap_or("undefined"))
-            } else {
-                s(entry, "type").unwrap_or("").to_owned()
-            };
-            let count = counts
-                .entry(signature.clone())
-                .or_default()
-                .entry(source)
-                .or_default();
-            *count += 1;
-            let mut entry = entry.clone();
-            entry["notificationId"] = json!(format!("task_notification_{signature}_{count}"));
-            entry
-        })
-        .collect()
+        }
+        let signature = json!([
+            fields["taskId"],
+            fields["toolUseId"],
+            fields["status"],
+            fields["summary"],
+            fields["outputFile"],
+            remainder.trim()
+        ])
+        .to_string();
+        let signature = hex::encode(Sha1::digest(signature.as_bytes()));
+        let source = if entry["type"] == "queue-operation" {
+            format!("queue-{}", s(entry, "operation").unwrap_or("undefined"))
+        } else {
+            s(entry, "type").unwrap_or("").to_owned()
+        };
+        let count = counts
+            .entry(signature.clone())
+            .or_default()
+            .entry(source)
+            .or_default();
+        *count += 1;
+        let mut entry = entry.clone();
+        entry["notificationId"] = json!(format!("task_notification_{signature}_{count}"));
+        Cow::Owned(entry)
+    })
 }
 
 fn subagent_detail(title: Option<&str>, description: Option<&str>, log: &str) -> Value {
@@ -3397,6 +3390,37 @@ mod tests {
                 .iter()
                 .any(|event| event["item"]["type"] == "assistant_message")
         );
+    }
+
+    #[test]
+    fn replay_pairs_notification_occurrences_across_sources_and_keeps_assistant_uuids() {
+        let notice =
+            "<task-notification><task-id>job</task-id><summary>done</summary></task-notification>";
+        let history = super::super::storage::ReplayHistory {
+            parent_entries: vec![
+                json!({"type":"queue-operation","operation":"enqueue","content":notice}),
+                json!({"type":"assistant","uuid":"row-a","message":{"id":"api","content":[{"type":"text","text":"one"}]}}),
+                json!({"type":"user","uuid":"u1","message":{"content":notice}}),
+                json!({"type":"queue-operation","operation":"enqueue","content":notice}),
+                json!({"type":"assistant","uuid":"row-b","message":{"id":"api","content":[{"type":"text","text":"two"}]}}),
+                json!({"type":"user","uuid":"u2","message":{"content":notice}}),
+            ],
+            ..Default::default()
+        };
+        let events = project_history("claude", &history);
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|e| e["item"]["callId"].as_str())
+            .collect();
+        assert_eq!(notices.len(), 4);
+        assert_eq!(notices[0], notices[1]);
+        assert_eq!(notices[2], notices[3]);
+        assert_ne!(notices[0], notices[2]);
+        let replies: Vec<_> = events
+            .iter()
+            .filter_map(|e| e["item"]["messageId"].as_str())
+            .collect();
+        assert_eq!(replies, ["row-a", "row-b"]);
     }
 
     #[test]

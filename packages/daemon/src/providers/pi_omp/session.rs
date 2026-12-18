@@ -2617,7 +2617,7 @@ impl Session {
         };
         let replay_revision = if loaded
             .as_ref()
-            .is_some_and(|history| history.complete && history.subagent_events.is_empty())
+            .is_some_and(|history| history.complete && history.subagent_events().next().is_none())
         {
             let after = if let Some(path) = path.as_deref() {
                 crate::providers::api::native_file_revision(Path::new(path))
@@ -3614,7 +3614,10 @@ impl AgentSession for Session {
                 if history.complete {
                     coverage = HistoryCoverage::Complete;
                     let after = self.history_revision().await;
-                    if history.subagent_events.is_empty() && before.is_some() && before == after {
+                    if before.is_some()
+                        && before == after
+                        && history.subagent_events().next().is_none()
+                    {
                         sink.emit(json!({"type":"history_checkpoint","revision":before}))
                             .await?;
                     }

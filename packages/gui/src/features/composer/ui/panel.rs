@@ -1081,7 +1081,8 @@ impl ComposerPanel {
         uid: WidgetUid,
         args: &Value,
     ) {
-        use crate::features::composer::controls_model::{ControlsModel, models_of};
+        use crate::features::composer::agent_form::selectable;
+        use crate::features::composer::controls_model::ControlsModel;
         use crate::features::composer::model_picks::ModelRef;
 
         // The provider may have disappeared or the tab may have moved since the
@@ -1097,7 +1098,7 @@ impl ComposerPanel {
             || !ctl.providers.iter().any(|entry| {
                 entry["provider"] == provider
                     && entry["enabled"] != false
-                    && models_of(entry).iter().any(|model| model["id"] == id)
+                    && selectable(entry).any(|model| model["id"] == id)
             })
         {
             ui.toast(t("palette.changed"), true);

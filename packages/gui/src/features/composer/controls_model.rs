@@ -94,8 +94,8 @@ impl<'a> ControlsModel<'a> {
         agent_form::selected_thinking(options, s(&self.config["thinkingOptionId"]), default)
     }
 
-    pub fn thinking_label(&self, labels: &ModelLabels) -> String {
-        match self.selected_thinking(self.thinking_options()) {
+    pub fn thinking_label(&self, options: &'a [Value], labels: &ModelLabels) -> String {
+        match self.selected_thinking(options) {
             None => labels.thinking_unknown.to_owned(),
             Some(option) => format_thinking_option_label(option, labels.extra_high),
         }

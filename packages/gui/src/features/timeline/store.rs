@@ -413,6 +413,64 @@ impl TimelineStore {
             .collect()
     }
 
+    // Responses have a single request owner. Move its page into the replica
+    // instead of copying every message, attachment and tool result. Dispatch
+    // in wire order: a host remap can change the owner of the next response.
+    fn dispatch_batch(
+        &mut self,
+        cx: &mut Cx,
+        effects: &mut Vec<UiEffect>,
+        events: &mut Vec<CoreEvent>,
+    ) {
+        events.retain_mut(|event| {
+            let CoreEvent::Response {
+                request_id, result, ..
+            } = event
+            else {
+                self.on_core_event(cx, effects, event);
+                return true;
+            };
+            let Some(route) = self.requests.remove(request_id) else {
+                return true;
+            };
+            if matches!(&route.pending, Pending::Action(_, replies) if replies.strong_count() == 0)
+            {
+                return false;
+            }
+            let result =
+                std::mem::replace(result, Ok(Value::Null)).and_then(
+                    |payload| match response_error(&payload, &route.request_type) {
+                        Some(error) => Err(error),
+                        None => Ok(payload),
+                    },
+                );
+            let key = route.key;
+            let listed = self.with_session(cx, effects, &key, |s, io| {
+                match route.pending {
+                    Pending::Membership { generation } => {
+                        s.on_membership_response(io, request_id, generation, result)
+                    }
+                    Pending::Fetch {
+                        direction,
+                        force_replace,
+                        generation,
+                    } => s.on_fetch(io, request_id, direction, force_replace, generation, result),
+                    Pending::Subagents => return s.on_subagents(request_id, result),
+                    Pending::Action(kind, replies) => {
+                        if let Some(replies) = replies.upgrade() {
+                            s.on_action(kind, result, &replies);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(Some(children)) = listed {
+                self.note_subagent_list(&key.host_id, &key.agent_id, &children);
+            }
+            false
+        });
+    }
+
     fn on_core_event(&mut self, cx: &mut Cx, effects: &mut Vec<UiEffect>, event: &CoreEvent) {
         match event {
             CoreEvent::Connected {
@@ -476,21 +534,23 @@ impl TimelineStore {
                     return;
                 }
                 let subscription = ty.starts_with("subscription.");
-                if !subscription
-                    && !payload["agentId"].is_string()
-                    && !payload["agent"]["id"].is_string()
-                    && !payload["parentAgentId"].is_string()
-                    && !payload["subagent"]["parentAgentId"].is_string()
-                {
+                let recipients = [
+                    payload["agentId"].as_str(),
+                    payload["agent"]["id"].as_str(),
+                    payload["parentAgentId"].as_str(),
+                    payload["subagent"]["parentAgentId"].as_str(),
+                ];
+                if !subscription && recipients.iter().all(Option::is_none) {
                     return;
                 }
                 let keys: Vec<_> = self
                     .sessions
-                    .iter()
-                    .filter(|(key, session)| {
-                        key.host_id == *host_id && (subscription || session.wants(event))
+                    .keys()
+                    .filter(|key| {
+                        key.host_id == *host_id
+                            && (subscription || recipients.contains(&Some(key.agent_id.as_str())))
                     })
-                    .map(|(key, _)| key.clone())
+                    .cloned()
                     .collect();
                 for key in keys {
                     self.with_session(cx, effects, &key, |s, io| {
@@ -502,51 +562,7 @@ impl TimelineStore {
                     });
                 }
             }
-            CoreEvent::Response {
-                request_id, result, ..
-            } => {
-                let Some(route) = self.requests.remove(request_id) else {
-                    return;
-                };
-                if matches!(&route.pending, Pending::Action(_, replies) if replies.strong_count() == 0)
-                {
-                    return;
-                }
-                // Domain rejections (accepted:false, error, success:false) are failures.
-                let result = match result {
-                    Ok(payload) => match response_error(payload, &route.request_type) {
-                        Some(error) => Err(error),
-                        None => Ok(payload.clone()),
-                    },
-                    Err(error) => Err(error.clone()),
-                };
-                let key = route.key;
-                let listed = self.with_session(cx, effects, &key, |s, io| {
-                    match route.pending {
-                        Pending::Membership { generation } => {
-                            s.on_membership_response(io, request_id, generation, result)
-                        }
-                        Pending::Fetch {
-                            direction,
-                            force_replace,
-                            generation,
-                        } => {
-                            s.on_fetch(io, request_id, direction, force_replace, generation, result)
-                        }
-                        Pending::Subagents => return s.on_subagents(request_id, result),
-                        Pending::Action(kind, replies) => {
-                            if let Some(replies) = replies.upgrade() {
-                                s.on_action(kind, result, &replies);
-                            }
-                        }
-                    }
-                    None
-                });
-                if let Some(Some(children)) = listed {
-                    self.note_subagent_list(&key.host_id, &key.agent_id, &children);
-                }
-            }
-            CoreEvent::State { .. } | CoreEvent::Error { .. } => {}
+            CoreEvent::Response { .. } | CoreEvent::State { .. } | CoreEvent::Error { .. } => {}
         }
     }
 
@@ -637,20 +653,8 @@ pub fn handle_event(cx: &mut Cx, event: &Event, ui: &mut UiContext) {
         if store.core.is_none() {
             store.core = Some(ui.core.clone());
         }
-        let mut effects = std::mem::take(&mut ui.effects);
-        let mut image_responses = Vec::new();
-        for core_event in ui.events.iter() {
-            if let CoreEvent::Response {
-                request_id, result, ..
-            } = core_event
-                && super::images::owns(request_id)
-            {
-                image_responses.push((request_id.clone(), result.clone().map_err(|e| e.message)));
-                continue;
-            }
-            store.on_core_event(cx, &mut effects, core_event);
-        }
-        super::images::handle_event(cx, event, &image_responses);
+        store.dispatch_batch(cx, &mut ui.effects, &mut ui.events);
+        super::images::handle_event(cx, event, &ui.events);
         match event {
             Event::Foreground | Event::Resume | Event::Background | Event::Pause => {
                 let visible = matches!(event, Event::Foreground | Event::Resume);
@@ -676,7 +680,7 @@ pub fn handle_event(cx: &mut Cx, event: &Event, ui: &mut UiContext) {
                         keys.extend(store.timer_sessions.values().cloned());
                     }
                     for key in keys {
-                        store.with_session(cx, &mut effects, &key, |s, io| {
+                        store.with_session(cx, &mut ui.effects, &key, |s, io| {
                             if home {
                                 s.enter_background(io);
                             } else {
@@ -692,9 +696,6 @@ pub fn handle_event(cx: &mut Cx, event: &Event, ui: &mut UiContext) {
             _ => {}
         }
         store.flush_projections();
-        // Notices from action results surface as the panel toast; sync
-        // failures stay in the callout. Nothing else is pushed globally.
-        ui.effects = effects;
     });
 }
 
@@ -863,23 +864,26 @@ mod queue_recovery_tests {
         };
         let (a, one) = issue(&parent);
         let (b, two) = issue(&alias);
-        store.remap_host(
-            &mut cx,
-            &json!({"type":"host.identity_changed","payload":{
-            "previousHostId":"address","hostId":"server"}}),
-        );
+        let response = |request_id, seq: i64| CoreEvent::Response {
+            host_id: "server".into(),
+            request_id,
+            result: Ok(json!({"locations":[{"seq":seq}]})),
+        };
+        let mut events = vec![
+            CoreEvent::HostEvent {
+                host_id: "address".into(),
+                event: json!({"type":"host.identity_changed","payload":{
+                    "previousHostId":"address","hostId":"server"}}),
+            },
+            response(b, 2),
+            response("another-owner".into(), 3),
+            response(a, 1),
+        ];
+        store.dispatch_batch(&mut cx, &mut ui.effects, &mut events);
         assert_eq!(store.sessions[&parent].agent["title"], "canonical");
-        for (request_id, seq) in [(b, 2), (a, 1)] {
-            store.on_core_event(
-                &mut cx,
-                &mut ui.effects,
-                &CoreEvent::Response {
-                    host_id: "server".into(),
-                    request_id,
-                    result: Ok(json!({"locations":[{"seq":seq}]})),
-                },
-            );
-        }
+        assert!(matches!(&events[..], [CoreEvent::HostEvent { .. },
+            CoreEvent::Response { request_id, result: Ok(body), .. }]
+            if request_id == "another-owner" && body["locations"][0]["seq"] == 3));
         for (inbox, seq) in [(one, 1), (two, 2)] {
             let answers = inbox.take();
             assert_eq!(answers.len(), 1);
@@ -967,15 +971,12 @@ mod queue_recovery_tests {
         let response =
             |store: &mut TimelineStore, cx: &mut Cx, effects: &mut Vec<UiEffect>, body| {
                 let request_id = only_request(store);
-                store.on_core_event(
-                    cx,
-                    effects,
-                    &CoreEvent::Response {
-                        host_id: "host".into(),
-                        request_id,
-                        result: Ok(body),
-                    },
-                );
+                let mut events = vec![CoreEvent::Response {
+                    host_id: "host".into(),
+                    request_id,
+                    result: Ok(body),
+                }];
+                store.dispatch_batch(cx, effects, &mut events);
             };
         let page = |seq: i64, has_newer| {
             json!({

@@ -12,7 +12,7 @@ use crate::features::files::images::{self as decoder, MAX_SIDE};
 use base64::Engine;
 use makepad_widgets::image_cache::ImageBuffer;
 use makepad_widgets::*;
-use psess_gui_core::{CoreHandle, RequestId};
+use psess_gui_core::{CoreEvent, CoreHandle, RequestId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
@@ -616,7 +616,7 @@ fn pump(images: &mut Images) {
                     FILE_BYTES
                         .lock()
                         .unwrap()
-                        .insert(token.clone(), (file.bytes.to_vec(), mime));
+                        .insert(token.clone(), (file.bytes.into(), mime));
                     Ok(serde_json::json!({"token": token}))
                 });
                 images.operations.insert(request, (key.clone(), id));
@@ -804,21 +804,28 @@ fn acquire(
 /// placeholder with the raster's aspect-ratio height, including images in table
 /// cells). Responses that only start a decode, and decodes of keys no longer
 /// cached, repaint nothing.
-pub fn handle_event(
-    cx: &mut Cx,
-    event: &Event,
-    responses: &[(RequestId, Result<serde_json::Value, String>)],
-) {
+pub(super) fn handle_event(cx: &mut Cx, event: &Event, events: &[CoreEvent]) {
     IMAGES.with(|cell| {
         let images = &mut *cell.borrow_mut();
         for owner in images.retry.drain(..) {
             cx.redraw_list(owner);
         }
-        for (request, result) in responses {
+        for response in events {
+            if images.http.is_empty() && images.operations.is_empty() {
+                break;
+            }
+            let CoreEvent::Response {
+                request_id: request,
+                result,
+                ..
+            } = response
+            else {
+                continue;
+            };
             if let Some(http) = images.http.remove(request) {
                 let body = result
                     .as_ref()
-                    .map_err(Clone::clone)
+                    .map_err(|e| e.message.clone())
                     .and_then(crate::common::host_http::image_body);
                 match body {
                     Ok((bytes, mime)) => start_decode(images, &http.key, http.id, bytes, mime),
@@ -864,14 +871,6 @@ pub fn handle_event(
         }
         pump(images);
     });
-}
-
-/// Whether a core response belongs to an image read.
-pub fn owns(request: &str) -> bool {
-    IMAGES.with(|cell| {
-        let images = cell.borrow();
-        images.operations.contains_key(request) || images.http.contains_key(request)
-    })
 }
 
 #[cfg(test)]
