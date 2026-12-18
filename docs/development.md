@@ -107,7 +107,7 @@ Every build passes the client's identity at compile time (`PSESS_VERSION`, `PSES
 
 On Windows, the GUI uses the Windows subsystem and launches the bundled `daemon ensure` command with `CREATE_NO_WINDOW`; redirected standard streams alone do not prevent a console window. Managed executable probes and background restart launchers use the same flag, while foreground CLI launches keep their console. The daemon runs independently after the desktop exits.
 
-The release's Windows smoke job checks that the daemon CLI has no console window, sees EOF on stdin, and can write captured stdout and stderr.
+On Windows, run `cargo test --locked -p psess-gui-platform --lib desktop_daemon_cli_starts_without_console_and_captures_output` to check that the daemon CLI has no console window, sees EOF on stdin, and can write captured stdout and stderr. Native Release does not run product tests.
 
 Makepad platform, draw, widgets, vector and shader compiler are patched through `packages/gui-platform/vendor/` and root `[patch.crates-io]`. Each crate retains its upstream license and `VENDORED.md` provenance. Platform carries Android API 24 compatibility, native lifecycle/input fixes, the packaged live-watcher guard and the `windows` 0.61 port; draw carries Unicode line breaking and runtime font families; widgets carries scrollbar and caret behavior and decodes images with `image`. Draw and vector use the standard `rustybuzz` 0.20, `ttf-parser` 0.25 and `resvg` 0.45 the client already resolves, rather than Makepad's forks or a second resvg stack. Keep changes in the existing copy, not a second framework fork. The source watcher is disabled when `MAKEPAD_PACKAGE_DIR` is set: staged builds have no live reload; plain `cargo run` keeps it.
 

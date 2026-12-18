@@ -33,7 +33,7 @@ No Electron, Chromium or embedded automation is shipped. The daemon runtime in e
 
 ## Local build versus distribution identity
 
-Build and release commands run through `cargo xtask`, without Node, npm or Flutter. Desktop compilation can run on Linux with an explicitly provisioned target toolchain; finalization runs on the target's matching OS and architecture. iOS still builds on macOS with Xcode.
+Build and release commands run through `cargo xtask`, without Node, npm or Flutter. Linux x64 can compile, sign and package both macOS desktop architectures. Windows x64 can compile on Linux but requires a Windows finalizer. iOS still builds on macOS with Xcode.
 
 ```sh
 cargo fetch --locked
@@ -66,9 +66,14 @@ The release boundary is explicit:
 # Linux x86-64 compiler host; install clang-18 llvm-18 and pinned Zig 0.15.2:
 cargo xtask cross-tools windows-x64 --root "$HOME/.cache/psess-cross/windows-x64"
 # macOS SDK use additionally requires Apple's license/hardware authorization:
-cargo xtask cross-tools macos-arm64 --root "$HOME/.cache/psess-cross/macos-arm64"
+target=macos-arm64  # or macos-x64
+export PSESS_CROSS_ROOT="$HOME/.cache/psess-cross/$target"
+cargo xtask cross-tools "$target"
 # Non-publishing full-rebuild plan without prior-release queries:
-cargo xtask components plan --no-prior --targets windows-x64,macos-arm64 --output plan.json
+cargo xtask components plan --no-prior --targets "windows-x64,$target" --output plan.json
+# Same Linux runner; only the second step needs rcodesign and signing credentials.
+cargo xtask components build --plan plan.json --target "$target" --stage compile
+cargo xtask components build --plan plan.json --target "$target" --stage finalize
 # Ubuntu compiler job, after provisioning the target toolchain:
 PSESS_CROSS_ROOT=/absolute/toolchains/windows-x64 \
   cargo xtask components build --plan plan.json --target windows-x64 \
@@ -80,7 +85,7 @@ cargo xtask components build --plan plan.json --target windows-x64 \
 
 `--handoff` defaults to `artifacts/handoff-<target>`; compilation requires a new destination and never overwrites an existing handoff. Omitting `--stage` preserves the combined native build/finalize pipeline, including Linux, Android and local development.
 
-`PSESS_BUILD_TARGET=<platform>-<arch>` selects the build identity independently of the host; the component driver sets it for desktop compiler children. Cross Cargo builds pass the Rust triple and read target-qualified outputs under `CARGO_TARGET_DIR`; native builds retain their existing output paths. `cargo xtask cross-tools <windows-x64|macos-arm64> [--root DIR] [--github-env FILE]` provisions on Linux x86-64. The exact root defaults to `$PSESS_CROSS_ROOT`, otherwise `~/.cache/psess-cross`; use separate explicit roots when caching both targets. `--github-env` appends only `PSESS_CROSS_ROOT`, keeping generated compiler flags out of ambient release-plan fingerprints. `cargo xtask cross-run windows-x64 -- cargo test --locked --no-run --release -p psess-gui-platform --lib --target x86_64-pc-windows-msvc` applies the manifest environment only to that command. Its executable is `CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/deps/psess_gui_platform-*.exe`; run it on the Windows finalizer, never Linux.
+`PSESS_BUILD_TARGET=<platform>-<arch>` selects the build identity independently of the host; the component driver sets it for desktop compiler children. Cross Cargo builds pass the Rust triple and read target-qualified outputs under `CARGO_TARGET_DIR`; native builds retain their existing output paths. `cargo xtask cross-tools <windows-x64|macos-arm64|macos-x64> [--root DIR] [--github-env FILE]` provisions on Linux x86-64. The exact root defaults to `$PSESS_CROSS_ROOT`, otherwise `~/.cache/psess-cross`; use separate roots per target. `--github-env` appends only `PSESS_CROSS_ROOT`, keeping generated compiler flags out of ambient release-plan fingerprints.
 
 `cross.json` has `schemaVersion: 1`, the exact `target`, string-valued `env`, `tools` (LLVM/Rust/Zig and target SDK versions), and pinned `downloads` digests. Generated wrappers contain absolute tool/SDK paths. Windows uses target-qualified clang-cl/llvm-lib/llvm-rc and Rust's bundled MSVC LLD. `PSESS_CROSS_GO_CC` is a separate Zig GNU wrapper for Windows Go cgo; `tailnet.rs` supplies it as `CC` only for Go commands, never leaking clang-cl into Go or a cross compiler into host C builds. Ghostty's Zig wrapper supplies its MSVC libc file. macOS Rust and Go share the compile/link-aware clang wrapper, Rust's Darwin LLD and SDKROOT, with minimum macOS 13.0. Cross compilation never discovers Visual Studio, System32 or xcrun; native finalization retains those checks.
 
@@ -94,7 +99,7 @@ An SDK/tool pin bump must start with an empty cross root (no restore of the prev
 
 Compile produces unsigned raw object trees only: no CRT discovery/copy, signing, notarization, native Windows system-import checks, component descriptors or release archives. macOS icons and initial plist validation are portable Rust operations. `handoff.json` contains `schemaVersion`, `target`, `version`, `sourceSha`, a SHA-256 `planDigest` over the serialized persisted plan, and `components` keyed by component ID. Each component records its compiled `identity` and a lexically sorted `files` map of relative paths to `sha256` and `executable`. Transfer the entire directory, including notices and metadata; executable permissions are restored after transfer.
 
-Finalize first checks the exact plan/target/collection identity, selected component identities and complete file hashes, rejecting missing, changed, extra or non-regular files. Only then does it fetch authenticated reused components. Windows finalization copies the CRT, checks Tailnet's system imports, signs images and builds/signs the NSIS installer; native smoke checks remain separate publication gates. macOS finalization assembles and signs the app/Tailnet cohort, and notarizes and staples it when notarization credentials are configured. Before publication the macOS runner extracts the resulting archive, verifies the app signature, and runs the app's Tailnet identity/ABI probe. This requires neither a Tailscale login nor a network connection. Linux native finalization retains library staging and packaging.
+Finalize first checks the exact plan, target, collection, component identities and file hashes, rejecting missing, changed, extra or non-regular files. Only then does it fetch authenticated reused components. Windows copies the CRT, checks Tailnet's system imports, signs images and builds/signs the NSIS installer. For macOS, Linux signs the daemon and update helper first, records their final hashes and seals the app/Tailnet bundle without changing those binaries. Linux native finalization retains library staging and packaging.
 
 
 The Visual C++ ARM64 redistributable directory can also contain x64-view DLLs for emulated applications. Windows ARM64 packaging keeps the matching native CRT images (including Arm64X) and omits an x64-view image only after checking direct and delay-loaded imports of every bundled executable, DLL and selected CRT. A reference to an omitted image or any other unexpected CRT architecture fails packaging. The client and daemon executable architecture checks remain strict.
@@ -147,6 +152,14 @@ On the list path, both updaters still inspect every page within the discovery wi
 
 ## Signing and mobile build numbers
 
+The Linux runner downloads the SHA-256-pinned `rcodesign` 0.29.0 executable before exposing signing credentials. Locally, use `PSESS_RCODESIGN` or put `rcodesign` on `PATH`. With no credentials, macOS desktop builds use ad-hoc signatures, not Developer ID distribution signatures.
+
+- For Developer ID, set the `APPLE_CERTIFICATE` (base64 PKCS#12) and `APPLE_CERTIFICATE_PASSWORD` Actions secrets. The corresponding local variables are `CSC_LINK` and `CSC_KEY_PASSWORD`.
+- For notarization, also set `APPLE_NOTARY_API_KEY` to the entire JSON produced by `rcodesign encode-app-store-connect-api-key <issuer-id> <key-id> <private-key.p8>`. Keep this output private. Linux waits for Apple's decision and staples the app ticket. An Apple ID and app-specific password cannot replace this API key. If legacy notarization secrets are still present without the API key, finalization stops rather than silently skipping notarization.
+- Native macOS packaging still uses the system keychain, `codesign` and optionally `notarytool`. These desktop settings do not sign iOS builds.
+
+On Linux x64, run `cargo test --locked -p psess-xtask macos_cross_link_and_seal -- --ignored` with LLVM 18+, Rust's bundled `rust-lld`, `rcodesign` and no signing credentials. This links and ad-hoc signs small Mach-O images for both architectures without an Apple SDK. It does not test Gatekeeper or notarization.
+
 `xtask/src/common.rs` resolves the build number from `PSESS_BUILD_NUMBER`, then `ANDROID_VERSION_CODE`, then `packaging/android/version.properties`; empty variables count as unset. Android enforces a minimum of `13000`. Confirm the next build number against the actual store history; do not infer store acceptance from a local version string.
 
 Android release signing uses `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`, or `packaging/android/key.properties`. Without a release key, APK and AAB output is explicitly named **debug-signed**, not store-ready. An AAB is produced by Gradle's bundle task, not by renaming an APK; it is a store upload bundle, not a directly installable package. Credentials are not part of this fork. The Android application ID is `sh.paseo.sessions`; the minimum SDK stays 24 (see [Android](android.md) for the Makepad compatibility patches that keep it).
@@ -161,11 +174,11 @@ Native Release stages that file from the `ANDROID_GOOGLE_SERVICES_JSON_BASE64` r
 
 `.github/workflows/desktop-release.yml` is the manual-only **Native Release** workflow despite its retained filename. Its persisted component plan compares target-specific input fingerprints with authenticated published inventories. It compiles only affected images and carries forward unchanged immutable references with their original identities. A target's installer packages are regenerated when their packaging inputs change or when any component image they bundle is rebuilt, so every release that changes a desktop component publishes current installers; a package that bundles none of the rebuilt components is carried forward. A no-change plan succeeds without native builds or publication. Ordinary CI similarly selects affected Rust packages and Go checks; test-only changes can require CI without rebuilding shipped images.
 
-The complete target inventory has **eight targets**: Linux x64/arm64, macOS x64/arm64, Windows x64/arm64, Android arm64 APK and iOS arm64. Android publication uses `android-arm64`; emulator x64, universal APKs and AABs are not release targets ([Android](android.md#build-and-launch)). The `source` job persists the component plan and emits separate compile and finalize matrices. For the proven `windows-x64` and `macos-arm64` recipes, `native` compiles on Ubuntu 24.04 with pinned cross tools, then uploads a plan-bound handoff; `finalize` downloads the identical plan and handoff on `windows-latest` or `macos-15` for runtime completion, signing, packaging and artifact recording. Other targets retain a single native build/record job until a cross recipe is proven. Finalizers compile only host xtask, not the product's release Cargo graph. Packaging-only split plans still pass through an empty compile handoff, then fetch verified reused images during finalize. Android uses platform 37 and NDK 28.2.13676358; iOS retains its macOS build path. Without signing secrets, Android remains debug-signed and iOS remains unsigned. `publish` requires every applicable native/finalize job to succeed; publish-only recovery keeps its existing artifact verification path. This workflow does not publish npm packages or build the website.
+The complete target inventory has **eight targets**: Linux x64/arm64, macOS x64/arm64, Windows x64/arm64, Android arm64 APK and iOS arm64. The `source` job persists the component plan. For both macOS desktop targets, `native` compiles on Ubuntu 24.04, then signs, packages and records artifacts on that same runner. The raw handoff stays local. Only `windows-x64` uploads its plan-bound handoff to a separate `finalize` job on `windows-latest`. Packaging-only plans fetch authenticated reused images. Windows arm64 builds natively. Android uses platform 37 and NDK 28.2.13676358; emulator x64, universal APKs and AABs are not release targets ([Android](android.md#build-and-launch)). iOS retains its macOS build path. Without signing secrets, Android remains debug-signed and iOS remains unsigned. This workflow does not publish npm packages or build the website.
 
 When any planned target compiles the daemon, the `web` job builds the browser client once on Ubuntu 24.04 (`cargo xtask build-web` under the release identity) and uploads the bundle with `.dev/build/web-build.json`. Each `native` job that compiles a daemon downloads it before `components build`, and runtime staging rejects a bundle whose version, source commit, channel, repository or content digest differs from the release build. Every `native` job waits for `web`, including mobile targets. The daemon component's input fingerprint covers the `psess-gui-web` closure for `wasm32-wasip1` and `xtask/src/gui.rs`, so a GUI change also rebuilds the daemon component. Native Desktop Packages builds the bundle in its Linux job.
 
-When a Windows x64 app compilation is planned, the Ubuntu job cross-compiles the `psess-gui-platform` release test executable and includes it in the handoff artifact. The Windows finalizer runs `share_item_resolves_across_apartments` and `desktop_daemon_cli_starts_without_console_and_captures_output` before packaging; Windows arm64 retains native compilation and execution of those tests in `native`. These checks require no product recompilation on the finalizer, and publication requires them to pass. They are skipped when no affected Windows app is built.
+Native Release does not compile or run product tests, launch the signed macOS app or repeat `release verify`. `release publish` checks source provenance, hashes and reused origins before its first write, including during recovery. Ubuntu CI does not exercise Windows COM, Windows desktop process creation or the macOS Tailnet runtime. When changing those paths, run the affected tests or app probe separately on the target OS.
 
 The Windows finalizer records packaged artifacts without compiling release product images or the daemon's separate test harness. Run `preserved_runtime_copy_matches_the_runtime_digest` and `standalone_launcher_finishes_with_inherited_stderr_and_preserves_errors` manually on Windows when changing activation or rollback. They cover runtime file preservation and launcher completion, not a complete live-daemon update. Linux tests and cross-compilation alone do not verify Windows flush-handle permissions or handle inheritance.
 
@@ -204,7 +217,7 @@ Standalone daemons before 0.13.60 also checked the commit behind the Git tag. Up
 
 `.github/workflows/docker.yml`, `desktop-packages.yml`, and `release-notes-sync.yml` are also manual-only, alongside relay deployment and rollout. Docker publication requires `publish=true` and an explicit matching source version, including when the selected ref is a tag. These workflows do not establish a completed release or remove the distribution requirements above.
 
-Linux ARM64 builds use the corresponding Linux toolchain/runner. Windows x64 and macOS arm64 compile with their pinned Linux cross toolchains and finalize on matching native runners; Windows arm64 and macOS x64 have no cross recipe and still build in one native job. The former reusable Flutter ARM64 SDK release (`flutter-sdk-*` tags) is not consumed. Leave published `flutter-sdk-*` prereleases untouched; they are not product releases.
+Linux ARM64 builds use the corresponding Linux toolchain/runner. The former reusable Flutter ARM64 SDK release (`flutter-sdk-*` tags) is not consumed. Leave published `flutter-sdk-*` prereleases untouched; they are not product releases.
 
 ## Authorization and verification
 

@@ -89,7 +89,7 @@ fn help() -> Result<()> {
     println!(
         "  components build --plan PATH --target ID [--stage compile|finalize] [--handoff DIR]"
     );
-    println!("  cross-tools <windows-x64|macos-arm64> [--root DIR] [--github-env FILE]");
+    println!("  cross-tools <windows-x64|macos-arm64|macos-x64> [--root DIR] [--github-env FILE]");
     println!("  cross-run TARGET -- COMMAND [ARGS...]");
     Ok(())
 }

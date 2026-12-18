@@ -199,9 +199,11 @@ pub(crate) fn desktop_input(
     components: bool,
     bootstrap: Option<&Path>,
 ) -> Result<()> {
+    let target = BuildTarget::current()?;
+    let host = BuildTarget::host()?;
     ensure!(
-        !BuildTarget::current()?.is_cross()?,
-        "Desktop packaging requires the target host"
+        target == host || components && target.can_finalize_on(host),
+        "Unsupported desktop packaging host"
     );
     fs::create_dir_all(release()?)?;
     let stage = tempfile::Builder::new()
@@ -366,39 +368,35 @@ pub(crate) fn desktop_input(
             artifacts.push(installer);
         }
         "macos" => {
-            let bundle = if components {
-                input.join(gui::MACOS_BUNDLE)
+            let output = release()?.join(format!("{}.zip", artifact_stem(platform()?, arch()?)?));
+            if components {
+                // Already sealed as a cohort. Archive it byte-for-byte.
+                archive(input, &output, true)?;
             } else {
-                stage.path().join(gui::MACOS_BUNDLE)
-            };
-            // Finalized component images must not be re-signed or relocated.
-            if !components {
+                let bundle = stage.path().join(gui::MACOS_BUNDLE);
                 run(command("ditto")?.arg(input).arg(&bundle))?;
-            }
-            let plist = bundle.join("Contents/Info.plist");
-            let identifier = capture(
-                command("/usr/libexec/PlistBuddy")?
-                    .args(["-c", "Print :CFBundleIdentifier"])
-                    .arg(&plist),
-            )?;
-            ensure!(
-                identifier == gui::DESKTOP_APP_ID,
-                "Unexpected macOS bundle ID: {identifier}"
-            );
-            if !components {
+                let plist = bundle.join("Contents/Info.plist");
+                let identifier = capture(
+                    command("/usr/libexec/PlistBuddy")?
+                        .args(["-c", "Print :CFBundleIdentifier"])
+                        .arg(&plist),
+                )?;
+                ensure!(
+                    identifier == gui::DESKTOP_APP_ID,
+                    "Unexpected macOS bundle ID: {identifier}"
+                );
                 run(command("/usr/libexec/PlistBuddy")?
                     .arg("-c")
                     .arg(format!("Set :CFBundleShortVersionString {}", version()?))
                     .arg(&plist))?;
                 run(command("/usr/libexec/PlistBuddy")?
-                    .args(["-c", "Set :LSMinimumSystemVersion 13.0"])
+                    .arg("-c")
+                    .arg(format!(
+                        "Set :LSMinimumSystemVersion {}",
+                        gui::MACOS_MINIMUM
+                    ))
                     .arg(&plist))?;
-                signing::sign_mac(&bundle, stage.path(), true)?;
-            }
-            let output = release()?.join(format!("{}.zip", artifact_stem(platform()?, arch()?)?));
-            if components {
-                archive(input, &output, true)?;
-            } else {
+                signing::sign_mac(&bundle, stage.path(), signing::MacImage::App)?;
                 run(command("ditto")?
                     .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
                     .arg(&bundle)

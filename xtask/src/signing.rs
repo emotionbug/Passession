@@ -65,6 +65,10 @@ fn certificate(source: &str, destination: &Path) -> Result<()> {
                 anyhow::anyhow!("Certificate must be an existing path, HTTPS URL, or valid base64")
             })?
     };
+    private_file(destination, &bytes)
+}
+
+fn private_file(destination: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -74,13 +78,176 @@ fn certificate(source: &str, destination: &Path) -> Result<()> {
     }
     let mut file = options
         .open(destination)
-        .context("Creating private certificate file")?;
-    file.write_all(&bytes)
-        .context("Writing private certificate file")?;
+        .context("Creating private signing file")?;
+    file.write_all(bytes)
+        .context("Writing private signing file")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacImage {
+    App,
+    Daemon,
+    UpdateHelper,
+}
+
+fn mac_signables(bundle: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in walkdir::WalkDir::new(bundle)
+        .follow_links(false)
+        .contents_first(true)
+        .min_depth(1)
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("framework" | "app" | "xpc")
+            ) {
+                paths.push(entry.into_path());
+            }
+        } else if entry.file_type().is_file() {
+            let mut magic = [0; 4];
+            if fs::File::open(path)?.read(&mut magic)? == 4
+                && matches!(
+                    u32::from_be_bytes(magic),
+                    0xfeedface
+                        | 0xfeedfacf
+                        | 0xcefaedfe
+                        | 0xcffaedfe
+                        | 0xcafebabe
+                        | 0xbebafeca
+                        | 0xcafebabf
+                        | 0xbfbafeca
+                )
+            {
+                paths.push(entry.into_path());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn rcodesign(subcommand: &str) -> Command {
+    let mut command =
+        Command::new(setting("PSESS_RCODESIGN").unwrap_or_else(|| "rcodesign".into()));
+    command.args(["--config-file", "/dev/null", subcommand]);
+    for key in [
+        "CSC_LINK",
+        "CSC_KEY_PASSWORD",
+        "APPLE_NOTARY_API_KEY",
+        "GH_TOKEN",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+struct AppleCredentials {
+    certificate: Option<String>,
+    password: Option<String>,
+    notary_key: Option<String>,
+}
+
+impl AppleCredentials {
+    fn load(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let certificate = get("CSC_LINK");
+        let password = get("CSC_KEY_PASSWORD");
+        let notary_key = get("APPLE_NOTARY_API_KEY");
+        ensure!(
+            get("CSC_NAME").is_none_or(|name| name == "-"),
+            "Linux signing needs a Developer ID Application PKCS#12 in CSC_LINK, not a keychain identity"
+        );
+        ensure!(
+            notary_key.is_some()
+                || (get("APPLE_NOTARY_REQUIRED").as_deref() != Some("true")
+                    && get("APPLE_ID").is_none()
+                    && get("APPLE_APP_SPECIFIC_PASSWORD").is_none()
+                    && get("APPLE_TEAM_ID").is_none()),
+            "Linux notarization requires APPLE_NOTARY_API_KEY (App Store Connect JSON) instead of Apple ID credentials"
+        );
+        ensure!(
+            certificate.is_some() || (notary_key.is_none() && password.is_none()),
+            "Developer ID signing requires CSC_LINK; refusing to fall back to ad-hoc signing"
+        );
+        Ok(Self {
+            certificate,
+            password,
+            notary_key,
+        })
+    }
+}
+
+fn sign_mac_linux(bundle: &Path, stage: &Path, image: MacImage) -> Result<()> {
+    let credentials = AppleCredentials::load(setting)?;
+
+    let temporary = tempfile::Builder::new()
+        .prefix("signing-")
+        .tempdir_in(stage)?;
+    let mut sign = rcodesign("sign");
+    sign.args([
+        "--code-signature-flags",
+        "runtime",
+        "--entitlements-xml-file",
+    ])
+    .arg(crate::common::packaging()?.join("desktop/entitlements.plist"));
+    if let Some(source) = &credentials.certificate {
+        let cert = temporary.path().join("developer.p12");
+        let password = temporary.path().join("password");
+        certificate(source, &cert)?;
+        private_file(
+            &password,
+            credentials
+                .password
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        )?;
+        // Require a Developer ID chain, hardened runtime and timestamp, even
+        // when this release is signed without a notarization submission.
+        sign.arg("--for-notarization")
+            .arg("--p12-file")
+            .arg(cert)
+            .arg("--p12-password-file")
+            .arg(password);
+    }
+
+    // Sign only the selected image. The app embeds the already signed daemon
+    // under Resources and helper under MacOS; neither may be re-signed.
+    match image {
+        MacImage::App => sign.args(["--shallow", "--exclude", "**"]).arg(bundle),
+        MacImage::Daemon => sign.arg(bundle.join(crate::common::executable())),
+        MacImage::UpdateHelper => {
+            sign.arg(bundle.join(crate::app_updater::executable_name("macos")))
+        }
+    };
+    execute(&mut sign, credentials.certificate.is_some())?;
+    if image == MacImage::Daemon {
+        crate::build::refresh_runtime_hash(bundle)?;
+    }
+
+    if let Some(key) = credentials.notary_key {
+        let key_file = temporary.path().join("notary.json");
+        private_file(&key_file, key.as_bytes())?;
+        let mut submit = rcodesign("notary-submit");
+        submit.arg("--api-key-file").arg(key_file);
+        if image == MacImage::App {
+            submit.arg("--staple").arg(bundle);
+        } else {
+            let upload = temporary.path().join("component.zip");
+            crate::package::archive(bundle, &upload, true)?;
+            submit.arg("--wait").arg(upload);
+        }
+        execute(&mut submit, true)?;
+    }
     Ok(())
 }
 
-pub fn sign_mac(bundle: &Path, stage: &Path, application: bool) -> Result<()> {
+pub(crate) fn sign_mac(bundle: &Path, stage: &Path, image: MacImage) -> Result<()> {
+    if cfg!(target_os = "linux") {
+        return sign_mac_linux(bundle, stage, image);
+    }
+    let application = image == MacImage::App;
     let notary = [
         setting("APPLE_ID"),
         setting("APPLE_APP_SPECIFIC_PASSWORD"),
@@ -181,44 +348,7 @@ pub fn sign_mac(bundle: &Path, stage: &Path, application: bool) -> Result<()> {
             "Notarization requires Developer ID signing, not ad-hoc signing."
         );
         let entitlements = crate::common::packaging()?.join("desktop/entitlements.plist");
-        let mut paths = Vec::new();
-        for entry in walkdir::WalkDir::new(bundle)
-            .follow_links(false)
-            .contents_first(true)
-            .min_depth(1)
-        {
-            let entry = entry?;
-            if entry.file_type().is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_type().is_dir() {
-                if matches!(
-                    path.extension().and_then(OsStr::to_str),
-                    Some("framework" | "app" | "xpc")
-                ) {
-                    paths.push(path.to_owned());
-                }
-            } else if entry.file_type().is_file() {
-                let mut magic = [0; 4];
-                let n = fs::File::open(path)?.read(&mut magic)?;
-                if n == 4
-                    && matches!(
-                        u32::from_be_bytes(magic),
-                        0xfeedface
-                            | 0xfeedfacf
-                            | 0xcefaedfe
-                            | 0xcffaedfe
-                            | 0xcafebabe
-                            | 0xbebafeca
-                            | 0xcafebabf
-                            | 0xbfbafeca
-                    )
-                {
-                    paths.push(path.to_owned());
-                }
-            }
-        }
+        let mut paths = mac_signables(bundle)?;
         if application {
             paths.push(bundle.to_owned());
         }
@@ -241,7 +371,7 @@ pub fn sign_mac(bundle: &Path, stage: &Path, application: bool) -> Result<()> {
             }
             execute(cmd.arg(path), false)?;
         }
-        if !application && bundle.join("bundle-provenance.json").is_file() {
+        if image == MacImage::Daemon {
             crate::build::refresh_runtime_hash(bundle)?;
         }
         if application {
@@ -757,6 +887,30 @@ pub fn nsis_inventory(payload: &Path, directory: &Path) -> Result<(PathBuf, Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linux_signing_rejects_incomplete_credentials_instead_of_downgrading() {
+        let credentials = |keys: &[&str]| {
+            AppleCredentials::load(|name| keys.contains(&name).then(|| "true".into()))
+        };
+        assert!(credentials(&[]).unwrap().certificate.is_none());
+        for key in ["CSC_KEY_PASSWORD", "APPLE_NOTARY_API_KEY", "CSC_NAME"] {
+            assert!(credentials(&[key]).is_err(), "{key}");
+        }
+        for legacy in [
+            "APPLE_NOTARY_REQUIRED",
+            "APPLE_ID",
+            "APPLE_APP_SPECIFIC_PASSWORD",
+            "APPLE_TEAM_ID",
+        ] {
+            assert!(credentials(&["CSC_LINK", legacy]).is_err(), "{legacy}");
+        }
+        let signed = credentials(&["CSC_LINK", "CSC_KEY_PASSWORD"]).unwrap();
+        assert!(signed.certificate.is_some() && signed.notary_key.is_none());
+        let notarized =
+            credentials(&["CSC_LINK", "APPLE_NOTARY_REQUIRED", "APPLE_NOTARY_API_KEY"]).unwrap();
+        assert!(notarized.notary_key.is_some());
+    }
+
     #[test]
     fn inventory_preserves_nested_ownership_and_escapes_dollars() {
         let temp = tempfile::tempdir().unwrap();

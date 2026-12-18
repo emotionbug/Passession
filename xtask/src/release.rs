@@ -34,6 +34,8 @@ impl Target {
         let mut entry = serde_json::to_value(self)?;
         let id = self.id();
         entry["triple"] = json!(common::BuildTarget::parse(&id)?.triple);
+        // A cross compiler does not necessarily need a second runner.
+        entry["cross"] = json!(self.platform == "macos" || self.finalizer.is_some());
         entry["id"] = json!(id);
         Ok(entry)
     }
@@ -57,14 +59,14 @@ pub(super) const TARGETS: [Target; 8] = [
     },
     Target {
         compile_runner: "ubuntu-24.04",
-        finalizer: Some("macos-15"),
+        finalizer: None,
         platform: "macos",
         arch: "arm64",
         desktop: true,
         format: "",
     },
     Target {
-        compile_runner: "macos-15-intel",
+        compile_runner: "ubuntu-24.04",
         finalizer: None,
         platform: "macos",
         arch: "x64",
@@ -492,7 +494,7 @@ mod tests {
         }
     }
     #[test]
-    fn cross_targets_split_only_proven_recipes() {
+    fn only_windows_x64_transfers_cross_builds_to_another_runner() {
         let p = plan("v0.13.4", "all", "build", false, "", "workflow_dispatch").unwrap();
         let entries = p["matrix"]["include"].as_array().unwrap();
         for entry in entries {
@@ -502,25 +504,29 @@ mod tests {
                 common::BuildTarget::parse(id).unwrap().triple
             );
             match id {
-                "windows-x64" | "macos-arm64" => {
+                "windows-x64" => {
                     assert_eq!(entry["runner"], "ubuntu-24.04");
-                    assert_eq!(
-                        entry["finalizer"],
-                        if id == "windows-x64" {
-                            "windows-latest"
-                        } else {
-                            "macos-15"
-                        }
-                    );
+                    assert_eq!(entry["cross"], true);
+                    assert_eq!(entry["finalizer"], "windows-latest");
                 }
-                _ => assert!(entry["finalizer"].is_null()),
+                "macos-arm64" | "macos-x64" => {
+                    assert_eq!(entry["runner"], "ubuntu-24.04");
+                    assert_eq!(entry["cross"], true);
+                    assert!(entry["finalizer"].is_null());
+                }
+                _ => {
+                    assert_eq!(entry["cross"], false);
+                    assert!(entry["finalizer"].is_null());
+                }
             }
         }
         let finalizers = p["finalize"]["include"].as_array().unwrap();
-        assert_eq!(finalizers.len(), 2);
-        for entry in finalizers {
-            assert_eq!(entry["runner"], entry["finalizer"]);
-        }
+        assert_eq!(finalizers.len(), 1);
+        assert_eq!(finalizers[0]["id"], "windows-x64");
+        assert_eq!(finalizers[0]["runner"], "windows-latest");
+        let mac = plan("v0.13.4", "macos", "build", false, "", "workflow_dispatch").unwrap();
+        assert_eq!(mac["finalize"], json!({"include":[]}));
+        assert_eq!(mac["expected"], json!(["macos-arm64", "macos-x64"]));
         let mut entry = target("windows-x64").unwrap().matrix_entry().unwrap();
         entry["components"] = json!(["app", "daemon"]);
         entry["package"] = json!(true);

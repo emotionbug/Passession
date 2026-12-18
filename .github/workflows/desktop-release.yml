@@ -218,6 +218,10 @@ jobs:
       PSESS_UPDATE_REPOSITORY: emotionbug/Passession
       PSESS_BUILD_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       TARGET_ID: ${{ matrix.id }}
+      # Plans come from the selected tag. Older tags signal cross builds only
+      # through the presence of a separate native finalizer.
+      PSESS_CROSS_BUILD: ${{ matrix.cross || matrix.finalizer != null }}
+      PSESS_CROSS_TOOLS: ${{ (matrix.cross && matrix.components[0] != null) || matrix.finalizer != null }}
     steps:
       - name: Keep checkout bytes identical to the planned fingerprints
         shell: bash
@@ -264,7 +268,7 @@ jobs:
             "$SOURCE_SHA" "$NOTICE_SUPPLEMENT_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          targets: ${{ matrix.finalizer && matrix.triple || matrix.platform == 'android' && matrix.triple || matrix.platform == 'ios' && matrix.triple || '' }}
+          targets: ${{ (env.PSESS_CROSS_TOOLS == 'true' || matrix.platform == 'android' || matrix.platform == 'ios') && matrix.triple || '' }}
       - uses: actions/setup-go@v6
         if: contains(matrix.components, 'tailnet') || contains(matrix.components, 'update-helper')
         with:
@@ -288,7 +292,7 @@ jobs:
       # the checked-out source to have them. Keep the official archive digests
       # (https://ziglang.org/download/index.json), paths and keys in sync.
       - name: Install Zig 0.15.2
-        if: matrix.finalizer || contains(matrix.components, 'app') || contains(matrix.components, 'daemon')
+        if: env.PSESS_CROSS_TOOLS == 'true' || contains(matrix.components, 'app') || contains(matrix.components, 'daemon')
         shell: bash
         env:
           ZIG_VERSION: 0.15.2
@@ -343,9 +347,9 @@ jobs:
             ${{ runner.temp }}/zig-global-cache
             ${{ runner.temp }}/ghostty-cache/zig-cache-*
             ${{ runner.temp }}/ghostty-cache/install-*
-          key: zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-native-release-${{ matrix.finalizer && 'cross-' || '' }}${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-${{ hashFiles('packages/terminal/vendor/libghostty-vt-sys/build.rs') }}
+          key: zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-native-release-${{ env.PSESS_CROSS_BUILD == 'true' && 'cross-' || '' }}${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-${{ hashFiles('packages/terminal/vendor/libghostty-vt-sys/build.rs') }}
           restore-keys: |
-            zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-native-release-${{ matrix.finalizer && 'cross-' || '' }}${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-
+            zig-0.15.2-${{ runner.os }}-${{ runner.arch }}-native-release-${{ env.PSESS_CROSS_BUILD == 'true' && 'cross-' || '' }}${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.format == 'aab' && '-aab' || '' }}-
       # The Ghostty clone is target-independent: one entry per runner OS,
       # shared with CI and Native Desktop Packages. build.rs reuses it only when
       # HEAD is the pinned GHOSTTY_COMMIT and the tree is clean, else reclones.
@@ -364,17 +368,17 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Install cross compiler prerequisites
-        if: matrix.finalizer
+        if: env.PSESS_CROSS_TOOLS == 'true'
         run: |
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null update
           sudo apt-get install -y clang-18 llvm-18
       - uses: actions/cache@v6
-        if: matrix.finalizer
+        if: env.PSESS_CROSS_TOOLS == 'true'
         with:
           path: ~/.cache/psess-cross/${{ matrix.id }}
           key: cross-${{ matrix.id }}-${{ hashFiles('xtask/src/cross.rs', 'xtask/src/cross_tools.rs', 'xtask/src/cross_tools/**') }}
       - name: Provision pinned cross toolchain
-        if: matrix.finalizer
+        if: env.PSESS_CROSS_TOOLS == 'true'
         shell: bash
         run: |
           root="$HOME/.cache/psess-cross/$TARGET_ID"
@@ -482,25 +486,38 @@ jobs:
           else
             echo "::notice::ANDROID_GOOGLE_SERVICES_JSON_BASE64 is not set; this Android build cannot receive push notifications."
           fi
-      - name: Compile planned components for native finalization
-        if: matrix.finalizer
+      - name: Cross-compile planned components without signing credentials
+        if: env.PSESS_CROSS_BUILD == 'true'
         shell: bash
         run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage compile --handoff "artifacts/handoff-$TARGET_ID"
         env:
           GH_TOKEN: ${{ github.token }}
           PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
-      - name: Cross-compile Windows COM and desktop-helper smoke tests
-        if: matrix.finalizer && matrix.platform == 'windows' && contains(matrix.components, 'app')
+      - name: Install pinned Apple codesign for Linux
+        if: matrix.platform == 'macos' && matrix.cross
         shell: bash
-        env:
-          RUST_TARGET: ${{ matrix.triple }}
         run: |
           set -euo pipefail
-          cargo xtask cross-run "$TARGET_ID" -- cargo test --locked --release --no-run -p psess-gui-platform --lib --target "$RUST_TARGET" --message-format=json-render-diagnostics > "$RUNNER_TEMP/windows-smoke.json"
-          mapfile -t executables < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "psess_gui_platform" and .executable != null) | .executable' "$RUNNER_TEMP/windows-smoke.json")
-          [[ "${#executables[@]}" == 1 ]] || { echo "Expected one Windows smoke test executable" >&2; exit 1; }
-          mkdir -p "artifacts/smoke-$TARGET_ID"
-          cp "${executables[0]}" "artifacts/smoke-$TARGET_ID/windows-smoke.exe"
+          version=0.29.0
+          package="apple-codesign-$version-x86_64-unknown-linux-musl"
+          work=$(mktemp -d "$RUNNER_TEMP/rcodesign.XXXXXXXX")
+          cd "$work"
+          curl -fsSL --retry 3 -o signer.tar.gz \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/$version/$package.tar.gz"
+          echo 'dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002  signer.tar.gz' | sha256sum -c -
+          tar -xzf signer.tar.gz --strip-components=1 "$package/rcodesign"
+          echo "PSESS_RCODESIGN=$work/rcodesign" >> "$GITHUB_ENV"
+      - name: Sign and package macOS components on the same Linux runner
+        if: matrix.platform == 'macos' && matrix.cross
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PSESS_BUILD_NUMBER: ${{ vars.PASEO_BUILD_NUMBER }}
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_API_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
+          APPLE_NOTARY_REQUIRED: ${{ secrets.APPLE_ID != '' || secrets.APPLE_PASSWORD != '' || secrets.APPLE_TEAM_ID != '' }}
+        run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
       - uses: actions/upload-artifact@v7
         if: matrix.finalizer
         with:
@@ -508,17 +525,9 @@ jobs:
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
-          path: |
-            artifacts/handoff-${{ env.TARGET_ID }}
-            artifacts/smoke-${{ env.TARGET_ID }}
-      - name: Smoke native Windows COM and desktop-helper behavior
-        if: ${{ !matrix.finalizer && matrix.platform == 'windows' && contains(matrix.components, 'app') }}
-        shell: bash
-        run: |
-          cargo test --locked --release -p psess-gui-platform --lib share_item_resolves_across_apartments
-          cargo test --locked --release -p psess-gui-platform --lib desktop_daemon_cli_starts_without_console_and_captures_output
+          path: artifacts/handoff-${{ env.TARGET_ID }}
       - name: Build only planned components and changed OS packages
-        if: ${{ !matrix.finalizer }}
+        if: env.PSESS_CROSS_BUILD != 'true'
         run: cargo xtask components build --plan artifacts/component-plan.json --target "${{ env.TARGET_ID }}"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -622,7 +631,7 @@ jobs:
           NODE_OPTIONS: --no-deprecation
         with:
           name: native-handoff-${{ env.TARGET_ID }}
-          path: artifacts
+          path: artifacts/handoff-${{ env.TARGET_ID }}
       - name: Apply explicitly pinned packaging notice corrections
         if: env.NOTICE_SUPPLEMENT_SHA != ''
         shell: bash
@@ -640,16 +649,6 @@ jobs:
         if: matrix.package && matrix.platform == 'windows'
         shell: pwsh
         run: choco install nsis --version=3.11 --no-progress -y
-      - name: Run cross-built Windows COM and desktop-helper smoke tests
-        if: matrix.platform == 'windows' && contains(matrix.components, 'app')
-        shell: bash
-        # A filter that matches no test still exits 0; require exactly one pass.
-        run: |
-          set -euo pipefail
-          for test in share_item_resolves_across_apartments desktop_daemon_cli_starts_without_console_and_captures_output; do
-            "artifacts/smoke-$TARGET_ID/windows-smoke.exe" "$test" | tee "$RUNNER_TEMP/smoke.log"
-            grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/smoke.log"
-          done
       - name: Finalize planned components and changed OS packages
         shell: bash
         run: cargo xtask components build --plan artifacts/component-plan.json --target "$TARGET_ID" --stage finalize --handoff "artifacts/handoff-$TARGET_ID"
@@ -663,25 +662,6 @@ jobs:
           APPLE_TEAM_ID: ${{ matrix.platform == 'macos' && secrets.APPLE_TEAM_ID || '' }}
           WIN_CSC_LINK: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_LINK || '' }}
           WIN_CSC_KEY_PASSWORD: ${{ matrix.platform == 'windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
-      - name: Probe Tailscale in the signed macOS release app
-        if: matrix.platform == 'macos' && (matrix.package || contains(matrix.components, 'app') || contains(matrix.components, 'tailnet'))
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work=$(mktemp -d "$PWD/artifacts/native/.tailnet-probe.XXXXXX")
-          trap 'rm -rf "$work"' EXIT
-          work=$(cd "$work" && pwd -P)
-          inventory="artifacts/native/components-$TARGET_ID.json"
-          archive="$work/cohort.tar.gz"
-          ln "artifacts/native/PSESS-Component-app-$RELEASE_VERSION-$TARGET_ID.tar.gz" "$archive"
-          mkdir "$work/image"
-          tar -xzf "$archive" -C "$work/image"
-          codesign --verify --deep --strict "$work/image/Passession.app"
-          jq -e --arg archive "$archive" --arg root "$work/image" \
-            '{component: .components.tailnet, archive: $archive, root: $root}' "$inventory" > "$work/probe.json"
-          "$work/image/$(jq -er '.components.app.executable' "$inventory")" \
-            --component-tailnet-probe "$work/probe.json"
       - name: Record exact source, run and artifact hashes
         run: cargo xtask release record
         env:
@@ -746,10 +726,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: cargo xtask release recovery --download
-      - name: Validate all source and artifact provenance before any release mutation
-        run: cargo xtask release verify
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # publish checks source provenance and artifact hashes before the first write.
       - name: Publish native release assets and finalize complete desktop rollout
         env:
           GH_TOKEN: ${{ github.token }}

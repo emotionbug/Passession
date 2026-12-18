@@ -289,15 +289,16 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         !plan.no_changes,
         "A no-change plan cannot request native work"
     );
-    let (os, cpu) = target.target.split_once('-').context("Invalid target")?;
+    let os = build_target.platform;
     if matches!(os, "linux" | "macos" | "windows") {
-        let native = os == host_platform()? && cpu == host_arch()?;
+        let host = BuildTarget::host()?;
         ensure!(
-            native
+            build_target == host
                 || step == Stage::Compile
-                    && host_platform()? == "linux"
-                    && matches!(os, "macos" | "windows"),
-            "Finalization and combined builds require the exact native target host; cross compilation requires --stage compile on Linux"
+                    && host.platform == "linux"
+                    && matches!(os, "macos" | "windows")
+                || step == Stage::Finalize && build_target.can_finalize_on(host),
+            "Use the native host, or compile on Linux and finalize on the target host (macOS also supports Linux x64)"
         );
     } else if step == Stage::Finalize {
         ensure!(
@@ -513,17 +514,9 @@ fn finalize_mac(
             &notices.join("tailnet.txt"),
         )?;
     }
-    for (key, value) in [
-        ("CFBundleShortVersionString", plan.version.clone()),
-        ("CFBundleVersion", build_number("macos")?.to_string()),
-    ] {
-        crate::common::run(
-            command("/usr/libexec/PlistBuddy")?
-                .args(["-c", &format!("Set :{key} {value}")])
-                .arg(app.join("Contents/Info.plist")),
-        )?;
-    }
-    signing::sign_mac(&app, stage, true)?;
+    // Even a reused app gets this collection's version before sealing.
+    gui::write_desktop_plist(&app, &plan.version, build_number("macos")?)?;
+    signing::sign_mac(&app, stage, signing::MacImage::App)?;
     let mut descriptors = Vec::new();
     for id in [ComponentId::App, ComponentId::Tailnet] {
         let identity = if target.build.contains(&id) {
@@ -677,7 +670,11 @@ fn finish_image(root: &Path, image: &Path, os: &str, app: bool) -> Result<()> {
                 root.parent().context("Missing stage")?,
             )?;
         }
-        "macos" => signing::sign_mac(root, root.parent().context("Missing stage")?, false)?,
+        "macos" => signing::sign_mac(
+            root,
+            root.parent().context("Missing stage")?,
+            signing::MacImage::UpdateHelper,
+        )?,
         _ => {}
     }
     Ok(())
@@ -1162,6 +1159,18 @@ mod tests {
             atomic_groups: vec![],
             packages: vec![],
         }
+    }
+
+    #[test]
+    fn linux_packaging_only_extends_to_apple_desktop_not_ios_or_windows() -> Result<()> {
+        let linux = BuildTarget::parse("linux-x64")?;
+        for id in ["macos-arm64", "macos-x64", "linux-x64"] {
+            assert!(BuildTarget::parse(id)?.can_finalize_on(linux));
+        }
+        for id in ["ios-arm64", "windows-x64", "linux-arm64"] {
+            assert!(!BuildTarget::parse(id)?.can_finalize_on(linux));
+        }
+        Ok(())
     }
 
     #[test]

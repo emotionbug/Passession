@@ -302,7 +302,7 @@ fn metadata(root: &Path, target: &str) -> Result<Value> {
     triple_metadata(root, triple(target)?)
 }
 fn triple_metadata(root: &Path, triple: &str) -> Result<Value> {
-    let out = common::command(common::cargo())?
+    let out = common::host_cargo()?
         .args([
             "metadata",
             "--locked",
@@ -338,12 +338,8 @@ fn compilation_features(
     };
     cargo_features(root, metadata, package).map(Some)
 }
-fn cargo_features(
-    root: &Path,
-    metadata: &Value,
-    package: &str,
-) -> Result<BTreeMap<String, Value>> {
-    let output = common::command(common::cargo())?
+fn cargo_features(root: &Path, metadata: &Value, package: &str) -> Result<BTreeMap<String, Value>> {
+    let output = common::host_cargo()?
         .args([
             "tree",
             "--locked",
@@ -664,8 +660,7 @@ fn component_inputs(
         .collect();
     let mut context = json!({"target":target,"triple":triple(target)?,"component":id,"abi":id.initial_abi_version(),"profile":"release","dependencies":dependencies,"environment":environment,"nativeRelease":true,"channel":release::channel(&release::version(&common::version()?)?),"repository":release::REPOSITORY});
     if id == ComponentId::Daemon {
-        context["web"] =
-            json!({"triple":crate::gui::WEB_TARGET,"dependencies":web_dependencies});
+        context["web"] = json!({"triple":crate::gui::WEB_TARGET,"dependencies":web_dependencies});
     }
     Ok((selected, context))
 }

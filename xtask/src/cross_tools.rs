@@ -31,7 +31,7 @@ const VS_URL: &str = "https://download.visualstudio.microsoft.com/download/pr/95
 
 fn usage() -> anyhow::Error {
     anyhow::anyhow!(
-        "Usage: cargo xtask cross-tools <windows-x64|macos-arm64> [--root DIR] [--github-env FILE]"
+        "Usage: cargo xtask cross-tools <windows-x64|macos-arm64|macos-x64> [--root DIR] [--github-env FILE]"
     )
 }
 
@@ -42,7 +42,7 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let (id, flags) = args.split_first().context(usage())?;
     ensure!(
-        matches!(id.as_str(), "windows-x64" | "macos-arm64"),
+        matches!(id.as_str(), "windows-x64" | "macos-arm64" | "macos-x64"),
         "{}",
         usage()
     );
@@ -95,8 +95,15 @@ pub fn run(args: &[String]) -> Result<()> {
         windows(&directory, &llvm, &lld, &zig, &mut environment)?;
         json!({"xwin":"0.10.0", "visualStudio":"17.14.45+37906.3", "windowsSdk":"10.0.26100.18", "msvcCrt":"14.44.35226", "msvcHeaders":"14.44.35220", "ucrt":"10.0.26624.1"})
     } else {
-        apple(&directory, &llvm, &lld, &zig, &mut environment)?;
-        json!({"commandLineTools":"16.4.0.0.1.1747106510", "macosSdk":"15.5", "deploymentTarget":"13.0"})
+        apple(
+            BuildTarget::parse(id)?,
+            &directory,
+            &llvm,
+            &lld,
+            &zig,
+            &mut environment,
+        )?;
+        json!({"commandLineTools":"16.4.0.0.1.1747106510", "macosSdk":"15.5", "deploymentTarget":crate::gui::MACOS_MINIMUM})
     };
     let manifest = json!({"schemaVersion":1,"target":id,"env":environment,"tools":{"llvm":llvm.version,"rust":rust_version,"zig":"0.15.2","target":versions},"downloads": if id == "windows-x64" {json!({"xwin":XWIN_SHA256,"visualStudioManifest":VS_DOWNLOAD_SHA256,"visualStudioChannelAdvertisedDigest":VS_SHA256,"payloads":serde_json::from_str::<Value>(include_str!("cross_tools/windows-downloads.json"))?})} else {json!({"appleSdk":SDK_SHA256})}});
     write_json(&directory.join("cross.json"), &manifest)?;
@@ -445,6 +452,7 @@ fn windows(
 }
 
 fn apple(
+    target: BuildTarget,
     root: &Path,
     llvm: &Llvm,
     lld: &Path,
@@ -472,42 +480,62 @@ fn apple(
         sdk.join("SDKSettings.json").is_file(),
         "Expected MacOSX15.5.sdk missing"
     );
+    apple_wrappers(target, root, llvm, lld, &sdk, environment)?;
+    put(environment, "ZIG", zig)?;
+    put(
+        environment,
+        "GHOSTTY_CACHE_DIR",
+        &root.join("ghostty-macos"),
+    )?;
+    Ok(())
+}
+
+fn apple_wrappers(
+    target: BuildTarget,
+    root: &Path,
+    llvm: &Llvm,
+    lld: &Path,
+    sdk: &Path,
+    environment: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let cpu = if target.arch == "x64" {
+        "x86_64"
+    } else {
+        "arm64"
+    };
+    let minimum = crate::gui::MACOS_MINIMUM;
     let ld = wrapper(
         root,
         "ld64.lld",
         &format!("exec {} -flavor darwin \"$@\"", shell(lld)?),
     )?;
     let base = format!(
-        "{} --target=arm64-apple-macos13.0 -isysroot {} -mmacosx-version-min=13.0",
+        "{} --target={cpu}-apple-macos{minimum} -isysroot {} -mmacosx-version-min={minimum}",
         shell(&llvm.tool("clang"))?,
-        shell(&sdk)?
+        shell(sdk)?
     );
     let cc = wrapper(
         root,
-        "arm64-apple-macos-clang",
+        &format!("{cpu}-apple-macos-clang"),
         &format!(
             "for arg do\n case \"$arg\" in\n  -c|-S|-E|-fsyntax-only) exec {base} \"$@\" ;;\n esac\ndone\nexec {base} -fuse-ld=lld --ld-path={} \"$@\"",
             shell(&ld)?
         ),
     )?;
-    for (key, path) in [
-        ("PSESS_CROSS_GO_CC", cc.clone()),
-        ("CC_aarch64_apple_darwin", cc.clone()),
-        ("CXX_aarch64_apple_darwin", cc.clone()),
-        ("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", cc),
-        ("AR_aarch64_apple_darwin", llvm.tool("llvm-ar")),
-        ("SDKROOT", sdk),
-        ("ZIG", zig.to_path_buf()),
-    ] {
-        put(environment, key, &path)?;
-    }
-    put(environment, "AR", &llvm.tool("llvm-ar"))?;
-    environment.insert("MACOSX_DEPLOYMENT_TARGET".into(), "13.0".into());
+    let triple = target.triple.replace('-', "_");
+    let ar = llvm.tool("llvm-ar");
+    put(environment, "PSESS_CROSS_GO_CC", &cc)?;
+    put(environment, &format!("CC_{triple}"), &cc)?;
+    put(environment, &format!("CXX_{triple}"), &cc)?;
     put(
         environment,
-        "GHOSTTY_CACHE_DIR",
-        &root.join("ghostty-macos"),
+        &format!("CARGO_TARGET_{}_LINKER", triple.to_ascii_uppercase()),
+        &cc,
     )?;
+    put(environment, &format!("AR_{triple}"), &ar)?;
+    put(environment, "AR", &ar)?;
+    put(environment, "SDKROOT", sdk)?;
+    environment.insert("MACOSX_DEPLOYMENT_TARGET".into(), minimum.into());
     Ok(())
 }
 
@@ -519,6 +547,119 @@ fn extract_apple_sdk(_: &Path, _: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Exercise both release architectures without downloading an Apple SDK or
+    /// executing a target binary. The test must never use distribution keys.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires LLVM >= 18, rust-lld and rcodesign on Linux"]
+    fn macos_cross_link_and_seal_preserves_nested_signatures() -> Result<()> {
+        use crate::{
+            app_updater, gui,
+            signing::{self, MacImage},
+        };
+
+        ensure!(
+            ["CSC_LINK", "APPLE_NOTARY_API_KEY"]
+                .iter()
+                .all(|name| env::var_os(name).is_none()),
+            "Run this ad-hoc signing test without Apple credentials"
+        );
+        let llvm = Llvm::discover(false)?;
+        let (lld, _) = rust_linker()?;
+        for (id, cpu) in [("macos-arm64", 0x0100000c_u32), ("macos-x64", 0x01000007)] {
+            let work = tempfile::tempdir()?;
+            let root = work.path();
+            let target = BuildTarget::parse(id)?;
+            let mut tools = BTreeMap::new();
+            apple_wrappers(target, root, &llvm, &lld, root, &mut tools)?;
+            let triple = target.triple.replace('-', "_").to_ascii_uppercase();
+            let source = root.join("main.c");
+            let object = root.join("main.o");
+            fs::write(&source, "int main(void) { return 0; }\n")?;
+            crate::common::run(
+                Command::new(&tools["PSESS_CROSS_GO_CC"])
+                    .arg("-c")
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&object),
+            )?;
+            let app = root.join(gui::MACOS_BUNDLE);
+            let main = app.join(gui::desktop_executable("macos"));
+            let bin = app.join("Contents/MacOS");
+            fs::create_dir_all(&bin)?;
+            crate::common::run(
+                Command::new(&tools[&format!("CARGO_TARGET_{triple}_LINKER")])
+                    .arg("-nostdlib")
+                    .arg(&object)
+                    .arg("-o")
+                    .arg(&main),
+            )?;
+            assert_eq!(fs::read(&main)?[4..8], cpu.to_le_bytes());
+
+            let runtime = app.join(gui::desktop_runtime("macos"));
+            let daemon = runtime.join(executable());
+            let helper = bin.join(app_updater::executable_name("macos"));
+            copy_tree(&main, &daemon)?;
+            copy_tree(&main, &helper)?;
+            write_json(&runtime.join("bundle-provenance.json"), &json!({}))?;
+            signing::sign_mac(&runtime, root, MacImage::Daemon)?;
+            signing::sign_mac(&bin, root, MacImage::UpdateHelper)?;
+            let helper_hash = sha256_file(&helper)?;
+            gui::write_desktop_plist(&app, "1.2.3", 123)?;
+            signing::sign_mac(&app, root, MacImage::App)?;
+            assert!(app.join("Contents/_CodeSignature/CodeResources").is_file());
+            assert_eq!(sha256_file(&helper)?, helper_hash);
+            assert_eq!(
+                read_json(&runtime.join("bundle-provenance.json"))?["executableSha256"],
+                sha256_file(&daemon)?
+            );
+            for file in [&main, &daemon, &helper] {
+                // Ad-hoc signatures have no CMS certificate. Check the signed
+                // pages and bundle slots, not rcodesign verify's CMS parser.
+                use sha2::{Digest, Sha256};
+                let output = Command::new(
+                    env::var_os("PSESS_RCODESIGN").unwrap_or_else(|| "rcodesign".into()),
+                )
+                .args([
+                    "--config-file",
+                    "/dev/null",
+                    "extract",
+                    "code-directory-raw",
+                ])
+                .arg(file)
+                .output()?;
+                ensure!(
+                    output.status.success(),
+                    "Cannot extract signature from {}",
+                    file.display()
+                );
+                let cd = output.stdout;
+                let word = |offset: usize| {
+                    u32::from_be_bytes(cd[offset..offset + 4].try_into().unwrap()) as usize
+                };
+                assert_eq!(word(0), 0xfade0c02); // CS_CodeDirectory
+                assert_eq!(word(12) & 0x10002, 0x10002); // runtime + ad-hoc
+                assert_eq!(&cd[36..38], &[32, 2]); // SHA-256
+                let hashes = word(16);
+                let bytes = fs::read(file)?;
+                let pages = bytes[..word(32)].chunks(1 << cd[39]);
+                assert_eq!(word(28), pages.len());
+                for (index, page) in pages.enumerate() {
+                    let start = hashes + index * 32;
+                    assert_eq!(&cd[start..start + 32], &Sha256::digest(page)[..]);
+                }
+                if file == &main {
+                    for (slot, path) in [(1, "Info.plist"), (3, "_CodeSignature/CodeResources")] {
+                        let start = hashes - slot * 32;
+                        let bytes = fs::read(app.join("Contents").join(path))?;
+                        assert_eq!(&cd[start..start + 32], &Sha256::digest(bytes)[..]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn shell_paths_cannot_escape_quotes() {
         assert_eq!(shell(Path::new("/tmp/a'b c")).unwrap(), "'/tmp/a'\\''b c'");

@@ -450,6 +450,23 @@ fn desktop_plist_identifier(plist: &str) -> Option<&str> {
         .map(|(value, _)| value)
 }
 
+pub(crate) fn write_desktop_plist(bundle: &Path, version: &str, build_number: u64) -> Result<()> {
+    let template = fs::read_to_string(packaging()?.join("desktop/macos/Info.plist"))?;
+    let plist = substitute(
+        &template,
+        &[
+            ("PSESS_VERSION", version),
+            ("PSESS_BUILD_NUMBER", &build_number.to_string()),
+            ("MACOS_MINIMUM", MACOS_MINIMUM),
+        ],
+    )?;
+    ensure!(
+        desktop_plist_identifier(&plist) == Some(DESKTOP_APP_ID),
+        "macOS Info.plist template lost the {DESKTOP_APP_ID} bundle identifier"
+    );
+    text(&bundle.join("Contents/Info.plist"), plist, 0o644)
+}
+
 /// ICNS supports PNG payloads directly, without conversion by macOS iconutil.
 fn write_icns(iconset: &Path, destination: &Path) -> Result<()> {
     let mut output = fs::File::create(destination)?;
@@ -591,21 +608,7 @@ fn build_desktop_app(
     chmod(&executable, 0o755)?;
     let resources = bundle.join(desktop_resources(target));
     if target == "macos" {
-        let template = fs::read_to_string(packaging()?.join("desktop/macos/Info.plist"))?;
-        let build_number = identity.build_number.to_string();
-        let plist = substitute(
-            &template,
-            &[
-                ("PSESS_VERSION", identity.version.as_str()),
-                ("PSESS_BUILD_NUMBER", build_number.as_str()),
-                ("MACOS_MINIMUM", MACOS_MINIMUM),
-            ],
-        )?;
-        ensure!(
-            desktop_plist_identifier(&plist) == Some(DESKTOP_APP_ID),
-            "macOS Info.plist template lost the {DESKTOP_APP_ID} bundle identifier"
-        );
-        text(&bundle.join("Contents/Info.plist"), plist, 0o644)?;
+        write_desktop_plist(&bundle, &identity.version, identity.build_number)?;
         text(&bundle.join("Contents/PkgInfo"), "APPL????", 0o644)?;
         fs::create_dir_all(&resources)?;
         write_icns(
@@ -2087,6 +2090,21 @@ mod tests {
             offset += length;
         }
         assert_eq!(offset, icns.len());
+    }
+
+    #[test]
+    fn desktop_plist_replaces_prior_collection_metadata_before_signing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let bundle = directory.path().join(MACOS_BUNDLE);
+        write_desktop_plist(&bundle, "0.11.1", 12001)?;
+        write_desktop_plist(&bundle, "0.12.2", 13002)?;
+        let plist = fs::read_to_string(bundle.join("Contents/Info.plist"))?;
+        assert_eq!(desktop_plist_identifier(&plist), Some(DESKTOP_APP_ID));
+        for value in ["0.12.2", "13002", MACOS_MINIMUM] {
+            assert!(plist.contains(&format!("<string>{value}</string>")));
+        }
+        assert!(!plist.contains("0.11.1") && !plist.contains("12001"));
+        Ok(())
     }
 
     #[test]

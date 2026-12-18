@@ -166,6 +166,11 @@ impl BuildTarget {
     pub fn is_cross(self) -> Result<bool> {
         Ok(self != Self::host()?)
     }
+
+    /// Linux can seal desktop Apple bundles without running the target image.
+    pub fn can_finalize_on(self, host: Self) -> bool {
+        self == host || (self.platform == "macos" && host.platform == "linux" && host.arch == "x64")
+    }
 }
 
 pub fn platform() -> Result<&'static str> {
@@ -236,19 +241,27 @@ pub fn artifact_stem(target: &str, cpu: &str) -> Result<String> {
 pub fn cargo() -> std::ffi::OsString {
     env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
+/// Dependency queries select their own target and never invoke the target
+/// linker. A packaging-only worker needs the graph, not the compiler SDK.
+pub(crate) fn host_cargo() -> Result<Command> {
+    let mut command = Command::new(cargo());
+    command.current_dir(root()?);
+    crate::build_cache::configure(&mut command)?;
+    command.env_remove("CARGO_BUILD_TARGET");
+    Ok(command)
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Result<Command> {
     let program = program.as_ref();
-    let mut command = Command::new(program);
-    command.current_dir(root()?);
-    if program == cargo().as_os_str() {
-        crate::build_cache::configure(&mut command)?;
-        // PSESS_BUILD_TARGET is the sole target selector. Do not let Cargo's
-        // ambient default silently change native output paths or identities.
-        command.env_remove("CARGO_BUILD_TARGET");
-        let target = BuildTarget::current()?;
-        if target.is_cross()? && matches!(target.platform, "linux" | "macos" | "windows") {
-            crate::cross::apply(&mut command, &target)?;
-        }
+    if program != cargo().as_os_str() {
+        let mut command = Command::new(program);
+        command.current_dir(root()?);
+        return Ok(command);
+    }
+    let mut command = host_cargo()?;
+    let target = BuildTarget::current()?;
+    if target.is_cross()? && matches!(target.platform, "linux" | "macos" | "windows") {
+        crate::cross::apply(&mut command, &target)?;
     }
     Ok(command)
 }

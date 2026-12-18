@@ -507,12 +507,12 @@ fn finish_linux_runtime(runtime: &Path) -> Result<()> {
 /// standalone-local runtimes: shared libraries, CRT payload, signature and final hash.
 pub fn finish_standalone_runtime(runtime: &Path, stage: &Path) -> Result<()> {
     ensure!(
-        !BuildTarget::current()?.is_cross()?,
-        "Runtime completion requires the target host"
+        BuildTarget::current()?.can_finalize_on(BuildTarget::host()?),
+        "Unsupported runtime finalization host"
     );
     match platform()? {
         "linux" => finish_linux_runtime(runtime)?,
-        "macos" => signing::sign_mac(runtime, stage, false)?,
+        "macos" => signing::sign_mac(runtime, stage, signing::MacImage::Daemon)?,
         "windows" => {
             signing::windows_runtime(runtime, true)?;
             signing::sign_windows(&[runtime.join(executable())], stage)?;
@@ -554,7 +554,10 @@ pub fn stage_command(args: &[String]) -> Result<()> {
             other => bail!("Unknown stage-runtime option {other}"),
         }
     }
-    ensure!(remainder.is_empty(), "stage-runtime option requires a value");
+    ensure!(
+        remainder.is_empty(),
+        "stage-runtime option requires a value"
+    );
     if kind == STANDALONE_LOCAL {
         bundle_raw_runtime(Path::new(destination), profile, kind)?;
     } else {
