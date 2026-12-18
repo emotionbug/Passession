@@ -2740,6 +2740,48 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn omp_btw_leaves_the_first_main_prompt_its_title_and_approval_mode() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let cell = manager.ensure_loaded(&id).await?;
+        manager
+            .update_snapshot(&cell, |snapshot| {
+                snapshot["title"] = Value::Null;
+                snapshot["lastUserMessageAt"] = Value::Null;
+                Ok(())
+            })
+            .await?;
+        let owner = json!({"kind":"owner"});
+        manager
+            .send_immediate(
+                &owner,
+                &id,
+                json!({"text":"/BTW why?","sessionMode":"full","messageId":"side-first"}),
+            )
+            .await?;
+        manager
+            .send_immediate(&owner, &id, json!({"text":"/btw-stop"}))
+            .await?;
+        let items = manager.timeline_items(&id).await?;
+        assert!(items.iter().any(|item| {
+            item["metadata"]["source"] == "omp_btw" && item["status"] == "canceled"
+        }));
+        let snapshot = manager.agent_snapshot(&id).await?.unwrap();
+        assert!(snapshot["title"].is_null());
+        assert_eq!(snapshot["config"]["modeId"], "ask");
+        manager
+            .send_immediate(&owner, &id, json!({"text":"queue fixture"}))
+            .await?;
+        let snapshot = manager.agent_snapshot(&id).await?.unwrap();
+        assert_eq!(snapshot["title"], "queue fixture");
+        manager.close_cell(&id, &cell).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn omp_btw_keeps_one_card_across_a_foreground_start_and_stops_only_the_side_turn()
     -> Result<()> {
         let (_root, app, id) = omp_control_fixture(None).await?;
@@ -2763,8 +2805,30 @@ pub(super) mod tests {
             .await?;
         let active = manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"].clone();
         assert!(active.is_string());
+        manager
+            .send_immediate(
+                &owner,
+                &id,
+                json!({"text":"/btw-stop omp-btw:stale:0","messageId":"stale-stop"}),
+            )
+            .await?;
+        let items = manager.timeline_items(&id).await?;
+        assert!(items.iter().any(|item| {
+            item["level"] == "error"
+                && item["metadata"]["outOfBand"] == true
+                && item["metadata"]["clientMessageId"] == "stale-stop"
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("no longer running"))
+        }));
+        let running = items
+            .iter()
+            .find(|item| item["metadata"]["source"] == "omp_btw")
+            .unwrap();
+        assert_eq!(running["status"], "running");
+        let command = format!("/btw-stop {}", required(running, "callId")?);
         let stop = manager.send_immediate(&owner, &id,
-            json!({"prompt":"/btw-stop","clientMessageId":"stop-aside","activeTurnBehavior":"interrupt"})).await?;
+            json!({"prompt":command,"clientMessageId":"stop-aside","activeTurnBehavior":"interrupt"})).await?;
         assert_eq!(stop["disposition"], "out_of_band");
         assert_eq!(
             manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"],

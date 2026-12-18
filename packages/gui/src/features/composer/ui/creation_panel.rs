@@ -2,12 +2,6 @@
 //! `AgentPanel`: an empty stage above the composer, which switches provider, model, mode and
 //! features and creates the agent on submit). The shell allocates the usable viewport;
 //! child panels must not reserve system-bar or keyboard space again.
-//!
-//! The composer rests on the pane bottom at its last drawn height, like the chat panel's.
-//! It must not follow a `Fill` sibling: Makepad positions what follows a `Fill` only when
-//! the parent turtle ends, and it does not move the editor's absolute clip turtle or
-//! anything drawn after it, nor the hit rectangles the composer recorded while drawing.
-//! The input and toolbar then stayed at the top of the pane, outside their card.
 
 use crate::common::UiContext;
 use crate::common::file_drop::FileDropZone;
@@ -40,9 +34,6 @@ live_design! {
 pub struct CreationPanel {
     #[deref]
     view: View,
-    /// The composer's height as last drawn.
-    #[rust]
-    composer_h: f64,
     #[live]
     starting: Painter,
     /// composer/draft/workspace-tab.tsx: the whole draft pane takes dropped files.
@@ -170,37 +161,7 @@ impl Widget for CreationPanel {
         cx.begin_turtle(walk, Layout::flow_down());
         let rect = cx.turtle().rect();
         let composer = self.view.widget(id!(composer));
-        // The pane is the composer dock's stationary viewport.
-        composer
-            .as_composer_panel()
-            .set_viewport_height(rect.size.y);
-        let bottom = rect.pos.y + rect.size.y;
-        let dock = Walk {
-            abs_pos: Some(dvec2(rect.pos.x, bottom - self.composer_h)),
-            margin: Margin::default(),
-            width: Size::Fixed(rect.size.x),
-            height: Size::Fit,
-        };
-        cx.begin_turtle(dock, Layout::flow_down());
-        let _ = composer.draw_walk(
-            cx,
-            scope,
-            Walk {
-                abs_pos: None,
-                margin: Margin::default(),
-                width: Size::Fill,
-                height: Size::Fit,
-            },
-        );
-        let range = cx.get_turtle_align_range();
-        let drawn = cx.end_turtle().size.y;
-        if drawn.is_finite() && (drawn - self.composer_h).abs() > 0.5 {
-            // A height change moves what was just drawn in the same frame; the composer's
-            // hit rectangles still hold the old position, so it draws once more.
-            cx.shift_align_range(&range, dvec2(0.0, self.composer_h - drawn));
-            self.composer_h = drawn;
-            cx.redraw_area_in_draw(composer.area());
-        }
+        let _ = composer.draw_walk(cx, scope, Walk::abs_rect(rect));
         // Sending removes the attachment tray; use this frame's measured dock
         // so the first bubble doesn't jump when its height changes.
         if let Some(inner) = composer.as_composer_panel().borrow()
@@ -210,7 +171,7 @@ impl Widget for CreationPanel {
         {
             let draft = ctl.draft();
             let mut stage = rect;
-            stage.size.y -= self.composer_h;
+            stage.size.y -= composer.area().rect(cx).size.y;
             StartingChat::from_message(&draft["pending"]).draw(
                 cx,
                 ui,

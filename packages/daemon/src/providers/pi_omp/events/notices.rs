@@ -351,8 +351,20 @@ mod tests {
         live.map(&json!({"type":"agent_start"}));
         live.queue_client_message(text, Some("mine"));
         let handoff = live.map(&json!({"type":"message_end","message":message}));
-        let replay = Mapper::new("omp", "omp").replay_message(&message, None);
-        for events in [handoff, replay] {
+        let mut history = Mapper::new("omp", "omp");
+        let replay = history.replay_message(&message, None);
+        let next = history.replay_message(&message, None);
+        assert_ne!(replay[0]["item"]["callId"], next[0]["item"]["callId"]);
+        let mut pending = Mapper::new("omp", "omp");
+        pending.begin_turn("command");
+        let before_start = pending.map(&json!({"type":"message_end","message":message}));
+        let result = pending.map(&json!({"type":"prompt_result","agentInvoked":false}));
+        assert!(
+            !result
+                .iter()
+                .any(|e| e["item"]["type"] == "assistant_message")
+        );
+        for events in [handoff, replay, before_start] {
             let item = &events.iter().find(|e| e["type"] == "timeline").unwrap()["item"];
             assert_eq!(item["metadata"]["source"], "omp_btw_inject");
             assert_eq!(item["detail"]["text"], text);

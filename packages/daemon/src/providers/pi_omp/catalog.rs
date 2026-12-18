@@ -117,6 +117,21 @@ pub(super) async fn omp_models(
         .collect())
 }
 
+// OMP's scalar rates date from catalog construction. A cached model may
+// already have crossed a price change when the picker reads it.
+fn omp_list_cost(cost: &Value) -> &Value {
+    let Some(rates) = cost["timeBased"]["effectiveRates"].as_array() else {
+        return cost;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    rates
+        .iter()
+        .filter_map(|rate| Some((rate["effectiveFrom"].as_i64()?, rate)))
+        .filter(|(from, _)| *from <= now)
+        .max_by_key(|(from, _)| *from)
+        .map_or(cost, |(_, rate)| rate)
+}
+
 pub(super) fn model(model: &Value, provider: &str, omp: bool, slider: Option<&Value>) -> Value {
     let native = model["provider"].as_str().unwrap_or("");
     let id = model["id"].as_str().unwrap_or("");
@@ -150,7 +165,7 @@ pub(super) fn model(model: &Value, provider: &str, omp: bool, slider: Option<&Va
             metadata["ompIncludedInPlan"] = true.into();
             // A nonzero card here is a reference price, never session spend.
             // Project only the two displayed legs, not the native model or endpoints.
-            let cost = &model["cost"];
+            let cost = omp_list_cost(&model["cost"]);
             if let (Some(input), Some(output)) = (cost["input"].as_f64(), cost["output"].as_f64())
                 && input >= 0.0
                 && output >= 0.0
@@ -371,6 +386,27 @@ mod tests {
             json!({"provider":"gateway","modelId":"vendor/one"})
         );
         assert!(pi.get("contextWindowMaxTokens").is_none());
+    }
+
+    #[test]
+    fn omp_plan_prices_use_the_latest_due_card_not_the_cached_or_future_rates() {
+        let mut native = json!({
+            "id":"one","provider":"gateway","pricingStatus":"included",
+            "cost":{"input":1,"output":2,"timeBased":{"effectiveRates":[
+                {"effectiveFrom":2,"input":3,"output":6},
+                {"effectiveFrom":8_640_000_000_000_000_i64,"input":4,"output":8},
+                {"effectiveFrom":1,"input":2,"output":4}
+            ]}}
+        });
+        let entry = model(&native, "omp", true, None);
+        assert_eq!(
+            entry["metadata"]["ompListPriceUsdPerMillion"],
+            json!({"input":3.0,"output":6.0})
+        );
+        native["cost"]["timeBased"]["effectiveRates"][0] =
+            json!({"effectiveFrom":2,"input":0,"output":0});
+        let entry = model(&native, "omp", true, None);
+        assert!(entry["metadata"].get("ompListPriceUsdPerMillion").is_none());
     }
 
     #[test]

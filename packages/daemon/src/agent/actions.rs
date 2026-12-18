@@ -327,8 +327,16 @@ impl AgentManager {
             self.unarchive(id, &json!({})).await?;
         }
         let cell = self.ensure_loaded(id).await?;
-        let snapshot = cell.data.lock().await.snapshot.clone();
-        if snapshot["title"].is_null() && snapshot["lastUserMessageAt"].is_null() {
+        let needs_title = {
+            let data = cell.data.lock().await;
+            data.snapshot["title"].is_null()
+                && data.snapshot["lastUserMessageAt"].is_null()
+                && !data
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.is_side_question_command(&input["prompt"]))
+        };
+        if needs_title {
             let prompt = match notifications::single_agent_message_text(&input["prompt"]) {
                 Some(prompt) => prompt,
                 None => crate::providers::prompt::submitted_text(&input["prompt"])?,
@@ -480,7 +488,8 @@ impl AgentManager {
         }
         let direct_input =
             operator && input["toolMessage"] != true && input.get("expectedPersistence").is_none();
-        let memory = if direct_input && input["directMemoryOwner"] == true {
+        let side_question = operator && session.is_side_question_command(prompt);
+        let memory = if direct_input && !side_question && input["directMemoryOwner"] == true {
             memory::prompt::for_turn(self, &before, prompt).await
         } else {
             None
@@ -493,16 +502,18 @@ impl AgentManager {
         if let Some(run) = text(input, "decisionRun") {
             self.decisions.admit(run, id).await?;
         }
-        // Only admitted messages can invalidate the verification. Its own
-        // repair message has a one-use exemption revoked by Stop.
-        self.verification.prompt(
-            &before,
-            id,
-            client_id.as_deref(),
-            text(input, "verificationRun"),
-        )?;
-        if let Some(mode) = text(input, "sessionMode") {
-            self.change_mode(cell, session.as_ref(), mode).await?;
+        if !side_question {
+            // Only admitted messages can invalidate the verification. Its own
+            // repair message has a one-use exemption revoked by Stop.
+            self.verification.prompt(
+                &before,
+                id,
+                client_id.as_deref(),
+                text(input, "verificationRun"),
+            )?;
+            if let Some(mode) = text(input, "sessionMode") {
+                self.change_mode(cell, session.as_ref(), mode).await?;
+            }
         }
         if operator && let Some(run) = session.clone().prepare_out_of_band(prompt) {
             self.drain_events(cell).await?;
@@ -532,10 +543,13 @@ impl AgentManager {
                     result = run => result,
                 };
                 if let Err(error) = result {
-                    let event = json!({"type":"timeline","provider":provider,"item":{
+                    let mut event = json!({"type":"timeline","provider":provider,"item":{
                         "type":"notification","level":"error",
                         "message":format!("Out-of-band command failed: {error:#}"),"metadata":{"outOfBand":true}
                     }});
+                    if let Some(id) = client_id {
+                        event["item"]["metadata"]["clientMessageId"] = Value::String(id);
+                    }
                     if let Err(report_error) = sink.emit(event).await {
                         tracing::error!(error=%error,report_error=%report_error,"Failed to report out-of-band command failure");
                     }

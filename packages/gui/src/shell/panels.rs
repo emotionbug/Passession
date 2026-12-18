@@ -287,11 +287,17 @@ pub fn set_activity(
     focused: bool,
     focus_scope: &mut super::shortcuts::FocusScope,
 ) {
-    if panel.kind == RootKind::Chat
-        && ((panel.visible && !visible) || (panel.focused && !focused))
-        && let Some(owner) = panel.widget.as_chat_panel().release_find_focus(cx)
+    if panel.kind == RootKind::Chat && ((panel.visible && !visible) || (panel.focused && !focused))
     {
-        focus_scope.update(owner, None);
+        for owner in panel
+            .widget
+            .as_chat_panel()
+            .release_field_focus(cx)
+            .into_iter()
+            .flatten()
+        {
+            focus_scope.update(owner, None);
+        }
     }
     if panel.visible != visible {
         panel.visible = visible;
@@ -353,7 +359,7 @@ pub fn release(cx: &mut Cx, panel: &Panel, focus_scope: &mut super::shortcuts::F
     }
     if panel.kind == RootKind::Chat {
         let chat = panel.widget.as_chat_panel();
-        if let Some(owner) = chat.release_find_focus(cx) {
+        for owner in chat.release_field_focus(cx).into_iter().flatten() {
             focus_scope.update(owner, None);
         }
         chat.release(cx);

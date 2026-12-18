@@ -1015,8 +1015,6 @@ pub struct ChatPanel {
     #[rust]
     content_rect: Rect,
     #[rust]
-    composer_h: f64,
-    #[rust]
     detail_motion: SheetMotion,
     #[rust]
     detail_area: Area,
@@ -1700,6 +1698,20 @@ impl ChatPanel {
                 self.requested_task_stops.retain(|token| {
                     task_controls::has_offer(task_controls::offered(&snap.agent), token)
                 });
+                if self
+                    .snap
+                    .as_ref()
+                    .is_some_and(|old| old.epoch.is_some() && old.epoch != snap.epoch)
+                {
+                    // A rewind replaces the history, not the user's unsent text.
+                    self.aside.threads = aside::Threads::default();
+                    self.aside.state = RowState::default();
+                    self.aside.reveal = None;
+                    self.aside.unread = false;
+                    self.aside.pending = None;
+                    self.aside.error = None;
+                    self.aside_list.redraw(cx);
+                }
                 self.snap = Some(Rc::new(snap));
                 self.sync_aside(cx);
                 true
@@ -3364,9 +3376,9 @@ impl ChatPanel {
         });
     }
 
-    fn close_modal(&mut self, cx: &mut Cx, _ui: &mut UiContext) {
+    fn close_modal(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         if !self.modal_blocks() && self.aside.modal() {
-            self.close_aside(cx);
+            self.close_aside(cx, ui);
         } else if matches!(self.modal, Some(Modal::Track(_))) {
             self.close_track(cx);
         } else if matches!(self.modal, Some(Modal::Sheet { .. })) {
@@ -3575,18 +3587,27 @@ impl ChatPanel {
             _ => {}
         }
         match kind {
-            ActionKind::SideQuestion | ActionKind::SideQuestionStop => {
+            ActionKind::SideQuestion { .. } | ActionKind::SideQuestionStop => {
                 let failure = match result {
                     Ok(body) => error_text(get(&body, "error")),
                     Err(error) => Some(error.message),
                 };
                 if let Some(message) = failure {
-                    // Nothing was asked: the question returns to the field's side as an error.
-                    if matches!(kind, ActionKind::SideQuestion) {
+                    if let ActionKind::SideQuestion { message_id } = kind {
+                        if self
+                            .aside
+                            .pending
+                            .as_ref()
+                            .is_none_or(|q| q.message_id != message_id)
+                        {
+                            return;
+                        }
                         self.aside.pending = None;
                     }
                     self.aside.error = Some(message);
+                    self.aside.unread = !self.aside.badge().open;
                     self.aside_list.redraw(cx);
+                    self.composer_list.redraw(cx);
                 }
             }
             ActionKind::RerunProviderJob => match result {
@@ -3966,14 +3987,14 @@ impl ChatPanel {
                     Some(Picked::Open(destination)) => {
                         self.open_link(cx, ui, destination, FileLinkIntent::Internal);
                     }
-                    Some(Picked::Ask(text)) => {
+                    Some(Picked::Ask(text)) if self.aside_available() => {
                         // Text picked from the conversation starts its own topic.
-                        self.aside.quote = Some(aside::excerpt(&text));
+                        self.aside.quote = Some(text);
                         self.aside.new_topic = true;
                         self.aside.follow();
                         self.open_aside(cx, true);
                     }
-                    None => {}
+                    Some(Picked::Ask(_)) | None => {}
                 }
             }
             Ask::Rename => {
@@ -4292,6 +4313,14 @@ impl ChatPanel {
                     } else {
                         // Without the thread (an archived agent), a side answer opens as a detail.
                         let kind = match side {
+                            // A grouped marker must expose the earlier answers too.
+                            Some(call)
+                                if self.stream_rows.iter().any(|r| {
+                                    r.group.is_some() && r.entry["item"]["callId"] == call
+                                }) =>
+                            {
+                                "group"
+                            }
                             Some(_) => "tool",
                             None => sheet
                                 .split_once(':')
@@ -4875,22 +4904,38 @@ impl ChatPanel {
         }
         self.aside.absorbed = Some(snap.version);
         let seen = self.aside.threads.absorb(&snap.timeline, snap.hydrated);
-        let mut changed = seen.changed;
-        if let Some(pending) = &self.aside.pending {
-            if seen.started || seen.finished {
-                self.aside.pending = None;
-                changed = true;
-            } else if let Some(error) = aside::failure_after(&snap.timeline, pending.floor) {
-                self.aside.pending = None;
-                self.aside.error = Some(error);
-                changed = true;
+        let outcome = self
+            .aside
+            .pending
+            .as_ref()
+            .and_then(|q| q.outcome(&snap.timeline, &self.aside.threads));
+        let submitted_here = outcome.is_some();
+        if let Some(outcome) = outcome {
+            let pending = self.aside.pending.take().unwrap();
+            match outcome {
+                Ok(()) => {
+                    // Only an echo of this question can consume its draft. A
+                    // new edit while the RPC was in flight belongs to the user.
+                    if aside::compose(&self.aside_field.text(), self.aside.quote.as_deref())
+                        == pending.text
+                    {
+                        self.aside_field.set_text(cx, "");
+                        self.aside.has_text = false;
+                        self.aside.quote = None;
+                        self.aside.new_topic = false;
+                    }
+                }
+                Err(error) => {
+                    self.aside.error = Some(error);
+                    self.aside.unread = !self.aside.badge().open;
+                }
             }
         }
         if seen.started {
             self.aside.follow();
         }
         let watching = self.visible && self.aside.badge().open;
-        if seen.started && !watching {
+        if seen.started && !watching && !submitted_here {
             // A question typed as a command gets the same place as one asked here.
             let free = self.visible
                 && self.pane_rect.size.x > 0.0
@@ -4904,7 +4949,7 @@ impl ChatPanel {
         } else if seen.finished && !watching {
             self.aside.unread = true;
         }
-        if changed {
+        if seen.changed || submitted_here {
             self.aside_list.redraw(cx);
             self.composer_list.redraw(cx);
         }
@@ -4934,9 +4979,9 @@ impl ChatPanel {
         self.redraw_session(cx);
     }
 
-    fn toggle_aside(&mut self, cx: &mut Cx) {
+    fn toggle_aside(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         if self.aside.badge().open {
-            self.close_aside(cx);
+            self.close_aside(cx, ui);
         } else {
             // A sheet opened to read an answer keeps its room; a phone's keyboard
             // rises by itself for a first question only.
@@ -4951,10 +4996,15 @@ impl ChatPanel {
     }
 
     /// Closes the thread; its sheet first slides away.
-    fn close_aside(&mut self, cx: &mut Cx) {
+    fn close_aside(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         if !self.aside.open {
             return;
         }
+        // Once hidden the field won't receive its KeyFocusLost action.
+        ui.push(UiEffect::SetFocusScope {
+            owner: self.aside_field.widget_uid(),
+            scope: None,
+        });
         if self.aside.sheet {
             self.aside.focus = false;
             self.aside_field.as_ptext_field().release_focus(cx);
@@ -4975,6 +5025,10 @@ impl ChatPanel {
         if !self.aside.open {
             return;
         }
+        if self.aside.sheet {
+            self.aside_list.set_view_transform(cx, &Mat4::identity());
+            self.window_modal = None;
+        }
         self.aside.open = false;
         self.aside.motion = SheetMotion::default();
         self.aside.focus = false;
@@ -4989,11 +5043,41 @@ impl ChatPanel {
         self.redraw_session(cx);
     }
 
-    /// The pane's width and the agent decide whether an open thread can stay.
-    fn reconcile_aside(&mut self, cx: &mut Cx) {
-        if self.aside.open && (!self.aside_available() || self.aside.sheet != self.aside_as_sheet())
+    /// Retain the draft, reader's position and focus across pane resizes.
+    fn reconcile_aside(&mut self, cx: &mut Cx, ui: &mut UiContext) {
+        if !self.aside.open {
+            return;
+        }
+        let sheet = self.aside_as_sheet();
+        if !self.aside_available()
+            || (sheet
+                && !self.aside.sheet
+                && (self.modal_blocks() || self.composer.as_composer_panel().captures_input()))
         {
+            ui.push(UiEffect::SetFocusScope {
+                owner: self.aside_field.widget_uid(),
+                scope: None,
+            });
             self.close_aside_now(cx);
+        } else if self.aside.sheet != sheet {
+            if !self.aside.badge().open {
+                self.close_aside_now(cx);
+                return;
+            }
+            self.aside.sheet = sheet;
+            self.aside.motion = if sheet {
+                SheetMotion::opened()
+            } else {
+                self.aside_list.set_view_transform(cx, &Mat4::identity());
+                SheetMotion::default()
+            };
+            self.aside.pressed.cancel();
+            self.aside_touch_scroll.reset();
+            self.aside.bar_drag = None;
+            self.aside.state.dragging_bar = None;
+            self.aside.state.hover_hit = None;
+            self.sync_window_modal(cx, ui);
+            self.redraw_session(cx);
         }
     }
 
@@ -5004,13 +5088,17 @@ impl ChatPanel {
         kind: ActionKind,
         text: String,
     ) {
+        let message_id = match kind {
+            ActionKind::SideQuestion { message_id } => message_id,
+            _ => uuid::Uuid::new_v4(),
+        };
         self.with_session(cx, ui, |s, io| {
             s.action(
                 io,
                 kind,
                 "send_agent_message_request",
                 "send_agent_message_response",
-                json!({"text": text, "messageId": uuid::Uuid::new_v4().to_string(),
+                json!({"text": text, "messageId": message_id.to_string(),
                     "unarchive": false, "activeTurnBehavior": "steer"}),
             )
         });
@@ -5019,42 +5107,53 @@ impl ChatPanel {
     fn ask_aside(&mut self, cx: &mut Cx, ui: &mut UiContext) {
         let typed = self.aside_field.text();
         let question = typed.trim();
-        if question.is_empty() || self.aside.busy() || !self.aside_available() {
+        if question.is_empty()
+            || self.aside.busy()
+            || !self.aside_available()
+            || !self.host.connected
+        {
             return;
         }
         let text = aside::compose(question, self.aside.quote.as_deref());
-        let command = aside::command(self.aside.topic(), &text);
-        self.send_side_command(cx, ui, ActionKind::SideQuestion, command);
+        let topic = self.aside.topic().map(str::to_owned);
+        let command = aside::command(topic.as_deref(), &text);
+        let message_id = uuid::Uuid::new_v4();
+        self.send_side_command(cx, ui, ActionKind::SideQuestion { message_id }, command);
         self.aside.pending = Some(aside::Pending {
+            message_id,
+            topic,
             text,
             floor: self.aside.threads.tail(),
         });
         self.aside.error = None;
-        self.aside.quote = None;
-        self.aside.new_topic = false;
-        self.aside.has_text = false;
         self.aside.follow();
-        self.aside_field.set_text(cx, "");
+        if MOBILE {
+            self.aside_field.as_ptext_field().release_focus(cx);
+        }
         self.aside_list.redraw(cx);
         self.composer_list.redraw(cx);
     }
 
     fn on_aside_tap(&mut self, cx: &mut Cx, ui: &mut UiContext, id: &str) {
         match id {
-            "aside:close" | "aside:scrim" => self.close_aside(cx),
+            "aside:close" | "aside:scrim" => self.close_aside(cx, ui),
             "aside:new" => {
-                self.aside.new_topic = true;
+                self.aside.new_topic = !self.aside.new_topic;
                 self.aside.focus = true;
                 self.aside.follow();
             }
             "aside:send" => self.ask_aside(cx, ui),
-            "aside:stop" => {
-                self.send_side_command(cx, ui, ActionKind::SideQuestionStop, "/btw-stop".into());
-            }
             "aside:quote-clear" => self.aside.quote = None,
             "aside:error-clear" => self.aside.error = None,
             _ => {
-                if let Some(call) = id.strip_prefix("aside:copy:") {
+                if let Some(call) = id.strip_prefix("aside:stop:") {
+                    self.send_side_command(
+                        cx,
+                        ui,
+                        ActionKind::SideQuestionStop,
+                        format!("/btw-stop {call}"),
+                    );
+                } else if let Some(call) = id.strip_prefix("aside:copy:") {
                     if let Some(turn) = self.aside.threads.find(call) {
                         cx.copy_to_clipboard(turn.answer());
                         self.aside
@@ -5067,9 +5166,9 @@ impl ChatPanel {
                 {
                     // The operator reviews and sends it: nothing reaches the main turn unseen.
                     let text = aside::forward_text(turn.question(), turn.answer());
-                    self.composer.as_composer_panel().insert(cx, text);
+                    self.composer.as_composer_panel().insert_quote(cx, ui, text);
                     if self.aside.sheet {
-                        self.close_aside(cx);
+                        self.close_aside(cx, ui);
                     }
                 }
             }
@@ -5235,7 +5334,6 @@ impl ChatPanel {
                 threads,
                 canvas,
                 state,
-                heights,
                 pending,
                 error,
                 quote,
@@ -5261,14 +5359,13 @@ impl ChatPanel {
             let mut view = aside::View {
                 mode,
                 threads: &*threads,
-                pending: pending.as_ref().map(|pending| pending.text.as_str()),
+                pending: pending.is_some(),
                 error: error.as_deref(),
                 quote: quote.as_deref(),
                 new_topic: *new_topic,
-                can_send: *has_text,
+                can_send: *has_text && self.host.connected,
                 focused: *focused,
                 reveal: reveal.as_deref(),
-                heights,
                 env: aside::Env {
                     core: core.as_ref(),
                     host_id: &target.host_id,
@@ -5738,7 +5835,9 @@ impl Widget for ChatPanel {
             self.on_session_changed(cx, ui);
         }
         // A docked side thread takes its column before anything else is laid out.
-        self.reconcile_aside(cx);
+        if let Some(ui) = scope.data.get_mut::<UiContext>() {
+            self.reconcile_aside(cx, ui);
+        }
         let rect = self.main_rect(pane);
         self.content_rect = rect;
         let look = self.look(rect.size.x);
@@ -5903,10 +6002,8 @@ impl Widget for ChatPanel {
             })
         };
         // ── the composer (drawn first so the stream gets its exact height) ─
-        // It rests on the panel bottom at last frame's height; a height change
-        // shifts what it just drew by the difference in the same frame.
         let composer_shown = self.composer_shown();
-        if composer_shown {
+        let composer_h = if composer_shown {
             self.sync_composer(cx);
             let badge = self.aside_available().then(|| self.aside.badge());
             self.composer.as_composer_panel().set_side_badge(cx, badge);
@@ -5914,59 +6011,20 @@ impl Widget for ChatPanel {
                 .as_ref()
                 .filter(|_| connected && !subagent)
                 .and_then(|snap| ExtensionDock::new(&snap.agent, rect.size.y, look));
-            // The pane below its header is the composer dock's stationary viewport.
-            self.composer.as_composer_panel().set_viewport_height(
-                rect.size.y - extension.as_ref().map_or(0.0, ExtensionDock::height),
-            );
-            let bottom = rect.pos.y + rect.size.y;
-            let walk = Walk {
-                abs_pos: Some(dvec2(rect.pos.x, bottom - self.composer_h)),
-                margin: Margin::default(),
-                width: Size::Fixed(rect.size.x),
-                height: Size::Fit,
-            };
-            let dirty = cx.will_redraw(
-                &mut self.composer_list,
-                Walk::abs_rect(rect_xywh(
-                    rect.pos.x,
-                    bottom - self.composer_h,
-                    rect.size.x,
-                    self.composer_h,
-                )),
-            );
-            if self.composer_list.begin_maybe(cx, dirty).is_ok() {
-                cx.begin_turtle(walk, Layout::flow_down());
+            let viewport = extension.as_ref().map_or(rect, |dock| dock.viewport(rect));
+            let walk = Walk::abs_rect(viewport);
+            if self.composer_list.begin(cx, walk).is_ok() {
+                let _ = self.composer.draw_walk(cx, scope, walk);
                 if let Some(extension) = &extension {
                     self.kit.begin_layer(cx);
-                    extension.above(cx, &mut self.kit, look);
-                }
-                let _ = self.composer.draw_walk(
-                    cx,
-                    scope,
-                    Walk {
-                        abs_pos: None,
-                        margin: Margin::default(),
-                        width: Size::Fill,
-                        height: Size::Fit,
-                    },
-                );
-                if let Some(extension) = &extension {
-                    extension.below(cx, &mut self.kit, look);
-                }
-                let range = cx.get_turtle_align_range();
-                let drawn = cx.end_turtle().size.y;
-                if drawn.is_finite() && (drawn - self.composer_h).abs() > 0.5 {
-                    cx.shift_align_range(&range, dvec2(0.0, self.composer_h - drawn));
-                    self.composer_h = drawn;
+                    extension.draw_around(cx, &mut self.kit, look, self.composer.area().rect(cx));
                 }
                 self.composer_list.end(cx);
             }
+            self.composer.area().rect(cx).size.y
+                + extension.as_ref().map_or(0.0, ExtensionDock::height)
         } else {
             self.composer_list.release(cx);
-        }
-        let composer_h = if self.composer_shown() {
-            self.composer_h
-        } else {
             0.0
         };
         let stream_h = (rect.size.y - facts_h - callouts_h - archived_h - composer_h).max(0.0);
@@ -7216,7 +7274,7 @@ impl ChatPanel {
                 self.with_session(cx, ui, |s, io| s.reload(io));
             }
             if composer.side_questions(actions) {
-                self.toggle_aside(cx);
+                self.toggle_aside(cx, ui);
             }
             if self.aside.open {
                 let field = self.aside_field.as_ptext_field();
@@ -7229,10 +7287,7 @@ impl ChatPanel {
                 }
                 if field.returned(actions).is_some() {
                     self.ask_aside(cx, ui);
-                    // A phone gives the answer the keyboard's room.
-                    if self.painted_look.is_some_and(|look| look.typo.mobile) {
-                        field.release_focus(cx);
-                    } else {
+                    if !MOBILE {
                         field.set_key_focus(cx);
                     }
                 }
@@ -7243,7 +7298,7 @@ impl ChatPanel {
                     self.aside_list.redraw(cx);
                 }
                 if field.escaped(actions) {
-                    self.close_aside(cx);
+                    self.close_aside(cx, ui);
                     composer.command(cx, bridge::ComposerCommand::Focus);
                 }
             }
@@ -8444,9 +8499,18 @@ impl ChatPanelRef {
         }
     }
 
-    pub(crate) fn release_find_focus(&self, cx: &mut Cx) -> Option<WidgetUid> {
-        let panel = self.borrow()?;
-        panel.find_open.then(|| panel.release_find_focus(cx))
+    pub(crate) fn release_field_focus(&self, cx: &mut Cx) -> [Option<WidgetUid>; 2] {
+        let Some(mut panel) = self.borrow_mut() else {
+            return [None; 2];
+        };
+        let find = panel.find_open.then(|| panel.release_find_focus(cx));
+        let aside = panel.aside.open.then(|| {
+            panel.aside.focus = false;
+            panel.aside.focused = false;
+            panel.aside_field.as_ptext_field().release_focus(cx);
+            panel.aside_field.widget_uid()
+        });
+        [find, aside]
     }
 
     /// Closing one tab must not release a sheet or another tab with the same session key.
@@ -8736,11 +8800,19 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     fn painter(cx: &mut Cx) -> impl FnMut(&mut Cx, &mut ChatPanel, &mut UiContext) + use<> {
+        let mut paint = resizable_painter(cx);
+        move |cx, panel, ui| paint(cx, panel, ui, dvec2(420.0, 760.0))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resizable_painter(
+        cx: &mut Cx,
+    ) -> impl FnMut(&mut Cx, &mut ChatPanel, &mut UiContext, DVec2) + use<> {
         let pass = Pass::new(cx);
-        pass.set_size(cx, dvec2(420.0, 760.0));
         let mut window = DrawList2d::new(cx);
         let overlay = Overlay::new(cx);
-        move |cx, panel, ui| {
+        move |cx, panel, ui, size| {
+            pass.set_size(cx, size);
             let event = DrawEvent {
                 redraw_all: true,
                 ..DrawEvent::default()
@@ -8757,6 +8829,237 @@ mod reading_hold_tests {
             window.end(&mut draw);
             draw.end_pass(&pass);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_side_commands_retain_the_draft_and_late_errors_do_not_clear_a_retry() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "retry".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.agent = Arc::new(json!({
+                    "provider":"omp", "status":"idle", "capabilities":{"supportsSideQuestions":true}
+                }));
+                session.hydrated = true;
+                session.touch();
+            });
+            painter(&mut cx)(&mut cx, &mut panel, &mut ui);
+            panel.aside_field.set_text(&mut cx, "why");
+            panel.aside.has_text = true;
+            panel.aside.quote = Some("selection".into());
+            panel.aside.new_topic = true;
+            panel.host.connected = true;
+            panel.ask_aside(&mut cx, &mut ui);
+            let first = panel.aside.pending.as_ref().unwrap().message_id;
+            let failed = || Completion {
+                kind: ActionKind::SideQuestion { message_id: first },
+                result: Ok(json!({"error":"could not send"})),
+            };
+            panel.on_completion(&mut cx, &mut ui, failed());
+            assert_eq!(panel.aside.error.as_deref(), Some("could not send"));
+            assert_eq!(panel.aside_field.text(), "why");
+            assert_eq!(panel.aside.quote.as_deref(), Some("selection"));
+            assert!(panel.aside.new_topic && !panel.aside.busy());
+            panel.ask_aside(&mut cx, &mut ui);
+            panel.on_completion(&mut cx, &mut ui, failed());
+            assert!(panel.aside.busy() && panel.aside.error.is_none());
+            panel.aside_field.set_text(&mut cx, "next question");
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.timeline = Rc::new(vec![Rc::new(json!({
+                    "seqStart":1, "seqEnd":1, "item":{
+                        "type":"tool_call", "callId":"omp-btw:a:0", "status":"completed",
+                        "metadata":{"source":"omp_btw","recordId":"a"},
+                        "detail":{"label":"why\n\n> selection","text":"answer"}
+                    }
+                }))]);
+                session.touch();
+            });
+            panel.refresh_snapshot(&mut cx);
+            assert!(!panel.aside.busy());
+            assert_eq!(panel.aside_field.text(), "next question");
+            assert!(!panel.aside.open && panel.aside.unread);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_compact_frame_hits_the_toolbar_at_the_visible_pane_bottom() {
+        use crate::features::composer::ui::panel::Item;
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            // No disconnect callout between the stream and the composer.
+            ui.state = Arc::new(psess_gui_core::CoreState::new(json!({
+                "hosts":[{"serverId":"host","status":"connected"}]
+            })));
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "resize".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.agent = Arc::new(json!({
+                    "provider":"omp", "status":"idle", "capabilities":{"supportsSideQuestions":true}
+                }));
+                session.touch();
+            });
+            let mut paint = resizable_painter(&mut cx);
+            ui.compact = false;
+            paint(&mut cx, &mut panel, &mut ui, dvec2(1560.0, 900.0));
+            ui.compact = true;
+            paint(&mut cx, &mut panel, &mut ui, dvec2(415.0, 783.0));
+
+            let composer = panel.composer.as_composer_panel();
+            let inner = composer.borrow().unwrap();
+            let area = panel.composer.area().rect(&cx);
+            assert_eq!(
+                inner.st.hits.at(dvec2(92.0, 745.0)),
+                Some(Item::SideQuestions)
+            );
+            assert!(
+                inner
+                    .st
+                    .input_clip
+                    .contains(inner.input.area().rect(&cx).center())
+            );
+            assert!((area.pos.y - panel.stream_rect.pos.y - panel.stream_rect.size.y).abs() < 0.5);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn touch_selection_can_quote_a_word_or_message_without_sending() {
+        use makepad_widgets::makepad_draw::event::{
+            LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent,
+        };
+
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "selection".into(),
+                tab_key: "selection-tab".into(),
+                ..Default::default()
+            };
+            ui.compact = true;
+            ui.window_id = "selection-window".into();
+            ui.tab_key = Some(target.tab_key.clone());
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            let message = "explain this word";
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                session.agent = Arc::new(json!({
+                    "provider":"omp", "status":"idle", "capabilities":{"supportsSideQuestions":true}
+                }));
+                session.timeline = Rc::new(vec![Rc::new(json!({
+                    "seqStart":1, "seqEnd":1, "item":{"type":"user_message","text":message}
+                }))]);
+                session.touch();
+            });
+            let mut paint = resizable_painter(&mut cx);
+            paint(&mut cx, &mut panel, &mut ui, dvec2(415.0, 783.0));
+            let index = panel
+                .items
+                .iter()
+                .position(|row| row.seq() == Some(1))
+                .unwrap();
+            let (_, widget) = panel.list.as_portal_list().get_item(index).unwrap();
+            let abs = widget.as_chat_row().text_point(3).unwrap();
+            assert!(widget.area().clipped_rect(&cx).contains(abs));
+            let entry = panel.entry_of(&panel.items[index].id);
+            let window_id = WindowId(0, 0);
+            let touch = |state, time| {
+                Event::TouchUpdate(TouchUpdateEvent {
+                    window_id,
+                    time,
+                    cancelled: false,
+                    modifiers: Default::default(),
+                    touches: vec![TouchPoint {
+                        uid: 1,
+                        state,
+                        time,
+                        abs,
+                        radius: DVec2::default(),
+                        force: 1.0,
+                        rotation_angle: 0.0,
+                        handled: Cell::default(),
+                        sweep_lock: Cell::default(),
+                    }],
+                })
+            };
+            let mut dispatch = |event: Event| {
+                let mut scope = Scope::with_data(&mut ui);
+                let actions = cx.capture_actions(|cx| panel.handle_event(cx, &event, &mut scope));
+                if !actions.is_empty() {
+                    panel.handle_event(&mut cx, &Event::Actions(actions), &mut scope);
+                }
+                // Direct widget dispatch bypasses the platform's end-of-touch
+                // release. The next tap needs its own capture and start time.
+                if matches!(&event, Event::TouchUpdate(update) if matches!(update.touches[0].state, TouchState::Stop))
+                {
+                    cx.fingers = Default::default();
+                }
+            };
+            dispatch(touch(TouchState::Start, 1.0));
+            dispatch(Event::LongPress(LongPressEvent {
+                window_id,
+                abs,
+                uid: 1,
+                time: 1.6,
+            }));
+            dispatch(touch(TouchState::Stop, 1.7));
+            assert!(overlay::take_requests("selection-window").is_empty());
+            dispatch(touch(TouchState::Start, 2.0));
+            dispatch(touch(TouchState::Stop, 2.1));
+            let request = overlay::take_requests(&ui.window_id)
+                .pop()
+                .expect("selection menu");
+            panel.on_overlay(
+                &mut cx,
+                &mut ui,
+                request.id,
+                &json!({"value":"ask-selection"}),
+            );
+            assert_eq!(panel.aside.quote.as_deref(), Some("explain"));
+            assert!(panel.aside.modal());
+            panel.aside_field.set_text(&mut cx, "draft");
+            ui.compact = false;
+            paint(&mut cx, &mut panel, &mut ui, dvec2(1560.0, 900.0));
+            assert!(panel.aside.open && !panel.aside.sheet);
+            assert!(!overlay::window_modal_open(&ui.window_id));
+            let menu = ContextMenu::text(Some("explain".into()), entry, true).unwrap();
+            let id = menu.show(&mut ui, abs);
+            panel.asks.insert(id, Ask::Context(menu));
+            panel.on_overlay(&mut cx, &mut ui, id, &json!({"value":"ask-message"}));
+            assert_eq!(panel.aside.quote.as_deref(), Some(message));
+            ui.compact = true;
+            paint(&mut cx, &mut panel, &mut ui, dvec2(415.0, 783.0));
+            assert!(panel.aside.modal() && overlay::window_modal_open(&ui.window_id));
+            assert_eq!(panel.aside_field.text(), "draft");
+            assert!(panel.aside.pending.is_none());
+            panel.close_aside(&mut cx, &mut ui);
+            assert!(!overlay::window_modal_open(&ui.window_id));
+            overlay::take_requests(&ui.window_id);
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
     }
 
     #[cfg(target_os = "linux")]

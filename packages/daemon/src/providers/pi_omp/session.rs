@@ -1043,6 +1043,15 @@ impl Inner {
         }
         if self.spec.family == "omp" {
             match frame["type"].as_str() {
+                Some("notice") if frame["source"] == "btw-history" => {
+                    // An asynchronous sidecar write can fail during an unrelated turn.
+                    return self
+                        .emit(json!({"type":"timeline","provider":self.spec.id,"item":{
+                            "type":"notification","level":frame["level"],"message":frame["message"],
+                            "metadata":{"outOfBand":true}
+                        }}))
+                        .await;
+                }
                 Some("btw_delta") => {
                     if self.state.lock().unwrap().btw.delta(&frame) {
                         self.maintenance_wake.notify_one();
@@ -4184,6 +4193,11 @@ impl AgentSession for Session {
         self.inner.refresh().await?;
         self.inner.state.lock().unwrap().mapper.end_turn();
         Ok(())
+    }
+    fn is_side_question_command(&self, prompt: &Value) -> bool {
+        self.inner.spec.family == "omp"
+            && omp_controls::operator_slash(prompt)
+                .is_some_and(|(name, _)| omp_controls::side_command(name))
     }
     fn prepare_out_of_band(
         self: Arc<Self>,

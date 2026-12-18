@@ -152,15 +152,20 @@ impl ContextMenu {
                 }
                 if *ask {
                     entries.push(MenuEntry::Separator);
-                    entries.push(item(
-                        "ask",
-                        if selection.is_some() {
-                            "sideQuestions.askSelection"
-                        } else {
-                            "sideQuestions.askMessage"
-                        },
-                        "message-circle-question",
-                    ));
+                    if selection.is_some() {
+                        entries.push(item(
+                            "ask-selection",
+                            "sideQuestions.askSelection",
+                            "message-circle-question",
+                        ));
+                    }
+                    if message.is_some() {
+                        entries.push(item(
+                            "ask-message",
+                            "sideQuestions.askMessage",
+                            "message-circle-question",
+                        ));
+                    }
                 }
             }
         }
@@ -189,16 +194,23 @@ impl ContextMenu {
             (Self::Link { destination, .. }, "open") => return Some(Picked::Open(destination)),
             (
                 Self::Text {
-                    selection, message, ..
+                    selection: Some(text),
+                    ask: true,
+                    ..
                 },
-                "ask",
+                "ask-selection",
+            ) => return Some(Picked::Ask(super::aside::excerpt(&text))),
+            (
+                Self::Text {
+                    message: Some(entry),
+                    ask: true,
+                    ..
+                },
+                "ask-message",
             ) => {
-                // The selection is the narrower context when both exist.
-                let text = match selection {
-                    Some(text) => text.to_string(),
-                    None => message?["item"]["text"].as_str()?.to_owned(),
-                };
-                return Some(Picked::Ask(text));
+                return Some(Picked::Ask(super::aside::excerpt(
+                    entry["item"]["text"].as_str()?,
+                )));
             }
             (Self::Link { href, .. }, "address") => href.to_string(),
             (

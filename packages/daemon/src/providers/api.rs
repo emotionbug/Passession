@@ -572,6 +572,11 @@ pub trait AgentSession: Send + Sync {
     async fn set_thinking_option(&self, option: Option<&str>) -> Result<Option<Value>>;
     async fn set_feature(&self, feature: &str, value: Value) -> Result<()>;
     async fn rewind(&self, target: RewindTarget, message_id: &str) -> Result<()>;
+    /// Side questions never take the main conversation's title, apply prompt
+    /// settings, or invalidate verification. Other commands can mutate work.
+    fn is_side_question_command(&self, _prompt: &Value) -> bool {
+        false
+    }
     /// Recognize without requests or events. The manager publishes the accepted
     /// prompt before polling this owned operation. Most commands run outside the
     /// prompt admission barrier; only commands that require ordering run inside it.

@@ -76,26 +76,27 @@ impl<'a> ExtensionDock<'a> {
         self.visible.iter().sum::<usize>() as f64 * self.line_height
     }
 
-    pub(super) fn above(&self, cx: &mut Cx2d, kit: &mut ChatKit, look: Look) {
-        self.draw(cx, kit, look, Band::Above);
+    pub(super) fn viewport(&self, mut pane: Rect) -> Rect {
+        pane.pos.y += self.visible[Band::Above as usize] as f64 * self.line_height;
+        pane.size.y -= self.height();
+        pane
     }
 
-    pub(super) fn below(&self, cx: &mut Cx2d, kit: &mut ChatKit, look: Look) {
-        self.draw(cx, kit, look, Band::Below);
-        self.draw(cx, kit, look, Band::Status);
+    pub(super) fn draw_around(&self, cx: &mut Cx2d, kit: &mut ChatKit, look: Look, composer: Rect) {
+        let mut rect = composer;
+        rect.pos.y -= self.visible[Band::Above as usize] as f64 * self.line_height;
+        self.draw(cx, kit, look, Band::Above, rect);
+        rect.pos.y = composer.pos.y + composer.size.y;
+        self.draw(cx, kit, look, Band::Below, rect);
+        rect.pos.y += self.visible[Band::Below as usize] as f64 * self.line_height;
+        self.draw(cx, kit, look, Band::Status, rect);
     }
 
-    fn draw(&self, cx: &mut Cx2d, kit: &mut ChatKit, look: Look, band: Band) {
+    fn draw(&self, cx: &mut Cx2d, kit: &mut ChatKit, look: Look, band: Band, rect: Rect) {
         let visible = self.visible[band as usize];
         if visible == 0 {
             return;
         }
-        let rect = cx.walk_turtle(Walk {
-            abs_pos: None,
-            margin: Margin::default(),
-            width: Size::Fill,
-            height: Size::Fixed(visible as f64 * self.line_height),
-        });
         let width = (rect.size.x - 32.0).clamp(0.0, look.typo.content_max_width);
         if width <= 0.0 {
             return;

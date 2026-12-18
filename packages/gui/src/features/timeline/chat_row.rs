@@ -1289,6 +1289,22 @@ impl Widget for ChatRow {
                     self.show_actions = self.canvas.selected_range().is_some();
                     self.area.redraw(cx);
                 } else if e.device.is_touch() && e.was_tap() {
+                    // Long press and handle drags belong to native selection.
+                    // A separate tap on the highlight opens the message actions.
+                    if e.is_over
+                        && self.touch_selection
+                        && self.model.as_ref().is_some_and(|m| {
+                            !m.ctx.is_subagent
+                                && m.ctx.capabilities["supportsSideQuestions"] == true
+                        })
+                        && self
+                            .canvas
+                            .selection_rects()
+                            .iter()
+                            .any(|r| r.contains(e.abs))
+                    {
+                        self.context_menu(cx, e.abs, None);
+                    }
                     self.clear_selection(cx);
                 }
                 if self.bar_drag.take().is_some() {
@@ -1547,6 +1563,11 @@ impl ChatRowRef {
         self.borrow()
             .map(|row| row.area.rect(cx))
             .unwrap_or_default()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn text_point(&self, offset: usize) -> Option<DVec2> {
+        Some(self.borrow()?.canvas.caret_rect(offset, true)?.center())
     }
 
     #[cfg(all(test, target_os = "linux"))]

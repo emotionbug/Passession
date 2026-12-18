@@ -115,22 +115,19 @@ impl ComposerPanel {
         self.st.interrupt_shortcut = crate::common::shortcut_label(ui, "agent-interrupt");
         let ctl_sheet = self.ctl_ref().is_sheet();
         let subagent = self.ctl_ref().is_subagent();
-        let probe = cx.peek_walk_turtle(Walk {
-            height: Size::Fixed(0.0),
-            ..walk
-        });
+        // Both hosts supply the usable viewport, excluding the keyboard and
+        // extension bands. Anchor before painting: shifting a draw list later
+        // would leave the hit map, editor clip and popup anchors behind.
+        let viewport = cx.walk_turtle(walk);
+        let bottom = viewport.pos.y + viewport.size.y;
+        let full_width = viewport.size.x.max(0.0);
         if ctl_sheet || subagent {
-            // pane-context host "sheet" and provider subagents show no composer.
-            let r = cx.walk_turtle(Walk {
-                height: Size::Fixed(0.0),
-                ..walk
-            });
-            self.draw_bg.draw_abs(cx, r);
+            self.draw_bg
+                .draw_abs(cx, rect(viewport.pos.x, bottom, full_width, 0.0));
             return;
         }
-        let full_width = probe.size.x.max(0.0);
         let content_width = (full_width - 32.0).min(look.t.content_max_width).max(0.0);
-        let left = probe.pos.x + (full_width - content_width) * 0.5;
+        let left = viewport.pos.x + (full_width - content_width) * 0.5;
 
         let draft = self.ctl_ref().draft();
         let blocks = self.blocks(&draft);
@@ -147,7 +144,8 @@ impl ComposerPanel {
         // dock/index(.native).tsx ComposerViewportContent bounds the complete composer,
         // controls included, by the slot capacity. The text input is its one shrinking
         // child (input.tsx textInput flexShrink 1 down to its minHeight); its text scrolls.
-        if let Some(capacity) = self.slot_capacity(look) {
+        let capacity = self.slot_capacity(look, viewport.size.y);
+        if total > capacity {
             let (min, _, _) = self.input_bounds(cx, look);
             let cap = (input_visible - (total - capacity)).max(min);
             if cap < input_visible {
@@ -175,17 +173,11 @@ impl ComposerPanel {
                 .line_height(cx, reply_spec)
                 .max(if look.compact { 44.0 } else { 30.0 })
         };
-        let show_replies = reply_height > 0.0
-            && self
-                .slot_capacity(look)
-                .is_none_or(|cap| total + reply_height + reply_gap <= cap);
+        let show_replies = reply_height > 0.0 && total + reply_height + reply_gap <= capacity;
         if show_replies {
             total += reply_height + reply_gap;
         }
-        let r = cx.walk_turtle(Walk {
-            height: Size::Fixed(total),
-            ..walk
-        });
+        let r = rect(viewport.pos.x, bottom - total, full_width, total);
         self.draw_bg.draw_abs(cx, r);
 
         let mut y = r.pos.y;
@@ -753,20 +745,16 @@ impl ComposerPanel {
     /// capacity.ts resolveComposerSlotCapacity: the host's stationary viewport (keyboard
     /// coverage already removed by the shell) less 5, 60% of it on compact so conversation
     /// stays visible above; fullscreen takes the whole viewport.
-    fn slot_capacity(&self, look: &Look) -> Option<f64> {
-        let viewport = self
-            .st
-            .viewport_height
-            .filter(|h| h.is_finite() && *h > 0.0)?;
+    fn slot_capacity(&self, look: &Look, viewport: f64) -> f64 {
         if matches!(self.st.overlay(), super::panel::Overlay::Fullscreen) {
-            return Some(viewport);
+            return viewport;
         }
         let capacity = (viewport - 5.0).max(0.0);
-        Some(if look.compact {
+        if look.compact {
             capacity * 0.6
         } else {
             capacity
-        })
+        }
     }
 
     /// The card height and the text input's visible height within it.

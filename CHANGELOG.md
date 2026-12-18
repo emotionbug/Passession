@@ -10,8 +10,9 @@
 
 ### Fixed
 
+- Composer buttons respond on the first click or tap after resizing a window or changing the height of a draft.
 - OMP background tasks keep their short descriptions when progress arrives late or you reopen the conversation. Requests forwarded by OMP's side assistant are labeled separately from your own messages.
-- Asking a side question no longer splits a streaming answer, moves its usage and copy controls, or adds time to a previous answer.
+- Asking a side question no longer splits a streaming answer, moves its usage and copy controls, or changes the main conversation's title or approval mode. If the question can't be sent, your draft and quoted text stay in place.
 - Sending a command clears its suggestions. Pressing Escape to dismiss suggestions no longer interrupts the running task.
 
 ## 0.13.78 - 2026-12-19

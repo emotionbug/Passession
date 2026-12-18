@@ -948,17 +948,11 @@ impl Session {
                 return self.inner.ask_btw(args, name == "btw-reply").await;
             }
             ("btw-history", [] | [_]) => self.inner.btw_history(words.first().copied()).await?,
-            ("btw-stop", []) => {
-                let result = self
-                    .inner
-                    .runtime()?
-                    .request(json!({"type":"btw_cancel"}))
-                    .await?;
-                match result["cancelled"].as_bool() {
-                    Some(true) => return Ok(()), // The terminal record updates the side answer.
-                    Some(false) => "No side question is running.".into(),
-                    None => bail!("OMP did not confirm side question cancellation"),
+            ("btw-stop", [] | [_]) => {
+                if self.inner.stop_btw(words.first().copied()).await? {
+                    return Ok(()); // The terminal record updates the side answer.
                 }
+                "No side question is running.".into()
             }
             ("retry-stop", []) => {
                 self.inner

@@ -13,8 +13,8 @@ use super::tool_sheet::SheetMotion;
 use crate::common::overlay::TapTarget;
 use makepad_widgets::*;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
 
 /// The pane keeps at least a non-compact conversation beside the column.
 pub(super) const DOCK_MIN_PANE: f64 = 920.0;
@@ -81,6 +81,21 @@ pub(super) struct Turn {
     entry: Rc<Value>,
     pub topic: String,
     pub seq: i64,
+    measurement: Cell<Option<Measurement>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeasureKey {
+    width: f64,
+    theme: u64,
+    compact: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Measurement {
+    key: MeasureKey,
+    height: f64,
 }
 
 impl Turn {
@@ -110,7 +125,11 @@ impl Turn {
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.item()["error"].as_str().filter(|e| !e.is_empty())
+        let error = &self.item()["error"];
+        error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .filter(|e| !e.is_empty())
     }
 }
 
@@ -129,9 +148,9 @@ pub(super) struct Absorbed {
 pub(super) struct Threads {
     turns: Vec<Turn>,
     primed: bool,
-    /// Newest and oldest sequence of the last absorbed window.
     tail: i64,
-    head: Option<i64>,
+    /// A replacement page may change a settled answer without moving either cursor.
+    head: Weak<Value>,
 }
 
 impl Threads {
@@ -158,15 +177,12 @@ impl Threads {
     /// rows are news rather than a first page.
     pub fn absorb(&mut self, timeline: &[Rc<Value>], hydrated: bool) -> Absorbed {
         let mut out = Absorbed::default();
-        let head = timeline.first().map(|entry| seq_of(entry));
-        // Only a live turn or a newer row can differ from the last scan,
-        // unless an older page was prepended or the window was replaced.
-        let widened = match (self.head, head) {
-            (Some(old), Some(new)) => new < old,
-            (None, Some(_)) => true,
-            _ => false,
+        let Some(head) = timeline.first() else {
+            self.primed |= hydrated;
+            return out;
         };
-        let floor = if widened || !self.primed {
+        let replaced = self.head.as_ptr() != Rc::as_ptr(head);
+        let floor = if replaced || !self.primed {
             i64::MIN
         } else {
             self.turns
@@ -196,6 +212,7 @@ impl Threads {
                 }
                 let was = turn.status();
                 turn.entry = entry.clone();
+                turn.measurement.set(None);
                 out.changed = true;
                 out.finished |= was == Status::Running && turn.status() != Status::Running;
                 continue;
@@ -207,13 +224,12 @@ impl Threads {
                     .unwrap_or_default()
                     .to_owned(),
                 seq,
+                measurement: Cell::new(None),
             };
             if primed && seq > fresh_after {
-                if turn.status() == Status::Running {
-                    out.started = true;
-                } else {
-                    out.finished = true;
-                }
+                // The first snapshot of a fast answer can already be terminal.
+                out.started = true;
+                out.finished |= turn.status() != Status::Running;
             }
             let at = self.turns.partition_point(|known| known.seq <= seq);
             self.turns.insert(at, turn);
@@ -222,19 +238,22 @@ impl Threads {
         if let Some(last) = timeline.last() {
             self.tail = self.tail.max(seq_of(last));
         }
-        if head.is_some() {
-            self.head = head;
+        if replaced {
+            self.head = Rc::downgrade(head);
         }
         self.primed |= hydrated;
+        // Never evict answers that still have a marker in the loaded page.
         if self.turns.len() > MAX_TURNS {
-            self.turns.drain(..self.turns.len() - MAX_TURNS);
+            let evictable = self.turns.partition_point(|turn| turn.seq < seq_of(head));
+            self.turns
+                .drain(..evictable.min(self.turns.len() - MAX_TURNS));
         }
         out
     }
 }
 
-/// A command's failure reported after `floor`, newest first.
-pub(super) fn failure_after(timeline: &[Rc<Value>], floor: i64) -> Option<String> {
+/// Commands from other windows and other out-of-band tools share this timeline.
+fn failure_after(timeline: &[Rc<Value>], floor: i64, message_id: uuid::Uuid) -> Option<String> {
     timeline
         .iter()
         .rev()
@@ -243,9 +262,13 @@ pub(super) fn failure_after(timeline: &[Rc<Value>], floor: i64) -> Option<String
             let item = &entry["item"];
             (item["type"] == "notification"
                 && item["level"] == "error"
-                && item["metadata"]["outOfBand"] == true)
-                .then(|| item["message"].as_str())
-                .flatten()
+                && item["metadata"]["outOfBand"] == true
+                && item["metadata"]["clientMessageId"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                    == Some(message_id))
+            .then(|| item["message"].as_str())
+            .flatten()
         })
         .map(|message| {
             message
@@ -332,9 +355,29 @@ pub(super) fn forward_text(question: &str, answer: &str) -> String {
 
 /// A question sent from this panel that the provider has not echoed yet.
 pub(super) struct Pending {
+    pub message_id: uuid::Uuid,
     pub text: String,
+    pub topic: Option<String>,
     /// Newest known row when it was sent.
     pub floor: i64,
+}
+
+impl Pending {
+    pub fn outcome(&self, timeline: &[Rc<Value>], threads: &Threads) -> Option<Result<(), String>> {
+        if let Some(message) = failure_after(timeline, self.floor, self.message_id) {
+            return Some(Err(message));
+        }
+        threads
+            .turns()
+            .iter()
+            .rev()
+            .take_while(|turn| turn.seq > self.floor)
+            .any(|turn| {
+                turn.question() == self.text
+                    && self.topic.as_ref().is_none_or(|topic| *topic == turn.topic)
+            })
+            .then_some(Ok(()))
+    }
 }
 
 #[derive(Default)]
@@ -359,7 +402,6 @@ pub(super) struct Aside {
     pub reveal: Option<String>,
     pub state: RowState,
     pub canvas: Canvas,
-    pub heights: HashMap<String, (u64, f64)>,
     pub pressed: TapTarget<HitTarget>,
     pub bar_drag: Option<super::scrollbar::BarDrag>,
     pub motion: SheetMotion,
@@ -483,14 +525,13 @@ pub(super) struct Env<'a> {
 pub(super) struct View<'a> {
     pub mode: Mode,
     pub threads: &'a Threads,
-    pub pending: Option<&'a str>,
+    pub pending: bool,
     pub error: Option<&'a str>,
     pub quote: Option<&'a str>,
     pub new_topic: bool,
     pub can_send: bool,
     pub focused: bool,
     pub reveal: Option<&'a str>,
-    pub heights: &'a mut HashMap<String, (u64, f64)>,
     pub env: Env<'a>,
 }
 
@@ -528,7 +569,7 @@ fn icon_button(cx: &mut Cx2d, d: &mut Draw, r: Rect, icon: &str, id: &str, enabl
 }
 
 /// The right-aligned question with its excerpt; returns the height.
-fn bubble(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, w: f64, alpha: f32) -> f64 {
+fn bubble(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, w: f64) -> f64 {
     let p = d.look.palette;
     let (question, quote) = split_quote(text);
     let size = d.look.ui(14.0);
@@ -566,7 +607,7 @@ fn bubble(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, w: f64, alpha
     d.kit.rect_full(
         cx,
         r,
-        with_alpha(p.surface3, alpha),
+        p.surface3,
         vec4(14.0, 4.0, 14.0, 14.0),
         TRANSPARENT,
         0.0,
@@ -574,7 +615,7 @@ fn bubble(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, w: f64, alpha
     d.kit.draw_laidout(
         cx,
         Font::Regular,
-        with_alpha(p.foreground, alpha),
+        p.foreground,
         dvec2(r.pos.x + 12.0, r.pos.y + 10.0),
         &laid,
     );
@@ -589,7 +630,7 @@ fn bubble(cx: &mut Cx2d, d: &mut Draw, text: &str, x: f64, y: f64, w: f64, alpha
         d.kit.draw_laidout(
             cx,
             Font::Regular,
-            with_alpha(p.muted, alpha),
+            p.muted,
             dvec2(r.pos.x + 22.0, top),
             quote,
         );
@@ -749,21 +790,8 @@ fn answer(cx: &mut Cx2d, d: &mut Draw, env: &Env, turn: &Turn, x: f64, y: f64, w
 }
 
 fn turn(cx: &mut Cx2d, d: &mut Draw, env: &Env, turn: &Turn, x: f64, y: f64, w: f64) -> f64 {
-    let question = bubble(cx, d, turn.question(), x, y, w, 1.0);
+    let question = bubble(cx, d, turn.question(), x, y, w);
     question + 12.0 + answer(cx, d, env, turn, x, y + question + 12.0, w)
-}
-
-fn signature(d: &Draw, turn: &Turn, w: f64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    turn.answer().len().hash(&mut hasher);
-    turn.question().len().hash(&mut hasher);
-    (turn.status() as u8).hash(&mut hasher);
-    turn.error().map(str::len).hash(&mut hasher);
-    w.to_bits().hash(&mut hasher);
-    d.look.ui(14.0).to_bits().hash(&mut hasher);
-    d.look.compact.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Greedy lines no wider than `w`, each centered on `center`; returns the height.
@@ -936,8 +964,21 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
         size,
         size,
     );
-    let fresh = rect_xywh(close.pos.x - size - 2.0, close.pos.y, size, size);
+    let has_turns = !view.threads.turns().is_empty();
+    let label = t("sideQuestions.newTopic");
+    let label_size = d.look.ui(13.0);
     let title_size = d.look.ui(15.0);
+    let title = t("sideQuestions.title");
+    let label_w = d
+        .kit
+        .measure(cx, Font::Medium, label_size, 1.3, &label, None)
+        .x;
+    let title_w = d
+        .kit
+        .measure(cx, Font::Semibold, title_size, 1.3, &title, None)
+        .x;
+    let show_label = close.pos.x - surface.pos.x > 64.0 + title_w + size + label_w;
+    let fresh = rect_xywh(close.pos.x - size - 2.0, close.pos.y, size, size);
     d.kit.label_line(
         cx,
         Font::Semibold,
@@ -945,18 +986,49 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
         1.3,
         p.foreground,
         dvec2(surface.pos.x + 44.0, mid - title_size * 0.65),
-        &t("sideQuestions.title"),
+        &title,
         (fresh.pos.x - surface.pos.x - 52.0).max(1.0),
     );
-    let has_turns = !view.threads.turns().is_empty();
-    icon_button(
-        cx,
-        d,
-        fresh,
-        "message-square-plus",
-        "aside:new",
-        has_turns && !view.new_topic,
-    );
+    if has_turns {
+        let extra = if show_label { label_w + 6.0 } else { 0.0 };
+        let button = rect_xywh(fresh.pos.x - extra, fresh.pos.y, size + extra, size);
+        let hot = hovered(d, "aside:new");
+        if hot || view.new_topic {
+            d.kit.rect(cx, button, p.interaction_highlight, 8.0);
+        }
+        let color = if view.new_topic {
+            p.accent
+        } else if hot {
+            p.foreground
+        } else {
+            p.muted
+        };
+        d.kit.icon(
+            cx,
+            if view.new_topic {
+                "x"
+            } else {
+                "message-square-plus"
+            },
+            rect_xywh(button.pos.x, button.pos.y, size, size),
+            18.0,
+            color,
+        );
+        if show_label {
+            d.kit.label(
+                cx,
+                Font::Medium,
+                label_size,
+                1.3,
+                color,
+                dvec2(button.pos.x + size - 2.0, mid - label_size * 0.65),
+                &label,
+                None,
+            );
+        }
+        d.canvas
+            .add_hit(button, HitTarget::Chrome("aside:new".into()));
+    }
     icon_button(cx, d, close, "x", "aside:close", true);
     let rule = header_top + header_h;
     d.kit.rect(
@@ -972,14 +1044,14 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
     let box_h = 44.0;
     let error_size = d.look.ui(13.0);
     let error_laid = view.error.map(|error| {
-        d.kit.layout(
+        d.kit.layout_clamped(
             cx,
             Font::Regular,
             error_size,
             1.4,
             error,
-            Some((inner_w - size - 8.0).max(1.0)),
-            0.0,
+            (inner_w - size - 8.0).max(1.0),
+            3,
         )
     });
     let error_h = error_laid
@@ -1013,13 +1085,21 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
     let w = (body.size.x - 32.0).max(1.0);
     let turns = view.threads.turns();
     let mut revealed = false;
-    if turns.is_empty() && view.pending.is_none() {
+    if turns.is_empty() && !view.pending {
         d.state.extent_y.insert(SCROLL.into(), 0.0);
         d.state.scroll_y.insert(SCROLL.into(), 0.0);
+        cx.begin_turtle(Walk::abs_rect(body), Layout::default());
         empty(cx, d, body);
+        cx.end_turtle();
     } else {
         const GAP: f64 = 22.0;
         const TOPIC_GAP: f64 = 22.0;
+        let key = MeasureKey {
+            width: w,
+            theme: crate::theme::epoch(),
+            compact: d.look.compact,
+            revision: d.state.revision,
+        };
         let mut rows = Vec::with_capacity(turns.len());
         let mut total = 16.0;
         for (index, item) in turns.iter().enumerate() {
@@ -1027,24 +1107,19 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
             if new_topic {
                 total += TOPIC_GAP;
             }
-            let sig = signature(d, item, w);
-            let height = match view.heights.get(item.call()) {
-                Some((known, height)) if *known == sig => *height,
+            let height = match item.measurement.get() {
+                Some(known) if known.key == key => known.height,
                 _ => {
                     let height = d.measure(|d| turn(cx, d, &view.env, item, x, 0.0, w));
-                    view.heights.insert(item.call().to_owned(), (sig, height));
+                    item.measurement.set(Some(Measurement { key, height }));
                     height
                 }
             };
             rows.push((total, height, new_topic));
             total += height + GAP;
         }
-        let pending_top = total;
-        if let Some(pending) = view.pending {
-            total += d.measure(|d| bubble(cx, d, pending, x, 0.0, w, 0.6)) + 12.0 + 20.0 + GAP;
-        }
         let marker_top = total;
-        if view.new_topic && has_turns && view.pending.is_none() {
+        if view.pending || (view.new_topic && has_turns) {
             total += 20.0 + GAP;
         }
         let content = total - GAP + 16.0;
@@ -1061,9 +1136,7 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
         } else {
             // An answer longer than the view is read from its question down:
             // the newest question stays at the top instead of scrolling away.
-            let newest = if view.pending.is_some() {
-                pending_top
-            } else if view.new_topic {
+            let newest = if view.pending || view.new_topic {
                 f64::INFINITY
             } else {
                 rows.last().map_or(0.0, |row| row.0)
@@ -1104,9 +1177,7 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
                 turn(cx, d, &view.env, item, x, origin + top, w);
             }
         }
-        if let Some(pending) = view.pending {
-            let top = origin + pending_top;
-            let height = bubble(cx, d, pending, x, top, w, 0.6);
+        if view.pending {
             status_line(
                 cx,
                 d,
@@ -1114,7 +1185,7 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
                 &t("sideQuestions.sending"),
                 p.muted,
                 x,
-                top + height + 12.0,
+                origin + marker_top,
                 w,
             );
         } else if view.new_topic && has_turns {
@@ -1216,8 +1287,10 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
         32.0,
         32.0,
     );
-    if view.threads.running().is_some() {
-        let hot = hovered(d, "aside:stop");
+    let target = rect_xywh(input.pos.x + inner_w - box_h, y, box_h, box_h);
+    if let Some(running) = view.threads.running() {
+        let stop = format!("aside:stop:{}", running.call());
+        let hot = hovered(d, &stop);
         d.kit
             .rect(cx, action, if hot { p.surface4 } else { p.surface3 }, 16.0);
         d.kit.rect(
@@ -1226,9 +1299,8 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
             p.foreground,
             2.0,
         );
-        d.canvas
-            .add_hit(action, HitTarget::Chrome("aside:stop".into()));
-    } else if view.pending.is_some() {
+        d.canvas.add_hit(target, HitTarget::Chrome(stop));
+    } else if view.pending {
         d.spinner(
             cx,
             rect_xywh(action.center().x - 8.0, action.center().y - 8.0, 16.0, 16.0),
@@ -1251,7 +1323,7 @@ pub(super) fn paint(cx: &mut Cx2d, d: &mut Draw, bounds: Rect, view: &mut View) 
         );
         if enabled {
             d.canvas
-                .add_hit(action, HitTarget::Chrome("aside:send".into()));
+                .add_hit(target, HitTarget::Chrome("aside:send".into()));
         }
     }
     Painted {
@@ -1495,18 +1567,49 @@ mod tests {
         assert!(!is_receipt(
             &json!({"type":"notification","level":"info","message":"/btw typed as text"})
         ));
-        let rows = vec![
-            Rc::new(json!({"seqStart":4,"item":note("Out-of-band command failed: old", "error")})),
-            other(5),
-            Rc::new(json!({"seqStart":6,"item":note(
-                "Out-of-band command failed: Another side question is running", "error")})),
-            other(7),
+        let pending = Pending {
+            message_id: uuid::Uuid::from_u128(1),
+            floor: 4,
+            topic: Some("mine".into()),
+            text: "q6".into(),
+        };
+        let failure = |seq, id: uuid::Uuid| {
+            let mut error = note("Out-of-band command failed: already running", "error");
+            error["metadata"]["clientMessageId"] = json!(id.to_string());
+            Rc::new(json!({"seqStart":seq,"item":error}))
+        };
+        let mut rows = vec![
+            failure(4, pending.message_id),
+            failure(5, uuid::Uuid::from_u128(2)),
+            row(6, "other", 0, "running", ""),
         ];
+        let mut threads = Threads::default();
+        threads.absorb(&rows, true);
+        assert_eq!(pending.outcome(&rows, &threads), None);
+        rows.push(failure(7, pending.message_id));
         assert_eq!(
-            failure_after(&rows, 4).as_deref(),
-            Some("Another side question is running")
+            pending.outcome(&rows, &threads),
+            Some(Err("already running".into()))
         );
-        assert_eq!(failure_after(&rows, 6), None);
+        rows.truncate(2);
+        rows.push(row(6, "mine", 1, "completed", "instant"));
+        threads.absorb(&rows, true);
+        assert_eq!(pending.outcome(&rows, &threads), Some(Ok(())));
+    }
+
+    #[test]
+    fn replaced_pages_refresh_older_answers_and_loaded_markers_stay_reachable() {
+        let mut threads = Threads::default();
+        let mut rows: Vec<_> = (1..=MAX_TURNS + 1)
+            .map(|i| row(i as i64, "a", i, "completed", "first"))
+            .collect();
+        threads.absorb(&rows, true);
+        rows[0] = row(1, "a", 1, "completed", "newer");
+        let change = threads.absorb(&rows, true);
+        assert!(change.changed && !change.started && !change.finished);
+        assert_eq!(threads.find("omp-btw:a:1").unwrap().answer(), "newer");
+        threads.absorb(&rows[1..], true);
+        assert!(threads.find("omp-btw:a:1").is_none());
     }
 
     #[test]

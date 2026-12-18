@@ -370,9 +370,7 @@ impl Extensions {
                 && (!terminal
                     || !matches!(state["status"].as_str(), Some("running" | "unobserved")))
             {
-                if let Some(label) = label {
-                    out.extend(self.task_label(owner, row, label));
-                }
+                out.extend(self.task_update(owner, row, label));
                 continue;
             }
             let payload = json!({
@@ -391,28 +389,40 @@ impl Extensions {
         out
     }
 
-    fn task_label(&mut self, owner: &str, row: &Value, description: &str) -> Option<Value> {
+    fn task_update(&mut self, owner: &str, row: &Value, label: Option<&str>) -> Option<Value> {
         let id = first(&[&row["id"]])?;
         let state = self.states.get_mut(id)?;
-        if state["description"] == description
-            || !same_task(state, owner, row)
+        if !same_task(state, owner, row)
             || self.interrupted.get(id).is_some_and(|prior| prior == owner)
         {
             return None;
         }
-        let index = state["taskIndex"]
-            .as_u64()
-            .or_else(|| row["index"].as_u64())
-            .unwrap_or(0);
-        state["description"] = json!(description);
-        if let Some(card) = self
-            .cards
-            .get_mut(owner)
-            .and_then(|cards| cards.get_mut(&(index as usize)))
-        {
-            card.description = Some(description.into());
+        let label = label.filter(|label| state["description"] != *label);
+        let status = task_settlement(state, row);
+        if label.is_none() && status.is_none() {
+            return None;
         }
-        Some(json!({"type":"upsert","id":id,"description":description}))
+        let mut event = json!({"type":"upsert","id":id});
+        if let Some(description) = label {
+            let index = state["taskIndex"]
+                .as_u64()
+                .or_else(|| row["index"].as_u64())
+                .unwrap_or(0);
+            if let Some(card) = self
+                .cards
+                .get_mut(owner)
+                .and_then(|cards| cards.get_mut(&(index as usize)))
+            {
+                card.description = Some(description.into());
+            }
+            state["description"] = json!(description);
+            event["description"] = json!(description);
+        }
+        if let Some(status) = status {
+            state["status"] = json!(status);
+            event["status"] = json!(status);
+        }
+        Some(event)
     }
 
     pub fn has_task_update(&self, owner: &str, details: &Value) -> bool {
@@ -423,15 +433,16 @@ impl Extensions {
                     && self.states.get(id).is_some_and(|state| {
                         same_task(state, owner, row)
                             && (self.unlabeled_tasks.contains_key(id)
+                                || task_settlement(state, row).is_some()
                                 || first(&[&row["description"]])
                                     .is_some_and(|label| state["description"] != label))
                     })
             })
     }
 
-    pub fn task_labels(&mut self, owner: &str, details: &Value) -> Vec<Value> {
+    pub fn task_updates(&mut self, owner: &str, details: &Value) -> Vec<Value> {
         super::omp_task_rows(details)
-            .filter_map(|(row, _, label)| self.task_label(owner, row, label?))
+            .filter_map(|(row, _, label)| self.task_update(owner, row, label))
             .collect()
     }
 
@@ -849,6 +860,16 @@ impl Extensions {
         self.cards.clear();
         out
     }
+}
+
+// A batch's async state is aggregate. Only the child's own outcome can
+// settle it, and never over a terminal lifecycle or delivery.
+fn task_settlement(state: &Value, row: &Value) -> Option<&'static str> {
+    if !matches!(state["status"].as_str(), Some("running" | "unobserved")) {
+        return None;
+    }
+    let status = super::omp_task_status(row, false);
+    (status != "running").then_some(status)
 }
 
 fn same_task(state: &Value, owner: &str, row: &Value) -> bool {

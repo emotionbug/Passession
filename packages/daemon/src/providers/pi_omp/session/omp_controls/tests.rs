@@ -100,7 +100,10 @@ fn fake_native_omp() {
         for id in ["precise_mode", "wait_watchdog"] {
             controls[id] = initial[id].clone();
         }
-        controls["text_tool_calls"] = json!(initial["text_tool_calls"].as_bool().unwrap_or(true));
+        let overlay: Value =
+            serde_json::from_slice(&std::fs::read(arg("--config").unwrap()).unwrap()).unwrap();
+        controls["text_tool_calls"] =
+            json!(overlay["tools"]["textToolCalls"].as_bool().unwrap_or(true));
     }
     let mut queued_compaction = true;
     let mut context_tokens = None::<u32>;
@@ -3294,7 +3297,7 @@ async fn omp_reload_tree_is_ordered_and_keeps_the_foreground_and_its_children() 
 
 #[tokio::test]
 async fn omp_session_controls_and_efforts_follow_the_native_session() -> Result<()> {
-    let (_root, session, mut events) =
+    let (root, session, mut events) =
         open_fixture_with_args(false, &["--psess-session-controls"]).await;
     let info = session.runtime_info().await?;
     assert_eq!(info["extra"]["ompModelPreset"], "Work");
@@ -3340,6 +3343,17 @@ async fn omp_session_controls_and_efforts_follow_the_native_session() -> Result<
             .features()
             .iter()
             .any(|f| f["id"] == "text_tool_calls" && f["value"] == false)
+    );
+    session.set_feature("text_tool_calls", json!(true)).await?;
+    oob(&session, "/next-model").await?;
+    std::fs::write(root.path().join("reload-supported"), "")?;
+    oob(&session, "/reload").await?;
+    until(&mut events, |e| e["type"] == "omp_catalog_changed").await;
+    assert!(
+        session
+            .features()
+            .iter()
+            .any(|f| f["id"] == "text_tool_calls" && f["value"] == true)
     );
     assert!(
         session

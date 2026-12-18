@@ -1657,6 +1657,7 @@ impl BranchMetadata {
 struct OmpReplay {
     mapper: Mapper,
     children: TranscriptCollector,
+    early_tasks: HashMap<String, HashMap<String, TaskOutcome>>,
     finished: HashMap<String, String>,
     todo_phases: Value,
     append_todo: bool,
@@ -1674,6 +1675,7 @@ impl OmpReplay {
         Self {
             mapper,
             children: TranscriptCollector::default(),
+            early_tasks: HashMap::new(),
             finished: HashMap::new(),
             todo_phases: Value::Null,
             append_todo,
@@ -1681,11 +1683,65 @@ impl OmpReplay {
     }
 
     fn entry(&mut self, provider: &str, path: &Path, mut entry: Value) -> Vec<Value> {
+        if entry["type"] == "custom" && entry["customType"] == "job_result" {
+            let frame = &entry["data"];
+            let details = &frame["result"]["details"];
+            if frame["toolName"] == "task"
+                && details["async"]["type"] == "task"
+                && matches!(
+                    details["async"]["state"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                )
+                && let Some(owner) = frame["toolCallId"].as_str()
+            {
+                // OMP can journal a fast job at tool_execution_end, before the
+                // queued toolResult. Retain only child facts until it arrives.
+                if self.mapper.omp_task_calls().any(|id| id == owner) {
+                    let outcomes = omp_task_rows(details)
+                        .filter_map(|(row, _, label)| {
+                            let id = row["id"].as_str()?;
+                            Some((
+                                id.to_owned(),
+                                TaskOutcome {
+                                    index: row["index"].as_u64(),
+                                    status: omp_task_status(row, false),
+                                    description: label.map(str::to_owned),
+                                },
+                            ))
+                        })
+                        .collect();
+                    self.early_tasks.insert(owner.to_owned(), outcomes);
+                    return Vec::new();
+                }
+                self.children.job_result(owner, details);
+            }
+        } else if entry["message"]["role"] == "toolResult"
+            && entry["message"]["toolName"] == "task"
+            && let Some(owner) = entry["message"]["toolCallId"].as_str()
+            && let Some(mut outcomes) = self.early_tasks.remove(owner)
+            && let Some(rows) = entry
+                .pointer_mut("/message/details/progress")
+                .and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if let Some(outcome) = row["id"].as_str().and_then(|id| outcomes.remove(id))
+                    && outcome
+                        .index
+                        .zip(row["index"].as_u64())
+                        .is_none_or(|(a, b)| a == b)
+                {
+                    if omp_task_status(row, false) == "running" {
+                        row["status"] = json!(outcome.status);
+                    }
+                    if let Some(description) = outcome.description {
+                        row["description"] = Value::String(description);
+                    }
+                }
+            }
+        }
         let (events, message) = replay_entry(&mut self.mapper, "omp", provider, &entry);
         if let Some(message) = message {
             self.children.observe(&message, path);
-        } else if entry["type"] == "custom" && entry["customType"] == "job_result" {
-            self.children.job_labels(&entry["data"]);
         }
         if entry["message"]["role"] == "toolResult"
             && let Some(timestamp) = replay_timestamp(&entry["timestamp"])
@@ -2163,6 +2219,12 @@ async fn pi_child_history(
         .collect())
 }
 
+struct TaskOutcome {
+    index: Option<u64>,
+    status: &'static str,
+    description: Option<String>,
+}
+
 struct Transcript {
     id: String,
     title: String,
@@ -2220,32 +2282,27 @@ struct TranscriptCollector {
 }
 
 impl TranscriptCollector {
-    // The final background snapshot may be the only record of the label.
+    // A settled snapshot may be the only record of the label and outcome.
     // It cannot introduce a new child or settle a different spawn.
-    fn job_labels(&mut self, frame: &Value) {
-        let details = &frame["result"]["details"];
-        if frame["toolName"] != "task"
-            || details["async"]["type"] != "task"
-            || !matches!(
-                details["async"]["state"].as_str(),
-                Some("completed" | "failed" | "cancelled")
-            )
-        {
-            return;
-        }
+    fn job_result(&mut self, owner: &str, details: &Value) {
         for (row, _, label) in omp_task_rows(details) {
-            if let Some(description) = label
-                && let Some(index) = row["id"].as_str().and_then(|id| self.children.get(id))
+            let Some(index) = row["id"].as_str().and_then(|id| self.children.get(id)) else {
+                continue;
+            };
+            let child = &mut self.out[*index];
+            if owner != child.tool_call
+                || child
+                    .index
+                    .zip(row["index"].as_u64())
+                    .is_some_and(|(a, b)| a != b)
             {
-                let child = &mut self.out[*index];
-                if frame["toolCallId"] == child.tool_call
-                    && child
-                        .index
-                        .zip(row["index"].as_u64())
-                        .is_none_or(|(a, b)| a == b)
-                {
-                    child.description = Some(description.to_owned());
-                }
+                continue;
+            }
+            if let Some(description) = label {
+                child.description = Some(description.to_owned());
+            }
+            if child.status == "running" {
+                child.status = omp_task_status(row, false);
             }
         }
     }
@@ -4013,6 +4070,38 @@ mod tests {
         assert_eq!(children[0]["event"]["description"], "Run tests");
         assert_eq!(children[1]["event"]["id"], "a");
         assert_eq!(children[1]["event"]["description"], "Review patch");
+    }
+
+    #[test]
+    fn omp_task_history_recovers_settled_children_in_either_journal_order() {
+        let path = Path::new("/tmp/parent.jsonl");
+        let result = json!({"type":"message","message":{"role":"toolResult","toolCallId":"spawn",
+            "toolName":"task","content":text("queued"),"details":{
+                "async":{"type":"task","state":"running","jobId":"a"},
+                "progress":[{"id":"a","index":0,"status":"pending"},
+                    {"id":"b","index":1,"status":"pending"},
+                    {"id":"c","index":2,"status":"aborted"}]}}});
+        let job = json!({"type":"custom","customType":"job_result","data":{
+            "toolCallId":"spawn","toolName":"task","result":{"details":{
+                "async":{"type":"task","state":"failed","jobId":"a"},
+                "progress":[{"id":"a","index":0,"status":"completed","description":"Review patch"},
+                    {"id":"b","index":1,"status":"failed"},
+                    {"id":"c","index":2,"status":"completed"},
+                    {"id":"unknown","index":3,"status":"completed"}]}}}});
+        for (first, second) in [(&job, &result), (&result, &job)] {
+            let mut replay = OmpReplay::new("omp", None, false, false);
+            replay.entry("omp", path, json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"toolCall","id":"spawn","name":"task","arguments":{"task":"Review changes"}}]}}));
+            replay.entry("omp", path, first.clone());
+            let card = replay.entry("omp", path, second.clone()).pop().unwrap();
+            assert_eq!(card["item"]["detail"]["description"], "Review patch");
+            let children = replay.finish("omp").collect::<Vec<_>>();
+            assert_eq!(children.len(), 3);
+            assert_eq!(children[0]["event"]["description"], "Review patch");
+            assert_eq!(children[0]["event"]["status"], "completed");
+            assert_eq!(children[1]["event"]["status"], "failed");
+            assert_eq!(children[2]["event"]["status"], "canceled");
+        }
     }
 
     #[test]

@@ -91,7 +91,7 @@ const registry = typeof omp.Settings?.prototype?.onEffectiveChange === "function
 const textToolCalls = registry?.lookup?.("tools.textToolCalls");
 const supportsTextToolCalls = session => textToolCalls?.type === "boolean" &&
   typeof textToolCalls.get === "function" && typeof textToolCalls.override === "function" &&
-  typeof session?.settings?.hasRuntimeOverride === "function";
+  typeof session?.settings?.onEffectiveChange === "function";
 
 export default function psessOmp(pi) {
   if (projectApprovals) pi.on("tool_call", requireProjectReview);
@@ -629,11 +629,6 @@ export default function psessOmp(pi) {
     watch(_event, ctx);
     const session = ownedSession(ctx);
     restorePrecise(ctx, session, initial.precise_mode === true);
-    // A reload can rebind this extension after a newer in-session selection.
-    if (typeof initial.text_tool_calls === "boolean" && supportsTextToolCalls(session) &&
-        !session.settings.hasRuntimeOverride(textToolCalls)) {
-      textToolCalls.override(session, initial.text_tool_calls);
-    }
     const sessionId = ctx.sessionManager.getSessionId();
     const provider = initial.resumeProvider ?? ctx.model?.provider;
     // Registration and prompt-affecting controls are synchronous. Never submit

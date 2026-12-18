@@ -113,6 +113,9 @@ impl AgentSession for Session {
     async fn rewind(&self, target: RewindTarget, message_id: &str) -> Result<()> {
         self.inner.rewind(target, message_id).await
     }
+    fn is_side_question_command(&self, prompt: &Value) -> bool {
+        self.inner.is_side_question_command(prompt)
+    }
     fn prepare_out_of_band(
         self: std::sync::Arc<Self>,
         prompt: &Value,

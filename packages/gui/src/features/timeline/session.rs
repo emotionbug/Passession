@@ -263,7 +263,9 @@ pub enum ActionKind {
     RerunProviderJob,
     AcknowledgeProviderJob,
     /// A question asked beside the turn (OMP `/btw`).
-    SideQuestion,
+    SideQuestion {
+        message_id: uuid::Uuid,
+    },
     SideQuestionStop,
     LookupFile {
         token: String,

@@ -1022,7 +1022,7 @@ impl Mapper {
                     },
                     "custom"=>{let changes=if self.family=="omp"{self.extensions.omp_custom(message)}else{self.extensions.custom(message)};out.extend(self.subagents(changes));let id=format!("{}-custom-{}",self.provider,Uuid::new_v4());if let Some(mut item)=custom_item(&self.family,message,&id){if self.family=="omp"&&item["type"]=="user_message"{if let Some((text,client))=self.take_omp_client(string(&item["text"])){item["text"]=json!(text);put(&mut item,"clientMessageId",client.as_deref());}else{return out;}}
                         // What an extension posts while its command runs is that command's reply.
-                        if self.turn.is_some()&&!self.started&&item["metadata"]["customType"].is_string(){let text=string(&item["detail"]["text"]).to_owned();self.no_turn_output.push((text,Some(item)));}else{out.push(self.timeline(item));}}},
+                        if self.turn.is_some()&&!self.started&&item["metadata"]["customType"].is_string()&&item["metadata"]["source"]!="omp_btw_inject"{let text=string(&item["detail"]["text"]).to_owned();self.no_turn_output.push((text,Some(item)));}else{out.push(self.timeline(item));}}},
                     "toolResult" if self.family=="omp"=>{let changes=self.extensions.omp_custom(message);out.extend(self.subagents(changes));},
                     "user" if self.family == "omp" => {
                         let id = first(&[&message["entryId"], &message["id"]]);
@@ -1064,12 +1064,12 @@ impl Mapper {
                 } else if self.family == "omp" && frame["toolName"] == "task"
                     && self.tools.get(id).is_none_or(|(name, _)| name != "task")
                 {
-                    // The spawning call has already returned. Its job snapshots
-                    // can name known children, never start them or reopen the call.
+                    // A job snapshot can label or settle known children, never
+                    // start them or reopen the spawning call.
                     let details = &partial["details"];
                     if self.extensions.has_task_update(id, details) {
                         out.extend(self.extensions.task_card_update(id, details));
-                        let changes = self.extensions.task_labels(id, details);
+                        let changes = self.extensions.task_updates(id, details);
                         out.extend(self.subagents(changes));
                     }
                 } else if let Some((name, args)) = self.tools.get(id).cloned() {
@@ -1427,13 +1427,7 @@ impl Mapper {
                     let events = self.extensions.custom(message);
                     out.extend(self.subagents(events));
                 }
-                if message["display"] != false
-                    && !tools::content_text(&message["content"]).is_empty()
-                {
-                    let hook = self.family == "omp"
-                        && (message["customType"] == "advisor"
-                            || notices::system_notice(&tools::content_text(&message["content"]))
-                                .is_some());
+                if message["display"] != false {
                     let native_id = if self.family == "omp" {
                         first(&[&message["id"]])
                     } else {
@@ -1442,15 +1436,16 @@ impl Mapper {
                     let native = native_id
                         .map(str::to_owned)
                         .or_else(|| self.native_key(message, "message"));
-                    if !hook && native.is_none() {
-                        self.custom_index += 1;
-                    }
+                    let generated = native.is_none();
                     let id = format!(
                         "{}-custom-{}",
                         self.provider,
-                        native.unwrap_or_else(|| self.custom_index.to_string())
+                        native.unwrap_or_else(|| (self.custom_index + 1).to_string())
                     );
                     if let Some(mut item) = custom_item(&self.family, message, &id) {
+                        if generated && (item["callId"] == id || item["type"] == "user_message") {
+                            self.custom_index += 1;
+                        }
                         if item["type"] == "user_message" {
                             item["messageId"] = json!(format!("{id}-user"));
                         }
@@ -2541,6 +2536,38 @@ mod tests {
         assert!(!mapper.has_background_tool(&update(0)));
         assert!(mapper.map(&update(0)).is_empty());
         assert_eq!(mapper.omp_owner("child"), Some("next"));
+    }
+
+    #[test]
+    fn omp_task_job_updates_settle_only_matching_unfinished_children() {
+        let mut mapper = Mapper::new("omp", "omp");
+        mapper.map(
+            &json!({"type":"tool_execution_end","toolName":"task","toolCallId":"spawn",
+            "result":{"details":{"async":{"type":"task","state":"running"},"progress":[
+                {"id":"a","index":0,"description":"Look up calls","status":"running"},
+                {"id":"b","index":1,"status":"pending"},
+                {"id":"c","index":2,"status":"failed"}]}}}),
+        );
+        let frame = json!({"type":"tool_execution_update","toolCallId":"spawn","toolName":"task",
+            "partialResult":{"details":{"async":{"type":"task","state":"failed"},"progress":[
+                {"id":"a","index":0,"status":"completed"},
+                {"id":"b","index":1,"status":"aborted","description":"Review"},
+                {"id":"c","index":2,"status":"completed"},
+                {"id":"unknown","index":3,"status":"completed"}]}}});
+        let mut stale = frame.clone();
+        stale["toolCallId"] = json!("old");
+        assert!(mapper.map(&stale).is_empty());
+        assert!(mapper.has_background_tool(&frame));
+        let events = mapper.map(&frame);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["event"]["id"], "a");
+        assert_eq!(events[0]["event"]["status"], "completed");
+        assert_eq!(events[1]["event"]["id"], "b");
+        assert_eq!(events[1]["event"]["status"], "canceled");
+        assert_eq!(events[1]["event"]["description"], "Review");
+        assert!(!mapper.has_running_omp_children());
+        assert!(!mapper.has_background_tool(&frame));
+        assert!(mapper.map(&frame).is_empty());
     }
 
     #[test]

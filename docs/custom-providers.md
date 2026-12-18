@@ -668,12 +668,13 @@ does not block other prompts, `/bash-stop` or permission answers.
 You don't need to type the side question commands. The speech bubble button in
 the composer opens **Side questions**: a column beside the conversation in a
 wide pane, or a sheet over it in a narrow pane or on a phone. Questions typed
-there continue the latest topic until you choose **New topic**. Right-click
-message text, or press and hold it on a touchscreen, to ask about the selection
-or the whole message. **Quote in main** copies a question and its answer into
-the composer so you can review it before sending it to the main agent. The
-conversation itself shows one line per side question; select it to open the
-answer.
+there continue the latest topic until you choose **New topic**. Select it
+again to return to the current topic. Resizing keeps the panel and draft open.
+Right-click a message to ask about it or a selection. On a touchscreen, hold
+to select text, adjust the handles, then tap the highlight to choose the
+selection or the whole message. **Quote in main** inserts the question and
+answer into your draft for review, without sending it. Consecutive side
+questions share a single line in the conversation. Select it to read the thread.
 
 OMP commands that would replace or delete the session behind an agent
 (`/fresh`, `/resume`, `/new`, `/delete`, `/branch`, `/rewind`, `/tree`, and

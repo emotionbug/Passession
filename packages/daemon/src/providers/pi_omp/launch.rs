@@ -334,6 +334,14 @@ pub(super) fn command(
         // OMP repeats the entire live shell execution graph on each update.
         // RPC clients use the text, exit status and file changes, not the graph.
         let mut overlay = json!({"display":{"shellVisualization":false}});
+        // OMP builds the tool descriptions before session_start. Seed an explicit
+        // choice here so the restored prompt and parser agree from the first turn.
+        // A later runtime override outranks this overlay, including on reload.
+        if extension.is_some()
+            && let Some(enabled) = config["featureValues"]["text_tool_calls"].as_bool()
+        {
+            overlay["tools"]["textToolCalls"] = enabled.into();
+        }
         if let Some(policy) = &policy {
             extension.context("This OMP command disables Passession extensions. Disable the project profile or change the provider command.")?;
             policy.settings(&mut overlay, &mut argv, &mut prompt)?;
@@ -426,7 +434,6 @@ pub(super) fn command(
                 INITIAL_CONTROLS_ENV.into(),
                 json!({
                     "precise_mode": features["precise_mode"] == true,
-                    "text_tool_calls": features["text_tool_calls"].as_bool(),
                     "wait_watchdog": features["wait_watchdog"] == true,
                     "resumeProvider": resume_provider,
                 })
@@ -1174,7 +1181,7 @@ mod tests {
         };
         let context = super::super::JsonlProvider::new(spec.clone()).context(Default::default());
         let assets = super::omp_assets(&spec)?;
-        let config = json!({"cwd":home.path()});
+        let config = json!({"cwd":home.path(),"featureValues":{"text_tool_calls":false}});
         for source in [None, Some(Source::Resume("session.jsonl", None))] {
             let launch = command(&spec, &config, &context, source, Some(&assets))?;
             assert!(!launch.args.iter().any(|arg| arg == "--extension"));

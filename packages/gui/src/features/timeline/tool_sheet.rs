@@ -33,6 +33,16 @@ pub struct SheetMotion {
 }
 
 impl SheetMotion {
+    /// Changing the layout of an already visible panel isn't an entrance.
+    pub(super) fn opened() -> Self {
+        let mut motion = Self {
+            open: true,
+            ..Self::default()
+        };
+        motion.progress.snap(1.0);
+        motion
+    }
+
     pub fn set_open(&mut self, cx: &mut Cx, open: bool) {
         if !open && self.open && self.cover.is_valid(cx) {
             self.cover.set_rect(cx, &Rect::default());

@@ -177,8 +177,6 @@ pub struct PanelState {
     pub pending_target: Option<ComposerTarget>,
     pub pending_agent: Option<AgentSnapshot>,
     pub pending_commands: Vec<ComposerCommand>,
-    /// Text the host hands over for the operator to review and send.
-    pub pending_inserts: Vec<String>,
     /// `None` while the host has no side-question thread for this agent.
     pub side_badge: Option<SideBadge>,
     pub hidden: bool,
@@ -212,8 +210,6 @@ pub struct PanelState {
     pub input_natural: f64,
     pub(super) input_measure: Option<super::layout::EditorMeasure>,
     pub input_clip: Rect,
-    /// The host's stationary viewport (dock `ComposerViewport`), set by the host each draw.
-    pub viewport_height: Option<f64>,
     /// This frame's input height bound from the slot capacity (layout.rs draw_composer).
     pub input_cap: Option<f64>,
     /// This frame's attachment tray height bound from the slot capacity; past it the tray scrolls.
@@ -666,7 +662,6 @@ impl ComposerPanel {
         self.st.menus.clear();
         self.st.usage_confirm = None;
         self.st.pending_commands.clear();
-        self.st.pending_inserts.clear();
         self.st.meter_hover = false;
         self.st.over_meter = false;
         self.st.card_hover = false;
@@ -760,17 +755,6 @@ impl ComposerPanel {
         }
         for command in std::mem::take(&mut self.st.pending_commands) {
             self.run_command(cx, ui, &path, uid, command);
-        }
-        for text in std::mem::take(&mut self.st.pending_inserts) {
-            if self.st.hidden || self.ctl_ref().is_subagent() {
-                break;
-            }
-            let out = Outputs {
-                insert: Some(EditorInsert::Text(text)),
-                focus: true,
-                ..Default::default()
-            };
-            self.apply(cx, ui, &path, uid, out);
         }
     }
 
@@ -1946,14 +1930,6 @@ impl ComposerPanelRef {
         }
     }
 
-    /// The stationary viewport the host shares between its content and this composer
-    /// (dock `ComposerViewport`), with keyboard coverage already removed. Set before drawing.
-    pub fn set_viewport_height(&self, height: f64) {
-        if let Some(mut inner) = self.borrow_mut() {
-            inner.st.viewport_height = Some(height);
-        }
-    }
-
     /// Embedded sheets own input above the timeline, including their dismissal event.
     pub fn captures_input(&self) -> bool {
         self.borrow().is_some_and(|inner| {
@@ -2069,11 +2045,16 @@ impl ComposerPanelRef {
         }
     }
 
-    /// Adds `text` at the caret of the draft and focuses it.
-    pub fn insert(&self, cx: &mut Cx, text: String) {
+    /// A Markdown quote starts on its own line and never replaces a draft selection.
+    pub(crate) fn insert_quote(&self, cx: &mut Cx, ui: &mut UiContext, mut text: String) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.st.pending_inserts.push(text);
-            inner.draw_bg.redraw(cx);
+            let cursor = inner.input.selection().end();
+            let before = &inner.input.text_ref()[..cursor.index];
+            if !before.is_empty() && !before.ends_with('\n') {
+                text.insert(0, '\n');
+            }
+            inner.input.set_cursor(cx, cursor, false);
+            inner.insert_text(cx, ui, EditorInsert::Text(text));
         }
     }
 
