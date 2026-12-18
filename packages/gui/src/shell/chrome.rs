@@ -1333,10 +1333,10 @@ fn place_root(shell: &mut PsessShell, cx: &mut Cx2d, key: &str, r: Rect) {
         {
             return;
         }
-        let Some(target) = shell.data.layout.target(key).cloned() else {
+        let Some(target) = shell.data.layout.tabs.get(key) else {
             return;
         };
-        match panels::mount(cx, &shell.templates, &target) {
+        match panels::mount(cx, &shell.templates, target.clone()) {
             Some(panel) => {
                 shell.data.panels.insert(key.to_string(), panel);
                 shell.data.dispatch_layout = None;

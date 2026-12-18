@@ -46,7 +46,7 @@ struct ReadSlot {
 }
 
 /// Original `CheckoutGitState` for one host + cwd.
- pub struct CheckoutState {
+pub struct CheckoutState {
     /// Only visible panel readers own the observation. Headers share the
     /// snapshot but need no further reads until a bind, reconnect or action.
     pub refs: usize,
@@ -104,17 +104,20 @@ impl CheckoutState {
     }
 
     fn set_pr_payload(&mut self, next: &Value) {
+        fn fields(payload: &Value) -> impl Iterator<Item = (&String, &Value)> {
+            payload
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| *key != "requestId")
+        }
+
         let normalized = normalize_pr_status_payload(next);
-        let identity = |payload: Option<&Value>| match payload {
-            None => String::new(),
-            Some(Value::Object(map)) => {
-                let mut map = map.clone();
-                map.remove("requestId");
-                Value::Object(map).to_string()
-            }
-            Some(other) => other.to_string(),
-        };
-        if identity(self.pr_payload.as_ref()) != identity(Some(&normalized)) {
+        if self
+            .pr_payload
+            .as_ref()
+            .is_none_or(|previous| !fields(previous).eq(fields(&normalized)))
+        {
             self.pr_revision += 1;
         }
         self.pr_payload = Some(normalized);
@@ -361,11 +364,15 @@ impl GitStore {
         state.status_generation += 1;
         // A read sent before this push would overwrite it for a later joiner.
         state.current_read = None;
-        let mut status = payload.clone();
-        if let Value::Object(map) = &mut status {
-            map.remove("prStatus");
-        }
-        state.status = Some(status);
+        state.status = Some(match payload {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| *key != "prStatus")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            other => other.clone(),
+        });
         state.status_error = None;
         state.status_loading = false;
         if payload["prStatus"].is_object() {
@@ -531,12 +538,12 @@ impl GitStore {
     ) -> Option<Result<Value, Failure>> {
         let state = self.checkouts.get_mut(&key(host_id, cwd))?;
         let slot = state.reads.get_mut(&seq)?;
-        let result = slot.result.clone()?;
-        slot.waiters = slot.waiters.saturating_sub(1);
-        if slot.waiters == 0 {
-            state.reads.remove(&seq);
+        let result = slot.result.as_ref()?;
+        if slot.waiters > 1 {
+            slot.waiters -= 1;
+            return Some(result.clone());
         }
-        Some(result)
+        state.reads.remove(&seq)?.result
     }
 
     /// A reader stopped waiting for read `seq` (hidden, rebound or dropped).
@@ -663,13 +670,13 @@ impl GitStore {
                 if generation != state.pr_generation {
                     return;
                 }
-                match wire::checkout_result(result) {
+                match result {
                     Ok(payload) => {
-                        state.set_pr_payload(&payload);
+                        state.set_pr_payload(payload);
                         state.pr_error = None;
                     }
                     // The original query keeps its last data on a failed refetch.
-                    Err(failure) => state.pr_error = Some(failure.message),
+                    Err(failure) => state.pr_error = Some(failure.message.clone()),
                 }
                 state.pr_loading = false;
                 state.pr_fetching = false;
@@ -1150,7 +1157,8 @@ mod tests {
                 tailnet_key_store: None,
             },
             Arc::new(|| {}),
-        ).unwrap();
+        )
+        .unwrap();
         let mut ui = UiContext::new(core.handle());
         ui.state = Arc::new(CoreState::new(json!({"hosts":[{
             "serverId":"host", "status":"connected",
@@ -1167,7 +1175,10 @@ mod tests {
         }
         let first = store.checkouts[&checkout].observation.clone().unwrap();
         store.release_checkout("host", "/repo");
-        assert_eq!(store.checkouts[&checkout].observation.as_ref(), Some(&first));
+        assert_eq!(
+            store.checkouts[&checkout].observation.as_ref(),
+            Some(&first)
+        );
         assert_eq!(store.checkouts[&checkout].read_seq, 1);
         store.handle_event(&mut cx, &Event::Pause, &mut ui);
         assert!(store.checkouts[&checkout].observation.is_none());
@@ -1246,6 +1257,24 @@ mod tests {
         store.release_checkout("host", "/repo");
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pr_revision_ignores_only_the_outer_request_id() {
+        let mut state = CheckoutState::new();
+        let mut payload = json!({"status":{"requestId":"nested","checks":[{"status":"pending"}]}});
+        state.set_pr_payload(&payload);
+        let first = state.pr_revision;
+        payload["requestId"] = json!("new");
+        state.set_pr_payload(&payload);
+        assert_eq!(state.pr_revision, first);
+        assert_eq!(state.pr_payload.as_ref().unwrap()["requestId"], "new");
+        payload["status"]["requestId"] = json!("changed");
+        state.set_pr_payload(&payload);
+        assert_eq!(state.pr_revision, first + 1);
+        payload["status"]["checks"][0]["status"] = json!("success");
+        state.set_pr_payload(&payload);
+        assert_eq!(state.pr_revision, first + 2);
     }
 
     #[test]

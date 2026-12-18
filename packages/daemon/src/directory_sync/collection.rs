@@ -137,19 +137,20 @@ impl VersionedCollection {
     pub fn replace_all(&mut self, values: Vec<Value>) -> Result<()> {
         // Validate before changing the visible state; preserve source iteration
         // order (including duplicate IDs), and Map insertion order for removals.
-        let retained: HashSet<String> = values
+        let retained: HashSet<&str> = values
             .iter()
-            .map(|value| (self.get_id)(value).map(str::to_owned))
+            .map(|value| (self.get_id)(value))
             .collect::<Result<_>>()?;
-        for value in values {
-            self.replace(value)?;
-        }
         let mut removed: Vec<_> = self
             .values
             .iter()
             .filter(|(id, _)| !retained.contains(id.as_str()))
             .map(|(id, entry)| (entry.inserted_at, id.clone()))
             .collect();
+        drop(retained);
+        for value in values {
+            self.replace(value)?;
+        }
         removed.sort_unstable_by_key(|(inserted_at, _)| *inserted_at);
         for (_, id) in removed {
             self.remove(&id)?;
@@ -188,6 +189,9 @@ impl VersionedCollection {
     }
 
     fn sorted_values(&self, after_seq: Option<u64>) -> Vec<VersionedValue<'_>> {
+        if after_seq == Some(self.head_seq) {
+            return Vec::new();
+        }
         let mut values: Vec<_> = self
             .values
             .values()

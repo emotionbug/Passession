@@ -519,6 +519,30 @@ async fn untracked_special_files_are_skipped_and_symlinks_are_not_followed() -> 
 }
 
 #[tokio::test]
+async fn staged_deletion_wins_over_untracked_replacement_in_path_order() -> Result<()> {
+    let repo = Repo::new().await?;
+    repo.write("middle", b"old\n").await?;
+    repo.commit("base").await?;
+    repo.git(&["rm", "--cached", "middle"]).await?;
+    repo.write("first", b"\n\n").await?;
+    repo.write("last", b"without newline").await?;
+    let result = repo
+        .diff(json!({"mode":"uncommitted","detail":"summary"}))
+        .await?;
+    let files = result["files"].as_array().unwrap();
+    let paths: Vec<_> = files
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["first", "last", "middle"]);
+    assert_eq!(files[0]["additions"], 2);
+    assert_eq!(files[1]["additions"], 1);
+    assert_eq!(files[2]["isDeleted"], true);
+    assert!(files[2].get("untracked").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn uncommitted_entries_mark_only_untracked_files() -> Result<()> {
     let repo = Repo::new().await?;
     repo.write("tracked", b"old\n").await?;

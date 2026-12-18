@@ -16,7 +16,7 @@ use crate::common::widgets::{
     agent_live_status_bucket, paint_static_status_badge, paint_status_badge,
 };
 use crate::common::{PanelTarget, UiContext, UiEffect, json as j, tr, tr_args};
-use crate::features::workspace::observe::{ObsEvent, Observation};
+use crate::features::workspace::observe::{ObsEvent, Observation, observation_ids};
 use crate::shell::PsessShell;
 use crate::shell::chrome::make_ui;
 use crate::shell::hosts::{self, Host, Status, parent_agent_id};
@@ -164,24 +164,28 @@ pub fn project_key(host: &Host<'_>, project: &Value) -> String {
     )
 }
 
-/// `sidebarProjects`: registered projects plus projects only known through a workspace.
-pub fn projects(host: &Host<'_>) -> Vec<Value> {
-    let mut out: Vec<Value> = host.projects().iter().map(|row| (**row).clone()).collect();
+fn workspace_projects(host: Host<'_>) -> impl Iterator<Item = &Value> {
     let mut known: HashSet<_> = host
         .projects()
         .iter()
         .map(|p| j::text(p, "projectId"))
         .collect();
-    for workspace in host.workspaces() {
-        let id = j::text(workspace, "projectId");
-        if known.insert(id) {
-            out.push(json!({
-                "projectId": id,
-                "projectKey": j::text(j::object(workspace, "project"), "projectKey"),
-                "projectDisplayName": j::text(workspace, "projectDisplayName"),
-                "projectRootPath": j::text(workspace, "projectRootPath"),
-            }));
-        }
+    host.workspaces()
+        .iter()
+        .map(Arc::as_ref)
+        .filter(move |&workspace| known.insert(j::text(workspace, "projectId")))
+}
+
+/// `sidebarProjects`: registered projects plus projects only known through a workspace.
+pub fn projects(host: &Host<'_>) -> Vec<Value> {
+    let mut out: Vec<Value> = host.projects().iter().map(|row| (**row).clone()).collect();
+    for workspace in workspace_projects(*host) {
+        out.push(json!({
+            "projectId": j::text(workspace, "projectId"),
+            "projectKey": j::text(j::object(workspace, "project"), "projectKey"),
+            "projectDisplayName": j::text(workspace, "projectDisplayName"),
+            "projectRootPath": j::text(workspace, "projectRootPath"),
+        }));
     }
     out
 }
@@ -209,39 +213,46 @@ pub fn workspace_matches_labels(workspace: &Value, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
     }
-    let keys: Vec<String> = j::array(workspace, "labels")
-        .iter()
-        .map(|l| label_key(l.as_str().unwrap_or("")))
-        .filter(|k| !k.is_empty())
-        .collect();
-    filters.iter().any(|f| {
-        if f.is_empty() {
-            keys.is_empty()
-        } else {
-            keys.contains(f)
+    let mut unlabelled = true;
+    for label in j::array(workspace, "labels") {
+        let key = label_key(label.as_str().unwrap_or(""));
+        if !key.is_empty() {
+            unlabelled = false;
+            if filters.contains(&key) {
+                return true;
+            }
         }
-    })
+    }
+    unlabelled && filters.iter().any(String::is_empty)
 }
 
 pub fn host_filters(state: &psess_gui_core::CoreState, prefs: &Value) -> Vec<String> {
-    let stored = strings(prefs, "hostFilters");
+    let stored: HashSet<_> = strings(prefs, "hostFilters").into_iter().collect();
+    if stored.is_empty() {
+        return Vec::new();
+    }
     hosts::hosts(state)
         .iter()
-        .map(|h| h.server_id().to_string())
-        .filter(|id| stored.contains(id))
+        .map(Host::server_id)
+        .filter(|id| stored.contains(*id))
+        .map(str::to_owned)
         .collect()
 }
 
 pub fn project_filters(state: &psess_gui_core::CoreState, prefs: &Value) -> Vec<String> {
-    let stored = strings(prefs, "projectFilters");
+    let stored: HashSet<_> = j::array(prefs, "projectFilters")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     if stored.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     for host in hosts::hosts(state) {
-        for project in projects(&host) {
-            let key = project_key(&host, &project);
-            if stored.contains(&key) {
+        let registered = host.projects().iter().map(Arc::as_ref);
+        for project in registered.chain(workspace_projects(host)) {
+            let key = project_key(&host, project);
+            if stored.contains(key.as_str()) {
                 out.push(key);
             }
         }
@@ -505,14 +516,17 @@ fn session_tree(
     query: &str,
     held: Option<&HashMap<String, Vec<String>>>,
 ) -> SessionTree {
-    let prefs = nav_prefs(state);
-    let collapsed = strings(&prefs, "collapsed");
-    let host_order = strings(&prefs, "hostOrder");
-    let project_order = strings(&prefs, "projectOrder");
-    let hf = host_filters(state, &prefs);
-    let pf = project_filters(state, &prefs);
-    let labels = label_filters(&prefs);
-    let show_background = j::boolean(&prefs, "showBackground", false);
+    let prefs = j::object(j::object(state, "preferences"), "navigation");
+    let collapsed: HashSet<_> = j::array(prefs, "collapsed")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let host_order = strings(prefs, "hostOrder");
+    let project_order = strings(prefs, "projectOrder");
+    let hf: HashSet<_> = host_filters(state, prefs).into_iter().collect();
+    let pf: HashSet<_> = project_filters(state, prefs).into_iter().collect();
+    let labels = label_filters(prefs);
+    let show_background = j::boolean(prefs, "showBackground", false);
     let mut all = hosts::hosts(state);
     all.sort_by_key(|h| {
         host_order
@@ -523,7 +537,7 @@ fn session_tree(
     let mut out = SessionTree::default();
     for host in all {
         let sid = host.server_id();
-        if !hf.is_empty() && !hf.iter().any(|h| h == sid) {
+        if !hf.is_empty() && !hf.contains(sid) {
             continue;
         }
         let label = host.display_label();
@@ -617,7 +631,7 @@ fn session_tree(
                     .collect();
                 rows.sort_by_key(|row| ranks.get(j::text(row.agent(), "id")).copied().unwrap_or(0));
             }
-            let collapsed = query.is_empty() && collapsed.contains(&key);
+            let collapsed = query.is_empty() && collapsed.contains(key.as_str());
             projects.push(ProjectGroup {
                 project,
                 key,
@@ -627,7 +641,9 @@ fn session_tree(
                 waiting,
             });
         }
-        let collapsed = query.is_empty() && collapsed.iter().any(|c| *c == format!("host:{sid}"));
+        let collapsed = query.is_empty()
+            && !collapsed.is_empty()
+            && collapsed.contains(format!("host:{sid}").as_str());
         if !collapsed {
             let visible = out.visible.entry(sid.to_string()).or_default();
             for project in projects.iter().filter(|project| !project.collapsed) {
@@ -714,15 +730,19 @@ pub fn others_need_input(state: &psess_gui_core::CoreState, focused: Option<&Pan
 
 /// One shown workspace's `subscribe_terminals_request {cwd, workspaceId}` stream. Dropping it
 /// releases the observation.
-pub struct TerminalDirectory {
+struct TerminalDirectory {
     observation: Observation,
     cwd: String,
     /// Live terminals in first-seen order: the daemon lists them in no stable order.
     terminals: Vec<Value>,
 }
 
-/// Terminal streams by (host, workspace).
-pub type TerminalDirectories = HashMap<(String, String), TerminalDirectory>;
+/// The tree reads by (host, workspace); incoming events address the stream directly.
+#[derive(Default)]
+pub struct TerminalDirectories {
+    by_host: HashMap<String, HashMap<String, psess_gui_core::RequestId>>,
+    streams: HashMap<psess_gui_core::RequestId, TerminalDirectory>,
+}
 
 impl TerminalDirectory {
     /// Applies a `terminals_changed` list; true when the rows changed.
@@ -743,19 +763,20 @@ fn merge_terminals(
     listed: &[Value],
     retired: Option<&HashSet<String>>,
 ) -> Vec<Value> {
-    let active = |t: &&Value| {
-        let id = j::text(t, "id");
-        !id.is_empty() && retired.is_none_or(|retired| !retired.contains(id))
-    };
-    let same = |a: &Value, b: &Value| j::text(a, "id") == j::text(b, "id");
-    let mut next: Vec<Value> = previous
-        .iter()
-        .filter(active)
-        .filter_map(|old| listed.iter().find(|t| same(t, old)).cloned())
-        .collect();
-    for terminal in listed.iter().filter(active) {
-        if !next.iter().any(|t| same(t, terminal)) {
-            next.push(terminal.clone());
+    let mut active = HashMap::with_capacity(listed.len());
+    for terminal in listed {
+        let id = j::text(terminal, "id");
+        if !id.is_empty() && retired.is_none_or(|retired| !retired.contains(id)) {
+            active.entry(id).or_insert(terminal);
+        }
+    }
+    let mut next = Vec::with_capacity(active.len());
+    for terminal in previous.iter().chain(listed) {
+        if active.is_empty() {
+            break;
+        }
+        if let Some(fresh) = active.remove(j::text(terminal, "id")) {
+            next.push(fresh.clone());
         }
     }
     next
@@ -770,20 +791,19 @@ fn retire_terminal_rows(rows: &mut Vec<Value>, retired: &HashSet<String>) -> boo
 /// Workspaces whose terminals the sidebar lists, as (host, workspace, directory): every
 /// non-archived workspace of a project the host/project/label/background filters keep, on a
 /// connected host. Collapse and search only hide rows; their streams stay.
-fn terminal_directories(state: &psess_gui_core::CoreState) -> Vec<(String, String, String)> {
-    let prefs = nav_prefs(state);
-    let hf = host_filters(state, &prefs);
-    let pf = project_filters(state, &prefs);
-    let labels = label_filters(&prefs);
-    let show_background = j::boolean(&prefs, "showBackground", false);
+fn terminal_directories(state: &psess_gui_core::CoreState) -> Vec<(&str, &str, &str)> {
+    let prefs = j::object(j::object(state, "preferences"), "navigation");
+    let hf: HashSet<_> = host_filters(state, prefs).into_iter().collect();
+    let pf: HashSet<_> = project_filters(state, prefs).into_iter().collect();
+    let labels = label_filters(prefs);
+    let show_background = j::boolean(prefs, "showBackground", false);
     let mut out = Vec::new();
     for host in hosts::hosts(state) {
         let sid = host.server_id();
-        if !host.connected() || (!hf.is_empty() && !hf.iter().any(|h| h == sid)) {
+        if !host.connected() || (!hf.is_empty() && !hf.contains(sid)) {
             continue;
         }
         // Every workspace's project is a sidebar project, so only the filter decides.
-        // This runs on every batch of host events: nothing is copied for it.
         let kept =
             |project_id: &str| pf.is_empty() || pf.contains(&format!("project:{sid}:{project_id}"));
         for workspace in host.workspaces() {
@@ -798,67 +818,120 @@ fn terminal_directories(state: &psess_gui_core::CoreState) -> Vec<(String, Strin
             {
                 continue;
             }
-            out.push((sid.to_string(), id.to_string(), directory.to_string()));
+            out.push((sid, id, directory));
         }
     }
     out
 }
 
-/// Keeps one terminal stream per [`terminal_directories`] entry, applies the batch's
-/// `terminals_changed` snapshots and releases streams of workspaces no longer shown. True when
-/// the sidebar must redraw.
-pub fn sync_terminals(sidebar: &mut SidebarState, ui: &UiContext) -> bool {
-    let wanted = terminal_directories(&ui.state);
-    let before = sidebar.terminals.len();
-    sidebar.terminals.retain(|(host, workspace), dir| {
-        wanted
+impl TerminalDirectories {
+    /// Reconcile only when the workspace catalog or filters change. Retain matching
+    /// subscriptions, including their first-seen row order, across unrelated changes.
+    fn reconcile(&mut self, ui: &UiContext) -> bool {
+        let wanted = terminal_directories(&ui.state);
+        let slots: HashMap<_, _> = wanted
             .iter()
-            .any(|(h, w, cwd)| h == host && w == workspace && *cwd == dir.cwd)
-    });
-    let mut changed = sidebar.terminals.len() != before;
-    for (host_id, workspace_id, cwd) in wanted {
-        sidebar
-            .terminals
-            .entry((host_id.clone(), workspace_id.clone()))
-            .or_insert_with(|| {
-                let fields = json!({ "cwd": cwd, "workspaceId": workspace_id });
-                let observation = Observation::start(
-                    &ui.core,
-                    &host_id,
-                    "subscribe_terminals_request",
-                    "terminals_changed",
-                    fields,
+            .copied()
+            .enumerate()
+            .map(|(i, key)| (key, i))
+            .collect();
+        let mut subscribed = vec![false; wanted.len()];
+        let before = self.streams.len();
+        self.by_host.retain(|host, workspaces| {
+            workspaces.retain(|workspace, id| {
+                let key = (
+                    host.as_str(),
+                    workspace.as_str(),
+                    self.streams[id].cwd.as_str(),
                 );
-                TerminalDirectory {
-                    observation,
-                    cwd,
-                    terminals: Vec::new(),
+                if let Some(&slot) = slots.get(&key) {
+                    subscribed[slot] = true;
+                    true
+                } else {
+                    self.streams.remove(id);
+                    false
                 }
             });
-    }
-    for ((host, _), dir) in &mut sidebar.terminals {
-        let retired = ui.terminal_terminations.retired(host);
-        if let Some(retired) = retired
-            && ui.terminal_terminations.removed_this_batch
-        {
-            changed |= retire_terminal_rows(&mut dir.terminals, retired);
+            !workspaces.is_empty()
+        });
+        let removed = self.streams.len() != before;
+        for ((host_id, workspace_id, cwd), subscribed) in wanted.into_iter().zip(subscribed) {
+            if subscribed {
+                continue;
+            }
+            let workspaces = self.by_host.entry(host_id.to_owned()).or_default();
+            if workspaces.contains_key(workspace_id) {
+                continue;
+            }
+            let observation = Observation::start(
+                &ui.core,
+                host_id,
+                "subscribe_terminals_request",
+                "terminals_changed",
+                json!({ "cwd": cwd, "workspaceId": workspace_id }),
+            );
+            workspaces.insert(workspace_id.to_owned(), observation.id.clone());
+            self.streams.insert(
+                observation.id.clone(),
+                TerminalDirectory {
+                    observation,
+                    cwd: cwd.to_owned(),
+                    terminals: Vec::new(),
+                },
+            );
         }
-        for item in dir.observation.take(&ui.events) {
-            changed |= match item {
-                ObsEvent::Snapshot { payload, .. } => {
-                    dir.apply(j::array(&payload, "terminals"), retired)
+        removed
+    }
+
+    /// Apply only addressed updates, in wire order. An unrelated token batch must
+    /// never visit every subscribed workspace.
+    pub(super) fn sync(&mut self, ui: &UiContext, newly_shown: bool) -> bool {
+        let reconcile = newly_shown
+            || ui.state_delta.workspace_catalog
+            || ui.state_delta.sections.contains("preferences");
+        let mut changed = reconcile && self.reconcile(ui);
+        if ui.terminal_terminations.removed_this_batch {
+            for (host, workspaces) in &self.by_host {
+                if let Some(retired) = ui.terminal_terminations.retired(host) {
+                    for id in workspaces.values() {
+                        let dir = self.streams.get_mut(id).unwrap();
+                        changed |= retire_terminal_rows(&mut dir.terminals, retired);
+                    }
                 }
-                ObsEvent::Event(message) if j::text(&message, "type") == "terminals_changed" => dir
-                    .apply(
-                        j::array(j::object(&message, "payload"), "terminals"),
-                        retired,
-                    ),
-                ObsEvent::Failed(_) | ObsEvent::RestoreFailed(_) => dir.apply(&[], retired),
-                ObsEvent::Event(_) => false,
-            };
+            }
         }
+        for event in &ui.events {
+            match event {
+                psess_gui_core::CoreEvent::Response { .. } => {}
+                psess_gui_core::CoreEvent::HostEvent { event, .. }
+                    if matches!(
+                        j::text(event, "type"),
+                        "terminals_changed" | "subscription.restored" | "subscription.error"
+                    ) => {}
+                _ => continue,
+            }
+            for id in observation_ids(event) {
+                let Some(dir) = self.streams.get_mut(id) else {
+                    continue;
+                };
+                let Some(item) = dir.observation.receive_addressed(event) else {
+                    continue;
+                };
+                let listed = match item {
+                    ObsEvent::Snapshot { payload, .. } => j::array(payload, "terminals"),
+                    ObsEvent::Event(message) => {
+                        j::array(j::object(message, "payload"), "terminals")
+                    }
+                    ObsEvent::Failed(_) | ObsEvent::RestoreFailed(_) => &[],
+                };
+                changed |= dir.apply(
+                    listed,
+                    ui.terminal_terminations.retired(&dir.observation.host_id),
+                );
+            }
+        }
+        changed
     }
-    changed
 }
 
 /// A live interactive terminal row of the sidebar.
@@ -917,9 +990,15 @@ fn terminal_rows<'a>(
     workspaces: impl IntoIterator<Item = &'a Value>,
 ) -> Vec<TerminalRow> {
     let mut out = Vec::new();
+    let Some(streams) = terminals.by_host.get(sid) else {
+        return out;
+    };
     for workspace in workspaces {
         let workspace_id = j::text(workspace, "id");
-        let Some(dir) = terminals.get(&(sid.to_string(), workspace_id.to_string())) else {
+        let Some(dir) = streams
+            .get(workspace_id)
+            .and_then(|id| terminals.streams.get(id))
+        else {
             continue;
         };
         let scripts: Vec<&str> = j::array(workspace, "scripts")
@@ -953,16 +1032,12 @@ pub fn find_terminal(
 ) -> Option<TerminalRow> {
     let (sid, terminal_id) = rest.rsplit_once(':')?;
     let host = hosts::host(state, sid)?;
-    let (_, workspace_id) = terminals
-        .iter()
-        .find(|((h, _), dir)| {
-            h == sid
-                && dir
-                    .terminals
-                    .iter()
-                    .any(|t| j::text(t, "id") == terminal_id)
-        })?
-        .0;
+    let (workspace_id, _) = terminals.by_host.get(sid)?.iter().find(|(_, id)| {
+        terminals.streams[*id]
+            .terminals
+            .iter()
+            .any(|t| j::text(t, "id") == terminal_id)
+    })?;
     let project_id = j::text(host.workspace(workspace_id)?, "projectId");
     let workspaces = host
         .workspaces()
@@ -1460,10 +1535,10 @@ fn draw_tree(
     band: Rect,
 ) {
     let query = shell.data.sidebar.query.trim().to_lowercase();
-    let host_count = hosts::hosts(state).len();
+    let host_count = j::array(state, "hosts").len();
     // While the pointer rests on the tree, rows keep the order they were drawn in.
     let holding = pointer_on_tree(shell.data.pointer.hover.as_deref());
-    let held = std::mem::take(&mut shell.data.sidebar.held);
+    let mut held = std::mem::take(&mut shell.data.sidebar.held);
     let tree = shell
         .data
         .sidebar
@@ -1545,11 +1620,14 @@ fn draw_tree(
         };
         // Visible project blocks first (search may hide the host); live terminals follow the
         // directory's sessions and search matches their label.
-        let workspaces = workspaces_by_project(host.workspaces().iter().map(Arc::as_ref));
+        let workspaces = (!host_collapsed && terminals.by_host.contains_key(sid))
+            .then(|| workspaces_by_project(host.workspaces().iter().map(Arc::as_ref)));
         let mut blocks: Vec<(&ProjectGroup, Vec<TerminalRow>)> = Vec::new();
         for project in &host_group.projects {
             let project_workspaces = workspaces
-                .get(j::text(&project.project, "projectId"))
+                .as_ref()
+                .filter(|_| !project.collapsed)
+                .and_then(|groups| groups.get(j::text(&project.project, "projectId")))
                 .map_or(&[][..], Vec::as_slice);
             let mut terms = terminal_rows(&terminals, sid, project_workspaces.iter().copied());
             if !query.is_empty() && !host_matches && !project.matches {
@@ -1563,14 +1641,17 @@ fn draw_tree(
             {
                 continue;
             }
-            drawn_order.insert(
-                project.key.clone(),
-                project
-                    .sessions
-                    .iter()
-                    .map(|row| j::text(row.agent(), "id").to_string())
-                    .collect(),
-            );
+            let ids = project
+                .sessions
+                .iter()
+                .map(|row| j::text(row.agent(), "id"));
+            if let Some((key, order)) = held.remove_entry(&project.key)
+                && ids.clone().eq(order.iter().map(String::as_str))
+            {
+                drawn_order.insert(key, order);
+            } else {
+                drawn_order.insert(project.key.clone(), ids.map(str::to_owned).collect());
+            }
             blocks.push((project, terms));
         }
         if !query.is_empty() && !host_matches && blocks.is_empty() {
@@ -2479,6 +2560,8 @@ mod tests {
         let listed = vec![
             json!({"id": "c"}),
             json!({"id": "a", "name": "renamed"}),
+            json!({"id": "a", "name": "duplicate"}),
+            json!({"id": "c", "name": "duplicate"}),
             json!({"id": ""}),
         ];
         let merged = merge_terminals(&previous, &listed, None);
@@ -2531,9 +2614,108 @@ mod tests {
             ],
             "preferences": {"navigation": {"projectFilters": ["project:on:p"]}},
         }));
+        assert_eq!(terminal_directories(&state), [("on", "a", "/w/a")]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn terminal_updates_follow_stream_ownership_order_and_workspace_replacement() {
+        use psess_gui_core::{CoreConfig, CoreEvent, GuiCore};
+        let root = std::env::temp_dir().join(format!("psess-sidebar-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: root.join("state"),
+                daemon_home: Some(root.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut ui = UiContext::new(core.handle());
+        let state = |cwd: &str| {
+            Arc::new(published(json!({"hosts":[
+                {"serverId":"a","status":"connected","workspaces":[{"id":"w","projectId":"p","workspaceDirectory":cwd}]},
+                {"serverId":"b","status":"connected","workspaces":[{"id":"w","projectId":"p","workspaceDirectory":"/same"}]}
+            ]})))
+        };
+        ui.state = state("/same");
+        let mut dirs = TerminalDirectories::default();
+        dirs.sync(&ui, true);
+        let a = dirs.by_host["a"]["w"].clone();
+        let b = dirs.by_host["b"]["w"].clone();
+        let update = |host: &str, id: &str, title: &str| CoreEvent::HostEvent {
+            host_id: host.into(),
+            event: json!({"type":"terminals_changed", "observations":[id],
+                "payload":{"terminals":[{"id":"t","title":title}]}}),
+        };
+        ui.events = vec![
+            CoreEvent::Response {
+                host_id: "a".into(),
+                request_id: a.clone(),
+                result: Ok(json!({"terminals":[{"id":"t","title":"initial"}]})),
+            },
+            update("a", &a, "new"),
+            update("b", &a, "wrong host"),
+            CoreEvent::HostEvent {
+                host_id: "b".into(),
+                event: json!({
+                "type":"subscription.restored","payload":{"observationId":b,
+                    "terminals":[{"id":"t","title":"restored"}]}}),
+            },
+        ];
+        assert!(dirs.sync(&ui, false));
+        assert_eq!(find_terminal(&dirs, &ui.state, "a:t").unwrap().label, "new");
+        assert_eq!(
+            find_terminal(&dirs, &ui.state, "b:t").unwrap().label,
+            "restored"
+        );
+        ui.state = state("/moved");
+        ui.state_delta.workspace_catalog = true;
+        ui.events = vec![update("a", &a, "stale"), update("b", &b, "still live")];
+        assert!(dirs.sync(&ui, false));
+        assert!(find_terminal(&dirs, &ui.state, "a:t").is_none());
+        assert_eq!(
+            find_terminal(&dirs, &ui.state, "b:t").unwrap().label,
+            "still live"
+        );
+        ui.state_delta = Default::default();
+        ui.events = vec![update("a", &dirs.by_host["a"]["w"], "reopened")];
+        assert!(dirs.sync(&ui, false));
+        assert_eq!(
+            find_terminal(&dirs, &ui.state, "a:t").unwrap().cwd,
+            "/moved"
+        );
+        drop(dirs);
+        drop(ui);
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_filters_keep_workspace_only_projects_scoped_and_ignore_stale_keys() {
+        let mut state = published(json!({
+            "hosts": [
+                {"serverId":"a", "status":"connected", "workspaces":[
+                    {"projectId":"p", "id":"w", "workspaceDirectory":"/same"},
+                    {"projectId":"p", "id":"other", "workspaceDirectory":"/other"}
+                ]},
+                {"serverId":"b", "status":"connected", "workspaces":[
+                    {"projectId":"p", "id":"w", "workspaceDirectory":"/same"}
+                ]}
+            ],
+            "preferences":{"navigation":{"projectFilters":["project:b:p", "project:a:gone"]}}
+        }));
+        assert_eq!(terminal_directories(&state), [("b", "w", "/same")]);
+        state.value_mut()["preferences"]["navigation"]["projectFilters"] =
+            json!(["project:a:gone"]);
         assert_eq!(
             terminal_directories(&state),
-            vec![("on".to_string(), "a".to_string(), "/w/a".to_string())]
+            [
+                ("a", "w", "/same"),
+                ("a", "other", "/other"),
+                ("b", "w", "/same")
+            ]
         );
     }
 

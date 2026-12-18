@@ -19,13 +19,14 @@ use super::markdown::{self, FindMark, MdOpts};
 use super::paint::{Draw, Look};
 use super::permission::{self, CardField};
 use super::tools::{
-    self, ToolGlyph, build_tool_call_presentation, detail_blocks, detail_is_full_bleed,
+    self, DetailBlock, ToolGlyph, build_tool_call_presentation, detail_is_full_bleed,
 };
 use crate::common::transition::tokens;
 use crate::common::widgets::{InlineMetrics, RowMetrics};
 use makepad_widgets::*;
 use psess_gui_core::CoreHandle;
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -591,13 +592,15 @@ fn entry(
                 tap: None,
                 note: None,
             };
+            // The attached border measures the same body before painting it.
+            // Keep collapsed reasoning borrowed and materialize an open body once.
+            let body = OnceCell::new();
             draw_badge(cx, d, ctx, &badge, cx0, y, cw, |cx, d, x, y, w| {
-                let detail = json!({"type": "unknown", "input": visible, "output": null});
-                let blocks = detail_blocks(&detail, Some("thinking"), None, &|k| t(k));
+                let blocks = body.get_or_init(|| [DetailBlock::PlainText(visible.to_owned())]);
                 draw_details(
                     cx,
                     d,
-                    &blocks,
+                    blocks,
                     false,
                     skeleton,
                     &format!("{id}:thinking"),
@@ -2533,10 +2536,8 @@ pub fn sheet_body(
     match kind {
         "thinking" => {
             let text = str_of(get(entry_item, "text"));
-            let detail = json!({"type": "unknown", "input": text, "output": null});
-            let status = if *streaming { "executing" } else { "completed" };
-            let skeleton = tools::is_pending_tool_call_detail(&detail, status, &Value::Null);
-            let blocks = detail_blocks(&detail, Some("thinking"), None, &|k| t(k));
+            let skeleton = *streaming && text.trim().is_empty();
+            let blocks = [DetailBlock::PlainText(text.to_owned())];
             draw_details(
                 cx,
                 d,
@@ -2585,6 +2586,7 @@ pub fn sheet_body(
 #[cfg(test)]
 mod cache_input_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn omp_queue_withdrawal_preserves_multiline_input_and_reattachment_notice() {

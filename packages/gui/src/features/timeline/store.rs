@@ -188,7 +188,8 @@ impl TimelineStore {
         key: &SessionKey,
         f: impl FnOnce(&mut ChatSession, &mut Io) -> R,
     ) -> Option<R> {
-        let core = self.core.clone()?;
+        let session = self.sessions.get_mut(key)?;
+        let core = self.core.as_ref()?;
         let server_info = self
             .hosts
             .get(&key.host_id)
@@ -196,11 +197,10 @@ impl TimelineStore {
             .unwrap_or(&Value::Null);
         let create_handoff = !key.is_subagent()
             && composer_bridge::create_handoff_active(&key.host_id, &key.agent_id);
-        let session = self.sessions.get_mut(key)?;
         let projection_pending = session.projection_pending();
         let mut io = Io {
             cx,
-            core: &core,
+            core,
             server_info,
             requests: &mut self.requests,
             timer_sessions: &mut self.timer_sessions,
@@ -446,7 +446,44 @@ impl TimelineStore {
                 if ty == "agent.provider_subagents.update" {
                     self.note_subagent_update(host_id, event);
                 }
+                if self.sessions.is_empty() {
+                    return;
+                }
+                // Each timeline stream belongs to exactly one conversation. The
+                // session still checks visibility and observation ownership.
+                let payload = &event["payload"];
+                let target = match ty {
+                    "agent_stream" | "agent.timeline.replacement" => {
+                        Some((&payload["agentId"], None))
+                    }
+                    "agent.provider_subagents.update" if payload["kind"] == "timeline" => {
+                        let Some(child) = payload["subagentId"].as_str() else {
+                            return;
+                        };
+                        Some((&payload["parentAgentId"], Some(child)))
+                    }
+                    _ => None,
+                };
+                if let Some((agent, child)) = target {
+                    if let Some(agent) = agent.as_str() {
+                        let key = SessionKey {
+                            host_id: host_id.clone(),
+                            agent_id: agent.to_owned(),
+                            subagent_id: child.map(str::to_owned),
+                        };
+                        self.with_session(cx, effects, &key, |s, io| s.on_event(io, event));
+                    }
+                    return;
+                }
                 let subscription = ty.starts_with("subscription.");
+                if !subscription
+                    && !payload["agentId"].is_string()
+                    && !payload["agent"]["id"].is_string()
+                    && !payload["parentAgentId"].is_string()
+                    && !payload["subagent"]["parentAgentId"].is_string()
+                {
+                    return;
+                }
                 let keys: Vec<_> = self
                     .sessions
                     .iter()
@@ -850,6 +887,36 @@ mod queue_recovery_tests {
                 answers[0].result.as_ref().unwrap()["locations"][0]["seq"],
                 seq
             );
+        }
+        // With both panes open, child deltas must never enter the parent
+        // timeline, and a parent delta must not be echoed into the child.
+        for (kind, payload) in [
+            (
+                "agent_stream",
+                json!({"agentId":"agent","event":{"type":"timeline",
+                "item":{"type":"assistant_message","text":"parent row"}}}),
+            ),
+            (
+                "agent.provider_subagents.update",
+                json!({"kind":"timeline",
+                "parentAgentId":"agent","subagentId":"child",
+                "item":{"type":"assistant_message","text":"child row"}}),
+            ),
+        ] {
+            store.on_core_event(
+                &mut cx,
+                &mut ui.effects,
+                &CoreEvent::HostEvent {
+                    host_id: "server".into(),
+                    event: json!({"type":kind,"payload":payload}),
+                },
+            );
+        }
+        store.flush_projections();
+        for (key, text) in [(&child, "child row"), (&parent, "parent row")] {
+            let rows = &store.sessions[key].timeline;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["item"]["text"], text);
         }
         store.set_window_visible(&mut cx, "second", false);
         assert!(

@@ -25,7 +25,7 @@ use crate::providers::api::{
 use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-pub(super) use catalog::modes as omp_modes;
+pub(crate) use launch::default_program;
 pub(super) use launch::{omp_helper_command, omp_update_command, validate_catalog_options};
 use psess_client::process::{self, CommandSpec};
 use serde_json::{Value, json};
@@ -38,7 +38,16 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MINIMUM_OMP_VERSION: semver::Version = semver::Version::new(19, 5, 0);
+pub(crate) const OMP_COMMAND_ENV: &str = "OMP_COMMAND";
+pub(crate) const MINIMUM_OMP_VERSION: semver::Version = semver::Version::new(19, 5, 0);
+
+/// An unrecognized version is distinct from a known, unsupported version.
+pub(crate) fn omp_version_supported(stdout: &[u8]) -> Option<bool> {
+    let version = std::str::from_utf8(stdout).ok()?.trim();
+    let version = version.strip_prefix("omp/").unwrap_or(version);
+    let version = semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()?;
+    Some(version.cmp_precedence(&MINIMUM_OMP_VERSION).is_ge())
+}
 
 /// The effort OMP chose for this turn is not a new user selection. State uses
 /// `configuredThinkingLevel`; change events and journal entries use `configured`.
@@ -105,35 +114,6 @@ impl JsonlProvider {
         sessions.retain(|s| s.strong_count() > 0);
         sessions.push(Arc::downgrade(session));
     }
-    async fn probe(
-        &self,
-        config: &Value,
-        cancel: CancellationToken,
-    ) -> Result<(Arc<transport::Transport>, tokio::task::JoinHandle<()>)> {
-        let context = self.context(cancel);
-        let mut command = launch::command(&self.spec, config, &context, None, None)?;
-        if self.spec.family == "omp" {
-            // A catalog/command probe must not open or lease the configured conversation.
-            launch::strip_omp_session_id(&mut command.args);
-        }
-        let (runtime, mut events) = transport::Transport::spawn(
-            command,
-            launch::timeout(&self.spec, config),
-            context.cancel.child_token(),
-        )
-        .await?;
-        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-        if self.spec.family == "omp"
-            && let Err(error) = runtime
-                .negotiate(launch::ready_timeout(&self.spec, config))
-                .await
-        {
-            runtime.close().await.ok();
-            drain.abort();
-            return Err(error);
-        }
-        Ok((runtime, drain))
-    }
     fn probe_config(&self, options: &Value) -> Value {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let cwd = if options["scope"] == "global" {
@@ -150,29 +130,6 @@ impl JsonlProvider {
         }
         config["cwd"] = json!(cwd);
         self.config(config)
-    }
-    fn executable_prefix(&self) -> Vec<String> {
-        if self.spec.command.is_empty() {
-            let env = self.environment();
-            vec![
-                env.get(if self.spec.family == "omp" {
-                    "OMP_COMMAND"
-                } else {
-                    "PI_COMMAND"
-                })
-                .cloned()
-                .or_else(|| {
-                    if self.spec.family == "pi" {
-                        env.get("PI_ACP_PI_COMMAND").cloned()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| self.spec.family.clone()),
-            ]
-        } else {
-            self.spec.command.clone()
-        }
     }
 }
 #[async_trait]
@@ -264,15 +221,21 @@ impl AgentProvider for JsonlProvider {
                 return Ok(empty_catalog());
             }
         }
-        let (runtime, drain) = refresh_activity("runtime.start", self.probe(&config, cancel))
-            .await
-            .map_err(|error| {
-                if manual {
-                    anyhow!("OMP could not start to read its refreshed model catalog")
-                } else {
-                    error
-                }
-            })?;
+        let context = self.context(cancel);
+        let stop = context.cancel.child_token();
+        let _stop = stop.clone().drop_guard();
+        let (runtime, drain) = refresh_activity("runtime.start", async {
+            let command = launch::probe_command(&self.spec, &config, &context)?;
+            launch::start_probe(command, &self.spec, &config, stop).await
+        })
+        .await
+        .map_err(|error| {
+            if manual {
+                anyhow!("OMP could not start to read its refreshed model catalog")
+            } else {
+                error
+            }
+        })?;
         let result = async {
             let (_, available) = refresh_activity(
                 "get_available_models",
@@ -320,19 +283,10 @@ impl AgentProvider for JsonlProvider {
     }
     async fn list_commands(&self, config: &Value) -> Result<Vec<Value>> {
         let config = self.probe_config(config);
-        let (runtime, drain) = self.probe(&config, CancellationToken::new()).await?;
-        let result=runtime.request(json!({"type":if self.spec.family=="omp"{"get_available_commands"}else{"get_commands"}})).await;
-        let close = runtime.close().await;
-        drain.abort();
-        let response = result?;
-        close?;
-        Ok(catalog::commands(
-            response["commands"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            self.spec.family == "omp",
-        ))
+        let context = self.context(CancellationToken::new());
+        let commands =
+            launch::probe_commands(&self.spec, &config, &context, &self.command_probes).await?;
+        Ok(catalog::commands(&commands, self.spec.family == "omp"))
     }
     async fn list_importable_sessions(&self, options: Value) -> Result<Vec<Value>> {
         let options = self.config(options);
@@ -500,24 +454,29 @@ impl AgentProvider for JsonlProvider {
         if options["force"] == true {
             self.command_probes.clear();
         }
-        let prefix = self.executable_prefix();
         let env = self.environment();
         let paths = env.get("PATH").or_else(|| env.get("Path"));
         Ok(which::which_in(
-            &prefix[0],
+            launch::program(&self.spec, &env),
             paths.map(std::ffi::OsString::from),
             std::env::current_dir()?,
         )
         .is_ok())
     }
     async fn diagnostic(&self) -> Result<String> {
-        let mut prefix = self.executable_prefix();
-        let program = prefix.remove(0);
-        let mut args = prefix;
-        args.push("--version".into());
+        let env = self.environment();
+        let program = launch::program(&self.spec, &env);
+        let args = self
+            .spec
+            .command
+            .iter()
+            .skip(1)
+            .cloned()
+            .chain(std::iter::once("--version".into()))
+            .collect();
         let output = process::run(
             CommandSpec {
-                program: program.clone(),
+                program: program.to_owned(),
                 args,
                 cwd: None,
                 env: self.spec.env.clone(),
@@ -533,17 +492,10 @@ impl AgentProvider for JsonlProvider {
                 .as_ref()
                 .ok()
                 .filter(|output| output.status == 0)
-                .and_then(|output| std::str::from_utf8(&output.stdout).ok())
-                .and_then(|version| {
-                    let version = version.trim();
-                    let version = version.strip_prefix("omp/").unwrap_or(version);
-                    semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
-                });
+                .and_then(|output| omp_version_supported(&output.stdout));
             let status = match version {
-                Some(version) if version.cmp_precedence(&MINIMUM_OMP_VERSION).is_ge() => {
-                    "supported"
-                }
-                Some(_) => "unsupported",
+                Some(true) => "supported",
+                Some(false) => "unsupported",
                 None => "unknown",
             };
             format!("\nVersion support: {status} (minimum {MINIMUM_OMP_VERSION})")
@@ -563,17 +515,20 @@ impl AgentProvider for JsonlProvider {
         let root = history::sessions_dir(
             &self.spec.family,
             &self.spec.command,
-            &self.environment(),
+            &env,
             &json!({"providerOptions":self.spec.options}),
         )
         .await?;
+        let definition = psess_protocol::providers::get_provider_definition(&self.spec.family)
+            .expect("embedded Pi/OMP provider definition");
+        let suffix = if self.spec.family == "omp" {
+            " (OMP)"
+        } else {
+            ""
+        };
         Ok(format!(
-            "{}\nCommand: {program}\nVersion: {version}{support}\nSession directory: {}",
-            if self.spec.family == "omp" {
-                "Oh My Pi (OMP)"
-            } else {
-                "Pi"
-            },
+            "{}{suffix}\nCommand: {program}\nVersion: {version}{support}\nSession directory: {}",
+            definition.label,
             root.display()
         ))
     }
@@ -615,6 +570,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn omp_draft_commands_share_only_successful_probes_until_extensions_change() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let provider = JsonlProvider::new(fixture_provider_spec(root.path()));
+        let config = json!({"cwd":root.path()});
+        let first = provider.list_commands(&config).await?;
+        let unavailable = root.path().join("catalog-unavailable");
+        std::fs::write(&unavailable, "")?;
+        assert_eq!(provider.list_commands(&config).await?, first);
+        std::fs::create_dir_all(root.path().join(".omp/extensions"))?;
+        assert!(provider.list_commands(&config).await.is_err());
+        std::fs::remove_file(unavailable)?;
+        std::fs::write(root.path().join("reload-supported"), "")?;
+        let updated = provider.list_commands(&config).await?;
+        assert!(updated.iter().any(|c| c["name"] == "reload"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn omp_diagnostic_reports_semver_support() {
         let root = tempfile::tempdir().unwrap();
         let mut fixture = fixture_provider_spec(root.path());
@@ -626,6 +599,8 @@ mod tests {
             ("echo 19.5.1", "supported"),
             ("echo omp/19.5.0+build.1", "supported"),
             ("echo omp/19.5.0-", "unknown"),
+            ("echo omp/omp/v19.8.0", "unknown"),
+            ("echo vv19.8.0", "unknown"),
             ("echo 'error loading omp/19.5.0'", "unknown"),
             ("echo omp/19.5.0; echo omp/19.5.0 >&2; exit 1", "unknown"),
         ] {

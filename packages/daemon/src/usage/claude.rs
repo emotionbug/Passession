@@ -3,6 +3,7 @@ pub(super) mod stores;
 use super::common::{
     UsageAccount, UsageRuntime, UsageScope, hash_account_key, tone, unavailable, window,
 };
+use crate::providers::claude::{external_transport, model_family_label};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -156,11 +157,6 @@ async fn claude_route(rt: &UsageRuntime, home: &Path, env: &BTreeMap<String, Str
             .into_owned(),
     }
 }
-fn enabled(value: Option<&String>) -> bool {
-    value.is_some_and(|s| {
-        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
-    })
-}
 pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Vec<UsageAccount>> {
     let (env, home) = stores::scope_env(rt, scope);
     let pi = || Route::Pi {
@@ -170,10 +166,7 @@ pub(super) async fn discover(rt: &UsageRuntime, scope: &UsageScope) -> Result<Ve
         if provider == "claude" {
             let foreign = stores::nonempty(env, "ANTHROPIC_BASE_URL")
                 .is_some_and(|s| s.trim_end_matches('/') != "https://api.anthropic.com");
-            if enabled(env.get("CLAUDE_CODE_USE_BEDROCK"))
-                || enabled(env.get("CLAUDE_CODE_USE_VERTEX"))
-                || foreign
-            {
+            if external_transport(env).is_some() || foreign {
                 return Ok(Vec::new());
             }
             vec![claude_route(rt, &home, env).await]
@@ -515,15 +508,27 @@ fn parse_scoped(entry: &Value) -> Result<Option<ScopedLimit>> {
     })
 }
 fn project(value: &Value, subscription: Option<&str>, tier: Option<&str>) -> Result<Value> {
-    ensure!(value.is_object(), "Invalid Claude usage response");
+    let fields = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Claude usage response"))?;
+    // Legacy seven_day_* keys can also refer to features, not model quotas.
+    let model_limits = fields.keys().filter_map(|field| {
+        let family = field.strip_prefix("seven_day_")?;
+        let label = match family {
+            "omelette" => "Omelette",
+            _ => model_family_label(family)?,
+        };
+        Some((field.as_str(), "", label, ""))
+    });
     let mut windows = Vec::new();
     let mut scoped = Vec::new();
     for (field, id, label, short) in [
         ("five_hour", "five_hour", "Session", "5h"),
         ("seven_day", "weekly", "Weekly", "wk"),
-        ("seven_day_opus", "", "Opus", ""),
-        ("seven_day_omelette", "", "Omelette", ""),
-    ] {
+    ]
+    .into_iter()
+    .chain(model_limits)
+    {
         let Some(data) = stores::nullable_object(value, field)? else {
             continue;
         };
@@ -641,6 +646,29 @@ fn project(value: &Value, subscription: Option<&str>, tier: Option<&str>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_weekly_limits_follow_model_families_without_counting_feature_pools() {
+        let report = project(
+            &json!({
+                "seven_day_sonnet":{"utilization":42,"resets_at":"week"},
+                "seven_day_oauth_apps":{"utilization":100},
+                "five_hour":{"utilization":15},
+                "limits":[{"kind":"weekly_scoped","percent":51,
+                    "scope":{"model":{"id":"sonnet","display_name":"Sonnet"}}}]
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        let windows = report["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["id"], "five_hour");
+        assert_eq!(windows[1]["id"], "weekly_model_sonnet");
+        assert_eq!(windows[1]["label"], "Weekly · Sonnet");
+        assert_eq!(windows[1]["usedPct"], 51.0);
+        assert_eq!(windows[1]["resetsAt"], "week");
+    }
+
     #[test]
     fn scoped_limits_reconcile_per_field_and_dimension() {
         let report = project(

@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::actions::tests::receipted_cell;
+use crate::agent::storage::atomic_json;
 use crate::providers::api::{PromptAck, PromptDeliveryError};
 use crate::state::AppState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -798,6 +799,65 @@ async fn duplicate_joins_and_conflict_is_rejected_before_runner_finishes() -> Re
     assert_eq!(hooks.validations.load(Ordering::SeqCst), 1);
     Ok(())
 }
+#[tokio::test]
+async fn unrelated_creation_and_recovery_do_not_queue_behind_a_pending_claim() -> Result<()> {
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct PendingClaim {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl CreationHooks for PendingClaim {
+        async fn exists(&self, _: &str, id: &str) -> Result<bool> {
+            if id == "blocked" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(false)
+        }
+        async fn validate_completed(&self, _: &Value) -> Result<()> {
+            bail!("No completed creations expected");
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let store = CreationReceipts::new(home.path().to_owned());
+    let hooks = PendingClaim::default();
+    let mut blocked = input("agent");
+    blocked.key = "blocked".into();
+    blocked.agent_id = Some("blocked".into());
+    let pending = store.begin(&blocked, &hooks);
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = hooks.entered.notified() => {}
+        _ = &mut pending => bail!("First claim completed before release"),
+    }
+
+    let independent = input("workspace");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let CreationAdmission::Run(mut guard) = store.begin(&independent, &hooks).await? else {
+            bail!("Unrelated creation did not run");
+        };
+        guard.begin_stage("workspace").await?;
+        let observer = store.subscribe("workspace", &independent.key, &hooks).await?;
+        assert_eq!(observer.snapshot.as_ref(), Some(guard.snapshot()));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    hooks.release.notify_one();
+    let CreationAdmission::Run(runner) = pending.await? else {
+        bail!("First claim lost ownership");
+    };
+    let mut competing = blocked.clone();
+    competing.key = "contender".into();
+    let error = store.begin(&competing, &hooks).await.err().unwrap();
+    assert_eq!(error.to_string(), "agent_id_conflict");
+    assert_eq!(runner.snapshot()["agentId"], "blocked");
+    Ok(())
+}
+
 #[tokio::test]
 async fn claims_reject_different_intents_and_survive_restart() -> Result<()> {
     let home = tempfile::tempdir()?;

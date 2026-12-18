@@ -1,8 +1,9 @@
-use super::{GitService, checkout_error, command, facts, mutations};
+use super::{GitService, checkout_error, checkout_frame, command, facts, mutations};
 use crate::transport::RequestContext;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 impl GitService {
@@ -149,9 +150,7 @@ impl GitService {
                     payload["cwd"] = json!(raw_cwd);
                     payload["requestId"] = message["requestId"].clone();
                     payload["error"] = checkout_error(&error);
-                    context
-                        .send(json!({"type":response,"payload":payload}))
-                        .await?;
+                    context.send(checkout_frame(response, payload)).await?;
                 }
             }
             return Ok(true);
@@ -215,9 +214,7 @@ impl GitService {
             payload["cwd"] = json!(raw_cwd);
         }
         payload["requestId"] = message["requestId"].clone();
-        context
-            .send(json!({"type":response,"payload":payload}))
-            .await?;
+        context.send(checkout_frame(response, payload)).await?;
         Ok(true)
     }
 
@@ -321,9 +318,12 @@ impl GitService {
             "checkout.commits.file_diff.request" => {
                 let sha = string(message, "sha")?;
                 let path = string(message, "path")?;
-                return Ok(
-                    json!({"sha":sha,"path":path,"file":super::diff::commit_file(cwd,sha,path,&env,cancel).await?,"error":null}),
-                );
+                let file = super::diff::commit_file(cwd, sha, path, &env, cancel).await?;
+                let mut payload = json!({"sha":sha,"path":path,"file":null,"error":null});
+                if let Some(file) = file {
+                    payload["file"] = file;
+                }
+                return Ok(payload);
             }
             "checkout.log.request" => {
                 let text = |key: &str| message[key].as_str().filter(|s| !s.is_empty());
@@ -590,13 +590,13 @@ impl GitService {
                 return Err(error);
             }
         };
-        let mut payload = initial.clone();
+        let mut payload = initial.as_ref().clone();
         payload["cwd"] = json!(response_cwd);
         payload["subscriptionId"] = json!(owner.response_id());
         payload["requestId"] = message["requestId"].clone();
         let bootstrap = async {
             context
-                .send(json!({"type":"subscribe_checkout_diff_response","payload":payload}))
+                .send(checkout_frame("subscribe_checkout_diff_response", payload))
                 .await?;
             owner.activate().await
         }
@@ -625,18 +625,21 @@ impl GitService {
                     .read_cached_diff(&cwd, &diff, &compare, cancel.clone())
                     .await;
                 drop(state);
-                let mut value = match next {
+                let value = match next {
                     Ok(value) => value,
-                    Err(error) => json!({"cwd":cwd,"files":[],"error":checkout_error(&error)}),
+                    Err(error) => {
+                        Arc::new(json!({"cwd":cwd,"files":[],"error":checkout_error(&error)}))
+                    }
                 };
                 if value == previous {
                     continue;
                 }
-                previous = value.clone();
-                value["cwd"] = json!(response_cwd);
-                value["subscriptionId"] = json!(owner.response_id());
+                previous = value;
+                let mut payload = previous.as_ref().clone();
+                payload["cwd"] = json!(response_cwd);
+                payload["subscriptionId"] = json!(owner.response_id());
                 if owner
-                    .emit(json!({"type":"checkout_diff_update","payload":value}))
+                    .emit(checkout_frame("checkout_diff_update", payload))
                     .await
                     .is_err()
                 {
@@ -866,6 +869,35 @@ mod tests {
             checkout.forge_generation.load(Ordering::Acquire),
             forge_generation
         );
+
+        // Another edit of a dirty file must invalidate the patch even when
+        // its summary and the public checkout status are unchanged.
+        let full = json!({"mode":"uncommitted"});
+        let before = app.git.shared_diff(&folder, &full, cancel.clone()).await?;
+        tokio::fs::write(folder.join("tracked"), "different\n").await?;
+        assert!(
+            app.git
+                .refresh_observed(&folder, paths("tracked"), cancel.clone())
+                .await?
+                .is_none()
+        );
+        assert!(all_change.has_changed()?);
+        assert!(uncommitted_change.has_changed()?);
+        let after = app.git.shared_diff(&folder, &full, cancel.clone()).await?;
+        assert_eq!(
+            before["files"][0]["hunks"][0]["lines"][2]["content"],
+            "dirty"
+        );
+        assert_eq!(
+            after["files"][0]["hunks"][0]["lines"][2]["content"],
+            "different"
+        );
+        assert_eq!(
+            app.git.read_diff(&folder, &compare, cancel.clone()).await?,
+            updated
+        );
+        all_change.borrow_and_update();
+        uncommitted_change.borrow_and_update();
 
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]).await?;
         app.git

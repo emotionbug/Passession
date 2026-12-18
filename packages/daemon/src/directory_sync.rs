@@ -72,7 +72,10 @@ impl DirectorySyncService {
         let mut collections = self.lock()?;
         collections.projects.replace_all(snapshot)?;
         let read = self.read(&collections.projects, cursor, false);
-        Ok(json!({"projects": sequenced_values(&read)?, "sync": self.metadata(&read, false)}))
+        let mut result = json!({});
+        result["projects"] = sequenced_values(&read)?;
+        result["sync"] = self.metadata(&read, false);
+        Ok(result)
     }
 
     pub fn synchronize_workspaces(
@@ -84,11 +87,12 @@ impl DirectorySyncService {
         let mut collections = self.lock()?;
         collections.workspaces.replace_all(snapshot)?;
         let read = self.read(&collections.workspaces, cursor, include_background);
-        Ok(json!({
-            "entries": sequenced_values(&read)?, "emptyProjects": [],
-            "pageInfo": {"nextCursor": null, "prevCursor": null, "hasMore": false},
-            "sync": self.metadata(&read, include_background),
-        }))
+        let mut result = json!({});
+        result["entries"] = sequenced_values(&read)?;
+        result["emptyProjects"] = Value::Array(Vec::new());
+        result["pageInfo"] = json!({"nextCursor":null,"prevCursor":null,"hasMore":false});
+        result["sync"] = self.metadata(&read, include_background);
+        Ok(result)
     }
 
     pub fn synchronize_agents(
@@ -100,11 +104,11 @@ impl DirectorySyncService {
         let mut collections = self.lock()?;
         collections.agents.replace_all(snapshot)?;
         let read = self.read(&collections.agents, cursor, include_background);
-        Ok(json!({
-            "entries": sequenced_values(&read)?,
-            "pageInfo": {"nextCursor": null, "prevCursor": null, "hasMore": false},
-            "sync": self.metadata(&read, include_background),
-        }))
+        let mut result = json!({});
+        result["entries"] = sequenced_values(&read)?;
+        result["pageInfo"] = json!({"nextCursor":null,"prevCursor":null,"hasMore":false});
+        result["sync"] = self.metadata(&read, include_background);
+        Ok(result)
     }
 
     pub fn sequence_project_update(&self, payload: Value, include_sequence: bool) -> Result<Value> {
@@ -162,18 +166,18 @@ impl DirectorySyncService {
         include_sequence: bool,
         include_background: bool,
     ) -> Result<Value> {
+        let seq = self.record_agent_update(value, id)?;
+        self.with_version(payload, include_sequence, seq, include_background)
+    }
+
+    pub(crate) fn record_agent_update(&self, value: Option<Value>, id: &str) -> Result<Option<u64>> {
         let mut collections = self.lock()?;
         if let Some(value) = value {
             collections.agents.replace(value)?;
         } else {
             collections.agents.remove(id)?;
         }
-        self.with_version(
-            payload,
-            include_sequence,
-            collections.agents.sequence_for(id),
-            include_background,
-        )
+        Ok(collections.agents.sequence_for(id))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Collections>> {
@@ -269,7 +273,7 @@ fn agent_id(value: &Value) -> Result<&str> {
         .context("Directory agent entry is missing agent.id")
 }
 
-fn sequenced_values(read: &CollectionRead<'_>) -> Result<Vec<Value>> {
+fn sequenced_values(read: &CollectionRead<'_>) -> Result<Value> {
     read.values
         .iter()
         .map(|entry| {
@@ -280,5 +284,6 @@ fn sequenced_values(read: &CollectionRead<'_>) -> Result<Vec<Value>> {
                 .insert("syncSeq".into(), Value::from(entry.seq));
             Ok(value)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
 }

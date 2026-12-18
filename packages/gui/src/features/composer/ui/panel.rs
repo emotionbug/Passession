@@ -713,8 +713,10 @@ impl ComposerPanel {
                 self.ctl().not_ready_notice = false;
             }
             let ctl = self.ctl_ref();
+            // An empty list is normal for some providers. Only a lifecycle
+            // transition or provider change warrants another command probe.
             if was_running != ctl.agent.running
-                || ctl.commands.is_empty()
+                || was_blocked != ctl.execution_blocked()
                 || ctl.command_provider != s(get(&ctl.agent.agent, "provider"))
             {
                 self.ctl().load_commands(ui);
@@ -985,7 +987,11 @@ impl ComposerPanel {
         if !submit_on_enter {
             return false;
         }
-        if ke.is_repeat || self.ctl_ref().submission_blocked(&self.ctl_ref().draft()) {
+        if ke.is_repeat
+            || self
+                .ctl_ref()
+                .submission_blocked(ui, &self.ctl_ref().draft())
+        {
             return true;
         }
         if fullscreen {
@@ -1322,7 +1328,7 @@ impl ComposerPanel {
             self.ctl().reload_daemon_config(ui);
         }
         if self.ctl_ref().is_draft() {
-            self.ctl().refresh_draft_features(ui, None);
+            self.ctl().refresh_draft_features(ui);
         }
         self.input.release_focus(cx);
         self.st.input_focused = false;
@@ -1602,8 +1608,11 @@ impl ComposerPanel {
             }
             Item::Attachment(index) => {
                 if !sending {
-                    let attachments = maps(get(&self.ctl_ref().draft(), "attachments"));
-                    if let Some(attachment) = attachments.get(index)
+                    let draft = self.ctl_ref().draft();
+                    if let Some(attachment) = list_ref(&draft["attachments"])
+                        .iter()
+                        .filter(|a| a.is_object())
+                        .nth(index)
                         && crate::features::composer::attachments::forge_labels(attachment)
                             .is_some()
                     {
@@ -1859,7 +1868,8 @@ impl ComposerPanel {
             self.input.set_empty_text(cx, placeholder);
             self.st.input_measure = None;
         }
-        let read_only = self.ctl_ref().is_draft() && self.ctl_ref().sending();
+        let ctl = self.ctl_ref();
+        let read_only = ctl.is_draft() && service::with(|svc| svc.creation_locks_input(&ctl.key));
         if self.input.is_read_only() != read_only {
             self.input.set_is_read_only(cx, read_only);
         }

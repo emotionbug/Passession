@@ -4,7 +4,7 @@ use super::super::{memory, routing, teams};
 use super::{AgentManager, RequestContext, array, clean, ensure, hash, required, text};
 use crate::providers::{
     api::{AgentProvider, EventSink, LaunchContext, ProviderSpec},
-    pi_omp::JsonlProvider,
+    pi_omp::{JsonlProvider, MINIMUM_OMP_VERSION, OMP_COMMAND_ENV, omp_version_supported},
     registry::ProviderEntry,
 };
 use crate::state::AppState;
@@ -320,18 +320,8 @@ struct Question {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("OMP 19.5 or newer is required for a tool-free question")]
+#[error("OMP {MINIMUM_OMP_VERSION} or newer is required for a tool-free question")]
 struct VersionError;
-
-fn version_supported(bytes: &[u8]) -> bool {
-    let Ok(version) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let version = version.trim();
-    let version = version.strip_prefix("omp/").unwrap_or(version);
-    semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
-        .is_ok_and(|v| v.cmp_precedence(&semver::Version::new(19, 5, 0)).is_ge())
-}
 
 impl Question {
     async fn provider(
@@ -343,10 +333,10 @@ impl Question {
         if spec.command.is_empty() {
             spec.command.push(
                 spec.env
-                    .get("OMP_COMMAND")
+                    .get(OMP_COMMAND_ENV)
                     .cloned()
-                    .or_else(|| std::env::var("OMP_COMMAND").ok())
-                    .unwrap_or_else(|| "omp".into()),
+                    .or_else(|| std::env::var(OMP_COMMAND_ENV).ok())
+                    .unwrap_or_else(|| spec.family.clone()),
             );
         }
         let version = process::run(
@@ -362,7 +352,7 @@ impl Question {
             stop,
         )
         .await?;
-        if version.status != 0 || !version_supported(&version.stdout) {
+        if version.status != 0 || omp_version_supported(&version.stdout) != Some(true) {
             return Err(VersionError.into());
         }
         spec.command
@@ -532,9 +522,9 @@ mod tests {
             assert!(!supported(&["omp".into(), arg.into()]));
         }
         assert!(supported(&["omp".into(), "--profile=work".into()]));
-        assert!(version_supported(b"omp/v19.5.0\n"));
-        assert!(!version_supported(b"19.5.0-beta.1"));
-        assert!(!version_supported(b"19.4.9"));
+        assert_eq!(omp_version_supported(b"omp/v19.5.0\n"), Some(true));
+        assert_eq!(omp_version_supported(b"19.5.0-beta.1"), Some(false));
+        assert_eq!(omp_version_supported(b"19.4.9"), Some(false));
     }
     #[test]
     fn delayed_cancel_cannot_target_a_new_question() {

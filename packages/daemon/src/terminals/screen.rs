@@ -6,7 +6,9 @@
 //! Ghostty does not model; it never attempts to emulate the display.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 
+use bytes::Bytes;
 use psess_terminal::{
     CellStyle, CellWidth, Color, Cursor, CursorShape, Emulator, Options, Row, RowCell, ThreadBound,
 };
@@ -17,6 +19,8 @@ const MAX_VISIBLE_HISTORY: usize = 500;
 
 #[derive(Debug, Default)]
 pub struct ScreenEffects {
+    /// Return the screen thread's input allocation for the raw output broadcast.
+    pub output: Bytes,
     pub replies: Vec<u8>,
     /// OSC 633;D without a status is a completion with an unknown exit code.
     pub command_finished: Vec<Option<i32>>,
@@ -39,8 +43,8 @@ impl Screen {
     }
 
     pub fn process(&mut self, bytes: &[u8]) -> ScreenEffects {
-        let bytes = bytes.to_vec();
-        self.state.call(move |state| state.process(&bytes))
+        let bytes = Bytes::copy_from_slice(bytes);
+        self.state.call(move |state| state.process(bytes))
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), psess_terminal::Error> {
@@ -129,9 +133,9 @@ impl State {
         })
     }
 
-    fn process(&mut self, bytes: &[u8]) -> ScreenEffects {
-        self.parser.advance(&mut self.extensions, bytes);
-        self.emulator.write(bytes);
+    fn process(&mut self, output: Bytes) -> ScreenEffects {
+        self.parser.advance(&mut self.extensions, &output);
+        self.emulator.write(&output);
         let current = self
             .emulator
             .title()
@@ -143,6 +147,7 @@ impl State {
             .or_else(|| (current != self.title).then(|| current.clone().unwrap_or_default()));
         self.title = current;
         ScreenEffects {
+            output,
             replies: self.emulator.take_replies(),
             command_finished: std::mem::take(&mut self.extensions.command_finished),
             title,
@@ -158,19 +163,26 @@ impl State {
 
     fn snapshot(&mut self, wrapped: bool) -> Value {
         let extent = self.extent();
-        let scrollback: Vec<Row> = (0..extent.history)
-            .map(|row| self.emulator.row(row))
-            .collect();
-        let grid: Vec<Row> = (extent.history..extent.total())
-            .map(|row| self.emulator.row(row))
-            .collect();
-        let mut state = json!({
-            "rows": extent.rows,
-            "cols": self.emulator.cols(),
-            "grid": grid.iter().map(row_json).collect::<Vec<_>>(),
-            "scrollback": scrollback.iter().map(row_json).collect::<Vec<_>>(),
-            "cursor": self.cursor_json(),
-        });
+        let snapshot_rows = |range: Range<usize>| {
+            let mut wraps = Vec::new();
+            let rows = range
+                .map(|index| {
+                    let row = self.emulator.row(index);
+                    if wrapped {
+                        wraps.push(Value::Bool(row.wrapped));
+                    }
+                    row_json(&row)
+                })
+                .collect();
+            (Value::Array(rows), Value::Array(wraps))
+        };
+        let (scrollback, scrollback_wraps) = snapshot_rows(0..extent.history);
+        let (grid, grid_wraps) = snapshot_rows(extent.history..extent.total());
+        // Move the cell trees into place; json! would serialize every cell a second time.
+        let mut state = json!({"rows": extent.rows, "cols": self.emulator.cols()});
+        state["grid"] = grid;
+        state["scrollback"] = scrollback;
+        state["cursor"] = self.cursor_json();
         if self.emulator.modes().alternate_screen {
             state["alternateScreen"] = json!(true);
         }
@@ -178,9 +190,8 @@ impl State {
             state["title"] = json!(title);
         }
         if wrapped {
-            state["gridWrapped"] = json!(grid.iter().map(|row| row.wrapped).collect::<Vec<_>>());
-            state["scrollbackWrapped"] =
-                json!(scrollback.iter().map(|row| row.wrapped).collect::<Vec<_>>());
+            state["gridWrapped"] = grid_wraps;
+            state["scrollbackWrapped"] = scrollback_wraps;
         }
         state
     }

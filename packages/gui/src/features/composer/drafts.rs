@@ -23,12 +23,12 @@ fn unconfirmed() -> String {
 
 /// `ChatDrafts.key`: `jsonEncode([serverId, workspaceId, id])`.
 pub fn draft_key(server_id: &str, workspace_id: &str, id: &str) -> String {
-    serde_json::to_string(&json!([server_id, workspace_id, id])).unwrap_or_default()
+    serde_json::to_string(&[server_id, workspace_id, id]).unwrap_or_default()
 }
 
 /// `ChatDrafts.workspaceKey`.
 pub fn workspace_key(server_id: &str, workspace_id: &str) -> String {
-    serde_json::to_string(&json!([server_id, workspace_id])).unwrap_or_default()
+    serde_json::to_string(&[server_id, workspace_id]).unwrap_or_default()
 }
 
 /// The decoded `[serverId, workspaceId, id]` identity of a draft key.
@@ -37,15 +37,6 @@ pub fn key_identity(key: &str) -> Vec<String> {
         .ok()
         .map(|value| list_ref(&value).iter().map(display).collect())
         .unwrap_or_default()
-}
-
-/// The host whose delivery owns `key`; the local creation composer ('draft') has none.
-pub fn delivery_server(key: &str) -> Option<String> {
-    let identity = key_identity(key);
-    if identity.len() != 3 || identity[2] == "draft" {
-        return None;
-    }
-    Some(identity[0].clone())
 }
 
 fn default_draft() -> Value {
@@ -149,8 +140,9 @@ pub fn agent_message_fields(agent_id: &str, message: &Value) -> Value {
     out.insert(
         "attachments".into(),
         Value::Array(
-            maps(get(message, "attachments"))
+            list_ref(get(message, "attachments"))
                 .iter()
+                .filter(|item| item.is_object())
                 .map(wire_attachment)
                 .collect(),
         ),
@@ -173,12 +165,11 @@ pub struct DraftStore {
     /// Bumped whenever some draft's pending/queue changes (timeline outgoing rows).
     outgoing_revision: u64,
     pub persistence_error: Option<String>,
-    /// Draft keys whose editor-visible fields changed since the last drain.
-    changed: HashSet<String>,
-    /// Hosts whose delivery-relevant state changed since the last drain.
+    /// Editor or attachment inbox changes since the last drain.
+    changed: bool,
+    /// Only drafts with work that a daemon event could settle: key -> (host, agent).
+    delivery_targets: HashMap<String, (String, String)>,
     delivery_changed: HashSet<String>,
-    /// Workspace inbox keys that received attachments since the last drain.
-    inbox_changed: HashSet<String>,
 }
 
 impl DraftStore {
@@ -194,18 +185,39 @@ impl DraftStore {
         self.revision
     }
 
-    /// Agent draft keys owned by `server_id`'s delivery. Creation drafts (`'draft'` ids, or
-    /// drafts marked `draft: true` by a creation composer with a generated tab id) have no
-    /// daemon agent or message receipts.
-    pub fn agent_keys_for_server(&self, server_id: &str) -> Vec<String> {
-        self.drafts
+    // Decode identities at the mutation boundary, not on every host wake or receipt.
+    fn refresh_delivery(&mut self, key: &str) {
+        let Ok([host, _, agent]) = <[String; 3]>::try_from(key_identity(key)) else {
+            return;
+        };
+        if agent == "draft" {
+            return;
+        }
+        if self.peek(key).is_some_and(|draft| {
+            draft["draft"] != true
+                && (non_empty_obj(&draft["pending"])
+                    || non_empty_obj(&draft["failedMessage"])
+                    || non_empty_list(&draft["queue"]))
+        }) {
+            self.delivery_targets
+                .insert(key.to_owned(), (host.clone(), agent));
+        } else {
+            self.delivery_targets.remove(key);
+        }
+        // The last removal must still wake delivery to release its observation.
+        self.delivery_changed.insert(host);
+    }
+
+    pub(super) fn delivery_keys(&self, host: &str, agent: Option<&str>) -> Vec<String> {
+        self.delivery_targets
             .iter()
-            .filter(|(key, draft)| {
-                delivery_server(key).as_deref() == Some(server_id)
-                    && get(draft, "draft") != &Value::Bool(true)
-            })
+            .filter(|(_, (server, id))| server == host && agent.is_none_or(|agent| id == agent))
             .map(|(key, _)| key.clone())
             .collect()
+    }
+
+    pub(super) fn delivery_agent(&self, key: &str) -> Option<&str> {
+        self.delivery_targets.get(key).map(|(_, id)| id.as_str())
     }
 
     /// Load the persisted payload (`{drafts, inbox, intents}`, object or JSON string). Editor
@@ -231,7 +243,8 @@ impl DraftStore {
         let invalid_root = !saved.is_null() && !saved.is_object();
         let invalid_drafts = saved.get("drafts").is_some_and(|value| !value.is_object());
         if invalid_root || invalid_drafts {
-            self.persistence_error = Some("Saved composer drafts have an invalid structure.".into());
+            self.persistence_error =
+                Some("Saved composer drafts have an invalid structure.".into());
             return;
         }
         // Only a decoded snapshot can authorize saves and image garbage collection.
@@ -242,30 +255,30 @@ impl DraftStore {
                     continue;
                 }
                 let mut value = Value::Object(obj(value));
-                let queue: Vec<Value> = list_ref(get(&value, "queue"))
-                    .iter()
-                    .map(|item| {
-                        let mut queued = Value::Object(obj(item));
+                if let Some(queue) = value["queue"].as_array_mut() {
+                    for queued in queue {
+                        if !queued.is_object() {
+                            *queued = json!({});
+                        }
                         if queued["state"] == "sending" {
                             queued["state"] = json!("unacknowledged");
                             queued["error"] = json!(unconfirmed());
                         } else if queued["sendNext"] == true {
                             // A restarted client cannot assume this is still the same run.
-                            hold_message(&mut queued);
+                            hold_message(queued);
                         }
-                        queued
-                    })
-                    .collect();
-                set(&mut value, "queue", Value::Array(queue));
+                    }
+                } else {
+                    value["queue"] = json!([]);
+                }
                 prune_receipts(&mut value);
                 self.replace_image_ids(key, get(&value, "images"));
                 self.drafts.insert(key.clone(), Rc::new(value));
-                self.changed.insert(key.clone());
-                if let Some(server) = delivery_server(key) {
-                    self.delivery_changed.insert(server);
-                }
+                self.changed = true;
+                self.refresh_delivery(key);
             }
         }
+        self.dirty_drafts = HashSet::new();
         if let Some(inbox) = get(saved, "inbox").as_object() {
             for (key, items) in inbox {
                 let current = self.inbox.entry(key.clone()).or_default();
@@ -275,7 +288,7 @@ impl DraftStore {
                         current.push(item);
                     }
                 }
-                self.inbox_changed.insert(key.clone());
+                self.changed = true;
             }
         }
         for intent in list_ref(get(saved, "intents")) {
@@ -294,6 +307,9 @@ impl DraftStore {
     }
 
     pub fn draft_snapshot(&mut self, key: &str) -> Rc<Value> {
+        if let Some(draft) = self.drafts.get(key) {
+            return draft.clone();
+        }
         self.draft_entry(key).clone()
     }
 
@@ -351,7 +367,9 @@ impl DraftStore {
     }
 
     pub fn update(&mut self, key: &str, fields: Value) {
-        self.dirty_drafts.insert(key.to_owned());
+        if !self.loaded {
+            self.dirty_drafts.insert(key.to_owned());
+        }
         let editor = ["text", "attachments", "images"]
             .iter()
             .any(|f| fields.get(*f).is_some());
@@ -363,7 +381,11 @@ impl DraftStore {
             "dismissedMessageIds",
         ]
         .iter()
-        .any(|f| fields.get(*f).is_some());
+        .any(|f| fields.get(*f).is_some())
+            || (fields.get("draft").is_some()
+                && self
+                    .peek(key)
+                    .is_some_and(|draft| draft["draft"] != fields["draft"]));
         if let Some(images) = fields.get("images") {
             self.replace_image_ids(key, images);
         }
@@ -447,13 +469,13 @@ impl DraftStore {
             self.intents.push(intent.to_owned());
         }
         let key = workspace_key(server_id, workspace_id);
-        let inbox = self.inbox.entry(key.clone()).or_default();
+        let inbox = self.inbox.entry(key).or_default();
         for attachment in attachments {
             if !inbox.contains(&attachment) {
                 inbox.push(attachment);
             }
         }
-        self.inbox_changed.insert(key);
+        self.changed = true;
         self.save(None, false);
     }
 
@@ -520,8 +542,9 @@ impl DraftStore {
             return;
         }
         let current = self.draft_mut(key);
-        let pending = get(current, "pending").clone();
-        if non_empty_obj(&pending) && s(get(&pending, "messageId")) != id {
+        let pending = get(current, "pending");
+        let acknowledged = s(get(pending, "messageId")) == id;
+        if non_empty_obj(pending) && !acknowledged {
             return;
         }
         // Equality of content is not ownership: identical retyping is a new edit.
@@ -535,7 +558,7 @@ impl DraftStore {
             set(current, "images", json!([]));
             set(current, "editorGeneration", json!(generation));
         }
-        if s(get(&pending, "messageId")) == id && !id.is_empty() {
+        if acknowledged && !id.is_empty() {
             remove(current, "pending");
         }
         if s(get(current, "sendErrorMessageId")) == id && !id.is_empty() {
@@ -546,6 +569,25 @@ impl DraftStore {
             self.image_ids.remove(key);
         }
         self.save(Some(key), true);
+    }
+
+    /// The fork tab is disposable only after its request succeeded and no
+    /// newer edits, shared files or pending deliveries depend on it.
+    pub(super) fn discard_empty_fork(&mut self, key: &str) -> bool {
+        let draft = self.draft(key);
+        if !s(&draft["text"]).is_empty()
+            || non_empty_list(&draft["attachments"])
+            || non_empty_list(&draft["images"])
+            || non_empty_list(&draft["queue"])
+            || non_empty_obj(&draft["pending"])
+            || non_empty_obj(&draft["failedMessage"])
+        {
+            return false;
+        }
+        self.drafts.remove(key);
+        self.image_ids.remove(key);
+        self.save(Some(key), true);
+        true
     }
 
     /// A local tombstone also guards legacy hosts, but never claims remote cancel.
@@ -672,8 +714,8 @@ impl DraftStore {
             "messageId": uuid::Uuid::new_v4().to_string(),
             "editorGeneration": get(draft, "editorGeneration").as_i64().unwrap_or(0),
             "text": s(get(draft, "text")).trim(),
-            "attachments": list(get(draft, "attachments")),
-            "images": list(get(draft, "images")),
+            "attachments": list_ref(get(draft, "attachments")),
+            "images": list_ref(get(draft, "images")),
         })
     }
 
@@ -729,12 +771,10 @@ impl DraftStore {
     fn save(&mut self, key: Option<&str>, delivery: bool) {
         self.revision += 1;
         if let Some(key) = key {
-            self.changed.insert(key.to_owned());
+            self.changed = true;
             if delivery {
                 self.outgoing_revision += 1;
-                if let Some(server) = delivery_server(key) {
-                    self.delivery_changed.insert(server);
-                }
+                self.refresh_delivery(key);
             }
         }
     }
@@ -750,12 +790,9 @@ impl DraftStore {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_ref().clone()))
             .collect();
-        let inbox: Map<String, Value> = self
-            .inbox
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
-            .collect();
-        Some(json!({"drafts": drafts, "inbox": inbox, "intents": self.intents}))
+        let mut payload = json!({"inbox":self.inbox, "intents":self.intents});
+        payload["drafts"] = Value::Object(drafts);
+        Some(payload)
     }
 
     /// Force the next `take_save` to produce a payload (a flush needs its own durable write).
@@ -768,16 +805,12 @@ impl DraftStore {
         self.saved_revision == self.revision
     }
 
-    pub fn drain_changed(&mut self) -> HashSet<String> {
+    pub fn drain_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
     }
 
     pub fn drain_delivery_changed(&mut self) -> HashSet<String> {
         std::mem::take(&mut self.delivery_changed)
-    }
-
-    pub fn drain_inbox_changed(&mut self) -> HashSet<String> {
-        std::mem::take(&mut self.inbox_changed)
     }
 
     /// Every retained image blob referenced by any draft, pending, queued or failed message.
@@ -868,6 +901,66 @@ mod image_tests {
         assert!(store.replace_preview_image("key", 0, &edited, original.clone()));
         assert_eq!(store.draft("key")["images"], json!([original, other]));
         assert!(!store.referenced_blobs().contains("edited"));
+    }
+
+    #[test]
+    fn delivery_tracks_only_unsettled_agent_drafts_across_load_and_dismissal() {
+        let mut store = DraftStore::default();
+        let key = draft_key("host", "one", "agent");
+        let failed = draft_key("host", "two", "agent");
+        let new = draft_key("host", "one", "new-tab");
+        let message = json!({"messageId":"one"});
+        store.update(&key, json!({"pending":message}));
+        store.load(&json!({"drafts":{
+            (&key):{"text":"stale"},
+            (&failed):{"failedMessage":message},
+            (&new):{"draft":true,"pending":message},
+            (draft_key("host","one","draft")):{"pending":message},
+            (draft_key("host","one","other")):{"text":"typing"},
+            (draft_key("elsewhere","one","agent")):{"pending":message}
+        }}));
+        store.dismiss(&key, "one");
+        assert_eq!(
+            store.delivery_keys("host", None),
+            std::slice::from_ref(&failed)
+        );
+        assert!(store.delivery_keys("host", Some("other")).is_empty());
+        store.drain_delivery_changed();
+        store.dismiss(&failed, "one");
+        assert!(store.delivery_keys("host", None).is_empty());
+        assert!(store.drain_delivery_changed().contains("host"));
+    }
+
+    #[test]
+    fn completed_fork_releases_only_an_empty_draft_and_keeps_concurrent_edits_on_disk() {
+        let mut store = DraftStore::default();
+        store.load(&json!({}));
+        let key = draft_key("host", "workspace", "fork");
+        for edit in [
+            json!({}),
+            json!({"text":"next"}),
+            json!({"images":[{"blobId":"photo"}]}),
+            json!({"attachments":[{"id":"new-file"}]}),
+            json!({"queue":[{"messageId":"next"}]}),
+        ] {
+            store.update(&key, json!({"text":"send","attachments":[{"contextKind":"chat_history","text":"previous"}],"images":[],"queue":[]}));
+            let submitted = store.snapshot(&key);
+            store.update(
+                &key,
+                json!({"pending":submitted, "text":"","attachments":[],"images":[]}),
+            );
+            assert!(!store.discard_empty_fork(&key));
+            store.update(&key, edit.clone());
+            store.acknowledge(&key, &submitted);
+            let empty = edit == json!({});
+            assert_eq!(store.discard_empty_fork(&key), empty);
+            let saved = store.take_save().unwrap();
+            let draft = &saved["drafts"][&key];
+            assert_eq!(draft.is_null(), empty);
+            for (field, value) in edit.as_object().unwrap() {
+                assert_eq!(&draft[field], value);
+            }
+        }
     }
 
     #[test]

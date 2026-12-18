@@ -2,20 +2,33 @@
 
 use std::collections::VecDeque;
 
+use crate::agent::timeline::Timeline;
+use anyhow::Result;
 use serde_json::{Value, json};
 
-pub(super) fn sections<'a>(items: impl DoubleEndedIterator<Item = &'a Value> + Clone) -> Value {
-    let message = |item: &'a Value| item["text"].as_str().unwrap_or("").trim();
-    let goal = items.clone().find_map(|item| {
-        (item["type"] == "user_message" && !message(item).is_empty())
-            .then(|| excerpt(message(item), 1500))
-    });
+fn message(item: &Value) -> &str {
+    item["text"].as_str().unwrap_or("").trim()
+}
+
+pub(super) fn sections(timeline: &Timeline, through: Option<i64>) -> Result<Value> {
+    let mut goal = String::new();
+    timeline.scan(&["user_message"], |row| {
+        let text = message(&row["item"]);
+        if !text.is_empty()
+            && through.is_none_or(|seq| row["seqEnd"].as_i64().is_some_and(|end| end <= seq))
+        {
+            goal = excerpt(text, 1500);
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
     let mut messages = VecDeque::with_capacity(5);
     let mut work = None;
     let mut todo = None;
-    let mut files = VecDeque::with_capacity(8);
+    let mut files = VecDeque::<String>::with_capacity(8);
     let mut tests = VecDeque::with_capacity(4);
-    for item in items.rev() {
+    timeline.scan_fork_rows(through, |row| {
+        let item = &row["item"];
         match item["type"].as_str() {
             Some(kind @ ("user_message" | "assistant_message")) if !message(item).is_empty() => {
                 if kind == "assistant_message" && work.is_none() {
@@ -30,18 +43,31 @@ pub(super) fn sections<'a>(items: impl DoubleEndedIterator<Item = &'a Value> + C
                     messages.push_front(format!("[{role}] {}", excerpt(message(item), 660)));
                 }
             }
-            Some("todo") if todo.is_none() => todo = item["items"].as_array(),
+            Some("todo") if todo.is_none() => {
+                todo = item["items"].as_array().map(|tasks| {
+                    tasks
+                        .iter()
+                        .filter(|task| task["completed"] != true && task["status"] != "completed")
+                        .filter_map(|task| {
+                            task["text"].as_str().filter(|line| !line.trim().is_empty())
+                        })
+                        .take(6)
+                        .map(|line| format!("- [ ] {}", excerpt(line, 220)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
             Some("tool_call") => {
                 let detail = &item["detail"];
                 match detail["type"].as_str() {
                     Some("edit" | "write") if item["status"] == "completed" => {
                         if let Some(path) = detail["filePath"].as_str().filter(|p| !p.is_empty())
                             && files.len() < 8
-                            && !files.contains(&path)
+                            && !files.iter().any(|file| file == path)
                         {
                             // Extra patch input can include rejected hunks. Only use the
                             // completed tool's primary projected path, not raw patch bodies.
-                            files.push_front(path);
+                            files.push_front(path.to_owned());
                         }
                     }
                     Some("shell") if tests.len() < 4 => {
@@ -65,37 +91,25 @@ pub(super) fn sections<'a>(items: impl DoubleEndedIterator<Item = &'a Value> + C
             }
             _ => {}
         }
-        if messages.len() == 5
-            && work.is_some()
-            && todo.is_some()
-            && files.len() == 8
-            && tests.len() == 4
-        {
-            break;
-        }
-    }
+        Ok(messages.len() < 5
+            || work.is_none()
+            || todo.is_none()
+            || files.len() < 8
+            || tests.len() < 4)
+    })?;
     let files_tests = files
         .into_iter()
-        .map(|path| format!("- {}", excerpt(path, 120)))
+        .map(|path| format!("- {}", excerpt(&path, 120)))
         .chain(tests)
         .collect::<Vec<_>>()
         .join("\n");
-    let unresolved = todo
-        .into_iter()
-        .flatten()
-        .filter(|task| task["completed"] != true && task["status"] != "completed")
-        .filter_map(|task| task["text"].as_str().filter(|line| !line.trim().is_empty()))
-        .take(6)
-        .map(|line| format!("- [ ] {}", excerpt(line, 220)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    json!({
-        "goal": goal.unwrap_or_default(),
+    Ok(json!({
+        "goal": goal,
         "work": work.unwrap_or_default(),
         "messages": messages.into_iter().collect::<Vec<_>>().join("\n\n"),
         "filesTests": files_tests,
-        "unresolved": unresolved,
-    })
+        "unresolved": todo.unwrap_or_default(),
+    }))
 }
 
 fn test_command(command: &str) -> bool {
@@ -164,7 +178,8 @@ mod tests {
             json!({"type":"todo","items":[]}),
             json!({"type":"user_message","text":"인계".repeat(3000)}),
         ];
-        let brief = sections(items.iter());
+        let timeline = Timeline::seed(&json!({"items":items})).unwrap();
+        let brief = sections(&timeline, None).unwrap();
         let goal = brief["goal"].as_str().unwrap();
         assert!(goal.len() <= 1500 && goal.ends_with(" […]"));
         assert_eq!(brief["unresolved"], "");

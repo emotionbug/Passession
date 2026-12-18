@@ -14,7 +14,8 @@ const IS_MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 thread_local! {
     static BASE: Vec<Value> = {
         let raw: Value = serde_json::from_str(CATALOG).expect("bundled keyboard.json is valid JSON");
-        raw.as_array().cloned().unwrap_or_default().into_iter().filter(matches_platform).collect()
+        let Value::Array(rows) = raw else { panic!("keyboard.json must contain an array") };
+        rows.into_iter().filter(matches_platform).collect()
     };
     /// `preferences.keyboardShortcuts` as last seen by a window's router, for tooltips drawn
     /// without a `UiContext` at hand.
@@ -144,39 +145,43 @@ impl FocusScope {
 #[derive(Default)]
 pub struct Router {
     bindings: Vec<Binding>,
-    candidates: Vec<Binding>,
+    candidates: Vec<usize>,
     step: usize,
-    overrides_key: String,
+    overrides: Option<Value>,
+    palette: bool,
     timeout: Timer,
 }
 
 impl Router {
     /// Rebuilds bindings when `preferences.keyboardShortcuts` changes.
     pub fn update(&mut self, preferences: &Value) {
-        let overrides = preferences
-            .get("keyboardShortcuts")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let key = overrides.to_string();
-        if key == self.overrides_key && !self.bindings.is_empty() {
-            return;
-        }
-        self.overrides_key = key;
-        self.bindings = bindings(&overrides);
-        OVERRIDES.with(|current| *current.borrow_mut() = json!({ "keyboardShortcuts": overrides }));
-        self.reset_state();
+        self.update_bindings(preferences, false);
     }
 
     /// The open palette owns keys above the shell. Mirror only its own bindings
     /// here, including user chords, without letting e.g. Close Tab through.
     pub(crate) fn update_palette(&mut self, preferences: &Value) {
-        self.update(preferences);
-        self.bindings.retain(|binding| {
-            matches!(
-                binding.action(),
-                "command-center.toggle" | "command-center.files"
-            )
-        });
+        self.update_bindings(preferences, true);
+    }
+
+    fn update_bindings(&mut self, preferences: &Value, palette: bool) {
+        let overrides = &preferences["keyboardShortcuts"];
+        if self.overrides.as_ref() == Some(overrides) && self.palette == palette {
+            return;
+        }
+        self.palette = palette;
+        self.overrides = Some(overrides.clone());
+        self.bindings = bindings(overrides);
+        if palette {
+            self.bindings.retain(|binding| {
+                matches!(
+                    binding.action(),
+                    "command-center.toggle" | "command-center.files"
+                )
+            });
+        }
+        OVERRIDES.with(|current| *current.borrow_mut() = json!({ "keyboardShortcuts": overrides }));
+        self.reset_state();
     }
 
     fn reset_state(&mut self) {
@@ -233,32 +238,36 @@ impl Router {
         }
         let initial = self.step == 0;
         let step = self.step;
-        let pool = if initial {
-            &self.bindings
-        } else {
-            &self.candidates
+        // Candidates are indices into the current bindings. Preference changes
+        // reset the chord, so no catalog JSON or parsed chords need to be copied.
+        let mut completed = None;
+        let mut advance = |index: usize| {
+            let b = &self.bindings[index];
+            if b.chord.len() <= step
+                || !step_matches(&b.chord[step], event)
+                || (event.is_repeat
+                    && b.data.get("repeat") == Some(&Value::Bool(false))
+                    && b.chord.len() == step + 1)
+                || !Self::enabled(b, focus_scope, command_center)
+            {
+                return false;
+            }
+            if b.chord.len() == step + 1 {
+                completed.get_or_insert(index);
+                return false;
+            }
+            true
         };
-        let matches: Vec<Binding> = pool
-            .iter()
-            .filter(|b| {
-                b.chord.len() > step
-                    && step_matches(&b.chord[step], event)
-                    && !(event.is_repeat
-                        && b.data.get("repeat") == Some(&Value::Bool(false))
-                        && b.chord.len() == step + 1)
-                    && Self::enabled(b, focus_scope, command_center)
-            })
-            .cloned()
-            .collect();
-        let advancing: Vec<Binding> = matches
-            .iter()
-            .filter(|b| b.chord.len() > step + 1)
-            .cloned()
-            .collect();
-        let completed = matches.iter().find(|b| b.chord.len() == step + 1).cloned();
-        if let Some(binding) = completed
-            && (!initial || advancing.is_empty())
+        if initial {
+            self.candidates
+                .extend((0..self.bindings.len()).filter(|&i| advance(i)));
+        } else {
+            self.candidates.retain(|&i| advance(i));
+        }
+        if let Some(index) = completed
+            && (!initial || self.candidates.is_empty())
         {
+            let binding = &self.bindings[index];
             let payload = j::object(&binding.data, "payload");
             let mut args = Map::new();
             match j::text(payload, "type") {
@@ -279,20 +288,20 @@ impl Router {
             if j::text(payload, "type") == "message-input" {
                 action = format!("message-input.{}", j::text(payload, "kind"));
             }
+            let pass_through = binding.data.get("preventDefault") == Some(&Value::Bool(false));
             self.reset(cx);
             return Some(Some(Dispatch {
                 action,
                 args: Value::Object(args),
-                pass_through: binding.data.get("preventDefault") == Some(&Value::Bool(false)),
+                pass_through,
             }));
         }
-        if advancing.is_empty() {
+        if self.candidates.is_empty() {
             let was_chording = !initial;
             self.reset(cx);
             // A key that does not continue a pending chord only resets it.
             return if was_chording { Some(None) } else { None };
         }
-        self.candidates = advancing;
         self.step += 1;
         cx.stop_timer(self.timeout);
         self.timeout = cx.start_timeout(1.5);
@@ -519,10 +528,7 @@ pub fn format_combo(combo: &str) -> String {
 
 /// The effective combo of the first binding with `help.id == help_id`.
 pub fn label_for_help_id(preferences: &Value, help_id: &str) -> Option<String> {
-    let overrides = preferences
-        .get("keyboardShortcuts")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let overrides = &preferences["keyboardShortcuts"];
     BASE.with(|base| {
         let binding = base
             .iter()
@@ -604,10 +610,7 @@ pub const SECTIONS: [(&str, &str); 5] = [
 
 /// Rows of the shortcut help dialog: (section title key, [(label, effective combo)]).
 pub fn help_rows(preferences: &Value, query: &str) -> Vec<(String, Vec<(String, String)>)> {
-    let overrides = preferences
-        .get("keyboardShortcuts")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let overrides = &preferences["keyboardShortcuts"];
     let query = query.trim().to_lowercase();
     BASE.with(|base| {
         let mut sections = Vec::new();
@@ -721,6 +724,38 @@ mod tests {
                 .iter()
                 .any(|b| b.action() == "workspace.tab.close.current")
         );
+    }
+
+    #[test]
+    fn a_shared_prefix_waits_for_the_chord_and_rebinding_discards_candidates() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut router = Router::default();
+        let binding = |action: &str, combo: &str| Binding {
+            data: json!({"action": action}),
+            chord: parse_combo(combo).unwrap(),
+        };
+        router.bindings = vec![
+            binding("single", "Ctrl+K"),
+            binding("left", "Ctrl+K G"),
+            binding("right", "Ctrl+K L"),
+        ];
+        let prefix = key(KeyCode::KeyK, true, false);
+        let end = key(KeyCode::KeyL, false, false);
+        assert_eq!(
+            router.handle_key(&mut cx, &prefix, "workspace", false),
+            Some(None)
+        );
+        let action = router
+            .handle_key(&mut cx, &end, "workspace", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.action, "right");
+        assert_eq!(
+            router.handle_key(&mut cx, &prefix, "workspace", false),
+            Some(None)
+        );
+        router.update_palette(&Value::Null);
+        assert_eq!(router.handle_key(&mut cx, &end, "workspace", false), None);
     }
 
     #[test]

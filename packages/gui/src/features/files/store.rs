@@ -22,7 +22,7 @@ use psess_gui_core::CoreEvent;
 use psess_gui_platform::{PlatformAction, PlatformValue};
 use serde_json::{Value, json};
 
-use super::explorer::{Entry, ExplorerCmd, ExplorerPreferences, ExplorerState, Listing};
+use super::explorer::{Entry, ExplorerCmd, ExplorerPreferences, ExplorerState};
 use super::handle::{FileVersion, HandleCmd};
 use super::host;
 #[cfg(not(target_arch = "wasm32"))]
@@ -398,8 +398,8 @@ impl Store {
         self.pump(cx, ui);
     }
 
-    fn classify(&mut self, ui: &UiContext, id: u64, generation: u64, value: Value) {
-        let version = FileVersion::from_json(value.get("initial").unwrap_or(&value));
+    fn classify(&mut self, ui: &UiContext, id: u64, generation: u64, value: &Value) {
+        let version = FileVersion::from_json(value.get("initial").unwrap_or(value));
         let Some(entry) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -733,7 +733,7 @@ impl Store {
         owner: &str,
         cwd: &str,
         action: EntryAction,
-        result: Result<Value, String>,
+        result: Result<&Value, String>,
     ) {
         self.busy.remove(owner);
         let (failed_key, action_name) = match &action {
@@ -766,7 +766,7 @@ impl Store {
                 .get("error")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or_else(|| service::payload_error(&payload, action_name))
+                .or_else(|| service::payload_error(payload, action_name))
                 .unwrap_or_else(|| t(failed_key));
             host::toast(ui, message, true);
             return;
@@ -935,7 +935,7 @@ impl Store {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn on_transfer(&mut self, ui: &mut UiContext, id: u64, result: Result<Value, String>) {
+    fn on_transfer(&mut self, ui: &mut UiContext, id: u64, result: Result<&Value, String>) {
         let Some(index) = self.transfers.iter().position(|t| t.id == id) else {
             return;
         };
@@ -983,7 +983,7 @@ impl Store {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn on_transfer(&mut self, ui: &mut UiContext, id: u64, result: Result<Value, String>) {
+    fn on_transfer(&mut self, ui: &mut UiContext, id: u64, result: Result<&Value, String>) {
         let Some(index) = self.transfers.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1273,7 +1273,7 @@ impl Store {
                         continue;
                     };
                     changed = true;
-                    let result = result.clone().map_err(|e| e.message.clone());
+                    let result = result.as_ref().map_err(|e| e.message.clone());
                     self.on_response(ui, request_id, pending, result);
                 }
                 CoreEvent::HostEvent { host_id, event } => {
@@ -1390,7 +1390,7 @@ impl Store {
         ui: &mut UiContext,
         request_id: &str,
         pending: Pending,
-        result: Result<Value, String>,
+        result: Result<&Value, String>,
     ) {
         match pending {
             Pending::Observe(id, generation) => match result {
@@ -1466,8 +1466,8 @@ impl Store {
             Pending::Write(id, job) => {
                 if let Some(e) = self.sessions.get_mut(&id) {
                     let outcome = result.and_then(|payload| {
-                        service::write_result(&payload).ok_or_else(|| {
-                            service::payload_error(&payload, "fs.file.write.request")
+                        service::write_result(payload).ok_or_else(|| {
+                            service::payload_error(payload, "fs.file.write.request")
                                 .unwrap_or_else(|| "Save was not acknowledged".to_owned())
                         })
                     });
@@ -1482,27 +1482,28 @@ impl Store {
                 let Some(state) = self.explorers.get_mut(&owner) else {
                     return;
                 };
-                let listed = result.and_then(|payload| {
+                let directory = result.and_then(|payload| {
                     if let Some(error) = payload.get("error").and_then(Value::as_str) {
                         return Err(error.to_owned());
                     }
-                    let directory = payload
+                    payload
                         .get("directory")
                         .filter(|d| d.is_object())
-                        .ok_or_else(|| l("Directory listing unavailable").to_owned())?;
-                    Ok(Listing {
-                        entries: directory
-                            .get("entries")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default(),
-                        absolute: directory
-                            .get("absolutePath")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
+                        .ok_or_else(|| l("Directory listing unavailable").to_owned())
                 });
-                state.on_listed(&path, generation, listed);
+                let absolute = directory
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .and_then(|d| d.get("absolutePath"))
+                    .and_then(Value::as_str);
+                let entries = directory.map(|d| {
+                    d.get("entries")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                });
+                state.finish_listing(&path, generation, entries, absolute);
             }
             Pending::Entry { owner, cwd, action } => {
                 self.on_entry(ui, &owner, &cwd, action, result)

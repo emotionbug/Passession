@@ -2,9 +2,10 @@ use super::Timeline;
 use crate::providers::api::HistoryCoverage;
 use crate::providers::pi_omp::{OMP_USER_PREFIX, omp_user_digest};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, Rows, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 /// The OMP journal has no RPC stream marker. It is an identity, not
@@ -84,6 +85,15 @@ fn omp_locator(row: &Value) -> Option<(&str, &str)> {
         .split_once(':')
 }
 
+fn history_blocks(item: &Value) -> impl Iterator<Item = &Value> {
+    item["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| crate::providers::prompt::is_chat_history(block))
+        .map(|block| &block["text"])
+}
+
 /// A handoff used to display the two prompt blocks concatenated. Only accept
 /// the provider's separator at this boundary and with the same native locator.
 fn same_submission(row: &Value, replay: &Value) -> bool {
@@ -99,7 +109,8 @@ fn same_submission(row: &Value, replay: &Value) -> bool {
         return false;
     }
     if item["text"] == next["text"] {
-        return true;
+        // The same operator prompt in two different forks is not the same submission.
+        return history_blocks(item).eq(history_blocks(next));
     }
     if omp_locator(row).is_none() || row["providerMessageId"] != replay["providerMessageId"] {
         return false;
@@ -326,6 +337,15 @@ fn append_reconciled(timeline: &mut Timeline, row: Value, staged: bool) -> Resul
     }
 }
 
+fn next_edit(rows: &mut Rows<'_>) -> Result<Option<(usize, Value)>> {
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let position = usize::try_from(row.get::<_, i64>(0)?)?;
+    let value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+    Ok(Some((position, value)))
+}
+
 fn same_content(left: &Value, right: &Value) -> bool {
     if left["type"] == "compaction"
         && left["trigger"].is_string()
@@ -405,7 +425,8 @@ impl Timeline {
              PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
              CREATE TABLE restores(position INTEGER PRIMARY KEY, row_json TEXT NOT NULL);
              CREATE TABLE notices(ordinal INTEGER PRIMARY KEY, position INTEGER, row_json TEXT NOT NULL);
-             CREATE INDEX notice_position ON notices(position, ordinal);",
+             CREATE INDEX notice_position ON notices(position, ordinal);
+             BEGIN;",
         )?;
         let mut candidates = ReplayIndex::default();
         let mut moderated = HashMap::<String, usize>::new();
@@ -434,6 +455,8 @@ impl Timeline {
         let mut accepted = true;
         let mut position = 0;
         let mut joined_until = None;
+        let mut pending_notices = false;
+        let mut save_restore = edits.prepare("INSERT INTO restores VALUES (?1, ?2)")?;
         previous.scan(&[], |row| {
             let old_index = position;
             position += 1;
@@ -480,7 +503,7 @@ impl Timeline {
                 return Ok(true);
             }
             let mut resolved = HashSet::new();
-            let mut exact = None;
+            let mut exact_row = None;
             if !retain_todo {
                 for key in keys(&row) {
                     let mut candidate = candidates.unique.get(&key).copied().flatten();
@@ -500,10 +523,11 @@ impl Timeline {
                     }
                     if let Some(index) = candidate {
                         if key.starts_with("content:") {
-                            if !same_content(item, &self.history_row(index)?["item"]) {
+                            let native = self.history_row(index)?;
+                            if !same_content(item, &native["item"]) {
                                 continue;
                             }
-                            exact = Some(index);
+                            exact_row = Some((index, native));
                         }
                         resolved.insert(index);
                     }
@@ -517,17 +541,23 @@ impl Timeline {
                     }
                 } else if let Some((thought, end)) = joined_thought(previous, &row, old_index)? {
                     let key = format!("content:{}", content_digest(&thought));
-                    if let Some(&Some(index)) = candidates.unique.get(&key)
-                        && same_content(&thought, &self.history_row(index)?["item"])
-                    {
-                        exact = Some(index);
-                        resolved.insert(index);
-                        joined_until = Some(end);
-                        joined = Some(thought);
+                    if let Some(&Some(index)) = candidates.unique.get(&key) {
+                        let native = self.history_row(index)?;
+                        if same_content(&thought, &native["item"]) {
+                            exact_row = Some((index, native));
+                            resolved.insert(index);
+                            joined_until = Some(end);
+                            joined = Some(thought);
+                        }
                     }
                 }
             }
             let item = joined.as_ref().unwrap_or(item);
+            let native_row = |index| match &exact_row {
+                Some((position, row)) if *position == index => Ok(Cow::Borrowed(row.as_ref())),
+                _ => self.history_row(index),
+            };
+            let exact = exact_row.as_ref().map(|(index, _)| *index);
             let matched = redaction
                 .or_else(|| (resolved.len() == 1).then(|| *resolved.iter().next().unwrap()));
             if !allow_removal && let Some(index) = matched {
@@ -556,7 +586,7 @@ impl Timeline {
                     && item["type"] == "tool_call"
                     && row["turnId"].is_string()
                 {
-                    let next = self.history_row(index)?;
+                    let next = native_row(index)?;
                     if next["turnId"].is_string() && row["turnId"] != next["turnId"] {
                         accepted = false;
                         return Ok(false);
@@ -585,18 +615,19 @@ impl Timeline {
             }
             match matched.filter(|index| used.insert(*index)) {
                 Some(index) => {
-                    let inserted = edits.execute(
-                        "UPDATE notices SET position = ?1 WHERE position IS NULL",
-                        [index as i64],
-                    )?;
-                    if inserted != 0 {
-                        let anchor = self.history_row(index)?;
+                    if pending_notices {
+                        let inserted = edits.execute(
+                            "UPDATE notices SET position = ?1 WHERE position IS NULL",
+                            [index as i64],
+                        )?;
+                        pending_notices = false;
+                        let anchor = native_row(index)?;
                         insertions.extend(std::iter::repeat_n(
                             super::num(&anchor, "seqStart"),
                             inserted,
                         ));
                     }
-                    let mut restore = json!({"item":{}});
+                    let mut restore = Value::Null;
                     for key in ["turnId", "providerMessageId"] {
                         if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
                             restore[key] = value.clone();
@@ -619,10 +650,10 @@ impl Timeline {
                             restore["item"][key] = value.clone();
                         }
                     }
-                    edits.execute(
-                        "INSERT INTO restores VALUES (?1, ?2)",
-                        params![index as i64, serde_json::to_string(&restore)?],
-                    )?;
+                    if !restore.is_null() {
+                        save_restore
+                            .execute(params![index as i64, serde_json::to_string(&restore)?])?;
+                    }
                 }
                 None if allow_removal => {}
                 None if complete
@@ -633,6 +664,7 @@ impl Timeline {
                         "INSERT INTO notices(position, row_json) VALUES (NULL, ?1)",
                         [serde_json::to_string(row.as_ref())?],
                     )?;
+                    pending_notices = true;
                 }
                 None => {
                     accepted = false;
@@ -656,7 +688,7 @@ impl Timeline {
                 && tail["item"] == previous.history_row(last)?["item"]
             {
                 end -= 1;
-            } else {
+            } else if pending_notices {
                 // An unanchored checkpoint snapshot must come before a newer
                 // journal list, or it would replace the new list on resume.
                 let count = edits.execute(
@@ -664,14 +696,18 @@ impl Timeline {
                     [(end - 1) as i64],
                 )?;
                 insertions.extend(std::iter::repeat_n(super::num(&tail, "seqStart"), count));
+                pending_notices = false;
             }
         }
         drop(candidates);
         drop(used);
-        edits.execute(
-            "UPDATE notices SET position = ?1 WHERE position IS NULL",
-            [end as i64],
-        )?;
+        if pending_notices {
+            edits.execute(
+                "UPDATE notices SET position = ?1 WHERE position IS NULL",
+                [end as i64],
+            )?;
+        }
+        edits.execute_batch("COMMIT")?;
         let staged = self.storage.is_some();
         let mut rebuilt = if staged {
             Self::history_stage()?
@@ -687,55 +723,64 @@ impl Timeline {
         let shifted = |seq: i64| seq + insertions.partition_point(|&at| at <= seq) as i64;
         let mut shift = 0i64;
         let mut index = 0;
+        // A steer can match out of order. Merge each indexed edit stream in
+        // replay order instead of probing both tables for every replayed row.
+        let mut restores =
+            edits.prepare("SELECT position, row_json FROM restores ORDER BY position")?;
         let mut notices =
-            edits.prepare("SELECT row_json FROM notices WHERE position = ?1 ORDER BY ordinal")?;
+            edits.prepare("SELECT position, row_json FROM notices ORDER BY position, ordinal")?;
+        let mut restores = restores.query([])?;
+        let mut notices = notices.query([])?;
+        let mut restore = next_edit(&mut restores)?;
+        let mut notice = next_edit(&mut notices)?;
+        let mut append_notices =
+            |rebuilt: &mut Timeline, at, anchor: Option<&Value>| -> Result<()> {
+                while let Some((_, mut retained)) = notice.take_if(|(position, _)| *position == at)
+                {
+                    let seq = anchor.map_or(rebuilt.next_seq, |row| super::num(row, "seqStart"));
+                    retained["seq"] = json!(seq + shift);
+                    for key in ["seqStart", "seqEnd", "sourceSeqRanges", "collapsed"] {
+                        retained.as_object_mut().unwrap().remove(key);
+                    }
+                    append_reconciled(rebuilt, retained, staged)?;
+                    shift += 1;
+                    notice = next_edit(&mut notices)?;
+                }
+                Ok(())
+            };
         self.scan(&[], |source| {
             if index == end {
                 return Ok(false);
             }
             let mut row = source.into_owned();
-            let restore: Option<String> = edits
-                .query_row(
-                    "SELECT row_json FROM restores WHERE position = ?1",
-                    [index as i64],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(restore) = restore {
-                let restore: Value = serde_json::from_str(&restore)?;
+            if let Some((_, mut patch)) = restore.take_if(|(position, _)| *position == index) {
                 for key in ["turnId", "providerMessageId"] {
-                    if let Some(value) = restore.get(key) {
-                        row[key] = value.clone();
+                    if let Some(value) = patch.get_mut(key) {
+                        row[key] = value.take();
                     }
                 }
-                if let Some(metadata) = restore.get("streamIdentity")
+                if let Some(metadata) = patch.get_mut("streamIdentity")
                     && row["item"].get("metadata").is_none()
                 {
-                    row["item"]["metadata"] = metadata.clone();
+                    row["item"]["metadata"] = metadata.take();
                 }
-                if let Some(request) = restore.get("ompRequest").and_then(Value::as_object) {
+                if let Some(Value::Object(request)) = patch.get_mut("ompRequest") {
                     // Some journals retain counts but omit the live timing, or vice versa.
                     // A recorded value, including zero, always wins over the checkpoint.
                     for (key, value) in request {
                         if row["item"]["ompRequest"].get(key).is_none() {
-                            row["item"]["ompRequest"][key] = value.clone();
+                            row["item"]["ompRequest"][key] = value.take();
                         }
                     }
                 }
-                for (key, value) in restore["item"].as_object().unwrap() {
-                    row["item"][key] = value.clone();
+                if let Some(Value::Object(fields)) = patch.get_mut("item") {
+                    for (key, value) in fields {
+                        row["item"][key] = value.take();
+                    }
                 }
+                restore = next_edit(&mut restores)?;
             }
-            let mut retained = notices.query([index as i64])?;
-            while let Some(notice) = retained.next()? {
-                let mut notice: Value = serde_json::from_str(notice.get_ref(0)?.as_str()?)?;
-                notice["seq"] = json!(super::num(&row, "seqStart") + shift);
-                for key in ["seqStart", "seqEnd", "sourceSeqRanges", "collapsed"] {
-                    notice.as_object_mut().unwrap().remove(key);
-                }
-                append_reconciled(&mut rebuilt, notice, staged)?;
-                shift += 1;
-            }
+            append_notices(&mut rebuilt, index, Some(&row))?;
             if !insertions.is_empty() {
                 for key in ["seq", "seqStart", "seqEnd"] {
                     row[key] = json!(shifted(super::num(&row, key)));
@@ -750,16 +795,7 @@ impl Timeline {
             index += 1;
             Ok(true)
         })?;
-        let mut retained = notices.query([end as i64])?;
-        while let Some(notice) = retained.next()? {
-            let mut notice: Value = serde_json::from_str(notice.get_ref(0)?.as_str()?)?;
-            notice["seq"] = json!(rebuilt.next_seq + shift);
-            for key in ["seqStart", "seqEnd", "sourceSeqRanges", "collapsed"] {
-                notice.as_object_mut().unwrap().remove(key);
-            }
-            append_reconciled(&mut rebuilt, notice, staged)?;
-            shift += 1;
-        }
+        append_notices(&mut rebuilt, end, None)?;
         rebuilt.next_seq += shift;
         *self = rebuilt;
         Ok(true)
@@ -845,6 +881,53 @@ mod tests {
                 ])
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_replay_streams_sparse_edits_across_the_resident_boundary() -> Result<()> {
+        use super::super::{RESIDENT_ROWS, storage};
+
+        let mut previous = Timeline::new();
+        let mut replay = Timeline::history_stage()?;
+        let turn = json!({"turnId":"turn"});
+        let notice = |text| json!({"type":"notification","text":text});
+        previous.append(notice("first"), &turn);
+        previous.append(notice("second"), &turn);
+        for (id, options) in [("early", turn.clone()), ("no-restore", json!({}))] {
+            let tool = json!({"type":"tool_call","callId":id,"status":"completed"});
+            previous.append(tool.clone(), &options);
+            replay.append_history_item(tool, &options)?;
+        }
+        for i in 2..RESIDENT_ROWS {
+            replay
+                .append_history_item(json!({"type":"user_message","text":i.to_string()}), &turn)?;
+        }
+        let mut prompt = json!({"type":"user_message","text":"last","messageId":"native"});
+        replay.append_history_item(prompt.clone(), &json!({}))?;
+        previous.append(notice("before prompt"), &turn);
+        prompt["clientMessageId"] = json!("client");
+        prompt["attachments"] = json!([{"type":"text","text":"kept"}]);
+        previous.append(prompt.clone(), &turn);
+        previous.append(notice("tail"), &turn);
+
+        storage::take_read_counts();
+        assert!(replay.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        // The evicted tool is read once each for indexing, matching and rebuilding.
+        // Turn verification and both notice anchors reuse the exact match.
+        assert!(storage::take_read_counts().0 <= 3);
+        let rows = replay.all_rows()?;
+        assert_eq!(rows[0]["item"], notice("first"));
+        assert_eq!(rows[1]["item"], notice("second"));
+        assert_eq!(rows[2]["item"]["callId"], "early");
+        assert_eq!(rows[3]["item"]["callId"], "no-restore");
+        assert_eq!(rows[RESIDENT_ROWS + 2]["item"], notice("before prompt"));
+        assert_eq!(rows[RESIDENT_ROWS + 3]["item"], prompt);
+        assert_eq!(rows[RESIDENT_ROWS + 4]["item"], notice("tail"));
+        for (position, row) in rows.iter().enumerate() {
+            assert_eq!(row["seq"], position + 1);
+        }
+        assert_eq!(replay.next_seq(), rows.len() as i64 + 1);
         Ok(())
     }
 
@@ -1011,6 +1094,41 @@ mod tests {
         let mut replay = Timeline::new();
         replay.append(thought("checking A then B"), &json!({}));
         assert!(!replay.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_replay_restores_the_operator_identity_only_for_the_same_history() -> Result<()> {
+        let attached = |text| {
+            crate::activity::build_fork_context(&json!({"rows":[
+                {"seq":1,"item":{"type":"assistant_message","text":text}}
+            ]}))
+            .map(|mut result| result["attachment"].take())
+        };
+        let history = attached("first answer")?;
+        let mut previous = Timeline::new();
+        let locator = json!({"providerMessageId":"omp:user:2:fork","turnId":"turn"});
+        previous.append(
+            json!({"type":"user_message","text":"continue","clientMessageId":"client",
+            "messageId":"client","attachments":[history]}),
+            &locator,
+        );
+        let replay = |attachment: &Value| -> Result<Timeline> {
+            let mut replay = Timeline::history_stage()?;
+            let echo = json!({"type":"user_message","messageId":"native",
+                "text":format!("{}\n\ncontinue", attachment["text"].as_str().unwrap())});
+            for item in crate::agent::notifications::project_agent_messages(&echo) {
+                replay.append_history_item(item, &locator)?;
+            }
+            Ok(replay)
+        };
+        let mut same = replay(&history)?;
+        assert!(same.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
+        let row = same.submitted_user_message("client")?.unwrap();
+        assert_eq!(row["item"]["text"], "continue");
+        assert_eq!(row["item"]["attachments"][0], history);
+        let mut different = replay(&attached("different answer")?)?;
+        assert!(!different.reconcile_history(&previous, HistoryCoverage::Complete, false)?);
         Ok(())
     }
 

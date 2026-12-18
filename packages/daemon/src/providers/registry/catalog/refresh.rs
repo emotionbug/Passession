@@ -175,22 +175,14 @@ async fn assemble(
         && !(entry.manual_catalog() && options["force"] == true)
     {
         let models = replacement.as_ref().map_err(|error| anyhow!("{error}"))?;
-        let cwd = if options["scope"] == "workspace" {
-            options["cwd"].clone()
+        let native =
+            refresh_activity("default-mode", entry.client.resolve_catalog_modes(cancel)).await?;
+        let mut catalog = json!({"models":models});
+        if let Some(native) = native {
+            catalog["defaultModeId"] = json!(native.default_id);
+            catalog["modes"] = Value::Array(native.available().map(|mode| json!(mode)).collect());
         } else {
-            json!(std::env::current_dir()?)
-        };
-        let default_mode = refresh_activity(
-            "default-mode",
-            entry.client.resolve_default_mode(
-                json!({"config": {"provider": entry.spec.id, "cwd": cwd}}),
-                cancel,
-            ),
-        )
-        .await?;
-        let mut catalog = json!({"models": models, "modes": modes});
-        if let Some(mode) = default_mode {
-            catalog["defaultModeId"] = json!(mode);
+            catalog["modes"] = json!(modes);
         }
         catalog
     } else {

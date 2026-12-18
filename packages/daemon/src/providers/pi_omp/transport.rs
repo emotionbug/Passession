@@ -180,6 +180,14 @@ fn request_failure(id: &str, source: anyhow::Error, may_have_been_sent: bool) ->
     }
 }
 type Reply = Result<Value>;
+
+/// OMP's bundled extension registers before ready. Keep its announcement
+/// separate from replay frames, which a mode handoff deliberately discards.
+pub(super) struct OmpStartup {
+    pub controls: Value,
+    pub account: oneshot::Receiver<Value>,
+}
+
 pub struct Transport {
     pub process: Arc<ManagedProcess>,
     pending: Mutex<HashMap<String, PendingReply>>,
@@ -191,6 +199,7 @@ pub struct Transport {
     timeout: Duration,
     host_tools: Mutex<Weak<super::host_tools::Router>>,
     child_messages: OnceLock<bool>,
+    omp_startup: Mutex<Option<OmpStartup>>,
 }
 impl Transport {
     pub async fn spawn(
@@ -223,6 +232,7 @@ impl Transport {
             timeout,
             host_tools: Mutex::new(Weak::new()),
             child_messages: OnceLock::new(),
+            omp_startup: Mutex::new(None),
         });
         // Cancellation means "stop the process", never "discard its output": the
         // reader drains stdout to EOF and the event queue delivers every accepted
@@ -236,6 +246,8 @@ impl Transport {
         tokio::spawn(async move {
             let mut input = LineReader::new(stdout);
             let mut decoder = Decoder::default();
+            let mut account_reply: Option<oneshot::Sender<Value>> = None;
+            let mut announced = false;
             loop {
                 let result = tokio::select! {
                     _ = reader_stop.cancelled() => break,
@@ -280,6 +292,30 @@ impl Transport {
                 input.clear_line();
                 match decoded {
                     Ok(Some(mut frame)) => {
+                        if (!announced || account_reply.is_some())
+                            && frame["type"] == "extension_ui_request"
+                            && frame["method"] == "notify"
+                            && let Some(key) = extension.as_deref()
+                            && let Some(payload) = frame["message"]
+                                .as_str()
+                                .and_then(|text| text.strip_prefix("PSESS_COMMAND_RESULT "))
+                            && payload.contains(key)
+                            && let Ok(value) = serde_json::from_str::<Value>(payload)
+                            && value["requestId"] == key
+                        {
+                            if !announced && value["controls"].is_object() {
+                                announced = true;
+                                let (send, account) = oneshot::channel();
+                                account_reply = Some(send);
+                                *reader.omp_startup.lock().unwrap() =
+                                    Some(OmpStartup { controls: value, account });
+                            } else if value.get("result").is_some()
+                                && let Some(reply) = account_reply.take()
+                            {
+                                let _ = reply.send(value);
+                            }
+                            continue;
+                        }
                         if frame["type"] == "psess_omp_child" {
                             let Some(key) = extension.as_deref() else {
                                 continue;
@@ -425,6 +461,10 @@ impl Transport {
     /// announcement must not duplicate messages already sent by native events.
     pub(super) fn use_child_messages(&self) -> bool {
         *self.child_messages.get_or_init(|| false)
+    }
+
+    pub(super) fn take_omp_startup(&self) -> Option<OmpStartup> {
+        self.omp_startup.lock().unwrap().take()
     }
 
     pub(super) fn set_host_tools(&self, router: Weak<super::host_tools::Router>) {

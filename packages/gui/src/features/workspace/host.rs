@@ -37,45 +37,37 @@ impl Connection {
 }
 
 thread_local! {
-    /// server_info and connection facts learned from core events, for hosts whose state
-    /// entry does not (yet) carry them.
+    /// Features and connection state for hosts whose state entry does not yet carry them.
     static LEARNED: RefCell<HashMap<String, (Connection, Value)>> = RefCell::new(HashMap::new());
 }
 
-/// Records `Connected`/`Disconnected` facts from an event batch. Cheap; call once per batch.
-pub fn learn(events: &[CoreEvent]) {
-    if events.is_empty() {
-        return;
-    }
-    LEARNED.with(|learned| {
-        let mut learned = learned.borrow_mut();
-        for event in events {
-            match event {
-                CoreEvent::Connected {
-                    host_id,
-                    server_info,
-                } => {
-                    learned.insert(
-                        host_id.clone(),
-                        (Connection::Connected, server_info.clone()),
-                    );
-                }
-                CoreEvent::Disconnected { host_id, error } => {
-                    let info = learned
-                        .remove(host_id)
-                        .map(|(_, info)| info)
-                        .unwrap_or(Value::Null);
-                    let status = if error.is_some() {
-                        Connection::Error
-                    } else {
-                        Connection::Disconnected
-                    };
-                    learned.insert(host_id.clone(), (status, info));
-                }
-                _ => {}
+/// Record the transport update once before dispatching to windows and feature roots.
+pub(crate) fn learn(event: &CoreEvent) {
+    match event {
+        CoreEvent::Connected {
+            host_id,
+            server_info,
+        } => LEARNED.with(|learned| {
+            learned.borrow_mut().insert(
+                host_id.clone(),
+                (Connection::Connected, server_info["features"].clone()),
+            );
+        }),
+        CoreEvent::Disconnected { host_id, error } => LEARNED.with(|learned| {
+            let status = if error.is_some() {
+                Connection::Error
+            } else {
+                Connection::Disconnected
+            };
+            let mut learned = learned.borrow_mut();
+            if let Some(entry) = learned.get_mut(host_id) {
+                entry.0 = status;
+            } else {
+                learned.insert(host_id.clone(), (status, Value::Null));
             }
-        }
-    });
+        }),
+        _ => {}
+    }
 }
 
 /// One host entry of the directory state.
@@ -112,11 +104,10 @@ impl<'a> Host<'a> {
             .or_else(|| self.value.get("connectionStatus"))
             .and_then(|s| {
                 s.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| s.get("status").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| s.get("status").and_then(Value::as_str))
             });
         match status {
-            Some(status) => Connection::parse(&status),
+            Some(status) => Connection::parse(status),
             None => LEARNED
                 .with(|l| l.borrow().get(self.id()).map(|(c, _)| *c))
                 .unwrap_or(Connection::Disconnected),
@@ -144,9 +135,10 @@ impl<'a> Host<'a> {
             return object_of(info, "features").get(feature) == Some(&Value::Bool(true));
         }
         LEARNED.with(|learned| {
-            learned.borrow().get(self.id()).is_some_and(|(_, info)| {
-                info.get("features").and_then(|f| f.get(feature)) == Some(&Value::Bool(true))
-            })
+            learned
+                .borrow()
+                .get(self.id())
+                .is_some_and(|(_, features)| features.get(feature) == Some(&Value::Bool(true)))
         })
     }
 
@@ -258,23 +250,26 @@ pub fn last_segment(path: &str) -> String {
 }
 
 /// Every host of the directory state, in directory order.
-pub fn hosts(state: &CoreState) -> Vec<Host<'_>> {
-    let list = match state.get("hosts") {
-        Some(Value::Array(list)) => list.iter().collect::<Vec<_>>(),
-        Some(Value::Object(map)) => map.values().collect(),
-        _ => Vec::new(),
-    };
-    list.into_iter()
+pub(crate) fn iter(state: &CoreState) -> impl Iterator<Item = Host<'_>> {
+    let hosts = &state["hosts"];
+    hosts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(hosts.as_object().into_iter().flat_map(|map| map.values()))
         .map(|value| Host {
             value,
             directory: state.directory(value),
         })
         .filter(|h| !h.id().is_empty())
-        .collect()
+}
+
+pub fn hosts(state: &CoreState) -> Vec<Host<'_>> {
+    iter(state).collect()
 }
 
 pub fn host<'a>(state: &'a CoreState, host_id: &str) -> Option<Host<'a>> {
-    hosts(state).into_iter().find(|h| h.id() == host_id)
+    iter(state).find(|h| h.id() == host_id)
 }
 
 /// The preferences object (Flutter `AppStore.preferences`).

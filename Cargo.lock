@@ -4604,6 +4604,7 @@ dependencies = [
  "fancy-regex",
  "hex",
  "image",
+ "indexmap",
  "makepad-widgets",
  "mermaid-rs-renderer",
  "percent-encoding",

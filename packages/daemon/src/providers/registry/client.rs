@@ -209,14 +209,11 @@ impl AgentProvider for Client {
         self.inner.catalog_cache_key(options, cancel).await
     }
 
-    async fn resolve_default_mode(
+    async fn resolve_catalog_modes(
         &self,
-        mut input: Value,
         cancel: CancellationToken,
-    ) -> Result<Option<String>> {
-        let config = object(&mut input).remove("config").unwrap_or(Value::Null);
-        input["config"] = self.config(config);
-        self.inner.resolve_default_mode(input, cancel).await
+    ) -> Result<Option<crate::providers::manifest::CatalogModes>> {
+        self.inner.resolve_catalog_modes(cancel).await
     }
 
     async fn list_features(&self, config: &Value) -> Result<Vec<Value>> {

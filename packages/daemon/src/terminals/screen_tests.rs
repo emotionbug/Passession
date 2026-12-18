@@ -67,6 +67,7 @@ fn chunk_boundaries_do_not_change_cells_effects_or_responses() {
         let mut title = None;
         for chunk in bytes.chunks(chunk_size) {
             let effects = screen.process(chunk);
+            assert_eq!(effects.output.as_ref(), chunk);
             replies.extend(effects.replies);
             finished.extend(effects.command_finished);
             if effects.title.is_some() {

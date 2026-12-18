@@ -1,8 +1,10 @@
 use super::super::common::{hash_account_key, tone, unavailable, used_pct, window};
 use super::native_provider;
 use chrono::{DateTime, SecondsFormat};
+use psess_protocol::providers::usage_window_duration_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
@@ -182,12 +184,30 @@ struct LimitScope {
     #[serde(flatten)]
     identity: Identity,
     model_id: Option<String>,
+    window_id: Option<String>,
+}
+
+impl Limit {
+    fn duration_ms(&self) -> Option<u64> {
+        let window = self.window.as_ref();
+        window.and_then(|w| w.duration_ms).or_else(|| {
+            [
+                window.and_then(|w| w.id.as_deref()),
+                self.scope.window_id.as_deref(),
+                Some(self.id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(usage_window_duration_ms)
+        })
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Window {
     id: Option<String>,
+    label: Option<String>,
     resets_at: Option<f64>,
     reset_label: Option<String>,
     duration_ms: Option<u64>,
@@ -243,12 +263,26 @@ fn label(base: Option<&str>, org: Option<&str>) -> Option<String> {
     }
 }
 
+// OMP can share a meter name across periods (e.g. both omp pass limits).
+// Match `omp usage`: qualify the meter unless the period is generic or already in its name.
+fn window_title<'a>(meter: &'a str, window: Option<&Window>) -> Cow<'a, str> {
+    let Some(period) = window.and_then(|w| w.label.as_deref()).and_then(nonempty) else {
+        return Cow::Borrowed(meter);
+    };
+    if period.eq_ignore_ascii_case("quota window")
+        || period.eq_ignore_ascii_case("allowance")
+        || meter
+            .as_bytes()
+            .windows(period.len())
+            .any(|part| part.eq_ignore_ascii_case(period.as_bytes()))
+    {
+        return Cow::Borrowed(meter);
+    }
+    Cow::Owned(format!("{meter} ({})", display_text(period)))
+}
+
 fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
-    limits.sort_by_key(|limit| {
-        limit.window.as_ref().and_then(|window| window.duration_ms)
-            .or_else(|| window_duration(&limit.id))
-            .unwrap_or(u64::MAX)
-    });
+    limits.sort_by_key(|limit| limit.duration_ms().unwrap_or(u64::MAX));
     let mut windows = Vec::new();
     let mut balances = Vec::new();
     let mut details = Vec::new();
@@ -268,6 +302,7 @@ fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
         };
         let id = display_text(&limit.id);
         let label = display_text(&limit.label);
+        let duration = limit.duration_ms();
         let amount = limit.amount;
         let remaining = amount.remaining.or_else(|| {
             let (used, limit) = amount.used.zip(amount.limit)?;
@@ -275,17 +310,16 @@ fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
             remaining.is_finite().then_some(remaining)
         });
         if pct.is_some() || limit.window.is_some() {
+            let source = limit.window.as_ref();
             windows.push(window(
                 &id,
-                &label,
+                &window_title(&label, source),
                 None,
                 pct,
                 resets_at.as_deref(),
                 windows.is_empty(),
                 Some(tone),
             ));
-            let source = limit.window.as_ref();
-            let duration = source.and_then(|w| w.duration_ms).or_else(|| window_duration(&id));
             let retry_after = source.and_then(|w| w.id.as_deref()) == Some("retry-after");
             let rolling = source.and_then(|w| w.reset_label.as_deref())
                 .is_some_and(|label| label != "resets");
@@ -331,16 +365,6 @@ fn project_report(mut limits: Vec<Limit>, plan: Option<&str>) -> Value {
         report["details"] = json!(details);
     }
     report
-}
-
-pub(super) fn window_duration(id: &str) -> Option<u64> {
-    match id.rsplit(':').next()? {
-        "session" | "five_hour" | "5h" => Some(5 * 3_600_000),
-        "daily" | "24h" | "1d" => Some(86_400_000),
-        "weekly" | "seven_day" | "7d" => Some(7 * 86_400_000),
-        "monthly" | "monthly_credits" | "30d" => Some(30 * 86_400_000),
-        _ => None,
-    }
 }
 
 pub(super) struct Row {

@@ -534,12 +534,10 @@ impl Launch {
             env.remove(key);
         }
         let (program, prefix_args) = if let Some((program, args)) = prefix.split_first() {
-            (program.clone(), args)
+            (program.as_str(), args)
         } else {
             (
-                env.get("OMP_COMMAND")
-                    .cloned()
-                    .unwrap_or_else(|| "omp".into()),
+                crate::providers::pi_omp::default_program("omp", &env),
                 &[][..],
             )
         };
@@ -555,7 +553,7 @@ impl Launch {
         } else {
             None
         };
-        let (program, present) = resolve_program(&program, &env, &cwd);
+        let (program, present) = resolve_program(program, &env, &cwd);
         let namespace = if present {
             let profile = explicit_profile.or_else(|| {
                 inferred_flag.as_deref().and_then(|flag| flag.strip_prefix("--profile="))

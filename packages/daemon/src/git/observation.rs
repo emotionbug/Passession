@@ -235,7 +235,10 @@ impl GitService {
                         return;
                     }
                 };
-                (checkouts, app.transport.subscribe_checkout_permission_changes())
+                (
+                    checkouts,
+                    app.transport.subscribe_checkout_permission_changes(),
+                )
             };
             let mut held = HashSet::new();
             let mut desired = HashSet::new();
@@ -380,7 +383,9 @@ impl GitService {
                 .demands
                 .lock()
                 .map_err(|_| anyhow!("Git observation state poisoned"))?;
-            let Some((key, demand)) = demands.iter_mut().find(|(_, d)| d.aliases.contains_key(cwd))
+            let Some((key, demand)) = demands
+                .iter_mut()
+                .find(|(_, d)| d.aliases.contains_key(cwd))
             else {
                 continue;
             };
@@ -503,8 +508,8 @@ impl GitService {
                 }
             } else {
                 demands.insert(key, incoming);
+                observer.demand_changed.notify_one();
             }
-            observer.demand_changed.notify_one();
             return Ok(());
         }
         let demands = Arc::new(StdMutex::new(HashMap::from([(key, incoming)])));
@@ -545,7 +550,13 @@ async fn observation_roots(
 ) -> Result<(PathBuf, PathBuf, PathBuf, bool)> {
     let root = command::run(
         cwd,
-        &["rev-parse".into(), "--show-toplevel".into()],
+        &[
+            "rev-parse".into(),
+            "--show-toplevel".into(),
+            "--path-format=absolute".into(),
+            "--git-common-dir".into(),
+            "--absolute-git-dir".into(),
+        ],
         env,
         cancel.clone(),
         command::READ_LIMIT,
@@ -559,23 +570,49 @@ async fn observation_roots(
         }
         bail!("{}", root.stderr);
     }
-    let root = PathBuf::from(String::from_utf8(root.stdout)?.trim_end_matches(['\r', '\n']));
-    let common = PathBuf::from(
-        command::text(
-            cwd,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            env,
-            cancel.clone(),
-        )
-        .await?,
-    );
-    let dir = command::git_dir(cwd, env, cancel).await?;
-    Ok((
-        tokio::fs::canonicalize(common).await?,
-        tokio::fs::canonicalize(root).await?,
-        tokio::fs::canonicalize(dir).await?,
-        true,
-    ))
+    let output = String::from_utf8(root.stdout)?;
+    let mut lines = output.lines();
+    let (root, common, dir) = match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some(root), Some(common), Some(dir), None) => (
+            PathBuf::from(root),
+            PathBuf::from(common.trim()),
+            PathBuf::from(dir.trim()),
+        ),
+        _ => {
+            // rev-parse has no NUL-delimited path output. A newline inside
+            // a checkout name requires unambiguous, separate reads.
+            let root = command::checked(
+                cwd,
+                &["rev-parse".into(), "--show-toplevel".into()],
+                env,
+                cancel.clone(),
+                command::READ_LIMIT,
+                command::READ_TIMEOUT,
+            )
+            .await?;
+            let common = command::text(
+                cwd,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                env,
+                cancel.clone(),
+            )
+            .await?;
+            (
+                PathBuf::from(String::from_utf8(root)?.trim_end_matches(['\r', '\n'])),
+                PathBuf::from(common),
+                command::git_dir(cwd, env, cancel).await?,
+            )
+        }
+    };
+    let root = tokio::fs::canonicalize(root).await?;
+    let same_dir = common == dir;
+    let common = tokio::fs::canonicalize(common).await?;
+    let dir = if same_dir {
+        common.clone()
+    } else {
+        tokio::fs::canonicalize(dir).await?
+    };
+    Ok((common, root, dir, true))
 }
 
 struct Actor {
@@ -1947,7 +1984,8 @@ struct ForgeDemand {
     count: usize,
     next: Instant,
     failures: u32,
-    status: Option<Value>,
+    /// None until the first success. Failures keep the last check cadence.
+    pending_checks: Option<bool>,
 }
 pub(super) struct ForgeObservation {
     demands: Arc<StdMutex<HashMap<PathBuf, ForgeDemand>>>,
@@ -1979,13 +2017,19 @@ impl GitService {
             .demands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let demand = demands.entry(cwd.to_owned()).or_insert(ForgeDemand {
-            count: 0,
-            next: Instant::now(),
-            failures: 0,
-            status: None,
-        });
-        demand.count += consumers;
+        if let Some(demand) = demands.get_mut(cwd) {
+            demand.count += consumers;
+            return;
+        }
+        demands.insert(
+            cwd.to_owned(),
+            ForgeDemand {
+                count: consumers,
+                next: Instant::now(),
+                failures: 0,
+                pending_checks: None,
+            },
+        );
         observation.wake.notify_one();
     }
     async fn release_forge_observation(&self, cwd: &Path) {
@@ -1999,9 +2043,9 @@ impl GitService {
                 demand.count -= 1;
                 if demand.count == 0 {
                     demands.remove(cwd);
+                    observation.wake.notify_one();
                 }
             }
-            observation.wake.notify_one();
             demands.is_empty()
         } else {
             false
@@ -2044,17 +2088,23 @@ impl GitService {
             self.request_forge_refresh(cwd).await;
             return Ok(());
         }
-        let mut forge = json!({"featuresEnabled":payload["githubFeaturesEnabled"],"pullRequest":payload["status"],"authState":payload["authState"],"error":payload["error"]});
-        if let Some(brand) = payload.get("forge") {
-            forge["forge"] = brand.clone();
-        }
         let snapshot = {
             let mut cached = entry.snapshot.value.lock().await;
             let Some((_, snapshot)) = cached.as_mut() else {
                 return Ok(());
             };
-            if snapshot["forge"] == forge {
+            let previous = &snapshot["forge"];
+            if previous["featuresEnabled"] == payload["githubFeaturesEnabled"]
+                && previous["authState"] == payload["authState"]
+                && previous["error"] == payload["error"]
+                && previous.get("forge") == payload.get("forge")
+                && previous["pullRequest"] == payload["status"]
+            {
                 return Ok(());
+            }
+            let mut forge = json!({"featuresEnabled":payload["githubFeaturesEnabled"],"pullRequest":payload["status"],"authState":payload["authState"],"error":payload["error"]});
+            if let Some(brand) = payload.get("forge") {
+                forge["forge"] = brand.clone();
             }
             snapshot["forge"] = forge;
             snapshot.clone()
@@ -2105,13 +2155,14 @@ impl GitService {
     }
 }
 
-fn forge_interval(status: Option<&Value>, failures: u32) -> Duration {
-    let pending = status.is_some_and(|status| {
-        status["checksStatus"] == "pending"
-            || status["checks"]
-                .as_array()
-                .is_some_and(|checks| checks.iter().any(|check| check["status"] == "pending"))
-    });
+fn pending_checks(status: &Value) -> bool {
+    status["checksStatus"] == "pending"
+        || status["checks"]
+            .as_array()
+            .is_some_and(|checks| checks.iter().any(|check| check["status"] == "pending"))
+}
+
+fn forge_interval(pending: bool, failures: u32) -> Duration {
     let base = Duration::from_secs(if pending { 20 } else { 120 });
     if failures <= 1 {
         base
@@ -2177,15 +2228,15 @@ async fn forge_loop(
                     continue;
                 };
                 let success = payload["error"].is_null();
-                let apply = success || demand.status.is_none();
+                let apply = success || demand.pending_checks.is_none();
                 if success {
                     demand.failures = 0;
-                    demand.status = Some(payload["status"].clone());
+                    demand.pending_checks = Some(pending_checks(&payload["status"]));
                 } else {
                     demand.failures = demand.failures.saturating_add(1);
                 }
-                demand.next =
-                    Instant::now() + forge_interval(demand.status.as_ref(), demand.failures);
+                demand.next = Instant::now()
+                    + forge_interval(demand.pending_checks.unwrap_or(false), demand.failures);
                 apply
             };
             if apply
@@ -2394,14 +2445,23 @@ mod tests {
     fn forge_interval_tracks_pending_checks_and_caps_error_backoff() {
         let pending = json!({"checksStatus":"pending"});
         let individual = json!({"checksStatus":"success","checks":[{"status":"pending"}]});
-        assert_eq!(forge_interval(Some(&pending), 0), Duration::from_secs(20));
         assert_eq!(
-            forge_interval(Some(&individual), 1),
+            forge_interval(pending_checks(&pending), 0),
             Duration::from_secs(20)
         );
-        assert_eq!(forge_interval(Some(&pending), 2), Duration::from_secs(40));
-        assert_eq!(forge_interval(None, 0), Duration::from_secs(120));
-        assert_eq!(forge_interval(None, 8), Duration::from_secs(300));
+        assert_eq!(
+            forge_interval(pending_checks(&individual), 1),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            forge_interval(pending_checks(&pending), 2),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            forge_interval(pending_checks(&Value::Null), 0),
+            Duration::from_secs(120)
+        );
+        assert_eq!(forge_interval(false, 8), Duration::from_secs(300));
     }
     #[test]
     fn last_repository_owner_cancels_descendant_work() {
@@ -2739,6 +2799,33 @@ mod directory_tests {
                 },
             ),
         ])
+    }
+
+    #[tokio::test]
+    async fn observation_roots_distinguish_linked_worktree_metadata() -> Result<()> {
+        let repo = TestRepo::new(&[], "").await?;
+        repo.git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ])
+        .await?;
+        repo.git(&["worktree", "add", "--detach", "other tree"])
+            .await?;
+        let other = repo.demand.root.join("other tree");
+        let (common, root, private, is_git) =
+            observation_roots(&other, &repo.env, CancellationToken::new()).await?;
+        assert!(is_git);
+        assert_eq!(root, other);
+        assert_eq!(common, repo.demand.git_dir);
+        assert!(private.starts_with(common.join("worktrees")));
+        assert!(private.join("HEAD").is_file());
+        Ok(())
     }
 
     #[tokio::test]

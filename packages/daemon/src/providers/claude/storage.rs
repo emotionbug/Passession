@@ -162,7 +162,7 @@ async fn directory_entries(path: &Path) -> io::Result<Vec<fs::DirEntry>> {
         entries.push(entry);
     }
     // Node readdir returns name order; traversal and equal-timestamp records retain it.
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_cached_key(|entry| entry.file_name());
     Ok(entries)
 }
 
@@ -274,6 +274,7 @@ async fn sidechain_index(path: &Path) -> Result<SidechainIndex> {
 async fn visit_sidechains(
     file: &Path,
     subagents: &mut Vec<ReplaySubagent>,
+    positions: &mut HashMap<String, usize>,
     meta: &mut HashMap<String, Value>,
     mut parent: Option<&mut Vec<Value>>,
 ) -> Result<bool> {
@@ -287,12 +288,10 @@ async fn visit_sidechains(
         let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
             return;
         };
-        let index = match subagents
-            .iter()
-            .position(|child| child.agent_id == agent_id)
-        {
-            Some(index) => index,
+        let index = match positions.get(agent_id) {
+            Some(&index) => index,
             None => {
+                positions.insert(agent_id.to_owned(), subagents.len());
                 subagents.push(ReplaySubagent {
                     agent_id: agent_id.to_owned(),
                     meta: meta.remove(agent_id),
@@ -312,25 +311,38 @@ async fn visit_sidechains(
 pub async fn read_history(path: &Path) -> Result<ReplayHistory> {
     let mut index = sidechain_index(path).await?;
     let mut history = ReplayHistory::default();
+    let mut positions = HashMap::new();
     history.complete = visit_sidechains(
         path,
         &mut history.subagents,
+        &mut positions,
         &mut index.meta,
         Some(&mut history.parent_entries),
     )
     .await?;
     for file in &index.unnamed {
-        visit_sidechains(file, &mut history.subagents, &mut index.meta, None).await?;
+        visit_sidechains(
+            file,
+            &mut history.subagents,
+            &mut positions,
+            &mut index.meta,
+            None,
+        )
+        .await?;
     }
     for (agent_id, file) in index.files {
-        if history
-            .subagents
-            .iter()
-            .any(|child| child.agent_id == agent_id)
-        {
+        if positions.contains_key(&agent_id) {
             // A body split between the transcript and its own file stays whole.
-            visit_sidechains(&file, &mut history.subagents, &mut index.meta, None).await?;
+            visit_sidechains(
+                &file,
+                &mut history.subagents,
+                &mut positions,
+                &mut index.meta,
+                None,
+            )
+            .await?;
         } else {
+            positions.insert(agent_id.clone(), history.subagents.len());
             history.subagents.push(ReplaySubagent {
                 meta: index.meta.remove(&agent_id),
                 agent_id,
@@ -431,7 +443,10 @@ pub async fn read_workflow(path: &Path, run_id: &str) -> Result<(Value, Vec<Valu
         })
         .await?;
     }
-    entries.sort_by_key(|entry| (timestamp(entry).is_none(), timestamp(entry)));
+    entries.sort_by_cached_key(|entry| {
+        let time = timestamp(entry);
+        (time.is_none(), time)
+    });
     Ok((workflow, entries, complete))
 }
 
@@ -581,8 +596,25 @@ fn user_text(entry: &Value) -> Option<String> {
 }
 
 fn preview(text: &str) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf16(&normalized, 160)
+    let mut out = String::with_capacity(text.len().min(160));
+    let mut remaining = 160;
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            if remaining == 0 {
+                break;
+            }
+            out.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars() {
+            if ch.len_utf16() > remaining {
+                return out;
+            }
+            remaining -= ch.len_utf16();
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn truncate_utf16(text: &str, limit: usize) -> String {
@@ -603,8 +635,7 @@ async fn descriptor(path: &Path, modified: SystemTime) -> Result<Option<Value>> 
     let mut custom_title = None;
     let mut ai_title = None;
     let mut first_prompt = None;
-    let mut first_preview = None;
-    let mut last_preview = None;
+    let mut last_prompt = None;
     visit_records(path, |entry| {
         if truthy(entry.get("isSidechain")) {
             return;
@@ -635,12 +666,11 @@ async fn descriptor(path: &Path, modified: SystemTime) -> Result<Option<Value>> 
             }
             Some("user") => {
                 if let Some(text) = user_text(&entry) {
-                    let value = preview(&text);
                     if first_prompt.is_none() {
                         first_prompt = Some(text);
-                        first_preview = Some(value.clone());
+                    } else {
+                        last_prompt = Some(text);
                     }
-                    last_preview = Some(value);
                 }
             }
             _ => {}
@@ -653,6 +683,9 @@ async fn descriptor(path: &Path, modified: SystemTime) -> Result<Option<Value>> 
     let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) else {
         return Ok(None);
     };
+    let first_preview = first_prompt.as_deref().map(preview);
+    let last_preview = last_prompt.as_deref().map(preview);
+    let last_preview = last_preview.as_ref().or(first_preview.as_ref());
     let title = custom_title
         .or(ai_title)
         .or(first_prompt)
@@ -686,11 +719,6 @@ async fn list_importable_inner(
         Some(cwd) => project_dir(cwd, env).await?,
         None => config_dir(env)?.join("projects"),
     };
-    let root_entries = match directory_entries(&root).await {
-        Ok(entries) => entries,
-        Err(error) if missing(&error) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
     let limit = options
         .get("limit")
         .and_then(Value::as_u64)
@@ -701,6 +729,14 @@ async fn list_importable_inner(
         .and_then(Value::as_u64)
         .unwrap_or((limit as u64).saturating_mul(3))
         .min(500) as usize;
+    if limit == 0 || scan_limit == 0 {
+        return Ok(Vec::new());
+    }
+    let root_entries = match directory_entries(&root).await {
+        Ok(entries) => entries,
+        Err(error) if missing(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     let mut files = Vec::new();
     let mut denied = Vec::new();
     if cwd.is_some() {
@@ -769,7 +805,12 @@ async fn list_importable_inner(
     let mut result = Vec::new();
     for (path, modified) in candidates {
         match descriptor(&path, modified).await {
-            Ok(Some(value)) => result.push(value),
+            Ok(Some(value)) => {
+                result.push(value);
+                if result.len() == limit {
+                    break;
+                }
+            }
             Ok(None) => {}
             Err(error)
                 if error
@@ -787,7 +828,6 @@ async fn list_importable_inner(
             unreadable[0]
         );
     }
-    result.truncate(limit);
     Ok(result)
 }
 
@@ -1021,12 +1061,21 @@ pub async fn fork_session(
             .ok_or_else(|| anyhow!("Message {id} not found in session {session_id}"))?;
         transcript.truncate(index + 1);
     }
-    let mut ids = HashMap::new();
-    let mut positions = HashMap::new();
-    for (index, entry) in transcript.iter().enumerate() {
+    // Only progress records need a second lookup to bypass them in parent
+    // chains. Keep those links so the fork can consume even large messages.
+    let mut ids = HashMap::with_capacity(transcript.len());
+    let mut progress = HashMap::new();
+    for entry in &transcript {
         let id = entry["uuid"].as_str().expect("filtered UUID");
-        ids.insert(id.to_owned(), Uuid::new_v4().to_string());
-        positions.insert(id.to_owned(), index);
+        let previous = ids.insert(id.to_owned(), Uuid::new_v4().to_string());
+        if entry["type"] == "progress" {
+            progress.insert(
+                id.to_owned(),
+                entry["parentUuid"].as_str().map(str::to_owned),
+            );
+        } else if previous.is_some() {
+            progress.remove(id);
+        }
     }
     let last = transcript
         .iter()
@@ -1038,33 +1087,29 @@ pub async fn fork_session(
     if suppressed {
         output.push(json!({"type":"history-suppression","sessionId":fork_id,"cause":"fork_inherit","ts":now}));
     }
-    for (index, entry) in transcript.iter().enumerate() {
-        if entry.get("type").and_then(Value::as_str) == Some("progress") {
+    for (index, mut value) in transcript.into_iter().enumerate() {
+        if value["type"] == "progress" {
             continue;
         }
-        let original_id = entry["uuid"].as_str().expect("filtered UUID");
-        let mut parent = entry.get("parentUuid").and_then(Value::as_str);
+        let original_id = value["uuid"].as_str().expect("filtered UUID");
+        let mut parent = value["parentUuid"].as_str();
         let mut mapped_parent = None;
         let mut visited = HashSet::new();
         while let Some(id) = parent.filter(|id| !id.is_empty()) {
+            let Some(next) = progress.get(id) else {
+                mapped_parent = ids.get(id);
+                break;
+            };
             // Malformed cycles must not hang the daemon while replaying untrusted disk data.
             if !visited.insert(id) {
                 bail!("Claude transcript contains a progress-parent cycle");
             }
-            let Some(position) = positions.get(id) else {
-                break;
-            };
-            let ancestor = &transcript[*position];
-            if ancestor.get("type").and_then(Value::as_str) != Some("progress") {
-                mapped_parent = ids.get(id);
-                break;
-            }
-            parent = ancestor.get("parentUuid").and_then(Value::as_str);
+            parent = next.as_deref();
         }
-        let mut value = entry.clone();
+        let forked_from = json!({"sessionId":session_id,"messageUuid":original_id});
         value["uuid"] = json!(ids[original_id]);
         value["parentUuid"] = json!(mapped_parent);
-        if let Some(logical) = entry.get("logicalParentUuid") {
+        if let Some(logical) = value.get("logicalParentUuid") {
             value["logicalParentUuid"] = if logical.is_null() {
                 Value::Null
             } else {
@@ -1073,13 +1118,11 @@ pub async fn fork_session(
         }
         value["sessionId"] = json!(fork_id);
         value["isSidechain"] = Value::Bool(false);
-        value["forkedFrom"] = json!({"sessionId":session_id,"messageUuid":original_id});
+        value["forkedFrom"] = forked_from;
         if index == last {
             value["timestamp"] = json!(now);
         }
-        if entry.get("type").and_then(Value::as_str) == Some("system")
-            && entry.get("subtype").and_then(Value::as_str) == Some("model_refusal_fallback")
-        {
+        if value["type"] == "system" && value["subtype"] == "model_refusal_fallback" {
             value["neutralizedByFork"] = Value::Bool(true);
         }
         let object = value.as_object_mut().expect("transcript object");
@@ -1110,13 +1153,16 @@ pub async fn fork_session(
         .append(true)
         .open(&path)
         .await?;
-    let mut line = Vec::new();
+    let mut batch = Vec::new();
     for entry in output {
-        serde_json::to_writer(&mut line, &entry)?;
-        line.push(b'\n');
-        file.write_all(&line).await?;
-        line.clear();
+        serde_json::to_writer(&mut batch, &entry)?;
+        batch.push(b'\n');
+        if batch.len() >= 64 * 1024 {
+            file.write_all(&batch).await?;
+            batch.clear();
+        }
     }
+    file.write_all(&batch).await?;
     file.flush().await?;
     Ok(fork_id)
 }
@@ -1129,6 +1175,53 @@ mod tests {
     fn lines(entries: &[Value]) -> String {
         entries.iter().map(|entry| format!("{entry}\n")).collect()
     }
+
+    #[tokio::test]
+    async fn fork_relinks_across_progress_and_keeps_the_cut_and_title() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = Uuid::new_v4().to_string();
+        let path = root.path().join(format!("{source}.jsonl"));
+        let cut = Uuid::new_v4().to_string();
+        let text = "x".repeat(64 * 1024);
+        let entries = [
+            json!({"type":"user","uuid":"u","message":{"content":text}}),
+            json!({"type":"progress","uuid":"p","parentUuid":"u"}),
+            json!({"type":"assistant","uuid":cut,"parentUuid":"p","logicalParentUuid":"u"}),
+            json!({"type":"user","uuid":"later","parentUuid":cut}),
+            json!({"type":"custom-title","customTitle":"Title"}),
+        ];
+        fs::write(&path, lines(&entries)).await?;
+        let fork = fork_session(&path, &source, Some(&cut)).await?;
+        let history = read_history(&root.path().join(format!("{fork}.jsonl"))).await?;
+        assert!(history.complete);
+        let [user, assistant, title] = history.parent_entries.as_slice() else {
+            panic!("expected only the messages through the cut and the fork title");
+        };
+        assert_eq!(user["message"]["content"], text);
+        assert_ne!(user["uuid"], "u");
+        assert_eq!(assistant["parentUuid"], user["uuid"]);
+        assert_eq!(assistant["logicalParentUuid"], user["uuid"]);
+        assert_eq!(assistant["forkedFrom"]["messageUuid"], cut);
+        assert_eq!(title["customTitle"], "Title (fork)");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fork_rejects_progress_parent_cycles_before_writing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = Uuid::new_v4().to_string();
+        let path = root.path().join(format!("{source}.jsonl"));
+        let entries = [
+            json!({"type":"progress","uuid":"p","parentUuid":"p"}),
+            json!({"type":"assistant","uuid":"a","parentUuid":"p"}),
+        ];
+        fs::write(&path, lines(&entries)).await?;
+        let error = fork_session(&path, &source, None).await.unwrap_err();
+        assert!(error.to_string().contains("progress-parent cycle"));
+        assert_eq!(directory_entries(root.path()).await?.len(), 1);
+        Ok(())
+    }
+
     fn task(id: &str, agent: &str, description: &str) -> Value {
         json!({"type":"tool_use","id":id,"name":"Task",
             "input":{"subagent_type":agent,"description":description,"prompt":description}})
@@ -1187,6 +1280,79 @@ mod tests {
             .filter(|e| e["type"] == "provider_subagent")
             .map(|e| &e["event"])
             .collect()
+    }
+
+    #[tokio::test]
+    async fn split_children_keep_first_seen_order_and_file_only_siblings_stay_lazy() -> Result<()> {
+        let (_directory, path) = family().await;
+        fs::write(
+            &path,
+            lines(&[
+                json!({"isSidechain":true,"agentId":"B","uuid":"b0"}),
+                json!({"isSidechain":true,"agentId":"A","uuid":"a0"}),
+                json!({"isSidechain":true,"agentId":"B","uuid":"b1"}),
+            ]),
+        )
+        .await?;
+        let history = read_history(&path).await?;
+        let ids: Vec<_> = history
+            .subagents
+            .iter()
+            .map(|child| child.agent_id.as_str())
+            .collect();
+        assert_eq!(ids, ["B", "A", "C"]);
+        let entries: Vec<_> = history.subagents[0]
+            .entries
+            .iter()
+            .map(|row| &row["uuid"])
+            .collect();
+        assert_eq!(entries, ["b0", "b1", "s1"]);
+        assert_eq!(history.subagents[1].entries[2]["uuid"], "c2");
+        assert!(history.subagents[2].file.is_some() && history.subagents[2].entries.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_picker_skips_invalid_transcripts_and_bounds_unicode_previews() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), dir.path().display().to_string())]);
+        let cwd = dir.path().to_str().unwrap();
+        let root = project_dir(cwd, &env).await?;
+        fs::create_dir_all(&root).await?;
+        let user = |text: &str| {
+            json!({"sessionId":"one","cwd":cwd,"type":"user",
+            "message":{"role":"user","content":text}})
+        };
+        fs::write(root.join("01.jsonl"), "{}\n").await?;
+        fs::write(
+            root.join("02.jsonl"),
+            lines(&[
+                user("one \n  two"),
+                user("middle"),
+                user(&format!("{}𝄞tail", "감".repeat(159))),
+            ]),
+        )
+        .await?;
+        fs::write(root.join("03.jsonl"), lines(&[user("older")])).await?;
+        for (i, file) in ["03.jsonl", "02.jsonl", "01.jsonl"].iter().enumerate() {
+            std::fs::File::open(root.join(file))?.set_modified(
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 + i as u64),
+            )?;
+        }
+        let list = |limit, scan| {
+            let options = json!({"cwd":cwd,"limit":limit,"scanLimit":scan});
+            let env = &env;
+            async move { list_importable_sessions(env, &options).await }
+        };
+        assert!(list(0, 3).await?.is_empty());
+        assert!(list(1, 1).await?.is_empty());
+        let sessions = list(1, 3).await?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["firstPromptPreview"], "one two");
+        assert_eq!(sessions[0]["lastPromptPreview"], "감".repeat(159));
+        let sessions = list(2, 3).await?;
+        assert_eq!(sessions[1]["lastPromptPreview"], "older");
+        Ok(())
     }
 
     #[tokio::test]

@@ -81,6 +81,7 @@ async function guard({ toolName, input }, ctx) {
 
 // The RPC state exposes neither the running jobs nor explicit OAuth affinity.
 const command = "__PSESS_ACCOUNT_COMMAND__";
+const initial = JSON.parse(process.env.PSESS_OMP_INITIAL_CONTROLS ?? "{}");
 
 export default function psessOmp(pi) {
   if (projectApprovals) pi.on("tool_call", requireProjectReview);
@@ -135,13 +136,15 @@ export default function psessOmp(pi) {
   const conflictingMode = session => session.getPlanModeState?.()?.enabled ||
     session.getVibeModeState?.()?.enabled || session.getGoalModeState?.()?.enabled;
   let restoreMode = true;
-  let initialized;
-  function restorePrecise(ctx, session, initial) {
+  let accountEpoch = 0;
+  function restorePrecise(ctx, session, launchDefault = false) {
     if (!restoreMode || !supportsPrecise(session)) return;
     restoreMode = false;
+    // Even a new session has model and thinking entries before its first turn.
+    // Only a recorded mode overrides the launch choice. Tree switches don't
+    // inherit that choice when revisiting a branch without a mode change.
     const mode = recordedMode(ctx.sessionManager);
-    const enabled = mode === "precise" || (mode === undefined && !ctx.sessionManager.getLeafId() &&
-      initial?.precise_mode === true);
+    const enabled = mode === "precise" || (mode === undefined && launchDefault);
     session.setPreciseModeState(enabled && !conflictingMode(session) ? { enabled: true } : undefined);
   }
 
@@ -183,6 +186,7 @@ export default function psessOmp(pi) {
   const quietMs = 5 * 60_000;
   const activity = new Map();
   let watchdog = false;
+  let watchedSession;
   let lastQuiet;
   let nextCheck = 0;
   function quietJobs(ctx, running) {
@@ -306,9 +310,13 @@ export default function psessOmp(pi) {
   function watch(_event, ctx) {
     if (!ctx.hasUI || ctx.agent.kind !== "main") return;
     if (timer) ctx.clearTimer(timer);
-    initialized = undefined;
+    ++accountEpoch;
     restoreMode = true;
-    watchdog = false;
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (sessionId !== watchedSession) {
+      watchedSession = sessionId;
+      watchdog = initial.wait_watchdog === true;
+    }
     activity.clear();
     nextCheck = 0;
     quietJobs(ctx);
@@ -453,11 +461,69 @@ export default function psessOmp(pi) {
     };
   }
 
+  async function accountSnapshot(ctx, provider, sessionId, credentialId) {
+    // A read for the model being restored is only consumed if the daemon
+    // verifies that provider and session. A pin always requires the live model.
+    const matchesProvider = () => provider === ctx.model?.provider ||
+      (credentialId === undefined && provider === initial.resumeProvider);
+    const storage = ctx.modelRegistry?.authStorage;
+    const sessions = storage?.sessions;
+    if (
+      typeof provider !== "string" || typeof sessionId !== "string" ||
+      !matchesProvider() || typeof sessions?.get !== "function" ||
+      typeof sessions.pin !== "function" || typeof sessions.release !== "function" ||
+      typeof storage?.oauth?.accounts !== "function" ||
+      typeof storage?.credentials?.reload !== "function"
+    ) {
+      return { error: "This OMP runtime does not expose native OAuth account selection." };
+    }
+    try {
+      await storage.credentials.reload();
+      if (!matchesProvider() || ctx.sessionManager.getSessionId() !== sessionId) {
+        return { error: "The current OMP provider or session changed." };
+      }
+      const accounts = storage.oauth.accounts(provider, sessionId);
+      if (credentialId !== undefined) {
+        if (!ctx.isIdle()) return { error: "Wait for the current OMP turn to end before changing accounts." };
+        if (credentialId === null) {
+          if (sessions.get(provider, sessionId)?.explicit === true) sessions.release(provider, sessionId);
+        } else if (!accounts.some((account) => account.credentialId === credentialId) ||
+                   !sessions.pin(provider, sessionId, credentialId)) {
+          return { error: "The selected OAuth account is no longer available to pin." };
+        }
+      }
+      const pin = sessions.get(provider, sessionId);
+      // A missing usage reader must not turn a successful pin into an
+      // apparent failure after the credential has already changed.
+      let usage;
+      try {
+        usage = usageSnapshot(ctx, provider, sessionId);
+      } catch {
+        usage = null;
+      }
+      return { result: {
+        explicit: pin?.type === "oauth" && pin.explicit === true ? pin.credentialId : null,
+        usage,
+        accounts: accounts.map((account) => {
+          const label = account.email || account.accountId || account.projectId ||
+            account.enterpriseUrl || `OAuth credential #${account.credentialId}`;
+          const org = account.orgName || account.orgId;
+          return {
+            id: account.credentialId,
+            label: org && org !== label ? `${label} (${org})` : label,
+          };
+        }),
+      } };
+    } catch {
+      return { error: "OMP could not read or change this session's OAuth account." };
+    }
+  }
+
   const control = {
     description: "Passession internal session control",
     async handler(args, ctx) {
       const { requestId, provider, sessionId, credentialId, cancelToken, readUsage, taskSnapshot, cancelTasks,
-        control, enabled, initial, cancelCompaction } = JSON.parse(
+        control, enabled, cancelCompaction } = JSON.parse(
         Buffer.from(args, "base64url").toString("utf8"),
       );
       if (typeof requestId !== "string") return;
@@ -501,11 +567,7 @@ export default function psessOmp(pi) {
         return fail("The current OMP session changed.");
       }
       const session = ownedSession(ctx);
-      if (initialized !== sessionId) {
-        initialized = sessionId;
-        watchdog = initial?.wait_watchdog === true;
-        restorePrecise(ctx, session, initial);
-      }
+      restorePrecise(ctx, session);
       if (cancelCompaction === true) {
         if (!canCancelCompaction(session)) return fail("OMP cannot cancel a queued compaction.");
         if (!ctx.isIdle() || session.isCompacting) return fail("Wait for the current OMP turn to end.");
@@ -539,67 +601,33 @@ export default function psessOmp(pi) {
         return reply(true);
       }
       controls = sessionControls(ctx, session);
-      const storage = ctx.modelRegistry?.authStorage;
-      const sessions = storage?.sessions;
-      if (
-        typeof provider !== "string" || typeof sessionId !== "string" ||
-        provider !== ctx.model?.provider || typeof sessions?.get !== "function" ||
-        typeof sessions.pin !== "function" || typeof sessions.release !== "function" ||
-        typeof storage?.oauth?.accounts !== "function" ||
-        typeof storage?.credentials?.reload !== "function"
-      ) {
-        if (credentialId === undefined) return reply(null);
-        return fail("This OMP runtime does not expose native OAuth account selection.");
-      }
-      try {
-        await storage.credentials.reload();
-        if (provider !== ctx.model?.provider) return fail("The current OMP provider changed.");
-        const accounts = storage.oauth.accounts(provider, sessionId);
-        if (credentialId !== undefined) {
-          if (!ctx.isIdle()) return fail("Wait for the current OMP turn to end before changing accounts.");
-          if (credentialId === null) {
-            if (sessions.get(provider, sessionId)?.explicit === true) sessions.release(provider, sessionId);
-          } else if (!accounts.some((account) => account.credentialId === credentialId) ||
-                     !sessions.pin(provider, sessionId, credentialId)) {
-            return fail("The selected OAuth account is no longer available to pin.");
-          }
-        }
-        const pin = sessions.get(provider, sessionId);
-        // A missing usage reader must not turn a successful pin into an
-        // apparent failure after the credential has already changed.
-        let usage;
-        try {
-          usage = usageSnapshot(ctx, provider, sessionId);
-        } catch {
-          usage = null;
-        }
-        reply({
-          explicit: pin?.type === "oauth" && pin.explicit === true ? pin.credentialId : null,
-          usage,
-          accounts: accounts.map((account) => {
-            const label = account.email || account.accountId || account.projectId ||
-              account.enterpriseUrl || `OAuth credential #${account.credentialId}`;
-            const org = account.orgName || account.orgId;
-            return {
-              id: account.credentialId,
-              label: org && org !== label ? `${label} (${org})` : label,
-            };
-          }),
-        });
-      } catch {
-        if (credentialId === undefined) return reply(null);
-        fail("OMP could not read or change this session's OAuth account.");
-      }
+      ++accountEpoch;
+      const { result, error } = await accountSnapshot(ctx, provider, sessionId, credentialId);
+      if (error && credentialId !== undefined) return fail(error);
+      reply(result ?? null);
     },
   };
   // The RPC runner binds the real UI (or a no-op context for headless hosts)
   // before session_start. Do not advertise a command that cannot reply.
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.hasUI && ctx.agent.kind === "main") {
-      pi.registerCommand(command, control);
-      watchChildren(ctx);
-    }
+    if (!ctx.hasUI || ctx.agent.kind !== "main") return;
+    pi.registerCommand(command, control);
+    watchChildren(ctx);
     watch(_event, ctx);
+    const session = ownedSession(ctx);
+    restorePrecise(ctx, session, initial.precise_mode === true);
+    const sessionId = ctx.sessionManager.getSessionId();
+    const provider = initial.resumeProvider ?? ctx.model?.provider;
+    // Registration and prompt-affecting controls are synchronous. Never submit
+    // a hidden slash prompt or hold up session_start for credential I/O.
+    const announce = data => ctx.ui.notify("PSESS_COMMAND_RESULT " + JSON.stringify({
+      requestId: command, sessionId, provider, ...data,
+    }), "info");
+    announce({ controls: sessionControls(ctx, session) });
+    const epoch = accountEpoch;
+    void accountSnapshot(ctx, provider, sessionId).then(({ result }) => {
+      if (epoch === accountEpoch) announce({ result: result ?? null });
+    });
   });
   pi.on("session_switch", watch);
   pi.on("session_branch", watch);
@@ -608,6 +636,7 @@ export default function psessOmp(pi) {
   pi.on("session_compact", clearCompaction);
   pi.on("agent_start", clearCompaction);
   pi.on("session_shutdown", () => {
+    ++accountEpoch;
     ++pendingGeneration;
     unsubscribeChildren?.();
     unsubscribeChildren = undefined;

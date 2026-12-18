@@ -1,6 +1,7 @@
 //! Usage report rules from `usage_settings.dart` (original `usage/queries.ts`,
 //! `usage/card.tsx`): report ordering, pins, legacy mapping and labels.
 
+use psess_protocol::providers::usage_window_duration_ms;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
@@ -112,13 +113,7 @@ pub(crate) fn ordered_windows<'a>(entry: &Value, shown: &'a Value) -> Vec<&'a Va
         let id = str_of(window, "id");
         entry["analytics"]["windows"][id]["durationMs"]
             .as_u64()
-            .or_else(|| match id.rsplit(':').next()? {
-                "session" | "five_hour" | "5h" => Some(5 * 3_600_000),
-                "daily" | "24h" | "1d" => Some(86_400_000),
-                "weekly" | "seven_day" | "7d" => Some(7 * 86_400_000),
-                "monthly" | "monthly_credits" | "30d" => Some(30 * 86_400_000),
-                _ => None,
-            })
+            .or_else(|| usage_window_duration_ms(id))
             .unwrap_or(u64::MAX)
     });
     windows
@@ -585,14 +580,31 @@ mod tests {
 
     #[test]
     fn usage_analytics_orders_explicit_duration_then_standard_then_unknown() {
-        let report =
-            json!({"windows":[{"id":"unknown"},{"id":"weekly"},{"id":"custom"},{"id":"session"}]});
-        let entry = json!({"analytics":{"windows":{"custom":{"durationMs":3600000}}}});
+        let report = json!({"windows":[
+            {"id":"unknown"},{"id":"weekly"},{"id":"custom:1d"},{"id":"session"},
+            {"id":"opaque:18446744073709551615d"},{"id":"vendor:12h"},{"id":"90m"},
+            {"id":"0h"},{"id":"+2h"},{"id":"기간"}
+        ]});
+        let entry = json!({"analytics":{"windows":{"custom:1d":{"durationMs":3600000}}}});
         let ids = ordered_windows(&entry, &report)
             .into_iter()
             .map(|w| str_of(w, "id"))
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["custom", "session", "weekly", "unknown"]);
+        assert_eq!(
+            ids,
+            [
+                "custom:1d",
+                "90m",
+                "session",
+                "vendor:12h",
+                "weekly",
+                "unknown",
+                "opaque:18446744073709551615d",
+                "0h",
+                "+2h",
+                "기간"
+            ]
+        );
     }
 
     #[test]

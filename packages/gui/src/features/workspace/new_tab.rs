@@ -40,9 +40,10 @@ use crate::common::{PanelTarget, UiContext, UiEffect};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::features::composer::blobs::StatFile;
 use crate::features::composer::blobs::{encode_image, encode_picked_image};
+use crate::features::composer::creation::StartingChat;
 use crate::features::composer::forge::ForgeAutoAttach;
 use crate::features::composer::ui::draw::DrawComposerImage;
-use crate::features::composer::{agent_form, attachments, controls_model, forge, ops};
+use crate::features::composer::{agent_form, attachments, controls_model, forge, ops, service};
 use crate::features::files::picker::{RemoteFolderPickerAction, RemoteFolderPickerWidgetExt};
 use crate::theme;
 use psess_gui_platform::{PickFilesOptions, PlatformAction, PlatformValue, platform};
@@ -82,6 +83,7 @@ live_design! {
     pub WaNewTabView = {{WaNewTabView}} {
         width: Fill, height: Fill, flow: Overlay
         file_drop: <FileDropZone> {}
+        starting: <PsessPainter> {}
         wa_root = <Surface> {
             width: Fill, height: Fill, flow: Overlay
             role: Surface0
@@ -148,8 +150,9 @@ live_design! {
                                 width: Fill, height: Fit, flow: Right, spacing: 0., align: { y: 1.0 }
                                 padding: { left: 10., right: 10. }
                                 // `Expanded(agent controls or SizedBox.shrink)`: submit stays at the end.
+                                // Keep the controls in the scroll's draw list. A separate
+                                // retained list would stay at the dock after a failed start.
                                 agent_slot = <View> {
-                                optimize: DrawList
                                 width: Fill, height: Fit
                                 agent_controls = <View> {
                                     width: Fill, height: Fit, flow: RightWrap, spacing: 4., align: { y: 0.5 }
@@ -517,12 +520,11 @@ type TextField = fn(&mut WaNewTabView) -> &mut String;
 enum Req {
     RepositoryStatus(String),
     Providers(u64),
-    Features(String),
+    Features(u64),
     /// `project.add.request` for the submitted directory.
     AddProject(String),
     Prepare,
     SearchRepos,
-    CreateFeatures,
     Submit,
     ForgeSearch {
         lookup: u64,
@@ -551,13 +553,13 @@ enum PlatformReq {
 }
 
 /// The form values frozen when Create is pressed.
-#[derive(Clone, Debug)]
 struct CreateDraft {
     cwd: String,
     with_agent: bool,
     has_input: bool,
     effective: Value,
     local_features: Value,
+    remembered_features: Value,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -571,6 +573,8 @@ pub struct WaNewTabView {
     target: NewTabTarget,
     #[rust]
     initialized: bool,
+    #[live]
+    starting: Painter,
     #[rust]
     path: String,
     #[rust]
@@ -625,7 +629,9 @@ pub struct WaNewTabView {
     #[rust]
     features: Vec<Value>,
     #[rust]
-    features_key: String,
+    feature_config: Value,
+    #[rust]
+    feature_generation: u64,
     #[rust]
     repository_status_cwd: Option<String>,
     #[rust]
@@ -733,6 +739,7 @@ impl WaNewTabView {
         }
         self.target = target;
         self.initialized = false;
+        self.clear_features();
         self.presentation_dirty = true;
         self.root().area().redraw(cx);
     }
@@ -834,8 +841,19 @@ impl WaNewTabView {
     /// that only update this form's fields are dropped; a persisted creation intent is
     /// re-read for the new tab.
     fn reset_transient(&mut self) {
-        let stale = |req: &Req| matches!(req, Req::AddProject(_) | Req::Prepare | Req::SearchRepos);
-        self.pending.forget(stale);
+        self.pending.forget(|req| {
+            matches!(
+                req,
+                Req::AddProject(_)
+                    | Req::Prepare
+                    | Req::SearchRepos
+                    | Req::Submit
+                    | Req::CreateTerminal { .. }
+                    | Req::Features(_)
+                    | Req::Providers(_)
+            )
+        });
+        self.config_touched = false;
         self.platform_requests.clear();
         self.busy = false;
         self.error = None;
@@ -943,21 +961,19 @@ impl WaNewTabView {
     fn load_providers(&mut self, ctx: &UiContext) {
         self.provider_generation += 1;
         self.provider_scope = None;
+        if self.feature_config["cwd"] != self.catalog_cwd {
+            self.clear_features();
+        }
         if !self.connected {
             return;
         }
-        let cwd = self.catalog_cwd.trim();
-        let fields = if cwd.is_empty() {
-            json!({})
-        } else {
-            json!({ "cwd": cwd })
-        };
         self.providers_loading = true;
-        self.pending.send(
-            &ctx.core,
-            &self.target.host_id,
+        let id = service::with(|svc| {
+            svc.request_providers(&ctx.core, &self.target.host_id, self.catalog_cwd.trim())
+        });
+        self.pending.track(
+            id,
             "get_providers_snapshot_request",
-            fields,
             Req::Providers(self.provider_generation),
         );
     }
@@ -974,18 +990,16 @@ impl WaNewTabView {
         host::set_preference(&mut ctx.effects, agent_form::FORM_PREFERENCES_KEY, next);
     }
 
+    fn clear_features(&mut self) {
+        self.feature_generation += 1;
+        self.feature_config = Value::Null;
+        self.features.clear();
+    }
+
     /// Offered provider features for the current selection (`use-draft-agent-features`).
     fn load_features(&mut self, ctx: &UiContext) {
-        if self.add_project()
-            || self
-                .config
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-        {
-            self.features.clear();
-            self.features_key.clear();
+        if self.add_project() || str_of(&self.config, "provider").is_empty() {
+            self.clear_features();
             return;
         }
         let mut effective = agent_form::effective_submit_config(&self.config, &self.providers);
@@ -993,17 +1007,23 @@ impl WaNewTabView {
             map.remove("featureValues");
             map.insert("cwd".into(), self.catalog_cwd.clone().into());
         }
-        let key = effective.to_string();
-        if key == self.features_key {
-            return;
+        if self.feature_config != effective {
+            self.request_features(ctx, effective);
         }
-        self.features_key = key.clone();
+    }
+
+    // A matching key owns either an in-flight read or a successful result, including [].
+    // Failures, reconnects and a change to the selected provider invalidate it.
+    fn request_features(&mut self, ctx: &UiContext, effective: Value) {
+        self.feature_config = effective;
+        self.features.clear();
+        self.feature_generation += 1;
         self.pending.send(
             &ctx.core,
             &self.target.host_id,
             "list_provider_features_request",
-            json!({ "draftConfig": effective }),
-            Req::Features(key),
+            json!({ "draftConfig": self.feature_config }),
+            Req::Features(self.feature_generation),
         );
     }
 
@@ -1161,7 +1181,7 @@ impl WaNewTabView {
 
     /// `_create`: the synchronous checks, then branch validation and offered features.
     fn start_create(&mut self, ctx: &mut UiContext) {
-        if self.busy {
+        if self.busy || self.intent.is_some() {
             return;
         }
         self.error = None;
@@ -1170,9 +1190,8 @@ impl WaNewTabView {
             return self.fail(ctx, l("Choose a remote directory.").into(), true);
         }
         let terminal = self.terminal();
-        let launch = self.with_launch(Self::form_preferences(ctx));
-        Self::remember(ctx, launch);
         if terminal {
+            Self::remember(ctx, self.with_launch(Self::form_preferences(ctx)));
             // `runCreateTerminalWorkspace`: an existing workspace (or the one an earlier attempt
             // created) only needs its terminal.
             let workspace = if self.existing {
@@ -1223,72 +1242,73 @@ impl WaNewTabView {
             .as_object_mut()
             .and_then(|m| m.remove("featureValues"))
             .unwrap_or(Value::Null);
+        effective["cwd"] = Value::String(cwd.clone());
+        let remembered_features = if with_agent {
+            let preferences = Self::form_preferences(ctx);
+            Self::remember(
+                ctx,
+                self.with_launch(agent_form::remember_submitted_selection(
+                    &preferences,
+                    &effective,
+                    &self.providers,
+                )),
+            );
+            agent_form::remembered_feature_values(&preferences, str_of(&effective, "provider"))
+        } else {
+            Value::Null
+        };
+        // The query can only filter explicit overrides. With none, even a cold
+        // provider can start without waiting for the toolbar's capability list.
+        let overrides = [&local_features, &remembered_features]
+            .iter()
+            .any(|values| values.as_object().is_some_and(|map| !map.is_empty()));
+        let wait = with_agent
+            && overrides
+            && if self.feature_config != effective {
+                self.request_features(ctx, effective.clone());
+                true
+            } else {
+                self.pending
+                    .any(|req| matches!(req, Req::Features(g) if *g == self.feature_generation))
+            };
         self.busy = true;
         self.create = Some(CreateDraft {
-            cwd: cwd.clone(),
+            cwd,
             with_agent,
             has_input,
             effective,
             local_features,
+            remembered_features,
         });
-        self.create_features(ctx);
-    }
-
-    fn create_features(&mut self, ctx: &mut UiContext) {
-        let Some(draft) = self.create.clone() else {
-            return;
-        };
-        if !draft.with_agent {
-            return self.create_submit(ctx, Value::Null);
+        if !wait {
+            self.create_submit(ctx);
         }
-        let preferences = Self::form_preferences(ctx);
-        Self::remember(
-            ctx,
-            self.with_launch(agent_form::remember_submitted_selection(
-                &preferences,
-                &draft.effective,
-                &self.providers,
-            )),
-        );
-        let mut config = draft.effective.clone();
-        config["cwd"] = draft.cwd.clone().into();
-        self.pending.send(
-            &ctx.core,
-            &self.target.host_id,
-            "list_provider_features_request",
-            json!({ "draftConfig": config }),
-            Req::CreateFeatures,
-        );
     }
 
-    fn create_submit(&mut self, ctx: &mut UiContext, offered: Value) {
+    fn create_submit(&mut self, ctx: &mut UiContext) {
         let Some(draft) = self.create.take() else {
             return;
         };
-        let mut effective = draft.effective.clone();
-        if draft.with_agent {
-            let offered: Vec<Value> = offered.as_array().cloned().unwrap_or_default();
-            let remembered = agent_form::remembered_feature_values(
-                &Self::form_preferences(ctx),
-                str_of(&effective, "provider"),
+        let mut config = draft.effective;
+        if draft.with_agent && !self.features.is_empty() {
+            let values = agent_form::resolve_feature_values(
+                &self.features,
+                &draft.remembered_features,
+                &draft.local_features,
             );
-            let values =
-                agent_form::resolve_feature_values(&offered, &remembered, &draft.local_features);
             if values.as_object().is_some_and(|m| !m.is_empty()) {
-                effective["featureValues"] = values;
+                config["featureValues"] = values;
             }
         }
-        let mut config = effective.as_object().cloned().unwrap_or_default();
-        config.insert("cwd".into(), draft.cwd.clone().into());
         if !self.title.trim().is_empty() {
-            config.insert("title".into(), self.title.trim().into());
+            config["title"] = self.title.trim().into();
         }
         let terminal = self.terminal();
-        let prompt = self.prompt.trim().to_owned();
+        let prompt = self.prompt.trim();
         let mut agent = Map::new();
-        agent.insert("config".into(), Value::Object(config));
+        agent.insert("config".into(), config);
         if !prompt.is_empty() {
-            agent.insert("initialPrompt".into(), prompt.clone().into());
+            agent.insert("initialPrompt".into(), prompt.into());
         }
         if draft.has_input {
             agent.insert("clientMessageId".into(), new_id().into());
@@ -1312,14 +1332,14 @@ impl WaNewTabView {
                 .map(attachments::wire_attachment)
                 .collect()
         };
-        if !wire.is_empty() {
-            agent.insert("attachments".into(), Value::Array(wire.clone()));
-        }
         let kind = if self.existing { "agent" } else { "workspace" };
         let mut request = Map::new();
         request.insert("idempotencyKey".into(), new_id().into());
         request.insert("subscribe".into(), false.into());
         if self.existing {
+            if !wire.is_empty() {
+                agent.insert("attachments".into(), Value::Array(wire));
+            }
             request.extend(agent);
             request.insert(
                 "workspaceId".into(),
@@ -1328,6 +1348,9 @@ impl WaNewTabView {
         } else {
             request.insert("source".into(), model::workspace_source(&draft.cwd));
             if draft.with_agent {
+                if !wire.is_empty() {
+                    agent.insert("attachments".into(), Value::Array(wire.clone()));
+                }
                 request.insert("agent".into(), Value::Object(agent));
             }
             if !self.title.trim().is_empty() {
@@ -1343,7 +1366,8 @@ impl WaNewTabView {
                 request.insert("firstAgentContext".into(), Value::Object(context));
             }
         }
-        let mut intent = json!({ "kind": kind, "request": Value::Object(request) });
+        let mut intent = json!({ "kind": kind });
+        intent["request"] = Value::Object(request);
         if terminal {
             // Local only (never sent): the finished workspace opens a blank terminal.
             intent["launch"] = json!("terminal");
@@ -1359,12 +1383,12 @@ impl WaNewTabView {
 
     /// `_submit`: `<kind>.create.request` with the intent's request, 10 minute deadline.
     fn submit(&mut self, ctx: &UiContext) {
-        let Some(intent) = self.intent.clone() else {
+        let Some(intent) = &self.intent else {
             return;
         };
-        let kind = str_of(&intent, "kind").to_owned();
+        let kind = str_of(intent, "kind");
         if kind == "workspace"
-            && str_of(object_of(object_of(&intent, "request"), "source"), "kind") != "directory"
+            && str_of(object_of(object_of(intent, "request"), "source"), "kind") != "directory"
         {
             self.busy = false;
             self.error = Some(t("newWorkspace.errors.worktreeUnsupported"));
@@ -1372,7 +1396,7 @@ impl WaNewTabView {
         }
         let message = super::rpc::message(
             &format!("{kind}.create.request"),
-            object_of(&intent, "request").clone(),
+            object_of(intent, "request").clone(),
         );
         let id = ctx.core.request_with_timeout(
             &self.target.host_id,
@@ -1412,15 +1436,11 @@ impl WaNewTabView {
         {
             return;
         }
-        let snapshot = snapshot.clone();
         self.snapshot = Some(snapshot.clone());
-        match str_of(&snapshot, "phase") {
-            "completed" => {
-                let result = json!({ "workspace": snapshot["workspace"], "agent": snapshot["agent"], "creation": snapshot });
-                self.finish(ctx, &result);
-            }
+        match str_of(snapshot, "phase") {
+            "completed" => self.finish_receipt(ctx, snapshot, snapshot),
             "failed" => {
-                self.error = Some(str_or(&snapshot, "error", l("Creation failed. Inspect any created session or directory before starting again.")).to_owned());
+                self.error = Some(str_or(snapshot, "error", l("Creation failed. Inspect any created session or directory before starting again.")).to_owned());
             }
             _ => {}
         }
@@ -1430,6 +1450,7 @@ impl WaNewTabView {
         if self.intent.is_none() || self.finishing {
             return;
         }
+        self.error = None;
         self.busy = true;
         self.observe_receipt(ctx, true);
     }
@@ -1449,10 +1470,13 @@ impl WaNewTabView {
     /// Completion replaces this form's tab; opening through the focused pane would leave
     /// the creation surface behind and could navigate a sibling while its request finishes.
     fn finish(&mut self, ctx: &mut UiContext, result: &Value) {
+        self.finish_receipt(ctx, result, object_of(result, "creation"));
+    }
+
+    fn finish_receipt(&mut self, ctx: &mut UiContext, result: &Value, receipt: &Value) {
         if self.finishing || self.opened || self.intent.is_none() {
             return;
         }
-        let receipt = object_of(result, "creation");
         if receipt.as_object().is_some_and(|m| !m.is_empty())
             && str_of(receipt, "phase") != "completed"
         {
@@ -1461,24 +1485,24 @@ impl WaNewTabView {
         let pick = |key: &str| {
             let value = object_of(result, key);
             if value.as_object().is_some_and(|m| !m.is_empty()) {
-                value.clone()
+                value
             } else {
-                object_of(receipt, key).clone()
+                object_of(receipt, key)
             }
         };
         let workspace = pick("workspace");
         let agent = pick("agent");
         let workspace_id = str_or(
-            &workspace,
+            workspace,
             "id",
             str_or(
                 receipt,
                 "workspaceId",
-                str_or(&agent, "workspaceId", &self.target.workspace_id),
+                str_or(agent, "workspaceId", &self.target.workspace_id),
             ),
         )
         .to_owned();
-        let agent_id = str_or(&agent, "id", str_of(receipt, "agentId")).to_owned();
+        let agent_id = str_or(agent, "id", str_of(receipt, "agentId"));
         let expected_agent = self.intent.as_ref().is_some_and(|i| {
             str_of(i, "kind") == "agent" || object_of(i, "request").get("agent").is_some()
         });
@@ -1495,9 +1519,9 @@ impl WaNewTabView {
             self.target.cwd.clone()
         };
         let cwd = str_or(
-            &agent,
+            agent,
             "cwd",
-            str_or(&workspace, "workspaceDirectory", &fallback_cwd),
+            str_or(workspace, "workspaceDirectory", &fallback_cwd),
         )
         .to_owned();
         let terminal = self
@@ -1505,7 +1529,7 @@ impl WaNewTabView {
             .as_ref()
             .is_some_and(|i| str_of(i, "launch") == "terminal");
         self.opened = true;
-        self.intent = None;
+        let intent = self.intent.take();
         self.busy = false;
         if terminal {
             self.terminal_workspace = Some((workspace_id.clone(), cwd.clone()));
@@ -1520,14 +1544,30 @@ impl WaNewTabView {
                 target,
             });
         } else {
+            if let Some(intent) = intent
+                && result["promptError"].is_null()
+                && receipt["promptError"].is_null()
+            {
+                let request = &intent["request"];
+                let message = request.get("agent").unwrap_or(request);
+                if message["clientMessageId"].is_string() {
+                    service::with(|svc| {
+                        svc.preview_new_session(
+                            &self.target.host_id,
+                            agent_id,
+                            StartingChat::from_message(message),
+                        )
+                    });
+                }
+            }
             let target = PanelTarget::agent(
                 &self.target.host_id,
                 &workspace_id,
                 &cwd,
-                &agent_id,
-                str_of(&agent, "title"),
+                agent_id,
+                str_of(agent, "title"),
             )
-            .with_data(json!({ "project": object_of(&agent, "project") }));
+            .with_data(json!({ "project": object_of(agent, "project") }));
             ctx.effects.push(UiEffect::ReplaceTab {
                 tab_key: self.target.tab_key.clone(),
                 target,
@@ -1554,7 +1594,6 @@ impl WaNewTabView {
         if self.target.host_id.is_empty() {
             return;
         }
-        host::learn(&ctx.events);
         if !self.initialized {
             self.initialize(ctx);
             self.presentation_dirty = true;
@@ -1564,6 +1603,11 @@ impl WaNewTabView {
             let reconnected = status == Some(Connection::Connected);
             self.last_status = status;
             self.connected = reconnected;
+            self.clear_features();
+            if self.create.is_some() {
+                // No intent exists yet: we were waiting for an override check.
+                self.fail(ctx, t("agentPanel.states.reconnecting"), false);
+            }
             self.legacy_forge = self
                 .host(ctx)
                 .is_some_and(|h| attachments::uses_legacy_forge(h.server_info()));
@@ -1581,46 +1625,53 @@ impl WaNewTabView {
             self.sync_forge(cx, ctx);
             self.presentation_dirty = true;
         }
-        // Creation receipt observation.
-        if let Some(observation) = self.observation.as_mut() {
-            let items = observation.take(&ctx.events);
-            for item in items {
-                self.presentation_dirty = true;
-                match item {
-                    ObsEvent::Snapshot { payload, restored } => {
-                        if restored {
-                            self.receive(ctx, &payload);
-                            continue;
-                        }
-                        self.busy = false;
-                        if let Err(error) = require_success(&payload) {
-                            self.error = Some(error.to_string());
-                            continue;
-                        }
-                        if payload.get("snapshot").is_none_or(Value::is_null) {
-                            if self.replay_if_missing {
-                                self.submit(ctx);
-                            }
-                        } else {
-                            self.receive(ctx, &payload);
-                        }
-                    }
-                    ObsEvent::Event(message) => self.receive(ctx, &message),
-                    ObsEvent::Failed(error) => {
-                        self.busy = false;
-                        self.observation = None;
+        // Completion can release this observation while later events are still queued.
+        for index in 0..ctx.events.len() {
+            let Some(observation) = self.observation.as_mut() else {
+                break;
+            };
+            let Some(item) = observation.receive(&ctx.events[index]) else {
+                continue;
+            };
+            self.presentation_dirty = true;
+            let message = match item {
+                ObsEvent::Snapshot {
+                    payload,
+                    restored: false,
+                } => {
+                    self.busy = false;
+                    if let Err(error) = require_success(payload) {
                         self.error = Some(error.to_string());
+                        continue;
                     }
-                    ObsEvent::RestoreFailed(error) => {
-                        self.error = Some(if error.is_empty() {
-                            l("Creation observation failed. Recover the receipt to continue.")
-                                .to_owned()
-                        } else {
-                            error
-                        });
+                    if payload.get("snapshot").is_none_or(Value::is_null) {
+                        if self.replay_if_missing {
+                            self.submit(ctx);
+                        }
+                        continue;
                     }
+                    payload
                 }
-            }
+                ObsEvent::Snapshot { payload, .. } | ObsEvent::Event(payload) => payload,
+                ObsEvent::Failed(error) => {
+                    self.busy = false;
+                    self.observation = None;
+                    self.error = Some(error.to_string());
+                    break;
+                }
+                ObsEvent::RestoreFailed(error) => {
+                    self.error = Some(if error.is_empty() {
+                        l("Creation observation failed. Recover the receipt to continue.")
+                            .to_owned()
+                    } else {
+                        error
+                    });
+                    continue;
+                }
+            };
+            // Only a matching creation receipt needs to outlive the borrow of ctx.events.
+            let message = message.clone();
+            self.receive(ctx, &message);
         }
         let answers = self.pending.take_raw(&ctx.events);
         for (req, result) in answers {
@@ -1635,11 +1686,10 @@ impl WaNewTabView {
                 *host == self.target.host_id
                     && str_of(event, "type") == "providers_snapshot_update"
                     && self.provider_scope.as_deref()
-                        == Some(
-                            str_of(object_of(event, "payload"), "cwd")
-                                .trim()
-                                .trim_end_matches('/'),
-                        )
+                        == Some(agent_form::provider_scope(str_of(
+                            object_of(event, "payload"),
+                            "cwd",
+                        )))
             })
             .last()
         {
@@ -1700,18 +1750,38 @@ impl WaNewTabView {
                 self.providers_loading = false;
                 if let Ok(body) = checked(result, "get_providers_snapshot_request") {
                     self.provider_scope =
-                        Some(str_of(&body, "cwd").trim().trim_end_matches('/').to_owned());
+                        Some(agent_form::provider_scope(str_of(&body, "cwd")).to_owned());
                     self.apply_providers(cx, ctx, &body);
                 }
             }
-            Req::Features(key) => {
-                if key != self.features_key {
+            Req::Features(generation) => {
+                if generation != self.feature_generation {
                     return;
                 }
-                self.features = result
-                    .ok()
-                    .map(|b| array_of(&b, "features").to_vec())
-                    .unwrap_or_default();
+                let body = match checked(result, "list_provider_features_request") {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.clear_features();
+                        if self.create.is_some() {
+                            self.fail(ctx, error.to_string(), true);
+                        }
+                        return;
+                    }
+                };
+                let offered = array_of(&body, "features");
+                let remembered = agent_form::remembered_feature_values(
+                    &Self::form_preferences(ctx),
+                    str_of(&self.config, "provider"),
+                );
+                let values = agent_form::resolve_feature_values(
+                    offered,
+                    &remembered,
+                    &self.config["featureValues"],
+                );
+                self.features = agent_form::apply_feature_values(offered, &values);
+                if self.create.is_some() {
+                    self.create_submit(ctx);
+                }
             }
             Req::AddProject(cwd) => {
                 self.busy = false;
@@ -1791,14 +1861,6 @@ impl WaNewTabView {
                     }
                     Err(error) => self.error = Some(error.to_string()),
                 }
-            }
-            // Offered features; none when the list cannot be loaded.
-            Req::CreateFeatures => {
-                let offered = result
-                    .ok()
-                    .map(|b| Value::Array(array_of(&b, "features").to_vec()))
-                    .unwrap_or(Value::Array(Vec::new()));
-                self.create_submit(ctx, offered);
             }
             Req::Submit => {
                 // A receipt can complete before the request response. In particular, do
@@ -2022,7 +2084,19 @@ impl WaNewTabView {
 
     fn apply_providers(&mut self, cx: &mut Cx, ctx: &UiContext, body: &Value) {
         self.providers_loading = false;
-        self.providers = agent_form::provider_entries(body);
+        let providers = agent_form::provider_entries(body);
+        let selected = str_of(&self.feature_config, "provider");
+        if self.create.is_none()
+            && !selected.is_empty()
+            && agent_form::provider_entry(&self.providers, selected)
+                != agent_form::provider_entry(&providers, selected)
+        {
+            self.clear_features();
+        }
+        self.providers = providers;
+        if self.create.is_some() || self.intent.is_some() {
+            return;
+        }
         if !self.config_touched {
             self.config = agent_form::resolve_initial_agent_config(
                 &self.initial_config,
@@ -2045,8 +2119,8 @@ impl WaNewTabView {
         {
             let id = str_of(entry, "provider");
             let label = str_or(entry, "label", id).to_owned();
-            let models = agent_form::selectable_models(entry);
-            if models.is_empty() && str_of(entry, "status") != "ready" {
+            let mut models = agent_form::selectable(entry).peekable();
+            if models.peek().is_none() && str_of(entry, "status") != "ready" {
                 let status = if str_of(entry, "status") == "loading" {
                     t("providerSelection.loading")
                 } else {
@@ -2062,7 +2136,7 @@ impl WaNewTabView {
                 continue;
             }
             let separated = !options.is_empty();
-            for (index, row) in models.iter().enumerate() {
+            for (index, row) in models.enumerate() {
                 let model_id = str_of(row, "id");
                 options.push(
                     SelectOption::new(
@@ -2077,7 +2151,10 @@ impl WaNewTabView {
         let selected = format!(
             "{}\u{0}{}",
             str_of(&self.config, "provider"),
-            str_of(&self.config, "model")
+            self.controls()
+                .selected_model()
+                .map(|m| str_of(m, "id"))
+                .unwrap_or_default()
         );
         let empty = if self.providers_loading {
             t("modelSelector.loadingSelector")
@@ -2105,11 +2182,9 @@ impl WaNewTabView {
     }
 
     fn pick_mode(&mut self, cx: &mut Cx, anchor: Option<Rect>) {
-        let modes = self
-            .entry()
-            .map(|e| array_of(e, "modes").to_vec())
-            .unwrap_or_default();
-        let options = modes
+        let controls = self.controls();
+        let options = controls
+            .modes
             .iter()
             .map(|m| SelectOption::new(str_of(m, "id"), controls_model::format_agent_mode_label(m)))
             .collect();
@@ -2117,16 +2192,14 @@ impl WaNewTabView {
             cx,
             "mode",
             SelectRequest::new(l("Select mode"), options)
-                .selected(Some(str_of(&self.config, "modeId"))),
+                .selected(controls.selected_mode().map(|m| str_of(m, "id"))),
             anchor,
         );
     }
 
     fn pick_thinking(&mut self, cx: &mut Cx, anchor: Option<Rect>) {
-        let options_list = self
-            .current_model()
-            .map(|m| array_of(&m, "thinkingOptions").to_vec())
-            .unwrap_or_default();
+        let controls = self.controls();
+        let options_list = controls.thinking_options();
         let extra = t("agentControls.thinking.extraHigh");
         let options = options_list
             .iter()
@@ -2140,8 +2213,11 @@ impl WaNewTabView {
         self.open_picker(
             cx,
             "thinking",
-            SelectRequest::new(l("Select thinking"), options)
-                .selected(Some(str_of(&self.config, "thinkingOptionId"))),
+            SelectRequest::new(l("Select thinking"), options).selected(
+                controls
+                    .selected_thinking(options_list)
+                    .map(|o| str_of(o, "id")),
+            ),
             anchor,
         );
     }
@@ -2156,7 +2232,7 @@ impl WaNewTabView {
     ) {
         let id = str_of(feature, "id").to_owned();
         if str_of(feature, "type") == "toggle" {
-            let current = model::feature_value(&self.config, feature) == &Value::Bool(true);
+            let current = agent_form::feature_value(&self.config, feature) == &Value::Bool(true);
             let next = model::with_feature(&self.config, &id, Value::Bool(!current));
             self.change_config(ctx, next);
         } else {
@@ -2164,7 +2240,7 @@ impl WaNewTabView {
                 .iter()
                 .map(|o| SelectOption::new(str_of(o, "id"), str_or(o, "label", str_of(o, "id"))))
                 .collect();
-            let selected = model::feature_value(&self.config, feature)
+            let selected = agent_form::feature_value(&self.config, feature)
                 .as_str()
                 .map(str::to_owned);
             let title = str_or(feature, "label", &id).to_owned();
@@ -2183,33 +2259,18 @@ impl WaNewTabView {
     /// opening its own picker. `None` when the model is the only setting.
     fn controls_request(&self) -> Option<SelectRequest> {
         let mut options = Vec::new();
-        let thinking_options = self
-            .current_model()
-            .map(|m| array_of(&m, "thinkingOptions").to_vec())
-            .unwrap_or_default();
-        if !thinking_options.is_empty() {
-            let thinking_id = str_of(&self.config, "thinkingOptionId");
+        let controls = self.controls();
+        if let Some(option) = controls.selected_thinking(controls.thinking_options()) {
             let extra = t("agentControls.thinking.extraHigh");
-            let value = thinking_options
-                .iter()
-                .find(|o| str_of(o, "id") == thinking_id)
-                .or(thinking_options.first())
-                .map(|o| controls_model::format_thinking_option_label(o, &extra))
-                .unwrap_or_default();
+            let value = controls_model::format_thinking_option_label(option, &extra);
             options.push(
                 SelectOption::new("thinking", t("agentControls.thinking.title"))
                     .trailing(value)
                     .glyph("brain"),
             );
         }
-        let modes = self
-            .entry()
-            .map(|e| array_of(e, "modes").to_vec())
-            .unwrap_or_default();
-        if !modes.is_empty() {
-            let selected = modes
-                .iter()
-                .find(|m| str_of(m, "id") == str_of(&self.config, "modeId"));
+        if !controls.modes.is_empty() {
+            let selected = controls.selected_mode();
             let value = selected
                 .map(controls_model::format_agent_mode_label)
                 .unwrap_or_else(|| l("Default mode").to_owned());
@@ -2220,7 +2281,7 @@ impl WaNewTabView {
             );
         }
         for feature in self.visible_features() {
-            let current = model::feature_value(&self.config, &feature);
+            let current = agent_form::feature_value(&self.config, &feature);
             let value = if str_of(&feature, "type") == "toggle" {
                 t(if current == &Value::Bool(true) {
                     "agentControls.features.on"
@@ -2244,10 +2305,7 @@ impl WaNewTabView {
         if options.is_empty() {
             return None;
         }
-        let model = match self.current_model() {
-            Some(model) => controls_model::model_label(&model),
-            None => t("providerSelection.selectModel"),
-        };
+        let model = self.model_label(&controls);
         options.insert(
             0,
             SelectOption::new("model", t("modelSelector.model"))
@@ -2262,16 +2320,28 @@ impl WaNewTabView {
         agent_form::provider_entry(&self.providers, str_of(&self.config, "provider"))
     }
 
-    fn current_model(&self) -> Option<Value> {
-        let entry = self.entry()?;
-        let models = agent_form::selectable_models(entry);
-        let wanted = str_of(&self.config, "model");
-        agent_form::find_model_by_reference(Some(&models), wanted)
-            .cloned()
-            .or_else(|| {
-                let default = agent_form::resolve_default_model_id(Some(&models));
-                models.iter().find(|m| str_of(m, "id") == default).cloned()
-            })
+    fn controls(&self) -> controls_model::ControlsModel<'_> {
+        controls_model::ControlsModel {
+            providers: &self.providers,
+            config: &self.config,
+            modes: self
+                .entry()
+                .map(|e| array_of(e, "modes"))
+                .unwrap_or_default(),
+            features: &self.features,
+        }
+    }
+
+    fn model_label(&self, controls: &controls_model::ControlsModel<'_>) -> String {
+        if let Some(model) = controls.selected_model() {
+            controls_model::model_label(model)
+        } else if self.providers_loading {
+            t("providerSelection.loading")
+        } else if let Some(id) = self.config["model"].as_str().filter(|id| !id.is_empty()) {
+            id.to_owned()
+        } else {
+            t("providerSelection.selectModel")
+        }
     }
 
     fn handle_platform(&mut self, cx: &mut Cx, ctx: &mut UiContext, actions: &Actions) {
@@ -2510,7 +2580,7 @@ impl WaNewTabView {
             self.set_directory(cx, ctx, text.trim());
         }
         let prompt = view.wa_input(id!(prompt));
-        if let Some(text) = prompt.changed(actions) {
+        if !locked && let Some(text) = prompt.changed(actions) {
             self.prompt = text;
             self.prompt_reveal = true;
             self.sync_forge(cx, ctx);
@@ -2538,10 +2608,10 @@ impl WaNewTabView {
             self.reset_add_form(cx);
         }
         // Field triggers.
-        if view.wa_trigger(id!(project_field)).clicked(actions) && !pending_intent {
+        if view.wa_trigger(id!(project_field)).clicked(actions) && !locked {
             self.open_project_picker(cx, ctx);
         }
-        if view.wa_trigger(id!(host_field)).clicked(actions) && !pending_intent {
+        if view.wa_trigger(id!(host_field)).clicked(actions) && !locked {
             let mut options: Vec<SelectOption> = host::hosts(&ctx.state)
                 .iter()
                 .map(|h| {
@@ -2714,11 +2784,11 @@ impl WaNewTabView {
             self.recover(ctx);
         }
         if view.wa_button(id!(open_session)).clicked(actions)
-            && let Some(snapshot) = &self.snapshot
+            && let Some(agent_id) = self.created_agent_id()
         {
             ctx.effects.push(UiEffect::OpenSession {
                 host_id: self.target.host_id.clone(),
-                agent_id: str_of(snapshot, "agentId").to_owned(),
+                agent_id: agent_id.to_owned(),
             });
         }
         if view.wa_button(id!(new_attempt)).clicked(actions) && !self.busy {
@@ -2742,6 +2812,8 @@ impl WaNewTabView {
             self.intent = None;
             self.snapshot = None;
             self.error = None;
+            self.busy = false;
+            self.load_features(ctx);
             self.presentation_dirty = true;
         }
         self.handle_picks(cx, actions, ctx);
@@ -2871,6 +2943,9 @@ impl WaNewTabView {
     }
 
     fn handle_pick(&mut self, cx: &mut Cx, token: &str, value: String, ctx: &mut UiContext) {
+        if self.starting_chat() {
+            return;
+        }
         match token {
             "project" if value == "\u{0}browse" => self.open_browser(cx, ctx.compact),
             "project" => self.set_directory(cx, ctx, &value),
@@ -3029,12 +3104,62 @@ impl WaNewTabView {
             && !self.forge_resolving()
     }
 
+    fn created_agent_id(&self) -> Option<&str> {
+        let receipt = self.snapshot.as_ref()?;
+        // agentId is reserved even before a workspace has been validated.
+        // Only a published agent or a later milestone proves it exists.
+        receipt["agent"]["id"]
+            .as_str()
+            .or_else(|| {
+                if matches!(
+                    str_of(receipt, "phase"),
+                    "agent_ready" | "prompt_started" | "completed"
+                ) || receipt["failedStage"] == "prompt"
+                {
+                    receipt["agentId"].as_str()
+                } else {
+                    None
+                }
+            })
+            .filter(|id| !id.is_empty())
+    }
+
+    fn creating(&self) -> bool {
+        self.error.is_none()
+            && (self.busy
+                || (self.intent.is_some()
+                    && self.observation.is_some()
+                    && self.snapshot.as_ref().is_some_and(|receipt| {
+                        !matches!(str_of(receipt, "phase"), "failed" | "completed")
+                    })))
+    }
+
+    fn starting_chat(&self) -> bool {
+        (self.create.is_some() || self.intent.is_some()) && !self.terminal() && self.creating()
+    }
+
     fn present(&mut self, cx: &mut Cx, ctx: &UiContext, width: f64) {
         let view = self.root();
+        let starting = self.starting_chat();
+        let prompt_box = view.widget(id!(prompt_box));
+        let stage_changed = prompt_box.visible() == starting;
+        if stage_changed {
+            prompt_box.set_visible(cx, !starting);
+            view.widget(id!(fields)).set_visible(cx, !starting);
+            if starting {
+                self.focus_prompt = false;
+                if view.wa_input(id!(prompt)).key_focus(cx) {
+                    cx.set_key_focus(Area::Empty);
+                }
+                self.scroll_align = Some(1.0);
+                view.widget(id!(scroll))
+                    .apply_over(cx, live! { align: { y: 1.0 } });
+            }
+        }
         if width > 0.0 {
             self.compact = host::is_compact(width);
             let column = width.min(820.0);
-            if (column - self.column_width).abs() > 0.5 {
+            if stage_changed || (column - self.column_width).abs() > 0.5 {
                 self.column_width = column;
                 view.widget(id!(column))
                     .apply_over(cx, live! { width: (column) });
@@ -3061,8 +3186,12 @@ impl WaNewTabView {
                     view.widget(id!(add_submit))
                         .apply_over(cx, live! { width: Fit });
                 }
-                view.widget(id!(composer.card))
-                    .apply_over(cx, live! { padding: { bottom: (card_bottom) } });
+                let card_top = if starting { card_bottom } else { 0.0 };
+                let scroll_bottom = if starting { 0.0 } else { scroll_bottom };
+                view.widget(id!(composer.card)).apply_over(
+                    cx,
+                    live! { padding: { top: (card_top), bottom: (card_bottom) } },
+                );
                 view.widget(id!(prompt_box)).apply_over(
                     cx,
                     live! { padding: { left: (box_side), right: (box_side), top: (box_top) } },
@@ -3103,8 +3232,8 @@ impl WaNewTabView {
         let host = self.host(ctx);
         // Pending creation card.
         let card = view.widget(id!(pending));
-        card.set_visible(cx, pending_intent);
-        if let Some(intent) = &self.intent {
+        card.set_visible(cx, pending_intent && !starting);
+        if !starting && let Some(intent) = &self.intent {
             let phase = self
                 .snapshot
                 .as_ref()
@@ -3127,12 +3256,11 @@ impl WaNewTabView {
             let recover = view.wa_button(id!(recover));
             recover.set_text(cx, l("Recover / refresh creation"));
             recover.set_busy(cx, self.busy);
-            let snapshot = self.snapshot.clone().unwrap_or(Value::Null);
             let open_session = view.wa_button(id!(open_session));
-            open_session.set_visible(cx, !str_of(&snapshot, "agentId").is_empty());
+            open_session.set_visible(cx, self.created_agent_id().is_some());
             open_session.set_text(cx, l("Open created session"));
             let attempt = view.wa_button(id!(new_attempt));
-            attempt.set_visible(cx, str_of(&snapshot, "phase") == "failed");
+            attempt.set_visible(cx, phase == "failed");
             attempt.set_text(cx, l("Start new attempt"));
             attempt.set_enabled(cx, !self.busy);
         }
@@ -3147,7 +3275,7 @@ impl WaNewTabView {
         // Compact shows the New session title in the header; Add project names itself here.
         let heading = if add_project {
             t("sidebar.actions.addProject")
-        } else if self.compact {
+        } else if self.compact || starting {
             String::new()
         } else {
             t("sessionNavigation.newSession")
@@ -3251,55 +3379,58 @@ impl WaNewTabView {
         // Composer card (original `inputWrapper`: 16/16/12 insets at ≥720px, else 8/12).
         // A Terminal launch takes no attachments (`NO_TERMINAL_ATTACHMENTS`).
         let has_tray = !terminal
+            && !starting
             && (!self.images.is_empty()
                 || !self.attachments.is_empty()
                 || self.upload_name.is_some());
         view.widget(id!(tray)).set_visible(cx, has_tray);
         let locked = self.busy || pending_intent;
-        let images = view.wa_repeat(id!(images));
-        images.set_count(cx, self.images.len());
-        for (index, image) in self.images.iter().enumerate() {
-            images.item(cx, index).as_wa_attachment_pill().set(
-                cx,
-                PillBody::Image(image.clone()),
-                true,
-                !locked,
-            );
-        }
-        let files = view.wa_repeat(id!(files));
-        files.set_count(cx, self.attachments.len());
-        for (index, attachment) in self.attachments.iter().enumerate() {
-            let (title, subtitle, glyph) = attachments::describe(attachment);
-            let icon = match glyph {
-                attachments::AttachmentGlyph::FileText => "file-text",
-                attachments::AttachmentGlyph::CircleDot => "circle-dot",
-                attachments::AttachmentGlyph::GitPullRequest => "git-pull-request",
-            };
-            let subtitle = subtitle.unwrap_or_else(|| t("message.attachments.file"));
-            files.item(cx, index).as_wa_attachment_pill().set(
-                cx,
-                PillBody::Label {
-                    icon,
-                    title,
-                    subtitle,
-                },
-                true,
-                !locked,
-            );
-        }
-        let uploading = view.wa_attachment_pill(id!(uploading));
-        uploading.set_visible(cx, self.upload_name.is_some());
-        if let Some(name) = &self.upload_name {
-            let subtitle = attachments::file_type_label(name).unwrap_or_default();
-            uploading.set(
-                cx,
-                PillBody::Pending {
-                    title: name.clone(),
-                    subtitle,
-                },
-                false,
-                false,
-            );
+        if has_tray {
+            let images = view.wa_repeat(id!(images));
+            images.set_count(cx, self.images.len());
+            for (index, image) in self.images.iter().enumerate() {
+                images.item(cx, index).as_wa_attachment_pill().set(
+                    cx,
+                    PillBody::Image(image.clone()),
+                    true,
+                    !locked,
+                );
+            }
+            let files = view.wa_repeat(id!(files));
+            files.set_count(cx, self.attachments.len());
+            for (index, attachment) in self.attachments.iter().enumerate() {
+                let (title, subtitle, glyph) = attachments::describe(attachment);
+                let icon = match glyph {
+                    attachments::AttachmentGlyph::FileText => "file-text",
+                    attachments::AttachmentGlyph::CircleDot => "circle-dot",
+                    attachments::AttachmentGlyph::GitPullRequest => "git-pull-request",
+                };
+                let subtitle = subtitle.unwrap_or_else(|| t("message.attachments.file"));
+                files.item(cx, index).as_wa_attachment_pill().set(
+                    cx,
+                    PillBody::Label {
+                        icon,
+                        title,
+                        subtitle,
+                    },
+                    true,
+                    !locked,
+                );
+            }
+            let uploading = view.wa_attachment_pill(id!(uploading));
+            uploading.set_visible(cx, self.upload_name.is_some());
+            if let Some(name) = &self.upload_name {
+                let subtitle = attachments::file_type_label(name).unwrap_or_default();
+                uploading.set(
+                    cx,
+                    PillBody::Pending {
+                        title: name.clone(),
+                        subtitle,
+                    },
+                    false,
+                    false,
+                );
+            }
         }
         // A Terminal launch replaces the composer with one Open terminal action; Add project
         // has its own form instead.
@@ -3323,13 +3454,8 @@ impl WaNewTabView {
         // compact trigger appends the thinking level extra-muted), then thinking, mode and
         // feature controls with carets on wide layouts.
         let provider = str_of(&self.config, "provider").to_owned();
-        let model_label = match self.current_model() {
-            Some(model) if !provider.is_empty() => {
-                controls_model::short_model_label(&controls_model::model_label(&model))
-            }
-            _ if self.providers_loading => t("providerSelection.loading"),
-            _ => t("providerSelection.selectModel"),
-        };
+        let controls = self.controls();
+        let model_label = controls_model::short_model_label(&self.model_label(&controls));
         let trigger = view.widget(id!(model_trigger));
         let provider_icon = trigger.provider_icon(id!(provider));
         trigger
@@ -3344,14 +3470,9 @@ impl WaNewTabView {
         }
         trigger.widget(id!(label)).set_text(cx, &model_label);
         trigger.wa_icon(id!(caret)).set_visible(cx, !self.compact);
-        let modes = self
-            .entry()
-            .map(|e| array_of(e, "modes").to_vec())
-            .unwrap_or_default();
-        let mode_id = str_of(&self.config, "modeId");
-        let selected_mode = modes.iter().find(|m| str_of(m, "id") == mode_id);
+        let selected_mode = controls.selected_mode();
         let mode = view.wa_button(id!(mode));
-        mode.set_visible(cx, !modes.is_empty() && !self.compact);
+        mode.set_visible(cx, !controls.modes.is_empty() && !self.compact);
         let mode_label = selected_mode
             .map(controls_model::format_agent_mode_label)
             .unwrap_or_else(|| l("Default mode").to_owned());
@@ -3359,18 +3480,12 @@ impl WaNewTabView {
         mode.set_icon(cx, controls_model::mode_icon(selected_mode));
         mode.set_trailing(cx, "chevron-down");
         mode.set_tooltip(cx, &t("agentControls.hints.mode"));
-        let thinking_options = self
-            .current_model()
-            .map(|m| array_of(&m, "thinkingOptions").to_vec())
-            .unwrap_or_default();
+        let thinking_options = controls.thinking_options();
         let thinking = view.wa_button(id!(thinking));
         thinking.set_visible(cx, !thinking_options.is_empty() && !self.compact);
-        let thinking_id = str_of(&self.config, "thinkingOptionId");
         let extra = t("agentControls.thinking.extraHigh");
-        let thinking_label = thinking_options
-            .iter()
-            .find(|o| str_of(o, "id") == thinking_id)
-            .or(thinking_options.first())
+        let thinking_label = controls
+            .selected_thinking(thinking_options)
             .map(|o| controls_model::format_thinking_option_label(o, &extra))
             .unwrap_or_default();
         thinking.set_text(cx, &thinking_label);
@@ -3396,7 +3511,7 @@ impl WaNewTabView {
         for (index, feature) in visible_features.iter().enumerate() {
             let button = features.item(cx, index).as_wa_button();
             let label = str_or(feature, "label", str_of(feature, "id"));
-            let value = model::feature_value(&self.config, feature);
+            let value = agent_form::feature_value(&self.config, feature);
             let active = controls_model::feature_active(feature, value);
             button.set_icon(cx, controls_model::feature_icon(feature));
             button.set_selected(cx, active);
@@ -3422,7 +3537,7 @@ impl WaNewTabView {
             button.set_tooltip(cx, str_or(feature, "tooltip", label));
         }
         let submit = view.wa_button(id!(submit));
-        let creating = self.busy || (pending_intent && !self.opened);
+        let creating = self.creating();
         submit.set_busy(cx, creating);
         submit.set_enabled(cx, self.can_create());
         submit.set_tooltip(cx, &t("sessionNavigation.newSession"));
@@ -3451,7 +3566,7 @@ impl WaNewTabView {
         import.set_text(cx, &t("importSession.title"));
         import.set_pill(cx, true);
         view.widget(id!(bottom))
-            .set_visible(cx, !self.compact && !add_project);
+            .set_visible(cx, !self.compact && !add_project && !starting);
         view.widget(id!(add_form)).set_visible(cx, add_project);
         if add_project {
             self.present_add_form(cx);
@@ -3925,6 +4040,21 @@ impl Widget for WaNewTabView {
             self.present(cx, ctx, width);
         }
         let step = self.view.draw_walk(cx, scope, walk);
+        if self.starting_chat()
+            && let Some(ctx) = scope.data.get_mut::<UiContext>()
+        {
+            let mut stage = self.view.area().rect(cx);
+            stage.size.y = self.root().widget(id!(composer)).area().rect(cx).pos.y - stage.pos.y;
+            let chat = match &self.intent {
+                Some(intent) => {
+                    let request = &intent["request"];
+                    StartingChat::from_message(request.get("agent").unwrap_or(request))
+                }
+                None => StartingChat::new(&self.prompt, &self.attachments, self.images.len()),
+            };
+            chat.draw(cx, ctx, &mut self.starting, stage, self.connected);
+            return step;
+        }
         // Align after measurement: a form taller than its viewport must start at the
         // top, while a fitting compact form is bottom-docked. Wide Add project starts at the
         // top so its error and result rows only grow downward.
@@ -4011,7 +4141,7 @@ mod completion_tests {
             ctx.window_id = "creation-window".into();
             // The retained form must use its own identity, not current selection.
             ctx.tab_key = Some(sibling_key.clone());
-            ctx.target = Some(sibling);
+            ctx.target = Some(std::rc::Rc::new(sibling));
             view.target = NewTabTarget {
                 host_id: "owner-host".into(),
                 cwd: "/project".into(),
@@ -4280,6 +4410,106 @@ mod completion_tests {
         )));
     }
 
+    impl Harness {
+        fn ready_chat() -> Self {
+            let mut h = Self::new(false, false);
+            h.view.intent = None;
+            h.view.source = "directory".into();
+            h.view.catalog_cwd = h.view.path.clone();
+            h.view.connected = true;
+            h.view.existing = true;
+            h.view.target.workspace_id = "existing".into();
+            h
+        }
+    }
+
+    #[test]
+    fn new_session_starts_without_waiting_for_unrelated_controls_and_keeps_its_receipt() {
+        let mut h = Harness::ready_chat();
+        h.view.load_features(&h.ctx);
+        h.view.start_create(&mut h.ctx);
+        let request = &h.view.intent.as_ref().unwrap()["request"];
+        assert_eq!(request["initialPrompt"], "Keep my prompt");
+        let key = request["idempotencyKey"].clone();
+        assert!(h.view.starting_chat());
+        h.view.start_create(&mut h.ctx);
+        h.view.answer(
+            &mut h.cx,
+            &mut h.ctx,
+            Req::Submit,
+            Err(RpcError::new("disconnected")),
+        );
+        assert!(!h.view.starting_chat());
+        assert!(!h.view.can_create());
+        assert_eq!(h.view.prompt, "Keep my prompt");
+        h.view.recover(&h.ctx);
+        assert!(h.view.starting_chat());
+        assert_eq!(
+            h.view.intent.as_ref().unwrap()["request"]["idempotencyKey"],
+            key
+        );
+    }
+
+    #[test]
+    fn new_session_waits_for_its_own_overrides_and_stays_editable_after_a_failed_read() {
+        let mut h = Harness::ready_chat();
+        h.view.config["featureValues"] = json!({"fast":false});
+        h.view.load_features(&h.ctx);
+        let old = h.view.feature_generation;
+        h.view.config["model"] = json!("other");
+        h.view.load_features(&h.ctx);
+        let selected = h.view.feature_generation;
+        h.view.start_create(&mut h.ctx);
+        let offered = json!({"features":[{"id":"fast","type":"toggle","value":true}]});
+        h.view.answer(
+            &mut h.cx,
+            &mut h.ctx,
+            Req::Features(old),
+            Ok(offered.clone()),
+        );
+        assert!(h.view.intent.is_none() && h.view.starting_chat());
+        h.view.answer(
+            &mut h.cx,
+            &mut h.ctx,
+            Req::Features(selected),
+            Ok(json!({"error":"Unavailable"})),
+        );
+        assert!(h.view.can_create() && h.view.intent.is_none());
+        assert_eq!(h.view.prompt, "Keep my prompt");
+        h.view.start_create(&mut h.ctx);
+        assert!(h.view.intent.is_none());
+        let retry = h.view.feature_generation;
+        h.view
+            .answer(&mut h.cx, &mut h.ctx, Req::Features(retry), Ok(offered));
+        let config = &h.view.intent.as_ref().unwrap()["request"]["config"];
+        assert_eq!(config["model"], "other");
+        assert_eq!(config["featureValues"]["fast"], false);
+    }
+
+    #[test]
+    fn new_workspace_uses_loaded_controls_without_rechecking_and_keeps_attachment_only_input() {
+        let mut h = Harness::ready_chat();
+        h.view.existing = false;
+        h.view.prompt.clear();
+        h.view.attachments = vec![json!({"kind":"workspace_file","path":"one.txt"})];
+        h.view.config["featureValues"] = json!({"fast":true,"obsolete":true});
+        h.view.load_features(&h.ctx);
+        let generation = h.view.feature_generation;
+        h.view.pending.forget(|r| matches!(r, Req::Features(_)));
+        h.view.answer(
+            &mut h.cx,
+            &mut h.ctx,
+            Req::Features(generation),
+            Ok(json!({"features":[{"id":"fast","type":"toggle","value":false}]})),
+        );
+        h.view.start_create(&mut h.ctx);
+        let agent = &h.view.intent.as_ref().unwrap()["request"]["agent"];
+        assert_eq!(agent["config"]["featureValues"], json!({"fast":true}));
+        assert_eq!(agent["attachments"][0]["text"], "Workspace file: one.txt");
+        assert!(agent["clientMessageId"].is_string() && agent["initialPrompt"].is_null());
+        assert!(h.view.starting_chat());
+    }
+
     #[test]
     fn creation_completion_replaces_owner_once_for_receipt_and_response_in_either_order() {
         for agent in [true, false] {
@@ -4303,6 +4533,28 @@ mod completion_tests {
                 assert_eq!(other_window.to_json(), other_window_before);
             }
         }
+    }
+
+    #[test]
+    fn recovery_distinguishes_a_reserved_id_from_an_agent_that_failed_on_its_first_prompt() {
+        let mut h = Harness::new(true, false);
+        let mut receipt = Harness::receipt(false);
+        receipt["agentId"] = json!("reserved");
+        h.view.recover(&h.ctx);
+        h.view.busy = false;
+        receipt["phase"] = json!("pending");
+        h.view.receive(&mut h.ctx, &receipt);
+        assert!(h.view.starting_chat());
+        assert_eq!(h.view.created_agent_id(), None);
+        receipt["phase"] = json!("failed");
+        receipt["failedStage"] = json!("workspace");
+        h.view.receive(&mut h.ctx, &receipt);
+        assert!(!h.view.creating());
+        assert_eq!(h.view.created_agent_id(), None);
+        receipt["failedStage"] = json!("prompt");
+        h.view.receive(&mut h.ctx, &receipt);
+        assert_eq!(h.view.created_agent_id(), Some("reserved"));
+        assert!(!h.view.can_create());
     }
 
     #[test]
@@ -4413,13 +4665,6 @@ mod completion_tests {
         h.view.catalog_cwd = h.view.path.clone();
         h.view.source = "directory".into();
         h.view.start_create(&mut h.ctx);
-        assert!(
-            h.view
-                .create
-                .as_ref()
-                .is_some_and(|draft| draft.with_agent && !draft.has_input)
-        );
-        h.view.create_submit(&mut h.ctx, Value::Null);
         let request = object_of(h.view.intent.as_ref().unwrap(), "request");
         assert_eq!(
             request["source"],
@@ -4427,6 +4672,7 @@ mod completion_tests {
         );
         assert_eq!(request["agent"]["config"]["cwd"], "/existing/worktree");
         assert!(request["agent"].get("initialPrompt").is_none());
+        assert!(request["agent"].get("clientMessageId").is_none());
     }
 
     #[test]

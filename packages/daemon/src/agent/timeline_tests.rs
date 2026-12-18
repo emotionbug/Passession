@@ -358,6 +358,95 @@ fn fork_budget_and_checkpoint_crossing_are_enforced() {
     assert_eq!(fork["itemCount"], 1);
 }
 #[test]
+fn fork_validates_nonresident_tool_ranges_before_selecting_a_bounded_suffix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("timeline.sqlite3");
+    let mut timeline = interleaved();
+    let opts = options();
+    let text = "A".repeat(1024);
+    for n in 0..RESIDENT_ROWS * 2 {
+        timeline.append(
+            json!({"type":"user_message","text":format!("{n}: {text}")}),
+            &opts,
+        );
+    }
+    timeline.persist(&path, "agent")?;
+    let saved = Timeline::open_saved(&path, "agent")?;
+    let live = Timeline::load(&path, "agent")?;
+    let fork = |timeline: &Timeline, seq| {
+        crate::activity::build_projected_fork_context(
+            &json!({"cursorBoundary":{"timelineEpoch":"epoch","cursor":{"epoch":"epoch","seq":seq}}}),
+            timeline,
+        )
+    };
+    for source in [&saved, &live] {
+        storage::take_read_counts();
+        assert!(
+            fork(source, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("checkpoint changed")
+        );
+        assert!(
+            fork(source, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer available")
+        );
+        assert_eq!(storage::take_read_counts().0, 0);
+        for seq in [4, RESIDENT_ROWS + 16, RESIDENT_ROWS * 2 + 3] {
+            let actual = fork(source, seq)?;
+            let decoded = storage::take_read_counts().0;
+            assert_eq!(actual, fork(&timeline, seq)?);
+            assert_eq!(actual["itemCount"], seq - 1);
+            assert!(decoded <= (seq - 1).min(98), "read {decoded} rows at {seq}");
+            let body = actual["attachment"]["text"].as_str().unwrap();
+            assert!(body.contains(&format!("[User] {}: A", seq - 4)));
+            assert!(!body.contains(&format!("[User] {}: A", seq - 3)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "compare saved fork against materializing every projected row"]
+fn perf_saved_fork() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("timeline.sqlite3");
+    let mut timeline = Timeline::new();
+    let opts = options();
+    let body = "a".repeat(1024);
+    for _ in 0..512 {
+        timeline.append(json!({"type":"user_message","text":body}), &opts);
+    }
+    timeline.persist(&path, "agent")?;
+    let saved = Timeline::open_saved(&path, "agent")?;
+    let expected = crate::activity::build_projected_fork_context(&Value::Null, &timeline)?;
+    for trial in 0..4 {
+        for materialize in [trial % 2 == 0, trial % 2 != 0] {
+            storage::take_read_counts();
+            let start = std::time::Instant::now();
+            let loaded;
+            let source = if materialize {
+                loaded = Timeline {
+                    rows: saved.all_rows()?,
+                    ..Timeline::new()
+                };
+                &loaded
+            } else {
+                &saved
+            };
+            let result = crate::activity::build_projected_fork_context(&Value::Null, source)?;
+            let elapsed = start.elapsed();
+            let (decoded, _) = storage::take_read_counts();
+            assert_eq!(result, expected);
+            eprintln!("saved fork materialize={materialize}: {elapsed:?}, decoded {decoded}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn prompt_previews_collapse_whitespace_and_respect_utf16_boundaries() {
     let prefix = "가".repeat(118);
     let exact = format!("{prefix}𐐀");
@@ -1667,6 +1756,10 @@ fn bounded_agent_timeline_reads_older_rows_from_storage() {
         .unwrap();
     assert_eq!(bounded.rows.len(), RESIDENT_ROWS);
     let last = full.next_seq() - 1;
+    // Hydration must not assume that the newest evicted position finished last.
+    let reloaded = Timeline::load(&path, "agent").unwrap();
+    let catch_up = json!({"direction":"after","cursor":{"epoch":"epoch","seq":last-1},"limit":1});
+    assert_eq!(reloaded.page(&catch_up).unwrap(), full.fetch(&catch_up));
     for page in [
         json!({"limit":40}),
         json!({"limit":0}),

@@ -304,6 +304,72 @@ async fn codex_mcp_progress_updates_existing_call_without_retaining_progress() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn codex_orphan_replay_keeps_legacy_output_order_and_retracts_child_text() -> anyhow::Result<()> {
+    use crate::providers::api::AgentSession;
+
+    let root = tempfile::tempdir()?;
+    let (session, mut events) = open_test_app_server(root.path()).await;
+    start_codex_event_turn(&session, false).await;
+    assert_eq!(events.try_recv()?["type"], "turn_started");
+    for frame in [
+        json!({"method":"codex/event/exec_command_output_delta","params":{
+            "thread_id":"child","msg":{"call_id":"cmd","delta":"WVdKag=="}
+        }}),
+        json!({"method":"item/commandExecution/outputDelta","params":{
+            "threadId":"child","itemId":"cmd","delta":" tail"
+        }}),
+        json!({"method":"codex/event/exec_command_end","params":{
+            "thread_id":"child","msg":{"call_id":"cmd","command":["sh","-c","run"],"exit_code":0}
+        }}),
+        json!({"method":"item/agentMessage/delta","params":{
+            "threadId":"child","itemId":"answer","delta":"partial reply"
+        }}),
+    ] {
+        session.handle_frame(frame).await?;
+    }
+    assert!(events.try_recv().is_err());
+    session
+        .handle_frame(json!({"method":"item/completed","params":{
+            "threadId":"thread","turnId":"turn","item":spawn("call", &["child"], "Review")
+        }}))
+        .await?;
+    let mut rows = Vec::new();
+    let mut last_card = Value::Null;
+    while let Ok(event) = events.try_recv() {
+        if event["event"]["type"] == "timeline" {
+            rows.push(event["event"]["item"].clone());
+        } else if event["item"]["callId"] == "call" {
+            last_card = event;
+        }
+    }
+    assert_eq!(rows.len(), 2);
+    // The decoded first chunk is itself valid base64. Replay must not decode it twice.
+    assert_eq!(rows[0]["detail"]["output"], "YWJj tail");
+    assert_eq!(rows[1]["text"], "partial reply");
+    assert!(last_card["item"]["detail"]["log"].as_str().unwrap().contains("partial reply"));
+
+    session
+        .handle_frame(json!({"method":"item/completed","params":{
+            "threadId":"child","item":{"type":"agentMessage","id":"answer",
+                "text":"private answer","moderation":{"display":{"mode":"block"}}}
+        }}))
+        .await?;
+    let reconcile = events.try_recv()?;
+    assert_eq!(reconcile["type"], "timeline_reconcile");
+    assert_eq!(reconcile["previewSources"][0]["key"], "answer");
+    let correction = events.try_recv()?;
+    assert_eq!(correction["event"]["type"], "codex_moderation");
+    let card = events.try_recv()?;
+    assert_eq!(card["item"]["callId"], "call");
+    for event in [reconcile, correction, card] {
+        let text = event.to_string();
+        assert!(!text.contains("partial reply") && !text.contains("private answer"));
+    }
+    session.close().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn codex_plan_preview_yields_to_authoritative_text_and_approval_on_same_row() {
     use crate::agent::timeline::Timeline;
     use crate::providers::api::AgentSession;
@@ -485,6 +551,14 @@ fi
 while IFS= read -r frame; do
     case "$frame" in
         *'"method":"initialized"'*) ;;
+        *'"method":"model/list"'*'"cursor":"page-2"'*)
+            id=${frame#*\"id\":}
+            printf '{"id":%s,"result":{"data":[{"id":"extended","model":"native-extended","serviceTiers":[{"id":"burst","name":"Fast"}],"defaultReasoningEffort":"deep","supportedReasoningEfforts":[{"reasoningEffort":"deep"}]}],"nextCursor":null}}\n' "${id%%,*}"
+            ;;
+        *'"method":"model/list"'*)
+            id=${frame#*\"id\":}
+            printf '{"id":%s,"result":{"data":[{"id":"compact","model":"native-compact","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],"nextCursor":"page-2"}}\n' "${id%%,*}"
+            ;;
         *'"method":"turn/start"'*)
             id=${frame#*\"id\":}
             printf '{"id":%s,"result":{"turn":{"id":"next"}}}\n' "${id%%,*}"
@@ -546,6 +620,55 @@ done
     .await
     .unwrap();
     (session, events)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn later_model_pages_control_reasoning_and_speed_across_switches() -> anyhow::Result<()> {
+    use crate::providers::api::AgentSession;
+
+    let root = tempfile::tempdir()?;
+    let (session, mut events) = open_test_app_server(root.path()).await;
+    session.set_model(Some("native-extended")).await?;
+    assert_eq!(events.try_recv()?["thinkingOptionId"], "deep");
+    session.set_feature("fast_mode", json!(true)).await?;
+    assert_eq!(session.features()[0]["value"], "burst");
+    session.set_model(Some("compact")).await?;
+    assert_eq!(events.try_recv()?["thinkingOptionId"], "low");
+    assert!(session.features().is_empty());
+    session.set_thinking_option(None).await?;
+    session.set_model(Some("extended")).await?;
+    assert_eq!(events.try_recv()?["thinkingOptionId"], "deep");
+    assert_eq!(session.features()[0]["value"], "default");
+    session.close().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_codex_models_replaces_only_incompatible_effort() -> anyhow::Result<()> {
+    use crate::providers::api::AgentSession;
+
+    let root = tempfile::tempdir()?;
+    let (session, mut events) = open_test_app_server(root.path()).await;
+    session.set_thinking_option(Some("deep")).await?;
+    session.set_model(Some("custom")).await?;
+    assert_eq!(
+        session.state.lock().unwrap().config["thinkingOptionId"],
+        "deep"
+    );
+    for choice in [Some("native-compact"), None] {
+        session.set_model(choice).await?;
+        let event = events.try_recv()?;
+        assert_eq!(event["type"], "thinking_option_changed");
+        assert_eq!(event["thinkingOptionId"], "low");
+        assert_eq!(
+            session.state.lock().unwrap().config["thinkingOptionId"],
+            "low"
+        );
+        session.set_model(Some("custom")).await?;
+        session.set_thinking_option(Some("deep")).await?;
+    }
+    session.close().await
 }
 
 #[cfg(unix)]
@@ -967,6 +1090,78 @@ fn output_schema_requires_all_object_properties_at_every_depth() {
 }
 
 #[test]
+fn codex_history_preserves_shell_envelope_precedence_and_raw_line_endings() {
+    let header = "Chunk ID: 1\r\nWall time: 1\r\nProcess exited with code 0\r\n";
+    let cases = [
+        ("plain\r\ntext\r\n".to_owned(), "plain\r\ntext\r\n"),
+        (format!("{header}before\r\nOutput:\r\nbody\r\n"), "body\n"),
+        (format!("{header}first\r\nsecond"), "first\nsecond"),
+        (format!("{header}Output:\r\n{header}Output:\r\nbody"), "body"),
+        ("Chunk ID: 1\nOutput:\nplain".into(), "Chunk ID: 1\nOutput:\nplain"),
+    ];
+    for (output, expected) in cases {
+        let item = projection::item(
+            &json!({"type":"commandExecution","id":"cmd","command":["sh","-c","run"],
+                "aggregatedOutput":output,"cwd":"/work","exitCode":0}),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(item["status"], "completed");
+        assert_eq!(item["detail"], json!({"type":"shell","command":"run","cwd":"/work",
+            "output":expected,"exitCode":0}));
+    }
+}
+
+#[test]
+fn codex_history_replaces_only_valid_mcp_images_and_keeps_their_order() {
+    let mut materialized = Vec::new();
+    let history = projection::history_with_images(
+        &json!({"turns":[{"id":"turn","completedAt":"2025-01-01","items":[{
+            "type":"mcpToolCall","id":"call","server":"remote","tool":"lookup",
+            "result":{"structuredContent":{"count":2},"content":[
+                {"type":"text","text":"before"},
+                {"type":"image","data":"first","mimeType":"image/png"},
+                {"type":"image","data":"not an image block"},
+                {"type":"image","data":"second","mimeType":"image/jpeg"}
+            ]}
+        }]}]}),
+        None,
+        &mut |data, mime| {
+            materialized.push((data.to_owned(), mime.unwrap().to_owned()));
+            Some(format!("/images/{data}"))
+        },
+    );
+    assert_eq!(
+        materialized,
+        [
+            ("first".to_owned(), "image/png".to_owned()),
+            ("second".to_owned(), "image/jpeg".to_owned())
+        ]
+    );
+    assert_eq!(history.len(), 3);
+    assert!(history.iter().all(|event| {
+        event["turnId"] == "turn" && event["timestamp"] == "2025-01-01"
+    }));
+    assert_eq!(history[0]["item"]["detail"]["output"], json!({
+        "structuredContent":{"count":2},"content":[
+            {"type":"text","text":"before"},
+            {"type":"text","text":"[image]"},
+            {"type":"image","data":"not an image block"},
+            {"type":"text","text":"[image]"}
+        ]
+    }));
+    assert_eq!(
+        history[1]["item"]["text"],
+        "\n\n![Image](file:///images/first)\n\n"
+    );
+    assert_eq!(
+        history[2]["item"]["text"],
+        "\n\n![Image](file:///images/second)\n\n"
+    );
+}
+
+#[test]
 fn history_retains_native_turn_ids_separate_from_user_message_ids() {
     let history = projection::history_with_images(
         &json!({"turns":[{"id":"native-turn-1","startedAt":1700000000,"completedAt":1700000001,"items":[{"id":"native-message-1","type":"userMessage","content":[{"type":"text","text":"hello"}]},{"id":"assistant-1","type":"agentMessage","text":"world"}]}]}),
@@ -985,6 +1180,44 @@ fn history_retains_native_turn_ids_separate_from_user_message_ids() {
 }
 
 #[test]
+fn codex_catalog_respects_native_labels_model_aliases_and_effort_support() {
+    let models = [
+        json!({"id":"custom","model":"vendor-name","displayName":"mygpt Lab",
+            "supportedReasoningEfforts":[{"reasoningEffort":"balance"}],
+            "defaultReasoningEffort":"balance"}),
+        json!({"id":"future","displayName":"  ","isDefault":true,
+            "supportedReasoningEfforts":[{"reasoningEffort":"deep"}]}),
+    ];
+    let config = json!({"model":"vendor-name","model_reasoning_effort":"deep"});
+    let rows = super::catalog_models("alias", &models, &config);
+    assert_eq!(rows[0]["label"], "mygpt Lab");
+    assert_eq!(rows[0]["aliases"], json!(["vendor-name"]));
+    assert_eq!(rows[0]["isDefault"], true);
+    assert_eq!(rows[0]["defaultThinkingOptionId"], "balance");
+    assert_eq!(rows[0]["thinkingOptions"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[1]["label"], "future");
+    assert_eq!(rows[1]["isDefault"], false);
+    assert_eq!(rows[1]["defaultThinkingOptionId"], "deep");
+}
+
+#[test]
+fn codex_catalog_hides_unavailable_reviewer_without_promoting_full_access() {
+    let old = super::modes(false).catalog(Vec::new());
+    assert_eq!(old["defaultModeId"], "auto");
+    let has_reviewer = |catalog: &Value| {
+        catalog["modes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "auto-review")
+    };
+    assert!(!has_reviewer(&old));
+    let modern = super::modes(true).catalog(Vec::new());
+    assert_eq!(modern["defaultModeId"], "auto-review");
+    assert!(has_reviewer(&modern));
+}
+
+#[test]
 fn speed_options_come_from_native_catalog_not_model_name_guesses() {
     let models = vec![
         json!({"id":"future-provider-model","serviceTiers":[{"id":"burst","name":"Fast","description":"Native tier"}]}),
@@ -992,11 +1225,19 @@ fn speed_options_come_from_native_catalog_not_model_name_guesses() {
     let config = json!({"model":"future-provider-model","featureValues":{"service_tier":"burst"}});
     let features = session::features(&config, &models, &[]);
     assert_eq!(features[0]["value"], "burst");
+    for (requested, effective) in [("fast", "burst"), ("removed", "default")] {
+        let config = json!({"featureValues":{"service_tier":requested}});
+        assert_eq!(
+            session::features(&config, &models, &[])[0]["value"],
+            effective
+        );
+    }
     assert_eq!(
         features[0]["options"][1],
         json!({"id":"burst","label":"Fast"})
     );
-    assert!(session::features(&json!({"model":"gpt-familiar"}), &[], &[]).is_empty());
+    assert!(session::features(&json!({"model":"gpt-familiar"}), &models, &[]).is_empty());
+    assert!(!session::features(&json!({}), &models, &[]).is_empty());
 }
 
 /// Native `thread/read` replies by thread ID, recording every read. A thread with
@@ -1216,14 +1457,12 @@ async fn parent_history_announces_children_without_reading_their_threads() {
         .map(|event| event["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["child-a", "child-b"]);
+    assert_eq!(history[0]["event"]["id"], "child-a");
+    assert_eq!(history[1]["event"]["id"], "child-b");
+    assert_eq!(history[2]["item"]["text"], "parent text");
     assert_eq!(children[0]["source"], json!({"threadId":"child-a"}));
     assert_eq!(children[0]["toolCallId"], "spawn");
     assert_eq!(children[0]["parentSubagentId"], Value::Null);
-    assert!(
-        history
-            .iter()
-            .any(|event| event["item"]["text"] == "parent text")
-    );
 }
 
 #[tokio::test]
@@ -1381,16 +1620,9 @@ async fn resumed(threads: &Threads, options: &Value) -> (Vec<Value>, session::St
         .filter(|event| event["type"] == "provider_subagent")
     {
         let id = event["event"]["id"].as_str().unwrap().to_owned();
-        let card = history
-            .iter()
-            .find(|e| {
-                e["type"] == "timeline" && e["item"]["callId"] == event["event"]["toolCallId"]
-            })
-            .unwrap()["item"]
-            .clone();
-        state.children.insert(id.clone(), event["event"].clone());
-        state.child_tools.insert(id, card);
+        state.children.insert(id, event["event"].clone());
     }
+    state.child_tools = session::child_tools(&history, &state.children);
     state.card_logs = session::seed_card_logs(&logs, &mut state.child_items);
     (history, state)
 }

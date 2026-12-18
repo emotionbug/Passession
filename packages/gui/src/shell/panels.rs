@@ -3,6 +3,7 @@
 //! release on close. Flutter `_panel(target)` + `_RetainedPanel`.
 
 use makepad_widgets::*;
+use std::rc::Rc;
 
 use crate::common::layer::Layer;
 use crate::common::{PanelTarget, UiContext, json as j};
@@ -107,7 +108,7 @@ pub fn root_kind(kind: &str) -> Option<RootKind> {
 pub struct Panel {
     pub widget: WidgetRef,
     pub kind: RootKind,
-    pub target: PanelTarget,
+    pub target: Rc<PanelTarget>,
     pub visible: bool,
     pub focused: bool,
     /// The root paints into its own retained layer (`common::layer`).
@@ -196,7 +197,7 @@ fn terminal_target(target: &PanelTarget) -> terminal::TerminalTarget {
 }
 
 /// Instantiates the root for `target` and hands it its target.
-pub fn mount(cx: &mut Cx, templates: &PanelTemplates, target: &PanelTarget) -> Option<Panel> {
+pub fn mount(cx: &mut Cx, templates: &PanelTemplates, target: Rc<PanelTarget>) -> Option<Panel> {
     let kind = root_kind(&target.kind)?;
     let ptr = match kind {
         RootKind::Chat => templates.chat,
@@ -211,7 +212,7 @@ pub fn mount(cx: &mut Cx, templates: &PanelTemplates, target: &PanelTarget) -> O
     let panel = Panel {
         widget,
         kind,
-        target: target.clone(),
+        target,
         visible: false,
         focused: false,
         layer: Layer::default(),
@@ -222,7 +223,7 @@ pub fn mount(cx: &mut Cx, templates: &PanelTemplates, target: &PanelTarget) -> O
 
 /// Re-applies the target after an in-place update (rename, data change).
 pub fn retarget(cx: &mut Cx, panel: &Panel) {
-    let target = &panel.target;
+    let target = panel.target.as_ref();
     match panel.kind {
         RootKind::Chat => panel
             .widget

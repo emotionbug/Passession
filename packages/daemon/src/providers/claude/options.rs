@@ -39,27 +39,23 @@ pub fn provider_env(
     env
 }
 pub fn validate_mode(mode: &str, env: &BTreeMap<String, String>) -> Result<()> {
-    if !matches!(
-        mode,
-        "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions"
-    ) {
-        bail!(
-            "Invalid mode '{mode}' for Claude provider. Valid modes: plan, default, acceptEdits, auto, bypassPermissions"
-        );
+    let modes = catalog::mode_catalog(env);
+    if modes.available().any(|candidate| candidate.id == mode) {
+        return Ok(());
     }
     if mode == "auto"
-        && let Some(transport) = catalog::auto_mode_transport(env)
+        && let Some((key, transport)) = catalog::external_transport(env)
     {
         bail!(
-            "Claude Auto mode requires the Anthropic API and is not supported when Claude Code uses {transport}. Select another permission mode or unset the {} environment variable.",
-            if transport == "Bedrock" {
-                "CLAUDE_CODE_USE_BEDROCK"
-            } else {
-                "CLAUDE_CODE_USE_VERTEX"
-            }
+            "Claude Auto mode requires the Anthropic API and is not supported when Claude Code uses {transport}. Select another permission mode or unset the {key} environment variable."
         );
     }
-    Ok(())
+    let valid = modes
+        .available()
+        .map(|candidate| candidate.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!("Invalid mode '{mode}' for Claude provider. Valid modes: {valid}")
 }
 fn strings(value: &Value) -> bool {
     value
@@ -348,10 +344,7 @@ pub fn build_launch(
         "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
         "true".into(),
     );
-    let mode = config["modeId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let mode = catalog::launch_mode(config);
     validate_mode(mode, &env)?;
     let model = config["model"].as_str().filter(|s| !s.is_empty());
     let thinking = config["thinkingOptionId"].as_str();
@@ -392,7 +385,7 @@ pub fn build_launch(
     }
     match thinking {
         Some("off") => add_arg(&mut command.args, "thinking", "disabled"),
-        Some(effort @ ("low" | "medium" | "high" | "xhigh" | "max" | "ultracode")) => {
+        Some(effort) if !matches!(effort, "" | "default") => {
             add_arg(&mut command.args, "thinking", "adaptive");
             add_arg(&mut command.args, "thinking-display", "summarized");
             add_arg(

@@ -28,6 +28,34 @@ fn nonempty(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Only the operator's input, never preceding history or attached text files.
+pub(crate) fn operator_text(prompt: &Value) -> Option<&str> {
+    if let Some(text) = prompt.as_str() {
+        return Some(text);
+    }
+    let block = prompt.as_array()?.iter().find(|block| {
+        block["type"] == "text"
+            && block.get("mimeType").is_none()
+            && block.get("contextKind").is_none()
+    })?;
+    block["text"].as_str()
+}
+
+pub(crate) fn is_chat_history(block: &Value) -> bool {
+    block["type"] == "text" && block["contextKind"] == "chat_history"
+}
+
+/// History is part of the model input, never the title, queue preview or user's bubble.
+pub(crate) fn submitted_text(prompt: &Value) -> Result<String> {
+    if prompt
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(is_chat_history))
+    {
+        return Ok(operator_text(prompt).unwrap_or_default().to_owned());
+    }
+    text(prompt)
+}
+
 /// ACP's raw command-text extraction, not a generalized attachment renderer.
 pub fn text(prompt: &Value) -> Result<String> {
     if let Some(text) = prompt.as_str() {
@@ -63,10 +91,9 @@ pub fn build(text: &str, images: &[Value], attachments: &[Value]) -> Value {
     if images.is_empty() && attachments.is_empty() {
         return Value::String(text.to_owned());
     }
-    let history = |a: &&Value| a["type"] == "text" && a["contextKind"] == "chat_history";
     let mut blocks =
         Vec::with_capacity(images.len() + attachments.len() + usize::from(!text.is_empty()));
-    blocks.extend(attachments.iter().filter(history).cloned());
+    blocks.extend(attachments.iter().filter(|a| is_chat_history(a)).cloned());
     if !text.is_empty() {
         blocks.push(json!({"type":"text","text":text}));
     }
@@ -75,7 +102,7 @@ pub fn build(text: &str, images: &[Value], attachments: &[Value]) -> Value {
             .iter()
             .map(|image| json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]})),
     );
-    blocks.extend(attachments.iter().filter(|a| !history(a)).cloned());
+    blocks.extend(attachments.iter().filter(|a| !is_chat_history(a)).cloned());
     Value::Array(blocks)
 }
 

@@ -401,7 +401,6 @@ impl WaProjectSettingsView {
         if self.host_id.is_empty() {
             return;
         }
-        host::learn(&ctx.events);
         let status = host::host(&ctx.state, &self.host_id).map(|h| h.status());
         if !self.started {
             self.last_status = status;

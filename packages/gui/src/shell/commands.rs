@@ -125,8 +125,8 @@ impl TerminalTerminations {
         layout
             .tabs
             .iter()
-            .filter(|tab| self.removes(tab))
-            .map(PanelTarget::key)
+            .filter(|(_, tab)| self.removes(tab))
+            .map(|(key, _)| key.clone())
             .collect()
     }
 
@@ -460,6 +460,8 @@ fn write_preference(ui: &mut UiContext, key: &str, value: Value) -> Value {
         preferences.insert(key.to_string(), value);
     }
     let whole = state["preferences"].clone();
+    ui.state_delta.workspace_catalog |= key == "navigation";
+    ui.host_facts_revision += 1;
     ui.state = std::sync::Arc::new(state);
     whole
 }
@@ -506,17 +508,12 @@ pub fn open_tab(
         TabPlacement::ExplorerBackground => shell.data.layout.open_explorer(target, false),
     }
     // A retargeted root (title/data changed) gets the new target.
-    if let Some(panel) = shell.data.panels.get_mut(
-        &shell
-            .data
-            .layout
-            .selected()
-            .map(PanelTarget::key)
-            .unwrap_or_default(),
-    ) && let Some(fresh) = shell.data.layout.target(&panel.target.key()).cloned()
-        && fresh != panel.target
+    if let Some(key) = shell.data.layout.focused().selected.as_ref()
+        && let Some(panel) = shell.data.panels.get_mut(key)
+        && let Some(fresh) = shell.data.layout.tabs.get(key)
+        && *fresh != panel.target
     {
-        panel.target = fresh;
+        panel.target = fresh.clone();
         panels::retarget(cx, panel);
     }
     shell.invalidate_layout(cx);
@@ -1262,8 +1259,8 @@ pub fn close_workspace_tabs(
         .layout
         .tabs
         .iter()
-        .filter(|t| t.server_id == host_id && workspace_ids.contains(&t.workspace_id))
-        .map(PanelTarget::key)
+        .filter(|(_, t)| t.server_id == host_id && workspace_ids.contains(&t.workspace_id))
+        .map(|(key, _)| key.clone())
         .collect();
     close_tabs(shell, cx, ui, keys, true, AfterClose::Nothing);
 }
@@ -2024,8 +2021,8 @@ pub fn apply_effect(shell: &mut PsessShell, cx: &mut Cx, ui: &mut UiContext, eff
                 .layout
                 .tabs
                 .iter()
-                .filter(|t| t.server_id == host_id)
-                .map(PanelTarget::key)
+                .filter(|(_, t)| t.server_id == host_id)
+                .map(|(key, _)| key.clone())
                 .collect();
             close_tabs(shell, cx, ui, keys, true, AfterClose::RemoveHost(host_id));
         }
@@ -2274,11 +2271,11 @@ fn open_execution_log(
         .data
         .layout
         .tabs
-        .iter()
+        .values()
         .find(|t| {
             t.kind == "terminal" && t.server_id == host_id && t.id.as_deref() == Some(terminal_id)
         })
-        .cloned();
+        .map(|t| t.as_ref().clone());
     if let Some(target) = open {
         open_tab(shell, cx, ui, target, TabPlacement::Main);
         return true;
@@ -4535,8 +4532,8 @@ pub fn shell_overlay_result(
                     .layout
                     .tabs
                     .iter()
-                    .filter(|t| t.server_id == host_id)
-                    .map(PanelTarget::key)
+                    .filter(|(_, t)| t.server_id == host_id)
+                    .map(|(key, _)| key.clone())
                     .collect();
                 close_tabs(shell, cx, ui, keys, true, AfterClose::RemoveHost(host_id));
             }
@@ -5249,8 +5246,10 @@ mod terminal_termination_tests {
             }
             assert!(layout.explorer_tabs.is_empty());
         }
-        assert_eq!(first.tabs, vec![unrelated]);
-        assert_eq!(second.tabs, vec![other_host]);
+        assert_eq!(first.tabs.len(), 1);
+        assert_eq!(first.target(&unrelated.key()), Some(&unrelated));
+        assert_eq!(second.tabs.len(), 1);
+        assert_eq!(second.target(&other_host.key()), Some(&other_host));
     }
 
     #[test]

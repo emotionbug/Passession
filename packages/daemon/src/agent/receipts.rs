@@ -1,4 +1,4 @@
-use super::storage::{KeyLocks, atomic_json, read_optional, sync_directory};
+use super::storage::{KeyLocks, atomic_bytes_in_directory, read_optional, sync_directory};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::json::fingerprint as digest;
 
@@ -42,7 +42,8 @@ struct Active {
 }
 struct CreationInner {
     directory: PathBuf,
-    admission: Mutex<()>,
+    admissions: KeyLocks,
+    claims: KeyLocks,
     accesses: KeyLocks,
     active: StdMutex<HashMap<String, Active>>,
     events: broadcast::Sender<Value>,
@@ -57,7 +58,8 @@ impl CreationReceipts {
         Self {
             inner: Arc::new(CreationInner {
                 directory: home.join("creations"),
-                admission: Mutex::new(()),
+                admissions: KeyLocks::default(),
+                claims: KeyLocks::default(),
                 accesses: KeyLocks::default(),
                 active: StdMutex::new(HashMap::new()),
                 events,
@@ -74,9 +76,8 @@ impl CreationReceipts {
     ) -> Result<CreationAdmission> {
         validate_kind(&input.kind)?;
         let identity = identity_for(&input.kind, &input.key)?;
-        let _admission = self.inner.admission.lock().await;
-        tokio::fs::create_dir_all(&self.inner.directory).await?;
         let fingerprint = digest(&input.request)?;
+        let _admission = self.inner.admissions.lock(&identity).await;
         let (mut record, receiver) = self.inner.read_with_active(&identity).await?;
         if record
             .as_ref()
@@ -84,11 +85,11 @@ impl CreationReceipts {
         {
             bail!("{}_request_key_conflict", input.kind);
         }
-        if let Some(record) = &record
+        if let Some(record) = &mut record
             && let Some(receiver) = receiver
         {
             return Ok(CreationAdmission::Running(CreationSubscription {
-                snapshot: Some(record["snapshot"].clone()),
+                snapshot: Some(record["snapshot"].take()),
                 receiver: Some(receiver),
             }));
         }
@@ -99,16 +100,17 @@ impl CreationReceipts {
             if record["snapshot"]["phase"] == "completed"
                 || record["snapshot"]["outcomeUnknown"] == true
             {
-                return Ok(CreationAdmission::Replay(record["snapshot"].clone()));
+                return Ok(CreationAdmission::Replay(record["snapshot"].take()));
             }
             if let Some(stage) = record["inFlight"].as_str().map(str::to_owned) {
                 self.inner.publish(&identity, record, json!({"phase":"failed","error":format!("{}_request_outcome_unknown",input.kind),"failedStage":stage,"outcomeUnknown":true}), None, &[]).await?;
-                return Ok(CreationAdmission::Replay(record["snapshot"].clone()));
+                return Ok(CreationAdmission::Replay(record["snapshot"].take()));
             }
         }
         let mut record = match record {
             Some(record) => record,
             None => {
+                tokio::fs::create_dir_all(&self.inner.directory).await?;
                 let record = initial_record(input, &fingerprint);
                 self.inner.write(&identity, &record).await?;
                 record
@@ -161,7 +163,7 @@ impl CreationReceipts {
     ) -> Result<CreationSubscription> {
         validate_kind(kind)?;
         let identity = identity_for(kind, key)?;
-        let _admission = self.inner.admission.lock().await;
+        let _admission = self.inner.admissions.lock(&identity).await;
         let (mut record, receiver) = self.inner.read_with_active(&identity).await?;
         if let Some(record) = &mut record {
             if receiver.is_none()
@@ -174,7 +176,7 @@ impl CreationReceipts {
             }
         }
         Ok(CreationSubscription {
-            snapshot: record.map(|r| r["snapshot"].clone()),
+            snapshot: record.map(|mut r| r["snapshot"].take()),
             receiver,
         })
     }
@@ -185,10 +187,11 @@ impl CreationReceipts {
         id: &str,
         hooks: &dyn CreationHooks,
     ) -> Result<()> {
-        let path = self
-            .inner
-            .directory
-            .join(format!("{}.claim", digest(&json!([kind, id]))?));
+        // Different requests may claim the same ID. Serialize the entire check
+        // and sync, so a contender never reads a partially written owner.
+        let claim = identity_for(kind, id)?;
+        let _claim = self.inner.claims.lock(&claim).await;
+        let path = self.inner.directory.join(format!("{claim}.claim"));
         if let Some(owner) = read_optional(&path).await? {
             if owner != identity.as_bytes() {
                 bail!("{kind}_id_conflict");
@@ -242,7 +245,8 @@ impl CreationInner {
     }
     async fn write(&self, identity: &str, record: &Value) -> Result<()> {
         let _access = self.accesses.lock(identity).await;
-        atomic_json(&self.directory.join(format!("{identity}.json")), record).await
+        let path = self.directory.join(format!("{identity}.json"));
+        atomic_bytes_in_directory(&path, &serde_json::to_vec(record)?).await
     }
     /// None leaves inFlight unchanged; Some(None) clears it.
     async fn publish(
@@ -266,9 +270,10 @@ impl CreationInner {
         for key in remove {
             snapshot.remove(*key);
         }
-        for (key, value) in update.as_object().context("Invalid creation update")? {
-            snapshot.insert(key.clone(), value.clone());
-        }
+        let Value::Object(update) = update else {
+            bail!("Invalid creation update");
+        };
+        snapshot.extend(update);
         snapshot.insert(
             "revision".into(),
             json!(
@@ -285,10 +290,14 @@ impl CreationInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(identity)
+            && active.sender.receiver_count() != 0
         {
+            // New subscribers read the committed snapshot under accesses.
             active.sender.send_replace(snapshot.clone());
         }
-        let _ = self.events.send(snapshot.clone());
+        if self.events.receiver_count() != 0 {
+            let _ = self.events.send(snapshot.clone());
+        }
         Ok(())
     }
 }
@@ -302,6 +311,9 @@ pub struct CreationGuard {
 impl CreationGuard {
     pub fn snapshot(&self) -> &Value {
         &self.record["snapshot"]
+    }
+    pub(super) fn into_snapshot(mut self) -> Value {
+        self.record["snapshot"].take()
     }
     pub async fn begin_stage(&mut self, stage: &str) -> Result<()> {
         if !matches!(stage, "workspace" | "agent" | "prompt") {
@@ -319,8 +331,8 @@ impl CreationGuard {
         setup_skipped_reason: Option<String>,
     ) -> Result<()> {
         let id = workspace["id"].as_str().context("Workspace id missing")?;
-        let mut update =
-            json!({"phase":"workspace_ready", "workspaceId":id, "workspace":workspace});
+        let mut update = json!({"phase":"workspace_ready", "workspaceId":id});
+        update["workspace"] = workspace;
         if let Some(reason) = setup_skipped_reason {
             update["setupSkippedReason"] = json!(reason);
         }
@@ -345,14 +357,10 @@ impl CreationGuard {
             .await
     }
     pub async fn prompt_started(&mut self, agent: Value) -> Result<()> {
+        let mut update = json!({"phase":"prompt_started"});
+        update["agent"] = agent;
         self.inner
-            .publish(
-                &self.identity,
-                &mut self.record,
-                json!({"phase":"prompt_started","agent":agent}),
-                Some(None),
-                &[],
-            )
+            .publish(&self.identity, &mut self.record, update, Some(None), &[])
             .await
     }
     pub async fn complete(&mut self, agent: Option<Value>) -> Result<()> {

@@ -10,6 +10,7 @@ mod tests;
 mod transport;
 
 use crate::providers::api::*;
+use crate::providers::manifest::CatalogModes;
 use crate::providers::registry::catalog::refresh_activity;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -34,16 +35,86 @@ pub struct CodexProvider {
 pub(super) fn capabilities() -> Value {
     json!({"supportsStreaming":true,"supportsSessionPersistence":true,"supportsSessionListing":true,"supportsDynamicModes":false,"supportsMcpServers":true,"supportsReasoningStream":true,"supportsToolInvocations":true,"supportsRewindConversation":true,"supportsRewindFiles":false,"supportsRewindBoth":false})
 }
-pub(super) fn modes(auto_review: bool) -> Vec<Value> {
-    let mut values = vec![
-        json!({"id":"auto","label":"Default Permissions","description":"Edit files and run commands with Codex's default approval flow."}),
-    ];
-    if auto_review {
-        values.push(json!({"id":"auto-review","label":"Auto-review","description":"Route eligible on-request approvals through the auto-reviewer subagent."}));
-    }
-    values.push(json!({"id":"full-access","label":"Full Access","description":"Edit files, run commands, and access the network without additional prompts."}));
-    values
+
+const AUTO_REVIEW_SINCE: (u64, u64, u64) = (0, 115, 0);
+const GOALS_SINCE: (u64, u64, u64) = (0, 128, 0);
+const USER_REVIEW_MODE: &str = "auto";
+
+fn modes(auto_review: bool) -> CatalogModes {
+    CatalogModes::for_provider(
+        "codex",
+        (!auto_review).then_some("auto-review"),
+        USER_REVIEW_MODE,
+    )
 }
+
+fn model_by_id<'a>(models: &'a [Value], id: &str) -> Option<&'a Value> {
+    models
+        .iter()
+        .find(|m| m["id"] == id)
+        .or_else(|| models.iter().find(|m| m["model"] == id))
+}
+
+fn supports_effort(model: &Value, id: &str) -> bool {
+    model["defaultReasoningEffort"] == id
+        || model["supportedReasoningEfforts"]
+            .as_array()
+            .is_none_or(|options| options.iter().any(|e| e["reasoningEffort"] == id))
+}
+
+fn default_effort<'a>(model: &'a Value, config: &'a Value) -> Option<&'a str> {
+    config["model_reasoning_effort"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && supports_effort(model, id))
+        .or_else(|| model["defaultReasoningEffort"].as_str())
+}
+
+fn catalog_models(provider: &str, models: &[Value], config: &Value) -> Vec<Value> {
+    let configured = config["model"]
+        .as_str()
+        .and_then(|id| model_by_id(models, id));
+    models
+        .iter()
+        .map(|model| {
+            let label = model["displayName"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| model["id"].as_str().unwrap_or_default());
+            let effort = default_effort(model, config);
+            let mut thinking: Vec<_> = model["supportedReasoningEfforts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let id = option["reasoningEffort"].as_str()?;
+                    Some(json!({"id":id,"label":id,"description":option["description"],"isDefault":Some(id)==effort}))
+                })
+                .collect();
+            if let Some(id) = effort
+                && !thinking.iter().any(|option| option["id"] == id)
+            {
+                thinking.push(json!({"id":id,"label":id,"isDefault":true}));
+            }
+            let mut row = json!({
+                "provider":provider,"id":model["id"],"label":label,"description":model["description"],
+                "isDefault":configured.map_or_else(|| model["isDefault"] == true, |m| m["id"] == model["id"]),
+                "defaultThinkingOptionId":effort,
+                "metadata":{"model":model["model"],"defaultReasoningEffort":model["defaultReasoningEffort"],
+                    "supportedReasoningEfforts":model["supportedReasoningEfforts"]}
+            });
+            row["thinkingOptions"] = Value::Array(thinking);
+            if let Some(alias) = model["model"].as_str()
+                && !alias.trim().is_empty()
+                && model["id"] != alias
+                && !models.iter().any(|m| m["id"] == alias)
+            {
+                row["aliases"] = json!([alias]);
+            }
+            row
+        })
+        .collect()
+}
+
 pub(super) fn version(text: &str) -> Option<(u64, u64, u64)> {
     text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .find_map(|part| {
@@ -175,6 +246,15 @@ impl CodexProvider {
         }
         Ok(client)
     }
+    async fn catalog_modes(&self, cancel: CancellationToken) -> CatalogModes {
+        let auto_review = refresh_activity("version", self.discovery.probe(&self.spec, cancel))
+            .await
+            .ok()
+            .and_then(|v| version(&v))
+            .is_some_and(|v| v >= AUTO_REVIEW_SINCE);
+        modes(auto_review)
+    }
+
     /// Draft and catalog reads share discovery with each other; a cache miss
     /// starts its own short-lived app-server.
     async fn discover(
@@ -323,33 +403,27 @@ impl AgentProvider for CodexProvider {
     ) -> Result<Option<String>> {
         Ok(Some("host".to_owned()))
     }
+    async fn resolve_catalog_modes(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Option<CatalogModes>> {
+        Ok(Some(self.catalog_modes(cancel).await))
+    }
     async fn fetch_catalog(&self, _options: Value, cancel: CancellationToken) -> Result<Value> {
-        let (version_result, discovery) = tokio::join!(
-            refresh_activity("version", self.discovery.probe(&self.spec, cancel.clone())),
+        let (modes, discovery) = tokio::join!(
+            self.catalog_modes(cancel.clone()),
             self.discover(&Value::Null, cancel.clone())
         );
         if cancel.is_cancelled() {
             bail!("Codex catalog refresh canceled");
         }
-        let auto = version_result
-            .ok()
-            .and_then(|v| version(&v))
-            .is_some_and(|v| v >= (0, 115, 0));
         let discovery = discovery?;
-        let (models, config) = (
-            &discovery.metadata.models,
-            &discovery.metadata.resolved_config,
-        );
-        let configured = models.iter().any(|m| m["id"] == config["model"]);
-        let models:Vec<Value>=models.iter().map(|m|{
-            let effort=config["model_reasoning_effort"].as_str().or(m["defaultReasoningEffort"].as_str());
-            let mut thinking:Vec<Value>=m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e|{let id=e["reasoningEffort"].as_str()?;Some(json!({"id":id,"label":id,"description":e["description"],"isDefault":Some(id)==effort}))}).collect();
-            if let Some(e)=effort&& !thinking.iter().any(|t|t["id"]==e){thinking.push(json!({"id":e,"label":e,"isDefault":true}));}
-            json!({"provider":self.spec.id,"id":m["id"],"label":m["displayName"].as_str().unwrap_or("").replace("gpt","GPT"),"description":m["description"],"isDefault":if configured{m["id"]==config["model"]}else{m["isDefault"]==true},"thinkingOptions":thinking,"defaultThinkingOptionId":effort,"metadata":{"model":m["model"],"defaultReasoningEffort":m["defaultReasoningEffort"],"supportedReasoningEfforts":m["supportedReasoningEfforts"]}})
-        }).collect();
-        Ok(
-            json!({"models":models,"modes":modes(auto),"defaultModeId":if auto{"auto-review"}else{"auto"}}),
-        )
+        let metadata = &discovery.metadata;
+        Ok(modes.catalog(catalog_models(
+            &self.spec.id,
+            &metadata.models,
+            &metadata.resolved_config,
+        )))
     }
     async fn list_features(&self, config: &Value) -> Result<Vec<Value>> {
         let discovery = self
@@ -363,16 +437,19 @@ impl AgentProvider for CodexProvider {
         ))
     }
     async fn list_commands(&self, config: &Value) -> Result<Vec<Value>> {
-        let discovery = self
-            .discover(&config["cwd"], CancellationToken::new())
-            .await?;
-        let goals = self
-            .discovery
-            .probe(&self.spec, CancellationToken::new())
-            .await
+        let (discovery, version_probe) = tokio::try_join!(
+            self.discover(&config["cwd"], CancellationToken::new()),
+            async {
+                Ok(self
+                    .discovery
+                    .probe(&self.spec, CancellationToken::new())
+                    .await)
+            },
+        )?;
+        let goals = version_probe
             .ok()
             .and_then(|v| version(&v))
-            .is_some_and(|v| v >= (0, 128, 0));
+            .is_some_and(|v| v >= GOALS_SINCE);
         session::command_list(
             &home(&self.spec, &BTreeMap::new()),
             config["cwd"].as_str().unwrap_or("."),

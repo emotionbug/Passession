@@ -650,11 +650,11 @@ pub trait AgentProvider: Send + Sync {
     fn resolve_configured_model(&self, model: Value) -> Result<Value> {
         Ok(model)
     }
-    async fn resolve_default_mode(
+    /// Resolve mode restrictions without starting model discovery for configured catalogs.
+    async fn resolve_catalog_modes(
         &self,
-        _input: Value,
         _cancel: CancellationToken,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<super::manifest::CatalogModes>> {
         Ok(None)
     }
     async fn list_features(&self, config: &Value) -> Result<Vec<Value>>;

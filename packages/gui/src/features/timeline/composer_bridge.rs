@@ -8,8 +8,9 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+pub(super) use composer::agent_form::provider_scope;
 pub(super) use composer::delivery::{managed_child_running, provider_children_running};
-pub(super) use composer::request_stop;
+pub(super) use composer::{request_stop, seed_fork_draft};
 
 pub use composer::{
     AgentSnapshot, ComposerAction, ComposerCommand, ComposerKind, ComposerPanelWidgetRefExt,
@@ -186,6 +187,13 @@ pub fn provider_entries(payload: &Value) -> Vec<Value> {
 /// agent-panel.tsx findActiveCreateHandoff.
 pub fn create_handoff_active(host_id: &str, agent_id: &str) -> bool {
     composer::create_handoff_active(host_id, agent_id)
+}
+
+pub(super) fn handoff_preview(
+    host_id: &str,
+    agent_id: &str,
+) -> Option<Rc<composer::creation::StartingChat<'static>>> {
+    composer::service::with(|svc| svc.handoff_preview(host_id, agent_id))
 }
 
 pub fn clear_create_handoff(host_id: &str, agent_id: &str) {

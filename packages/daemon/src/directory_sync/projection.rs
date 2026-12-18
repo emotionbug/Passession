@@ -21,24 +21,17 @@ pub fn same_json_fingerprint(left: &Value, right: &Value) -> bool {
             if left.len() != right.len() {
                 return false;
             }
-            for (key, value) in left.iter().filter(|(key, _)| is_array_index(key)) {
-                if !right
-                    .get(key)
-                    .is_some_and(|other| same_json_fingerprint(value, other))
-                {
-                    return false;
-                }
-            }
-            let mut left = left.iter().filter(|(key, _)| !is_array_index(key));
-            let mut right = right.iter().filter(|(key, _)| !is_array_index(key));
-            loop {
-                match (left.next(), right.next()) {
-                    (None, None) => return true,
-                    (Some((lk, lv)), Some((rk, rv)))
-                        if lk == rk && same_json_fingerprint(lv, rv) => {}
-                    _ => return false,
-                }
-            }
+            let mut named = right.iter().filter(|(key, _)| !is_array_index(key));
+            left.iter().all(|(key, value)| {
+                let other = if is_array_index(key) {
+                    right.get(key)
+                } else {
+                    named
+                        .next()
+                        .and_then(|(name, other)| (name == key).then_some(other))
+                };
+                other.is_some_and(|other| same_json_fingerprint(value, other))
+            })
         }
         _ => false,
     }

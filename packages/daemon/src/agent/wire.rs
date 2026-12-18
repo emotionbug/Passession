@@ -448,8 +448,13 @@ fn correlated(request: &Value, mut payload: Value) -> Value {
     }
     payload
 }
+fn response_message(kind: &str, payload: Value) -> Value {
+    let mut message = json!({"type":kind});
+    message["payload"] = payload;
+    message
+}
 async fn reply(context: &RequestContext, kind: &str, payload: Value) -> Result<()> {
-    context.send(json!({"type":kind,"payload":payload})).await
+    context.send(response_message(kind, payload)).await
 }
 async fn rpc_error(
     context: &RequestContext,

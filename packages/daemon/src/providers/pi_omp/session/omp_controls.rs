@@ -1,4 +1,6 @@
-use super::{Inner, Session, Transport, catalog, history::ForkJournal, launch, thinking_selector};
+use super::{
+    Inner, Session, State, Transport, catalog, history::ForkJournal, launch, thinking_selector,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -138,6 +140,66 @@ pub(super) fn slash(text: &str) -> Option<(&str, &str)> {
     Some((name, args.trim()))
 }
 
+pub(super) fn operator_slash(prompt: &Value) -> Option<(&str, &str)> {
+    slash(crate::providers::prompt::operator_text(prompt)?)
+}
+
+pub(super) fn standalone(prompt: &Value) -> bool {
+    prompt.is_string()
+        || (prompt.as_array().is_some_and(|blocks| blocks.len() == 1)
+            && crate::providers::prompt::operator_text(prompt).is_some())
+}
+
+pub(in crate::providers::pi_omp) fn reload_name(name: &str) -> Option<&'static str> {
+    ["reload", "refresh", "reload-plugins"]
+        .into_iter()
+        .find(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+pub(super) struct Reload {
+    name: &'static str,
+    tree: bool,
+    keep: bool,
+}
+
+impl Reload {
+    pub(super) fn parse(name: &str, args: &str) -> Option<Result<Self>> {
+        let name = reload_name(name)?;
+        let mut reload = Self {
+            name,
+            tree: false,
+            keep: name == "reload-plugins",
+        };
+        for word in args.split_whitespace() {
+            if name == "reload-plugins" {
+                return Some(Err(anyhow!("Usage: /reload-plugins")));
+            } else if word.eq_ignore_ascii_case("tree") {
+                reload.tree = true;
+            } else if word.eq_ignore_ascii_case("keep") {
+                reload.keep = true;
+            } else {
+                return Some(Err(anyhow!("Usage: /reload [tree] [keep]")));
+            }
+        }
+        Some(Ok(reload))
+    }
+
+    pub(super) async fn message(&self, runtime: &Transport) -> Result<&'static str> {
+        // 19.7.1 advertises `refresh` as an alias, not a command. Never
+        // translate `keep` or `tree` to a legacy command that ignores them.
+        let name = Inner::require_omp_builtin(runtime, self.name).await?;
+        Ok(match (name, self.tree, self.keep) {
+            ("reload", true, true) => "/reload tree keep",
+            ("reload", true, false) => "/reload tree",
+            ("reload", false, true) => "/reload keep",
+            ("reload", false, false) => "/reload",
+            ("reload-plugins", _, _) => "/reload-plugins",
+            ("refresh", false, false) => "/refresh",
+            _ => bail!("This OMP version supports /refresh without arguments only."),
+        })
+    }
+}
+
 pub(in crate::providers::pi_omp) fn identity_block(name: &str, args: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "resume" | "new" | "delete" | "branch" | "rewind" | "tree" => Some(
@@ -171,6 +233,14 @@ pub(super) fn local_handoff(name: &str, args: &str) -> bool {
     name.eq_ignore_ascii_case("handoff") && args == "--local"
 }
 
+pub(super) fn todo_edit(name: &str, args: &str) -> bool {
+    name.eq_ignore_ascii_case("todo")
+        && args
+            .split_whitespace()
+            .next()
+            .is_some_and(|verb| verb.eq_ignore_ascii_case("edit"))
+}
+
 pub(super) fn is_control(name: &str, args: &str) -> bool {
     if local_handoff(name, args) {
         return false;
@@ -178,11 +248,7 @@ pub(super) fn is_control(name: &str, args: &str) -> bool {
     identity_block(name, args).is_some()
         || name == "compact-cancel"
         || COMMANDS.iter().any(|(command, _, _)| *command == name)
-        || name == "todo"
-            && args
-                .split_whitespace()
-                .next()
-                .is_some_and(|verb| verb.eq_ignore_ascii_case("edit"))
+        || todo_edit(name, args)
 }
 
 pub(super) fn refresh_after_command(name: &str, args: &str) -> bool {
@@ -241,6 +307,36 @@ fn account_feature(provider: &str, snapshot: &Value) -> Option<Value> {
     (options.len() > 1).then(|| json!({"type":"select","id":"oauth_account","label":"Account","description":"Choose the OMP OAuth account for this session and provider.","value":selected.as_deref().unwrap_or("automatic"),"options":options}))
 }
 
+impl State {
+    fn apply_startup_account(&mut self, mut reply: Value) -> bool {
+        let Some(provider) = reply["provider"].as_str() else {
+            return false;
+        };
+        if self.dead
+            || !self.account_command_available
+            || self.native["sessionId"] != reply["sessionId"]
+            || self.native["model"]["provider"] != provider
+        {
+            return false;
+        }
+        let provider = provider.to_owned();
+        if self.usage_analytics.is_none()
+            && let Some(analytics) = reply
+                .pointer_mut("/result/usage")
+                .and_then(|snapshot| take_usage_analytics(snapshot.take()))
+            && let Some(id) = self.native["sessionId"].as_str()
+        {
+            self.usage_analytics = Some((provider.clone(), id.to_owned(), analytics));
+        }
+        let Some(feature) = account_feature(&provider, &reply["result"]) else {
+            return false;
+        };
+        self.account = Some((provider, feature));
+        self.update_features();
+        true
+    }
+}
+
 impl Inner {
     pub(super) fn account_command(&self) -> Option<String> {
         self.assets
@@ -252,8 +348,11 @@ impl Inner {
     }
 
     pub(super) fn record_omp_commands(&self, commands: &[Value]) {
+        self.store_commands(&mut self.state.lock().unwrap(), commands);
+    }
+
+    fn store_commands(&self, state: &mut State, commands: &[Value]) {
         let account_command = self.account_command();
-        let mut state = self.state.lock().unwrap();
         let advertised = |name: Option<&str>| {
             name.is_some_and(|name| {
                 commands
@@ -266,27 +365,88 @@ impl Inner {
         state.commands = Some(catalog::commands(commands, true));
     }
 
-    pub(super) async fn discover_account_bridge(&self) {
-        if self.catalog_command.is_none()
-            && self.state.lock().unwrap().native["model"]["provider"].is_null()
-        {
+    /// Only a command picker or a missing model in a manual catalog needs the
+    /// full list. Never replace an intervening native update or a new runtime.
+    pub(super) async fn load_omp_commands(&self, timeout: Option<std::time::Duration>) -> Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.state.lock().unwrap().commands.is_some() {
+            return Ok(());
+        }
+        let runtime = self.runtime()?;
+        let request = json!({"type":"get_available_commands"});
+        let result = match timeout {
+            Some(timeout) => runtime.request_with_timeout(request, Some(timeout)).await?.1,
+            None => runtime.request(request).await?,
+        };
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            self.generation.load(Ordering::Acquire) == generation && !state.dead,
+            "OMP session changed"
+        );
+        if state.commands.is_none() {
+            self.store_commands(&mut state, rows(&result, "commands")?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_omp_bridge(self: &Arc<Self>, runtime: &Transport, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.initializing_omp = false;
+        let Some(mut startup) = runtime.take_omp_startup() else {
+            return;
+        };
+        if state.dead || state.native["sessionId"] != startup.controls["sessionId"] {
             return;
         }
-        let result = async {
-            let (_, result) = self
-                .runtime()?
-                .request_with_timeout(
-                    json!({"type":"get_available_commands"}),
-                    Some(std::time::Duration::from_secs(3)),
-                )
-                .await?;
-            self.record_omp_commands(rows(&result, "commands")?);
-            self.refresh_account(None).await
+        if state.commands.is_none() {
+            state.account_command_available = true;
         }
-        .await;
-        if let Err(error) = result {
-            tracing::debug!(%error, "OMP account picker unavailable");
+        if !state.account_command_available {
+            return;
         }
+        state.controls = SessionControls::from_reply(&startup.controls);
+        state.update_features();
+        if let Ok(reply) = startup.account.try_recv() {
+            state.apply_startup_account(reply);
+            return;
+        }
+
+        // A slow credential reload owns neither the operation gate nor a
+        // prompt. A later explicit refresh or handoff drops the pending read.
+        let cancel = self.context.cancel.child_token();
+        state.pending_account = Some(cancel.clone().drop_guard());
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let reply = tokio::select! {
+                _ = cancel.cancelled() => return,
+                result = startup.account => result,
+            };
+            let (Ok(reply), Some(inner)) = (reply, weak.upgrade()) else {
+                return;
+            };
+            let _gate = tokio::select! {
+                _ = cancel.cancelled() => return,
+                gate = inner.operation.lock() => gate,
+            };
+            let event = {
+                let mut state = inner.state.lock().unwrap();
+                if cancel.is_cancelled()
+                    || inner.closed.load(Ordering::Acquire)
+                    || inner.generation.load(Ordering::Acquire) != generation
+                {
+                    return;
+                }
+                state.pending_account = None;
+                if !state.apply_startup_account(reply) {
+                    return;
+                }
+                json!({"type":"model_changed","provider":inner.spec.id,
+                    "runtimeInfo":state.info(&inner.spec.id)})
+            };
+            if let Err(error) = inner.emit(event).await {
+                tracing::debug!(%error, "Could not publish OMP account picker");
+            }
+        });
     }
 
     pub(super) async fn refresh_usage_analytics(&self, epoch: u64) {
@@ -328,10 +488,11 @@ impl Inner {
         }
     }
 
-    // Only called under the session's operation gate, or during initial setup.
+    // Only called under the session's operation gate.
     async fn refresh_account(&self, selection: Option<&Value>) -> Result<()> {
         let context = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.pending_account = None;
             if state.account_command_available {
                 state.native["model"]["provider"]
                     .as_str()
@@ -353,16 +514,6 @@ impl Inner {
             return Ok(());
         };
         let mut payload = json!({"provider":provider,"sessionId":session_id});
-        {
-            let state = self.state.lock().unwrap();
-            if state.controls.watchdog.is_none() {
-                for name in ["wait_watchdog", "precise_mode"] {
-                    if let Some(enabled) = state.config["featureValues"][name].as_bool() {
-                        payload["initial"][name] = json!(enabled);
-                    }
-                }
-            }
-        }
         if let Some(selection) = selection {
             payload["credentialId"] = if selection == "automatic" {
                 Value::Null
@@ -465,7 +616,12 @@ impl Inner {
         let Some(command) = self.catalog_command.as_deref() else {
             return false;
         };
-        if !self.state.lock().unwrap().catalog_command_available {
+        if self
+            .load_omp_commands(Some(std::time::Duration::from_secs(3)))
+            .await
+            .is_err()
+            || !self.state.lock().unwrap().catalog_command_available
+        {
             return false;
         }
         let Ok(native) = self.refresh().await else {
@@ -487,10 +643,7 @@ impl Inner {
 
     pub(super) async fn publish_control_state(&self, native: &Value) -> Result<()> {
         if self.require_idle(native, "refreshing accounts").is_ok() {
-            let discover = self.state.lock().unwrap().commands.is_none();
-            if discover {
-                self.discover_account_bridge().await;
-            } else if let Err(error) = self.refresh_account(None).await {
+            if let Err(error) = self.refresh_account(None).await {
                 let mut state = self.state.lock().unwrap();
                 state.account = None;
                 state.usage_analytics = None;
@@ -536,6 +689,12 @@ impl Inner {
     }
 
     pub(super) fn schedule_control_refresh(self: &Arc<Self>, generation: u64, models: bool) {
+        // Startup command/config notifications are covered by the verified
+        // get_state and bridge announcement. Don't queue a redundant slash
+        // command ahead of the first real prompt.
+        if self.state.lock().unwrap().initializing_omp {
+            return;
+        }
         let inner = self.clone();
         tokio::spawn(async move {
             let Ok(_gate) = inner.lock_operation().await else {
@@ -598,7 +757,8 @@ impl Session {
             bail!("{reason}");
         }
         self.inner.require_no_login()?;
-        let runtime = self.inner.runtime()?;
+        // A mode handoff can replace the runtime while a control waits for
+        // the operation gate. Resolve it only after admission.
         let usage = || {
             let hint = COMMANDS
                 .iter()
@@ -624,7 +784,9 @@ impl Session {
         let words = &words[..count];
         let output = match (name, words) {
             ("login", []) => {
-                let providers = runtime
+                let providers = self
+                    .inner
+                    .runtime()?
                     .request(json!({"type":"get_login_providers"}))
                     .await?;
                 let mut output = "OMP OAuth providers (use /login <provider>):".to_owned();
@@ -671,6 +833,7 @@ impl Session {
             }
             ("logout", [] | [_] | [_, _]) => {
                 let _gate = self.inner.lock_operation().await?;
+                let runtime = self.inner.runtime()?;
                 let native = self.inner.refresh().await?;
                 let provider = words
                     .first()
@@ -740,10 +903,14 @@ impl Session {
             }
             ("queue", _) => {
                 let _gate = self.inner.lock_operation().await?;
+                let runtime = self.inner.runtime()?;
                 queue_command(&self.inner, &runtime, words).await?
             }
             ("retry-stop", []) => {
-                runtime.request(json!({"type":"abort_retry"})).await?;
+                self.inner
+                    .runtime()?
+                    .request(json!({"type":"abort_retry"}))
+                    .await?;
                 "OMP retry stop requested.".into()
             }
             ("autoretry", []) => {
@@ -762,7 +929,8 @@ impl Session {
             ("autoretry", ["on" | "off"]) => {
                 let _gate = self.inner.lock_operation().await?;
                 let enabled = words[0] == "on";
-                runtime
+                self.inner
+                    .runtime()?
                     .request(json!({"type":"set_auto_retry","enabled":enabled}))
                     .await?;
                 self.inner.state.lock().unwrap().auto_retry = Some(enabled);
@@ -772,7 +940,11 @@ impl Session {
                 )
             }
             ("subagents", []) => {
-                let result = runtime.request(json!({"type":"get_subagents"})).await?;
+                let result = self
+                    .inner
+                    .runtime()?
+                    .request(json!({"type":"get_subagents"}))
+                    .await?;
                 let agents = rows(&result, "subagents")?;
                 if agents.is_empty() {
                     "No native OMP subagents are reported for this session.".into()
@@ -793,13 +965,16 @@ impl Session {
             }
             ("subagent-steer", [id, _, ..]) => {
                 let message = args[id.len()..].trim_start();
-                runtime
+                self.inner
+                    .runtime()?
                     .request(json!({"type":"steer_subagent","subagentId":id,"message":message}))
                     .await?;
                 format!("Guidance sent to OMP subagent {id}.")
             }
             ("subagent-cancel", [id]) => {
-                let result = runtime
+                let result = self
+                    .inner
+                    .runtime()?
                     .request(json!({"type":"cancel_subagent","subagentId":id}))
                     .await?;
                 ensure!(
@@ -857,7 +1032,7 @@ impl Session {
                     );
                     "cycle_thinking_level"
                 };
-                let result = runtime.request(json!({"type":rpc})).await?;
+                let result = self.inner.runtime()?.request(json!({"type":rpc})).await?;
                 ensure!(
                     !result.is_null(),
                     "OMP did not report an available alternative"
@@ -905,14 +1080,14 @@ impl Session {
                     None => bail!("OMP did not confirm whether compaction was cancelled"),
                 }
             }
-            ("handoff", _) => return self.native_handoff(&runtime, args).await,
+            ("handoff", _) => return self.native_handoff(args).await,
             ("clear", []) => return self.native_clear().await,
             ("fork", [] | [_]) => return self.native_fork(words.first().copied()).await,
             ("todo", [verb, ..]) if verb.eq_ignore_ascii_case("edit") => {
                 let edit = args
                     .split_once(char::is_whitespace)
                     .map_or("", |(_, rest)| rest.trim());
-                self.edit_todo(&runtime, edit).await?
+                self.edit_todo(edit).await?
             }
             _ => return Err(usage()),
         };
@@ -941,8 +1116,9 @@ impl Session {
         Ok(())
     }
 
-    async fn native_handoff(&self, runtime: &Transport, instructions: &str) -> Result<()> {
+    async fn native_handoff(&self, instructions: &str) -> Result<()> {
         let _gate = self.inner.lock_operation().await?;
+        let runtime = self.inner.runtime()?;
         {
             let mut state = self.inner.state.lock().unwrap();
             state.operator_stopped = false;
@@ -967,7 +1143,7 @@ impl Session {
         Ok(())
     }
 
-    async fn edit_todo(&self, runtime: &Transport, args: &str) -> Result<String> {
+    async fn edit_todo(&self, args: &str) -> Result<String> {
         let _gate = self.inner.lock_operation().await?;
         let mut native = self.inner.refresh().await?;
         let mut phases = native["todoPhases"].take();
@@ -1010,7 +1186,9 @@ impl Session {
             .filter(|task| task["content"].is_string())
             .context("That OMP todo does not exist")?;
         task["content"] = json!(text);
-        let mut result = runtime
+        let mut result = self
+            .inner
+            .runtime()?
             .request(json!({"type":"set_todos","phases":phases}))
             .await?;
         let phases = result["todoPhases"].take();

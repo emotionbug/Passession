@@ -553,16 +553,19 @@ pub fn empty_state(cx: &mut Cx2d, d: &mut Draw, x: f64, bottom: f64, w: f64) {
     );
 }
 
-/// scrollToBottomButton: an outlined surface2 circle (40px, 48px on touch) with a ChevronDown. With
-/// pending permissions it becomes a pill naming them ("Approval pending ↓").
-/// Returns the button's rect.
+pub enum Jump {
+    Latest,
+    Approval { above: bool },
+}
+
+/// Jump to the newest message or to an off-screen approval.
 pub fn jump_button(
     cx: &mut Cx2d,
     d: &mut Draw,
     center_x: f64,
     bottom: f64,
     max_w: f64,
-    approval_pending: bool,
+    jump: Jump,
 ) -> Rect {
     let p = d.look.palette;
     let shadow = if d.look.dark() {
@@ -570,9 +573,13 @@ pub fn jump_button(
     } else {
         rgba(0x14000000)
     };
-    if approval_pending {
+    if let Jump::Approval { above } = jump {
         let size = base(d);
-        let label = t("agentStream.approvalPending");
+        let label = t(if above {
+            "agentStream.approvalPendingAbove"
+        } else {
+            "agentStream.approvalPending"
+        });
         let text_w = d.kit.measure(cx, Font::Medium, size, 1.3, &label, None).x;
         let w = (text_w + 40.0).min(max_w.max(48.0));
         let r = rect_xywh(center_x - w * 0.5, bottom - 40.0, w, 40.0);
@@ -594,7 +601,8 @@ pub fn jump_button(
             &label,
             Some((w - 40.0).max(1.0)),
         );
-        d.canvas.add_hit(r, HitTarget::Chrome("jump-latest".into()));
+        d.canvas
+            .add_hit(r, HitTarget::Chrome("jump-approval".into()));
         return r;
     }
     // Touch keeps the 48px target; a pointer needs less, and a smaller button covers less

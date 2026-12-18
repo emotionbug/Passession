@@ -1,6 +1,7 @@
 //! One literal-argv invocation in a fresh directory. No agent MCP context,
 //! checkout cwd, prompt on the command line, or provider command overrides.
 use super::{AppState, Plan, ProviderEntry, Report, Status, evidence};
+use crate::providers::pi_omp::{MINIMUM_OMP_VERSION, omp_version_supported};
 use anyhow::{Context, Result, bail, ensure};
 use psess_client::process::{self, CommandSpec, ManagedProcess};
 use serde::{Deserialize, Serialize};
@@ -92,16 +93,9 @@ async fn invoke(
         let mut probe = command.clone();
         probe.args = vec!["--version".into()];
         let out = process::run(probe, 1024, Duration::from_secs(5), stop.child_token()).await?;
-        let version = std::str::from_utf8(&out.stdout)?
-            .trim()
-            .trim_start_matches("omp/")
-            .trim_start_matches('v');
         ensure!(
-            out.status == 0
-                && semver::Version::parse(version)?
-                    .cmp_precedence(&semver::Version::new(19, 5, 0))
-                    .is_ge(),
-            "OMP 19.5+ required"
+            out.status == 0 && omp_version_supported(&out.stdout) == Some(true),
+            "OMP {MINIMUM_OMP_VERSION}+ required"
         );
     }
     ensure!(!stop.is_cancelled(), "Canceled");

@@ -321,14 +321,24 @@ pub(super) async fn handle(
             if id.is_empty() || !message["requestId"].is_string() {
                 bail!("Stopping a provider task requires an agentId and requestId");
             }
-            let result = match message["taskToken"].as_str().and_then(|token| token.parse().ok()) {
-                Some(token) => manager.stop_provider_task(context.principal(), id, token).await,
+            let result = match message["taskToken"]
+                .as_str()
+                .and_then(|token| token.parse().ok())
+            {
+                Some(token) => {
+                    manager
+                        .stop_provider_task(context.principal(), id, token)
+                        .await
+                }
                 None => Err(anyhow!("Invalid task token")),
             };
             reply(
                 context,
                 "agent.provider_tasks.stop.response",
-                correlated(message, json!({"agentId":id,"error":result.err().map(|error|error.to_string())})),
+                correlated(
+                    message,
+                    json!({"agentId":id,"error":result.err().map(|error|error.to_string())}),
+                ),
             )
             .await?;
         }
@@ -399,7 +409,8 @@ fn project_page(context: &RequestContext, timeline: Value, subagent: bool) -> Va
             if !supports_item(context, &row["item"]) {
                 continue;
             }
-            let mut projected = json!({"item":row["item"],"timestamp":row["timestamp"],"seqStart":row["seqStart"],"seqEnd":row["seqEnd"],"sourceSeqRanges":row["sourceSeqRanges"]});
+            let mut projected = json!({"timestamp":row["timestamp"],"seqStart":row["seqStart"],"seqEnd":row["seqEnd"],"sourceSeqRanges":row["sourceSeqRanges"]});
+            projected["item"] = crate::activity::fork::display_item(&row["item"]);
             if subagent {
                 projected["seq"] = row["seqEnd"].clone();
             } else {
@@ -421,6 +432,6 @@ fn project_page(context: &RequestContext, timeline: Value, subagent: bool) -> Va
             rows.push(projected);
         }
     }
-    out[if subagent { "rows" } else { "entries" }] = json!(rows);
+    out[if subagent { "rows" } else { "entries" }] = Value::Array(rows);
     out
 }

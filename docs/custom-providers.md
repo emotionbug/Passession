@@ -535,6 +535,15 @@ Change approval mode when the session is idle. Passession reopens the same
 saved conversation in the new mode. If OMP rejects the change, Passession
 tries to reopen it in the previous mode. An unsaved conversation with messages
 cannot change modes without losing its history.
+
+With OMP 19.7.1 or later, tool approvals appear below the call they control.
+For a tool invoked inside Eval or Bash, look below the enclosing call. If
+that call isn't visible in the loaded conversation, the approval appears at
+the end as before. When the cards are off screen, **Approval pending** takes
+you to the first one. `psess inspect <agent> --json` lists the call's
+`toolCallId` and, for nested tools, its `parentToolCallId` under
+`PendingPermissions`. Use the request's `id` to answer it.
+
 If the last model or its provider has been removed from OMP, Passession keeps
 the saved conversation and reports that it needs a model. Open that session's
 model picker and select an available replacement to continue the same history.
@@ -630,7 +639,8 @@ does not block other prompts, `/bash-stop` or permission answers.
 | `/login [provider]` | Without a provider, lists the providers OMP can sign in to; with one, runs OMP's sign-in. Links and questions appear as dialogs. Sign-in steps that OMP does not support over RPC still need OMP's own terminal. |
 | `/logout [provider] [account number]` | Lists stored OMP credentials or removes one. |
 | `/queue`, `/queue remove <n>`, `/queue promote <n>`, `/queue mode <steering\|follow-up> <all\|one>` | Shows OMP's own queue of steering and follow-up messages and changes it. OMP finds queued messages by their text, so a change is refused when two queued messages are identical or the message is already being delivered. |
-| `/refresh` | OMP 19.7 and later: apply deferred changes to instructions, tools, MCP, skills and settings now. This can break the prompt cache once. OMP reports when the context is already current. |
+| `/reload [tree] [keep]` | OMP 19.7.1 and later: reread context sources and apply changes now. This can break the prompt cache once. Add `keep` to defer changes until the next prompt refresh or `tree` to include live subagents. You can combine both options. Extension hooks and tools still require a restart. |
+| `/refresh`, `/reload-plugins` | On OMP 19.7.1 and later these run `/reload` and `/reload keep`, respectively. On earlier versions, `/refresh` applies held changes and `/reload-plugins` reloads plugin sources only when OMP offers those commands. |
 | `/compact-cancel` | Cancel the next queued compaction in an idle session. This requires the bundled extension and OMP's cancellation API. It doesn't interrupt a running pass or disable future automatic compaction. |
 | `/retry-stop`, `/autoretry [on\|off]` | Stops a pending automatic retry, or shows and sets automatic retry for this session. |
 | `/subagents`, `/subagent-steer <id> <message>`, `/subagent-cancel <id>` | Lists OMP's native subagents, sends one guidance, or cancels one. |
@@ -1037,9 +1047,9 @@ Each entry in the `models` array:
 
 ### Claude settings.json model discovery
 
-The built-in `claude` provider appends concrete model IDs from `~/.claude/settings.json` to its first-party Claude model list. PSESS reads the top-level `model` field and these `env` keys: `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_DEFAULT_FABLE_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, and `ANTHROPIC_DEFAULT_HAIKU_MODEL`.
+The built-in `claude` provider includes new concrete Claude model IDs reported by Claude Code. It also reads the top-level `model` field in `~/.claude/settings.json` and the `env` keys `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, and `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` (for example, `ANTHROPIC_DEFAULT_OPUS_MODEL`). Display names and other environment settings are not treated as model IDs.
 
-This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in PSESS. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** both the hardcoded first-party Claude list and any settings.json-discovered entries; use `agents.providers.claude.additionalModels` to keep the first-party list and append curated entries on top.
+This lets users who already configured Claude Code for Bedrock, OpenRouter, ollama, Z.AI, or another Anthropic-compatible gateway select the exact model ID in PSESS. Explicit model IDs are passed unchanged to Claude Code, even when the same string is a compatibility alias for a built-in model. When `agents.providers.claude.models` is set it **replaces** the built-in and discovered model lists; use `agents.providers.claude.additionalModels` to keep them and append curated entries on top.
 
 ### Gotcha: `extends: "claude"` with third-party endpoints
 

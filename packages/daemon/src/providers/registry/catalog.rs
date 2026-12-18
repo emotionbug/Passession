@@ -270,7 +270,7 @@ impl CatalogService {
             &mut entry,
             provider,
             Value::Array(models),
-            json!(crate::providers::pi_omp::omp_modes(true)),
+            json!(psess_protocol::providers::omp_definition().modes),
         );
         // A live session can see registrations that a fresh probe cannot.
         // This observation belongs only to its working directory, even when

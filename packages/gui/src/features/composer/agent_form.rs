@@ -103,26 +103,50 @@ fn entry<'a>(providers: &'a [Value], provider: &str) -> Option<&'a Value> {
         .find(|entry| get(entry, "provider").as_str() == Some(provider))
 }
 
+/// A missing directory means the host default, not the filesystem root.
+pub(in crate::features) fn provider_scope(cwd: &str) -> &str {
+    let cwd = cwd.trim();
+    match cwd.trim_end_matches('/') {
+        "" if !cwd.is_empty() => "/",
+        path => path,
+    }
+}
+
 /// The provider entry for `provider` in the snapshot.
 pub fn provider_entry<'a>(providers: &'a [Value], provider: &str) -> Option<&'a Value> {
     entry(providers, provider)
 }
 
-/// model-catalog.ts filterSelectableModels; None while the provider is not ready.
-pub fn ready_models(providers: &[Value], provider: &str) -> Option<Vec<Value>> {
+/// Keep the catalog borrowed throughout form resolution. Selection and alias
+/// matching must both exclude unavailable rows, even when choosing the default.
+fn ready_models<'a>(providers: &'a [Value], provider: &str) -> Option<&'a [Value]> {
     let entry = entry(providers, provider)?;
-    if get(entry, "status").as_str() != Some("ready") {
-        return None;
-    }
-    Some(selectable_models(entry))
+    (entry["status"] == "ready").then(|| list_ref(&entry["models"]))
+}
+
+fn selectable_rows(models: &[Value]) -> impl Iterator<Item = &Value> + Clone {
+    models
+        .iter()
+        .filter(|model| model.is_object() && model["isSelectable"] != false)
+}
+
+pub(crate) fn selectable(entry: &Value) -> impl Iterator<Item = &Value> + Clone {
+    selectable_rows(list_ref(&entry["models"]))
 }
 
 pub fn selectable_models(entry: &Value) -> Vec<Value> {
-    list_ref(get(entry, "models"))
-        .iter()
-        .filter(|model| model.is_object() && get(model, "isSelectable") != &Value::Bool(false))
-        .cloned()
-        .collect()
+    selectable(entry).cloned().collect()
+}
+
+/// Empty means the provider's default. An explicit unknown ID must not display
+/// another model's settings, even if that model happens to be the default.
+pub(crate) fn selected_model<'a>(entry: &'a Value, id: &str) -> Option<&'a Value> {
+    let id = id.trim();
+    let models = list_ref(&entry["models"]);
+    if id.is_empty() {
+        return default_model(models);
+    }
+    find_model_by_reference(Some(models), id)
 }
 
 /// model-catalog.ts findModelByReference: by id, then by alias.
@@ -135,28 +159,27 @@ pub fn find_model_by_reference<'a>(
     if models.is_empty() || id.is_empty() {
         return None;
     }
-    models
-        .iter()
-        .find(|model| s(get(model, "id")) == id)
-        .or_else(|| {
-            models.iter().find(|model| {
-                list_ref(get(model, "aliases"))
-                    .iter()
-                    .any(|alias| alias.as_str() == Some(id))
-            })
-        })
+    let mut selectable = selectable_rows(models);
+    selectable
+        .clone()
+        .find(|m| m["id"] == id)
+        .or_else(|| selectable.find(|m| list_ref(&m["aliases"]).iter().any(|a| a == id)))
+}
+
+fn default_model(models: &[Value]) -> Option<&Value> {
+    let mut selectable = selectable_rows(models);
+    selectable
+        .clone()
+        .find(|m| m["isDefault"] == true)
+        .or_else(|| selectable.next())
 }
 
 /// resolve-agent-form.ts resolveDefaultModelId.
 pub fn resolve_default_model_id(models: Option<&[Value]>) -> String {
-    let Some(models) = models.filter(|m| !m.is_empty()) else {
-        return String::new();
-    };
-    let model = models
-        .iter()
-        .find(|model| get(model, "isDefault") == &Value::Bool(true))
-        .unwrap_or(&models[0]);
-    owned(get(model, "id"))
+    models
+        .and_then(default_model)
+        .map(|m| owned(&m["id"]))
+        .unwrap_or_default()
 }
 
 fn canonical_model_id(models: Option<&[Value]>, model_id: &str) -> String {
@@ -169,79 +192,101 @@ fn canonical_model_id(models: Option<&[Value]>, model_id: &str) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn selected_thinking<'a>(
+    options: &'a [Value],
+    requested: &str,
+    default: &str,
+) -> Option<&'a Value> {
+    options
+        .iter()
+        .find(|o| o["id"] == requested)
+        .or_else(|| options.iter().find(|o| o["id"] == default))
+        .or_else(|| options.iter().find(|o| o["isDefault"] == true))
+        .or_else(|| options.first())
+}
+
+fn model_thinking<'a>(model: &'a Value, requested: &'a str) -> &'a str {
+    let default = s(&model["defaultThinkingOptionId"]);
+    let Some(options) = model["thinkingOptions"].as_array() else {
+        return if requested.is_empty() {
+            default
+        } else {
+            requested
+        };
+    };
+    selected_thinking(options, requested, default)
+        .map(|o| s(&o["id"]))
+        .unwrap_or_default()
+}
+
 /// resolve-agent-form.ts resolveThinkingOptionId.
 pub fn resolve_thinking_option_id(
     models: Option<&[Value]>,
     model_id: &str,
     requested: &str,
 ) -> String {
-    let model = find_model_by_reference(models, model_id);
-    let options = model
-        .map(|m| maps(get(m, "thinkingOptions")))
-        .unwrap_or_default();
-    if options.is_empty() {
-        return String::new();
-    }
-    let id = requested.trim();
-    if !id.is_empty() && options.iter().any(|option| s(get(option, "id")) == id) {
-        return id.to_owned();
-    }
-    let fallback = owned(get(&options[0], "id"));
-    model
-        .map(|m| s_or(get(m, "defaultThinkingOptionId"), &fallback).to_owned())
-        .unwrap_or(fallback)
+    find_model_by_reference(models, model_id)
+        .map(|model| model_thinking(model, requested.trim()).to_owned())
+        .unwrap_or_default()
 }
 
 fn preferred_thinking(models: Option<&[Value]>, provider_prefs: &Value, model_id: &str) -> String {
-    let model = find_model_by_reference(models, model_id);
-    let references: Vec<String> = match model {
-        None => vec![model_id.to_owned()],
-        Some(model) => {
-            let mut refs = vec![owned(get(model, "id"))];
-            refs.extend(list_ref(get(model, "aliases")).iter().map(display));
-            refs
-        }
-    };
     let by_model = get(provider_prefs, "thinkingByModel");
-    for reference in references {
-        let id = s(get(by_model, &reference)).trim();
-        if !id.is_empty() {
-            return id.to_owned();
-        }
+    if !non_empty_obj(by_model) {
+        return String::new();
     }
-    String::new()
+    let model = find_model_by_reference(models, model_id);
+    let id = model.map_or(model_id, |m| s(&m["id"]));
+    let aliases = model.map_or(&[][..], |m| list_ref(&m["aliases"]));
+    std::iter::once(id)
+        .chain(aliases.iter().filter_map(Value::as_str))
+        .map(|reference| s(get(by_model, reference)).trim())
+        .find(|id| !id.is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// resolve-agent-form.ts resolvePreferredModeId.
+pub(crate) fn selected_mode<'a>(
+    modes: &'a [Value],
+    requested: &str,
+    default: &str,
+) -> Option<&'a Value> {
+    modes
+        .iter()
+        .find(|m| m["id"] == requested)
+        .or_else(|| modes.iter().find(|m| m["id"] == default))
+        .or_else(|| modes.iter().find(|m| m["isUnattended"] != true))
+}
+
 fn preferred_mode_id(
     providers: &[Value],
     provider: &str,
     initial: &str,
     preferred: &str,
 ) -> String {
-    if !initial.trim().is_empty() {
-        return initial.trim().to_owned();
-    }
-    if !preferred.trim().is_empty() {
-        return preferred.trim().to_owned();
-    }
-    let Some(entry) = entry(providers, provider) else {
-        return String::new();
+    let requested = if initial.trim().is_empty() {
+        preferred.trim()
+    } else {
+        initial.trim()
     };
-    let status = s(get(entry, "status"));
-    if get(entry, "enabled") == &Value::Bool(false) || !matches!(status, "ready" | "loading") {
-        return String::new();
-    }
-    let modes = maps(get(entry, "modes"));
-    let default_mode = s(get(entry, "defaultModeId"));
-    if !default_mode.is_empty()
-        && (modes.is_empty() || modes.iter().any(|mode| s(get(mode, "id")) == default_mode))
+    let Some(entry) = entry(providers, provider) else {
+        return requested.to_owned();
+    };
+    let status = s(&entry["status"]);
+    if entry["enabled"] == false
+        || !matches!(status, "ready" | "loading")
+        || (status == "loading" && !requested.is_empty())
     {
-        return default_mode.to_owned();
+        return requested.to_owned();
     }
-    modes
-        .first()
-        .map(|mode| owned(get(mode, "id")))
+    let modes = list_ref(&entry["modes"]);
+    let default = s(&entry["defaultModeId"]);
+    if modes.is_empty() {
+        return default.to_owned();
+    }
+    selected_mode(modes, requested, default)
+        .map(|mode| owned(&mode["id"]))
         .unwrap_or_default()
 }
 
@@ -298,8 +343,7 @@ pub fn resolve_initial_agent_config(
         provider = "omp";
     }
     let prefs = provider_prefs(preferences, provider);
-    let models = ready_models(providers, provider);
-    let models_ref = models.as_deref();
+    let models_ref = ready_models(providers, provider);
     let mode_id = preferred_mode_id(
         providers,
         provider,
@@ -313,40 +357,41 @@ pub fn resolve_initial_agent_config(
     } else {
         &initial_model
     };
-    let model = if chosen == "default" && models_ref.is_some_and(|m| !m.is_empty()) {
-        let found = find_model_by_reference(models_ref, "default")
-            .map(|m| owned(get(m, "id")))
-            .unwrap_or_default();
-        if found.is_empty() {
-            resolve_default_model_id(models_ref)
+    let model =
+        if chosen == "default" && models_ref.is_some_and(|m| selectable_rows(m).next().is_some()) {
+            let found = find_model_by_reference(models_ref, "default")
+                .map(|m| owned(get(m, "id")))
+                .unwrap_or_default();
+            if found.is_empty() {
+                resolve_default_model_id(models_ref)
+            } else {
+                found
+            }
+        } else if !initial_model.is_empty() {
+            let id = if models_ref.is_none() {
+                initial_model.clone()
+            } else {
+                canonical_model_id(models_ref, &initial_model)
+            };
+            if id.is_empty() {
+                initial_model.clone()
+            } else {
+                id
+            }
+        } else if !preferred_model.is_empty() {
+            let id = if models_ref.is_none() {
+                preferred_model.clone()
+            } else {
+                canonical_model_id(models_ref, &preferred_model)
+            };
+            if id.is_empty() {
+                preferred_model.clone()
+            } else {
+                id
+            }
         } else {
-            found
-        }
-    } else if !initial_model.is_empty() {
-        let id = if models_ref.is_none() {
-            initial_model.clone()
-        } else {
-            canonical_model_id(models_ref, &initial_model)
+            String::new()
         };
-        if id.is_empty() {
-            initial_model.clone()
-        } else {
-            id
-        }
-    } else if !preferred_model.is_empty() {
-        let id = if models_ref.is_none() {
-            preferred_model.clone()
-        } else {
-            canonical_model_id(models_ref, &preferred_model)
-        };
-        if id.is_empty() {
-            preferred_model.clone()
-        } else {
-            id
-        }
-    } else {
-        String::new()
-    };
     let initial_thinking = s(get(initial, "thinkingOptionId")).trim().to_owned();
     let mut thinking = if initial_thinking.is_empty() {
         preferred_thinking(models_ref, prefs, &model)
@@ -402,8 +447,7 @@ pub fn apply_user_model_choice(
     preferences: &Value,
     providers: &[Value],
 ) -> Value {
-    let models = ready_models(providers, provider);
-    let models_ref = models.as_deref();
+    let models_ref = ready_models(providers, provider);
     let prefs = provider_prefs(preferences, provider);
     let mut model = canonical_model_id(models_ref, model_id);
     if model.is_empty() {
@@ -417,12 +461,16 @@ pub fn apply_user_model_choice(
         } else {
             preferred_thinking(models_ref, prefs, &model)
         };
-    let current_mode = s(get(previous, "modeId")).trim().to_owned();
-    let mode = if same_provider && !current_mode.is_empty() {
-        current_mode
-    } else {
-        preferred_mode_id(providers, provider, "", s(get(prefs, "mode")))
-    };
+    let mode = preferred_mode_id(
+        providers,
+        provider,
+        if same_provider {
+            s(&previous["modeId"])
+        } else {
+            ""
+        },
+        s(&prefs["mode"]),
+    );
     let features = if same_provider {
         get(previous, "featureValues").clone()
     } else {
@@ -440,43 +488,30 @@ pub fn apply_user_model_choice(
 /// resolve-agent-form.ts applyProfile.
 pub fn apply_profile_choice(profile: &Value, preferences: &Value, providers: &[Value]) -> Value {
     let provider = owned(get(profile, "provider"));
-    let models = ready_models(providers, &provider);
-    let models_ref = models.as_deref();
+    let models_ref = ready_models(providers, &provider);
     let prefs = provider_prefs(preferences, &provider);
     let preferred_model = s_or(get(profile, "model"), s(get(prefs, "model"))).to_owned();
     let mut model = canonical_model_id(models_ref, &preferred_model);
     if model.is_empty() {
         model = resolve_default_model_id(models_ref);
     }
-    let entry = entry(providers, &provider);
-    let mode_ids: Vec<String> = entry
-        .map(|e| {
-            maps(get(e, "modes"))
-                .iter()
-                .map(|m| owned(get(m, "id")))
-                .collect()
-        })
-        .unwrap_or_default();
-    let preferred_mode = s_or(get(profile, "modeId"), s(get(prefs, "mode"))).to_owned();
-    let default_mode = entry
-        .map(|e| owned(get(e, "defaultModeId")))
-        .unwrap_or_default();
-    let mode_id = if mode_ids.contains(&preferred_mode) {
-        preferred_mode
-    } else if mode_ids.contains(&default_mode) {
-        default_mode
-    } else {
-        String::new()
-    };
-    let profile_thinking = owned(get(profile, "thinkingOptionId"));
+    let mode_id = preferred_mode_id(
+        providers,
+        &provider,
+        s(&profile["modeId"]),
+        s(&prefs["mode"]),
+    );
+    let profile_thinking = s(&profile["thinkingOptionId"]).trim();
     let thinking = if profile_thinking.is_empty() {
         resolve_thinking_option_id(
             models_ref,
             &model,
             &preferred_thinking(models_ref, prefs, &model),
         )
+    } else if let Some(row) = find_model_by_reference(models_ref, &model) {
+        model_thinking(row, profile_thinking).to_owned()
     } else {
-        profile_thinking
+        profile_thinking.to_owned()
     };
     config(
         Some(&provider),
@@ -566,14 +601,35 @@ pub fn remembered_feature_values(preferences: &Value, provider: &str) -> Value {
     )))
 }
 
+fn offered_value<'a>(feature: &Value, value: &'a Value) -> Option<&'a Value> {
+    let valid = match s(&feature["type"]) {
+        "toggle" => value.is_boolean(),
+        "select" => {
+            value.is_string()
+                && list_ref(&feature["options"])
+                    .iter()
+                    .any(|o| o["id"] == *value)
+        }
+        _ => !value.is_null(),
+    };
+    valid.then_some(value)
+}
+
+pub(crate) fn feature_value<'a>(config: &'a Value, feature: &'a Value) -> &'a Value {
+    let id = s(&feature["id"]);
+    offered_value(feature, &config["featureValues"][id]).unwrap_or(&feature["value"])
+}
+
 /// feature-preferences.ts resolveFeatureValues.
 pub fn resolve_feature_values(features: &[Value], remembered: &Value, local: &Value) -> Value {
     let mut out = Map::new();
     for feature in features {
         let id = s(get(feature, "id"));
-        if let Some(value) = local.get(id) {
-            out.insert(id.into(), value.clone());
-        } else if let Some(value) = remembered.get(id) {
+        if let Some(value) = local
+            .get(id)
+            .or_else(|| remembered.get(id))
+            .and_then(|value| offered_value(feature, value))
+        {
             out.insert(id.into(), value.clone());
         }
     }
@@ -657,7 +713,7 @@ pub fn remember_submitted_selection(
     let resolved = if typed.trim().is_empty() {
         None
     } else {
-        find_model_by_reference(models.as_deref(), typed)
+        find_model_by_reference(models, typed)
     };
     let model = resolved
         .map(|m| s_or(get(m, "id"), typed).to_owned())
@@ -679,56 +735,111 @@ pub fn remember_submitted_selection(
 
 /// provider-selection.ts resolveEffectiveComposer*: the config a draft submits.
 pub fn effective_submit_config(config: &Value, providers: &[Value]) -> Value {
-    let provider = owned(get(config, "provider"));
-    let entry = entry(providers, &provider);
-    let models = entry.map(selectable_models).unwrap_or_default();
-    let mut model = s(get(config, "model")).trim().to_owned();
-    if model.is_empty() {
-        model = models
-            .iter()
-            .find(|m| get(m, "isDefault") == &Value::Bool(true))
-            .or_else(|| models.first())
-            .map(|m| owned(get(m, "id")))
-            .unwrap_or_default();
-    }
-    let loading = entry.is_none_or(|e| s(get(e, "status")) == "loading");
-    let selected_mode = s(get(config, "modeId")).trim().to_owned();
-    let mode_ids: Vec<String> = entry
-        .map(|e| {
-            maps(get(e, "modes"))
-                .iter()
-                .map(|m| owned(get(m, "id")))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mode_id = if loading || mode_ids.contains(&selected_mode) {
-        selected_mode
+    let provider = s(&config["provider"]);
+    let requested = s(&config["model"]).trim();
+    let entry = entry(providers, provider);
+    let selected = entry.and_then(|e| selected_model(e, requested));
+    let model = if requested.is_empty() {
+        selected.map(|m| s(&m["id"])).unwrap_or_default()
     } else {
-        mode_ids.first().cloned().unwrap_or_default()
+        requested
     };
-    let mut thinking = s(get(config, "thinkingOptionId")).trim().to_owned();
-    if thinking.is_empty() {
-        thinking = models
-            .iter()
-            .find(|m| s(get(m, "id")) == model)
-            .map(|m| owned(get(m, "defaultThinkingOptionId")))
-            .unwrap_or_default();
-    }
+    let mode_id = preferred_mode_id(providers, provider, s(&config["modeId"]), "");
+    let thinking = s(&config["thinkingOptionId"]).trim();
+    let thinking = if entry.is_some_and(|e| e["status"] == "ready") {
+        selected.map_or(thinking, |m| model_thinking(m, thinking))
+    } else {
+        thinking
+    };
     let mut out = obj(config);
-    out.insert("provider".into(), Value::String(provider));
     out.remove("model");
     out.remove("modeId");
     out.remove("thinkingOptionId");
     if !model.is_empty() {
-        out.insert("model".into(), Value::String(model));
+        out.insert("model".into(), Value::from(model));
     }
     if !mode_id.is_empty() {
         out.insert("modeId".into(), Value::String(mode_id));
     }
     if !thinking.is_empty() {
-        out.insert("thinkingOptionId".into(), Value::String(thinking));
+        out.insert("thinkingOptionId".into(), Value::from(thinking));
     }
     Value::Object(out)
+}
+
+#[test]
+fn unavailable_defaults_and_aliases_never_replace_a_selectable_model() {
+    let providers = provider_entries(&json!({"compactSnapshot": {
+        "thinkingSets":[{"options":[{"id":"low"},{"id":"high"}]}],
+        "entries":[{"provider":"custom","status":"ready","models":[
+            {"id":"hidden","aliases":["shortcut"],"isSelectable":false,"isDefault":true},
+            {"id":"available","aliases":["shortcut"],"thinkingSet":0}
+        ]}]
+    }}));
+    let prefs = json!({"provider":"custom","providerPreferences":{"custom":{
+        "model":"shortcut","thinkingByModel":{"shortcut":"high"}
+    }}});
+    let initial = resolve_initial_agent_config(&Value::Null, &prefs, &providers);
+    assert_eq!(initial["model"], "available");
+    assert_eq!(initial["thinkingOptionId"], "high");
+    let choice = apply_user_model_choice(&initial, "custom", "hidden", &prefs, &providers);
+    assert_eq!(choice["model"], "available");
+    let saved = remember_submitted_selection(
+        &prefs,
+        &json!({"provider":"custom","model":"shortcut"}),
+        &providers,
+    );
+    assert_eq!(saved["providerPreferences"]["custom"]["model"], "available");
+}
+
+#[test]
+fn removed_preferences_follow_advertised_defaults_only_when_ready() {
+    let mut catalog = [
+        json!({"provider":"custom","status":"loading","defaultModeId":"ask",
+        "modes":[{"id":"plan"},{"id":"ask"}],
+        "models":[{"id":"hidden","isSelectable":false},{"id":"current","aliases":["native"],
+            "thinkingOptions":[{"id":"low"},{"id":"normal","isDefault":true}]}]}),
+    ];
+    let old =
+        json!({"provider":"custom","modeId":"auto","model":"native","thinkingOptionId":"retired"});
+    assert_eq!(effective_submit_config(&old, &catalog), old);
+    catalog[0]["status"] = json!("ready");
+    for selection in [
+        resolve_initial_agent_config(&old, &Value::Null, &catalog),
+        apply_profile_choice(&old, &Value::Null, &catalog),
+        effective_submit_config(&old, &catalog),
+    ] {
+        assert_eq!(selection["modeId"], "ask");
+        assert_eq!(selection["thinkingOptionId"], "normal");
+    }
+    let explicit = json!({"provider":"custom","model":"outside-catalog","modeId":"plan","thinkingOptionId":"deep"});
+    assert_eq!(effective_submit_config(&explicit, &catalog), explicit);
+    assert_eq!(
+        effective_submit_config(&json!({"provider":"custom"}), &catalog)["model"],
+        "current"
+    );
+}
+
+#[test]
+fn removed_speed_and_malformed_toggles_never_override_the_native_selection() {
+    let features = [
+        json!({"type":"select","id":"speed","value":"base","options":[{"id":"base"},{"id":"extra"}]}),
+        json!({"type":"toggle","id":"fast","value":false}),
+    ];
+    let prefs = json!({"speed":"extra","fast":true});
+    let local = json!({"speed":"removed","fast":"false"});
+    assert_eq!(resolve_feature_values(&features, &prefs, &local), json!({}));
+    assert_eq!(
+        resolve_feature_values(&features, &local, &Value::Null),
+        json!({})
+    );
+    let config = json!({"featureValues":local});
+    assert_eq!(feature_value(&config, &features[0]), "base");
+    assert_eq!(feature_value(&config, &features[1]), false);
+    assert_eq!(
+        resolve_feature_values(&features, &prefs, &json!({"fast":false})),
+        json!({"speed":"extra","fast":false})
+    );
 }
 
 /// provider-selection.ts resolveSubmissionReadiness: the localization key of the first
@@ -773,24 +884,18 @@ pub fn provider_entries(payload: &Value) -> Vec<Value> {
         .map(|value| {
             let mut entry = obj(value);
             let provider = entry.get("provider").cloned().unwrap_or(Value::Null);
-            let models: Vec<Value> = list_ref(get(value, "models"))
-                .iter()
-                .map(|model| {
-                    let mut model = obj(model);
-                    model.insert("provider".into(), provider.clone());
-                    if let Some(index) = model.get("thinkingSet").and_then(Value::as_i64)
-                        && index >= 0
-                        && (index as usize) < sets.len()
+            if let Some(models) = entry.get_mut("models").and_then(Value::as_array_mut) {
+                for model in models {
+                    set(model, "provider", provider.clone());
+                    if let Some(index) = model["thinkingSet"].as_u64()
+                        && let Some(set) = usize::try_from(index).ok().and_then(|i| sets.get(i))
                     {
-                        model.insert(
-                            "thinkingOptions".into(),
-                            get(&sets[index as usize], "options").clone(),
-                        );
+                        model["thinkingOptions"] = set["options"].clone();
                     }
-                    Value::Object(model)
-                })
-                .collect();
-            entry.insert("models".into(), Value::Array(models));
+                }
+            } else {
+                entry.insert("models".into(), Value::Array(Vec::new()));
+            }
             Value::Object(entry)
         })
         .collect()

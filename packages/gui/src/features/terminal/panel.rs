@@ -166,6 +166,8 @@ pub struct TerminalPanel {
     #[rust]
     session_opened: bool,
     #[rust]
+    owner_dirty: bool,
+    #[rust]
     init_error: Option<String>,
     #[rust]
     connected: bool,
@@ -241,7 +243,6 @@ impl TerminalPanel {
                 return;
             }
         };
-        self.connected = host::host(&ctx.state, &target.host_id).is_some_and(|h| h.connected());
         stream.set_visible(&ctx.core, !self.hidden, self.connected);
         view.connected = self.connected;
         view.session = Some(stream);
@@ -256,32 +257,41 @@ impl TerminalPanel {
     }
 
     fn handle_core(&mut self, cx: &mut Cx, ctx: &mut UiContext) {
-        host::learn(&ctx.events);
-        let Some(target) = self.target.clone() else {
+        let Some(target) = &self.target else { return };
+        if self.session_opened
+            && !self.owner_dirty
+            && !self.visibility_dirty
+            && !self.focus_dirty
+            && ctx.events.is_empty()
+        {
             return;
-        };
+        }
         let mut presentation_changed = !self.session_opened;
-        let was_connected = self.connected;
-        let had_new_terminal = self.new_terminal_cwd.is_some();
+        let owner = host::host(&ctx.state, &target.host_id);
+        let connected = owner.is_some_and(|h| h.connected());
+        let studio = connected
+            && !target.workspace_id.is_empty()
+            && owner.is_some_and(|h| h.supports("agentStudio"));
+        if self.owner_dirty || self.connected != connected || ctx.state_delta.workspace_catalog {
+            self.owner_dirty = false;
+            let cwd = owner
+                .filter(|_| connected)
+                .and_then(|h| h.workspace(&target.workspace_id))
+                .map(|w| str_of(w, "workspaceDirectory").trim())
+                .filter(|dir| !dir.is_empty());
+            if self.new_terminal_cwd.as_deref() != cwd {
+                presentation_changed |= self.new_terminal_cwd.is_some() != cwd.is_some();
+                self.new_terminal_cwd = cwd.map(str::to_owned);
+            }
+        }
+        presentation_changed |= self.connected != connected || self.studio != studio;
+        self.connected = connected;
+        self.studio = studio;
         if !self.session_opened {
             self.open_session(cx, ctx);
         }
-        let owner = host::host(&ctx.state, &target.host_id);
-        self.connected = owner.as_ref().is_some_and(|h| h.connected());
-        let studio = self.connected
-            && !target.workspace_id.is_empty()
-            && owner.as_ref().is_some_and(|h| h.supports("agentStudio"));
-        presentation_changed |= studio != self.studio;
-        self.studio = studio;
-        self.new_terminal_cwd = owner
-            .filter(|h| h.connected())
-            .and_then(|h| h.workspace(&target.workspace_id))
-            .map(|w| str_of(w, "workspaceDirectory").trim().to_owned())
-            .filter(|dir| !dir.is_empty());
-        presentation_changed |=
-            was_connected != self.connected || had_new_terminal != self.new_terminal_cwd.is_some();
-        self.handle_created(cx, ctx, &target);
-        let core = ctx.core.clone();
+        self.handle_created(cx, ctx);
+        let core = &ctx.core;
         let output = self.output();
         // Presentation is updated after releasing the output borrow.
         let mut output_changed = false;
@@ -291,7 +301,7 @@ impl TerminalPanel {
             if std::mem::take(&mut self.visibility_dirty) {
                 let connected = self.connected;
                 if let Some(session) = view.session.as_mut() {
-                    session.set_visible(&core, visible, connected);
+                    session.set_visible(core, visible, connected);
                 }
                 self.focus_dirty = true;
                 presentation_changed = true;
@@ -304,11 +314,11 @@ impl TerminalPanel {
                 } else {
                     view.blur(cx);
                 }
-                output_changed |= view.sync_size(&core, true);
+                output_changed |= view.sync_size(core, true);
             }
             if let Some(session) = view.session.as_mut() {
                 let was_exited = session.exited;
-                let changed = session.pump(&core, &ctx.events);
+                let changed = session.pump(core, &ctx.events);
                 let attached = session.take_attached();
                 let output_pending = std::mem::take(&mut session.output_pending);
                 if output_pending {
@@ -319,7 +329,7 @@ impl TerminalPanel {
                     // A new subscription or snapshot: the screen has the PTY's size until this
                     // pane's own size is applied and sent again.
                     view.reset_size();
-                    view.sync_size(&core, true);
+                    view.sync_size(core, true);
                 }
                 if output_pending || attached || exit_changed {
                     view.redraw(cx);
@@ -356,9 +366,10 @@ impl TerminalPanel {
         self.present(cx);
     }
 
-    fn handle_created(&mut self, cx: &mut Cx, ctx: &mut UiContext, target: &TerminalTarget) {
+    fn handle_created(&mut self, cx: &mut Cx, ctx: &mut UiContext) {
         for (cwd, result) in self.create_pending.take(&ctx.events) {
             self.present(cx);
+            let Some(target) = &self.target else { return };
             let terminal = match result {
                 Ok(body) => object_of(&body, "terminal").clone(),
                 Err(error) => {
@@ -936,6 +947,7 @@ impl TerminalPanelRef {
             .as_ref()
             .is_some_and(|t| t.host_id == target.host_id && t.terminal_id == target.terminal_id);
         inner.target = Some(target);
+        inner.owner_dirty = true;
         if !same_terminal {
             cx.stop_timer(inner.hidden_screen_timer);
             inner.hidden_screen_timer = Timer::default();

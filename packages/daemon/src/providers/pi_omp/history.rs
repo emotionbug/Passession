@@ -101,9 +101,19 @@ pub fn message_text(content: &Value) -> String {
 }
 
 fn descriptor_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        let text = text.trim();
+        return (!text.is_empty()).then(|| text.to_owned());
+    }
     let text = message_text(content);
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == text.len() {
+        Some(text)
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn model_id(provider: &Value, model: &Value) -> Option<String> {
@@ -281,22 +291,25 @@ impl ForkJournal {
     }
 }
 
-async fn chunks(path: &Path) -> Result<(String, String, SystemTime)> {
+const PREVIEW_HEAD: usize = 64 * 1024;
+const PREVIEW_TAIL: usize = 256 * 1024;
+
+async fn preview_bytes(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
     let mut file = fs::File::open(path).await?;
     let meta = file.metadata().await?;
-    let mut head = vec![0; (meta.len().min(64 * 1024)) as usize];
-    let count = file.read(&mut head).await?;
-    head.truncate(count);
-    let start = meta.len().saturating_sub(256 * 1024);
-    file.seek(std::io::SeekFrom::Start(start)).await?;
-    let mut tail = vec![0; (meta.len() - start) as usize];
-    let count = file.read(&mut tail).await?;
-    tail.truncate(count);
-    Ok((
-        String::from_utf8_lossy(&head).into_owned(),
-        String::from_utf8_lossy(&tail).into_owned(),
-        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-    ))
+    // Read intersecting windows once. For long transcripts the gap is
+    // omitted; the two slices are always decoded and parsed independently.
+    let size = meta.len().min((PREVIEW_HEAD + PREVIEW_TAIL) as u64) as usize;
+    let mut bytes = vec![0; size];
+    if meta.len() == size as u64 {
+        file.read_exact(&mut bytes).await?;
+    } else {
+        file.read_exact(&mut bytes[..PREVIEW_HEAD]).await?;
+        file.seek(std::io::SeekFrom::Start(meta.len() - PREVIEW_TAIL as u64))
+            .await?;
+        file.read_exact(&mut bytes[PREVIEW_HEAD..]).await?;
+    }
+    Ok((bytes, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
 }
 
 fn pi_thinking(entry: &Value) -> Option<Value> {
@@ -337,10 +350,11 @@ pub async fn describe(family: &str, path: &Path) -> Result<Option<Value>> {
 /// Discovery keeps the same bounded preview windows as OMP's session picker.
 /// A selected file is described from its actual branch when imported or reopened.
 async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
-    let (head, tail, mtime) = match chunks(path).await {
+    let (bytes, mtime) = match preview_bytes(path).await {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(PREVIEW_HEAD)]);
     let Some(header) = header(family, &head) else {
         return Ok(None);
     };
@@ -355,17 +369,17 @@ async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
         if first.is_none() && entry["type"] == "message" && entry["message"]["role"] == "user" {
             first = descriptor_text(&entry["message"]["content"]);
         }
-        if (head_title.is_some()
-            && first.is_some()
-            && head_model.is_some()
-            && head_thinking.is_some())
-            || (index + 1 >= 2000 && first.is_some())
+        if first.is_some()
+            && (family == "omp"
+                || index + 1 >= 2000
+                || (head_title.is_some() && head_model.is_some() && head_thinking.is_some()))
         {
             break;
         }
     }
     let (mut tail_title, mut last, mut tail_model, mut tail_thinking) = (None, None, None, None);
     let (mut activity, mut fallback) = (None, None);
+    let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(PREVIEW_TAIL)..]);
     for entry in tail.lines().rev().filter_map(record) {
         if family != "omp" {
             if tail_title.is_none() {
@@ -378,18 +392,22 @@ async fn describe_listing(family: &str, path: &Path) -> Result<Option<Value>> {
                 tail_thinking = pi_thinking(&entry);
             }
         }
-        let timestamp = date_ms(&entry["timestamp"]);
-        if fallback.is_none() {
-            fallback = timestamp;
+        if activity.is_none() && (fallback.is_none() || entry["type"] == "message") {
+            let timestamp = date_ms(&entry["timestamp"]);
+            fallback = fallback.or(timestamp);
+            if entry["type"] == "message" {
+                activity = timestamp;
+            }
         }
-        if entry["type"] != "message" {
-            continue;
-        }
-        if activity.is_none() {
-            activity = timestamp;
-        }
-        if last.is_none() && entry["message"]["role"] == "user" {
+        if last.is_none() && entry["type"] == "message" && entry["message"]["role"] == "user" {
             last = descriptor_text(&entry["message"]["content"]);
+        }
+        if last.is_some()
+            && activity.is_some()
+            && (family == "omp"
+                || (tail_title.is_some() && tail_model.is_some() && tail_thinking.is_some()))
+        {
+            break;
         }
     }
     let omp_title = (family == "omp")
@@ -573,6 +591,80 @@ async fn settings_dir(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn agent_dir(
+    env: &BTreeMap<String, String>,
+    profile: Option<&str>,
+    base: &Path,
+    home: &Path,
+    omp: bool,
+) -> PathBuf {
+    if profile.is_none()
+        && let Some(dir) = env
+            .get("PI_CODING_AGENT_DIR")
+            .filter(|s| !s.trim().is_empty())
+    {
+        return resolve_path(dir, base, home);
+    }
+    let config = if omp {
+        env.get("PI_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or(".omp")
+    } else {
+        ".pi"
+    };
+    // Node path.join keeps an absolute-looking config suffix beneath home.
+    let mut root = home.join(config.trim_start_matches('/'));
+    if let Some(profile) = profile {
+        root = root.join("profiles").join(profile);
+    }
+    root.join("agent")
+}
+
+fn omp_data_dir(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    profile: Option<&str>,
+) -> Option<PathBuf> {
+    if !cfg!(any(target_os = "linux", target_os = "macos"))
+        || (profile.is_none()
+            && env
+                .get("PI_CODING_AGENT_DIR")
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
+        return None;
+    }
+    let data = env.get("XDG_DATA_HOME").filter(|s| !s.is_empty())?;
+    let mut root = cwd.join(data).join("omp");
+    if let Some(profile) = profile {
+        root = root.join("profiles").join(profile);
+    }
+    Some(root)
+}
+
+pub(super) struct OmpCommandPaths {
+    pub agent: PathBuf,
+    pub data: Option<PathBuf>,
+}
+
+pub(super) fn omp_command_paths(
+    command: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    home: &Path,
+) -> Result<OmpCommandPaths> {
+    let profile = profile(env, StorageArgs::parse(command).profile)?;
+    let home = env
+        .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .unwrap_or(home);
+    Ok(OmpCommandPaths {
+        agent: agent_dir(env, profile.as_deref(), cwd, home, true),
+        data: omp_data_dir(env, cwd, profile.as_deref()),
+    })
+}
+
 pub async fn sessions_dir(
     family: &str,
     command: &[String],
@@ -630,64 +722,39 @@ pub async fn sessions_dir(
     } else {
         None
     };
-    let agent = if profile.is_none() {
-        env.get("PI_CODING_AGENT_DIR")
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| resolve_path(s, if family == "omp" { base } else { &cwd }, &home))
-    } else {
-        None
-    };
-    let agent = agent.unwrap_or_else(|| {
-        let config = if family == "omp" {
-            env.get("PI_CONFIG_DIR")
-                .filter(|s| !s.is_empty())
-                .map(String::as_str)
-                .unwrap_or(".omp")
-        } else {
-            ".pi"
-        };
-        // Node path.join keeps an absolute-looking config suffix beneath home.
-        let mut root = home.join(config.trim_start_matches('/'));
-        if let Some(profile) = &profile {
-            root = root.join("profiles").join(profile);
-        }
-        root.join("agent")
-    });
+    let agent = agent_dir(
+        &env,
+        profile.as_deref(),
+        if family == "omp" { base } else { &cwd },
+        &home,
+        family == "omp",
+    );
     if let Some(dir) = env
         .get("PI_CODING_AGENT_SESSION_DIR")
         .filter(|s| !s.trim().is_empty())
     {
         return Ok(resolve_path(dir, base, &home));
     }
-    let global = settings_dir(&agent.join("settings.json")).await;
-    let local = if let Some(cwd) = options["cwd"].as_str() {
-        settings_dir(
-            &Path::new(cwd)
-                .join(if family == "omp" { ".omp" } else { ".pi" })
-                .join("settings.json"),
-        )
-        .await
-    } else {
-        None
-    };
+    let (local, global) = tokio::join!(
+        async {
+            let cwd = options["cwd"].as_str()?;
+            settings_dir(
+                &Path::new(cwd)
+                    .join(if family == "omp" { ".omp" } else { ".pi" })
+                    .join("settings.json"),
+            )
+            .await
+        },
+        async { settings_dir(&agent.join("settings.json")).await },
+    );
     if let Some(dir) = local.or(global) {
         return Ok(resolve_path(&dir, base, &home));
     }
     if family == "omp"
-        && cfg!(any(target_os = "linux", target_os = "macos"))
-        && (profile.is_some()
-            || env
-                .get("PI_CODING_AGENT_DIR")
-                .is_none_or(|s| s.trim().is_empty()))
-        && let Some(xdg) = env.get("XDG_DATA_HOME").filter(|s| !s.is_empty())
+        && let Some(root) = omp_data_dir(&env, base, profile.as_deref())
+        && fs::try_exists(&root).await.unwrap_or(false)
     {
-        let mut root = base.join(xdg).join("omp");
-        if let Some(profile) = &profile {
-            root = root.join("profiles").join(profile);
-        }
-        if fs::try_exists(&root).await.unwrap_or(false) {
-            return Ok(root.join("sessions"));
-        }
+        return Ok(root.join("sessions"));
     }
     Ok(agent.join("sessions"))
 }
@@ -731,18 +798,19 @@ async fn files(root: &Path, omp: bool) -> Vec<PathBuf> {
 }
 
 fn preview(value: &Value) -> Value {
-    let text = value
-        .as_str()
-        .unwrap_or("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
+    // Match JavaScript slicing even if the last unit splits a surrogate pair.
+    let mut words = value.as_str().unwrap_or_default().split_whitespace();
+    let Some(first) = words.next() else {
         return Value::Null;
+    };
+    let mut units = [0; 160];
+    let rest = words.flat_map(|word| std::iter::once(b' ' as u16).chain(word.encode_utf16()));
+    let mut count = 0;
+    for (unit, slot) in first.encode_utf16().chain(rest).zip(&mut units) {
+        *slot = unit;
+        count += 1;
     }
-    // JavaScript previews are bounded in UTF-16 code units, not UTF-8 bytes.
-    let units: Vec<_> = text.encode_utf16().take(160).collect();
-    json!(String::from_utf16_lossy(&units))
+    Value::String(String::from_utf16_lossy(&units[..count]))
 }
 
 pub async fn discover(
@@ -751,6 +819,10 @@ pub async fn discover(
     env: &BTreeMap<String, String>,
     options: &Value,
 ) -> Result<Vec<Value>> {
+    let limit = options["limit"].as_u64().unwrap_or(20) as usize;
+    if limit == 0 || options["scanLimit"].as_u64() == Some(0) {
+        return Ok(Vec::new());
+    }
     let root = sessions_dir(family, command, env, options).await?;
     let mut ranked = Vec::new();
     for file in files(&root, family == "omp").await {
@@ -761,7 +833,6 @@ pub async fn discover(
         }
     }
     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let limit = options["limit"].as_u64().unwrap_or(20) as usize;
     let scan = options["scanLimit"]
         .as_u64()
         .map(|n| n as usize)
@@ -777,25 +848,29 @@ pub async fn discover(
         ranked.truncate(scan);
     }
     let mut out = Vec::new();
+    let mut cwd_matches = HashMap::new();
     for (file, _) in ranked {
         let Some(desc) = describe_listing(family, &file).await? else {
             continue;
         };
         if let Some(cwd) = cwd {
             let candidate = desc["cwd"].as_str().unwrap_or("");
-            let same = equivalent_paths(candidate, cwd);
-            if !same {
-                let canonical_candidate = fs::canonicalize(candidate).await.ok();
-                let canonical_match = canonical_candidate
-                    .as_ref()
-                    .is_some_and(|p| equivalent_paths(&p.to_string_lossy(), cwd))
+            let same = if let Some(&same) = cwd_matches.get(candidate) {
+                same
+            } else {
+                let same = equivalent_paths(candidate, cwd)
                     || canonical_cwd
                         .as_ref()
                         .is_some_and(|p| equivalent_paths(candidate, &p.to_string_lossy()))
-                    || (canonical_cwd.is_some() && canonical_candidate == canonical_cwd);
-                if !canonical_match {
-                    continue;
-                }
+                    || fs::canonicalize(candidate).await.is_ok_and(|path| {
+                        canonical_cwd.as_ref() == Some(&path)
+                            || equivalent_paths(&path.to_string_lossy(), cwd)
+                    });
+                cwd_matches.insert(candidate.to_owned(), same);
+                same
+            };
+            if !same {
+                continue;
             }
         }
         out.push(json!({"providerHandleId":file,"cwd":desc["cwd"],"title":desc["title"],"firstPromptPreview":preview(&desc["firstUserMessage"]),"lastPromptPreview":preview(if desc["lastUserMessage"].is_null() { &desc["firstUserMessage"] } else { &desc["lastUserMessage"] }),"lastActivityAt":desc["lastActivityAt"]}));
@@ -2366,6 +2441,54 @@ fn normalize_comparison_path(value: &str, windows: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_collapse_whitespace_and_preserve_the_javascript_unit_boundary() {
+        assert_eq!(preview(&json!(" \t\n ")), Value::Null);
+        assert_eq!(preview(&json!("  a \t b\nc ")), "a b c");
+        let prefix = "x".repeat(159);
+        assert_eq!(
+            preview(&json!(format!("{prefix}𝄞later"))),
+            format!("{prefix}�")
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_windows_keep_first_prompt_and_latest_message_and_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("journal.jsonl");
+        let header = json!({"type":"session","id":"one","cwd":temp.path()});
+        let first = json!({"type":"message","message":{"role":"user","content":" first "}});
+        let last = json!({"type":"message","message":{"role":"user","content":"last"}});
+        let reply = json!({"type":"message","timestamp":2000,"message":{"role":"assistant"}});
+        let model = json!({"type":"model_change","provider":"p","modelId":"m"});
+        let thinking = json!({"type":"thinking_level_change","thinkingLevel":"high"});
+        let title = json!({"type":"session_info","name":"latest title","timestamp":4000});
+        for padding in [0, PREVIEW_TAIL + 1, PREVIEW_HEAD + PREVIEW_TAIL + 1] {
+            let filler = "가".repeat(padding / 3);
+            fs::write(&path, format!(
+                "{header}\n{first}\n\"{filler}\"\n{model}\n{thinking}\n{title}\n{last}\n{reply}\n"
+            )).await?;
+            for family in ["omp", "pi"] {
+                let desc = describe_listing(family, &path).await?.unwrap();
+                assert_eq!(desc["firstUserMessage"], "first");
+                assert_eq!(desc["lastUserMessage"], "last");
+                assert_eq!(desc["lastActivityAt"], "1970-01-01T00:00:02.000Z");
+                if family == "pi" {
+                    assert_eq!(desc["model"], "p/m");
+                    assert_eq!(desc["thinkingOptionId"], "high");
+                    assert_eq!(desc["title"], "latest title");
+                }
+            }
+        }
+        let options = json!({"limit":0,"providerOptions":{"sessionDir":temp.path()}});
+        assert!(
+            discover("omp", &[], &BTreeMap::new(), &options)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn omp_change_journal_does_not_consume_the_session_scan_limit() -> Result<()> {

@@ -1,7 +1,7 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::LazyLock};
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap, sync::LazyLock};
 
 fn string<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
@@ -122,48 +122,52 @@ pub fn command(v: &Value) -> Option<String> {
     }
     Some(parts.join(" "))
 }
-fn shell_output(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n");
-    let lines: Vec<_> = normalized.split('\n').collect();
-    if !lines[0]
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("chunk id:")
-        || !lines
-            .iter()
-            .take(8)
-            .any(|s| s.trim().to_ascii_lowercase().starts_with("wall time:"))
-        || !lines.iter().take(8).any(|s| {
-            s.trim()
-                .to_ascii_lowercase()
-                .starts_with("process exited with code")
-        })
-    {
-        return text.into();
+fn shell_output(text: &str) -> Cow<'_, str> {
+    fn header(line: &str, prefix: &str) -> bool {
+        line.trim_start_matches(|c: char| c != '\n' && c.is_whitespace())
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
     }
-    let start = lines
-        .iter()
-        .position(|s| s.trim() == "Output:")
-        .map(|n| n + 1)
-        .or_else(|| {
-            lines
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find(|(_, s)| {
-                    ![
-                        "chunk id:",
-                        "wall time:",
-                        "process exited with code",
-                        "original token count:",
-                    ]
-                    .iter()
-                    .any(|p| s.trim().to_ascii_lowercase().starts_with(p))
-                })
-                .map(|(n, _)| n)
-        })
-        .unwrap_or(lines.len());
-    lines[start..].join("\n")
+    if !header(text, "chunk id:") {
+        return Cow::Borrowed(text);
+    }
+    let mut wall = false;
+    let mut exit = false;
+    for line in text.split('\n').take(8) {
+        wall |= header(line, "wall time:");
+        exit |= header(line, "process exited with code");
+    }
+    if !wall || !exit {
+        return Cow::Borrowed(text);
+    }
+    // A later explicit marker takes precedence over the first non-header line.
+    let mut fallback = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == "Output:" {
+            fallback = Some(offset + line.len());
+            break;
+        }
+        if fallback.is_none()
+            && ![
+                "chunk id:",
+                "wall time:",
+                "process exited with code",
+                "original token count:",
+            ]
+            .iter()
+            .any(|prefix| header(line, prefix))
+        {
+            fallback = Some(offset);
+        }
+        offset += line.len();
+    }
+    let body = &text[fallback.unwrap_or(text.len())..];
+    if body.contains("\r\n") {
+        Cow::Owned(body.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(body)
+    }
 }
 fn truncate(text: &str) -> String {
     let length = text.encode_utf16().count();
@@ -349,7 +353,7 @@ fn read_content(v: &Value) -> Option<String> {
     }
     None
 }
-fn strip_gutter(text: &str) -> (String, Option<u64>) {
+fn strip_gutter(text: String) -> (String, Option<u64>) {
     static GUTTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(\d+)\t(.*)$").unwrap());
     let mut out = Vec::new();
     let mut first = None;
@@ -358,28 +362,28 @@ fn strip_gutter(text: &str) -> (String, Option<u64>) {
     let mut matched = 0;
     for line in text.split('\n') {
         if line.is_empty() {
-            out.push(String::new());
+            out.push("");
             continue;
         }
         count += 1;
         if let Some(c) = GUTTER.captures(line) {
             let n = c[1].parse::<u64>().unwrap_or(0);
             if previous.is_some_and(|p| n != p + 1) {
-                return (text.into(), None);
+                return (text, None);
             }
             first.get_or_insert(n);
             previous = Some(n);
             matched += 1;
-            out.push(c[2].into());
+            out.push(c.get(2).unwrap().as_str());
         } else {
             if first.is_none() {
-                return (text.into(), None);
+                return (text, None);
             }
-            out.push(line.into());
+            out.push(line);
         }
     }
-    if matched * 2 < count {
-        (text.into(), None)
+    if matched * 2 < count || matched == 0 {
+        (text, None)
     } else {
         (out.join("\n"), first)
     }
@@ -436,7 +440,8 @@ fn detail(name: &str, input: &Value, output: &Value, cwd: Option<&str>) -> Value
         let Some(command) = command.filter(|s| !s.is_empty()) else {
             return unknown();
         };
-        let mut d = json!({"type":"shell","command":command});
+        let mut d = json!({"type":"shell"});
+        d["command"] = command.into();
         put(&mut d, "cwd", nonempty(input, &["cwd", "directory"]));
         let text = output
             .as_str()
@@ -458,7 +463,10 @@ fn detail(name: &str, input: &Value, output: &Value, cwd: Option<&str>) -> Value
                     .find_map(|k| nonempty(&output[*k], &["output", "text", "content"]))
             });
         if let Some(text) = text {
-            put(&mut d, "output", Some(&shell_output(text)));
+            let text = shell_output(text);
+            if !text.is_empty() {
+                d["output"] = text.into_owned().into();
+            }
         }
         if let Some(exit) = output
             .get("exitCode")
@@ -499,9 +507,15 @@ fn detail(name: &str, input: &Value, output: &Value, cwd: Option<&str>) -> Value
     let mut d = json!({"type":t,"filePath":path(p,cwd)});
     match t {
         "read" => {
-            if let Some(content) = read_content(output) {
-                let (text, start) = strip_gutter(&content);
-                put(&mut d, "content", Some(&text));
+            let content = match xml {
+                Some((_, content)) => content,
+                None => read_content(output),
+            };
+            if let Some(content) = content {
+                let (text, start) = strip_gutter(content);
+                if !text.is_empty() {
+                    d["content"] = text.into();
+                }
                 if let Some(n) = start {
                     d["offset"] = n.into();
                 }
@@ -580,7 +594,19 @@ fn tool(
     {
         d = json!({"type":"unknown","input":input,"output":output});
     }
-    json!({"type":"tool_call","callId":id,"name":name,"status":state,"error":if state=="failed" { if error.is_null(){json!({"message":"Tool call failed"})}else{error.clone()} }else{Value::Null},"detail":d})
+    tool_with_detail(id, name, error, state, d)
+}
+fn tool_with_detail(id: &str, name: &str, error: &Value, state: &str, detail: Value) -> Value {
+    let mut item = json!({"type":"tool_call","callId":id,"name":name,"status":state,"error":null});
+    if state == "failed" {
+        item["error"] = if error.is_null() {
+            json!({"message":"Tool call failed"})
+        } else {
+            error.clone()
+        };
+    }
+    item["detail"] = detail;
+    item
 }
 pub fn tool_envelope(raw: &Value, cwd: Option<&str>) -> Option<Value> {
     let id = nonempty(raw, &["callId"])?.trim();
@@ -588,15 +614,17 @@ pub fn tool_envelope(raw: &Value, cwd: Option<&str>) -> Option<Value> {
     if id.is_empty() || name.is_empty() {
         return None;
     }
+    let edited;
     let input = if matches!(name, "apply_patch" | "apply_diff") {
-        edit_input(&raw["input"])
+        edited = edit_input(&raw["input"]);
+        &edited
     } else {
-        raw["input"].clone()
+        &raw["input"]
     };
     Some(tool(
         id,
         name,
-        &input,
+        input,
         &raw["output"],
         &raw["error"],
         status(Some("completed"), &raw["error"], &raw["output"]),
@@ -648,7 +676,7 @@ fn file_entries(changes: &Value, cwd: Option<&str>) -> Vec<Value> {
         })
         .unwrap_or_default()
 }
-fn file_text(f: &Value) -> Value {
+fn file_text(f: &Value) -> Option<(&'static str, String)> {
     let text = f["diff"].as_str().unwrap_or("");
     if f["kind"] == "delete" {
         let d = diff(text).unwrap_or_else(|| {
@@ -664,15 +692,15 @@ fn file_text(f: &Value) -> Value {
             }
             d
         });
-        return json!({"patch":truncate(&d)});
+        return Some(("patch", truncate(&d)));
     }
     if text.is_empty() {
-        return json!({});
+        return None;
     }
     if let Some(d) = diff(text) {
-        json!({"patch":truncate(&d)})
+        Some(("patch", truncate(&d)))
     } else {
-        json!({"content":text})
+        Some(("content", text.into()))
     }
 }
 pub(super) fn notice(level: &str, message: &str) -> Value {
@@ -703,13 +731,14 @@ pub(super) fn moderation_item(id: Option<&str>, message: &str) -> Value {
 }
 
 pub fn item(raw: &Value, include_user: bool, cwd: Option<&str>) -> Option<Value> {
-    item_with_images(raw, include_user, cwd, &mut |_, _| None)
+    item_with_images(raw, include_user, cwd, &mut |_, _| None, &mut Vec::new())
 }
-fn item_with_images(
-    raw: &Value,
+fn item_with_images<'a>(
+    raw: &'a Value,
     include_user: bool,
     cwd: Option<&str>,
     materialize: &mut dyn FnMut(&str, Option<&str>) -> Option<String>,
+    images: &mut Vec<(&'a str, &'a str)>,
 ) -> Option<Value> {
     let k = kind(raw);
     match k {
@@ -727,7 +756,8 @@ fn item_with_images(
                         .join("\n")
                 })
                 .unwrap_or_default();
-            let mut v = json!({"type":"user_message","text":text});
+            let mut v = json!({"type":"user_message"});
+            v["text"] = text.into();
             put(&mut v, "messageId", nonempty(raw, &["id"]));
             put(
                 &mut v,
@@ -785,25 +815,29 @@ fn item_with_images(
         }
         "reasoning" => {
             let joined = |key: &str| {
-                raw[key]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .map(|v| {
-                                v.as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| v.to_string())
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default()
+                use std::fmt::Write;
+                let mut text = String::new();
+                for (i, part) in raw[key].as_array().into_iter().flatten().enumerate() {
+                    if i != 0 {
+                        text.push('\n');
+                    }
+                    if let Some(s) = part.as_str() {
+                        text.push_str(s);
+                    } else {
+                        write!(text, "{part}").unwrap();
+                    }
+                }
+                text
             };
             let mut text = joined("summary");
             if text.is_empty() {
                 text = joined("content");
             }
-            (!text.is_empty()).then(|| json!({"type":"reasoning","text":text}))
+            (!text.is_empty()).then(|| {
+                let mut item = json!({"type":"reasoning"});
+                item["text"] = text.into();
+                item
+            })
         }
         "plan" => {
             let text = raw["text"]
@@ -826,36 +860,53 @@ fn item_with_images(
         "imageView" | "imageGeneration" => image_item(raw, materialize),
         "commandExecution" => {
             let id = nonempty(raw, &["id"])?;
-            let mut input = json!({});
-            if let Some(c) = command(&raw["command"]) {
-                input["command"] = c.into();
-            }
-            put(&mut input, "cwd", string(raw, &["cwd"]));
-            let mut output = Value::Null;
-            if nonempty(raw, &["aggregatedOutput"]).is_some() || raw.get("exitCode").is_some() {
-                output = json!({});
-                if let Some(c) = input.get("command") {
-                    output["command"] = c.clone();
-                }
-                if let Some(s) = nonempty(raw, &["aggregatedOutput"]) {
-                    put(&mut output, "output", Some(&shell_output(s)));
-                }
-                if let Some(v) = raw.get("exitCode") {
-                    output["exitCode"] = v.clone();
-                }
-            }
-            if input.as_object().unwrap().is_empty() {
-                input = Value::Null;
-            }
-            Some(tool(
-                id,
-                "shell",
-                &input,
-                &output,
+            let command = command(&raw["command"]);
+            let output = nonempty(raw, &["aggregatedOutput"]).map(shell_output);
+            let exit = raw.get("exitCode");
+            let has_output = output.is_some() || exit.is_some();
+            let state = status(
+                string(raw, &["status"]),
                 &raw["error"],
-                status(string(raw, &["status"]), &raw["error"], &output),
-                string(raw, &["cwd"]),
-            ))
+                if has_output { raw } else { &Value::Null },
+            );
+            if let Some(command) = command.as_deref().filter(|s| !s.is_empty()) {
+                let mut detail = json!({"type":"shell","command":command});
+                put(&mut detail, "cwd", nonempty(raw, &["cwd"]));
+                if let Some(text) = output {
+                    // Native results may wrap a tool's own chunk envelope.
+                    let body = shell_output(&text);
+                    if !body.is_empty() {
+                        detail["output"] = body.into_owned().into();
+                    }
+                }
+                if let Some(code) = exit.filter(|code| code.is_number()) {
+                    detail["exitCode"] = code.clone();
+                }
+                return Some(tool_with_detail(id, "shell", &raw["error"], state, detail));
+            }
+            // Preserve the unknown-tool payload for missing or empty commands.
+            let mut input = Value::Null;
+            if let Some(command) = command {
+                input["command"] = command.into();
+            }
+            put(&mut input, "cwd", nonempty(raw, &["cwd"]));
+            let mut result = Value::Null;
+            if has_output {
+                result = json!({});
+                if let Some(c) = input.get("command") {
+                    result["command"] = c.clone();
+                }
+                if let Some(text) = output.filter(|s| !s.is_empty()) {
+                    result["output"] = text.into_owned().into();
+                }
+                if let Some(code) = exit {
+                    result["exitCode"] = code.clone();
+                }
+            }
+            let mut detail = json!({"type":"unknown"});
+            detail["input"] = input;
+            detail["output"] = result;
+            Some(tool_with_detail(id, "shell", &raw["error"], state, detail))
         }
         "fileChange" => {
             let id = nonempty(raw, &["id"])?;
@@ -863,15 +914,24 @@ fn item_with_images(
             let mut input = Value::Null;
             let mut output = Value::Null;
             if !files.is_empty() {
-                input = json!({"files":files.iter().map(|f|{let mut v=json!({"path":f["path"]});if let Some(k)=f.get("kind"){v["kind"]=k.clone();}v}).collect::<Vec<_>>()});
-                let fields = file_text(&files[0]);
-                if !fields.as_object().unwrap().is_empty() {
-                    input["path"] = files[0]["path"].clone();
-                    for (k, v) in fields.as_object().unwrap() {
-                        input[k] = v.clone();
+                let mut paths = Vec::with_capacity(files.len());
+                let mut results = Vec::with_capacity(files.len());
+                input = json!({"files":null});
+                for mut file in files {
+                    let field = file_text(&file);
+                    file.as_object_mut().unwrap().remove("diff");
+                    paths.push(file.clone());
+                    if let Some((key, text)) = field {
+                        if results.is_empty() {
+                            input["path"] = file["path"].clone();
+                            input[key] = text.as_str().into();
+                        }
+                        file[key] = text.into();
                     }
+                    results.push(file);
                 }
-                output = json!({"files":files.iter().map(|f|{let mut v=f.clone();v.as_object_mut().unwrap().remove("diff");for(k,x)in file_text(f).as_object().unwrap(){v[k]=x.clone();}v}).collect::<Vec<_>>()});
+                input["files"] = Value::Array(paths);
+                output["files"] = Value::Array(results);
             }
             Some(tool(
                 id,
@@ -896,7 +956,7 @@ fn item_with_images(
                 Some(s) => format!("{s}.{name}"),
                 None => name.into(),
             };
-            let output = split_mcp_images(&raw["result"]).0;
+            let output = mcp_output(&raw["result"], images);
             Some(tool(
                 id,
                 &name,
@@ -1032,42 +1092,61 @@ pub fn child_threads(raw: &Value) -> Vec<String> {
     }
     vec![]
 }
-pub fn split_mcp_images(result: &Value) -> (Value, Vec<Value>) {
-    let mut output = result.clone();
-    let mut images = Vec::new();
-    if let Some(a) = output.get_mut("content").and_then(Value::as_array_mut) {
-        for block in a {
-            if block["type"] == "image"
-                && block["data"].is_string()
-                && block["mimeType"].is_string()
-            {
-                images.push(json!({"data":block["data"],"mimeType":block["mimeType"]}));
-                *block = json!({"type":"text","text":"[image]"});
+fn mcp_output<'a>(result: &'a Value, images: &mut Vec<(&'a str, &'a str)>) -> Cow<'a, Value> {
+    let Some(blocks) = result["content"].as_array() else {
+        return Cow::Borrowed(result);
+    };
+    // Borrow normal results. Only build a replacement if a valid image must
+    // be redacted, and never copy its base64 payload into that replacement.
+    let mut content = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if block["type"] == "image"
+            && let (Some(data), Some(mime)) = (block["data"].as_str(), block["mimeType"].as_str())
+        {
+            if content.is_empty() {
+                content.reserve(blocks.len());
+                content.extend_from_slice(&blocks[..index]);
             }
+            images.push((data, mime));
+            content.push(json!({"type":"text","text":"[image]"}));
+        } else if !content.is_empty() {
+            content.push(block.clone());
         }
     }
-    (output, images)
+    if content.is_empty() {
+        return Cow::Borrowed(result);
+    }
+    let mut output = serde_json::Map::new();
+    for (key, value) in result.as_object().unwrap() {
+        let value = if key == "content" {
+            Value::Array(std::mem::take(&mut content))
+        } else {
+            value.clone()
+        };
+        output.insert(key.clone(), value);
+    }
+    Cow::Owned(Value::Object(output))
+}
+fn is_inline_image(source: &str) -> bool {
+    const PREFIX: &[u8] = b"data:image/";
+    source
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 fn render_image(
-    image: &Value,
+    source: Option<&str>,
+    data: Option<&str>,
+    mime: Option<&str>,
     materialize: &mut dyn FnMut(&str, Option<&str>) -> Option<String>,
 ) -> Option<Value> {
-    fn is_inline_image(source: &str) -> bool {
-        const PREFIX: &[u8] = b"data:image/";
-        source
-            .as_bytes()
-            .get(..PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
-    }
-    let source = nonempty(image, &["path", "url"])
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let source = source.map(str::trim).filter(|s| !s.is_empty());
     let owned;
     let source = if let Some(path) = source.filter(|s| !is_inline_image(s)) {
         path
     } else {
-        let data = nonempty(image, &["data"]).or(source)?;
-        owned = materialize(data, string(image, &["mimeType"]));
+        let data = data.filter(|s| !s.is_empty()).or(source)?;
+        owned = materialize(data, mime);
         let Some(path) = owned
             .as_deref()
             .filter(|p| !p.is_empty() && !is_inline_image(p))
@@ -1115,7 +1194,7 @@ fn image_item(
     materialize: &mut dyn FnMut(&str, Option<&str>) -> Option<String>,
 ) -> Option<Value> {
     if kind(raw) == "imageView" {
-        return render_image(&json!({"path":raw["path"]}), materialize);
+        return render_image(raw["path"].as_str(), None, None, materialize);
     }
     if raw["status"] == "failed" {
         return tool_envelope(
@@ -1124,36 +1203,25 @@ fn image_item(
         );
     }
     let result = &raw["result"];
-    let mut image = json!({});
+    let mut url = string(result, &["url"]);
+    let mut data = string(result, &["data"]);
     if let Some(s) = result.as_str() {
         let s = s.trim();
-        if s.to_ascii_lowercase().starts_with("data:image/")
+        if is_inline_image(s)
             || (s.len() > 64
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
         {
-            image["data"] = s.into();
+            data = Some(s);
         } else {
-            image["url"] = s.into();
+            url = Some(s);
         }
-    } else {
-        put(
-            &mut image,
-            "path",
-            string(result, &["path", "savedPath", "saved_path"]),
-        );
-        put(&mut image, "url", string(result, &["url"]));
-        put(&mut image, "data", string(result, &["data"]));
-        put(
-            &mut image,
-            "mimeType",
-            string(result, &["mimeType", "mime_type"]),
-        );
     }
-    if let Some(p) = string(raw, &["savedPath", "saved_path"]) {
-        image["path"] = p.into();
-    }
-    render_image(&image, materialize)
+    let path = string(raw, &["savedPath", "saved_path"])
+        .or_else(|| string(result, &["path", "savedPath", "saved_path"]))
+        .filter(|s| !s.is_empty());
+    let mime = string(result, &["mimeType", "mime_type"]).filter(|s| !s.is_empty());
+    render_image(path.or(url), data, mime, materialize)
 }
 pub fn item_entries_with_images(
     raw: &Value,
@@ -1161,17 +1229,18 @@ pub fn item_entries_with_images(
     cwd: Option<&str>,
     materialize: &mut dyn FnMut(&str, Option<&str>) -> Option<String>,
 ) -> Vec<Value> {
-    let Some(item) = item_with_images(raw, include_user, cwd, materialize) else {
+    let mut images = Vec::new();
+    let Some(item) = item_with_images(raw, include_user, cwd, materialize, &mut images) else {
         return vec![];
     };
-    let mut items = vec![item];
-    if kind(raw) == "mcpToolCall" {
-        for image in split_mcp_images(&raw["result"]).1 {
-            if let Some(item) = render_image(&image, materialize) {
-                items.push(item);
-            }
+    let mut items = Vec::with_capacity(1 + images.len());
+    items.push(item);
+    for (data, mime) in images {
+        if let Some(item) = render_image(None, Some(data), Some(mime), materialize) {
+            items.push(item);
         }
-    } else if kind(raw) == "agentMessage" {
+    }
+    if kind(raw) == "agentMessage" {
         let display = &raw["moderation"]["display"];
         if display["mode"] == "show" && display["annotation"]["kind"] == "wellbeingHelpline" {
             items.push(notice(
@@ -1244,6 +1313,18 @@ pub fn history_with_images(
     let mut events: Vec<Value> = Vec::new();
     let mut children: HashMap<String, usize> = HashMap::new();
     for turn in thread["turns"].as_array().into_iter().flatten() {
+        let started = OnceCell::new();
+        let completed = OnceCell::new();
+        let start = || {
+            started
+                .get_or_init(|| timestamp_fields(turn, &["startedAt", "started_at"]))
+                .as_deref()
+        };
+        let end = || {
+            completed
+                .get_or_init(|| timestamp_fields(turn, &["completedAt", "completed_at"]))
+                .as_deref()
+        };
         for raw in turn["items"].as_array().into_iter().flatten() {
             let activity = kind(raw) == "subAgentActivity"
                 && matches!(
@@ -1271,7 +1352,19 @@ pub fn history_with_images(
                 }
                 continue;
             }
-            for mut mapped in item_entries_with_images(raw, true, cwd, materialize) {
+            let entries = item_entries_with_images(raw, true, cwd, materialize);
+            if entries.is_empty() {
+                continue;
+            }
+            let timestamp = timestamp_fields(raw, &["timestamp", "createdAt", "created_at"]);
+            let stamp = timestamp.as_deref().or_else(|| {
+                if entries[0]["type"] == "user_message" {
+                    start().or_else(end)
+                } else {
+                    end().or_else(start)
+                }
+            });
+            for mut mapped in entries {
                 if activity && mapped["type"] == "tool_call" {
                     mapped["status"] = if raw["kind"] == "interrupted" {
                         "canceled"
@@ -1281,19 +1374,8 @@ pub fn history_with_images(
                     .into();
                     mapped["error"] = Value::Null;
                 }
-                let user = mapped["type"] == "user_message";
-                let stamp = timestamp_fields(raw, &["timestamp", "createdAt", "created_at"])
-                    .or_else(|| {
-                        timestamp_fields(
-                            turn,
-                            if user {
-                                &["startedAt", "started_at", "completedAt", "completed_at"]
-                            } else {
-                                &["completedAt", "completed_at", "startedAt", "started_at"]
-                            },
-                        )
-                    });
-                let mut event = json!({"type":"timeline","provider":"codex","item":mapped});
+                let mut event = json!({"type":"timeline","provider":"codex"});
+                event["item"] = mapped;
                 if let Some(id) = turn["id"].as_str() {
                     event["turnId"] = id.into();
                 }

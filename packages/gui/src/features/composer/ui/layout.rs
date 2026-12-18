@@ -694,8 +694,11 @@ impl ComposerPanel {
             .filter(|image| image.is_object())
             .count();
         out.extend(std::iter::repeat_n(48.0, image_count));
-        for attachment in maps(get(draft, "attachments")) {
-            let (title, subtitle, _) = describe(&attachment);
+        for attachment in list_ref(&draft["attachments"])
+            .iter()
+            .filter(|a| a.is_object())
+        {
+            let (title, subtitle, _) = describe(attachment);
             out.push(self.label_pill_width(cx, look, &title, subtitle.as_deref()));
         }
         for name in self.ctl_ref().uploading.clone() {
@@ -1024,7 +1027,10 @@ impl ComposerPanel {
             .iter()
             .filter(|image| image.is_object());
         let image_count = images.clone().count();
-        let attachments = maps(get(draft, "attachments"));
+        let mut attachments = list_ref(&draft["attachments"])
+            .iter()
+            .filter(|a| a.is_object());
+        let attachment_count = attachments.clone().count();
         let uploading = self.ctl_ref().uploading.clone();
         self.st.tray_clip = r;
         self.st.tray_scroll_max = (full - r.size.y).max(0.0);
@@ -1047,7 +1053,7 @@ impl ComposerPanel {
             let disc = rect(x, y, 24.0, 24.0);
             let (open, remove, removable) = if index < image_count {
                 (Item::Image(index), Item::ImageRemove(index), true)
-            } else if index < image_count + attachments.len() {
+            } else if index < image_count + attachment_count {
                 let i = index - image_count;
                 (Item::Attachment(i), Item::AttachmentRemove(i), true)
             } else {
@@ -1082,8 +1088,7 @@ impl ComposerPanel {
                     crate::common::paint::intersect(frame, r),
                     t("composer.attachments.openImage"),
                 );
-            } else if index < image_count + attachments.len() {
-                let attachment = &attachments[index - image_count];
+            } else if let Some(attachment) = attachments.next() {
                 let (title, subtitle, glyph) = describe(attachment);
                 let icon = match glyph {
                     AttachmentGlyph::FileText => "file-text",
@@ -1099,7 +1104,7 @@ impl ComposerPanel {
                     &subtitle.unwrap_or_else(|| t("message.attachments.file")),
                 );
             } else {
-                let name = uploading[index - image_count - attachments.len()].clone();
+                let name = uploading[index - image_count - attachment_count].clone();
                 self.painter
                     .outline(cx, frame, p.surface1, p.border_accent, 1.0, 6.0);
                 self.spinner(
@@ -1310,7 +1315,7 @@ impl ComposerPanel {
             (true, "steer") => ("corner-up-right", "composer.input.sendAndSteer"),
             _ => ("arrow-up", "composer.input.send"),
         };
-        let disabled = !has_message || ctl.submission_blocked(&ctl.draft());
+        let disabled = !has_message || ctl.submission_blocked(ui, &ctl.draft());
         // Never turn a second press on Send into Stop while admission is pending.
         // Keep the two targets distinct even when the editor has just cleared.
         if running {

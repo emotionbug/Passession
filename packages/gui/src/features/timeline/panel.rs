@@ -339,6 +339,30 @@ fn remap_reading_anchor(
     Some((index, anchor.1))
 }
 
+// OMP only emits a timeline entry for the outer eval/bash call. A reused
+// call ID in another turn must never attract the pending approval.
+fn approval_host(items: &[RowItem], request: &Value) -> Option<usize> {
+    let metadata = &request["metadata"];
+    if metadata["toolApproval"] != psess_protocol::providers::OMP_TOOL_APPROVAL {
+        return None;
+    }
+    let turn = non_empty_str(&metadata["turnId"])?;
+    let call = non_empty_str(&metadata["parentToolCallId"])
+        .or_else(|| non_empty_str(&metadata["toolCallId"]))?;
+    items.iter().rposition(|item| {
+        let RowKind::Entry { rows, index, .. } = &item.kind else {
+            return false;
+        };
+        rows[*index].sources().iter().any(|entry| {
+            let tool = &entry["item"];
+            entry["turnId"] == turn
+                && tool["type"] == "tool_call"
+                && tool["status"] == "running"
+                && tool["callId"] == call
+        })
+    })
+}
+
 /// A bounded catch-up can replace the entire loaded window. A missing row's
 /// pixel offset has no meaning in its replacement, especially for tall replies.
 fn nearest_reading_row(items: &[RowItem], old_index: usize, seq: Option<i64>) -> usize {
@@ -538,13 +562,13 @@ impl Snap {
 /// Facts from the shell's state (`state.hosts[]`, preferences).
 #[derive(Default, PartialEq)]
 struct HostFacts {
-    state_ptr: usize,
+    revision: Option<u64>,
     connected: bool,
     connecting: bool,
     label: String,
     host_error: Option<String>,
     maintenance: Option<String>,
-    labels: HashMap<String, String>,
+    labels: Rc<HashMap<String, String>>,
     managed_children_running: bool,
     /// Only this conversation's managed children, shared with the directory.
     managed_children: Vec<(String, Arc<Value>)>,
@@ -756,6 +780,11 @@ enum RevealFor {
 struct PendingReveal {
     purpose: RevealFor,
     result: Rc<Cell<Option<bool>>>,
+}
+
+struct PendingFork {
+    config: Value,
+    row: Option<String>,
 }
 
 /// One "Delete finished subagents" run: provider children in one daemon
@@ -1003,7 +1032,10 @@ pub struct ChatPanel {
     /// `reveal_attention` was requested: applied on the next draw with a stream.
     #[rust]
     reveal_attention: bool,
-    /// The first pending permission row to bring on screen after the next layout.
+    /// Computed with the row model so a streaming frame never has to scan
+    /// the transcript to decide whether to show the approval jump.
+    #[rust]
+    first_permission: Option<usize>,
     #[rust]
     attention_row: Option<String>,
     #[rust]
@@ -1114,6 +1146,8 @@ pub struct ChatPanel {
     reveals: Vec<PendingReveal>,
     #[rust]
     replies: Rc<RefCell<Vec<Completion>>>,
+    #[rust]
+    pending_fork: Option<PendingFork>,
     #[rust]
     attention: Option<AttentionClear>,
     #[rust]
@@ -1302,6 +1336,7 @@ impl ChatPanel {
         self.pending_jump = None;
         self.reveal_top = None;
         self.reveal_attention = false;
+        self.first_permission = None;
         self.attention_row = None;
         self.older = OlderPaging::default();
         self.cancel_find_work(cx);
@@ -1335,6 +1370,7 @@ impl ChatPanel {
         self.attention = None;
         self.composer_sig = None;
         self.reveals.clear();
+        self.pending_fork = None;
         self.replies = Rc::default();
     }
 
@@ -1636,15 +1672,16 @@ impl ChatPanel {
     }
 
     fn refresh_host(&mut self, cx: &mut Cx, ui: &UiContext) {
-        let ptr = Arc::as_ptr(&ui.state) as usize;
-        let Some(target) = &self.target else { return };
-        let server_info = ui.server_infos.get(&target.host_id);
-        if ptr == self.host.state_ptr && server_info.is_none_or(|s| *s == self.host.server_info) {
+        // Draft saves, layout updates, latency samples and activity timestamps
+        // do not change any of the fields below. Never rebuild titles for them.
+        if self.host.revision == Some(ui.host_facts_revision) {
             return;
         }
+        let Some(target) = &self.target else { return };
+        let server_info = ui.server_infos.get(&target.host_id);
         let state = &*ui.state;
         let mut facts = HostFacts {
-            state_ptr: ptr,
+            revision: Some(ui.host_facts_revision),
             ..Default::default()
         };
         let row = host_row(state, &target.host_id);
@@ -1659,7 +1696,7 @@ impl ChatPanel {
         facts.maintenance = row.and_then(|r| optional(get(r, "maintenanceOperationId")));
         for host in list(get(state, "hosts")) {
             let server_id = str_of(get(host, "serverId")).to_owned();
-            facts.labels.insert(
+            Rc::make_mut(&mut facts.labels).insert(
                 server_id.clone(),
                 crate::common::host_display_name(host).to_owned(),
             );
@@ -1715,7 +1752,7 @@ impl ChatPanel {
                     .filter(Value::is_object)
             })
             .unwrap_or_else(|| super::store::server_info(&target.host_id));
-        self.host.state_ptr = ptr;
+        self.host.revision = facts.revision;
         if self.host != facts {
             self.redraw_session(cx);
         }
@@ -2230,15 +2267,30 @@ impl ChatPanel {
                 },
             });
         }
-        if !target.is_subagent() {
+        self.first_permission = (permission_count != 0).then_some(items.len());
+        if permission_count != 0 {
+            let mut attached = Vec::new();
             for (key, request) in snap.permissions.iter() {
-                items.push(RowItem {
+                let card = RowItem {
                     id: format!("perm:{key}"),
                     kind: RowKind::Permission {
                         key: key.clone(),
                         request: Rc::new(request.clone()),
                     },
-                });
+                };
+                if let Some(host) = approval_host(&items, request) {
+                    attached.push((host, card));
+                } else {
+                    // Older providers and calls outside the loaded window
+                    // still need a reachable, actionable card.
+                    items.push(card);
+                }
+            }
+            // Keep request order within a group or a shared parent call.
+            attached.sort_by_key(|(host, _)| *host);
+            for (host, card) in attached.into_iter().rev() {
+                self.first_permission = Some(host + 1);
+                items.insert(host + 1, card);
             }
         }
         // Messages the agent has not read yet wait below everything it is doing, nearest the
@@ -2769,7 +2821,7 @@ impl ChatPanel {
                 });
             }
             "fork" => {
-                self.fork(cx, ui, json!({}));
+                self.fork(cx, ui, json!({}), None);
             }
             "archive" => {
                 let id = overlay::confirm(
@@ -2838,43 +2890,48 @@ impl ChatPanel {
     }
 
     /// A fork keeps its original attachment-only draft; handoff reviews an editable brief.
-    fn fork(&mut self, cx: &mut Cx, ui: &mut UiContext, fields: Value) -> bool {
-        if !self.feature("agentForkContext") {
-            self.show_failure(cx, t("message.actions.forkUnavailable"));
-            return false;
-        }
-        self.with_session(cx, ui, |s, io| {
-            s.action(
-                io,
-                ActionKind::Fork,
-                "agent.fork_context.request",
-                "agent.fork_context.response",
-                fields,
-            )
-        })
-        .is_some()
-    }
-
-    fn fork_from_footer(
+    fn fork(
         &mut self,
         cx: &mut Cx,
         ui: &mut UiContext,
-        row: &str,
         fields: Value,
-        completed: bool,
+        footer: Option<(&str, bool)>,
     ) {
-        // A request that was never sent has no completion to clear busy.
-        if self.fork(cx, ui, fields)
+        if self.pending_fork.is_some() {
+            return;
+        }
+        if !self.feature("agentForkContext") {
+            self.show_failure(cx, t("message.actions.forkUnavailable"));
+            return;
+        }
+        if self
+            .with_session(cx, ui, |s, io| {
+                s.action(
+                    io,
+                    ActionKind::Fork,
+                    "agent.fork_context.request",
+                    "agent.fork_context.response",
+                    fields,
+                )
+            })
+            .is_none()
+        {
+            return;
+        }
+        self.pending_fork = Some(PendingFork {
+            config: self.config(),
+            row: footer.map(|(row, _)| row.to_owned()),
+        });
+        if let Some((row, completed)) = footer
             && let Some(state) = self.row_states.get(row)
         {
             let mut state = state.borrow_mut();
-            if state.menu_busy.insert(if completed {
+            state.menu_busy.insert(if completed {
                 format!("fork:{row}")
             } else {
                 "fork:live".into()
-            }) {
-                state.invalidate();
-            }
+            });
+            state.invalidate();
         }
     }
 
@@ -3571,28 +3628,32 @@ impl ChatPanel {
                 }
             }
             ActionKind::Fork => {
-                for state in self.row_states.values() {
+                let Some(pending) = self.pending_fork.take() else {
+                    return;
+                };
+                if let Some(row) = pending.row
+                    && let Some(state) = self.row_states.get(&row)
+                {
                     let mut state = state.borrow_mut();
-                    let before = state.menu_busy.len();
                     state.menu_busy.retain(|k| !k.starts_with("fork:"));
-                    if state.menu_busy.len() != before {
-                        state.invalidate();
-                    }
+                    state.invalidate();
                 }
                 match result {
-                    Ok(body) if !get(&body, "attachment").is_null() => {
-                        let chat = self.target.clone().unwrap_or_default();
+                    Ok(mut body) if !get(&body, "attachment").is_null() => {
+                        let Some(chat) = &self.target else { return };
+                        let draft_id = bridge::seed_fork_draft(
+                            &chat.host_id,
+                            &chat.workspace_id,
+                            pending.config,
+                            body["attachment"].take(),
+                        );
                         ui.push(UiEffect::OpenDraft {
                             host_id: chat.host_id.clone(),
                             workspace_id: chat.workspace_id.clone(),
                             cwd: chat.cwd().to_owned(),
-                            draft_id: uuid::Uuid::new_v4().to_string(),
+                            draft_id,
                             title: t("agentPanel.conversation.forkTitle"),
-                            data: json!({
-                                "config": self.config(),
-                                "attachments": [get(&body, "attachment")],
-                                "attachmentIntentId": uuid::Uuid::new_v4().to_string(),
-                            }),
+                            data: json!({}),
                         });
                     }
                     Ok(_) => self.show_failure(cx, t("message.actions.forkFailed")),
@@ -4045,7 +4106,7 @@ impl ChatPanel {
                 self.redraw_timeline(cx);
                 if !cancelled {
                     match str_of(get(args, "value")) {
-                        "fork" => self.fork_from_footer(cx, ui, &row, boundary, true),
+                        "fork" => self.fork(cx, ui, boundary, Some((&row, true))),
                         "handoff" => ui.push(UiEffect::RunCommand {
                             action: "session.handoff_at_cursor".into(),
                             args: json!({"target": target.to_json(), "boundary": boundary}),
@@ -4203,7 +4264,7 @@ impl ChatPanel {
                 }
                 HitTarget::ForkMenu { completed } => {
                     if !completed {
-                        self.fork_from_footer(cx, ui, &row, json!({}), false);
+                        self.fork(cx, ui, json!({}), Some((&row, false)));
                         return;
                     }
                     let (Some(entry), Some(chat)) = (self.entry_of(&row), self.target.as_ref())
@@ -4217,7 +4278,7 @@ impl ChatPanel {
                         return;
                     }
                     if !self.feature("agentStructuredHandoff") {
-                        self.fork_from_footer(cx, ui, &row, boundary, true);
+                        self.fork(cx, ui, boundary, Some((&row, true)));
                         return;
                     }
                     let target = PanelTarget::agent(
@@ -4315,6 +4376,7 @@ impl ChatPanel {
                 });
             }
             "jump-latest" => self.jump_to_latest(cx),
+            "jump-approval" => self.reveal_attention(cx),
             "retry-connection" => {
                 if let Some(target) = &self.target {
                     ui.core.refresh_host(&target.host_id);
@@ -4576,8 +4638,11 @@ impl ChatPanel {
     // ── attention ───────────────────────────────────────────────────────
 
     fn attention_state(&self, ui: &UiContext) -> attention::State {
-        let target = self.target.clone().unwrap_or_default();
-        let id = (!target.is_subagent()).then(|| target.agent_id.clone());
+        let id = self
+            .target
+            .as_ref()
+            .filter(|t| !t.is_subagent())
+            .map(|t| t.agent_id.clone());
         let own = self.snap.as_ref().map(|s| &*s.agent);
         let agent = self
             .host
@@ -5056,8 +5121,24 @@ impl Widget for ChatPanel {
         self.kit.begin_layer(cx);
         self.kit.rect(cx, rect, p.surface0, 0.0);
         let target = self.target.clone().unwrap_or_default();
-        let non_ready = self.non_ready();
-        if let Some(view) = non_ready {
+        // Keep the submitted bubble on screen between the creation receipt and
+        // the first visible row. A preview never overrides errors or permissions.
+        let starting = self
+            .snap
+            .as_deref()
+            .filter(|s| {
+                !target.is_subagent()
+                    && !s.hydrated
+                    && !s.archived
+                    && self.host.connected
+                    && !s.initial_sync_failed
+                    && s.error.is_none()
+                    && s.preparation_error.is_none()
+                    && s.permissions.is_empty()
+                    && !s.has_visible_history()
+            })
+            .and_then(|_| bridge::handoff_preview(&target.host_id, &target.agent_id));
+        if let Some(view) = self.non_ready().filter(|_| starting.is_none()) {
             if matches!(self.modal, Some(Modal::Track(_))) {
                 self.dismiss_modal(cx);
             }
@@ -5274,11 +5355,7 @@ impl Widget for ChatPanel {
             if self.reveal_attention && self.snap.is_some() {
                 self.reveal_attention = false;
                 self.find_scroll = None;
-                self.attention_row = self
-                    .items
-                    .iter()
-                    .find(|i| matches!(i.kind, RowKind::Permission { .. }))
-                    .map(|i| i.id.clone());
+                self.attention_row = self.first_permission.map(|i| self.items[i].id.clone());
                 self.jump_to_latest(cx);
             }
             let core = scope
@@ -5293,7 +5370,7 @@ impl Widget for ChatPanel {
             let loading = snap.as_ref().is_some_and(|s| s.loading);
 
             // ── the stream ──────────────────────────────────────────────────
-            if !empty || loading {
+            if starting.is_none() && (!empty || loading) {
                 let walk = Walk {
                     abs_pos: Some(stream_rect.pos),
                     margin: Margin::default(),
@@ -5399,10 +5476,11 @@ impl Widget for ChatPanel {
                 && !s.hydrated
                 && !s.initial_sync_failed
                 && !s.create_handoff
+                && starting.is_none()
                 && !s.has_visible_history()
         });
         let outline_shown = !subagent && self.outline_enabled();
-        let host_labels: HashMap<String, String> = self.host.labels.clone();
+        let host_labels = self.host.labels.clone();
         let host_label_fn = move |id: &str| {
             host_labels
                 .get(id)
@@ -5427,9 +5505,17 @@ impl Widget for ChatPanel {
             Some(Modal::Track(panel)) => Some(*panel),
             _ => None,
         };
-        let jump_visible = !self.at_bottom && !empty;
-        let approval_pending =
-            !subagent && snap.as_ref().is_some_and(|s| !s.permissions.is_empty());
+        let jump = if empty {
+            None
+        } else if let Some(index) = self.first_permission {
+            // Never float a jump target over a card's response buttons. A
+            // parallel call may push the first approval *above* the live tail.
+            (!self.permission_visible(cx)).then(|| chrome::Jump::Approval {
+                above: self.above_stream(cx, index),
+            })
+        } else {
+            (!self.at_bottom).then_some(chrome::Jump::Latest)
+        };
         macro_rules! chrome_part {
             ($part:expr, $bounds:expr, $paint:expr) => {
                 self.chrome_layers[$part].paint(
@@ -5447,7 +5533,11 @@ impl Widget for ChatPanel {
                 chrome::pane_subtitle(cx, d, f, rect.pos.x, rect.pos.y, rect.size.x);
             });
         }
-        if empty && !loading {
+        if let Some(preview) = starting
+            && let Some(ui) = scope.data.get::<UiContext>()
+        {
+            preview.draw(cx, ui, &mut self.painter, stream_rect, connected);
+        } else if empty && !loading {
             chrome_part!(EMPTY, stream_rect, |cx, d| {
                 chrome::empty_state(
                     cx,
@@ -5512,7 +5602,7 @@ impl Widget for ChatPanel {
         } else {
             self.track_anchors = [Area::Empty; TRACKS_PANELS.len()];
         }
-        if jump_visible {
+        if let Some(jump) = jump {
             let clearance = if tracks_visible {
                 tracks::control_clearance(compact, track_height)
             } else {
@@ -5526,7 +5616,7 @@ impl Widget for ChatPanel {
                     stream_rect.center().x,
                     bottom,
                     stream_rect.size.x - 32.0,
-                    approval_pending,
+                    jump,
                 )
             }) {
                 self.chrome_layers[JUMP].reach = stream_bottom - button.pos.y;
@@ -6346,14 +6436,27 @@ impl ChatPanel {
         }
 
         // Provider catalog pushes for this cwd (use-providers-snapshot.ts).
-        let scope_of = |cwd: &str| cwd.trim().trim_end_matches('/').to_owned();
-        let mut reload_providers = false;
+        let provider_update = ui
+            .host_events()
+            .filter_map(|(host, event)| {
+                if host != target.host_id || get(event, "type") != "providers_snapshot_update" {
+                    return None;
+                }
+                let payload = get(event, "payload");
+                (bridge::provider_scope(str_of(get(payload, "cwd")))
+                    == bridge::provider_scope(target.cwd()))
+                .then_some(payload)
+            })
+            .last();
         for core_event in ui.events.iter() {
             match core_event {
                 psess_gui_core::CoreEvent::Response {
                     request_id, result, ..
                 } if self.providers_request.as_ref() == Some(request_id) => {
                     self.providers_request = None;
+                    if provider_update.is_some() {
+                        continue;
+                    }
                     match result {
                         Ok(body) => {
                             if let Some(error) = psess_gui_core::response_error(
@@ -6382,23 +6485,21 @@ impl ChatPanel {
                 _ => {}
             }
         }
-        for (host, ev) in ui.host_events() {
-            if host != target.host_id || get(ev, "type") != "providers_snapshot_update" {
-                continue;
-            }
-            let payload = get(ev, "payload");
-            if scope_of(str_of(get(payload, "cwd"))) != scope_of(target.cwd()) {
-                continue;
-            }
+        if let Some(payload) = provider_update {
             if !get(payload, "entries").is_null() || !get(payload, "compactSnapshot").is_null() {
+                // The push supersedes a pending catalog pull, not just the other pushes
+                // in this batch. Its late response must not roll the picker back.
+                self.providers_request = None;
+                self.providers_requested = true;
                 self.providers = bridge::provider_entries(payload);
+                if self.visible {
+                    self.redraw_chrome(cx);
+                    self.redraw_modal(cx);
+                }
             } else if self.providers_requested {
-                reload_providers = true;
+                self.providers_requested = false;
+                self.ensure_providers(cx, ui);
             }
-        }
-        if reload_providers {
-            self.providers_requested = false;
-            self.ensure_providers(cx, ui);
         }
         if target.sheet && !target.is_subagent() {
             self.ensure_providers(cx, ui);
@@ -6546,6 +6647,28 @@ impl ChatPanel {
             .observe(at_start, list.not_filling_viewport(), available)
     }
 
+    fn permission_visible(&self, cx: &Cx) -> bool {
+        let list = self.list.as_portal_list();
+        self.presentations.mounted.iter().any(|&index| {
+            matches!(self.items[index].kind, RowKind::Permission { .. })
+                && list.get_item(index).is_some_and(|(_, widget)| {
+                    let rect = widget.as_chat_row().rect(cx);
+                    rect.pos.y < self.stream_rect.pos.y + self.stream_rect.size.y
+                        && rect.pos.y + rect.size.y > self.stream_rect.pos.y
+                })
+        })
+    }
+
+    fn above_stream(&self, cx: &Cx, index: usize) -> bool {
+        let list = self.list.as_portal_list();
+        let first = list.first_id();
+        index < first
+            || (index == first
+                && list.get_item(index).is_some_and(|(_, w)| {
+                    w.as_chat_row().rect(cx).pos.y < self.stream_rect.pos.y - 0.5
+                }))
+    }
+
     /// Post-layout bookkeeping: the active prompt, the find match position
     /// and a pending row-top reveal.
     fn after_draw(&mut self, cx: &mut Cx2d) {
@@ -6587,20 +6710,11 @@ impl ChatPanel {
         {
             self.scroll_to_row(cx, &row, 0.0);
         }
-        // reveal_attention: the newest edge is shown; when the pending cards below the first
-        // one fill the stream, its top is brought on screen instead.
         if let Some(row) = self.attention_row.take()
             && let Some(index) = self.items.iter().position(|i| i.id == row)
+            && self.above_stream(cx, index)
         {
-            let first = list.first_id();
-            let above = index < first
-                || (index == first
-                    && list.get_item(index).is_some_and(|(_, w)| {
-                        w.as_chat_row().rect(cx).pos.y < self.stream_rect.pos.y - 0.5
-                    }));
-            if above {
-                self.scroll_to_row(cx, &row, 0.0);
-            }
+            self.scroll_to_row(cx, &row, 0.0);
         }
     }
 
@@ -7617,6 +7731,7 @@ impl ChatPanelRef {
             inner.set_visible(cx, false);
             inner.cancel_find_work(cx);
             inner.reveals.clear();
+            inner.pending_fork = None;
             inner.replies = Rc::default();
             with_store(|store| store.release_view(cx, inner.uid));
             inner.ensured = false;
@@ -8134,6 +8249,7 @@ mod reading_hold_tests {
 
         panel.set_visible(&mut cx, false);
         ui.state = host_state("connected");
+        ui.host_facts_revision += 1;
         ui.events.push(CoreEvent::HostEvent {
             host_id: "host".into(),
             event: json!({"type": "agent_stream", "payload": {
@@ -8151,6 +8267,7 @@ mod reading_hold_tests {
         panel.set_visible(&mut cx, true);
         paint(&mut cx, &mut panel, &mut ui);
         let snap = panel.snap.as_ref().unwrap();
+        assert!(panel.host.connected);
         assert!(!snap.hydrated && !snap.authorized);
         assert!(panel.non_ready().is_none());
         assert!(panel.cover_area.is_empty());
@@ -8182,6 +8299,53 @@ mod reading_hold_tests {
         assert!(with_store(|store| !store.sessions.contains_key(&key)));
 
         with_store(|store| store.release_view(&mut cx, panel.uid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approval_jump_reveals_an_earlier_call_and_leaves_its_actions_uncovered() {
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let target = ChatTarget {
+                host_id: "host".into(),
+                agent_id: "approvals".into(),
+                ..Default::default()
+            };
+            let key = target.key();
+            panel.set_target(&mut cx, target);
+            panel.set_visible(&mut cx, true);
+            panel.ensure_session(&mut cx, &mut ui, true);
+            with_store(|store| {
+                let session = store.sessions.get_mut(&key).unwrap();
+                let mut entries = vec![Rc::new(json!({"seqStart":1,"turnId":"t","item":{
+                    "type":"tool_call","name":"bash","callId":"shell","status":"running",
+                    "detail":{"type":"shell","command":"ls"}}}))];
+                entries.extend((2..42).map(|seq| Rc::new(json!({"seqStart":seq,"turnId":"t",
+                    "item":{"type":"notification","level":"info","message":format!("Update {seq}")}}))));
+                session.timeline = Rc::new(entries);
+                session.permissions = Rc::new(vec![(
+                    "dialog".into(),
+                    json!({
+                    "id":"dialog","kind":"tool","name":"bash","title":"Allow tool: bash",
+                    "metadata":{"toolApproval":"omp_rpc_ui_tool_approval",
+                        "toolCallId":"shell","turnId":"t"},
+                    "detail":{"type":"shell","command":"ls"}}),
+                )]);
+                session.touch();
+            });
+            let mut paint = painter(&mut cx);
+            paint(&mut cx, &mut panel, &mut ui);
+            assert!(!panel.permission_visible(&cx));
+            let HitTarget::Chrome(action) = panel.chrome_layers[JUMP].canvas.hits[0].1.clone()
+            else {
+                panic!("an off-screen approval needs a jump target");
+            };
+            panel.on_chrome_tap(&mut cx, &mut ui, &action);
+            paint(&mut cx, &mut panel, &mut ui);
+            paint(&mut cx, &mut panel, &mut ui);
+            assert!(panel.permission_visible(&cx));
+            assert!(panel.chrome_layers[JUMP].canvas.hits.is_empty());
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -8409,6 +8573,91 @@ mod reading_hold_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn omp_approvals_follow_their_live_calls_without_losing_unmatched_cards() {
+        with_native_panel(|mut cx, mut panel, _| {
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: "host".into(),
+                    agent_id: "agent".into(),
+                    ..Default::default()
+                },
+            );
+            let mut snap = snapshot();
+            snap.running = true;
+            snap.agent = Arc::new(json!({"provider":"work","providerFamily":"omp",
+                "activeTurn":{"turnId":"live"}}));
+            let tool = |seq: i64, turn: &str, id: &str, name: &str| {
+                Rc::new(json!({"seqStart":seq,"turnId":turn,"item":{
+                    "type":"tool_call","callId":id,"name":name,"status":"running"}}))
+            };
+            snap.timeline = Rc::new(vec![
+                tool(1, "old", "miss", "bash"),
+                tool(2, "live", "outer", "eval"),
+                tool(3, "live", "inner", "bash"),
+                tool(4, "live", "other", "read"),
+            ]);
+            let card = |key: &str, call: &str, parent: Option<&str>| {
+                (
+                    key.to_owned(),
+                    json!({"id":key,"kind":"tool","metadata":{
+                    "toolApproval":"omp_rpc_ui_tool_approval","turnId":"live",
+                    "toolCallId":call,"parentToolCallId":parent}}),
+                )
+            };
+            snap.permissions = Rc::new(vec![
+                card("direct", "inner", None),
+                card("nested", "inner", Some("outer")),
+                card("sibling", "also", Some("outer")),
+                card("missing", "miss", None),
+                ("legacy".into(), json!({"id":"legacy","kind":"tool"})),
+            ]);
+            let look = panel.look(1024.0);
+            let order = |panel: &mut ChatPanel, snap: &Snap| {
+                panel.snap = Some(Rc::new(snap.clone()));
+                panel.rebuild_items(look, 0.0);
+                panel
+                    .items
+                    .iter()
+                    .filter_map(|item| match &item.kind {
+                        RowKind::Permission { key, .. } => Some(key.clone()),
+                        RowKind::Entry { rows, index, .. } => {
+                            Some(str_of(&rows[*index].sources()[0]["item"]["callId"]).to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            panel.host.preferences = json!({"toolCallDetailLevel":"detailed"});
+            assert_eq!(
+                order(&mut panel, &snap),
+                [
+                    "miss", "outer", "nested", "sibling", "inner", "direct", "other", "missing",
+                    "legacy"
+                ]
+            );
+            assert_eq!(
+                panel.items[panel.first_permission.unwrap()].id,
+                "perm:nested"
+            );
+            panel.host.preferences = json!({"toolCallDetailLevel":"overview"});
+            assert_eq!(
+                order(&mut panel, &snap),
+                [
+                    "miss", "outer", "direct", "nested", "sibling", "missing", "legacy"
+                ]
+            );
+            Rc::make_mut(&mut snap.permissions).remove(1);
+            snap.version += 1;
+            assert_eq!(
+                order(&mut panel, &snap),
+                ["miss", "outer", "direct", "sibling", "missing", "legacy"]
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn streaming_usage_keeps_queued_text_and_reprojects_corrections_and_completion() {
         with_native_panel(|mut cx, mut panel, _ui| {
             panel.set_target(
@@ -8553,6 +8802,74 @@ mod reading_hold_tests {
             ),
             false,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_fork_keeps_original_settings_and_does_not_resurrect_removed_history() {
+        use crate::features::composer::{
+            ComposerKind, ComposerTarget, controller::Controller, service,
+        };
+        with_native_panel(|mut cx, mut panel, mut ui| {
+            let host = uuid::Uuid::new_v4().to_string();
+            panel.set_target(
+                &mut cx,
+                ChatTarget {
+                    host_id: host.clone(),
+                    workspace_id: "workspace".into(),
+                    agent_id: "source".into(),
+                    cwd: Some("/project".into()),
+                    ..Default::default()
+                },
+            );
+            panel.ensure_session(&mut cx, &mut ui, true);
+            panel.host.server_info = json!({"features":{"agentForkContext":true}});
+            let mut snap = snapshot();
+            snap.agent = Arc::new(
+                json!({"provider":"omp","model":"original","currentModeId":"plan",
+                "thinkingOptionId":"high","features":[{"id":"fast","value":true}]}),
+            );
+            panel.snap = Some(Rc::new(snap));
+            panel.fork(&mut cx, &mut ui, json!({}), None);
+            panel.snap = Some(Rc::new(snapshot()));
+            panel.fork(&mut cx, &mut ui, json!({}), None);
+            let attachment = json!({"type":"text","contextKind":"chat_history","text":"earlier"});
+            panel.on_completion(
+                &mut cx,
+                &mut ui,
+                Completion {
+                    kind: ActionKind::Fork,
+                    result: Ok(json!({"attachment":attachment})),
+                },
+            );
+            let UiEffect::OpenDraft { draft_id, data, .. } = ui.effects.last().unwrap() else {
+                panic!("missing fork draft")
+            };
+            let target = ComposerTarget {
+                host_id: host,
+                workspace_id: "workspace".into(),
+                kind: ComposerKind::Draft,
+                id: draft_id.clone(),
+                data: data.clone(),
+                ..Default::default()
+            };
+            service::with(|svc| svc.drafts.load(&json!({})));
+            let mut composer = Controller::new(1);
+            composer.set_target(&mut ui, target.clone());
+            let draft = composer.draft();
+            assert_eq!(
+                draft["config"],
+                json!({"provider":"omp","cwd":"/project","model":"original","modeId":"plan",
+                "thinkingOptionId":"high","featureValues":{"fast":true}})
+            );
+            assert_eq!(draft["attachments"], json!([attachment]));
+            assert_eq!(draft["text"], "");
+            composer.remove_attachment(0);
+            let mut reopened = Controller::new(2);
+            reopened.set_target(&mut ui, target);
+            assert_eq!(reopened.draft()["attachments"], json!([]));
+            with_store(|store| store.release_view(&mut cx, panel.uid));
+        });
     }
 
     #[cfg(target_os = "linux")]

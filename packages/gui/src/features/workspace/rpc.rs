@@ -36,7 +36,7 @@ impl RpcError {
         }
     }
 
-    fn from_core(error: &CoreError) -> Self {
+    pub(super) fn from_core(error: &CoreError) -> Self {
         Self {
             message: error.message.clone(),
             code: error.code.clone(),

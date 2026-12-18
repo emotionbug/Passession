@@ -4,13 +4,60 @@
 //! commits, and the intent is submitted again only when the host holds no receipt for it.
 //! Only an intentional close of the host ends a creation without an outcome.
 
-use super::attachments::wire_attachment;
-use super::i18n::t;
+use super::attachments::{describe, wire_attachment};
+use super::i18n::{t, t_args};
 use super::json::*;
 use super::service::{AfterFlush, ComposerService, PanelNotice, Pending, offline_code};
 use crate::common::{PanelTarget, TabPlacement, UiEffect};
 use psess_gui_core::CoreError;
 use serde_json::{Value, json};
+use std::borrow::Cow;
+
+/// A bounded, display-only preview. Neither the original attachments nor the
+/// preview are put into tab state or the authoritative timeline.
+pub(in crate::features) struct StartingChat<'a> {
+    pub prompt: Cow<'a, str>,
+    pub truncated: bool,
+    pub attachment: String,
+}
+
+impl<'a> StartingChat<'a> {
+    pub fn new(prompt: &'a str, attachments: &[Value], images: usize) -> Self {
+        let prompt = prompt.trim();
+        let end = prompt.floor_char_boundary(4096.min(prompt.len()));
+        let attachment = match (attachments, images) {
+            ([], 0) => String::new(),
+            ([file], 0) => describe(file).0,
+            _ => t_args(
+                "agentPanel.states.startingAttachments",
+                &[("count", &(attachments.len() + images).to_string())],
+            ),
+        };
+        Self {
+            prompt: Cow::Borrowed(&prompt[..end]),
+            truncated: end != prompt.len(),
+            attachment,
+        }
+    }
+
+    pub fn from_message(message: &'a Value) -> Self {
+        Self::new(
+            message["initialPrompt"]
+                .as_str()
+                .unwrap_or_else(|| s(&message["text"])),
+            list_ref(&message["attachments"]),
+            list_ref(&message["images"]).len(),
+        )
+    }
+
+    pub(super) fn into_owned(self) -> StartingChat<'static> {
+        StartingChat {
+            prompt: Cow::Owned(self.prompt.into_owned()),
+            truncated: self.truncated,
+            attachment: self.attachment,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -52,8 +99,8 @@ struct Run {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    /// Persisting `creationKey` before anything is submitted.
-    FlushKey,
+    /// A new directory needs its own durable identity before a workspace can exist.
+    FlushWorkspaceKey,
     Workspace,
     /// Persisting the frozen `creationRequest`.
     FlushRequest,
@@ -67,7 +114,7 @@ pub struct DraftCreation {
     config: Value,
     cwd: String,
     workspace_id: String,
-    server_title: String,
+    fork_tab: Option<String>,
     recovering: bool,
     stage: Stage,
     run: Option<Run>,
@@ -98,79 +145,88 @@ fn rerun(snapshot: &Value) -> bool {
 impl ComposerService {
     /// Flutter `_create`: submit the draft `message` as a new agent (creating the workspace
     /// first when the draft has none). `config` is the effective submit config with offered
-    /// feature values; `workspace_id` the target's (may be empty).
-    pub fn start_creation(
+    /// feature values. The target may not have a workspace yet.
+    pub(super) fn start_creation(
         &mut self,
-        host: &str,
+        target: &super::ComposerTarget,
         draft_key: &str,
         panel: Option<u64>,
         message: Value,
         config: Value,
-        target: CreationTarget,
     ) {
-        let CreationTarget {
-            cwd,
-            workspace_id,
-            title,
-        } = target;
-        let draft = self.drafts.draft(draft_key).clone();
-        let workspace_id = if workspace_id.is_empty() {
-            owned(get(&draft, "creationWorkspaceId"))
+        let draft = self.drafts.draft(draft_key);
+        let workspace_id = if target.workspace_id.is_empty() {
+            owned(get(draft, "creationWorkspaceId"))
         } else {
-            workspace_id.to_owned()
+            target.workspace_id.clone()
         };
-        let recovering = get(&draft, "creationKey").is_string();
-        let key = get(&draft, "creationKey")
+        let fork_tab = list_ref(&message["attachments"])
+            .iter()
+            .any(|attachment| attachment["contextKind"] == "chat_history")
+            .then(|| target.tab_key.clone());
+        let recovering = get(draft, "creationKey").is_string();
+        let key = get(draft, "creationKey")
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.drafts.update(draft_key, json!({"creationKey": key}));
+        let needs_workspace = workspace_id.is_empty();
         self.active_sends
             .insert(draft_key.to_owned(), owned(get(&message, "messageId")));
         self.creations.insert(
             draft_key.to_owned(),
             DraftCreation {
-                host: host.to_owned(),
+                host: target.host_id.clone(),
                 panel,
                 message,
                 config,
-                cwd: cwd.to_owned(),
+                cwd: target.cwd.clone(),
                 workspace_id,
-                server_title: title.to_owned(),
+                fork_tab,
                 recovering,
-                stage: Stage::FlushKey,
+                stage: if needs_workspace {
+                    Stage::FlushWorkspaceKey
+                } else {
+                    Stage::FlushRequest
+                },
                 run: None,
             },
         );
         self.bump();
-        self.flush_then(AfterFlush::Creation {
-            draft_key: draft_key.to_owned(),
-        });
+        if needs_workspace {
+            self.flush_then(AfterFlush::Creation {
+                draft_key: draft_key.to_owned(),
+            });
+        } else {
+            // No side effect before the agent RPC: persist the key and frozen
+            // request together. A crash cannot leave just a key without its body.
+            self.prepare_agent_request(draft_key);
+        }
     }
 
-    pub fn is_creating(&self, draft_key: &str) -> bool {
-        self.creations.contains_key(draft_key)
+    pub(super) fn creation_locks_input(&self, draft_key: &str) -> bool {
+        // A fork sends a frozen request and keeps its tab if another edit
+        // arrives. Submission and configuration stay locked until it settles.
+        self.creations
+            .get(draft_key)
+            .is_some_and(|creation| creation.fork_tab.is_none())
     }
 
     pub(super) fn creation_flushed(&mut self, draft_key: &str) {
-        let Some((stage, workspace_id, cwd, recovering)) = self
-            .creations
-            .get(draft_key)
-            .map(|c| (c.stage, c.workspace_id.clone(), c.cwd.clone(), c.recovering))
-        else {
+        let Some(creation) = self.creations.get(draft_key) else {
             return;
         };
-        match stage {
-            Stage::FlushKey if workspace_id.is_empty() => {
+        let recovering = creation.recovering;
+        match creation.stage {
+            Stage::FlushWorkspaceKey => {
                 let creation_key = self.drafts.field(draft_key, "creationKey");
                 let fields = json!({
                     "idempotencyKey": format!("{}:workspace", s(&creation_key)),
-                    "source": {"kind": "directory", "path": cwd},
+                    "source": {"kind": "directory", "path": creation.cwd},
                     "subscribe": false,
                 });
                 self.start_run(draft_key, RunKind::Workspace, fields, recovering);
             }
-            Stage::FlushKey => self.prepare_agent_request(draft_key),
             Stage::FlushRequest => {
                 // `recovering` now records whether a frozen request existed before this attempt.
                 let original = self.drafts.field(draft_key, "creationRequest");
@@ -184,12 +240,13 @@ impl ComposerService {
         let Some(creation) = self.creations.get_mut(draft_key) else {
             return;
         };
-        let original = self.drafts.field(draft_key, "creationRequest");
-        // A frozen request from an earlier attempt is replayed byte-for-byte (recovery).
-        creation.recovering = non_empty_obj(&original);
-        let fields = if non_empty_obj(&original) {
-            original
-        } else {
+        // Keep the original request in the draft on recovery, even if the editor
+        // has since changed. Do not copy and rewrite a potentially large fork.
+        creation.recovering = self
+            .drafts
+            .peek(draft_key)
+            .is_some_and(|draft| non_empty_obj(&draft["creationRequest"]));
+        if !creation.recovering {
             let key = self.drafts.field(draft_key, "creationKey");
             let message = &creation.message;
             let mut fields = json!({
@@ -198,18 +255,24 @@ impl ComposerService {
                 "config": creation.config,
                 "initialPrompt": get(message, "text"),
                 "clientMessageId": get(message, "messageId"),
-                "images": list(get(message, "images")),
-                "attachments": maps(get(message, "attachments")).iter().map(wire_attachment).collect::<Vec<_>>(),
+                "images": list_ref(get(message, "images")),
                 "subscribe": false,
             });
+            fields["attachments"] = Value::Array(
+                list_ref(&message["attachments"])
+                    .iter()
+                    .filter(|a| a.is_object())
+                    .map(wire_attachment)
+                    .collect(),
+            );
             if let Some(source) = self.drafts.field(draft_key, "handoffFrom").as_str() {
                 fields["labels"] = json!({"passession.handoff-from":source});
             }
-            fields
-        };
+            let mut update = json!({});
+            update["creationRequest"] = fields;
+            self.drafts.update(draft_key, update);
+        }
         creation.stage = Stage::FlushRequest;
-        self.drafts
-            .update(draft_key, json!({"creationRequest": fields}));
         self.flush_then(AfterFlush::Creation {
             draft_key: draft_key.to_owned(),
         });
@@ -585,30 +648,36 @@ impl ComposerService {
     }
 
     /// Creation events routed by observation id.
-    pub(super) fn creation_event(&mut self, host: &str, event: &Value, observations: &[String]) {
+    pub(super) fn creation_event(&mut self, host: &str, event: &Value) {
+        if self.creations.is_empty() {
+            return;
+        }
         let kind_name = s(get(event, "type"));
+        let creation = match kind_name {
+            "agent.create.update" => Some(RunKind::Agent),
+            "workspace.create.update" => Some(RunKind::Workspace),
+            "subscription.restored" | "subscription.error" => None,
+            _ => return,
+        };
+        let observations = list_ref(&event["observations"]);
         let payload = get(event, "payload");
         let keys: Vec<String> = self
             .creations
             .iter()
             .filter(|(_, c)| c.host == host)
             .filter_map(|(key, c)| {
-                let observation = c.run.as_ref()?.observation.clone()?;
-                let addressed = observations.contains(&observation)
+                let run = c.run.as_ref()?;
+                if creation.is_some_and(|kind| kind != run.kind) {
+                    return None;
+                }
+                let observation = run.observation.as_deref()?;
+                let addressed = observations.iter().any(|id| id == observation)
                     || s(get(payload, "observationId")) == observation;
                 addressed.then(|| key.clone())
             })
             .collect();
         for draft_key in keys {
-            let Some(run_kind) = self
-                .creations
-                .get(&draft_key)
-                .and_then(|c| c.run.as_ref())
-                .map(|r| r.kind)
-            else {
-                continue;
-            };
-            if kind_name == format!("{}.create.update", run_kind.name()) {
+            if creation.is_some() {
                 self.apply_receipt_snapshot(&draft_key, payload);
             } else if kind_name == "subscription.restored" {
                 self.receipt_snapshot(&draft_key, get(payload, "snapshot"));
@@ -706,13 +775,14 @@ impl ComposerService {
                 &json!({"message": t("composer.errors.agentNotReturned"), "outcomeUnknown": true}),
             );
         }
-        let message = creation.message.clone();
+        let message = creation.message;
         self.remember_sent(&creation.host, &agent_id, &message);
         let workspace_id = s_or(get(&agent, "workspaceId"), &creation.workspace_id).to_owned();
         let cwd = s_or(get(&agent, "cwd"), &creation.cwd).to_owned();
         let title = s_or(get(&agent, "title"), &t("sessionNavigation.newSession")).to_owned();
-        let prompt_error = get(&response, "promptError").clone();
+        let prompt_error = get(&response, "promptError");
         let mut data = json!({});
+        let mut replace = None;
         if !prompt_error.is_null() {
             let created_key = draft_key_for(&creation.host, &workspace_id, &agent_id);
             if s(&self.drafts.field(&created_key, "text")).is_empty() {
@@ -727,30 +797,44 @@ impl ComposerService {
                 );
             }
             self.drafts.update(draft_key, json!({"pending": null}));
-            data = json!({"submissionError": display(&prompt_error)});
+            data = json!({"submissionError": display(prompt_error)});
         } else {
             self.drafts.acknowledge(draft_key, &message);
+            replace = creation
+                .fork_tab
+                .filter(|_| self.drafts.discard_empty_fork(draft_key));
+            // create-flow-store markLifecycle "sent": optimistic running handoff.
+            self.mark_sent(
+                &creation.host,
+                &agent_id,
+                StartingChat::from_message(&message),
+            );
+        }
+        // The agent exists even if its initial prompt failed. Never replay
+        // its creation request when sending a new edit from the retained tab.
+        if replace.is_none() {
             self.drafts.update(
                 draft_key,
                 json!({"creationKey": null, "creationRequest": null}),
             );
-            // create-flow-store markLifecycle "sent": optimistic running handoff.
-            self.mark_sent(&creation.host, &agent_id);
         }
         self.flush_then(AfterFlush::Nothing { panel: None });
         self.active_sends.remove(draft_key);
-        let _ = &creation.server_title;
-        self.effects.push(UiEffect::OpenTab {
-            target: PanelTarget {
-                kind: "agent".into(),
-                server_id: creation.host.clone(),
-                workspace_id,
-                cwd,
-                id: Some(agent_id.clone()),
-                title: Some(title),
-                data,
+        let target = PanelTarget {
+            kind: "agent".into(),
+            server_id: creation.host,
+            workspace_id,
+            cwd,
+            id: Some(agent_id),
+            title: Some(title),
+            data,
+        };
+        self.effects.push(match replace {
+            Some(tab_key) => UiEffect::ReplaceTab { tab_key, target },
+            None => UiEffect::OpenTab {
+                target,
+                placement: TabPlacement::Main,
             },
-            placement: TabPlacement::Main,
         });
         self.notify(
             creation.panel,
@@ -793,11 +877,4 @@ impl ComposerService {
 
 fn draft_key_for(host: &str, workspace: &str, agent: &str) -> String {
     super::drafts::draft_key(host, workspace, agent)
-}
-
-/// Where a creation lands: the draft tab's directory, workspace (may be empty) and title.
-pub struct CreationTarget<'a> {
-    pub cwd: &'a str,
-    pub workspace_id: &'a str,
-    pub title: &'a str,
 }

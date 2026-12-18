@@ -47,7 +47,7 @@ pub(super) struct State {
     pub outputs: HashMap<String, String>,
     pub completed: HashSet<String>,
     pub children: HashMap<String, Value>,
-    pub orphan_events: HashMap<String, VecDeque<Value>>,
+    pub orphan_events: HashMap<String, VecDeque<super::events::Notification>>,
     pub child_tools: HashMap<String, Value>,
     pub child_items: HashMap<String, Vec<(String, Value)>>,
     /// Recorded card lines with no native item identity, by call ID; they stay
@@ -79,7 +79,7 @@ pub(super) struct CodexSession {
     pub gate: AsyncMutex<()>,
     pub frame_gate: AsyncMutex<()>,
     pub changed: Notify,
-    pub skills: Mutex<Option<Vec<Value>>>,
+    pub skills: Mutex<Option<Arc<[Value]>>>,
     metadata: Mutex<Arc<Metadata>>,
     pub codex_home: PathBuf,
     pub inner: Value,
@@ -91,16 +91,47 @@ pub(super) struct CodexSession {
     pub environment: std::collections::BTreeMap<String, String>,
 }
 pub(super) fn tiers<'a>(config: &Value, models: &'a [Value]) -> &'a [Value] {
-    let selected = config["model"]
-        .as_str()
-        .and_then(|id| models.iter().find(|m| m["id"] == id || m["model"] == id))
-        .or_else(|| models.iter().find(|m| m["isDefault"] == true))
-        .or(models.first());
+    let selected = match config["model"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(id) => super::model_by_id(models, id),
+        None => models
+            .iter()
+            .find(|m| m["isDefault"] == true)
+            .or(models.first()),
+    };
     selected
         .and_then(|m| m["serviceTiers"].as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[])
 }
+fn fast_tier(tiers: &[Value]) -> Option<&str> {
+    tiers
+        .iter()
+        .find(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("fast"))
+        })
+        .and_then(|t| t["id"].as_str())
+}
+
+fn selected_tier<'a>(config: &'a Value, tiers: &'a [Value]) -> &'a str {
+    let values = &config["featureValues"];
+    let requested = values["service_tier"]
+        .as_str()
+        .unwrap_or(if values["fast_mode"] == true {
+            "fast"
+        } else {
+            "default"
+        });
+    if requested == "default" || tiers.iter().any(|tier| tier["id"] == requested) {
+        requested
+    } else if requested == "fast" {
+        fast_tier(tiers).unwrap_or("default")
+    } else {
+        "default"
+    }
+}
+
 pub(super) fn features(config: &Value, models: &[Value], collaboration: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     let tiers = tiers(config, models);
@@ -111,7 +142,7 @@ pub(super) fn features(config: &Value, models: &[Value], collaboration: &[Value]
                 .iter()
                 .map(|t| json!({"id":t["id"],"label":t["name"]})),
         );
-        out.push(json!({"type":"select","id":"service_tier","label":"Speed","description":"Choose processing speed. Faster tiers increase usage.","tooltip":"Select speed","icon":"zap","desktopTrigger":"icon","value":config["featureValues"]["service_tier"].as_str().unwrap_or("default"),"options":options}));
+        out.push(json!({"type":"select","id":"service_tier","label":"Speed","description":"Choose processing speed. Faster tiers increase usage.","tooltip":"Select speed","icon":"zap","desktopTrigger":"icon","value":selected_tier(config, tiers),"options":options}));
     }
     if collaboration.iter().any(is_plan) {
         out.push(json!({"type":"toggle","id":"plan_mode","label":"Plan","description":"Switch Codex into planning-only collaboration mode","tooltip":"Toggle plan mode","icon":"list-todo","value":config["featureValues"]["plan_mode"]==true}));
@@ -138,48 +169,25 @@ fn normalize_config(config: &mut Value, models: &[Value], resolved: &Value) {
         .as_str()
         .is_none_or(|s| s.trim().is_empty())
     {
-        config["thinkingOptionId"] = resolved["model_reasoning_effort"].clone();
-    }
-    if config["thinkingOptionId"].is_null()
-        && let Some(model) = models.iter().find(|m| m["id"] == config["model"])
-    {
-        config["thinkingOptionId"] = model["defaultReasoningEffort"].clone();
+        let selected = config["model"]
+            .as_str()
+            .and_then(|id| super::model_by_id(models, id))
+            .unwrap_or(&Value::Null);
+        config["thinkingOptionId"] = json!(super::default_effort(selected, resolved));
     }
     reconcile_tier(config, models);
 }
 fn reconcile_tier(config: &mut Value, models: &[Value]) {
-    let advertised = tiers(config, models);
-    let mut tier = config["featureValues"]["service_tier"]
-        .as_str()
-        .unwrap_or(if config["featureValues"]["fast_mode"] == true {
-            "fast"
-        } else {
-            "default"
-        })
-        .to_owned();
-    if tier == "fast" && !advertised.iter().any(|t| t["id"] == tier) {
-        tier = advertised
-            .iter()
-            .find(|t| {
-                t["name"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("fast"))
-            })
-            .and_then(|t| t["id"].as_str())
-            .unwrap_or("default")
-            .into();
-    }
-    if tier != "default" && !advertised.iter().any(|t| t["id"] == tier) {
-        tier = "default".into();
-    }
     if !config["featureValues"].is_object() {
         config["featureValues"] = json!({});
     }
-    config["featureValues"]["service_tier"] = json!(tier);
-    config["featureValues"]
-        .as_object_mut()
-        .unwrap()
-        .remove("fast_mode");
+    let tier = selected_tier(config, tiers(config, models));
+    if config["featureValues"]["service_tier"] != tier {
+        config["featureValues"]["service_tier"] = json!(tier);
+    }
+    if let Some(values) = config["featureValues"].as_object_mut() {
+        values.remove("fast_mode");
+    }
 }
 pub(super) async fn command_list(
     home: &Path,
@@ -269,9 +277,6 @@ impl CodexSession {
             provider_options.extend(overrides.clone());
         }
         config["providerOptions"] = Value::Object(provider_options);
-        if let Some(mode) = config["modeId"].as_str() {
-            validate_mode(mode)?;
-        }
         let native = persistence
             .as_ref()
             .and_then(|p| p["nativeHandle"].as_str().or(p["sessionId"].as_str()))
@@ -282,16 +287,16 @@ impl CodexSession {
             .await
             .ok()
             .and_then(|s| super::version(&s));
-        let goals = v.is_some_and(|v| v >= (0, 128, 0));
-        let auto_review = v.is_some_and(|v| v >= (0, 115, 0));
-        let args = if goals {
-            vec!["app-server", "--enable", "goals"]
-        } else {
-            vec!["app-server"]
-        };
+        let goals = v.is_some_and(|v| v >= super::GOALS_SINCE);
+        let auto_review = v.is_some_and(|v| v >= super::AUTO_REVIEW_SINCE);
+        if let Some(mode) = config["modeId"].as_str() {
+            // Reading a saved transcript doesn't start a turn with its saved reviewer.
+            validate_mode(mode, auto_review || history_only)?;
+        }
+        let args = server_args(goals);
         let inner = inner_config(&spec, &config, &context)?;
         let (client, receiver) = Transport::spawn(
-            super::command(&spec, &args, &context.env, None)?,
+            super::command(&spec, args, &context.env, None)?,
             context.cancel.clone(),
         )
         .await?;
@@ -301,28 +306,26 @@ impl CodexSession {
                 .as_str()
                 .and_then(super::version)
                 .is_none_or(|v| v < (0, 156, 0));
-            let (metadata, skills) = if history_only {
-                (Arc::new(Metadata::default()), None)
-            } else {
+            let discover = async {
+                if history_only {
+                    return Ok((Arc::new(Metadata::default()), None));
+                }
                 let cwd = &config["cwd"];
                 let discovery = cache
-                    .discover(&spec, &args, &context.env, cwd, &context.cancel, || {
+                    .discover(&spec, args, &context.env, cwd, &context.cancel, || {
                         super::metadata::fetch(&client, cwd)
                     })
                     .await?;
-                normalize_config(
-                    &mut config,
-                    &discovery.metadata.models,
-                    &discovery.metadata.resolved_config,
-                );
-                (discovery.metadata.clone(), discovery.skills.clone())
+                Ok::<_, anyhow::Error>((discovery.metadata.clone(), discovery.skills.clone()))
             };
-            let sandbox = Value::Null;
-            let revision = if let Some(id) = &native {
+            let rollout = async {
+                let Some(id) = &native else {
+                    return Ok(None);
+                };
                 // updatedAt has second resolution and cannot detect rewinds or
-                // same-second edits. The protocol's rollout path permits a
-                // strong file revision without requesting/materializing turns.
-                client
+                // same-second edits. Resolve the path alongside discovery, but
+                // sample the file revision immediately before checking replay.
+                let path = client
                     .request("thread/read", json!({"threadId":id,"includeTurns":false}))
                     .await
                     .ok()
@@ -331,10 +334,13 @@ impl CodexSession {
                             .as_str()
                             .filter(|path| Path::new(path).is_absolute())
                             .map(PathBuf::from)
-                    })
-            } else {
-                None
+                    });
+                Ok(path)
             };
+            let ((metadata, skills), revision) = tokio::try_join!(discover, rollout)?;
+            if !history_only {
+                normalize_config(&mut config, &metadata.models, &metadata.resolved_config);
+            }
             let before = if let (Some(id), Some(path)) = (&native, &revision) {
                 native_file_revision(path)
                     .await
@@ -342,24 +348,23 @@ impl CodexSession {
             } else {
                 None
             };
-            let skipped = !history_only
+            let saved_turns = if !history_only
                 && before
                     .as_ref()
                     .is_some_and(|before| options["historyCheckpoint"]["native"] == *before)
-                && serde_json::from_value::<Vec<(String, Option<String>)>>(
-                    options["historyCheckpoint"]["userTurns"].clone(),
-                )
-                .is_ok();
+            {
+                serde::Deserialize::deserialize(&options["historyCheckpoint"]["userTurns"]).ok()
+            } else {
+                None
+            };
+            let skipped = saved_turns.is_some();
             let mut history = if let Some(id) = native.as_ref().filter(|_| !skipped) {
                 load_history(client.as_ref(), id, config["cwd"].as_str(), &spec.id).await?
             } else {
                 Vec::new()
             };
-            if !skipped
-                && !history
-                    .iter()
-                    .any(|event| event["type"] == "provider_subagent")
-            {
+            let turns = saved_turns.unwrap_or_else(|| user_turns(&history));
+            if !skipped && before.is_some() && !has_child_descriptors(&history) {
                 let after = if let (Some(id), Some(path)) = (&native, &revision) {
                     native_file_revision(path)
                         .await
@@ -367,27 +372,15 @@ impl CodexSession {
                 } else {
                     None
                 };
-                if before.is_some() && before == after {
-                    let turns: Vec<_> = history
-                        .iter()
-                        .filter(|e| e["item"]["type"] == "user_message")
-                        .filter_map(|e| {
-                            Some((
-                                e["item"]["messageId"].as_str()?.to_owned(),
-                                e["turnId"].as_str().map(str::to_owned),
-                            ))
-                        })
-                        .collect();
+                if before == after {
                     history.push(json!({"type":"history_checkpoint",
                         "revision":{"native":before,"userTurns":turns}}));
                 }
             }
-            Ok((
-                rollback, metadata, skills, sandbox, history, revision, skipped,
-            ))
+            Ok((rollback, metadata, skills, history, revision, skipped, turns))
         }
         .await;
-        let (rollback, metadata, skills, sandbox, history, rollout_path, history_skipped) =
+        let (rollback, metadata, skills, history, rollout_path, history_skipped, user_turns) =
             match prepared {
                 Ok(v) => v,
                 Err(e) => {
@@ -410,25 +403,11 @@ impl CodexSession {
         apply_card_logs(&mut history, &recorded_cards);
         let initial_features: Arc<[Value]> =
             features(&config, &metadata.models, &metadata.collaboration).into();
-        let user_turns = if history_skipped {
-            serde_json::from_value(options["historyCheckpoint"]["userTurns"].clone())?
-        } else {
-            history
-                .iter()
-                .filter(|e| e["type"] == "timeline" && e["item"]["type"] == "user_message")
-                .filter_map(|e| {
-                    Some((
-                        e["item"]["messageId"].as_str()?.to_owned(),
-                        e["turnId"].as_str().map(str::to_owned),
-                    ))
-                })
-                .collect()
-        };
         let mut children = HashMap::new();
         let mut child_items: HashMap<String, Vec<(String, Value)>> = HashMap::new();
         for (index, event) in history.iter().enumerate() {
             if event["type"] != "provider_subagent" {
-                continue;
+                break;
             }
             let update = &event["event"];
             let Some(id) = update["id"].as_str() else {
@@ -449,20 +428,7 @@ impl CodexSession {
                     .push((key, item.clone()));
             }
         }
-        let child_tools = children
-            .iter()
-            .filter_map(|(id, child)| {
-                history.iter().find_map(|event| {
-                    let item = if event["type"] == "provider_subagent" {
-                        &event["event"]["item"]
-                    } else {
-                        &event["item"]
-                    };
-                    (item["type"] == "tool_call" && item["callId"] == child["toolCallId"])
-                        .then(|| (id.clone(), item.clone()))
-                })
-            })
-            .collect();
+        let child_tools = child_tools(&history, &children);
         let card_logs = seed_card_logs(&recorded_cards, &mut child_items);
         let codex_home = super::home(&spec, &context.env);
         let mut environment = spec.env.clone();
@@ -513,7 +479,7 @@ impl CodexSession {
                 compactions: HashSet::new(),
                 completed_compactions: 0,
                 user_turns,
-                sandbox,
+                sandbox: Value::Null,
             }),
             gate: AsyncMutex::new(()),
             frame_gate: AsyncMutex::new(()),
@@ -619,13 +585,8 @@ impl CodexSession {
         if self.client.cancel.is_cancelled() {
             bail!("Codex session is closed")
         }
-        let args = if self.goals {
-            vec!["app-server", "--enable", "goals"]
-        } else {
-            vec!["app-server"]
-        };
         let (transport, receiver) = Transport::spawn(
-            super::command(&self.spec, &args, &self.environment, None)?,
+            super::command(&self.spec, server_args(self.goals), &self.environment, None)?,
             self.client.cancel.clone(),
         )
         .await?;
@@ -680,18 +641,7 @@ impl CodexSession {
                 }
                 apply_card_logs(&mut history, &logs);
                 state.sandbox = response["sandbox"].clone();
-                state.user_turns = history
-                    .iter()
-                    .filter(|event| {
-                        event["type"] == "timeline" && event["item"]["type"] == "user_message"
-                    })
-                    .filter_map(|event| {
-                        Some((
-                            event["item"]["messageId"].as_str()?.to_owned(),
-                            event["turnId"].as_str().map(str::to_owned),
-                        ))
-                    })
-                    .collect();
+                state.user_turns = user_turns(&history);
                 state.history = history;
                 state.history_coverage = crate::providers::api::HistoryCoverage::Complete;
             }
@@ -711,9 +661,9 @@ impl CodexSession {
     pub(super) async fn emit(&self, mut event: Value) -> Result<()> {
         event["provider"] = json!(self.spec.id);
         if event.get("turnId").is_none()
-            && let Some(turn) = self.state.lock().unwrap().foreground.clone()
+            && let Some(turn) = self.state.lock().unwrap().foreground.as_deref()
         {
-            event["turnId"] = json!(turn);
+            event["turnId"] = turn.into();
         }
         self.holds.emit(&self.sink, event).await
     }
@@ -804,8 +754,13 @@ impl CodexSession {
                 }
             }
         }
-        let skills = self.skills.lock().unwrap().clone().unwrap_or_default();
-        let expanded = commands::expand(&self.codex_home, &invocation, &skills).await?;
+        let skills = self.skills.lock().unwrap().clone();
+        let expanded = commands::expand(
+            &self.codex_home,
+            invocation,
+            skills.as_deref().unwrap_or_default(),
+        )
+        .await?;
         super::input::turn_input(expanded).await
     }
     fn collaboration_mode(&self, config: &Value) -> Option<Value> {
@@ -844,8 +799,17 @@ impl CodexSession {
         Some(json!({"mode":selected["mode"].as_str().unwrap_or("code"),"settings":settings}))
     }
 }
-fn validate_mode(mode: &str) -> Result<()> {
-    if !["auto", "auto-review", "full-access", "read-only"].contains(&mode) {
+fn server_args(goals: bool) -> &'static [&'static str] {
+    if goals {
+        &["app-server", "--enable", "goals"]
+    } else {
+        &["app-server"]
+    }
+}
+
+fn validate_mode(mode: &str, auto_review: bool) -> Result<()> {
+    // Read-only remains an explicit, non-picker mode.
+    if mode != "read-only" && !super::modes(auto_review).available().any(|m| m.id == mode) {
         bail!("Unknown Codex mode: {mode}")
     }
     Ok(())
@@ -1043,6 +1007,14 @@ fn child_descriptors(
     }
     descriptors
 }
+
+// Descriptor-only announcements always precede the projected timeline.
+fn has_child_descriptors(history: &[Value]) -> bool {
+    history
+        .first()
+        .is_some_and(|event| event["type"] == "provider_subagent")
+}
+
 pub(super) async fn load_history(
     reader: &dyn ThreadReader,
     id: &str,
@@ -1050,13 +1022,67 @@ pub(super) async fn load_history(
     provider: &str,
 ) -> Result<Vec<Value>> {
     let root = read_complete(reader, id).await?;
-    let mut history = child_descriptors(&root["thread"], id, None, cwd, provider);
-    for mut event in materialized(&root["thread"], cwd) {
-        event["provider"] = json!(provider);
-        history.push(event);
+    let mut descriptors = child_descriptors(&root["thread"], id, None, cwd, provider);
+    let mut history = materialized(&root["thread"], cwd);
+    if provider != "codex" {
+        for event in &mut history {
+            event["provider"] = provider.into();
+        }
     }
-    Ok(history)
+    if descriptors.is_empty() {
+        return Ok(history);
+    }
+    descriptors.append(&mut history);
+    Ok(descriptors)
 }
+
+fn user_turns(history: &[Value]) -> Vec<(String, Option<String>)> {
+    history
+        .iter()
+        .filter(|event| event["item"]["type"] == "user_message")
+        .filter_map(|event| {
+            Some((
+                event["item"]["messageId"].as_str()?.to_owned(),
+                event["turnId"].as_str().map(str::to_owned),
+            ))
+        })
+        .collect()
+}
+
+/// One spawn can own several children. Match each call's first card in one
+/// pass rather than searching the entire replay once per child.
+pub(super) fn child_tools(
+    history: &[Value],
+    children: &HashMap<String, Value>,
+) -> HashMap<String, Value> {
+    let mut pending = HashMap::<_, Vec<_>>::new();
+    for (id, child) in children {
+        if let Some(call) = child["toolCallId"].as_str() {
+            pending.entry(call).or_default().push(id);
+        }
+    }
+    let mut tools = HashMap::with_capacity(children.len());
+    for event in history {
+        if pending.is_empty() {
+            break;
+        }
+        let item = if event["type"] == "provider_subagent" {
+            &event["event"]["item"]
+        } else {
+            &event["item"]
+        };
+        if item["type"] == "tool_call"
+            && let Some(call) = item["callId"].as_str()
+            && let Some(ids) = pending.remove(call)
+        {
+            for id in ids {
+                tools.insert(id.clone(), item.clone());
+            }
+        }
+    }
+    tools
+}
+
 /// A sub-agent card's activity log as the daemon last recorded it. `entries`
 /// (`metadata.subagentLog`) names, in log order, the native child item behind
 /// each run of lines, so a resumed item continues in place instead of repeating.
@@ -1087,6 +1113,9 @@ pub(super) fn card_logs(options: &Value) -> HashMap<String, CardLog> {
 /// Parent replay maps a sub-agent card without its activity; keep the recorded
 /// log and its item identities on the card the daemon reconciles by call ID.
 pub(super) fn apply_card_logs(history: &mut [Value], logs: &HashMap<String, CardLog>) {
+    if logs.is_empty() {
+        return;
+    }
     for event in history
         .iter_mut()
         .filter(|event| event["type"] == "timeline")
@@ -1198,11 +1227,13 @@ pub(super) async fn subagent_history(
             turns.retain(|turn| !running(turn));
         }
     }
-    for entry in materialized(&reply["thread"], cwd) {
+    let history = materialized(&reply["thread"], cwd);
+    events.reserve(history.len());
+    for mut entry in history {
         events.push(subagent_row(
             provider,
             &request.child_id,
-            entry["item"].clone(),
+            entry["item"].take(),
             entry.get("timestamp"),
             coverage,
         ));
@@ -1232,20 +1263,27 @@ pub(super) async fn stream_subagent_history(
     });
     let (mut events, read) = match live {
         Some(session) => {
+            fn identity(item: &Value) -> Option<&str> {
+                item["messageId"]
+                    .as_str()
+                    .or_else(|| item["callId"].as_str())
+            }
             let read = subagent_history(session.client.as_ref(), &request, &spec.id, true);
+            // One applied snapshot can cover many held deltas for the same item.
+            let covered = std::sync::OnceLock::<HashSet<String>>::new();
             return session
                 .holds
                 .publish_replay(&request, &spec.id, &session.sink, read, |item, snapshot| {
-                    let identity = |item: &Value| {
-                        item["messageId"]
-                            .as_str()
-                            .or(item["callId"].as_str())
-                            .map(str::to_owned)
-                    };
                     identity(item).is_some_and(|id| {
-                        snapshot
-                            .iter()
-                            .any(|row| identity(row).as_deref() == Some(id.as_str()))
+                        covered
+                            .get_or_init(|| {
+                                snapshot
+                                    .iter()
+                                    .filter_map(identity)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .contains(id)
                     })
                 })
                 .await;
@@ -1356,9 +1394,10 @@ impl AgentSession for CodexSession {
                 if s.cancel_start{bail!("Codex turn start was interrupted before reaching Codex")}
                 let turn=format!("codex-turn-{}",s.next_turn);s.next_turn+=1;
                 s.foreground=Some(turn.clone());s.native_turn=None;
-                let mut p=json!({"threadId":thread,"input":input,
+                let mut p=json!({"threadId":thread,"input":null,
                     "serviceTier":s.config["featureValues"]["service_tier"].as_str().unwrap_or("default"),
                     "config":self.inner});
+                p["input"] = input;
                 for(src,dst)in[("model","model"),("thinkingOptionId","effort"),("cwd","cwd")]{
                     if !s.config[src].is_null(){p[dst]=s.config[src].clone();}
                 }
@@ -1433,7 +1472,8 @@ impl AgentSession for CodexSession {
                 Vec::new()
             }
         };
-        let mut p = json!({"threadId":thread,"expectedTurnId":native,"input":input});
+        let mut p = json!({"threadId":thread,"expectedTurnId":native});
+        p["input"] = input;
         if options["clientMessageId"].is_string() {
             p["clientUserMessageId"] = options["clientMessageId"].clone();
         }
@@ -1498,21 +1538,10 @@ impl AgentSession for CodexSession {
                 let before = self.history_revision().await;
                 let mut history =
                     load_history(self.client.as_ref(), &id, cwd.as_deref(), &self.spec.id).await?;
-                let turns: Vec<_> = history
-                    .iter()
-                    .filter(|e| e["item"]["type"] == "user_message")
-                    .filter_map(|e| {
-                        Some((
-                            e["item"]["messageId"].as_str()?.to_owned(),
-                            e["turnId"].as_str().map(str::to_owned),
-                        ))
-                    })
-                    .collect();
+                let turns = user_turns(&history);
                 self.state.lock().unwrap().user_turns = turns;
                 let after = self.history_revision().await;
-                if !history
-                    .iter()
-                    .any(|event| event["type"] == "provider_subagent")
+                if !has_child_descriptors(&history)
                     && before
                         .as_ref()
                         .zip(after.as_ref())
@@ -1564,7 +1593,7 @@ impl AgentSession for CodexSession {
         let s = self.state.lock().unwrap();
         let mut info = json!({"provider":self.spec.id,"sessionId":s.thread,"model":s.config["model"],
             "thinkingOptionId":s.config["thinkingOptionId"],
-            "modeId":s.config["modeId"].as_str().unwrap_or("auto"),
+            "modeId":s.config["modeId"].as_str().unwrap_or(super::USER_REVIEW_MODE),
             "features":s.features
         });
         if let Some(mode) = self.collaboration_mode(&s.config) {
@@ -1573,18 +1602,18 @@ impl AgentSession for CodexSession {
         Ok(info)
     }
     async fn available_modes(&self) -> Result<Vec<Value>> {
-        Ok(super::modes(self.auto_review))
+        Ok(super::modes(self.auto_review).session_modes())
     }
     async fn current_mode(&self) -> Result<Option<String>> {
         Ok(Some(
             self.state.lock().unwrap().config["modeId"]
                 .as_str()
-                .unwrap_or("auto")
+                .unwrap_or(super::USER_REVIEW_MODE)
                 .into(),
         ))
     }
     async fn set_mode(&self, mode: &str) -> Result<Option<Value>> {
-        validate_mode(mode)?;
+        validate_mode(mode, self.auto_review)?;
         let mut s = self.state.lock().unwrap();
         s.config["modeId"] = json!(mode);
         Ok(next_turn_notice(s.foreground.is_some(), "mode"))
@@ -1810,7 +1839,7 @@ impl AgentSession for CodexSession {
                     .flat_map(|value| value["skills"].as_array().into_iter().flatten())
                     .filter(|skill| skill["enabled"] != false)
                     .cloned()
-                    .collect::<Vec<_>>(),
+                    .collect::<Arc<[_]>>(),
             ),
             Err(_) => None,
         };
@@ -1818,11 +1847,34 @@ impl AgentSession for CodexSession {
         command_list(&self.codex_home, &cwd, skills.as_deref(), self.goals).await
     }
     async fn set_model(&self, model: Option<&str>) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
-        s.config["model"] = json!(model);
         let metadata = self.metadata.lock().unwrap().clone();
-        normalize_config(&mut s.config, &metadata.models, &metadata.resolved_config);
-        s.features = features(&s.config, &metadata.models, &metadata.collaboration).into();
+        let changed = {
+            let mut s = self.state.lock().unwrap();
+            s.config["model"] = json!(model);
+            let needs_default = s.config["thinkingOptionId"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty());
+            normalize_config(&mut s.config, &metadata.models, &metadata.resolved_config);
+            s.features = features(&s.config, &metadata.models, &metadata.collaboration).into();
+            if needs_default {
+                s.config["thinkingOptionId"].as_str().map(Value::from)
+            } else if let Some(model) = s.config["model"]
+                .as_str()
+                .and_then(|id| super::model_by_id(&metadata.models, id))
+                && let Some(effort) = s.config["thinkingOptionId"].as_str()
+                && !super::supports_effort(model, effort)
+            {
+                let next = json!(super::default_effort(model, &metadata.resolved_config));
+                s.config["thinkingOptionId"] = next.clone();
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(effort) = changed {
+            self.emit(json!({"type":"thinking_option_changed","thinkingOptionId":effort}))
+                .await?;
+        }
         Ok(())
     }
     async fn set_thinking_option(&self, option: Option<&str>) -> Result<Option<Value>> {
@@ -1844,17 +1896,9 @@ impl AgentSession for CodexSession {
                 let tiers = tiers(&s.config, &metadata.models);
                 let tier = if feature == "fast_mode" {
                     if value == true {
-                        tiers
-                            .iter()
-                            .find(|t| {
-                                t["name"]
-                                    .as_str()
-                                    .is_some_and(|n| n.eq_ignore_ascii_case("fast"))
-                            })
-                            .and_then(|t| t["id"].as_str())
-                            .ok_or_else(|| {
-                                anyhow!("Codex fast mode is unavailable for the selected model")
-                            })?
+                        fast_tier(tiers).ok_or_else(|| {
+                            anyhow!("Codex fast mode is unavailable for the selected model")
+                        })?
                     } else {
                         "default"
                     }
@@ -1941,16 +1985,7 @@ impl AgentSession for CodexSession {
         let removed = {
             let mut s = self.state.lock().unwrap();
             s.thread = Some(id);
-            s.user_turns = history
-                .iter()
-                .filter(|e| e["item"]["type"] == "user_message")
-                .filter_map(|e| {
-                    Some((
-                        e["item"]["messageId"].as_str()?.into(),
-                        e["turnId"].as_str().map(str::to_owned),
-                    ))
-                })
-                .collect();
+            s.user_turns = user_turns(&history);
             let retained = history
                 .iter()
                 .filter_map(|e| e["item"]["callId"].as_str().map(str::to_owned))

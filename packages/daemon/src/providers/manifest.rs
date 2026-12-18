@@ -1,11 +1,10 @@
+use psess_protocol::providers::{ProviderMode, get_provider_definition};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 static DEFINITIONS: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../protocol/src/provider-definitions.json"
-    ))
-    .expect("valid shared provider manifest")
+    serde_json::from_str(psess_protocol::providers::PROVIDER_DEFINITIONS_JSON)
+        .expect("valid shared provider manifest")
 });
 
 pub fn builtins() -> &'static [Value] {
@@ -18,6 +17,53 @@ pub fn development() -> &'static [Value] {
     DEFINITIONS["development"]
         .as_array()
         .expect("development provider definitions")
+}
+
+/// A model-list override must not bypass the native provider's mode restrictions.
+pub struct CatalogModes {
+    pub default_id: &'static str,
+    modes: &'static [ProviderMode],
+    hidden: Option<&'static str>,
+}
+
+impl CatalogModes {
+    pub(super) fn for_provider(
+        family: &str,
+        hidden: Option<&'static str>,
+        fallback: &'static str,
+    ) -> Self {
+        let definition = get_provider_definition(family).expect("embedded provider definition");
+        let default_id = definition
+            .default_mode_id
+            .as_deref()
+            .filter(|id| Some(*id) != hidden)
+            .unwrap_or(fallback);
+        Self {
+            default_id,
+            modes: &definition.modes,
+            hidden,
+        }
+    }
+
+    pub(super) fn available(&self) -> impl Iterator<Item = &'static ProviderMode> {
+        self.modes
+            .iter()
+            .filter(|mode| Some(mode.id.as_str()) != self.hidden)
+    }
+
+    // Session replies have never granted unattended authority via display metadata.
+    pub(super) fn session_modes(&self) -> Vec<Value> {
+        self.available()
+            .map(|m| json!({"id":m.id,"label":m.label,"description":m.description}))
+            .collect()
+    }
+
+    pub(super) fn catalog(&self, models: Vec<Value>) -> Value {
+        let mut catalog = json!({"defaultModeId":self.default_id});
+        catalog["modes"] = Value::Array(self.session_modes());
+        catalog["models"] = Value::Array(models);
+        catalog
+    }
 }
 
 pub fn native_plugin_definitions() -> Vec<Value> {

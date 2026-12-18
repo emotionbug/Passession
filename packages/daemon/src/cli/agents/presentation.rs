@@ -32,6 +32,33 @@ pub(super) fn list_item(agent: &Value) -> Value {
         .unwrap_or_else(|| cwd.into());
     json!({"id":agent["id"],"shortId":short(text(agent,"id")),"name":agent["title"].as_str().unwrap_or("-"),"provider":model(agent).map(|model|format!("{}/{model}",text(agent,"provider"))).unwrap_or_else(||text(agent,"provider").into()),"thinking":agent["effectiveThinkingOptionId"].as_str().unwrap_or("auto"),"status":agent["status"],"cwd":shortened,"created":relative_time(text(agent,"createdAt"))})
 }
+fn pending_permission(request: &Value) -> Value {
+    let mut entry =
+        json!({"id":request["id"],"tool":request["name"].as_str().unwrap_or("unknown")});
+    let meta = &request["metadata"];
+    if meta["toolApproval"] == psess_protocol::providers::OMP_TOOL_APPROVAL {
+        for field in ["turnId", "toolCallId", "parentToolCallId"] {
+            if meta[field].is_string() {
+                entry[field] = meta[field].clone();
+            }
+        }
+    }
+    entry
+}
+
+fn permission_label(entry: &Value) -> String {
+    let id = text(entry, "id");
+    let tool = text(entry, "tool");
+    match (
+        entry["toolCallId"].as_str(),
+        entry["parentToolCallId"].as_str(),
+    ) {
+        (Some(call), Some(parent)) => format!("{id} ({tool}, call {call:?} via {parent:?})"),
+        (Some(call), None) => format!("{id} ({tool}, call {call:?})"),
+        _ => format!("{id} ({tool})"),
+    }
+}
+
 pub(super) fn inspect(
     agent: &Value,
     options: &super::super::output::OutputOptions,
@@ -42,7 +69,7 @@ pub(super) fn inspect(
         "LastUsage":if usage.is_null(){Value::Null}else{json!({"InputTokens":usage["inputTokens"].as_u64().unwrap_or(0),"OutputTokens":usage["outputTokens"].as_u64().unwrap_or(0),"CachedTokens":usage["cachedInputTokens"].as_u64().unwrap_or(0),"CostUsd":usage["totalCostUsd"].as_f64().unwrap_or(0.0)})},
         "Capabilities":if caps.is_null(){Value::Null}else{json!({"Streaming":caps["supportsStreaming"].as_bool().unwrap_or(false),"Persistence":caps["supportsSessionPersistence"].as_bool().unwrap_or(false),"DynamicModes":caps["supportsDynamicModes"].as_bool().unwrap_or(false),"McpServers":caps["supportsMcpServers"].as_bool().unwrap_or(false)})},
         "AvailableModes":agent["availableModes"].as_array().map(|modes|modes.iter().map(|m|json!({"id":m["id"],"label":m["label"]})).collect::<Vec<_>>()),
-        "PendingPermissions":array(&agent["pendingPermissions"]).iter().map(|p|json!({"id":p["id"],"tool":p["name"].as_str().unwrap_or("unknown")})).collect::<Vec<_>>(),"ParentAgentId":agent["labels"]["paseo.parent-agent-id"]});
+        "PendingPermissions":array(&agent["pendingPermissions"]).iter().map(pending_permission).collect::<Vec<_>>(),"ParentAgentId":agent["labels"]["paseo.parent-agent-id"]});
     if options.format != super::super::output::Format::Table && !options.quiet {
         return Ok(Output::new(data));
     }
@@ -91,7 +118,7 @@ pub(super) fn inspect(
         rows.push(json!({"key":"AvailableModes","value":array(&data["AvailableModes"]).iter().map(|m|format!("{} ({})",text(m,"id"),text(m,"label"))).collect::<Vec<_>>().join(", ")}));
     }
     let permissions = array(&data["PendingPermissions"]);
-    rows.push(json!({"key":"PendingPermissions","value":if permissions.is_empty(){"[]".into()}else{permissions.iter().map(|p|format!("{} ({})",text(p,"id"),text(p,"tool"))).collect::<Vec<_>>().join(", ")}}));
+    rows.push(json!({"key":"PendingPermissions","value":if permissions.is_empty(){"[]".into()}else{permissions.iter().map(permission_label).collect::<Vec<_>>().join(", ")}}));
     rows.push(
         json!({"key":"ParentAgentId","value":data["ParentAgentId"].as_str().unwrap_or("null")}),
     );
@@ -129,6 +156,34 @@ pub(super) fn run_result(agent: &Value, status: Option<&str>) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspect_distinguishes_nested_approvals_without_printing_their_arguments() {
+        let options = super::super::super::output::OutputOptions::default();
+        let out = inspect(
+            &json!({"id":"a","pendingPermissions":[
+                {"id":"direct","name":"bash","metadata":{"toolApproval":"omp_rpc_ui_tool_approval",
+                    "turnId":"t","toolCallId":"outside"}},
+                {"id":"nested","name":"bash","metadata":{"toolApproval":"omp_rpc_ui_tool_approval",
+                    "turnId":"t","toolCallId":"inside","parentToolCallId":"cell",
+                    "toolArgs":{"command":"private command"}}},
+                {"id":"other","name":"select","metadata":{"toolCallId":"unrelated"}}
+            ]}),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            out.data["PendingPermissions"],
+            json!([
+                {"id":"direct","tool":"bash","turnId":"t","toolCallId":"outside"},
+                {"id":"nested","tool":"bash","turnId":"t","toolCallId":"inside","parentToolCallId":"cell"},
+                {"id":"other","tool":"select"}
+            ])
+        );
+        let table = out.render(&options).unwrap();
+        assert!(table.contains("nested (bash, call \"inside\" via \"cell\")"));
+        assert!(!table.contains("private command"));
+    }
+
     #[test]
     fn inspect_preserves_nulls_and_effective_model() {
         let out = inspect(

@@ -143,11 +143,6 @@ impl AgentManager {
         if let Some(title) = initial_title.as_ref() {
             config["title"] = json!(title);
         }
-        let first_context = input.get("firstAgentContext").cloned().unwrap_or_else(|| {
-            let mut value = json!({"prompt":initial_prompt});
-            copy_as(&input, "attachments", &mut value, "attachments");
-            value
-        });
         let requested_cwd = if is_mcp {
             text(&input, "cwd").or_else(|| text(&config, "cwd"))
         } else {
@@ -184,7 +179,7 @@ impl AgentManager {
         let mut created_agent = None;
         let operation = async {
             require_active(cancel)?;
-            let mut name_created_directory = false;
+            let mut naming_context = None;
             let workspace_id = if let Some(id) = text(&input,"workspaceId") {
                 let workspace = app.projects.workspace(id).await?.filter(|w| w.get("archivedAt").is_none_or(Value::is_null)).with_context(|| format!("Workspace {id} not found"))?;
                 if !is_mcp || (requested.is_none() && parent.is_none()) { cwd = PathBuf::from(required(&workspace,"cwd")?); }
@@ -195,11 +190,18 @@ impl AgentManager {
                 id.to_owned()
             } else {
                 require_directory(&cwd).await?;
+                let first_context = input.get("firstAgentContext").cloned().unwrap_or_else(|| {
+                    let mut value = json!({"prompt":initial_prompt});
+                    copy_as(&input, "attachments", &mut value, "attachments");
+                    value
+                });
                 let workspace = if public && input.get("background").is_some() {
-                    app.projects.create_workspace(&json!({"source":{"kind":"directory","path":cwd},"background":input["background"],"firstAgentContext":first_context})).await?
+                    let mut request = json!({"source":{"kind":"directory","path":cwd},"background":input["background"]});
+                    request["firstAgentContext"] = first_context;
+                    app.projects.create_workspace(&request).await?
                 } else {
                     let workspace = app.projects.ensure_workspace_for_create(&cwd,&first_context,caller_workspace).await?;
-                    name_created_directory = true;
+                    naming_context = Some(first_context);
                     workspace
                 };
                 required(&workspace,"workspaceId")?.to_owned()
@@ -236,12 +238,12 @@ impl AgentManager {
                 } else { None }
             } else { None };
             let archive_events = (input["autoArchive"] == true).then(|| self.subscribe_events());
-            let mut live_snapshot = snapshot.clone();
+            let mut live_snapshot = None;
             let mut started = false;
             let mut prompt_error = Value::Null;
             if has_prompt {
-                let mut send = json!({"prompt":prompt,"clearPendingPermissions":true,"notifyOnFinish":false});
-                send["initialPrompt"] = json!(true);
+                let mut send = json!({"clearPendingPermissions":true,"notifyOnFinish":false,"initialPrompt":true});
+                send["prompt"] = prompt;
                 copy_as(&input, "delegationId", &mut send, "delegationId");
                 if let Some(delegation) = &delegation {
                     send["delegationId"] = json!(delegation);
@@ -256,7 +258,7 @@ impl AgentManager {
                 match self.send_immediate(actor,&id,send).await {
                     Ok(_) => {
                         started = true;
-                        live_snapshot = self.agent_snapshot(&id).await?.unwrap_or_else(|| snapshot.clone());
+                        live_snapshot = self.agent_snapshot(&id).await?;
                     }
                     Err(error) if failure == "throw" => {
                         if let Some(notification) = notification { notification.reject().await?; }
@@ -264,7 +266,7 @@ impl AgentManager {
                     }
                     Err(error) if failure == "return-error" => {
                         prompt_error = json!(error.to_string());
-                        live_snapshot = self.agent_snapshot(&id).await?.unwrap_or_else(|| snapshot.clone());
+                        live_snapshot = self.agent_snapshot(&id).await?;
                     }
                     Err(error) => tracing::error!(agent_id = %id, ?error, "Failed to run initial prompt"),
                 }
@@ -276,10 +278,12 @@ impl AgentManager {
             require_active(cancel)?;
             // Directory workspaces minted for this agent are named from the first prompt even
             // when that prompt fails to start; the prompt text, not the turn, seeds the name.
-            if name_created_directory && !initial_prompt.is_empty() {
-                app.projects.schedule_directory_auto_name(&workspace_id,&first_context).await?;
+            if let Some(context) = naming_context && !initial_prompt.is_empty() {
+                app.projects.schedule_directory_auto_name(&workspace_id,&context).await?;
             }
-            let result = json!({"snapshot":snapshot,"liveSnapshot":live_snapshot,"initialPromptStarted":started,"initialPromptError":prompt_error});
+            let mut result = json!({"initialPromptStarted":started,"initialPromptError":prompt_error});
+            result["liveSnapshot"] = live_snapshot.unwrap_or_else(|| snapshot.clone());
+            result["snapshot"] = snapshot;
             Ok::<_,anyhow::Error>(result)
         }.await;
         // Hub failures, unlike ordinary first-turn failures, revoke only resources
@@ -604,37 +608,33 @@ impl AgentManager {
         self.create_receipted(actor, input, "workspace").await
     }
 
-    async fn create_receipted(&self, actor: &Value, input: Value, kind: &str) -> Result<Value> {
+    async fn create_receipted(&self, actor: &Value, mut input: Value, kind: &str) -> Result<Value> {
         let key = text(&input, "idempotencyKey")
             .or_else(|| text(&input, "requestId"))
-            .context("Creation requestId is required")?;
-        let mut intent = input.clone();
-        let object = intent
+            .context("Creation requestId is required")?
+            .to_owned();
+        // Keep transport fields out of the fingerprint without copying the
+        // prompt, attachments or fork history into a second request.
+        let object = input
             .as_object_mut()
             .context("Creation request must be an object")?;
-        for field in ["type", "requestId", "subscribe", "idempotencyKey"] {
-            object.remove(field);
-        }
+        let envelope = ["type", "requestId", "subscribe", "idempotencyKey"]
+            .map(|field| (field, object.remove(field)));
         let agent = if kind == "agent" {
             Some(&input)
         } else {
             input.get("agent").filter(|v| !v.is_null())
         };
-        let admission = self
-            .creations()?
-            .begin(
-                &CreationInput {
-                    kind: kind.to_owned(),
-                    key: key.to_owned(),
-                    request: intent,
-                    workspace_id: text(&input, "workspaceId").map(str::to_owned),
-                    agent_id: agent.and_then(|a| text(a, "agentId")).map(str::to_owned),
-                    has_agent: agent.is_some(),
-                    has_prompt: agent.is_some_and(has_initial_prompt),
-                },
-                self,
-            )
-            .await?;
+        let intent = CreationInput {
+            kind: kind.to_owned(),
+            key,
+            workspace_id: text(&input, "workspaceId").map(str::to_owned),
+            agent_id: agent.and_then(|a| text(a, "agentId")).map(str::to_owned),
+            has_agent: agent.is_some(),
+            has_prompt: agent.is_some_and(has_initial_prompt),
+            request: input,
+        };
+        let admission = self.creations()?.begin(&intent, self).await?;
         match admission {
             CreationAdmission::Replay(snapshot) => Ok(snapshot),
             CreationAdmission::Running(mut subscription) => subscription.completion().await,
@@ -643,7 +643,13 @@ impl AgentManager {
                 // external effect. The receipt runner owns completion independently.
                 let manager = self.app()?.agents.clone();
                 let actor = actor.clone();
-                let kind = kind.to_owned();
+                let kind = intent.kind;
+                let mut input = intent.request;
+                for (field, value) in envelope {
+                    if let Some(value) = value {
+                        input[field] = value;
+                    }
+                }
                 tokio::spawn(async move {
                     manager
                         .run_creation_receipt(&actor, input, &kind, guard)
@@ -658,25 +664,28 @@ impl AgentManager {
     async fn run_creation_receipt(
         &self,
         actor: &Value,
-        input: Value,
+        mut input: Value,
         kind: &str,
         mut guard: CreationGuard,
     ) -> Result<Value> {
         let operation = async {
             let app = self.app()?;
+            let agent_input = if kind == "agent" {
+                Some(input.take())
+            } else {
+                input.as_object_mut().unwrap().remove("agent")
+            };
             if kind == "workspace" && guard.snapshot().get("workspace").is_none() {
                 guard.begin_stage("workspace").await?;
-                let mut request = input.clone();
-                request["workspaceId"] = guard.snapshot()["workspaceId"].clone();
-                if let Some(agent) = input.get("agent") {
+                input["workspaceId"] = guard.snapshot()["workspaceId"].clone();
+                if let Some(agent) = &agent_input {
                     if agent.get("background").is_some() {
                         bail!("Configure background on the workspace, not its initial agent.");
                     }
-                    request["firstAgentContext"] =
+                    input["firstAgentContext"] =
                         json!({"prompt":agent["initialPrompt"],"attachments":agent["attachments"]});
                 }
-                request.as_object_mut().unwrap().remove("agent");
-                let workspace = app.projects.create_workspace(&request).await?;
+                let workspace = app.projects.create_workspace(&input).await?;
                 let descriptor = app
                     .projects
                     .descriptor(required(&workspace, "workspaceId")?)
@@ -687,16 +696,10 @@ impl AgentManager {
                     .map(crate::projects::automation_blocked_message);
                 guard.workspace_ready(descriptor, setup_skipped).await?;
             }
-            let agent_input = if kind == "agent" {
-                Some(&input)
-            } else {
-                input.get("agent").filter(|v| !v.is_null())
-            };
-            if let Some(agent_input) =
-                agent_input.filter(|_| guard.snapshot().get("agent").is_none())
+            if let Some(mut command) = agent_input.filter(|v| !v.is_null())
+                && guard.snapshot().get("agent").is_none()
             {
                 guard.begin_stage("agent").await?;
-                let mut command = agent_input.clone();
                 command["agentId"] = guard.snapshot()["agentId"].clone();
                 if kind == "workspace" {
                     let workspace = &guard.snapshot()["workspace"];
@@ -715,15 +718,18 @@ impl AgentManager {
                 let result = self
                     .create_command(actor, command, Some(&mut guard), None)
                     .await?;
-                let agent = snapshot_payload(&result["liveSnapshot"]);
                 if result["initialPromptStarted"] == true {
-                    guard.prompt_started(agent.clone()).await?;
+                    guard
+                        .prompt_started(snapshot_payload(&result["liveSnapshot"]))
+                        .await?;
+                } else if !result["initialPromptError"].is_null() {
+                    return guard
+                        .complete(Some(snapshot_payload(&result["liveSnapshot"])))
+                        .await;
                 }
-                guard.complete(Some(agent)).await?;
-            } else {
-                guard.complete(None).await?;
             }
-            Ok::<_, anyhow::Error>(())
+            // agent_ready or prompt_started already committed the latest agent.
+            guard.complete(None).await
         }
         .await;
         if let Err(error) = operation {
@@ -734,7 +740,7 @@ impl AgentManager {
             });
             guard.fail(&error.to_string(), code, self).await?;
         }
-        Ok(guard.snapshot().clone())
+        Ok(guard.into_snapshot())
     }
 
     async fn workspace_source_cwd(&self, source: &Value) -> Result<PathBuf> {
@@ -758,10 +764,7 @@ impl CreationHooks for AgentManager {
         if kind == "workspace" {
             Ok(self.app()?.projects.workspace(id).await?.is_some())
         } else {
-            Ok(
-                self.agent_snapshot(id).await?.is_some()
-                    || self.storage()?.get(id).await?.is_some(),
-            )
+            self.upload_owner_exists(id).await
         }
     }
     async fn validate_completed(&self, snapshot: &Value) -> Result<()> {
@@ -958,6 +961,66 @@ mod tests {
         assert!(!wants_worktree(&json!({})));
         assert!(wants_worktree(&json!({"branchName":"feature"})));
         assert!(wants_worktree(&json!({"mode":"branch-off"})));
+    }
+
+    #[tokio::test]
+    async fn workspace_agent_retry_reuses_placement_and_checks_the_full_intent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().join("project");
+        tokio::fs::create_dir(&cwd).await?;
+        let app = crate::state::AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        app.config
+            .initialize_with_overrides(&json!({"listen":"127.0.0.1:0"}))
+            .await?;
+        app.transport.prepare().await?;
+        app.projects.initialize().await?;
+        app.agents.initialize().await?;
+
+        let actor = json!({"kind":"owner"});
+        // The workspace commits, but the agent has an invalid source-relative
+        // directory. No provider is started, even on retry.
+        let mut request = json!({
+            "type":"workspace.create.request","requestId":"first","idempotencyKey":"intent",
+            "title":"Named directory","source":{"kind":"directory","path":cwd},
+            "agent":{"config":{"cwd":root.path(),"provider":"omp"},"initialPrompt":"before"}
+        });
+        let mut events = app.agents.subscribe_creation_events();
+        let first = app
+            .agents
+            .create_workspace_with_receipt(&actor, request.clone())
+            .await?;
+        assert_eq!(first["phase"], "failed");
+        assert_eq!(first["failedStage"], "agent");
+        assert_eq!(first["outcomeUnknown"], false);
+        assert_eq!(first["workspace"]["id"], first["workspaceId"]);
+        assert_eq!(events.try_recv()?["phase"], "workspace_ready");
+        assert_eq!(events.try_recv()?, first);
+
+        request["requestId"] = json!("retry");
+        request["subscribe"] = json!(true);
+        let retry = app
+            .agents
+            .create_workspace_with_receipt(&actor, request.clone())
+            .await?;
+        assert_eq!(retry["workspace"], first["workspace"]);
+        assert_eq!(retry["agentId"], first["agentId"]);
+        assert_eq!(retry["failedStage"], "agent");
+        assert_eq!(app.projects.list_workspaces().await?.len(), 1);
+
+        request["agent"]["initialPrompt"] = json!("changed");
+        let error = app
+            .agents
+            .create_workspace_with_receipt(&actor, request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "workspace_request_key_conflict");
+        app.cancel.cancel();
+        app.transport.shutdown().await?;
+        Ok(())
     }
 
     #[test]

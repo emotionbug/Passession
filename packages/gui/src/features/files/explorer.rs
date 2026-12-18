@@ -9,6 +9,7 @@ use crate::features::files::path::{
 };
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 /// Original `MAX_AUTO_EXPANDED_DIRECTORY_DEPTH`.
 pub const MAX_AUTO_EXPANDED_DIRECTORY_DEPTH: usize = 5;
@@ -83,25 +84,27 @@ impl Sort {
 
 /// Original `sortExplorerEntries`: directories first, then name A→Z, newest first or largest
 /// first, ties by name.
-fn compare(sort: Sort, a: &Entry, b: &Entry) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let (ad, bd) = (a.is_directory(), b.is_directory());
-    if ad != bd {
-        return if ad {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-    }
-    let result = match sort {
-        Sort::Size => b.size.cmp(&a.size),
-        Sort::Modified => b.modified_at.cmp(&a.modified_at),
-        Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    };
-    if result == Ordering::Equal {
-        a.name.cmp(&b.name)
-    } else {
-        result
+fn sort_entries(entries: &mut [Entry], sort: Sort) {
+    match sort {
+        Sort::Name => entries.sort_by_cached_key(|entry| {
+            (
+                !entry.is_directory(),
+                entry.name.to_lowercase(),
+                entry.name.clone(),
+            )
+        }),
+        Sort::Modified | Sort::Size => entries.sort_by(|a, b| {
+            b.is_directory()
+                .cmp(&a.is_directory())
+                .then_with(|| {
+                    if sort == Sort::Modified {
+                        b.modified_at.cmp(&a.modified_at)
+                    } else {
+                        b.size.cmp(&a.size)
+                    }
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        }),
     }
 }
 
@@ -239,7 +242,7 @@ struct Restore {
     depth: usize,
     level: Vec<String>,
     pending: HashSet<String>,
-    results: HashMap<String, Vec<Entry>>,
+    results: HashMap<String, Arc<Vec<Entry>>>,
 }
 
 struct Reveal {
@@ -262,7 +265,7 @@ pub struct ExplorerState {
     /// once the host reports it (`directory.absolutePath`).
     pub picker: bool,
     pub preferences: Option<ExplorerPreferences>,
-    directories: HashMap<String, Vec<Entry>>,
+    directories: HashMap<String, Arc<Vec<Entry>>>,
     expanded: BTreeSet<String>,
     loading: HashSet<String>,
     inflight: HashSet<String>,
@@ -277,7 +280,8 @@ pub struct ExplorerState {
     pub selected: Option<String>,
     /// The host's home directory, once a listing of `~` reported its absolute path.
     home: Option<String>,
-    rows: Vec<Row>,
+    // A refresh can finish several listings before the view next needs the tree.
+    rows: OnceLock<Vec<Row>>,
     restore: Option<Restore>,
     reveal: Option<Reveal>,
     initialized: bool,
@@ -314,7 +318,7 @@ impl ExplorerState {
             refresh_waiting: HashSet::new(),
             selected: None,
             home: None,
-            rows: Vec::new(),
+            rows: OnceLock::new(),
             restore: None,
             reveal: None,
             initialized: false,
@@ -419,7 +423,7 @@ impl ExplorerState {
         self.restore = None;
         self.reveal = None;
         self.path = self.initial_path.clone();
-        self.rows.clear();
+        self.rows.take();
         self.selected = None;
         self.home = None;
         self.cmds
@@ -457,7 +461,11 @@ impl ExplorerState {
     }
 
     pub fn rows(&self) -> &[Row] {
-        &self.rows
+        self.rows.get_or_init(|| {
+            let mut rows = Vec::new();
+            self.visit(&self.path, 0, &mut Vec::new(), &mut rows);
+            rows
+        })
     }
 
     pub fn sort(&self) -> Sort {
@@ -507,9 +515,7 @@ impl ExplorerState {
     }
 
     pub fn initial_loading(&self) -> bool {
-        self.rows.is_empty()
-            && self.loading.contains(&self.path)
-            && !self.directories.contains_key(&self.path)
+        self.loading.contains(&self.path) && !self.directories.contains_key(&self.path)
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -521,23 +527,19 @@ impl ExplorerState {
             .is_some_and(|index| index + 1 < self.history.len())
     }
 
-    fn flatten(&mut self) {
-        let mut rows = Vec::new();
-        let mut ancestors: Vec<String> = Vec::new();
-        self.visit(&self.path.clone(), 0, &mut ancestors, &mut rows);
-        self.rows = rows;
-    }
-
-    fn visit(&self, path: &str, depth: usize, ancestors: &mut Vec<String>, rows: &mut Vec<Row>) {
-        if ancestors.iter().any(|ancestor| ancestor == path) {
+    fn visit<'a>(
+        &'a self,
+        path: &'a str,
+        depth: usize,
+        ancestors: &mut Vec<&'a str>,
+        rows: &mut Vec<Row>,
+    ) {
+        if ancestors.contains(&path) {
             return;
         }
-        ancestors.push(path.to_owned());
+        ancestors.push(path);
         if let Some(entries) = self.directories.get(path) {
-            for entry in entries {
-                if self.picker && !entry.is_directory() {
-                    continue;
-                }
+            for entry in entries.iter() {
                 if !self.hidden && entry.name.starts_with('.') {
                     continue;
                 }
@@ -556,7 +558,7 @@ impl ExplorerState {
 
     fn set_expanded(&mut self, paths: impl IntoIterator<Item = String>) {
         self.expanded = paths.into_iter().filter(|path| path != ".").collect();
-        self.flatten();
+        self.rows.take();
         self.changed();
         if let Some(preferences) = &self.preferences {
             let mut paths = vec![".".to_owned()];
@@ -596,6 +598,24 @@ impl ExplorerState {
 
     /// A listing finished: entries (with the host's absolute directory), or the failure message.
     pub fn on_listed(&mut self, path: &str, generation: u64, result: Result<Listing, String>) {
+        match result {
+            Ok(listing) => self.finish_listing(
+                path,
+                generation,
+                Ok(&listing.entries),
+                listing.absolute.as_deref(),
+            ),
+            Err(error) => self.finish_listing(path, generation, Err(error), None),
+        }
+    }
+
+    pub(super) fn finish_listing(
+        &mut self,
+        path: &str,
+        generation: u64,
+        result: Result<&[Value], String>,
+        absolute: Option<&str>,
+    ) {
         if generation != self.generation {
             return;
         }
@@ -603,19 +623,25 @@ impl ExplorerState {
         self.loading.remove(path);
         let listed = match result {
             Ok(listing) => {
-                let mut entries: Vec<Entry> =
-                    listing.entries.iter().map(Entry::from_json).collect();
-                let sort = self.sort;
-                entries.sort_by(|a, b| compare(sort, a, b));
+                let mut entries: Vec<Entry> = listing
+                    .iter()
+                    .filter(|row| {
+                        !self.picker || row.get("kind").and_then(Value::as_str) == Some("directory")
+                    })
+                    .map(Entry::from_json)
+                    .collect();
+                sort_entries(&mut entries, self.sort);
+                let entries = Arc::new(entries);
                 self.directories.insert(path.to_owned(), entries.clone());
-                if self.picker
-                    && let Some(absolute) = listing
-                        .absolute
-                        .filter(|absolute| Style::of(absolute).is_absolute(absolute))
-                {
-                    self.adopt_absolute(path, absolute);
+                if path == self.path || (!self.picker && self.expanded.contains(path)) {
+                    self.rows.take();
                 }
-                self.flatten();
+                if self.picker
+                    && let Some(absolute) =
+                        absolute.filter(|absolute| Style::of(absolute).is_absolute(absolute))
+                {
+                    self.adopt_absolute(path, absolute.to_owned());
+                }
                 Some(entries)
             }
             Err(error) => {
@@ -625,8 +651,9 @@ impl ExplorerState {
         };
         self.changed();
         self.refresh_waiting.remove(path);
-        self.advance_restore(path, listed.clone());
-        self.advance_reveal(path, listed.is_some());
+        let success = listed.is_some();
+        self.advance_restore(path, listed);
+        self.advance_reveal(path, success);
     }
 
     /// The picker: the host reported the absolute directory of `path`. The shown directory (and
@@ -665,7 +692,7 @@ impl ExplorerState {
         }
     }
 
-    fn advance_restore(&mut self, path: &str, listed: Option<Vec<Entry>>) {
+    fn advance_restore(&mut self, path: &str, listed: Option<Arc<Vec<Entry>>>) {
         let Some(restore) = self.restore.as_mut() else {
             return;
         };
@@ -683,7 +710,7 @@ impl ExplorerState {
             return;
         }
         // The level finished: its successful listings are the next parents.
-        let parents: Vec<Vec<Entry>> = if restore.depth == 0 {
+        let parents: Vec<_> = if restore.depth == 0 {
             restore
                 .results
                 .drain()
@@ -704,7 +731,7 @@ impl ExplorerState {
         if restore.depth <= MAX_AUTO_EXPANDED_DIRECTORY_DEPTH {
             let mut paths = Vec::new();
             for entries in &parents {
-                for entry in entries {
+                for entry in entries.iter() {
                     if !restore.show_hidden && entry.name.starts_with('.') {
                         continue;
                     }
@@ -796,7 +823,7 @@ impl ExplorerState {
                 self.history_index = Some(self.history.len() - 1);
             }
         }
-        self.flatten();
+        self.rows.take();
         self.changed();
         self.load(path);
     }
@@ -919,9 +946,10 @@ impl ExplorerState {
         self.sort = self.sort.next();
         let sort = self.sort;
         for entries in self.directories.values_mut() {
-            entries.sort_by(|a, b| compare(sort, a, b));
+            // An in-progress restore retains the listing order it received.
+            sort_entries(Arc::make_mut(entries).as_mut_slice(), sort);
         }
-        self.flatten();
+        self.rows.take();
         self.changed();
         self.save_preference("explorerSortOption", Value::String(sort.id().to_owned()));
     }
@@ -931,15 +959,15 @@ impl ExplorerState {
     pub fn toggle_hidden(&mut self) {
         let will_show = !self.hidden;
         self.hidden = will_show;
-        self.flatten();
+        self.rows.take();
         self.changed();
         self.save_preference("explorerShowHiddenFiles", Value::Bool(will_show));
-        let Some(root) = self.directories.get(&self.path).cloned() else {
-            return;
-        };
         if !will_show || self.preferences.is_none() {
             return;
         }
+        let Some(root) = self.directories.get(&self.path).cloned() else {
+            return;
+        };
         let mut persisted: HashSet<String> = self.expanded.iter().cloned().collect();
         persisted.insert(".".to_owned());
         let mut restore = Restore {
@@ -1030,7 +1058,7 @@ impl ExplorerState {
         let directory = if directory.is_empty() { "." } else { directory };
         if is_hidden_explorer_path(directory) && !self.hidden {
             self.hidden = true;
-            self.flatten();
+            self.rows.take();
             self.save_preference("explorerShowHiddenFiles", Value::Bool(true));
         }
         let mut paths = vec![".".to_owned()];
@@ -1145,6 +1173,51 @@ mod tests {
             names,
             vec![".git", "src", "lib", "c.rs", "b.rs", "README.md"]
         );
+    }
+
+    #[test]
+    fn sort_cycles_keep_unicode_name_ties_and_relisted_rows_in_order() {
+        let mut state = ExplorerState::new("/repo", ".", false, None, &json!({}));
+        state.start(&json!({}));
+        let mut tree = HashMap::from([(
+            ".",
+            vec![
+                entry("ä", "lower", "file"),
+                entry("z", "z", "directory"),
+                entry("Ä", "upper", "file"),
+                entry("Å", "first", "file"),
+                entry("Å", "second", "file"),
+                entry("a", "a", "file"),
+                entry("Z", "Z", "file"),
+                json!({"name":"new", "path":"new", "kind":"file", "modifiedAt":"2026", "size":0}),
+            ],
+        )]);
+        run(&mut state, &tree);
+        let paths = |state: &ExplorerState| {
+            state
+                .rows()
+                .iter()
+                .map(|row| row.entry.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let by_name = ["z", "a", "new", "Z", "upper", "lower", "first", "second"];
+        assert_eq!(paths(&state), by_name);
+        state.cycle_sort();
+        assert_eq!(
+            paths(&state),
+            ["z", "new", "Z", "a", "upper", "first", "second", "lower"]
+        );
+        state.cycle_sort();
+        assert_eq!(
+            paths(&state),
+            ["z", "Z", "a", "upper", "first", "second", "lower", "new"]
+        );
+        state.cycle_sort();
+        assert_eq!(paths(&state), by_name);
+        tree.insert(".", vec![entry("new", "new", "file")]);
+        state.reload(".");
+        run(&mut state, &tree);
+        assert_eq!(paths(&state), ["new"]);
     }
 
     #[test]

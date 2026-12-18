@@ -107,7 +107,6 @@ pub enum Tag {
     },
     DraftFeatures {
         generation: u64,
-        config: Value,
     },
     CheckoutStatus,
     CheckoutForge,
@@ -192,6 +191,7 @@ pub struct Controller {
     pub commands: Vec<Value>,
     pub(super) command_provider: String,
     pub draft_features: Vec<Value>,
+    draft_feature_config: Value,
     pub command_generation: u64,
     pub feature_generation: u64,
     pub remote_url: Option<String>,
@@ -249,10 +249,6 @@ fn behavior_pref(ui: &UiContext) -> String {
     }
 }
 
-fn scope(cwd: &str) -> String {
-    cwd.trim().trim_end_matches('/').to_owned()
-}
-
 impl Controller {
     pub fn new(panel: u64) -> Self {
         Self {
@@ -269,6 +265,7 @@ impl Controller {
             commands: Vec::new(),
             command_provider: String::new(),
             draft_features: Vec::new(),
+            draft_feature_config: Value::Null,
             command_generation: 0,
             feature_generation: 0,
             remote_url: None,
@@ -379,10 +376,26 @@ impl Controller {
             })
     }
 
-    pub(super) fn submission_blocked(&self, draft: &Value) -> bool {
+    fn awaiting_draft_features(&self) -> bool {
+        self.is_draft() && self.draft_features.is_empty() && self.requests.values().any(
+            |tag| matches!(tag, Tag::DraftFeatures { generation } if *generation == self.feature_generation)
+        )
+    }
+
+    fn needs_feature_values(&self, ui: &UiContext, draft: &Value) -> bool {
+        let config = &draft["config"];
+        let provider = s(&config["provider"]);
+        non_empty_obj(&config["featureValues"])
+            || ui.preference(FORM_PREFERENCES_KEY).is_some_and(|prefs| {
+                non_empty_obj(&prefs["providerPreferences"][provider]["featureValues"])
+            })
+    }
+
+    pub(super) fn submission_blocked(&self, ui: &UiContext, draft: &Value) -> bool {
         !self.initialized
             || !self.connected()
             || self.execution_blocked()
+            || (self.awaiting_draft_features() && self.needs_feature_values(ui, draft))
             || self.cancelling()
             || self.uploading()
             || non_empty_obj(&draft["failedMessage"])
@@ -496,12 +509,20 @@ impl Controller {
             self.daemon_config = json!({});
             self.profiles.clear();
         }
-        let provider_scope_changed =
-            target.host_id != self.target.host_id || scope(&target.cwd) != scope(&self.target.cwd);
-        if provider_scope_changed {
-            self.requests
-                .retain(|_, tag| !matches!(tag, Tag::Providers));
+        let provider_scope_changed = target.host_id != self.target.host_id
+            || provider_scope(&target.cwd) != provider_scope(&self.target.cwd);
+        if provider_scope_changed || !same_identity {
+            self.requests.retain(|_, tag| {
+                !matches!(
+                    tag,
+                    Tag::Providers | Tag::DraftFeatures { .. } | Tag::Commands { .. }
+                )
+            });
             self.providers_request_pending = false;
+            self.draft_feature_config = Value::Null;
+            self.draft_features.clear();
+            self.commands.clear();
+            self.autocomplete.set_commands(Vec::new(), false, None);
             self.providers = Rc::from([]);
             self.providers_loaded = false;
         }
@@ -513,6 +534,7 @@ impl Controller {
             }
             if provider_scope_changed && self.initialized {
                 self.reload_providers(ui);
+                self.load_commands(ui);
             }
             return out;
         }
@@ -545,10 +567,6 @@ impl Controller {
             self.upload_errors.clear();
         }
         self.initialized = false;
-        self.providers = Rc::from([]);
-        self.providers_loaded = false;
-        self.commands.clear();
-        self.draft_features.clear();
         self.autocomplete = ComposerAutocomplete::new();
         self.autocomplete.is_draft = self.is_draft();
         self.autocomplete.can_load_files = !self.target.cwd.trim().is_empty();
@@ -606,7 +624,11 @@ impl Controller {
         }
         self.reload_daemon_config(ui);
         self.reload_providers(ui);
-        self.load_commands(ui);
+        // An unresolved draft will request commands with the selected model
+        // when its catalog arrives, not once before and once after resolution.
+        if !self.is_draft() || self.draft()["configResolved"] == true {
+            self.load_commands(ui);
+        }
         if self.remote_url.is_none() {
             self.load_remote_url(ui);
         }
@@ -658,11 +680,10 @@ impl Controller {
     /// queued edit), never its own keystrokes.
     pub fn sync_editor(&mut self, out: &mut Outputs) {
         let draft = self.draft();
-        let text = owned(get(&draft, "text"));
+        let text = s(get(&draft, "text"));
         if text != self.editor_text {
-            self.editor_text = text.clone();
-            let caret = text.len();
-            out.set_editor = Some((text, caret));
+            text.clone_into(&mut self.editor_text);
+            out.set_editor = Some((text.to_owned(), text.len()));
             out.redraw = true;
         }
         self.editor_generation_seen = get(&draft, "editorGeneration").as_i64();
@@ -675,7 +696,7 @@ impl Controller {
             out.start_file_debounce = true;
         }
         if text != self.editor_text {
-            self.editor_text = text.to_owned();
+            text.clone_into(&mut self.editor_text);
             self.update_draft(json!({"text": text}));
             self.sync_forge_auto_attach(&mut out);
         }
@@ -685,8 +706,11 @@ impl Controller {
 
     pub fn cursor_moved(&mut self, cursor: usize) -> Outputs {
         let mut out = Outputs::default();
-        let text = self.editor_text.clone();
-        if self.autocomplete.update(&text, cursor).is_some() {
+        if self
+            .autocomplete
+            .update(&self.editor_text, cursor)
+            .is_some()
+        {
             out.start_file_debounce = true;
         }
         out.redraw = true;
@@ -733,8 +757,8 @@ impl Controller {
             );
         }
         let mut features = serde_json::Map::new();
-        for feature in maps(get(agent, "features")) {
-            features.insert(owned(get(&feature, "id")), get(&feature, "value").clone());
+        for feature in list_ref(&agent["features"]) {
+            features.insert(owned(&feature["id"]), feature["value"].clone());
         }
         out.insert("featureValues".into(), Value::Object(features));
         Value::Object(out)
@@ -813,17 +837,26 @@ impl Controller {
     }
 
     fn set_providers(&mut self, ui: &mut UiContext, providers: Vec<Value>) {
+        let selected = s(&self.draft_feature_config["provider"]);
+        if !selected.is_empty()
+            && provider_entry(&self.providers, selected) != provider_entry(&providers, selected)
+        {
+            self.draft_feature_config = Value::Null;
+        }
         self.providers = providers.into();
         self.providers_loaded = true;
-        self.resolve_draft_config(ui);
+        if self.is_draft() {
+            self.resolve_draft_config(ui);
+            self.refresh_draft_features(ui);
+        }
     }
 
     /// use-agent-form-state.ts: a draft's selection resolves once the catalog is known.
     fn resolve_draft_config(&mut self, ui: &mut UiContext) {
-        if !self.is_draft() || get(&self.draft(), "configResolved") == &Value::Bool(true) {
+        let draft = self.draft();
+        if draft["configResolved"] == true {
             return;
         }
-        let draft = self.draft();
         let resolved = resolve_initial_agent_config(
             get(&draft, "config"),
             &self.form_preferences(ui),
@@ -831,7 +864,6 @@ impl Controller {
         );
         let selected = resolved["provider"].is_string();
         self.update_draft(json!({"config": merged(&resolved, &json!({"cwd": self.target.cwd})), "configResolved": selected}));
-        self.refresh_draft_features(ui, None);
         self.load_commands(ui);
     }
 
@@ -860,7 +892,7 @@ impl Controller {
             }
             self.update_draft(json!({"config": next, "configResolved": true}));
             self.remember_preferences(ui, remember_user_selection(&preferences, &previous, &next));
-            self.refresh_draft_features(ui, None);
+            self.refresh_draft_features(ui);
             self.load_commands(ui);
             out.redraw = true;
             return out;
@@ -903,13 +935,10 @@ impl Controller {
             );
             requests.push(("set_agent_mode", json!({"modeId": mode})));
         }
-        // Model selection itself reapplies the native selector (including
-        // auto). Don't race it with a separate reset from the old model.
-        let native_switch = previous["_ompThinkingOptions"].is_array()
-            && value["model"] != previous["model"]
-            && value["thinkingOptionId"].is_null();
+        // The picker omits the previous model's effort. Only an explicit
+        // selection (including null) should override the provider's choice.
         if !recovery
-            && !native_switch
+            && (value["model"] == previous["model"] || value.get("thinkingOptionId").is_some())
             && get(&value, "thinkingOptionId") != get(&previous, "thinkingOptionId")
         {
             let thinking = owned(get(&value, "thinkingOptionId"));
@@ -1013,7 +1042,7 @@ impl Controller {
                     get(&materialized, "featureValues"),
                 ),
             );
-            self.refresh_draft_features(ui, None);
+            self.refresh_draft_features(ui);
             self.load_commands(ui);
             out.redraw = true;
             return out;
@@ -1091,37 +1120,46 @@ impl Controller {
             };
         }
         let config = self.config();
-        let index = modes
-            .iter()
-            .position(|m| get(m, "id") == get(&config, "modeId"));
+        let default = provider_entry(&self.providers, s(&config["provider"]))
+            .map(|entry| s(&entry["defaultModeId"]))
+            .unwrap_or_default();
+        let index = selected_mode(&modes, s(&config["modeId"]), default)
+            .and_then(|selected| modes.iter().position(|m| m["id"] == selected["id"]));
         let next = &modes[index.map(|i| (i + 1) % modes.len()).unwrap_or(0)];
         self.save_config(ui, merged(&config, &json!({"modeId": get(next, "id")})))
     }
 
     /// use-draft-agent-features.ts: features for the draft's effective selection.
-    pub fn refresh_draft_features(&mut self, ui: &mut UiContext, config: Option<Value>) {
-        let value = config.unwrap_or_else(|| self.config());
-        let provider = owned(get(&value, "provider"));
-        if provider.is_empty() || !self.connected() {
+    pub fn refresh_draft_features(&mut self, ui: &mut UiContext) {
+        let config = self.config();
+        if s(&config["provider"]).is_empty() || !self.connected() {
+            self.feature_generation += 1;
+            self.draft_feature_config = Value::Null;
             self.draft_features.clear();
             return;
         }
-        let mut effective = effective_submit_config(&value, &self.providers);
+        let mut effective = effective_submit_config(&config, &self.providers);
         remove(&mut effective, "featureValues");
+        // An empty feature list is a valid response, not a cache miss.
+        if self.draft_feature_config == effective {
+            return;
+        }
+        self.draft_features.clear();
+        self.draft_feature_config = effective;
         self.feature_generation += 1;
         let generation = self.feature_generation;
         self.request(
             ui,
-            json!({"type": "list_provider_features_request", "draftConfig": merged(&effective, &json!({"cwd": self.target.cwd}))}),
+            json!({"type": "list_provider_features_request", "draftConfig": self.draft_feature_config}),
             "list_provider_features_response",
-            Tag::DraftFeatures { generation, config: value },
+            Tag::DraftFeatures { generation },
         );
     }
 
     /// use-agent-commands-query.
     pub fn load_commands(&mut self, ui: &mut UiContext) {
         self.command_generation += 1;
-        if self.is_subagent() || !self.connected() {
+        if self.is_subagent() || !self.connected() || self.execution_blocked() {
             return;
         }
         let config = self.config();
@@ -1228,8 +1266,11 @@ impl Controller {
         if self.is_subagent() || !self.initialized {
             return;
         }
-        let attachments =
-            service::with(|svc| maps(get(svc.drafts.draft(&self.key), "attachments")));
+        let attachments = list_ref(&self.draft()["attachments"])
+            .iter()
+            .filter(|a| forge_attachment_key(a).is_some())
+            .cloned()
+            .collect();
         let effects = self.forge_auto.update(ForgeInput {
             text: self.editor_text.clone(),
             remote_url: self.remote_url.clone(),
@@ -1338,7 +1379,7 @@ impl Controller {
     }
 
     pub fn attached_forge_keys(&self) -> Vec<String> {
-        maps(get(&self.draft(), "attachments"))
+        list_ref(&self.draft()["attachments"])
             .iter()
             .filter(|a| forge_labels(a).is_some())
             .map(forge_item_key)
@@ -1533,7 +1574,7 @@ impl Controller {
             self.sync_editor(&mut out);
             return out;
         }
-        if retry.is_none() && self.submission_blocked(&draft) {
+        if retry.is_none() && self.submission_blocked(ui, &draft) {
             self.fail(t("composer.delivery.blocked"));
             return out;
         }
@@ -1552,11 +1593,17 @@ impl Controller {
         if self.is_draft() {
             let config = self.config();
             let connected = self.connected();
+            let needs_features =
+                self.needs_feature_values(ui, &draft) && !non_empty_obj(&draft["creationRequest"]);
+            if needs_features && self.draft_feature_config.is_null() && self.providers_loaded {
+                self.refresh_draft_features(ui);
+            }
             if let Some(blocker) = draft_submission_blocker(
                 &config,
                 &self.providers,
                 connected,
-                !self.providers_loaded && connected,
+                (!self.providers_loaded && connected)
+                    || (needs_features && self.awaiting_draft_features()),
             ) {
                 self.update_draft(json!({"sendError": t(blocker), "sendErrorMessageId": null}));
                 return out;
@@ -1653,25 +1700,8 @@ impl Controller {
             ui,
             remember_submitted_selection(&preferences, &config, &self.providers),
         );
-        let title = t("sessionNavigation.newSession");
-        let host = self.target.host_id.clone();
-        let key = self.key.clone();
-        let cwd = self.target.cwd.clone();
-        let workspace = self.target.workspace_id.clone();
-        let panel = self.panel;
         service::with(|svc| {
-            svc.start_creation(
-                &host,
-                &key,
-                Some(panel),
-                message,
-                config,
-                crate::features::composer::creation::CreationTarget {
-                    cwd: &cwd,
-                    workspace_id: &workspace,
-                    title: &title,
-                },
-            )
+            svc.start_creation(&self.target, &self.key, Some(self.panel), message, config)
         });
     }
 
@@ -1978,7 +2008,7 @@ impl Controller {
     pub fn handle_batch(&mut self, ui: &mut UiContext) -> Outputs {
         let mut out = Outputs::default();
         let mut responses: Vec<(Tag, Result<Value, CoreError>)> = Vec::new();
-        let mut host_events: Vec<Value> = Vec::new();
+        let mut provider_update = None;
         let mut reconnected = false;
         if ui.events.iter().any(|event| {
             matches!(event,
@@ -1987,6 +2017,9 @@ impl Controller {
         }) {
             self.requests.retain(|_, tag| !tag.connection_read());
             self.providers_request_pending = false;
+            self.providers_loaded = false;
+            self.draft_feature_config = Value::Null;
+            self.draft_features.clear();
         }
         for event in ui.events.iter() {
             match event {
@@ -2017,8 +2050,10 @@ impl Controller {
                             self.upsert_report(get(payload, "report").clone());
                             out.redraw = true;
                         }
-                    } else {
-                        host_events.push(event.clone());
+                    } else if provider_scope(s(&event["payload"]["cwd"]))
+                        == provider_scope(&self.target.cwd)
+                    {
+                        provider_update = Some(&event["payload"]);
                     }
                 }
                 CoreEvent::Connected { host_id, .. } if host_id == &self.target.host_id => {
@@ -2031,33 +2066,31 @@ impl Controller {
                 _ => {}
             }
         }
+        // A catalog push is a complete snapshot, not a delta. Expand only the
+        // newest one for this directory and never let an older pull replace it.
+        let reload = provider_update.is_some();
+        let providers = provider_update
+            .filter(|p| p.get("entries").is_some() || p.get("compactSnapshot").is_some())
+            .map(provider_entries);
+        if providers.is_some() {
+            self.requests
+                .retain(|_, tag| !matches!(tag, Tag::Providers));
+            self.providers_request_pending = false;
+            responses.retain(|(tag, _)| !matches!(tag, Tag::Providers));
+        }
         if reconnected {
             self.load_host_metadata(ui);
         }
         for (tag, result) in responses {
             self.response(ui, tag, result, &mut out);
         }
-        for event in host_events {
-            self.host_event(ui, &event, &mut out);
-        }
-        out
-    }
-
-    fn host_event(&mut self, ui: &mut UiContext, event: &Value, out: &mut Outputs) {
-        let kind = s(get(event, "type"));
-        let payload = get(event, "payload");
-        if kind == "providers_snapshot_update" {
-            if scope(s(get(payload, "cwd"))) != scope(&self.target.cwd) {
-                return;
-            }
-            if payload.get("entries").is_some() || payload.get("compactSnapshot").is_some() {
-                let providers = provider_entries(payload);
-                self.set_providers(ui, providers);
-                out.redraw = true;
-                return;
-            }
+        if let Some(providers) = providers {
+            self.set_providers(ui, providers);
+            out.redraw = true;
+        } else if reload {
             self.reload_providers(ui);
         }
+        out
     }
 
     fn response(
@@ -2077,6 +2110,10 @@ impl Controller {
             && let Err(error) = &result
             && service::offline_code(&error.code)
         {
+            if matches!(tag, Tag::DraftFeatures { generation } if generation == self.feature_generation)
+            {
+                self.draft_feature_config = Value::Null;
+            }
             return;
         }
         let request_type = match &tag {
@@ -2116,9 +2153,6 @@ impl Controller {
                 Ok(payload) => {
                     let providers = provider_entries(&payload);
                     self.set_providers(ui, providers);
-                    if self.is_draft() {
-                        self.refresh_draft_features(ui, None);
-                    }
                 }
                 Err(error) => self.fail(error),
             },
@@ -2152,22 +2186,26 @@ impl Controller {
                 });
                 self.autocomplete.files_loaded(generation, &query, result);
             }
-            Tag::DraftFeatures { generation, config } => {
+            Tag::DraftFeatures { generation } => {
                 if generation != self.feature_generation {
                     return;
                 }
                 match checked {
                     Ok(payload) => {
-                        let offered = maps(get(&payload, "features"));
-                        let provider = owned(get(&config, "provider"));
+                        let config = self.config();
+                        let offered = list_ref(&payload["features"]);
+                        let provider = s(&config["provider"]);
                         let values = resolve_feature_values(
-                            &offered,
-                            &remembered_feature_values(&self.form_preferences(ui), &provider),
-                            get(&config, "featureValues"),
+                            offered,
+                            &remembered_feature_values(&self.form_preferences(ui), provider),
+                            &config["featureValues"],
                         );
-                        self.draft_features = apply_feature_values(&offered, &values);
+                        self.draft_features = apply_feature_values(offered, &values);
                     }
-                    Err(error) => self.fail(error),
+                    Err(error) => {
+                        self.draft_feature_config = Value::Null;
+                        self.fail(error);
+                    }
                 }
             }
             Tag::CheckoutStatus => {
@@ -2522,6 +2560,138 @@ mod tests {
         .unwrap();
         let ui = UiContext::new(core.handle());
         (dir, core, ui)
+    }
+
+    #[test]
+    fn model_selection_does_not_store_an_implicit_reset_for_the_new_model() {
+        let (dir, core, mut ui) = test_ui();
+        let mut composer = Controller::new(1);
+        composer.target.host_id = uuid::Uuid::new_v4().to_string();
+        composer.target.id = "agent".into();
+        composer.agent.execution_authorized = true;
+        composer.agent.agent =
+            json!({"provider":"custom","model":"old","thinkingOptionId":"high"}).into();
+        composer.save_config(&mut ui, json!({"provider":"custom","model":"new"}));
+        let preference = |ui: &UiContext| {
+            ui.effects
+                .iter()
+                .rev()
+                .find_map(|effect| match effect {
+                    UiEffect::SetPreference { key, value } if key == FORM_PREFERENCES_KEY => {
+                        Some(value["providerPreferences"]["custom"].clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(preference(&ui), json!({"model":"new"}));
+        composer.save_config(
+            &mut ui,
+            json!({"provider":"custom","model":"new","thinkingOptionId":"low"}),
+        );
+        assert_eq!(preference(&ui)["thinkingByModel"]["new"], "low");
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn draft_controls_do_not_cross_models_or_workspaces_during_discovery() {
+        let (dir, core, mut ui) = test_ui();
+        let mut composer = Controller::new(1);
+        let host = uuid::Uuid::new_v4().to_string();
+        service::with(|svc| svc.hosts.entry(host.clone()).or_default().connected = true);
+        composer.target = ComposerTarget {
+            kind: ComposerKind::Draft,
+            host_id: host.clone(),
+            id: "draft".into(),
+            cwd: "/one".into(),
+            ..Default::default()
+        };
+        composer.key = composer.target.draft_key();
+        let config =
+            |model| json!({"config":{"provider":"custom","model":model},"configResolved":true});
+        composer.update_draft(config("one"));
+        composer.refresh_draft_features(&mut ui);
+        let first = composer.feature_generation;
+        let reply = |composer: &mut Controller, ui: &mut UiContext, generation, id| {
+            composer.response(
+                ui,
+                Tag::DraftFeatures { generation },
+                Ok(json!({"features":[{"id":id,"type":"toggle","value":true}]})),
+                &mut Outputs::default(),
+            );
+        };
+        reply(&mut composer, &mut ui, first, "fast");
+        assert_eq!(composer.features()[0]["id"], "fast");
+        composer.update_draft(config("two"));
+        composer.refresh_draft_features(&mut ui);
+        let second = composer.feature_generation;
+        assert!(composer.features().is_empty());
+        assert!(composer.awaiting_draft_features());
+        reply(&mut composer, &mut ui, first, "fast");
+        assert!(composer.features().is_empty());
+        reply(&mut composer, &mut ui, second, "plan");
+        assert_eq!(composer.features()[0]["id"], "plan");
+        let target = ComposerTarget {
+            cwd: "/two".into(),
+            ..composer.target.clone()
+        };
+        composer.set_target(&mut ui, target);
+        assert!(composer.features().is_empty());
+        service::with(|svc| svc.hosts.remove(&host));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_draft_without_overrides_is_sendable_during_feature_discovery() {
+        let (dir, core, mut ui) = test_ui();
+        let host = uuid::Uuid::new_v4().to_string();
+        service::with(|svc| svc.hosts.entry(host.clone()).or_default().connected = true);
+        let mut ctl = Controller::new(1);
+        ctl.target = ComposerTarget {
+            kind: ComposerKind::Draft,
+            host_id: host.clone(),
+            id: "draft".into(),
+            cwd: "/project".into(),
+            ..Default::default()
+        };
+        ctl.initialized = true;
+        ctl.key = ctl.target.draft_key();
+        ctl.update_draft(
+            json!({"configResolved":true,"config":{"provider":"custom","model":"one"}}),
+        );
+        let entry = json!({"provider":"custom","status":"ready","models":[{"id":"one"}]});
+        ctl.set_providers(&mut ui, vec![entry.clone()]);
+        assert!(!ctl.submission_blocked(&ui, &ctl.draft()));
+        ctl.update_draft(
+            json!({"config":{"provider":"custom","model":"one","featureValues":{"fast":true}}}),
+        );
+        assert!(ctl.submission_blocked(&ui, &ctl.draft()));
+        let request_id = ctl
+            .requests
+            .iter()
+            .find_map(|(key, tag)| matches!(tag, Tag::DraftFeatures { .. }).then(|| key.clone()))
+            .unwrap();
+        ui.events = vec![CoreEvent::Response {
+            host_id: host.clone(),
+            request_id,
+            result: Ok(json!({"features":[]})),
+        }];
+        ctl.handle_batch(&mut ui);
+        ctl.set_providers(
+            &mut ui,
+            vec![entry, json!({"provider":"other","status":"ready"})],
+        );
+        assert!(!ctl.submission_blocked(&ui, &ctl.draft()));
+        ctl.set_providers(
+            &mut ui,
+            vec![json!({"provider":"custom","status":"loading"})],
+        );
+        assert!(ctl.submission_blocked(&ui, &ctl.draft()));
+        service::with(|svc| svc.hosts.remove(&host));
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

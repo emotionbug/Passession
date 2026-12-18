@@ -158,11 +158,14 @@ struct State {
     commands: Option<Vec<Value>>,
     extension_results: HashMap<String, oneshot::Sender<Result<Value>>>,
     omp_compaction: Option<oneshot::Sender<Result<()>>>,
+    omp_reload: Option<ReloadOutput>,
     features: Arc<[Value]>,
     controls: omp_controls::SessionControls,
     account: Option<(String, Value)>,
     usage_analytics: Option<(String, String, Value)>,
     account_command_available: bool,
+    initializing_omp: bool,
+    pending_account: Option<tokio_util::sync::DropGuard>,
     background_jobs: Vec<Value>,
     catalog_command_available: bool,
     models: Option<Vec<Value>>,
@@ -217,10 +220,16 @@ impl State {
             || self.settling
             || self.mapper.has_pending_permissions()
             || !self.extension_results.is_empty()
+            || self.omp_reload.is_some()
             || !self.background_jobs.is_empty()
     }
 
     fn set_native(&mut self, native: Value) {
+        if self.native["sessionId"] != native["sessionId"]
+            || self.native["model"]["provider"] != native["model"]["provider"]
+        {
+            self.pending_account = None;
+        }
         if self.native["sessionId"] != native["sessionId"] {
             self.account = None;
             self.controls = Default::default();
@@ -431,6 +440,22 @@ impl Drop for PendingExtension<'_> {
     }
 }
 
+// OMP's command_output is untagged. Only one local reload owns it, from
+// dispatch through its ordered prompt_result, never through the racing RPC ACK.
+struct ReloadOutput {
+    id: String,
+    text: String,
+    reply: oneshot::Sender<String>,
+}
+
+struct PendingReload<'a>(&'a Mutex<State>);
+
+impl Drop for PendingReload<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().omp_reload = None;
+    }
+}
+
 struct PendingStop<'a>(&'a Mutex<State>);
 
 impl Drop for PendingStop<'_> {
@@ -521,17 +546,65 @@ impl Inner {
             .is_ok_and(|result| result.is_ok())
     }
     // A slash command unknown to OMP can be sent to the model as ordinary text.
-    async fn require_omp_builtin(runtime: &Transport, name: &str) -> Result<()> {
+    async fn require_omp_builtin(runtime: &Transport, name: &'static str) -> Result<&'static str> {
         let catalog = runtime
             .request(json!({"type":"get_available_commands"}))
             .await?;
+        let builtin = |candidate: &str| {
+            catalog["commands"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|c| c["source"] == "builtin" && c["name"] == candidate)
+            })
+        };
+        if matches!(name, "refresh" | "reload-plugins") && builtin("reload") {
+            return Ok("reload");
+        }
         ensure!(
-            catalog["commands"].as_array().is_some_and(|list| list
-                .iter()
-                .any(|c| c["source"] == "builtin" && c["name"] == name)),
+            builtin(name),
             "OMP did not advertise its built-in /{name} command"
         );
-        Ok(())
+        Ok(name)
+    }
+
+    async fn reload_omp(&self, reload: omp_controls::Reload) -> Result<()> {
+        let _gate = self.lock_operation().await?;
+        let runtime = self.runtime()?;
+        let message = reload.message(&runtime).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let (reply, output) = oneshot::channel();
+        let timeout = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(
+                state.omp_compaction.is_none()
+                    && (state.active.is_none() || state.turn_has_user || state.awaiting_work),
+                "Wait for the current OMP command to finish before reloading."
+            );
+            state.omp_reload = Some(ReloadOutput {
+                id: id.clone(),
+                text: String::new(),
+                reply,
+            });
+            launch::timeout(&self.spec, &state.config)
+        };
+        let _pending = PendingReload(&self.state);
+        let (_, ack) = runtime
+            .request_with_id(
+                id,
+                json!({"type":"prompt","message":message}),
+                Some(timeout),
+                None::<fn()>,
+            )
+            .await?;
+        ensure!(
+            ack["agentInvoked"] == false,
+            "OMP did not confirm local {message} dispatch"
+        );
+        let text = tokio::time::timeout(timeout, output)
+            .await
+            .context("Timed out waiting for OMP reload output")?
+            .context("OMP exited during reload")?;
+        ensure!(!text.is_empty(), "OMP did not report a reload result");
+        self.out_of_band_message(text).await
     }
 
     async fn compact_omp(&self, instructions: &str) -> Result<()> {
@@ -988,6 +1061,16 @@ impl Inner {
             if !state.extension_results.is_empty() {
                 return Ok(());
             }
+            if let Some(reload) = &mut state.omp_reload {
+                let text = super::events::command_output(&frame);
+                if reload.text.is_empty() {
+                    reload.text = text;
+                } else if !text.is_empty() {
+                    reload.text.push('\n');
+                    reload.text.push_str(&text);
+                }
+                return Ok(());
+            }
             // A rejected /compact (e.g. invalid focus for a mode) emits
             // command_output instead of entering the compaction lifecycle.
             if let Some(reply) = state.omp_compaction.take() {
@@ -1017,6 +1100,10 @@ impl Inner {
                 let Some(id) = frame["id"].as_str() else {
                     return Ok(());
                 };
+                if let Some(reload) = state.omp_reload.take_if(|pending| pending.id == id) {
+                    let _ = reload.reply.send(reload.text);
+                    return Ok(());
+                }
                 if state.active.as_deref() != Some(id) || state.turn_has_user || state.settling {
                     return Ok(());
                 }
@@ -1233,6 +1320,7 @@ impl Inner {
                 state.dead = true;
                 state.background_jobs.clear();
                 state.omp_compaction = None;
+                state.omp_reload = None;
                 self.settle_changed.send_replace(());
                 state.native["isStreaming"] = json!(false);
                 state.native["isCompacting"] = json!(false);
@@ -1877,6 +1965,35 @@ impl Inner {
             }
         }
     }
+    async fn register_omp_tools(
+        &self,
+        runtime: &Arc<Transport>,
+        config: &Value,
+    ) -> Result<Arc<Router>> {
+        let cwd = config["cwd"].as_str().context("OMP requires cwd")?;
+        let env = launch::external_env(&self.spec, &self.context);
+        // MCP connections and catalog preparation do not depend on the
+        // event filter. Finish both before admission and own either cleanup.
+        let (updates, router) = tokio::join!(
+            configure_message_updates(runtime),
+            Router::register(
+                runtime.clone(),
+                &self.context,
+                Path::new(cwd),
+                &env,
+                &self.spec.command,
+                config,
+            )
+        );
+        if let Err(error) = updates {
+            if let Ok(router) = router {
+                router.close().await;
+            }
+            return Err(error);
+        }
+        router
+    }
+
     async fn start_mode_runtime(
         &self,
         config: &Value,
@@ -1945,17 +2062,7 @@ impl Inner {
             };
             let (state, notice) =
                 initialized_state(&next, config, path.is_some(), true, resume.as_ref()).await?;
-            configure_message_updates(&next).await?;
-            let env = launch::external_env(&self.spec, &self.context);
-            let router = Router::register(
-                next.clone(),
-                &self.context,
-                Path::new(config["cwd"].as_str().unwrap_or(".")),
-                &env,
-                &self.spec.command,
-                config,
-            )
-            .await?;
+            let router = self.register_omp_tools(&next, config).await?;
             Ok::<_, anyhow::Error>((state, notice, router))
         }
         .await;
@@ -2061,9 +2168,13 @@ impl Inner {
             data.config = config;
             data.native = state;
             data.resumed_file = path.map(str::to_owned);
+            data.commands = None;
             data.account = None;
+            data.usage_analytics = None;
             data.controls = Default::default();
             data.account_command_available = false;
+            data.initializing_omp = true;
+            data.pending_account = None;
             data.catalog_command_available = false;
             data.auto_retry = None;
             data.refresh_after_prompt = false;
@@ -2105,7 +2216,7 @@ impl Inner {
         drop(frames);
         self.attach(receiver, generation);
         subscribe(&next).await;
-        self.discover_account_bridge().await;
+        self.install_omp_bridge(&next, generation);
         if session_id != native["sessionId"] {
             self.emit(
                 json!({"type":"thread_started","provider":self.spec.id,"sessionId":session_id}),
@@ -2435,7 +2546,7 @@ impl Session {
             .and_then(|p| p["nativeHandle"].as_str().or(p["sessionId"].as_str()))
             .map(str::to_owned);
         let history_only = omp && options["purpose"] == "history";
-        let before = if omp {
+        let before = if omp && !history_only {
             if let Some(path) = path.as_deref() {
                 crate::providers::api::native_file_revision(Path::new(path))
                     .await
@@ -2660,11 +2771,7 @@ impl Session {
         } else {
             json!({})
         };
-        let mode = if omp {
-            Some(config["modeId"].as_str().unwrap_or("full").to_string())
-        } else {
-            None
-        };
+        let mode = omp.then(|| launch::omp_mode(&config).to_owned());
         let mut mapper = Mapper::new(&spec.family, &spec.id);
         let bridged_tools = persistence
             .as_ref()
@@ -2692,11 +2799,14 @@ impl Session {
                 commands: None,
                 extension_results: HashMap::new(),
                 omp_compaction: None,
+                omp_reload: None,
                 features: Arc::from([]),
                 controls: omp_controls::SessionControls::from_history(&history_descriptor),
                 account: None,
                 usage_analytics: None,
                 account_command_available: false,
+                initializing_omp: omp && !history_only,
+                pending_account: None,
                 background_jobs: Vec::new(),
                 catalog_command_available: false,
                 models: None,
@@ -2826,17 +2936,19 @@ impl Session {
                 // Shown once the thread exists, after the provider has settled its state.
                 let mut warnings:Vec<String>=notice.into_iter().collect();
                 if omp {
-                    configure_message_updates(&runtime).await?;
-                    let cwd=config["cwd"].as_str().ok_or_else(||anyhow!("OMP requires cwd"))?;
-                    let env=launch::external_env(&inner.spec,&inner.context);
-                    let router=Router::register(runtime.clone(),&inner.context,Path::new(cwd),&env,&inner.spec.command,&config).await?;
-                    let identities=router.identities();
-                    let unavailable=router.unavailable_servers().to_vec();
-                    {let mut state=inner.state.lock().unwrap();state.bridged_tools=identities.clone();state.mapper.set_bridged_tools(&identities);}
-                    *inner.host_tools.lock().unwrap()=Some(router);
-                    warnings.extend(unavailable);
-                    subscribe(&runtime).await;
-                    inner.discover_account_bridge().await;
+                    let (router, ()) = tokio::join!(
+                        inner.register_omp_tools(&runtime, &config),
+                        subscribe(&runtime),
+                    );
+                    let router = router?;
+                    let identities = router.identities();
+                    warnings.extend_from_slice(router.unavailable_servers());
+                    {
+                        let mut state = inner.state.lock().unwrap();
+                        state.mapper.set_bridged_tools(&identities);
+                        state.bridged_tools = identities;
+                    }
+                    *inner.host_tools.lock().unwrap() = Some(router);
                     if path.is_some()
                         && let Some(active_ids) = omp_subagent_roster(&runtime, None).await
                     {
@@ -2862,6 +2974,7 @@ impl Session {
                 let session_id=inner.state.lock().unwrap().native["sessionId"].clone();
                 inner.emit(json!({"type":"thread_started","provider":inner.spec.id,"sessionId":session_id})).await?;
                 if omp {
+                    inner.install_omp_bridge(&runtime, 1);
                     let event = {
                         let state = inner.state.lock().unwrap();
                         let changed = restored_selection || (config["model"].is_string()
@@ -2969,19 +3082,17 @@ impl Session {
                     "Use /compact-cancel as a standalone Passession command.",
                 ));
             }
-            if name.eq_ignore_ascii_case("refresh") {
-                if !args.is_empty() || command.get("images").is_some() || behavior.is_some() {
-                    return Err(PromptDeliveryError::not_delivered("Usage: /refresh"));
+            if let Some(reload) = omp_controls::Reload::parse(name, args) {
+                if !omp_controls::standalone(&prompt) || behavior.is_some() {
+                    return Err(PromptDeliveryError::not_delivered(
+                        "Use OMP reload commands on their own, without attachments.",
+                    ));
                 }
-                // Keep OMP's own command_output (applied vs. already current).
-                let runtime = self
-                    .inner
-                    .runtime()
-                    .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
-                Inner::require_omp_builtin(&runtime, "refresh")
-                    .await
-                    .map_err(|error| PromptDeliveryError::not_delivered(error.to_string()))?;
-                command["message"] = json!("/refresh");
+                let not_sent =
+                    |error: anyhow::Error| PromptDeliveryError::not_delivered(error.to_string());
+                let reload = reload.map_err(not_sent)?;
+                let runtime = self.inner.runtime().map_err(not_sent)?;
+                command["message"] = json!(reload.message(&runtime).await.map_err(not_sent)?);
             }
         }
         command["type"] = json!("prompt");
@@ -3555,7 +3666,10 @@ impl AgentSession for Session {
         Ok(self.inner.state.lock().unwrap().info(self.provider()))
     }
     async fn available_modes(&self) -> Result<Vec<Value>> {
-        Ok(catalog::modes(self.inner.spec.family == "omp"))
+        Ok(catalog::modes(self.inner.spec.family == "omp")
+            .iter()
+            .map(|mode| json!(mode))
+            .collect())
     }
     async fn current_mode(&self) -> Result<Option<String>> {
         Ok(self.inner.state.lock().unwrap().mode.clone())
@@ -3567,7 +3681,7 @@ impl AgentSession for Session {
         if self.inner.spec.family != "omp" {
             bail!("Pi does not expose selectable modes");
         }
-        if !matches!(mode, "full" | "write" | "ask") {
+        if launch::omp_approval(mode).is_none() {
             bail!("Invalid OMP mode '{mode}'");
         }
         let _gate = self.inner.lock_operation().await?;
@@ -3778,6 +3892,7 @@ impl AgentSession for Session {
         }
         {
             let mut state = self.inner.state.lock().unwrap();
+            state.omp_reload = None;
             for (_, sender) in state.extension_results.drain() {
                 let _ = sender.send(Err(anyhow!("Pi session closed")));
             }
@@ -3797,22 +3912,26 @@ impl AgentSession for Session {
         Ok(())
     }
     async fn list_commands(&self) -> Result<Vec<Value>> {
-        {
+        if self.inner.spec.family == "omp" {
+            self.inner.load_omp_commands(None).await?;
             let state = self.inner.state.lock().unwrap();
-            if let Some(mut commands) = state.commands.clone() {
-                if state.account_command_available {
-                    state.controls.add_commands(&mut commands);
-                }
-                return Ok(commands);
+            let mut commands = state.commands.clone().context("OMP session changed")?;
+            if state.account_command_available {
+                state.controls.add_commands(&mut commands);
             }
+            return Ok(commands);
         }
-        let response=self.inner.runtime()?.request(json!({"type":if self.inner.spec.family=="omp"{"get_available_commands"}else{"get_commands"}})).await?;
+        let response = self
+            .inner
+            .runtime()?
+            .request(json!({"type":"get_commands"}))
+            .await?;
         Ok(catalog::commands(
             response["commands"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            self.inner.spec.family == "omp",
+            false,
         ))
     }
     async fn set_model(&self, model: Option<&str>) -> Result<()> {
@@ -4023,11 +4142,11 @@ impl AgentSession for Session {
         self: Arc<Self>,
         prompt: &Value,
     ) -> Option<futures_util::future::BoxFuture<'static, Result<()>>> {
-        let text = prompt.as_str()?;
-        let (name, args) = if self.inner.spec.family == "omp" {
-            omp_controls::slash(text)?
+        let omp = self.inner.spec.family == "omp";
+        let (name, args) = if omp {
+            omp_controls::operator_slash(prompt)?
         } else {
-            let text = text.trim().strip_prefix('/')?;
+            let text = prompt.as_str()?.trim().strip_prefix('/')?;
             let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
             (name, args.trim())
         };
@@ -4037,18 +4156,28 @@ impl AgentSession for Session {
             OmpControl,
             Prompt(&'static str),
         }
+        let standalone = !omp || omp_controls::standalone(prompt);
+        if omp && let Some(reload) = omp_controls::Reload::parse(name, args) {
+            return Some(Box::pin(async move {
+                ensure!(standalone, "Use OMP reload commands without attachments.");
+                self.inner.reload_omp(reload?).await
+            }));
+        }
         let name = name.to_lowercase();
         let command = match name.as_str() {
             "compact" => Command::Compact,
             "autocompact" => Command::AutoCompact,
-            name if self.inner.spec.family == "omp" && omp_controls::is_control(name, args) => {
-                Command::OmpControl
-            }
-            "steer" | "follow-up" if self.inner.spec.family == "omp" && !args.is_empty() => {
+            name if omp && omp_controls::is_control(name, args) => Command::OmpControl,
+            "steer" | "follow-up" if omp && !args.is_empty() => {
                 Command::Prompt(if name == "steer" { "steer" } else { "followUp" })
             }
             _ => return None,
         };
+        if !standalone {
+            return Some(Box::pin(async move {
+                bail!("Use /{name} without attachments.")
+            }));
+        }
         let args = args.to_owned();
         Some(Box::pin(async move {
             match command {
@@ -4132,6 +4261,11 @@ impl AgentSession for Session {
                 }
                 Command::OmpControl => self.command(&name, &args).await?,
                 Command::Prompt(behavior) => {
+                    if omp_controls::slash(&args)
+                        .is_some_and(|(name, _)| omp_controls::reload_name(name).is_some())
+                    {
+                        bail!("Use OMP reload commands on their own, not as queued messages.");
+                    }
                     let turn = self.inner.state.lock().unwrap().active.clone();
                     if turn.is_none() {
                         self.prompt(json!(args), json!({}), Some(behavior)).await?;
@@ -4159,24 +4293,24 @@ impl AgentSession for Session {
         }))
     }
     fn out_of_band_requires_order(&self, prompt: &Value) -> bool {
-        self.inner.spec.family == "omp"
-            && prompt
-                .as_str()
-                .and_then(omp_controls::slash)
-                .is_some_and(|(name, args)| {
-                    // These commands change the context, model or delivery of
-                    // the very next prompt. Never acknowledge ahead of the RPC.
-                    name.eq_ignore_ascii_case("queue")
-                        || if args.is_empty() {
-                            name.eq_ignore_ascii_case("clear")
-                                || name.eq_ignore_ascii_case("compact-cancel")
-                                || name.eq_ignore_ascii_case("next-model")
-                                || name.eq_ignore_ascii_case("next-thinking")
-                        } else {
-                            name.eq_ignore_ascii_case("steer")
-                                || name.eq_ignore_ascii_case("follow-up")
-                        }
-                })
+        if self.inner.spec.family != "omp" {
+            return false;
+        }
+        omp_controls::operator_slash(prompt).is_some_and(|(name, args)| {
+            // These commands change the context, model or delivery of
+            // the very next prompt. Never acknowledge ahead of the RPC.
+            omp_controls::reload_name(name).is_some()
+                || omp_controls::todo_edit(name, args)
+                || name.eq_ignore_ascii_case("queue")
+                || if args.is_empty() {
+                    name.eq_ignore_ascii_case("clear")
+                        || name.eq_ignore_ascii_case("compact-cancel")
+                        || name.eq_ignore_ascii_case("next-model")
+                        || name.eq_ignore_ascii_case("next-thinking")
+                } else {
+                    name.eq_ignore_ascii_case("steer") || name.eq_ignore_ascii_case("follow-up")
+                }
+        })
     }
 }
 

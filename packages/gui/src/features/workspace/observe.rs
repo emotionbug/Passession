@@ -11,13 +11,13 @@ use serde_json::Value;
 use super::rpc::{RpcError, message, payload, str_of};
 
 /// One item of an observation stream.
-#[derive(Debug, Clone)]
-pub enum ObsEvent {
+#[derive(Debug)]
+pub enum ObsEvent<'a> {
     /// The subscription snapshot (`subscriptionId`, snapshot fields). `restored` for every
     /// snapshot after a reconnect.
-    Snapshot { payload: Value, restored: bool },
+    Snapshot { payload: &'a Value, restored: bool },
     /// A routed subscription event message (`{type, payload}`).
-    Event(Value),
+    Event(&'a Value),
     /// The first start failed; the observation is over.
     Failed(RpcError),
     /// Re-subscribing after a reconnect failed (`subscription.error`).
@@ -48,54 +48,44 @@ impl Observation {
         }
     }
 
-    /// The items of this observation in one core event batch, in wire order.
-    pub fn take(&mut self, events: &[CoreEvent]) -> Vec<ObsEvent> {
-        let mut out = Vec::new();
-        if self.over {
-            return out;
+    pub fn receive<'a>(&mut self, event: &'a CoreEvent) -> Option<ObsEvent<'a>> {
+        if !observation_ids(event).any(|id| id == self.id) {
+            return None;
         }
-        for event in events {
-            match event {
-                CoreEvent::Response {
-                    request_id, result, ..
-                } if *request_id == self.id => match result {
-                    Ok(value) => out.push(ObsEvent::Snapshot {
-                        payload: payload(value).clone(),
-                        restored: false,
-                    }),
-                    Err(error) => {
-                        self.over = true;
-                        out.push(ObsEvent::Failed(RpcError {
-                            message: error.message.clone(),
-                            code: error.code.clone(),
-                            outcome_unknown: error.outcome_unknown,
-                        }));
-                    }
-                },
-                CoreEvent::HostEvent { host_id, event }
-                    if *host_id == self.host_id && routed_to(event, &self.id) =>
-                {
-                    match str_of(event, "type") {
-                        "subscription.restored" => out.push(ObsEvent::Snapshot {
-                            payload: payload(event).clone(),
-                            restored: true,
-                        }),
-                        "subscription.error" => {
-                            let body = payload(event);
-                            let text = str_of(body, "error");
-                            out.push(ObsEvent::RestoreFailed(text.to_owned()));
-                        }
-                        _ => out.push(ObsEvent::Event(event.clone())),
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
+        self.receive_addressed(event)
     }
 
-    pub fn is_over(&self) -> bool {
-        self.over
+    /// The caller selected this observation by id. Host updates still have to match
+    /// the owner; the core's response ids are unique across hosts.
+    pub(crate) fn receive_addressed<'a>(&mut self, event: &'a CoreEvent) -> Option<ObsEvent<'a>> {
+        if self.over {
+            return None;
+        }
+        match event {
+            CoreEvent::Response { result, .. } => Some(match result {
+                Ok(value) => ObsEvent::Snapshot {
+                    payload: payload(value),
+                    restored: false,
+                },
+                Err(error) => {
+                    self.over = true;
+                    ObsEvent::Failed(RpcError::from_core(error))
+                }
+            }),
+            CoreEvent::HostEvent { host_id, event } if *host_id == self.host_id => {
+                Some(match str_of(event, "type") {
+                    "subscription.restored" => ObsEvent::Snapshot {
+                        payload: payload(event),
+                        restored: true,
+                    },
+                    "subscription.error" => {
+                        ObsEvent::RestoreFailed(str_of(payload(event), "error").to_owned())
+                    }
+                    _ => ObsEvent::Event(event),
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -107,15 +97,21 @@ impl Drop for Observation {
     }
 }
 
-/// Whether a host event belongs to observation `id` (`observations` list or the
-/// `observationId` of restore notices).
-pub fn routed_to(event: &Value, id: &str) -> bool {
-    if event
-        .get("observations")
-        .and_then(Value::as_array)
-        .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
-    {
-        return true;
-    }
-    str_of(payload(event), "observationId") == id
+/// Restore notices may name the same stream in both the envelope and its payload.
+pub(crate) fn observation_ids(event: &CoreEvent) -> impl Iterator<Item = &str> {
+    let (ids, single): (&[Value], _) = match event {
+        CoreEvent::Response { request_id, .. } => (&[], Some(request_id.as_str())),
+        CoreEvent::HostEvent { event, .. } => (
+            event
+                .get("observations")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice),
+            payload(event).get("observationId").and_then(Value::as_str),
+        ),
+        _ => (&[], None),
+    };
+    ids.iter()
+        .filter_map(Value::as_str)
+        .filter(move |id| Some(*id) != single)
+        .chain(single)
 }

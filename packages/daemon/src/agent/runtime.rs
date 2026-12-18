@@ -42,9 +42,9 @@ impl AgentManager {
         env: BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, String>> {
         let app = self.app()?;
-        let request = json!({"agentId":id,"workspaceId":workspace.cloned().unwrap_or(Value::Null),"provider":config["provider"],"cwd":config["cwd"],"reason":reason,"purpose":purpose,"env":env});
-        let transformed = app.plugins.before("agent.session_open", request).await?;
-        serde_json::from_value::<BTreeMap<String, String>>(transformed["env"].clone())
+        let request = json!({"agentId":id,"workspaceId":workspace,"provider":config["provider"],"cwd":config["cwd"],"reason":reason,"purpose":purpose,"env":env});
+        let mut transformed = app.plugins.before("agent.session_open", request).await?;
+        serde_json::from_value::<BTreeMap<String, String>>(transformed["env"].take())
             .context("Invalid plugin session environment")
     }
     async fn open_context(
@@ -149,19 +149,20 @@ impl AgentManager {
         uuid::Uuid::parse_str(&id).context("createAgent: agentId must be a UUID")?;
         let lane = self.lane(&id).await;
         let _lane = lane.lock().await;
-        if self.agent_snapshot(&id).await?.is_some() {
+        if self.upload_owner_exists(&id).await? {
             bail!("Agent '{id}' already exists");
         }
         let app = self.app()?;
         if config["internal"] != true {
-            let mut request = json!({"config":config});
-            if let Some(env) = options.get("env") {
-                request["env"] = env.clone();
+            let mut request = json!({});
+            request["config"] = config;
+            if let Some(env) = options.get_mut("env") {
+                request["env"] = env.take();
             }
-            let transformed = app.plugins.before("agent.create", request).await?;
-            config = transformed["config"].clone();
-            if let Some(env) = transformed.get("env") {
-                options["env"] = env.clone();
+            let mut transformed = app.plugins.before("agent.create", request).await?;
+            config = transformed["config"].take();
+            if let Some(env) = transformed.get_mut("env") {
+                options["env"] = env.take();
             } else {
                 object(&mut options).remove("env");
             }
@@ -216,9 +217,9 @@ impl AgentManager {
                     env,
                 )
                 .await?;
-            let launch = self.launch_config(config.clone())?;
+            let launch = self.launch_config(config)?;
             let session = factory
-                .create_session(launch, context, options.clone(), cell.sink.clone())
+                .create_session(launch, context, options, cell.sink.clone())
                 .await?;
             let snapshot = self
                 .register_session(&id, &cell, session, None, false)
@@ -276,11 +277,10 @@ impl AgentManager {
         }
         self.drain_events(cell).await?;
         let capabilities = session.capabilities().clone();
-        let config = cell.data.lock().await.snapshot["config"].clone();
-        if config["mcpServers"]
-            .as_object()
-            .is_some_and(|servers| !servers.is_empty())
-            && capabilities["supportsMcpServers"] != true
+        if capabilities["supportsMcpServers"] != true
+            && cell.data.lock().await.snapshot["config"]["mcpServers"]
+                .as_object()
+                .is_some_and(|servers| !servers.is_empty())
         {
             bail!(
                 "Provider '{}' does not support MCP servers",
@@ -296,10 +296,13 @@ impl AgentManager {
             self.hydrate_history(id, cell, false).await?;
         }
         let _commit = cell.commit.lock().await;
-        if cell.data.lock().await.owner_ended {
-            bail!("Agent provider session ended during registration");
-        }
-        let mut snapshot = cell.data.lock().await.snapshot.clone();
+        let mut snapshot = {
+            let data = cell.data.lock().await;
+            if data.owner_ended {
+                bail!("Agent provider session ended during registration");
+            }
+            data.snapshot.clone()
+        };
         snapshot["capabilities"] = capabilities;
         snapshot["features"] = json!(session.features().as_ref());
         // The first inventory can arrive before the session is attached to the cell.
@@ -307,7 +310,7 @@ impl AgentManager {
         if !tasks.is_empty() {
             snapshot["liveProviderTasks"] = Value::Array(tasks);
         }
-        snapshot["availableModes"] = json!(modes);
+        snapshot["availableModes"] = Value::Array(modes);
         snapshot["currentModeId"] = json!(mode);
         if let Some(mode) = mode {
             snapshot["config"]["modeId"] = json!(mode);
@@ -326,7 +329,7 @@ impl AgentManager {
         }
         let permissions = session.pending_permissions();
         if !permissions.is_empty() {
-            snapshot["pendingPermissions"] = json!(permissions);
+            snapshot["pendingPermissions"] = Value::Array(permissions);
         }
         if snapshot["lifecycle"] == "initializing" {
             snapshot["lifecycle"] = json!("idle");
@@ -464,28 +467,28 @@ impl AgentManager {
         let (cell, receiver) = self.make_cell(id, record, false).await?;
         *cell.task.lock().await = Some(self.start_events(id, &cell, receiver));
         let result = async {
-            let context = self
-                .open_context(
-                    id,
-                    &config,
-                    workspace.as_ref(),
-                    reason,
-                    if history { "history" } else { "interactive" },
-                    env,
-                )
-                .await?;
-            let launch = self.launch_config(config)?;
+            let context = self.open_context(
+                id,
+                &config,
+                workspace.as_ref(),
+                reason,
+                if history { "history" } else { "interactive" },
+                env,
+            );
             let session = if let Some(handle) = handle.as_ref() {
-                let mut options = cell
-                    .read_timeline(move |timeline| {
-                        let mut options = resume_options(history, timeline)?;
-                        if draft && timeline.next_seq() == 1 && timeline.native_revision().is_none()
-                        {
-                            options["emptyOmpDraft"] = json!(true);
-                        }
-                        Ok(options)
-                    })
-                    .await?;
+                // The previous owner is closed and live events are staged. Read
+                // the checkpoint alongside launch hooks, before provider startup.
+                let checkpoint = cell.read_timeline(move |timeline| {
+                    let mut options = resume_options(history, timeline)?;
+                    if draft && timeline.next_seq() == 1 && timeline.native_revision().is_none() {
+                        options["emptyOmpDraft"] = json!(true);
+                    }
+                    Ok(options)
+                });
+                let (options, context) = tokio::join!(checkpoint, context);
+                let context = context?;
+                let launch = self.launch_config(config)?;
+                let mut options = options?;
                 // Only a caller's explicit replacement may override OMP's saved-model
                 // restore before RPC is ready. A stored setting or catalog default is not consent.
                 if !history
@@ -503,6 +506,8 @@ impl AgentManager {
                     .resume_session(handle.clone(), launch, context, options, cell.sink.clone())
                     .await?
             } else {
+                let context = context.await?;
+                let launch = self.launch_config(config)?;
                 let mut options = json!({"labels":record_labels,"workspaceId":workspace});
                 if let Some(owner) = &record_owner {
                     options["owner"] = owner.clone();
@@ -514,7 +519,8 @@ impl AgentManager {
                     .create_session(launch, context, options, cell.sink.clone())
                     .await?
             };
-            self.register_session(id, &cell, session, handle.clone(), handle.is_some())
+            let restoring = handle.is_some();
+            self.register_session(id, &cell, session, handle, restoring)
                 .await?;
             let needs_history = force_history || !cell.data.lock().await.history_primed;
             if needs_history {
@@ -567,7 +573,7 @@ impl AgentManager {
                 .await?;
             let imported = factory
                 .import_session(
-                    input.clone(),
+                    input,
                     self.launch_config(config.clone())?,
                     config,
                     context,
@@ -1256,7 +1262,16 @@ impl AgentManager {
                 let previous = data.snapshot.get("queuedMessages").cloned();
                 match event["messages"].as_array() {
                     Some(messages) if !messages.is_empty() && !data.owner_ended => {
-                        data.snapshot["queuedMessages"] = Value::Array(messages.clone());
+                        let mut queued = messages.clone();
+                        for message in &mut queued {
+                            if let Some((_, prompt)) = message["text"]
+                                .as_str()
+                                .and_then(crate::activity::fork::history_parts)
+                            {
+                                message["text"] = Value::String(prompt.to_owned());
+                            }
+                        }
+                        data.snapshot["queuedMessages"] = Value::Array(queued);
                     }
                     _ => {
                         object(&mut data.snapshot).remove("queuedMessages");
@@ -2627,6 +2642,67 @@ pub(super) mod tests {
             assert_eq!(snapshot["config"][field], expected);
             assert_eq!(snapshot["runtimeInfo"][field], expected);
         }
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_command_notification_excludes_attached_history() -> Result<()> {
+        let (_root, app, id) = omp_control_fixture(None).await?;
+        let manager = &app.agents;
+        let sent = manager
+            .send_immediate(
+                &json!({"kind":"owner"}),
+                &id,
+                json!({"text":"/next-thinking","clientMessageId":"with-history",
+                    "attachments":[{"type":"text","contextKind":"chat_history","text":"previous conversation"}]}),
+            )
+            .await?;
+        assert_eq!(sent["disposition"], "out_of_band");
+        let items = manager.timeline_items(&id).await?;
+        let notice = items
+            .iter()
+            .find(|item| item["clientMessageId"] == "with-history")
+            .unwrap();
+        assert_eq!(notice["message"], "/next-thinking");
+        assert!(items.iter().any(|item| {
+            item["level"] == "error"
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("without attachments"))
+        }));
+        manager.close_cell(&id, &manager.cell(&id).await?).await?;
+        app.providers.catalogs.shutdown().await;
+        app.transport.shutdown().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_reload_updates_the_context_before_accepting_the_next_prompt() -> Result<()> {
+        let (root, app, id) = omp_control_fixture(None).await?;
+        std::fs::write(root.path().join("reload-supported"), "")?;
+        let manager = &app.agents;
+        let sent = manager
+            .send_immediate(
+                &json!({"kind":"owner"}),
+                &id,
+                json!({"prompt":"/reload keep","clientMessageId":"hold"}),
+            )
+            .await?;
+        assert_eq!(sent["disposition"], "out_of_band");
+        let items = manager.timeline_items(&id).await?;
+        assert!(
+            items
+                .iter()
+                .any(|item| item["message"] == "/reload keep" && item["clientMessageId"] == "hold")
+        );
+        assert!(items.iter().any(|item| item["type"] == "notification"
+            && item["message"] == "Held for the warm prompt cache."));
+        assert!(manager.agent_snapshot(&id).await?.unwrap()["activeTurnId"].is_null());
         manager.close_cell(&id, &manager.cell(&id).await?).await?;
         app.providers.catalogs.shutdown().await;
         app.transport.shutdown().await?;

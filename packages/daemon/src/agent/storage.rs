@@ -40,6 +40,10 @@ pub(crate) async fn atomic_json(path: &Path, value: &Value) -> Result<()> {
 pub(super) async fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Persistent file has no parent")?;
     tokio::fs::create_dir_all(parent).await?;
+    atomic_bytes_in_directory(path, bytes).await
+}
+pub(super) async fn atomic_bytes_in_directory(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Persistent file has no parent")?;
     let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = async {
         let mut options = tokio::fs::OpenOptions::new();
@@ -62,7 +66,10 @@ pub(super) async fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 pub(super) async fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    tokio::fs::File::open(path).await?.sync_all().await?;
+    {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all()).await??;
+    }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
@@ -268,16 +275,18 @@ impl AgentStorage {
         provider: &str,
         handle: &str,
     ) -> Result<Vec<Value>> {
-        Ok(self
-            .list()
-            .await?
-            .into_iter()
+        let records = self.records().await?.read().await;
+        Ok(records
+            .order
+            .iter()
+            .filter_map(|id| records.values.get(id))
             .filter(|value| {
                 let p = &value["persistence"];
                 p["provider"].as_str() == Some(provider)
                     && (p["sessionId"].as_str() == Some(handle)
                         || p["nativeHandle"].as_str() == Some(handle))
             })
+            .cloned()
             .collect())
     }
     pub async fn find_by_daemon_execution(&self, owner: &Value) -> Result<Option<Value>> {
@@ -943,6 +952,25 @@ mod tests {
             records.execution_owners[&("d".into(), "new".into())],
             "other"
         );
+    }
+    #[tokio::test]
+    async fn provider_session_lookup_preserves_first_match_across_handle_aliases() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let storage = AgentStorage::new(home.path().to_owned());
+        for (id, provider, session, native) in [
+            ("z", "custom", "other", "target"),
+            ("b", "different", "target", "target"),
+            ("a", "custom", "target", "target"),
+        ] {
+            let mut agent = record(id);
+            agent["persistence"] =
+                json!({"provider":provider,"sessionId":session,"nativeHandle":native});
+            storage.upsert(agent).await?;
+        }
+        let matches = storage.list_by_provider_session("custom", "target").await?;
+        let ids: Vec<_> = matches.iter().map(|v| v["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["z", "a"]);
+        Ok(())
     }
     #[tokio::test]
     async fn concurrent_load_keeps_sorted_duplicate_winner_and_unchanged_files() -> Result<()> {

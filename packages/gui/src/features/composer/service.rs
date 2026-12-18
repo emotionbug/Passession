@@ -9,6 +9,7 @@ use super::attachments::{ImageImportError, SelectedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use super::blobs::StatFile;
 use super::blobs::{BlobJob, BlobResult, BlobStore};
+use super::creation::StartingChat;
 use super::drafts::*;
 use super::i18n::t;
 use super::json::*;
@@ -22,6 +23,7 @@ use psess_gui_platform::ClipboardImage;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
@@ -163,7 +165,7 @@ struct ProviderRequests {
 
 impl ProviderRequests {
     fn request(&mut self, host: &str, cwd: &str, send: impl FnOnce() -> String) -> String {
-        let cwd = cwd.trim().trim_end_matches('/');
+        let cwd = super::agent_form::provider_scope(cwd);
         if let Some(id) = self.hosts.get(host).and_then(|requests| requests.get(cwd)) {
             return id.clone();
         }
@@ -299,6 +301,12 @@ impl SentAttachments {
     }
 }
 
+struct Handoff {
+    // A preview from the new-session form cannot authorize sends or controls.
+    draft_sent: bool,
+    preview: Rc<StartingChat<'static>>,
+}
+
 pub struct ComposerService {
     pub(super) core: Option<CoreHandle>,
     pub drafts: DraftStore,
@@ -310,7 +318,7 @@ pub struct ComposerService {
     pub(super) active_sends: HashMap<String, String>,
     pub(super) creations: HashMap<String, super::creation::DraftCreation>,
     sent: VecDeque<SentAttachments>,
-    handoffs: HashSet<String>,
+    handoffs: HashMap<String, HashMap<String, Handoff>>,
     handoff_revision: u64,
     pub blobs: BlobStore,
     blob_owners: HashMap<u64, u64>,
@@ -341,7 +349,7 @@ impl ComposerService {
             active_sends: HashMap::new(),
             creations: HashMap::new(),
             sent: VecDeque::new(),
-            handoffs: HashSet::new(),
+            handoffs: HashMap::new(),
             handoff_revision: 0,
             blobs: BlobStore::new(state_keys::blob_dir()),
             blob_owners: HashMap::new(),
@@ -461,8 +469,8 @@ impl ComposerService {
     /// Flutter SentUserMessages.remember (64 entries).
     pub(super) fn remember_sent(&mut self, host: &str, agent_id: &str, message: &Value) {
         let id = s(get(message, "messageId"));
-        let images = list(get(message, "images"));
-        let attachments = list(get(message, "attachments"));
+        let images = list_ref(get(message, "images"));
+        let attachments = list_ref(get(message, "attachments"));
         if host.is_empty()
             || agent_id.is_empty()
             || id.is_empty()
@@ -470,12 +478,25 @@ impl ComposerService {
         {
             return;
         }
+        let mut content = json!({"images":images});
+        content["attachments"] = Value::Array(
+            attachments
+                .iter()
+                .map(|a| {
+                    if a["contextKind"] == "chat_history" {
+                        json!({"type":"text","contextKind":"chat_history","title":a["title"]})
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect(),
+        );
         self.sent.retain(|entry| !entry.matches(host, agent_id, id));
         self.sent.push_back(SentAttachments {
             host: host.to_owned(),
             agent: agent_id.to_owned(),
             message: id.to_owned(),
-            content: json!({"images": images, "attachments": attachments}),
+            content,
         });
         while self.sent.len() > 64 {
             self.sent.pop_front();
@@ -494,23 +515,59 @@ impl ComposerService {
             .map(|entry| entry.content.clone())
     }
 
-    fn handoff_key(host: &str, agent: &str) -> String {
-        serde_json::to_string(&json!([host, agent])).unwrap_or_default()
+    pub(super) fn mark_sent(&mut self, host: &str, agent: &str, preview: StartingChat<'_>) {
+        self.remember_handoff(host, agent, preview, true);
     }
 
-    pub(super) fn mark_sent(&mut self, host: &str, agent: &str) {
-        if !agent.is_empty() && self.handoffs.insert(Self::handoff_key(host, agent)) {
-            self.handoff_revision += 1;
-            self.bump();
-        }
+    pub(in crate::features) fn preview_new_session(
+        &mut self,
+        host: &str,
+        agent: &str,
+        preview: StartingChat<'_>,
+    ) {
+        self.remember_handoff(host, agent, preview, false);
+    }
+
+    fn remember_handoff(
+        &mut self,
+        host: &str,
+        agent: &str,
+        preview: StartingChat<'_>,
+        draft_sent: bool,
+    ) {
+        self.handoffs.entry(host.to_owned()).or_default().insert(
+            agent.to_owned(),
+            Handoff {
+                draft_sent,
+                preview: Rc::new(preview.into_owned()),
+            },
+        );
+        self.handoff_revision += 1;
+        self.bump();
     }
 
     pub fn handoff_active(&self, host: &str, agent: &str) -> bool {
-        !agent.is_empty() && self.handoffs.contains(&Self::handoff_key(host, agent))
+        self.handoffs
+            .get(host)
+            .and_then(|agents| agents.get(agent))
+            .is_some_and(|h| h.draft_sent)
+    }
+
+    pub(in crate::features) fn handoff_preview(
+        &self,
+        host: &str,
+        agent: &str,
+    ) -> Option<Rc<StartingChat<'static>>> {
+        Some(self.handoffs.get(host)?.get(agent)?.preview.clone())
     }
 
     pub fn clear_handoff(&mut self, host: &str, agent: &str) {
-        if self.handoffs.remove(&Self::handoff_key(host, agent)) {
+        if let Some(agents) = self.handoffs.get_mut(host)
+            && agents.remove(agent).is_some()
+        {
+            if agents.is_empty() {
+                self.handoffs.remove(host);
+            }
             self.handoff_revision += 1;
             self.bump();
         }
@@ -554,15 +611,20 @@ impl ComposerService {
                 _ => {}
             }
         }
-        for (host_id, info) in ui.server_infos.iter() {
-            let host = self.hosts.entry(host_id.clone()).or_default();
-            if host.server_info.is_null() {
-                host.server_info = info.clone();
+        // Bootstrap hosts that connected before this service existed. Later
+        // Connected events above already carry the updated server info.
+        if self.last_state.is_none() {
+            for (host_id, info) in ui.server_infos.iter() {
+                let host = self.hosts.entry(host_id.clone()).or_default();
+                if host.server_info.is_null() {
+                    host.server_info = info.clone();
+                }
             }
         }
-        // Initial status from state (hosts connected before the composer saw an event).
-        if self.last_state.as_ref().map(std::sync::Arc::as_ptr)
-            != Some(std::sync::Arc::as_ptr(&ui.state))
+        if self
+            .last_state
+            .as_ref()
+            .is_none_or(|state| !Arc::ptr_eq(state, &ui.state))
         {
             self.last_state = Some(ui.state.clone());
             for host in list_ref(get(&ui.state, "hosts")) {
@@ -570,7 +632,10 @@ impl ComposerService {
                 if id.is_empty() {
                     continue;
                 }
-                let entry = self.hosts.entry(id.to_owned()).or_default();
+                let entry = match self.hosts.get_mut(id) {
+                    Some(entry) => entry,
+                    None => self.hosts.entry(id.to_owned()).or_default(),
+                };
                 let connected = s(get(host, "status")) == "connected";
                 if entry.connected != connected && !touched_hosts.contains(id) {
                     entry.connected = connected;
@@ -640,9 +705,7 @@ impl ComposerService {
     /// Ordinary input stays local until the debounce fires. Delivery mutations still
     /// persist and wake delivery immediately; sends retain their explicit flush barrier.
     pub(super) fn after_mutation(&mut self) {
-        let changed = self.drafts.drain_changed();
-        let inbox = self.drafts.drain_inbox_changed();
-        if !changed.is_empty() || !inbox.is_empty() {
+        if self.drafts.drain_changed() {
             self.bump();
         }
         let delivery = self.drafts.drain_delivery_changed();
@@ -657,7 +720,7 @@ impl ComposerService {
         }
     }
 
-    fn save_pending(&mut self) {
+    pub(super) fn save_pending(&mut self) {
         if let Some(core) = &self.core {
             if let Some(payload) = self.drafts.take_save() {
                 core.save_state(&state_keys::drafts_save_key(), payload);
@@ -1102,10 +1165,8 @@ impl ComposerService {
             return;
         }
         let agent = s(get(receipt, "agentId"));
-        for key in self.drafts.agent_keys_for_server(host) {
-            if key_identity(&key).get(2).map(String::as_str) == Some(agent) {
-                self.drafts.apply_receipt(&key, receipt);
-            }
+        for key in self.drafts.delivery_keys(host, Some(agent)) {
+            self.drafts.apply_receipt(&key, receipt);
         }
     }
 
@@ -1182,6 +1243,85 @@ impl ComposerService {
 mod queue_recovery_tests {
     use super::*;
     use psess_gui_core::{CoreConfig, GuiCore};
+
+    #[test]
+    fn preview_cannot_grant_execution_or_expose_fork_context_to_another_host() {
+        let mut svc = ComposerService::new();
+        let message = json!({"initialPrompt":"내 질문","attachments":[
+            {"type":"text","contextKind":"chat_history","title":"History","text":"private reply"}
+        ]});
+        svc.preview_new_session("a", "agent", StartingChat::from_message(&message));
+        assert!(!svc.handoff_active("a", "agent"));
+        assert!(svc.handoff_preview("b", "agent").is_none());
+        let preview = svc.handoff_preview("a", "agent").unwrap();
+        assert_eq!(preview.prompt, "내 질문");
+        assert_eq!(preview.attachment, "History");
+        svc.mark_sent("b", "agent", StartingChat::from_message(&message));
+        svc.clear_handoff("a", "agent");
+        assert!(svc.handoff_preview("a", "agent").is_none());
+        assert!(svc.handoff_active("b", "agent"));
+    }
+
+    #[test]
+    fn fork_persists_the_original_request_with_its_key_before_any_rpc() {
+        use crate::features::composer::creation::{CreationStep, RunKind};
+        use crate::features::composer::{ComposerKind, ComposerTarget};
+        let dir = std::env::temp_dir().join(format!("psess-create-{}", uuid::Uuid::new_v4()));
+        let core = GuiCore::start(
+            CoreConfig {
+                state_dir: dir.join("state"),
+                daemon_home: Some(dir.join("daemon")),
+                default_endpoint: None,
+                tailnet_key_store: None,
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut svc = ComposerService::new();
+        svc.core = Some(core.handle());
+        svc.drafts.load(&json!({}));
+        let target = ComposerTarget {
+            host_id: "host".into(),
+            workspace_id: "workspace".into(),
+            id: "fork".into(),
+            kind: ComposerKind::Draft,
+            ..Default::default()
+        };
+        let key = target.draft_key();
+        let message = json!({"messageId":"first","text":"operator","attachments":[
+            {"type":"text","title":"History","contextKind":"chat_history","text":"context"}
+        ]});
+        svc.drafts
+            .update(&key, json!({"draft":true,"pending":message}));
+        svc.start_creation(&target, &key, None, message, json!({"provider":"custom"}));
+        let saved = svc.drafts.draft_snapshot(&key);
+        let frozen = &saved["creationRequest"];
+        assert!(saved["creationKey"].is_string());
+        assert_eq!(frozen["idempotencyKey"], saved["creationKey"]);
+        assert_eq!(frozen["initialPrompt"], "operator");
+        assert_eq!(frozen["clientMessageId"], "first");
+        assert_eq!(frozen["attachments"][0]["contextKind"], "chat_history");
+        assert!(
+            !svc.pending
+                .values()
+                .any(|p| matches!(p, Pending::Creation { .. }))
+        );
+        svc.drafts.update(&key, json!({"text":"later edit"}));
+        svc.creation_flushed(&key);
+        assert!(svc.pending.values().any(|p| matches!(
+            p,
+            Pending::Creation {
+                step: CreationStep::Submit(RunKind::Agent),
+                ..
+            }
+        )));
+        let after = svc.drafts.draft_snapshot(&key);
+        assert_eq!(after["creationRequest"], *frozen);
+        assert_eq!(after["text"], "later edit");
+        drop(svc);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn recovered_draft_keeps_local_uncertainty_but_not_other_devices_history() {
@@ -1559,6 +1699,13 @@ pub fn send_error_message(error: &Value) -> String {
 #[cfg(test)]
 mod provider_request_tests {
     use super::ProviderRequests;
+
+    #[test]
+    fn filesystem_root_does_not_join_the_default_directory_catalog() {
+        let mut requests = ProviderRequests::default();
+        requests.request("host", "", || "home".into());
+        assert_eq!(requests.request("host", "/", || "root".into()), "root");
+    }
 
     #[test]
     fn concurrent_consumers_share_one_response_id_per_scope() {

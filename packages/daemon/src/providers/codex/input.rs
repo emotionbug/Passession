@@ -47,7 +47,7 @@ pub(super) async fn turn_input(prompt: Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!(output))
+    Ok(Value::Array(output))
 }
 pub(super) fn output_schema(schema: &Value) -> Result<Value> {
     fn object(v: &Value) -> bool {

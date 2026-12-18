@@ -331,10 +331,10 @@ impl Widget for FilesPanel {
         if !self.explicit
             && let Some(target) = ui
                 .target
-                .clone()
+                .as_deref()
                 .filter(|t| t.kind == "files" || t.kind == "file")
         {
-            self.apply_target(cx, FilesTarget::from_panel(&target));
+            self.apply_target(cx, FilesTarget::from_panel(target));
         }
         self.resolve_cwd(cx, ui);
         let observing = self.visible && ui.activity.visible && ui.activity.app_active;

@@ -8,6 +8,7 @@
 //! after its baseline. A new connection admitted during an old refresh schedules one more
 //! pass. Only that pass reinstalls the directory feeds: there is no gap-free feed replay.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     sync::{
@@ -59,13 +60,21 @@ pub(crate) struct Directory {
     pub loading: bool,
     pub hydrating: BTreeSet<&'static str>,
     pub list_errors: BTreeMap<&'static str, CoreError>,
-    queued: Vec<Value>,
+    queued: DeferredUpdates,
     generations: HashMap<&'static str, String>,
     sequences: HashMap<&'static str, i64>,
     refresh_generation: Option<u64>,
     resync_pending: bool,
     resync: Option<tokio::task::AbortHandle>,
     pub maintenance: Option<String>,
+}
+
+#[derive(Default)]
+struct DeferredUpdates {
+    messages: Vec<Value>,
+    // A workspace removal may also change projects. Until that entry can run,
+    // neither list can overtake it, even if its own baseline is ready.
+    joint: bool,
 }
 
 enum RowSlots {
@@ -415,7 +424,7 @@ async fn refresh_once(core: &Rc<Core>, host: &Rc<Host>) {
         dir.hydrating.clear();
         dir.loading = false;
         if host.generation() != generation {
-            dir.queued.clear();
+            dir.queued = DeferredUpdates::default();
         }
     }
     drain(core, host);
@@ -483,7 +492,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         let mut dir = host.dir.borrow_mut();
         dir.list_errors.clear();
         dir.hydrating.extend(["project", "workspace", "agent"]);
-        dir.queued.clear();
+        dir.queued = DeferredUpdates::default();
     }
     // Explicit-event clients receive these broadcasts only while an owned feed is installed.
     // Establish it before baselines so updates during pagination are queued, not lost.
@@ -513,7 +522,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
     core.touch();
     let background = conn.supports("backgroundWorkspaces");
     let projects = hydrate_list(core, host, &conn, "project", async {
-        let snapshot = require_success(
+        let mut snapshot = require_success(
             conn.request(
                 json!({"type":"project.list.request"}),
                 "project.list.response",
@@ -525,10 +534,9 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
             "project.list.request",
         )?;
         if current() {
-            let rows = rows(&snapshot["projects"]);
+            let rows = take_rows(&mut snapshot["projects"]);
             let mut dir = host.dir.borrow_mut();
             dir.projects.replace(rows, "projectId");
-            dir.changed();
             cursor(&mut dir, "project", &snapshot);
         }
         Ok(())
@@ -545,9 +553,7 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         )
         .await?;
         if let Some(rows) = rows {
-            let mut dir = host.dir.borrow_mut();
-            dir.workspaces.replace(rows, "id");
-            dir.changed();
+            host.dir.borrow_mut().workspaces.replace(rows, "id");
         }
         Ok(())
     });
@@ -563,9 +569,11 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
         )
         .await?;
         if let Some(rows) = rows {
-            let mut dir = host.dir.borrow_mut();
-            dir.replace_agents(rows.iter().map(|row| Arc::new(agent_row(row))).collect());
-            dir.changed();
+            let agents = rows
+                .into_iter()
+                .map(|row| Arc::new(agent_row(row)))
+                .collect();
+            host.dir.borrow_mut().replace_agents(agents);
         }
         Ok(())
     });
@@ -589,24 +597,23 @@ async fn hydrate(core: &Rc<Core>, host: &Rc<Host>) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn rows(value: &Value) -> Vec<Value> {
-    value
-        .as_array()
-        .map(|rows| rows.iter().filter(|row| row.is_object()).cloned().collect())
-        .unwrap_or_default()
+fn take_rows(value: &mut Value) -> Vec<Value> {
+    let mut rows = value.as_array_mut().map(std::mem::take).unwrap_or_default();
+    rows.retain(Value::is_object);
+    rows
 }
 
 /// Flutter `_agentRow`: the agent object with its project and sync sequence.
-fn agent_row(entry: &Value) -> Value {
+fn agent_row(mut entry: Value) -> Value {
     let mut row = if entry["agent"].is_object() {
-        let mut row = entry["agent"].clone();
-        row["project"] = entry["project"].clone();
-        if let Some(seq) = entry.get("syncSeq") {
-            row["syncSeq"] = seq.clone();
+        let mut row = entry["agent"].take();
+        row["project"] = entry["project"].take();
+        if let Some(seq) = entry.get_mut("syncSeq") {
+            row["syncSeq"] = seq.take();
         }
         row
     } else {
-        entry.clone()
+        entry
     };
     // Only a live chat snapshot owns these controls; the offline directory
     // must not retain provider task tokens or extension UI.
@@ -684,13 +691,13 @@ async fn observed_pages(
         requests::release_observation(core, &id);
         return Ok(None);
     }
-    let snapshot = require_success(snapshot, request)?;
-    let mut rows = rows(&snapshot["entries"]);
-    let mut page = snapshot["pageInfo"].clone();
+    let mut snapshot = require_success(snapshot, request)?;
+    let mut rows = take_rows(&mut snapshot["entries"]);
+    let mut page = snapshot["pageInfo"].take();
     let mut seen = BTreeSet::new();
     while page["hasMore"] == true {
-        let next_cursor = page["nextCursor"].as_str().unwrap_or_default().to_owned();
-        if next_cursor.is_empty() || !seen.insert(next_cursor.clone()) {
+        let next_cursor = page["nextCursor"].as_str().unwrap_or_default();
+        if next_cursor.is_empty() || !seen.insert(next_cursor.to_owned()) {
             return Err(CoreError::new(
                 "DIRECTORY_CURSOR",
                 "Host returned an invalid directory cursor.",
@@ -701,7 +708,7 @@ async fn observed_pages(
         if background {
             message["includeBackground"] = true.into();
         }
-        let next = require_success(
+        let mut next = require_success(
             conn.request(
                 message,
                 response,
@@ -719,8 +726,8 @@ async fn observed_pages(
                 false,
             ));
         }
-        rows.extend(self::rows(&next["entries"]));
-        page = next["pageInfo"].clone();
+        rows.extend(take_rows(&mut next["entries"]));
+        page = next["pageInfo"].take();
     }
     if !current() {
         return Ok(None);
@@ -734,8 +741,8 @@ async fn observed_pages(
 
 fn drain(core: &Rc<Core>, host: &Rc<Host>) {
     let queued = std::mem::take(&mut host.dir.borrow_mut().queued);
-    for message in queued {
-        directory_event(core, host, &message);
+    for message in queued.messages {
+        directory_event(core, host, Cow::Owned(message));
     }
 }
 
@@ -790,7 +797,7 @@ pub(crate) fn on_message(core: &Rc<Core>, host: &Rc<Host>, _conn: &Rc<Conn>, mes
         | "script_status_update"
         | "agent_status"
         | "agent_permission_request"
-        | "agent_permission_resolved" => directory_event(core, host, message),
+        | "agent_permission_resolved" => directory_event(core, host, Cow::Borrowed(message)),
         _ => {}
     }
 }
@@ -820,31 +827,25 @@ pub(crate) fn sync_maintenance(core: &Rc<Core>, host: &Rc<Host>, info: &Value) {
     }
 }
 
-fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
+fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: Cow<'_, Value>) {
     let message_type = message["type"].as_str().unwrap_or_default();
     let kind = kind_of(message_type);
-    let project_joint = affects_project(message);
-    {
-        let mut dir = host.dir.borrow_mut();
-        // Workspace removals can also update project placement: keep that joint update behind
-        // both baselines without blocking unrelated agent events.
-        let has_earlier = dir.queued.iter().any(|queued| {
-            let queued_kind = kind_of(queued["type"].as_str().unwrap_or_default());
-            queued_kind == kind
-                || (kind == "project" && affects_project(queued))
-                || (project_joint && queued_kind == "project")
-        });
-        if has_earlier
-            || dir.hydrating.contains(kind)
-            || (project_joint && dir.hydrating.contains("project"))
-        {
-            dir.queued.push(message.clone());
-            return;
-        }
-    }
     let payload = &message["payload"];
     {
         let mut dir = host.dir.borrow_mut();
+        // Each baseline completion drains the queue in order. The only
+        // cross-list dependency is a workspace event that also touches projects.
+        if !dir.hydrating.is_empty() {
+            let joint = affects_project(&message);
+            if dir.hydrating.contains(kind)
+                || (joint && dir.hydrating.contains("project"))
+                || (dir.queued.joint && kind != "agent")
+            {
+                dir.queued.joint |= joint;
+                dir.queued.messages.push(message.into_owned());
+                return;
+            }
+        }
         let generation = payload["generation"].as_str();
         let seq = payload["seq"].as_f64().map(|s| s as i64).unwrap_or(0);
         if let (Some(generation), Some(known)) = (generation, dir.generations.get(kind))
@@ -858,7 +859,9 @@ fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
             return;
         }
         if let Some(generation) = generation {
-            dir.generations.insert(kind, generation.to_owned());
+            dir.generations
+                .entry(kind)
+                .or_insert_with(|| generation.to_owned());
         }
         if seq > 0 {
             dir.sequences.insert(kind, seq);
@@ -872,7 +875,11 @@ fn directory_event(core: &Rc<Core>, host: &Rc<Host>, message: &Value) {
                 if payload["kind"] == "remove" {
                     dir.remove_agent(&payload["agentId"])
                 } else {
-                    dir.upsert_agent(agent_row(payload))
+                    let entry = match message {
+                        Cow::Borrowed(_) => payload.clone(),
+                        Cow::Owned(mut message) => message["payload"].take(),
+                    };
+                    dir.upsert_agent(agent_row(entry))
                 }
             }
             "agent_status" => {
@@ -1188,7 +1195,7 @@ mod tests {
                     let before = host.dir.borrow_mut().snapshot();
                     let start = std::time::Instant::now();
                     for event in &events {
-                        directory_event(&core, &host, event);
+                        directory_event(&core, &host, Cow::Borrowed(event));
                     }
                     let after = host.dir.borrow_mut().snapshot();
                     samples.push(start.elapsed());
@@ -1253,7 +1260,11 @@ mod tests {
                 });
                 let snapshot = || host.dir.borrow_mut().snapshot();
                 let send = |kind, payload| {
-                    directory_event(&core, &host, &json!({"type":kind,"payload":payload}));
+                    directory_event(
+                        &core,
+                        &host,
+                        Cow::Owned(json!({"type":kind,"payload":payload})),
+                    );
                 };
                 let before = snapshot();
                 send("project.update", json!({"project":{"projectId":7}}));
@@ -1338,6 +1349,56 @@ mod tests {
                 assert_eq!(after.projects.len(), 3);
                 assert_eq!(after.projects[2]["projectId"], "new");
                 assert_eq!(replaced.projects[2]["name"], "duplicate");
+            })
+            .await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_joint_removal_orders_both_lists_but_not_agent_updates() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for blocked in ["project", "workspace"] {
+                    let (core, host) = test_host();
+                    host.dir.borrow_mut().hydrating.extend([blocked, "agent"]);
+                    let send = |kind, payload| {
+                        directory_event(
+                            &core,
+                            &host,
+                            Cow::Owned(json!({"type":kind,"payload":payload})),
+                        );
+                    };
+                    send(
+                        "workspace_update",
+                        json!({"kind":"remove","id":"w",
+                        "emptyProject":{"projectId":"p","name":"before"}}),
+                    );
+                    send(
+                        "project.update",
+                        json!({"project":{"projectId":"p","name":"after"}}),
+                    );
+                    send(
+                        "workspace_update",
+                        json!({"workspace":{"id":"w","name":"recreated"}}),
+                    );
+                    send(
+                        "agent_update",
+                        json!({"agent":{"id":"a"},"project":{"projectId":"p"}}),
+                    );
+                    host.dir.borrow_mut().hydrating.remove("agent");
+                    drain(&core, &host);
+                    {
+                        let dir = host.dir.borrow();
+                        assert!(dir.workspaces().is_empty() && dir.projects().is_empty());
+                        assert_eq!(dir.agents().next().unwrap()["project"]["projectId"], "p");
+                    }
+                    host.dir.borrow_mut().hydrating.remove(blocked);
+                    drain(&core, &host);
+                    let dir = host.dir.borrow();
+                    assert_eq!(dir.projects()[0]["name"], "after");
+                    assert_eq!(dir.workspaces()[0]["name"], "recreated");
+                    core.cancel.cancel();
+                }
             })
             .await;
     }
@@ -1469,7 +1530,7 @@ mod tests {
 
     #[test]
     fn agent_rows_carry_project_and_sync_sequence() {
-        let row = agent_row(&json!({"agent":{"id":"a"},"project":{"p":1},"syncSeq":4}));
+        let row = agent_row(json!({"agent":{"id":"a"},"project":{"p":1},"syncSeq":4}));
         assert_eq!(row, json!({"id":"a","project":{"p":1},"syncSeq":4}));
     }
 
@@ -1478,7 +1539,7 @@ mod tests {
         let update = json!({"agent":{"id":"a","runtimeInfo":{"provider":"omp","sessionId":"s",
             "extra":{"otherRuntimeField":"keep","ompExtensionUi":{"statuses":{"x":"live only"}}}
         }},"project":{"p":1},"syncSeq":4});
-        let row = agent_row(&update);
+        let row = agent_row(update.clone());
         assert_eq!(
             row["runtimeInfo"]["extra"],
             json!({"otherRuntimeField":"keep"})
@@ -1490,9 +1551,9 @@ mod tests {
     #[test]
     fn live_task_tokens_do_not_enter_the_directory_replica() {
         let entry = json!({"id":"a","liveProviderTasks":[{"token":"live"}]});
-        assert_eq!(agent_row(&entry), json!({"id":"a"}));
+        assert_eq!(agent_row(entry.clone()), json!({"id":"a"}));
         assert_eq!(
-            agent_row(&json!({"agent":entry})),
+            agent_row(json!({"agent":entry})),
             json!({"id":"a","project":null})
         );
     }

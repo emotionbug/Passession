@@ -2,10 +2,10 @@ use super::{
     permissions, projection,
     session::{CodexSession, State},
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
 #[derive(Default)]
 pub(super) struct LiveTurnItems {
@@ -105,87 +105,106 @@ impl State {
     }
 }
 
+// Orphaned child notifications replay after the spawn, with the original
+// frame's delta and source identity even for legacy event translations.
+#[derive(Default)]
+pub(super) struct Notification {
+    method: String,
+    params: Value,
+    source_id: Option<String>,
+    delta: bool,
+    exec_end: bool,
+}
+
 impl CodexSession {
-    pub(super) async fn handle_frame(&self, frame: Value) -> Result<()> {
+    pub(super) async fn handle_frame(&self, mut frame: Value) -> Result<()> {
         let _frames = self.frame_gate.lock().await;
-        let mut queue = VecDeque::from([frame]);
-        while let Some(frame) = queue.pop_front() {
-            let method = frame["method"]
-                .as_str()
-                .ok_or_else(|| anyhow!("Codex notification is missing its method"))?;
-            if let Some(id) = frame.get("id") {
-                if !(id.is_string() || id.is_i64()) {
-                    self.client
-                        .reject(
-                            id.clone(),
-                            "Codex server request IDs must be strings or integers",
-                        )
-                        .await?;
-                    continue;
-                }
-                let params = frame["params"].clone();
-                match permissions::request(&self.spec.id, id.clone(), method, params) {
-                    Ok(pending) => {
-                        let interrupted = {
-                            let s = self.state.lock().unwrap();
-                            pending.params["threadId"].as_str() == s.thread.as_deref()
-                                && pending.params["turnId"]
-                                    .as_str()
-                                    .is_some_and(|turn| s.interrupted.contains(turn))
-                        };
-                        if interrupted {
-                            self.client
-                                .reply(id.clone(), permissions::deny(&pending))
-                                .await?;
-                            continue;
-                        }
-                        let question = matches!(
-                            pending.method.as_str(),
-                            "item/tool/requestUserInput" | "tool/requestUserInput"
-                        );
-                        let timeline = if question {
-                            Some(permissions::question_timeline(&pending, None)?)
-                        } else {
-                            None
-                        };
-                        let request = pending.request.clone();
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .pending
-                            .insert(pending.id.clone(), pending);
-                        if let Some(item) = timeline {
-                            self.emit(json!({"type":"timeline","item":item})).await?;
-                        }
-                        self.emit(json!({"type":"permission_requested","request":request}))
-                            .await?;
-                    }
-                    Err(error) => self.client.reject(id.clone(), &error.to_string()).await?,
-                }
-                continue;
+        let Some(Value::String(method)) = frame.get_mut("method").map(Value::take) else {
+            bail!("Codex notification is missing its method")
+        };
+        let params = frame.get_mut("params").map(Value::take).unwrap_or_default();
+        if let Some(id) = frame.get_mut("id").map(Value::take) {
+            if !(id.is_string() || id.is_i64()) {
+                return self
+                    .client
+                    .reject(id, "Codex server request IDs must be strings or integers")
+                    .await;
             }
-            let source_id = frame["params"]["itemId"]
-                .as_str()
-                .or(frame["params"]["item"]["id"].as_str())
-                .map(str::to_owned);
-            let delta = method.ends_with("/delta") || method.ends_with("TextDelta");
-            let (mut events, replay) = self.notification(frame)?;
-            let updates = self.aggregate_children(&events, source_id.as_deref(), delta)?;
-            events.extend(updates);
+            let pending = match permissions::request(&self.spec.id, id.clone(), &method, params) {
+                Ok(pending) => pending,
+                Err(error) => return self.client.reject(id, &error.to_string()).await,
+            };
+            let interrupted = {
+                let s = self.state.lock().unwrap();
+                pending.params["threadId"].as_str() == s.thread.as_deref()
+                    && pending.params["turnId"]
+                        .as_str()
+                        .is_some_and(|turn| s.interrupted.contains(turn))
+            };
+            if interrupted {
+                return self.client.reply(id, permissions::deny(&pending)).await;
+            }
+            let question = matches!(
+                pending.method.as_str(),
+                "item/tool/requestUserInput" | "tool/requestUserInput"
+            );
+            let question_item = if question {
+                Some(permissions::question_timeline(&pending, None)?)
+            } else {
+                None
+            };
+            let mut event = json!({"type":"permission_requested"});
+            event["request"] = pending.request.clone();
+            self.state
+                .lock()
+                .unwrap()
+                .pending
+                .insert(pending.id.clone(), pending);
+            if let Some(item) = question_item {
+                self.emit(timeline(None, item)).await?;
+            }
+            return self.emit(event).await;
+        }
+        let Some(first) = Notification::new(method, params) else {
+            self.changed.notify_waiters();
+            return Ok(());
+        };
+        let mut queue = VecDeque::new();
+        let mut next = Some(first);
+        while let Some(mut notification) = next {
+            let mut events = self.notification(&mut notification, &mut queue)?;
+            if events
+                .iter()
+                .any(|event| event["type"] == "provider_subagent")
+            {
+                let updates = Self::aggregate(
+                    &mut self.state.lock().unwrap(),
+                    &events,
+                    notification.source_id.as_deref(),
+                    notification.delta,
+                )?;
+                events.extend(updates);
+            }
             self.changed.notify_waiters();
             for event in events {
                 self.emit(event).await?;
             }
-            queue.extend(replay);
+            next = queue.pop_front();
         }
         Ok(())
     }
-    fn notification(&self, frame: Value) -> Result<(Vec<Value>, Vec<Value>)> {
-        let original = frame["method"].as_str().unwrap_or("");
-        let mut method = original.to_owned();
-        let mut params = frame["params"].clone();
+}
+
+impl Notification {
+    fn new(mut method: String, mut params: Value) -> Option<Self> {
+        let source_id = params["itemId"]
+            .as_str()
+            .or_else(|| params["item"]["id"].as_str())
+            .map(str::to_owned);
+        let delta = method.ends_with("/delta") || method.ends_with("TextDelta");
+        let exec_end = method == "codex/event/exec_command_end";
         if method.starts_with("codex/event/") {
-            let message = params["msg"].clone();
+            let message = params.get_mut("msg").map(Value::take).unwrap_or_default();
             let thread = params
                 .get("threadId")
                 .or(params.get("thread_id"))
@@ -219,7 +238,7 @@ impl CodexSession {
                 }
                 "codex/event/item_started" | "codex/event/item_completed" => {
                     if projection::child_threads(&params["item"]).is_empty() {
-                        return Ok((vec![], vec![]));
+                        return None;
                     }
                     method = if method.ends_with("item_started") {
                         "item/started"
@@ -244,8 +263,12 @@ impl CodexSession {
                         "stdout",
                     ]
                     .iter()
-                    .find_map(|key| params.get(*key).filter(|v| !v.is_null()))
-                    .cloned()
+                    .find_map(|key| {
+                        params
+                            .get_mut(*key)
+                            .filter(|v| !v.is_null())
+                            .map(Value::take)
+                    })
                     .unwrap_or(Value::Null);
                     method = if done {
                         "item/completed"
@@ -253,11 +276,13 @@ impl CodexSession {
                         "item/started"
                     }
                     .into();
-                    params["item"] = json!({"type":"commandExecution","id":params["call_id"],
+                    let mut item = json!({"type":"commandExecution","id":params["call_id"],
                         "command":params["command"],"cwd":params["cwd"],
                         "status":if done{if failed{"failed"}else{"completed"}}else{"inProgress"},
-                        "exitCode":exit,"aggregatedOutput":output,"durationMs":params["duration_ms"],
+                        "exitCode":exit,"aggregatedOutput":null,"durationMs":params["duration_ms"],
                         "error":if failed{json!({"message":params["stderr"].as_str().unwrap_or("Command failed")})}else{Value::Null}});
+                    item["aggregatedOutput"] = output;
+                    params["item"] = item;
                 }
                 "codex/event/exec_command_output_delta" => {
                     method = "item/commandExecution/outputDelta".into();
@@ -271,7 +296,7 @@ impl CodexSession {
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok())
                         .unwrap_or_else(|| chunk.into());
-                    params["delta"] = json!(text);
+                    params["delta"] = text.into();
                 }
                 "codex/event/patch_apply_begin" | "codex/event/patch_apply_end" => {
                     let done = method.ends_with("_end");
@@ -281,15 +306,17 @@ impl CodexSession {
                         "item/started"
                     }
                     .into();
-                    params["item"] = json!({"type":"fileChange","id":params["call_id"],
-                        "changes":params["changes"],
+                    let mut item = json!({"type":"fileChange","id":params["call_id"],
+                        "changes":null,
                         "status":if done{if params["success"]==false{"failed"}else{"completed"}}else{"inProgress"},
                         "output":params["stdout"],
                         "error":if params["success"]==false{
                             json!({"message":params["stderr"].as_str().unwrap_or("Patch failed")})
                         }else{Value::Null}});
+                    item["changes"] = params["changes"].take();
+                    params["item"] = item;
                 }
-                "codex/event/turn_diff" => return Ok((vec![], vec![])),
+                "codex/event/turn_diff" => return None,
                 "codex/event/thread_rolled_back" => method = "thread/rolledBack".into(),
                 "codex/event/terminal_interaction" => {
                     method = "item/commandExecution/terminalInteraction".into();
@@ -302,14 +329,30 @@ impl CodexSession {
                 _ => {}
             }
         }
+        Some(Self {
+            method,
+            params,
+            source_id,
+            delta,
+            exec_end,
+        })
+    }
+}
+
+impl CodexSession {
+    fn notification(
+        &self,
+        notification: &mut Notification,
+        replay: &mut VecDeque<Notification>,
+    ) -> Result<Vec<Value>> {
+        let method = &notification.method;
+        let params = &mut notification.params;
         let mut s = self.state.lock().unwrap();
         let mut events = Vec::new();
-        let mut replay = Vec::new();
-        let thread = params["threadId"].as_str().map(str::to_owned);
-        let child = thread
-            .as_ref()
-            .filter(|id| s.thread.as_ref() != Some(*id))
-            .cloned();
+        let child = params["threadId"]
+            .as_str()
+            .filter(|id| s.thread.as_deref() != Some(*id))
+            .map(str::to_owned);
         // A stopped run's buffered frames must not acquire the replacement's
         // foreground ID. Moderation can still retract a previously shown reply.
         if child.is_none()
@@ -323,7 +366,7 @@ impl CodexSession {
             let child_update = matches!(method.as_str(), "item/started" | "item/completed")
                 && !projection::child_threads(&params["item"]).is_empty();
             if !correction && !child_update {
-                return Ok((events, replay));
+                return Ok(events);
             }
         }
         if let Some(id) = &child
@@ -340,10 +383,10 @@ impl CodexSession {
                 if pending.len() >= 128 {
                     bail!("Codex child thread '{id}' exceeded 128 unassociated events")
                 }
-                pending.push_back(frame);
-                return Ok((events, replay));
+                pending.push_back(std::mem::take(notification));
+                return Ok(events);
             } else if method == "thread/started" {
-                return Ok((events, replay));
+                return Ok(events);
             }
         }
         match method.as_str() {
@@ -352,7 +395,7 @@ impl CodexSession {
                     Some(id) => s.children[id]["status"] == "running",
                     None => s.foreground.is_some() || s.native_turn.is_some(),
                 };
-                if let Some(item) = error_notification(&params, active) {
+                if let Some(item) = error_notification(params, active) {
                     events.push(timeline(child.as_deref(), item));
                 }
             }
@@ -440,7 +483,7 @@ impl CodexSession {
                 }
                 if !s.closed
                     && let Some(event) =
-                        transport_close_event(&params, active, s.foreground.as_deref())
+                        transport_close_event(params, active, s.foreground.as_deref())
                 {
                     events.push(event);
                 }
@@ -479,7 +522,7 @@ impl CodexSession {
                 if let Some(id) = params["turn"]["id"].as_str() {
                     let key = child.as_deref().unwrap_or("");
                     if s.live_items.get(key).is_some_and(|turn| turn.id == id) {
-                        return Ok((events, replay));
+                        return Ok(events);
                     }
                     if let Some(previous) = s.live_items.insert(
                         key.into(),
@@ -530,14 +573,14 @@ impl CodexSession {
                             .as_deref()
                             .is_some_and(|id| Some(id) != native)
                     {
-                        return Ok((events, replay));
+                        return Ok(events);
                     }
                     if s.native_turn.is_none() && s.foreground.is_none() {
-                        return Ok((events, replay));
+                        return Ok(events);
                     }
                     if status == "interrupted" {
                         s.cancel_foreground(&self.spec.id, &mut events)?;
-                        return Ok((events, replay));
+                        return Ok(events);
                     }
                     for _ in s.compactions.drain() {
                         events.push(json!({"type":"timeline","item":{"type":"compaction","status":"completed"}}));
@@ -589,39 +632,48 @@ impl CodexSession {
             "item/agentMessage/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
-                let id = params["itemId"].as_str().unwrap_or("");
                 let reasoning = method != "item/agentMessage/delta";
-                let key = format!("{}:{id}", thread.as_deref().unwrap_or(""));
+                let key = format!(
+                    "{}:{}",
+                    params["threadId"].as_str().unwrap_or(""),
+                    params["itemId"].as_str().unwrap_or("")
+                );
                 if !reasoning
                     && (s.withheld_responses.contains_key(&key)
                         || LiveTurnItems::get(&mut s, child.as_deref(), &params["turnId"])
                             .is_some_and(|turn| turn.buffer_responses))
                 {
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
-                let delta = params["delta"].as_str().unwrap_or("");
-                let first = !s.text.contains_key(&key);
-                s.text.entry(key).or_default().push_str(delta);
-                let text = if !reasoning && first && s.assistant_boundary && child.is_none() {
+                let delta = take_delta(params);
+                let entry = s.text.entry(key);
+                let first = matches!(entry, Entry::Vacant(_));
+                entry.or_default().push_str(&delta);
+                let mut item = if reasoning {
+                    json!({"type":"reasoning"})
+                } else {
+                    json!({"type":"assistant_message","messageId":params["itemId"].as_str().unwrap_or("")})
+                };
+                item["text"] = if !reasoning && first && s.assistant_boundary && child.is_none() {
                     s.assistant_boundary = false;
-                    format!("\n\n---\n\n{delta}")
+                    format!("\n\n---\n\n{delta}").into()
                 } else {
                     delta.into()
-                };
-                let item = if reasoning {
-                    json!({"type":"reasoning","text":text})
-                } else {
-                    json!({"type":"assistant_message","messageId":id,"text":text})
                 };
                 events.push(timeline(child.as_deref(), item));
             }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
                 let id = params["itemId"].as_str().unwrap_or("");
-                let key = format!("{}:{id}", thread.as_deref().unwrap_or(""));
-                s.outputs
-                    .entry(key)
-                    .or_default()
-                    .push_str(params["delta"].as_str().unwrap_or(""));
+                let key = format!("{}:{id}", params["threadId"].as_str().unwrap_or(""));
+                let delta = take_delta(params);
+                match s.outputs.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(delta);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().push_str(&delta);
+                    }
+                }
             }
             "item/mcpToolCall/progress" => {
                 if let (Some(id), Some(message)) =
@@ -654,7 +706,7 @@ impl CodexSession {
                             text.push_str(delta);
                             plan_preview(id, text, "running")
                         }
-                        Some(None) => return Ok((events, replay)),
+                        Some(None) => return Ok(events),
                         None => {
                             turn.plan_previews.insert(id.into(), Some(delta.into()));
                             plan_preview(id, delta, "running")
@@ -664,19 +716,19 @@ impl CodexSession {
                 }
             }
             "item/started" | "item/completed" => {
-                let mut raw = params["item"].clone();
+                let mut raw = params.get_mut("item").map(Value::take).unwrap_or_default();
                 let id = raw["id"].as_str().unwrap_or("").to_owned();
                 let kind = raw["type"].as_str().unwrap_or("").to_owned();
                 let done = method == "item/completed";
-                let key = format!("{}:{id}", thread.as_deref().unwrap_or(""));
+                let key = format!("{}:{id}", params["threadId"].as_str().unwrap_or(""));
                 let dedup = format!("{}:{key}", if done { "end" } else { "start" });
-                if original == "codex/event/exec_command_end" {
+                if notification.exec_end {
                     if !s.completed.insert(format!("exec:{key}")) {
-                        return Ok((events, replay));
+                        return Ok(events);
                     }
                     s.completed.insert(dedup);
                 } else if !id.is_empty() && !s.completed.insert(dedup) {
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 let is_plan = matches!(kind.as_str(), "plan" | "Plan");
                 let is_mcp = matches!(kind.as_str(), "mcpToolCall" | "McpToolCall");
@@ -697,7 +749,7 @@ impl CodexSession {
                     }
                 }
                 if is_plan && !done {
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 let reported = projection::moderation_notice(&raw);
                 if let Some(message) = reported
@@ -717,7 +769,7 @@ impl CodexSession {
                             "agentMessage" | "reasoning" | "enteredReviewMode" | "exitedReviewMode"
                         ))
                 {
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 if let Some(message) = withheld {
                     s.text.remove(&key);
@@ -742,7 +794,7 @@ impl CodexSession {
                             "messageId":id,"turnId":turn,"item":item}),
                         );
                     }
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 if done
                     && child.is_none()
@@ -755,7 +807,7 @@ impl CodexSession {
                         s.compactions.remove(&key);
                         if s.completed_compactions > 0 {
                             s.completed_compactions -= 1;
-                            return Ok((events, replay));
+                            return Ok(events);
                         }
                         s.completed_compactions -= 1;
                     } else {
@@ -770,13 +822,14 @@ impl CodexSession {
                         }
                     }
                     events.push(timeline(child.as_deref(), item));
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 if let Some(output) = s.outputs.remove(&key) {
                     if raw["aggregatedOutput"].is_null() {
-                        raw["aggregatedOutput"] = json!(output);
+                        raw["aggregatedOutput"] = output.into();
                     }
-                    if raw["output"].is_null() {
+                    if matches!(kind.as_str(), "toolCall" | "tool_call") && raw["output"].is_null()
+                    {
                         raw["output"] = raw["aggregatedOutput"].clone();
                     }
                 }
@@ -796,10 +849,9 @@ impl CodexSession {
                             .captures(raw["aggregatedOutput"].as_str().unwrap_or(""))
                             .and_then(|capture| capture.get(1).map(|id| id.as_str().to_owned()))
                     });
-                    if let (Some(process), Some(command)) =
-                        (process, projection::command(&raw["command"]))
+                    if let Some(process) = process
+                        && let Some(command) = projection::command(&raw["command"])
                     {
-                        s.terminal_commands.insert(process.clone(), command.clone());
                         if let Some(pending) = s.terminal_pending.remove(&process) {
                             for mut event in pending {
                                 if event["type"] == "provider_subagent" {
@@ -810,6 +862,7 @@ impl CodexSession {
                                 events.push(event);
                             }
                         }
+                        s.terminal_commands.insert(process, command);
                     }
                 }
                 let cwd = s.config["cwd"].as_str();
@@ -935,7 +988,7 @@ impl CodexSession {
                             && !s.text.contains_key(&key)
                             && let Some(text) = item["text"].as_str()
                         {
-                            item["text"] = json!(format!("\n\n---\n\n{text}"));
+                            item["text"] = format!("\n\n---\n\n{text}").into();
                         }
                         s.assistant_boundary = done;
                     }
@@ -1048,7 +1101,7 @@ impl CodexSession {
                 let stdin = params["stdin"].as_str();
                 let key = format!("{}\0{}", process.unwrap_or(""), stdin.unwrap_or(""));
                 if !s.terminal_seen.insert(key) {
-                    return Ok((events, replay));
+                    return Ok(events);
                 }
                 s.terminal_ordinal += 1;
                 let base = process
@@ -1085,15 +1138,7 @@ impl CodexSession {
             }
             _ => tracing::debug!(method=%method,"Unmapped Codex notification"),
         }
-        Ok((events, replay))
-    }
-    fn aggregate_children(
-        &self,
-        events: &[Value],
-        source_id: Option<&str>,
-        delta: bool,
-    ) -> Result<Vec<Value>> {
-        Self::aggregate(&mut self.state.lock().unwrap(), events, source_id, delta)
+        Ok(events)
     }
     pub(super) fn aggregate(
         state: &mut State,
@@ -1122,7 +1167,7 @@ impl CodexSession {
                     // The child card already holds the full started item.
                     continue;
                 }
-                let item = update["item"].clone();
+                let item = &update["item"];
                 let key = item["messageId"]
                     .as_str()
                     .or(item["callId"].as_str())
@@ -1132,17 +1177,16 @@ impl CodexSession {
                 let items = state.child_items.entry(id.to_owned()).or_default();
                 // A recorded item from a previous session continues when the same
                 // native item reports again, with deltas or its full text.
-                let recorded = items
-                    .iter()
-                    .any(|(existing, item)| existing == &key && item["recorded"] == true);
                 if delta
-                    || recorded
                     || !matches!(
                         item["type"].as_str(),
                         Some("assistant_message" | "reasoning")
                     )
+                    || items
+                        .iter()
+                        .any(|(existing, item)| existing == &key && item["recorded"] == true)
                 {
-                    upsert_child_item(items, key, item, delta);
+                    upsert_child_item(items, key, item.clone(), delta);
                 }
             } else {
                 continue;
@@ -1159,54 +1203,58 @@ impl CodexSession {
                 if !visited.insert(id.clone()) {
                     break;
                 }
-                let Some(mut tool) = state.child_tools.get(&id).cloned() else {
+                let Some(tool) = state.child_tools.get(&id) else {
                     break;
                 };
-                let descriptor = state.children.get(&id).cloned().unwrap_or(Value::Null);
-                if !descriptor["status"].is_null() {
-                    tool["status"] = descriptor["status"].clone();
-                }
-                if tool["status"] == "failed" && tool["error"].is_null() {
-                    tool["error"] = json!({"message":"Sub-agent failed"});
-                }
+                let descriptor = state.children.get(&id).unwrap_or(&Value::Null);
                 let mut siblings: Vec<_> = state
                     .child_tools
                     .iter()
                     .filter(|(_, other)| other["callId"] == tool["callId"])
-                    .map(|(id, _)| id.clone())
+                    .map(|(id, _)| id)
                     .collect();
-                siblings.sort();
+                siblings.sort_unstable();
                 // Each native item renders its own lines; the card records which
                 // item produced which lines so a resumed session continues it.
                 let prefix = tool["callId"]
                     .as_str()
                     .and_then(|call| state.card_logs.get(call))
                     .filter(|log| !log.is_empty());
-                let mut lines = Vec::new();
+                let mut log = String::new();
                 let mut identities = Vec::new();
                 if let Some(prefix) = prefix {
                     identities.push(json!({"kind":"recorded","lines":prefix.split('\n').count()}));
-                    lines.push(prefix.clone());
+                    log.push_str(prefix);
                 }
-                for child in &siblings {
+                let options = json!({"labelAssistantMessages":true});
+                for child in siblings {
                     for (key, item) in state.child_items.get(child).into_iter().flatten() {
-                        let text = if item["type"] == "recorded" {
-                            item["text"].as_str().unwrap_or_default().to_owned()
+                        let start = log.len();
+                        if start != 0 {
+                            log.push('\n');
+                        }
+                        let text_start = log.len();
+                        if item["type"] == "recorded" {
+                            log.push_str(item["text"].as_str().unwrap_or_default());
                         } else {
-                            crate::activity::curate(
+                            // A single native item has no adjacent rows to merge.
+                            let entries = crate::activity::curate_projected(
                                 std::slice::from_ref(item),
-                                &json!({"labelAssistantMessages":true}),
-                            )?
-                            .iter()
-                            .filter_map(|entry| entry["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                        };
-                        if text.is_empty() {
+                                &options,
+                            )?;
+                            for (index, entry) in entries.iter().enumerate() {
+                                if index != 0 {
+                                    log.push('\n');
+                                }
+                                log.push_str(entry["text"].as_str().unwrap_or_default());
+                            }
+                        }
+                        if log.len() == text_start {
+                            log.truncate(start);
                             continue;
                         }
                         let mut identity = json!({"child":child,"key":key,"kind":item["type"],
-                            "lines":text.split('\n').count()});
+                            "lines":log[text_start..].split('\n').count()});
                         if matches!(
                             item["type"].as_str(),
                             Some("assistant_message" | "reasoning")
@@ -1218,12 +1266,18 @@ impl CodexSession {
                             }
                         }
                         identities.push(identity);
-                        lines.push(text);
                     }
                 }
-                tool["detail"]["log"] = json!(lines.join("\n"));
-                tool["metadata"]["subagentLog"] = json!(identities);
-                state.child_tools.insert(id.clone(), tool.clone());
+                let tool = state.child_tools.get_mut(&id).unwrap();
+                if !descriptor["status"].is_null() {
+                    tool["status"] = descriptor["status"].clone();
+                }
+                if tool["status"] == "failed" && tool["error"].is_null() {
+                    tool["error"] = json!({"message":"Sub-agent failed"});
+                }
+                tool["detail"]["log"] = log.into();
+                tool["metadata"]["subagentLog"] = Value::Array(identities);
+                let tool = tool.clone();
                 let parent = descriptor["parentSubagentId"].as_str().map(str::to_owned);
                 if let Some(parent) = parent {
                     let key = tool["callId"].as_str().unwrap_or(&id).to_owned();
@@ -1235,18 +1289,28 @@ impl CodexSession {
                     );
                     current = Some(parent);
                 } else {
-                    updates.push(json!({"type":"timeline","item":tool}));
+                    updates.push(timeline(None, tool));
                 }
             }
         }
         Ok(updates)
     }
 }
+fn take_delta(params: &mut Value) -> String {
+    match params.get_mut("delta").map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    }
+}
 fn timeline(child: Option<&str>, item: Value) -> Value {
     if let Some(child) = child {
-        json!({"type":"provider_subagent","event":{"type":"timeline","id":child,"item":item}})
+        let mut event = json!({"type":"provider_subagent","event":{"type":"timeline","id":child}});
+        event["event"]["item"] = item;
+        event
     } else {
-        json!({"type":"timeline","item":item})
+        let mut event = json!({"type":"timeline"});
+        event["item"] = item;
+        event
     }
 }
 fn plan_preview(id: &str, text: &str, status: &str) -> Value {
@@ -1296,9 +1360,12 @@ fn upsert_child_item(items: &mut Vec<(String, Value)>, key: String, mut item: Va
                 Some("assistant_message" | "reasoning")
             )
         {
-            let mut text = existing["text"].as_str().unwrap_or("").to_owned();
+            let mut text = match existing.get_mut("text").map(Value::take) {
+                Some(Value::String(text)) => text,
+                _ => String::new(),
+            };
             text.push_str(item["text"].as_str().unwrap_or(""));
-            item["text"] = json!(text);
+            item["text"] = text.into();
         }
         *existing = item;
     } else {

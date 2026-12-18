@@ -310,6 +310,14 @@ impl Timeline {
             bounded: false,
         }
     }
+    /// Batch inputs have no checkpoint, append indexes or timestamp requirement.
+    /// Keep the temporary projection read-only.
+    pub(crate) fn with_projected_rows<T>(rows: &[Value], read: impl FnOnce(&Self) -> T) -> T {
+        read(&Self {
+            rows: project_rows(rows),
+            ..Self::new()
+        })
+    }
     pub fn seed(options: &Value) -> Result<Self> {
         let mut timeline = Self::new();
         if let Some(epoch) = options["epoch"].as_str() {
@@ -404,15 +412,14 @@ impl Timeline {
     /// Projects `row` into the resident tail and returns the affected
     /// position. A stored identity outside the tail is merged by `storage`.
     fn append_row(&mut self, row: Value) -> usize {
-        self.append_row_with(row, |_, _| {})
+        self.append_canonical(canonical(row), |_, _| {})
     }
 
-    fn append_row_with(
+    fn append_canonical(
         &mut self,
-        row: Value,
+        entry: Value,
         before_text_merge: impl FnOnce(usize, &Value),
     ) -> usize {
-        let entry = canonical(row);
         if self.min_seq == 0 {
             self.min_seq = num(&entry, "seqStart");
         }

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- OMP 19.7.1 agents support `/reload`, including `tree` for live subagents and `keep` to preserve the prompt cache. `/refresh` and `/reload-plugins` still work without interrupting the conversation.
+- OMP tool approvals appear below the call they control, including the enclosing Eval or Bash call for nested tools. `psess inspect` shows the call IDs so you can tell simultaneous requests apart.
+
+### Fixed
+
+- A single-line system instruction that matches a workspace file name stays literal when OMP starts or reloads.
+- OMP usage now distinguishes the 5-hour and weekly limits on an omp pass instead of showing both as **omp pass**. Custom usage windows also sort by their reported period, even when their names don't identify the period.
+- OMP's `/todo` hint now includes the actions reported by the installed runtime, such as `copy`, `export`, and `import`, alongside Passession's task editor.
+- Codex keeps native model names and applies the selected model's supported reasoning levels and speed options. Switching models no longer carries an unsupported reasoning level into the next turn.
+- Claude Code can report new model versions without them being mistaken for earlier releases. Claude settings and weekly usage also recognize more model families.
+- Custom model lists now honor the same approval mode restrictions as the built-in catalogs for older Codex versions and Claude on Bedrock or Vertex.
+- Codex now lists models from every catalog page. Switching models keeps compatible reasoning settings and removes speed options the new model cannot use.
+- The composer and New Session use the provider's current defaults when a saved option is no longer offered. Late replies from a previous model or workspace no longer replace the current controls.
+- Claude Code keeps configured model IDs and the context limit reported by the running session. New models can offer their own reasoning levels.
+- OMP commands no longer include attached conversation history in notifications. Commands that need to run alone reject attachments without interrupting the current turn.
+- Suggested replies now distinguish a session error from a normal answer and suggest another check after edits following a failed test.
+- Forking a long chat reads only the history needed for the new draft. After sending, the new chat replaces the empty fork tab. The previous conversation stays in a Chat history attachment instead of filling your message, including when you reopen the chat.
+
 ## 0.13.77 - 2026-12-17
 
 ### Changed

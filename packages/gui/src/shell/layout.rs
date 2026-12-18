@@ -3,10 +3,11 @@
 //! persisted as layout v2 JSON (byte-compatible with the Flutter client).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::{Value, json};
 
-use crate::common::{LayoutSnapshot, PaneSnapshot, PanelTarget, json as j};
+use crate::common::{LayoutSnapshot, PaneSnapshot, PanelTarget, TabTargets, json as j};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactDestination {
@@ -84,22 +85,32 @@ impl Node {
     }
 
     pub fn pane(&self, id: &str) -> Option<&Pane> {
-        self.panes().into_iter().find(|pane| pane.id == id)
+        match self {
+            Node::Pane(pane) => (pane.id == id).then_some(pane),
+            Node::Split { first, second, .. } => first.pane(id).or_else(|| second.pane(id)),
+        }
     }
 
     fn pane_mut(&mut self, id: &str) -> Option<&mut Pane> {
-        self.panes_mut().into_iter().find(|pane| pane.id == id)
+        match self {
+            Node::Pane(pane) => (pane.id == id).then_some(pane),
+            Node::Split { first, second, .. } => first.pane_mut(id).or_else(|| second.pane_mut(id)),
+        }
     }
 
     pub fn contains_pane(&self, id: &str) -> bool {
         self.pane(id).is_some()
     }
 
+    fn first_pane(&self) -> &Pane {
+        match self {
+            Node::Pane(pane) => pane,
+            Node::Split { first, .. } => first.first_pane(),
+        }
+    }
+
     fn first_pane_id(&self) -> String {
-        self.panes()
-            .first()
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| MAIN_PANE.to_string())
+        self.first_pane().id.clone()
     }
 
     fn last_pane_id(&self) -> String {
@@ -157,7 +168,7 @@ pub fn is_detail_kind(kind: &str) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct Layout {
-    pub tabs: Vec<PanelTarget>,
+    pub tabs: TabTargets,
     pub tree: Node,
     pub focused_pane: String,
     pub maximized_pane: Option<String>,
@@ -184,7 +195,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            tabs: Vec::new(),
+            tabs: TabTargets::default(),
             tree: Node::Pane(Pane {
                 id: MAIN_PANE.to_string(),
                 tabs: Vec::new(),
@@ -214,7 +225,7 @@ fn new_id() -> String {
 
 impl Layout {
     pub fn target(&self, key: &str) -> Option<&PanelTarget> {
-        self.tabs.iter().find(|tab| tab.key() == key)
+        self.tabs.get(key).map(Rc::as_ref)
     }
 
     pub fn panes(&self) -> Vec<&Pane> {
@@ -222,12 +233,9 @@ impl Layout {
     }
 
     pub fn focused(&self) -> &Pane {
-        let panes = self.tree.panes();
-        panes
-            .iter()
-            .find(|pane| pane.id == self.focused_pane)
-            .copied()
-            .unwrap_or(panes[0])
+        self.tree
+            .pane(&self.focused_pane)
+            .unwrap_or_else(|| self.tree.first_pane())
     }
 
     fn focused_id(&self) -> String {
@@ -280,11 +288,9 @@ impl Layout {
         self.revision += 1;
     }
 
-    fn upsert(&mut self, target: PanelTarget) {
-        let key = target.key();
-        match self.tabs.iter_mut().find(|tab| tab.key() == key) {
-            Some(existing) => *existing = target,
-            None => self.tabs.push(target),
+    fn upsert(&mut self, key: &str, target: PanelTarget) {
+        if self.target(key) != Some(&target) {
+            Rc::make_mut(&mut self.tabs).insert(key.to_owned(), Rc::new(target));
         }
     }
 
@@ -297,7 +303,7 @@ impl Layout {
             .selected
             .clone()
             .filter(|opener| is_detail_kind(&target.kind) && *opener != key);
-        self.upsert(target);
+        self.upsert(&key, target);
         if let Some(opener) = opener {
             self.set_opener(&key, opener);
         }
@@ -361,7 +367,7 @@ impl Layout {
             return;
         }
         let key = target.key();
-        self.upsert(target);
+        self.upsert(&key, target);
         for pane in self.tree.panes_mut() {
             remove_from_pane(pane, &key);
         }
@@ -679,12 +685,11 @@ impl Layout {
             return;
         }
         let next = target.key();
+        self.upsert(&next, target);
         if next == key {
-            self.upsert(target);
             self.changed();
             return;
         }
-        self.upsert(target);
         for pane in self.tree.panes_mut() {
             pane.tabs.retain(|k| *k != next);
             if let Some(slot) = pane.tabs.iter_mut().find(|k| *k == key) {
@@ -703,7 +708,7 @@ impl Layout {
                 self.focus_explorer(&next);
             }
         }
-        self.tabs.retain(|tab| tab.key() != key);
+        Rc::make_mut(&mut self.tabs).shift_remove(key);
         // `transferReplacedTabParent`.
         let opener = self.openers.remove(key).filter(|opener| *opener != next);
         let opened: Vec<String> = self
@@ -848,7 +853,7 @@ impl Layout {
         if self.selected_explorer.as_deref() == Some(key) {
             self.selected_explorer = self.explorer_tabs.last().cloned();
         }
-        self.tabs.retain(|tab| tab.key() != key);
+        Rc::make_mut(&mut self.tabs).shift_remove(key);
         if shown
             && let Some(opener) = opener
             && let Some(pane_id) = self.pane_of(&opener)
@@ -866,28 +871,22 @@ impl Layout {
         if old_id == new_id {
             return keys;
         }
-        for tab in self.tabs.iter().filter(|tab| tab.server_id == old_id) {
-            keys.insert(tab.key(), tab.copy_with_server(new_id).key());
+        for (key, tab) in self.tabs.iter().filter(|(_, tab)| tab.server_id == old_id) {
+            keys.insert(key.clone(), tab.key_on(new_id));
         }
         if keys.is_empty() {
             return keys;
         }
         // A resolved address can already be open in another pane. Remove its
         // alias before rewriting keys so one root can never occupy two slots.
-        let existing: HashSet<_> = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.server_id == new_id)
-            .map(PanelTarget::key)
-            .collect();
         let focus = self
             .focused()
             .selected
             .as_ref()
             .and_then(|k| keys.get(k))
-            .filter(|k| existing.contains(*k));
+            .filter(|k| self.tabs.contains_key(*k));
         for (old, next) in &keys {
-            if existing.contains(next) {
+            if self.tabs.contains_key(next) {
                 if self.selected_explorer.as_ref() == Some(old) {
                     self.selected_explorer = Some(next.clone());
                 }
@@ -897,9 +896,18 @@ impl Layout {
         if let Some(key) = focus {
             self.select_tab(key);
         }
-        for tab in self.tabs.iter_mut().filter(|tab| tab.server_id == old_id) {
-            tab.server_id = new_id.to_owned();
-        }
+        let tabs = Rc::make_mut(&mut self.tabs);
+        *tabs = std::mem::take(tabs)
+            .into_iter()
+            .map(|(key, mut tab)| {
+                if let Some(next) = keys.get(&key) {
+                    Rc::make_mut(&mut tab).server_id = new_id.to_owned();
+                    (next.clone(), tab)
+                } else {
+                    (key, tab)
+                }
+            })
+            .collect();
         let map = |key: &mut String| {
             if let Some(next) = keys.get(key) {
                 *key = next.clone();
@@ -940,15 +948,13 @@ impl Layout {
     /// `_restoreLayout`.
     pub fn restore(saved: &Value) -> Layout {
         let mut layout = Layout::default();
+        let tabs = Rc::make_mut(&mut layout.tabs);
         for raw in j::array(saved, "tabs") {
             let target = PanelTarget::from_json(raw);
-            let key = target.key();
-            if !layout.tabs.iter().any(|t| t.key() == key) {
-                layout.tabs.push(target);
-            }
+            tabs.entry(target.key()).or_insert_with(|| Rc::new(target));
         }
-        let mut seen: Vec<String> = Vec::new();
-        fn restore_node(node: &Value, layout: &Layout, seen: &mut Vec<String>) -> Node {
+        let mut seen = HashSet::with_capacity(tabs.len());
+        fn restore_node<'a>(node: &'a Value, layout: &Layout, seen: &mut HashSet<&'a str>) -> Node {
             if j::text(node, "kind") == "split" {
                 let ratio = j::number(node, "ratio")
                     .map(|r| r.clamp(0.1, 0.9))
@@ -972,8 +978,7 @@ impl Layout {
             }
             let mut keys = Vec::new();
             for key in j::array(node, "tabs").iter().filter_map(Value::as_str) {
-                if layout.target(key).is_some() && !seen.iter().any(|s| s == key) {
-                    seen.push(key.to_string());
+                if layout.tabs.contains_key(key) && seen.insert(key) {
                     keys.push(key.to_string());
                 }
             }
@@ -1007,9 +1012,8 @@ impl Layout {
         {
             if layout.target(key).is_some_and(|target| {
                 !matches!(target.kind.as_str(), "agent" | "draft" | "new_tab")
-            }) && !seen.iter().any(|s| s == key)
+            }) && seen.insert(key)
             {
-                seen.push(key.to_string());
                 layout.explorer_tabs.push(key.to_string());
             }
         }
@@ -1024,12 +1028,11 @@ impl Layout {
         if let Some(key) = layout.selected_explorer.clone() {
             layout.focus_explorer(&key);
         }
-        let unplaced: Vec<String> = layout
+        let unplaced = layout
             .tabs
-            .iter()
-            .map(PanelTarget::key)
-            .filter(|key| !seen.contains(key))
-            .collect();
+            .keys()
+            .filter(|key| !seen.contains(key.as_str()))
+            .cloned();
         let focused_id = layout.focused_id();
         if let Some(pane) = layout.tree.pane_mut(&focused_id) {
             pane.tabs.extend(unplaced);
@@ -1065,7 +1068,7 @@ impl Layout {
     pub fn to_json(&self) -> Value {
         let mut saved = json!({
             "version": 2,
-            "tabs": self.tabs.iter().map(PanelTarget::to_json).collect::<Vec<_>>(),
+            "tabs": self.tabs.values().map(|tab| tab.to_json()).collect::<Vec<_>>(),
             "tree": self.tree.to_json(),
             "focusedPane": self.focused_pane,
             "explorerTabs": self.explorer_tabs,
@@ -1082,6 +1085,7 @@ impl Layout {
     }
 
     pub fn snapshot(&self) -> LayoutSnapshot {
+        let focused = self.focused();
         LayoutSnapshot {
             tabs: self.tabs.clone(),
             panes: self
@@ -1094,8 +1098,8 @@ impl Layout {
                     selected: pane.selected.clone(),
                 })
                 .collect(),
-            focused_pane: self.focused_id(),
-            selected: self.focused().selected.clone(),
+            focused_pane: focused.id.clone(),
+            selected: focused.selected.clone(),
             explorer_tabs: self.explorer_tabs.clone(),
             selected_explorer: self.selected_explorer.clone(),
         }
@@ -1489,6 +1493,30 @@ mod tests {
         layout.replace_tab(&owner, agent("must-not-open"));
         assert_eq!(layout.to_json(), before);
         assert_eq!(layout.navigation_serial, serial);
+    }
+
+    #[test]
+    fn duplicate_restore_and_rekey_keep_first_placement_and_old_snapshots() {
+        let first = file("한 글/%.rs").with_title("original");
+        let key = first.key();
+        let b = agent("b");
+        let mut layout = Layout::restore(&json!({
+            "tabs": [first.to_json(), b.to_json(), first.clone().with_title("duplicate").to_json()],
+            "tree": {"id":"main", "tabs":[key, key], "selected":key},
+            "explorerTabs":[key, "missing"]
+        }));
+        assert_eq!(layout.focused().tabs, [key.clone(), b.key()]);
+        assert!(layout.explorer_tabs.is_empty());
+        let snapshot = layout.snapshot();
+        assert_eq!(snapshot.selected_target(), Some(&first));
+        let renamed = first.clone().with_title("renamed");
+        layout.replace_tab(&key, renamed.clone());
+        layout.remap_server("srv", "remote");
+        assert!(layout.target(&key).is_none());
+        assert_eq!(layout.selected(), Some(&renamed.copy_with_server("remote")));
+        assert_eq!(snapshot.selected_target(), Some(&first));
+        assert_eq!(layout.to_json()["tabs"][0]["title"], "renamed");
+        assert_eq!(layout.to_json()["tabs"][1]["id"], "b");
     }
 
     #[test]

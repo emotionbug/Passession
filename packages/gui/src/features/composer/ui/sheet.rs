@@ -222,15 +222,16 @@ impl SheetState {
         };
         let runtime = &ctl.agent.agent["runtimeInfo"];
         let mut config = pending.clone();
-        if runtime["model"] == pending["model"]
-            && let Some(levels) = runtime
+        // A sheet can outlive the model change. Do not import options or
+        // reasoning from the previous model while the switch is pending.
+        if runtime["model"] == pending["model"] {
+            if let Some(levels) = runtime
                 .pointer("/extra/ompThinkingOptions")
                 .filter(|v| v.is_array())
-        {
-            // An open sheet can outlive the model-change RPC. Refresh the
-            // options once the new model is confirmed, not before.
-            config["_ompThinkingOptions"] = levels.clone();
-            if config["thinkingOptionId"].is_null() {
+            {
+                config["_ompThinkingOptions"] = levels.clone();
+            }
+            if config.get("thinkingOptionId").is_none() && runtime["thinkingOptionId"].is_string() {
                 config["thinkingOptionId"] = runtime["thinkingOptionId"].clone();
             }
         }
@@ -821,6 +822,20 @@ mod tests {
         .into();
         sheet.build(&ctl, "", true, &picks);
         assert!(sheet.rows.is_empty());
+    }
+
+    #[test]
+    fn pending_model_waits_for_its_own_reasoning_selection() {
+        let mut ctl = Controller::new(0);
+        let active = |model, effort| json!({"provider":"codex","runtimeInfo":{"model":model,"thinkingOptionId":effort}});
+        ctl.agent.agent = active("previous", "high").into();
+        let mut sheet = SheetState::new(&ctl);
+        sheet.config = Some(json!({"provider":"codex","model":"next"}));
+        assert!(sheet.config(&ctl)["thinkingOptionId"].is_null());
+        ctl.agent.agent = active("next", "low").into();
+        assert_eq!(sheet.config(&ctl)["thinkingOptionId"], "low");
+        sheet.config.as_mut().unwrap()["thinkingOptionId"] = json!("medium");
+        assert_eq!(sheet.config(&ctl)["thinkingOptionId"], "medium");
     }
 
     #[test]

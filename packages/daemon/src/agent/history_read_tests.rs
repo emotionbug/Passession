@@ -62,6 +62,41 @@ async fn store_agent(app: &Arc<AppState>, id: &str, cwd: &Path, items: &[Value])
 }
 
 #[tokio::test]
+async fn fork_from_saved_response_works_while_the_provider_is_unavailable() {
+    let (root, app) = fixture().await;
+    let manager = &app.agents;
+    let epoch = store_agent(&app, PARENT, root.path(), &messages(4)).await;
+    let fork = manager
+        .fork_context(PARENT, &json!({"boundaryCursor":{"epoch":epoch,"seq":2}}))
+        .await
+        .unwrap();
+    assert_eq!(fork["itemCount"], 2);
+    let body = fork["attachment"]["text"].as_str().unwrap();
+    assert!(body.contains("[Assistant] message 0\n[Assistant] message 1"));
+    assert!(!body.contains("message 2"));
+    let by_message = manager
+        .fork_context(PARENT, &json!({"boundaryMessageId":"m1"}))
+        .await
+        .unwrap();
+    assert_eq!(fork["boundaryCursor"], json!({"epoch":epoch,"seq":2}));
+    assert_eq!(by_message["boundaryMessageId"], "m1");
+    assert_eq!(by_message["itemCount"], fork["itemCount"]);
+    assert_eq!(by_message["attachment"], fork["attachment"]);
+    let handoff = manager
+        .fork_context(
+            PARENT,
+            &json!({"structuredHandoff":true,"boundaryMessageId":"m1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff["itemCount"], 2);
+    assert_eq!(handoff["handoff"]["nativeOmp"], false);
+    assert!(!handoff.to_string().contains("message 2"));
+    assert!(manager.preparations.status(PARENT).is_none());
+    assert!(!manager.agents.read().await.contains_key(PARENT));
+}
+
+#[tokio::test]
 async fn model_activity_observations_never_start_retained_or_missing_providers() {
     let (root, app) = fixture().await;
     let manager = &app.agents;
@@ -541,7 +576,10 @@ async fn lagged_subscription_recovers_healthy_timeline_after_corrupt_checkpoint(
         panic!("expected timeline subscription response");
     };
     let response: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(response["message"]["type"], "agent.timeline.set_subscription.response");
+    assert_eq!(
+        response["message"]["type"],
+        "agent.timeline.set_subscription.response"
+    );
     let replacement = tokio::time::timeout(Duration::from_secs(2), output.recv())
         .await
         .unwrap()
@@ -1521,7 +1559,10 @@ fn child_replay_reads_only_the_opened_child() {
             child_replay(events, "a", HistoryCoverage::Complete)
                 .into_iter()
                 .map(Ok),
-            timeline::SubagentReplay::Child { id: "a", authoritative: true },
+            timeline::SubagentReplay::Child {
+                id: "a",
+                authoritative: true,
+            },
         )
         .unwrap();
     assert!(

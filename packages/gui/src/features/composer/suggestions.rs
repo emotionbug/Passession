@@ -79,7 +79,17 @@ pub(crate) fn recent_activity(timeline: &[Rc<Value>]) -> Option<Activity> {
         match s(get(item, "type")) {
             "user_message" => break,
             "error" if latest_tool.is_none() && !answer => return Some(Activity::Problem),
-            "assistant_message" => answer |= !s(get(item, "text")).trim().is_empty(),
+            "assistant_message" => {
+                let text = s(&item["text"]).trim();
+                if !answer
+                    && latest_tool.is_none()
+                    && item["daemonOwned"] == true
+                    && text.starts_with("[System Error] ")
+                {
+                    return Some(Activity::Problem);
+                }
+                answer |= !text.is_empty();
+            }
             "todo" => {
                 plan.get_or_insert_with(|| {
                     get(item, "items").as_array().is_some_and(|tasks| {
@@ -120,10 +130,12 @@ pub(crate) fn recent_activity(timeline: &[Rc<Value>]) -> Option<Activity> {
             _ => {}
         }
     }
-    if latest_tool == Some(false) || latest_check == Some(false) {
+    if latest_tool == Some(false) {
         Some(Activity::Problem)
     } else if changed_since_check {
         Some(Activity::Changes)
+    } else if latest_check == Some(false) {
+        Some(Activity::Problem)
     } else if latest_check == Some(true) {
         Some(Activity::Checked)
     } else if plan == Some(true) {
@@ -136,20 +148,36 @@ pub(crate) fn recent_activity(timeline: &[Rc<Value>]) -> Option<Activity> {
 }
 
 fn verification_command(command: &str) -> bool {
-    command.split_ascii_whitespace().take(32).any(|token| {
-        matches!(
-            token,
-            "test"
-                | "tests"
-                | "nextest"
-                | "pytest"
-                | "jest"
-                | "vitest"
-                | "ctest"
-                | "lint"
-                | "clippy"
-                | "check"
-        )
+    // Only a test program or runner subcommand counts, never a mention in
+    // search results, a path, or the arguments to a different command.
+    command.split([';', '&', '|', '\n']).take(32).any(|part| {
+        let mut words = part.split_ascii_whitespace().take(32);
+        let Some(program) = words.find(|word| !word.contains('=')) else {
+            return false;
+        };
+        let program = program.rsplit('/').next().unwrap_or_default();
+        match program {
+            "pytest" | "jest" | "vitest" | "ctest" => true,
+            "python" | "python3" => words.next() == Some("-m") && words.next() == Some("pytest"),
+            "cargo" | "go" | "dotnet" | "make" | "npm" | "pnpm" | "yarn" | "bun" | "npx" | "uv" => {
+                let subcommand = words.find(|word| !word.starts_with(['-', '+']) && *word != "run");
+                matches!(
+                    subcommand,
+                    Some(
+                        "test"
+                            | "tests"
+                            | "nextest"
+                            | "pytest"
+                            | "jest"
+                            | "vitest"
+                            | "lint"
+                            | "clippy"
+                            | "check"
+                    )
+                )
+            }
+            _ => false,
+        }
     })
 }
 
@@ -288,6 +316,48 @@ mod tests {
             json!({"type":"tool_call", "status":"completed", "detail":{"type":"write"}}),
         ]);
         assert_eq!(recent_activity(&rows).unwrap().replies()[0], Reply::Verify);
+    }
+
+    #[test]
+    fn system_failures_are_not_mistaken_for_answers_or_quoted_errors() {
+        let error = "[System Error] Provider exited mid-message";
+        let mut rows = timeline(vec![
+            json!({"type":"assistant_message","daemonOwned":true,"text":error}),
+        ]);
+        assert_eq!(
+            recent_activity(&rows).unwrap().replies()[0],
+            Reply::Investigate
+        );
+        rows.extend(timeline(vec![
+            json!({"type":"assistant_message","text":error}),
+        ]));
+        assert_eq!(recent_activity(&rows).unwrap().replies()[0], Reply::Explain);
+    }
+
+    #[test]
+    fn edits_after_failed_checks_need_a_real_rerun_not_a_mention_of_tests() {
+        let command = |text| {
+            json!({"type":"tool_call","status":"completed",
+            "detail":{"type":"shell","command":text,"exitCode":0}})
+        };
+        let mut rows = timeline(vec![
+            json!({"type":"tool_call","status":"failed",
+                "detail":{"type":"shell","command":"cargo test","exitCode":1}}),
+            json!({"type":"tool_call","status":"completed","detail":{"type":"patch"}}),
+            command("ls tests"),
+            command("echo test"),
+            command("rg check src"),
+        ]);
+        assert_eq!(recent_activity(&rows).unwrap().replies()[0], Reply::Verify);
+        for rerun in [
+            "cd app && npm run test",
+            "CI=1 /usr/bin/cargo check",
+            "python -m pytest",
+        ] {
+            rows.push(Rc::new(json!({"item":command(rerun)})));
+            assert_eq!(recent_activity(&rows).unwrap().replies()[0], Reply::Review);
+            rows.pop();
+        }
     }
 
     #[test]

@@ -30,8 +30,8 @@ fn status_order(value: &Value) -> u8 {
         _ => 255,
     }
 }
-fn list_item(snapshot: &Value) -> Value {
-    let mut item = json!({"shortId":text(snapshot,"id").unwrap_or("").chars().take(7).collect::<String>(),"model":snapshot["runtimeInfo"].get("model").filter(|v|!v.is_null()).unwrap_or(&snapshot["model"]),"archivedAt":snapshot["archivedAt"],"requiresAttention":snapshot["requiresAttention"]==true,"attentionReason":snapshot["attentionReason"],"attentionTimestamp":snapshot["attentionTimestamp"]});
+fn list_item(mut snapshot: Value) -> Value {
+    let mut item = json!({"shortId":text(&snapshot,"id").unwrap_or("").chars().take(7).collect::<String>(),"model":snapshot["runtimeInfo"].get("model").filter(|v|!v.is_null()).unwrap_or(&snapshot["model"]),"archivedAt":snapshot["archivedAt"],"requiresAttention":snapshot["requiresAttention"]==true,"attentionReason":snapshot["attentionReason"],"attentionTimestamp":snapshot["attentionTimestamp"]});
     for key in [
         "id",
         "title",
@@ -45,7 +45,7 @@ fn list_item(snapshot: &Value) -> Value {
         "lastUserMessageAt",
         "labels",
     ] {
-        item[key] = snapshot.get(key).cloned().unwrap_or(Value::Null);
+        item[key] = snapshot.get_mut(key).map(Value::take).unwrap_or(Value::Null);
     }
     if snapshot["providerUnavailable"] == true {
         item["providerUnavailable"] = json!(true);
@@ -100,7 +100,7 @@ pub fn select_agent_list_items(agents: Vec<Value>, options: &Value) -> Result<Ve
     }
     items.sort_unstable_by_key(|(key, _)| *key);
     Ok(items
-        .iter()
+        .into_iter()
         .map(|(_, snapshot)| list_item(snapshot))
         .collect())
 }
@@ -179,30 +179,28 @@ impl AgentManager {
     pub(super) async fn read_item_view<T: Send + 'static>(
         &self,
         id: &str,
-        read: impl FnOnce(&Timeline) -> Result<T> + Send + Copy + 'static,
+        read: impl FnOnce(&Timeline) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        use std::ops::ControlFlow;
         if let Ok(cell) = self.cell(id).await {
             return cell.read_timeline(read).await;
         }
         let path = self.timeline_path(id)?;
-        let id_owned = id.to_owned();
-        let saved = tokio::task::spawn_blocking(move || {
-            if !Timeline::checkpoint_exists(&path, &id_owned)? {
-                return Ok(None);
+        let saved_id = id.to_owned();
+        let saved = tokio::task::spawn_blocking(move || -> Result<_> {
+            if Timeline::checkpoint_exists(&path, &saved_id)? {
+                let saved = Timeline::open_saved(&path, &saved_id)?;
+                if saved.next_seq() > 1 {
+                    return Ok(ControlFlow::Break(read(&saved)?));
+                }
             }
-            let saved = Timeline::open_saved(&path, &id_owned)?;
-            if saved.next_seq() > 1 {
-                read(&saved).map(Some)
-            } else {
-                Ok(None)
-            }
+            Ok(ControlFlow::Continue(read))
         })
         .await??;
-        if let Some(value) = saved {
-            return Ok(value);
+        match saved {
+            ControlFlow::Break(value) => Ok(value),
+            ControlFlow::Continue(read) => self.timeline_cell(id).await?.read_timeline(read).await,
         }
-        let cell = self.timeline_cell(id).await?;
-        cell.read_timeline(read).await
     }
     pub async fn timeline_search(&self, id: &str, options: &Value) -> Result<Value> {
         let options = options.clone();
@@ -262,9 +260,10 @@ impl AgentManager {
         crate::activity::curate_projected(&self.timeline_items(id).await?, options)
     }
     pub async fn fork_context(&self, id: &str, options: &Value) -> Result<Value> {
-        let cell = self.timeline_cell(id).await?;
-        let snapshot = cell.data.lock().await.snapshot.clone();
-        let options = options.clone();
+        let snapshot = self
+            .agent_snapshot(id)
+            .await?
+            .ok_or_else(|| anyhow!("Unknown agent '{id}'"))?;
         let native_omp = if options["structuredHandoff"] == true
             && snapshot["archivedAt"].is_null()
             && let Some(provider) = text(&snapshot, "provider")
@@ -276,9 +275,16 @@ impl AgentManager {
         } else {
             false
         };
-        cell.read_timeline(move |timeline| {
-            let input = json!({"agentTitle":snapshot["title"],"cwd":snapshot["cwd"],"structuredHandoff":options["structuredHandoff"],"boundaryMessageId":options["boundaryMessageId"],"cursorBoundary":options.get("boundaryCursor").filter(|v|!v.is_null()).map(|cursor|json!({"cursor":cursor,"timelineEpoch":timeline.epoch()}))});
-            let mut result = crate::activity::build_projected_fork_context(&input, &timeline.all_rows()?)?;
+        let mut input = json!({"agentTitle":snapshot["title"],"cwd":snapshot["cwd"],
+            "structuredHandoff":options["structuredHandoff"],"boundaryMessageId":options["boundaryMessageId"]});
+        if !options["boundaryCursor"].is_null() {
+            input["cursorBoundary"] = json!({"cursor":options["boundaryCursor"]});
+        }
+        self.read_item_view(id, move |timeline| {
+            if let Some(boundary) = input.get_mut("cursorBoundary") {
+                boundary["timelineEpoch"] = json!(timeline.epoch());
+            }
+            let mut result = crate::activity::build_projected_fork_context(&input, timeline)?;
             if result["handoff"].is_object() {
                 result["handoff"]["nativeOmp"] = json!(native_omp);
             }
@@ -543,11 +549,20 @@ impl AgentManager {
         provider.list_features(&config).await
     }
     pub async fn import_sessions(&self, options: &Value) -> Result<Value> {
+        let listing = self.recent_provider_sessions(options).await?;
+        let mut result = json!({});
+        result["entries"] = Value::Array(listing.sessions.clone());
+        result["sessions"] = Value::Array(listing.sessions);
+        result["filteredAlreadyImportedCount"] = Value::from(listing.filtered);
+        result["providerErrors"] = Value::Array(listing.errors);
+        Ok(result)
+    }
+    pub(super) async fn recent_provider_sessions(&self, options: &Value) -> Result<SessionListings> {
         let app = self.app()?;
         let filter = options["providers"].as_array();
         let limit = options["limit"].as_u64().unwrap_or(20) as usize;
         let stored = self.list_snapshots().await?;
-        let mut imported = HashSet::new();
+        let mut imported = HashMap::<String, ImportedHandles>::new();
         let since = match options.get("since") {
             Some(value) if !value.is_null() && value != "" => {
                 let value = value.as_str().ok_or_else(|| {
@@ -563,31 +578,30 @@ impl AgentManager {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
-        let mut imported_sessions = HashSet::new();
-        for record in &stored {
+        for record in stored {
             if record["archivedAt"].is_string() {
                 continue;
             }
-            if let Some(provider) = text(record, "provider") {
+            if let Some(provider) = text(&record, "provider") {
                 if filter.is_some_and(|filter| {
                     !filter.iter().any(|value| value.as_str() == Some(provider))
                 }) {
                     continue;
                 }
+                let handles = imported.entry(provider.to_owned()).or_default();
                 if let Some(handle) = text(&record["persistence"], "sessionId") {
-                    imported_sessions.insert((provider.to_owned(), handle.to_owned()));
+                    handles.sessions.insert(handle.to_owned());
                 }
-                for key in ["sessionId", "nativeHandle"] {
-                    if let Some(handle) = text(&record["persistence"], key) {
-                        imported.insert((provider.to_owned(), handle.to_owned()));
-                    }
+                if let Some(handle) = text(&record["persistence"], "nativeHandle") {
+                    handles.native.insert(handle.to_owned());
                 }
             }
         }
         let listing_limit = if search.is_some() {
             500
         } else {
-            limit.saturating_add(imported_sessions.len())
+            let imported_sessions = imported.values().map(|handles| handles.sessions.len()).sum();
+            limit.saturating_add(imported_sessions)
         };
         let mut query = json!({"limit":listing_limit});
         if let Some(cwd) = options.get("cwd") {
@@ -635,14 +649,13 @@ impl AgentManager {
                 Err(error) => listing.error(id, error.to_string()),
             }
         }
-        let SessionListings {
-            mut sessions,
-            errors,
-        } = listing;
         if let Some(query) = &search {
-            sessions.retain(|session| {
-                let cwd = session["cwd"].as_str().unwrap().replace('\\', "/");
-                let basename = cwd.rsplit('/').find(|part| !part.is_empty()).unwrap_or("");
+            listing.sessions.retain(|session| {
+                let cwd = session["cwd"].as_str().unwrap();
+                let basename = cwd
+                    .rsplit(['/', '\\'])
+                    .find(|part| !part.is_empty())
+                    .unwrap_or("");
                 ["title", "firstPromptPreview", "lastPromptPreview"]
                     .iter()
                     .filter_map(|key| text(session, key))
@@ -650,12 +663,12 @@ impl AgentManager {
                     .any(|value| value.to_lowercase().contains(query))
             });
         }
-        sessions
-            .sort_by(|a, b| timestamp(&b["lastActivityAt"]).cmp(&timestamp(&a["lastActivityAt"])));
-        sessions.truncate(listing_limit);
+        listing
+            .sessions
+            .sort_by_cached_key(|session| std::cmp::Reverse(timestamp(&session["lastActivityAt"])));
+        listing.sessions.truncate(listing_limit);
         let mut entries = Vec::new();
-        let mut filtered = 0;
-        for session in sessions {
+        for session in listing.sessions {
             if let Some(cwd) = text(options, "cwd")
                 && !same_cwd(
                     Path::new(cwd),
@@ -675,19 +688,18 @@ impl AgentManager {
             }) {
                 continue;
             }
-            if imported.contains(&(
-                session["provider"].as_str().unwrap().to_owned(),
-                session["providerHandleId"].as_str().unwrap().to_owned(),
-            )) {
-                filtered += 1;
-                continue;
+            let provider = session["provider"].as_str().unwrap();
+            let handle = session["providerHandleId"].as_str().unwrap();
+            if imported.get(provider).is_some_and(|handles| {
+                handles.sessions.contains(handle) || handles.native.contains(handle)
+            }) {
+                listing.filtered += 1;
+            } else if entries.len() < limit {
+                entries.push(session);
             }
-            entries.push(session);
         }
-        entries.truncate(limit);
-        Ok(
-            json!({"entries":entries,"sessions":entries,"filteredAlreadyImportedCount":filtered,"providerErrors":errors}),
-        )
+        listing.sessions = entries;
+        Ok(listing)
     }
     pub async fn import_provider_session(&self, actor: &Value, mut input: Value) -> Result<Value> {
         let provider = text(&input, "providerId")
@@ -768,11 +780,53 @@ impl AgentManager {
     }
 }
 #[derive(Default)]
-struct SessionListings {
+struct ImportedHandles {
+    sessions: HashSet<String>,
+    native: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct SessionListings {
     sessions: Vec<Value>,
     errors: Vec<Value>,
+    filtered: usize,
 }
 impl SessionListings {
+    pub(super) fn into_wire(self) -> Value {
+        let entries = self
+            .sessions
+            .into_iter()
+            .map(|mut session| {
+                Value::Object(
+                    [
+                        "providerId",
+                        "providerLabel",
+                        "providerHandleId",
+                        "cwd",
+                        "title",
+                        "firstPromptPreview",
+                        "lastPromptPreview",
+                        "lastActivityAt",
+                    ]
+                    .into_iter()
+                    .filter_map(|key| {
+                        session.get_mut(key).map(|value| (key.to_owned(), value.take()))
+                    })
+                    .collect(),
+                )
+            })
+            .collect();
+        let mut payload = json!({});
+        payload["entries"] = Value::Array(entries);
+        if self.filtered > 0 {
+            payload["filteredAlreadyImportedCount"] = Value::from(self.filtered);
+        }
+        if !self.errors.is_empty() {
+            payload["providerErrors"] = Value::Array(self.errors);
+        }
+        payload
+    }
+
     fn error(&mut self, provider: &str, message: String) {
         self.errors
             .push(json!({"provider":provider,"message":message}));
@@ -853,6 +907,36 @@ mod tests {
             [
                 json!({"provider":"first","message":"Invalid providerHandleId in provider session row 1"})
             ]
+        );
+    }
+
+    #[test]
+    fn recent_sessions_wire_only_includes_public_fields_and_nonempty_diagnostics() {
+        let mut listing = SessionListings::default();
+        listing.add(
+            "provider",
+            "Provider",
+            vec![json!({
+                "providerHandleId":"id","cwd":"/work","title":null,
+                "firstPromptPreview":"first","lastPromptPreview":null,
+                "lastActivityAt":"2026-01-01T00:00:00Z","private":"not public"
+            })],
+        );
+        assert_eq!(
+            listing.into_wire().to_string(),
+            r#"{"entries":[{"providerId":"provider","providerLabel":"Provider","providerHandleId":"id","cwd":"/work","title":null,"firstPromptPreview":"first","lastPromptPreview":null,"lastActivityAt":"2026-01-01T00:00:00Z"}]}"#
+        );
+        let mut listing = SessionListings {
+            filtered: 2,
+            ..SessionListings::default()
+        };
+        listing.error("provider", "unavailable".into());
+        assert_eq!(
+            listing.into_wire(),
+            json!({
+                "entries":[], "filteredAlreadyImportedCount":2,
+                "providerErrors":[{"provider":"provider","message":"unavailable"}]
+            })
         );
     }
 

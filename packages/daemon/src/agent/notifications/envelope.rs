@@ -1,3 +1,4 @@
+use crate::activity::fork;
 use crate::agent::memory::prompt as memory;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -189,6 +190,21 @@ pub fn prepare_agent_message(
         bail!("Invalid agent message source");
     }
     if source.is_none() {
+        // The history envelope already separates the operator's words from
+        // agent notices, even if those words are themselves a quoted envelope.
+        if prompt
+            .as_array()
+            .and_then(|b| b.first())
+            .is_some_and(|block| {
+                crate::providers::prompt::is_chat_history(block)
+                    && block["text"]
+                        .as_str()
+                        .and_then(fork::history_parts)
+                        .is_some()
+            })
+        {
+            return Ok((prompt, id.map(str::to_owned)));
+        }
         let submitted = if let Some(text) = prompt.as_str() {
             text.to_owned()
         } else {
@@ -196,14 +212,21 @@ pub fn prepare_agent_message(
                 .as_array()
                 .context("Prompt must be a string or content blocks")?
                 .iter()
-                .filter(|b| b["type"] == "text" && b.get("mimeType").is_none())
+                .filter(|b| {
+                    b["type"] == "text"
+                        && b.get("mimeType").is_none()
+                        && !crate::providers::prompt::is_chat_history(b)
+                })
                 .filter_map(|b| b["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
                 .to_owned()
         };
-        if parse_many(&submitted).is_none() && !legacy(&submitted) && !memory::reserved(&submitted)
+        if parse_many(&submitted).is_none()
+            && !legacy(&submitted)
+            && !memory::reserved(&submitted)
+            && fork::history_parts(&submitted).is_none()
         {
             return Ok((prompt, id.map(str::to_owned)));
         }
@@ -245,21 +268,30 @@ pub fn project_agent_messages(item: &Value) -> Vec<Value> {
     if item["type"] != "user_message" {
         return vec![item.clone()];
     }
-    let raw = item["text"].as_str().unwrap_or_default();
-    let projected = memory::projected(raw);
-    let text = projected.as_deref().unwrap_or(raw);
-    let Some(messages) = parse_many(text) else {
-        if legacy(text) {
-            return Vec::new();
-        }
-        let mut item = item.clone();
-        if let Some(projected) = projected {
-            item["text"] = Value::String(projected);
-        }
+    let mut item = item.clone();
+    let forked = fork::project_legacy(&mut item);
+    if let Some(projected) = item["text"].as_str().and_then(memory::projected) {
+        item["text"] = Value::String(projected);
+    }
+    // Never reinterpret the human's words following a history block as an agent notice.
+    if forked {
         return vec![item];
+    }
+    let text = item["text"].as_str().unwrap_or_default();
+    let Some(messages) = parse_many(text) else {
+        return if legacy(text) { Vec::new() } else { vec![item] };
     };
     messages.into_iter().map(|message| match message.source {
-        None => { let mut item = item.clone(); item["text"] = json!(message.text); item["clientMessageId"] = json!(message.id); item }
+        None => {
+            let mut item = item.clone();
+            if fork::history_parts(&message.text).is_some() {
+                // This is a literal quote, not a pre-separation checkpoint.
+                item["attachments"] = json!([]);
+            }
+            item["text"] = Value::String(message.text);
+            item["clientMessageId"] = Value::String(message.id);
+            item
+        }
         Some(source) => {
             let mut sender = json!({"id":source["agentId"]});
             for key in ["serverId", "title"] { if let Some(value) = source.get(key) { sender[key] = value.clone(); } }

@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use serde_json::Value;
 
-use super::matching::{MatchScore, compare_scores, score_text_fields};
+use super::matching::{MatchScore, Matcher, compare_scores};
 use crate::common::{TabPlacement, UiEffect, widgets::agent_status_bucket};
 use crate::features::workspace::{i18n::t, rpc::str_of};
 
@@ -120,22 +120,26 @@ impl ResultRow {
     }
 }
 
-pub fn score_fields(query: &str, visible: &[&str], hidden: &[String]) -> Option<Score> {
-    if let Some(matched) = score_text_fields(query, visible, false) {
-        return Some(Score {
-            field_rank: 0,
+impl Score {
+    pub(super) fn for_fields<'a>(
+        matcher: &mut Matcher,
+        visible: &[&str],
+        hidden: impl IntoIterator<Item = &'a str>,
+    ) -> Option<Self> {
+        let (matched, needs_hidden) = matcher.score(visible, hidden)?;
+        Some(Self {
+            field_rank: i64::from(needs_hidden),
             matched,
-        });
+        })
     }
-    if hidden.is_empty() {
-        return None;
-    }
-    let mut all: Vec<&str> = visible.to_vec();
-    all.extend(hidden.iter().map(String::as_str));
-    score_text_fields(query, &all, false).map(|matched| Score {
-        field_rank: 1,
-        matched,
-    })
+}
+
+pub fn score_fields(query: &str, visible: &[&str], hidden: &[String]) -> Option<Score> {
+    Score::for_fields(
+        &mut Matcher::new(query, false),
+        visible,
+        hidden.iter().map(String::as_str),
+    )
 }
 
 pub(super) fn compare(a: &Score, b: &Score) -> Ordering {
@@ -166,38 +170,31 @@ impl Session<'_> {
         )
     }
 
-    fn row(self, query: &str, activity: Option<i64>) -> Option<ResultRow> {
+    fn row(
+        self,
+        matcher: &mut Matcher,
+        activity: impl FnOnce() -> Option<i64>,
+    ) -> Option<ResultRow> {
         let agent = self.agent;
         let cwd = str_of(agent, "cwd");
         let title =
             agent_label(str_of(agent, "title")).unwrap_or_else(|| t("workspace.tabs.loading"));
         let subtitle = join_subtitle(&[self.label, Some(&super::shorten(cwd))]);
         let provider = str_of(agent, "provider");
-        let score = if query.is_empty() {
+        let score = if matcher.is_empty() {
             None
         } else {
-            let fields = [
-                title.as_str(),
-                subtitle.as_str(),
-                cwd,
-                str_of(agent, "id"),
-                provider,
-                str_of(agent, "model"),
-                self.server,
-            ];
-            Some(
-                if let Some(matched) = score_text_fields(query, &fields[..2], false) {
-                    Score {
-                        field_rank: 0,
-                        matched,
-                    }
-                } else {
-                    Score {
-                        field_rank: 1,
-                        matched: score_text_fields(query, &fields, false)?,
-                    }
-                },
-            )
+            Some(Score::for_fields(
+                matcher,
+                &[&title, &subtitle],
+                [
+                    cwd,
+                    str_of(agent, "id"),
+                    provider,
+                    str_of(agent, "model"),
+                    self.server,
+                ],
+            )?)
         };
         // The target owns a copy of the directory's project data. Build it only
         // after matching or selecting the recent list, never for discarded rows.
@@ -213,7 +210,7 @@ impl Session<'_> {
         );
         row.subtitle = subtitle;
         row.score = score;
-        row.activity_at = activity;
+        row.activity_at = activity();
         row.icon = Icon::Provider {
             provider: provider.to_owned(),
             bucket: Some(agent_status_bucket(agent)),
@@ -230,8 +227,8 @@ pub(super) fn rank_built_in<'a>(
     show_all: bool,
 ) -> Vec<ResultRow> {
     const RECENT: usize = 5;
-    let query = query.trim();
-    if query.is_empty() && !show_all {
+    let mut matcher = Matcher::new(query, false);
+    if matcher.is_empty() && !show_all {
         // Stable ties follow host and directory order, even at the cutoff.
         let mut recent: Vec<(Option<i64>, Session<'a>)> = Vec::with_capacity(RECENT);
         for session in sessions {
@@ -246,13 +243,13 @@ pub(super) fn rank_built_in<'a>(
         }
         return recent
             .into_iter()
-            .filter_map(|(at, session)| session.row(query, at))
+            .filter_map(|(at, session)| session.row(&mut matcher, || at))
             .collect();
     }
     let mut rows: Vec<_> = sessions
-        .filter_map(|s| s.row(query, s.activity()))
+        .filter_map(|s| s.row(&mut matcher, || s.activity()))
         .collect();
-    if query.is_empty() {
+    if matcher.is_empty() {
         rows.sort_by(by_recency);
     } else {
         rows.sort_by(|a, b| {
@@ -313,14 +310,19 @@ fn compare_sections(a: &Section, b: &Section) -> Ordering {
 /// `buildContributionSections`: query-only rows drop out with no query; with one, the score
 /// filters and both rows and sections sort by it.
 pub fn contribution_sections(contributions: &[Contribution], query: &str) -> Vec<Section> {
-    let has_query = !query.trim().is_empty();
+    let mut matcher = Matcher::new(query, false);
+    let has_query = !matcher.is_empty();
     let mut sections: Vec<Section> = Vec::new();
     for contribution in contributions {
         if contribution.query_only && !has_query {
             continue;
         }
         let score = if has_query {
-            match score_fields(query, &[&contribution.title, ""], &contribution.keywords) {
+            match Score::for_fields(
+                &mut matcher,
+                &[&contribution.title],
+                contribution.keywords.iter().map(String::as_str),
+            ) {
                 Some(score) => Some(score),
                 None => continue,
             }
@@ -636,6 +638,23 @@ mod tests {
         );
         let matches = rank_built_in(sessions(&agents[4093..]), "distinct-model", false);
         assert_eq!(matches[0].title, "4094");
+    }
+
+    #[test]
+    fn search_uses_hidden_fields_for_every_token_only_after_a_visible_miss() {
+        let mut matcher = Matcher::new("main 설정", false);
+        let score = Score::for_fields(&mut matcher, &["remain"], ["main", "설정"]).unwrap();
+        assert_eq!(score.field_rank, 1);
+        assert_eq!(score.matched.tier, 0);
+        assert_eq!(score.matched.spread, Some(6));
+
+        let visible = Score::for_fields(&mut matcher, &["remain", "설정"], ["main"]).unwrap();
+        assert_eq!(visible.field_rank, 0);
+        assert_eq!(visible.matched.tier, super::super::matching::TIER_SUBSTRING);
+        assert!(compare(&visible, &score).is_lt());
+        assert!(Score::for_fields(&mut matcher, &["main"], []).is_none());
+        let reversed = Score::for_fields(&mut matcher, &["설정"], ["main"]).unwrap();
+        assert_eq!(reversed.matched, score.matched);
     }
 
     #[test]

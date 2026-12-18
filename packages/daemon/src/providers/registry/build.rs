@@ -135,17 +135,7 @@ fn default_command(
             .collect();
     }
     match family {
-        "pi" => vec![
-            env.get("PI_COMMAND")
-                .or_else(|| env.get("PI_ACP_PI_COMMAND"))
-                .cloned()
-                .unwrap_or_else(|| "pi".into()),
-        ],
-        "omp" => vec![
-            env.get("OMP_COMMAND")
-                .cloned()
-                .unwrap_or_else(|| "omp".into()),
-        ],
+        "pi" | "omp" => vec![crate::providers::pi_omp::default_program(family, env).to_owned()],
         "cursor" => vec!["cursor-agent".into(), "acp".into()],
         "mock" | "mock-slow" => vec![],
         _ => vec![family.to_owned()],
@@ -539,6 +529,22 @@ fn instantiate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_and_omp_commands_respect_overrides_without_crossing_families() {
+        let mut env = BTreeMap::from([("PI_ACP_PI_COMMAND".into(), "legacy-pi".into())]);
+        assert_eq!(default_command("pi", &Value::Null, &env), ["legacy-pi"]);
+        assert_eq!(default_command("omp", &Value::Null, &env), ["omp"]);
+        env.insert("PI_COMMAND".into(), "modern-pi".into());
+        env.insert("OMP_COMMAND".into(), "custom-omp".into());
+        assert_eq!(default_command("pi", &Value::Null, &env), ["modern-pi"]);
+        assert_eq!(default_command("omp", &Value::Null, &env), ["custom-omp"]);
+        let definition = json!({"command":["wrapper","--profile=test"]});
+        assert_eq!(
+            default_command("omp", &definition, &env),
+            ["wrapper", "--profile=test"]
+        );
+    }
 
     #[tokio::test]
     async fn invalid_saved_provider_options_do_not_block_other_providers() -> Result<()> {

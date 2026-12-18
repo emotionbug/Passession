@@ -184,10 +184,10 @@ pub fn expand_template(template: &str, args: &str) -> String {
 
 /// `home` is the resolved CODEX_HOME, not the operating-system home directory.
 /// Object invocations are already resolved commands; unknown slash strings stay literal.
-pub async fn expand(home: &Path, prompt: &Value, skills: &[Value]) -> Result<Value> {
+pub async fn expand(home: &Path, prompt: Value, skills: &[Value]) -> Result<Value> {
     let invocation = if let Some(text) = prompt.as_str() {
         let Some(text) = text.trim().strip_prefix('/') else {
-            return Ok(prompt.clone());
+            return Ok(prompt);
         };
         let split = text.find(char::is_whitespace).unwrap_or(text.len());
         Some((&text[..split], text[split..].trim(), false))
@@ -197,7 +197,7 @@ pub async fn expand(home: &Path, prompt: &Value, skills: &[Value]) -> Result<Val
             .map(|name| (name, prompt["args"].as_str().unwrap_or(""), true))
     };
     let Some((name, args, explicit)) = invocation else {
-        return Ok(prompt.clone());
+        return Ok(prompt);
     };
     if let Some(prompt_name) = name.strip_prefix("prompts:")
         && (explicit
@@ -233,5 +233,5 @@ pub async fn expand(home: &Path, prompt: &Value, skills: &[Value]) -> Result<Val
             format!("${name} {args}")
         }));
     }
-    Ok(prompt.clone())
+    Ok(prompt)
 }

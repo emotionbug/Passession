@@ -2,7 +2,7 @@
 //! (ui-api.md §2/§8/§9, core-api.md "State").
 
 use super::json::text;
-use crate::common::{PanelTarget, UiContext};
+use crate::common::UiContext;
 use serde_json::Value;
 
 /// Catalog lookup through the shell's translation utility.
@@ -73,10 +73,6 @@ pub fn preference<'a>(ui: &'a UiContext, key: &str) -> &'a Value {
 /// A SharedPreferences value saved through `save_state("prefs:<key>")`.
 pub fn prefs_value<'a>(ui: &'a UiContext, key: &str) -> Option<&'a Value> {
     ui.state.prefs.get(key)
-}
-
-pub fn tabs(ui: &UiContext) -> &[PanelTarget] {
-    &ui.layout.tabs
 }
 
 /// Original `readRecipients` label: the agent's title or name.

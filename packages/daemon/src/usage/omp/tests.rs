@@ -73,6 +73,7 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
         "plus"
     );
     let kiro = get("kiro", "native-account");
+    assert_eq!(kiro["windows"][0]["label"], "Monthly credits");
     assert_eq!(kiro["windows"][0]["usedPct"], 12.5);
     assert_eq!(kiro["balances"][0]["used"], 12.5);
     assert_eq!(kiro["balances"][0]["limit"], 100.0);
@@ -105,6 +106,80 @@ fn omp_projects_both_cli_versions_without_forwarding_provider_data() {
             .report["planLabel"],
         "max"
     );
+}
+
+#[test]
+fn omp_pass_distinguishes_shared_meter_windows_without_changing_their_ids() {
+    let usage = json!({"reports":[{
+        "provider":"stencil","metadata":{"credentialId":9,"accountId":"wrk_test"},
+        "limits":[
+            {"id":"stencil:7d","label":"omp pass","scope":{"provider":"stencil","windowId":"7d","shared":true},
+             "window":{"id":"7d","label":"Weekly","durationMs":604800000},
+             "amount":{"unit":"percent","usedFraction":0.93},"status":"warning"},
+            {"id":"stencil:5h","label":"omp pass","scope":{"provider":"stencil","windowId":"5h","shared":true},
+             "window":{"id":"5h","label":"5 Hour","durationMs":18000000},
+             "amount":{"unit":"percent","usedFraction":0.42},"status":"ok"}
+        ]
+    }]});
+    let rows = normalize::project(serde_json::from_value(usage).unwrap(), None, "fixture");
+    let row = rows.into_values().next().unwrap();
+    let report = validate_report(row.report).unwrap();
+    let windows = &report["windows"];
+    assert_eq!(windows[0]["id"], "stencil:5h");
+    assert_eq!(windows[0]["label"], "omp pass (5 Hour)");
+    assert_eq!(windows[0]["usedPct"], 42.0);
+    assert_eq!(windows[0]["summary"], true);
+    assert_eq!(windows[1]["id"], "stencil:7d");
+    assert_eq!(windows[1]["label"], "omp pass (Weekly)");
+    assert_eq!(windows[1]["usedPct"], 93.0);
+}
+
+#[test]
+fn omp_window_titles_skip_generic_periods_and_keep_balance_names() {
+    for (period, expected) in [
+        ("", "Build credits"),
+        ("  Quota window ", "Build credits"),
+        ("Allowance", "Build credits"),
+        ("Daily\nlimit", "Build credits (Daily limit)"),
+    ] {
+        let usage = json!({"reports":[{"provider":"custom","limits":[{
+            "id":"build","label":"Build credits","scope":{},
+            "window":{"label":period},"amount":{"used":1,"limit":10,"unit":"credits"}
+        }]}]});
+        let rows = normalize::project(serde_json::from_value(usage).unwrap(), None, "fixture");
+        let report = &rows.values().next().unwrap().report;
+        assert_eq!(report["windows"][0]["label"], expected);
+        assert_eq!(report["balances"][0]["label"], "Build credits");
+    }
+}
+
+#[test]
+fn omp_window_periods_prefer_explicit_duration_then_window_scope_and_meter_ids() {
+    let usage = json!({"reports":[{"provider":"custom","limits":[
+        {"id":"opaque","label":"Unknown","scope":{},"amount":{"unit":"percent","used":10}},
+        {"id":"meter:12h","label":"Long","scope":{},"amount":{"unit":"percent","used":20}},
+        {"id":"meter:weekly","label":"Scoped","scope":{"windowId":"6h"},
+         "window":{"id":"rolling"},"amount":{"unit":"percent","used":30}},
+        {"id":"other","label":"Window","scope":{"windowId":"daily"},
+         "window":{"id":"90m"},"amount":{"unit":"percent","used":40}},
+        {"id":"explicit","label":"Short","scope":{},
+         "window":{"id":"7d","durationMs":60000},"amount":{"unit":"percent","used":50}}
+    ]}]});
+    let rows = normalize::project(serde_json::from_value(usage).unwrap(), None, "fixture");
+    let report = &rows.values().next().unwrap().report;
+    let windows = report["windows"].as_array().unwrap();
+    let ids: Vec<_> = windows.iter().map(|w| w["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        ["explicit", "other", "meter:weekly", "meter:12h", "opaque"]
+    );
+    assert_eq!(windows[0]["summary"], true);
+    let metadata = &report["windowMetadata"];
+    assert_eq!(metadata["explicit"]["durationMs"], 60_000);
+    assert_eq!(metadata["other"]["durationMs"], 5_400_000);
+    assert_eq!(metadata["meter:weekly"]["durationMs"], 21_600_000);
+    assert_eq!(metadata["meter:12h"]["durationMs"], 43_200_000);
+    assert!(metadata["opaque"]["durationMs"].is_null());
 }
 
 #[test]

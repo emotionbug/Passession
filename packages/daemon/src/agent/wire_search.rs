@@ -1,34 +1,64 @@
 use serde_json::Value;
 
 /// Source history search tokenizes across names, with within-word subsequences and bounded typos.
-pub(super) fn matches(query: &str, agent: &Value, project: &Value) -> bool {
-    let query = query.trim_matches(js_space).to_lowercase();
-    if query.is_empty() {
-        return true;
+pub(super) struct Search {
+    tokens: Vec<Token>,
+    scratch: Scratch,
+}
+
+impl Search {
+    pub(super) fn new(query: &str) -> Self {
+        let tokens = query
+            .to_lowercase()
+            .split(js_space)
+            .filter(|token| !token.is_empty())
+            .map(Token::new)
+            .collect();
+        Self {
+            tokens,
+            scratch: Scratch::default(),
+        }
     }
-    let fields = [
-        &project["workspaceName"],
-        &agent["title"],
-        &project["checkout"]["currentBranch"],
-        &project["projectName"],
-    ]
-    .map(|v| v.as_str().unwrap_or("").to_lowercase());
-    let mut scratch = Scratch::default();
-    query
-        .split(js_space)
-        .filter(|token| !token.is_empty())
-        .all(|token| {
+
+    pub(super) fn matches(&mut self, agent: &Value, project: &Value) -> bool {
+        if self.tokens.is_empty() {
+            return true;
+        }
+        let fields = [
+            &project["workspaceName"],
+            &agent["title"],
+            &project["checkout"]["currentBranch"],
+            &project["projectName"],
+        ]
+        .map(|v| v.as_str().unwrap_or("").to_lowercase());
+        self.tokens.iter().all(|token| {
             fields
                 .iter()
-                .any(|field| token_matches(token, field, &mut scratch))
+                .any(|field| token_matches(token, field, &mut self.scratch))
         })
+    }
 }
-fn token_matches(token: &str, field: &str, scratch: &mut Scratch) -> bool {
-    if field.contains(token) {
+
+struct Token {
+    text: String,
+    utf16: Vec<u16>,
+}
+
+impl Token {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            utf16: text.encode_utf16().collect(),
+        }
+    }
+}
+
+fn token_matches(token: &Token, field: &str, scratch: &mut Scratch) -> bool {
+    if field.contains(&token.text) {
         return true;
     }
     for word in field.split(js_space) {
-        let mut chars = token.chars();
+        let mut chars = token.text.chars();
         let mut next = chars.next();
         for ch in word.chars() {
             if next == Some(ch) {
@@ -39,9 +69,8 @@ fn token_matches(token: &str, field: &str, scratch: &mut Scratch) -> bool {
             return true;
         }
     }
-    scratch.query.clear();
-    scratch.query.extend(token.encode_utf16());
-    let query_length = scratch.query.len();
+    let query = &token.utf16;
+    let query_length = query.len();
     if query_length <= 3 {
         return false;
     }
@@ -61,7 +90,6 @@ fn token_matches(token: &str, field: &str, scratch: &mut Scratch) -> bool {
             }
             let word = &word.as_bytes()[..length];
             if query_length == 4 {
-                let query = &scratch.query;
                 if word.len() != query_length {
                     continue;
                 }
@@ -78,7 +106,7 @@ fn token_matches(token: &str, field: &str, scratch: &mut Scratch) -> bool {
                 {
                     return true;
                 }
-            } else if scratch.distance(word, budget) {
+            } else if scratch.distance(query, word, budget) {
                 return true;
             }
         }
@@ -87,14 +115,12 @@ fn token_matches(token: &str, field: &str, scratch: &mut Scratch) -> bool {
 }
 #[derive(Default)]
 struct Scratch {
-    query: Vec<u16>,
     previous: Vec<usize>,
     current: Vec<usize>,
     older: Vec<usize>,
 }
 impl Scratch {
-    fn distance(&mut self, word: &[u8], budget: usize) -> bool {
-        let query = &self.query;
+    fn distance(&mut self, query: &[u16], word: &[u8], budget: usize) -> bool {
         if query.len().abs_diff(word.len()) > budget {
             return false;
         }
@@ -141,18 +167,21 @@ mod tests {
     fn history_matches_names_and_bounded_typos_not_transcripts() {
         let agent = json!({"title":"Configure permissions","transcript":"private unique content"});
         let project = json!({"projectName":"PSESS","workspaceName":"design"});
-        assert!(matches("confug psess", &agent, &project));
-        assert!(!matches("unique", &agent, &project));
-        assert!(matches("desgin", &agent, &project));
-        assert!(!matches("despase", &agent, &project));
+        let mut search = Search::new("confug psess");
+        assert!(search.matches(&agent, &project));
+        assert!(!search.matches(&json!({"title":"Permissions"}), &project));
+        assert!(search.matches(&agent, &project));
+        assert!(!Search::new("unique").matches(&agent, &project));
+        assert!(Search::new("desgin").matches(&agent, &project));
+        assert!(!Search::new("despase").matches(&agent, &project));
     }
     #[test]
     fn four_letter_tokens_only_allow_transpositions() {
         let mut scratch = Scratch::default();
-        assert!(token_matches("mian", "main", &mut scratch));
-        assert!(!token_matches("mail", "main", &mut scratch));
+        assert!(token_matches(&Token::new("mian"), "main", &mut scratch));
+        assert!(!token_matches(&Token::new("mail"), "main", &mut scratch));
         assert!(!token_matches(
-            "labdes",
+            &Token::new("labdes"),
             "Label as Design".to_lowercase().as_str(),
             &mut scratch
         ));

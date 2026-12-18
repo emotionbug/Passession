@@ -29,7 +29,8 @@ use crate::features::workspace::select::{
     Leading, SelectOption, SelectRequest, WaSelectWidgetExt, WaSelectWidgetRefExt,
 };
 
-pub const SCHEDULES_DOCS_URL: &str = "https://github.com/emotionbug/Passession/blob/main/public-docs/schedules.md";
+pub const SCHEDULES_DOCS_URL: &str =
+    "https://github.com/emotionbug/Passession/blob/main/public-docs/schedules.md";
 
 /// In-flight row actions by `serverId:scheduleId`.
 type RowPending = HashMap<String, HashSet<String>>;
@@ -87,7 +88,7 @@ pub struct SchedulesPanel {
     #[rust]
     failures_in_flight: Vec<String>,
     #[rust]
-    host_signature: String,
+    host_signature: Vec<(String, Connection)>,
     #[rust]
     selected_host: String,
     #[rust]
@@ -214,7 +215,6 @@ impl SchedulesPanel {
     }
 
     fn handle_core(&mut self, cx: &mut Cx, ctx: &mut UiContext) {
-        host::learn(&ctx.events);
         if self.status_filter.is_empty() {
             self.status_filter = "runnable".into();
         }
@@ -222,13 +222,14 @@ impl SchedulesPanel {
             // Reload every 30s while the page is mounted (`Timer.periodic`).
             self.timer = cx.start_timeout(30.0);
         }
-        let signature = host::hosts(&ctx.state)
+        if !host::iter(&ctx.state).map(|h| (h.id(), h.status())).eq(self
+            .host_signature
             .iter()
-            .map(|h| format!("{}:{:?}", h.id(), h.status()))
-            .collect::<Vec<_>>()
-            .join("|");
-        if signature != self.host_signature {
-            self.host_signature = signature;
+            .map(|(id, status)| (id.as_str(), *status)))
+        {
+            self.host_signature = host::iter(&ctx.state)
+                .map(|h| (h.id().to_owned(), h.status()))
+                .collect();
             self.load(ctx);
             self.presentation_dirty = true;
         }

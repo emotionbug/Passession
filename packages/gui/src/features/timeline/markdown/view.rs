@@ -198,11 +198,14 @@ enum LayoutCacheKey {
     Legacy(usize),
 }
 
+type ParagraphEntries = Rc<RefCell<HashMap<LayoutCacheKey, CachedParagraph>>>;
+
 #[derive(Default)]
 pub struct ParagraphCache {
     owner: Option<Rc<Vec<Block>>>,
     snapshot: Option<Rc<ParsedChunk>>,
-    entries: Rc<RefCell<HashMap<LayoutCacheKey, CachedParagraph>>>,
+    entries: ParagraphEntries,
+    dynamic_height: bool,
     pending: bool,
     advance_available: bool,
     advance_deadline: Option<Instant>,
@@ -258,9 +261,62 @@ struct PreparationCursor {
     seen: usize,
 }
 
+/// Only a complete dry traversal of static blocks can seed a later measurement.
+/// Paint still visits every block to register selection runs at the final origin.
+#[derive(Clone, Copy)]
+struct PrefixMeasurement {
+    chunks: usize,
+    height: f64,
+    gap: f64,
+    counter: usize,
+    seen: usize,
+}
+
+#[derive(Clone)]
+struct PrefixLayout {
+    chunks: Rc<Vec<Rc<ParsedChunk>>>,
+    entries: ParagraphEntries,
+    measured: Option<PrefixMeasurement>,
+}
+
+impl PrefixLayout {
+    fn for_snapshot(snapshot: &ParsedSnapshot, previous: Option<&DocumentLayout>) -> Option<Self> {
+        let tip = snapshot.prefix.as_ref()?;
+        if let Some(old) = previous
+            && let Some(layout) = &old.prefix
+            && let Some(old_tip) = &old.snapshot.prefix
+        {
+            if Rc::ptr_eq(tip, old_tip) {
+                return Some(layout.clone());
+            }
+            if tip
+                .previous
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, old_tip))
+            {
+                let mut chunks = Vec::with_capacity(layout.chunks.len() + 1);
+                chunks.extend_from_slice(&layout.chunks);
+                chunks.push(tip.chunk.clone());
+                return Some(Self {
+                    chunks: Rc::new(chunks),
+                    entries: layout.entries.clone(),
+                    measured: layout.measured,
+                });
+            }
+        }
+        let mut chunks = snapshot.chunks();
+        chunks.pop();
+        Some(Self {
+            chunks: Rc::new(chunks),
+            entries: ParagraphEntries::default(),
+            measured: None,
+        })
+    }
+}
+
 struct DocumentLayout {
     snapshot: Rc<ParsedSnapshot>,
-    chunks: Vec<Rc<ParsedChunk>>,
+    prefix: Option<PrefixLayout>,
     look: Look,
     theme_epoch: u64,
     width: f64,
@@ -285,6 +341,9 @@ impl MarkdownPresentation {
         self.reprepare_published = true;
         for doc in self.published.iter_mut().chain(&mut self.preparing) {
             doc.resume = None;
+            if let Some(prefix) = &mut doc.prefix {
+                prefix.measured = None;
+            }
         }
     }
 
@@ -357,34 +416,26 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
         if let Some(candidate) = candidate
             && presentation.retarget(&candidate, d.look, w, opts, theme_epoch)
         {
-            let entries = presentation
-                .published
-                .as_ref()
-                .filter(|doc| {
-                    doc.look == d.look
-                        && doc.theme_epoch == theme_epoch
-                        && doc.width == w
-                        && doc.font_size == opts.font_size
-                        && doc.occurrence == opts.find.as_ref().map(|find| find.occurrence)
-                })
-                .map(|doc| doc.cache.entries.clone())
-                .unwrap_or_default();
-            entries
-                .borrow_mut()
-                .retain(|_, entry| entry.owner.strong_count() > 0);
+            let previous = presentation.published.as_ref().filter(|doc| {
+                doc.look == d.look
+                    && doc.theme_epoch == theme_epoch
+                    && doc.width == w
+                    && doc.font_size == opts.font_size
+                    && doc.occurrence == opts.find.as_ref().map(|find| find.occurrence)
+            });
+            // Only the immutable prefix survives an append. Retiring the old
+            // tail drops its layouts without scanning the prefix's entire map.
+            let prefix = PrefixLayout::for_snapshot(&candidate, previous);
             presentation.preparing = Some(DocumentLayout {
-                snapshot: candidate.clone(),
-                chunks: candidate.chunks(),
+                snapshot: candidate,
+                prefix,
                 look: d.look,
                 theme_epoch,
                 width: w,
                 font_size: opts.font_size,
                 occurrence: opts.find.as_ref().map(|find| find.occurrence),
                 resume: None,
-                cache: ParagraphCache {
-                    entries,
-                    ..Default::default()
-                },
+                cache: ParagraphCache::default(),
             });
         }
         if let Some(mut preparing) = presentation.preparing.take() {
@@ -392,13 +443,6 @@ pub fn draw_worker(cx: &mut Cx2d, d: &mut Draw, opts: &mut MdOpts, x: f64, y: f6
             if !preparing.cache.pending {
                 d.state.markdown_worker.publish(preparing.snapshot.revision);
                 presentation.published = Some(preparing);
-                if let Some(published) = &presentation.published {
-                    published
-                        .cache
-                        .entries
-                        .borrow_mut()
-                        .retain(|_, entry| entry.owner.strong_count() > 0);
-                }
                 presentation.reprepare_published = false;
             } else {
                 presentation.preparing = Some(preparing);
@@ -483,17 +527,57 @@ fn draw_document(
             == opts.find.as_ref().map(|find| find.pattern.as_str());
     let preparing = !doc.cache.frozen;
     let mut start = (0, 0);
+    let mut height = 0.0;
+    let mut gap = 0.0;
+    let prefix = doc.prefix.as_ref();
+    let chunks = prefix.map_or(&[][..], |prefix| prefix.chunks.as_slice());
+    let measure_prefix = d.dry()
+        && current_find
+        && doc.resume.is_none()
+        && opts.counter == 0
+        && opts.find.as_ref().is_none_or(|find| find.seen == 0);
     if preparing && let Some(resume) = doc.resume.take() {
         start = (resume.chunk, resume.block);
         opts.counter = resume.counter;
         if let Some(find) = opts.find.as_deref_mut() {
             find.seen = resume.seen;
         }
+    } else if measure_prefix && let Some(measured) = prefix.and_then(|p| p.measured) {
+        start.0 = measured.chunks;
+        height = measured.height;
+        gap = measured.gap;
+        opts.counter = measured.counter;
+        if let Some(find) = opts.find.as_deref_mut() {
+            find.seen = measured.seen;
+        }
     }
+    doc.cache.dynamic_height = false;
     std::mem::swap(&mut d.state.markdown_paragraphs, &mut doc.cache);
-    let mut height = 0.0;
-    let mut gap = 0.0;
-    'chunks: for (ci, chunk) in doc.chunks.iter().enumerate().skip(start.0) {
+    let cache = &mut d.state.markdown_paragraphs;
+    let mut tail_entries = prefix
+        .filter(|_| start.0 < chunks.len())
+        .map(|prefix| std::mem::replace(&mut cache.entries, prefix.entries.clone()));
+    let mut measured = None;
+    let remaining = chunks[start.0..]
+        .iter()
+        .chain(std::iter::once(&doc.snapshot.tail));
+    'chunks: for (index, chunk) in remaining.enumerate() {
+        let ci = start.0 + index;
+        if ci == chunks.len()
+            && let Some(tail) = tail_entries.take()
+        {
+            let cache = &mut d.state.markdown_paragraphs;
+            cache.entries = tail;
+            if measure_prefix && !cache.pending && !cache.dynamic_height {
+                measured = Some(PrefixMeasurement {
+                    chunks: ci,
+                    height,
+                    gap,
+                    counter: opts.counter,
+                    seen: opts.find.as_ref().map_or(0, |find| find.seen),
+                });
+            }
+        }
         if chunk.blocks.is_empty() {
             continue;
         }
@@ -533,6 +617,13 @@ fn draw_document(
                 None,
             );
         }
+    }
+    // A suspended pass may still have the prefix map installed.
+    if let Some(tail) = tail_entries {
+        d.state.markdown_paragraphs.entries = tail;
+    }
+    if let Some(measured) = measured {
+        doc.prefix.as_mut().expect("measured prefix").measured = Some(measured);
     }
     if preparing && !d.state.markdown_paragraphs.pending {
         doc.resume = None;
@@ -1291,6 +1382,7 @@ fn image(
     para: &Para,
     link: Option<&(String, FileLinkSourceType)>,
 ) -> f64 {
+    d.state.markdown_paragraphs.dynamic_height = true;
     let owner = d.result_owner(cx);
     let state = images::fitted_image(
         cx,
@@ -1519,8 +1611,13 @@ fn draw_block(
             kind,
             title,
             blocks,
-        } => layouts::section(cx, d, opts, *kind, title, blocks, x, y, w, color),
+        } => {
+            // Localized headings and disclosure state are not source geometry.
+            d.state.markdown_paragraphs.dynamic_height = true;
+            layouts::section(cx, d, opts, *kind, title, blocks, x, y, w, color)
+        }
         Block::Panels { kind, panels } => {
+            d.state.markdown_paragraphs.dynamic_height = true;
             layouts::panels(cx, d, opts, *kind, panels, x, y, w, color)
         }
         Block::List { start, items } => {
@@ -1684,12 +1781,11 @@ fn table(
         return 0.0;
     }
     let key = opts.next_key("table");
+    let all_rows = std::iter::once((true, head)).chain(rows.iter().map(|r| (false, r.as_slice())));
     let mut widths = vec![84.0f64; columns];
     let matches = measured(cx, d, opts, |cx, d, opts| {
         let before = opts.find.as_ref().map_or(0, |find| find.seen);
-        for (bold, cells) in
-            std::iter::once((true, head)).chain(rows.iter().map(|row| (false, row.as_slice())))
-        {
+        for (bold, cells) in all_rows.clone() {
             for (c, cell) in cells.iter().take(columns).enumerate() {
                 if contains_images(d, cell) {
                     widths[c] = 324.0;
@@ -1741,22 +1837,13 @@ fn table(
     let overflow = total - w;
     let max_scroll = if overflow < 0.5 { 0.0 } else { overflow };
     d.state.extent_x.insert(key.clone(), max_scroll);
-    let scroll = d
-        .state
-        .scroll_x
-        .get(&key)
-        .copied()
-        .unwrap_or(0.0)
-        .clamp(0.0, max_scroll);
-    let view = rect_xywh(x, y, w, 0.0);
 
     // Row heights.
-    let mut row_heights = Vec::with_capacity(rows.len() + 1);
-    let all_rows: Vec<(bool, &[Vec<Inline>])> = std::iter::once((true, head))
-        .chain(rows.iter().map(|r| (false, r.as_slice())))
-        .collect();
-    measured(cx, d, opts, |cx, d, opts| {
-        for (bold, cells) in &all_rows {
+    let paint = !d.dry();
+    let mut row_heights = Vec::with_capacity(if paint { rows.len() + 1 } else { 0 });
+    let mut table_h = 0.0;
+    let seen = measured(cx, d, opts, |cx, d, opts| {
+        for (bold, cells) in all_rows.clone() {
             let mut h: f64 = 0.0;
             for (c, cell) in cells.iter().take(columns).enumerate() {
                 if contains_images(d, cell) {
@@ -1771,7 +1858,7 @@ fn table(
                         &Para {
                             size: fs,
                             color,
-                            bold: *bold,
+                            bold,
                         },
                         height,
                     ));
@@ -1786,15 +1873,20 @@ fn table(
                     &Para {
                         size: fs,
                         color,
-                        bold: *bold,
+                        bold,
                     },
                     height,
                 ) {
                     h = h.max(laidout_size(&prepared.laidout).y);
                 }
             }
-            row_heights.push(h.max((fs * 1.4).round()) + 16.0);
+            let row_h = h.max((fs * 1.4).round()) + 16.0;
+            table_h += row_h;
+            if paint {
+                row_heights.push(row_h);
+            }
         }
+        opts.find.as_ref().map_or(0, |find| find.seen)
     });
     if d.state.markdown_paragraphs.pending {
         if let Some(find) = opts.find.as_deref_mut() {
@@ -1802,17 +1894,28 @@ fn table(
         }
         return 0.0;
     }
-    let table_h: f64 = row_heights.iter().sum();
     // A table wider than the column reserves the scroll bar's strip below it.
     let bar_h = if max_scroll > 0.0 {
         super::super::scrollbar::BAR
     } else {
         0.0
     };
-    let clip = Rect {
-        size: dvec2(w, table_h + bar_h),
-        ..view
-    };
+    // The wrapped pass already visited every cell in paint order, including
+    // image fallback text. Dry layout needs no third traversal or clip stack.
+    if !paint {
+        if let Some(find) = opts.find.as_deref_mut() {
+            find.seen = seen;
+        }
+        return table_h + bar_h;
+    }
+    let scroll = d
+        .state
+        .scroll_x
+        .get(&key)
+        .copied()
+        .unwrap_or(0.0)
+        .clamp(0.0, max_scroll);
+    let clip = rect_xywh(x, y, w, table_h + bar_h);
     cx.begin_turtle(
         Walk {
             abs_pos: Some(clip.pos),
@@ -1827,9 +1930,9 @@ fn table(
     d.kit
         .rect(cx, rect_xywh(tx, y, total, table_h), p.surface0, 6.0);
     let mut cy = y;
-    for (r, (bold, cells)) in all_rows.iter().enumerate() {
+    for (r, (bold, cells)) in all_rows.enumerate() {
         let rh = row_heights[r];
-        let fill = if *bold {
+        let fill = if bold {
             p.surface2
         } else if r % 2 == 0 {
             p.surface1
@@ -1838,7 +1941,7 @@ fn table(
         };
         let radii = if r == 0 {
             vec4(6.0, 6.0, 0.0, 0.0)
-        } else if r + 1 == all_rows.len() {
+        } else if r + 1 == row_heights.len() {
             vec4(0.0, 0.0, 6.0, 6.0)
         } else {
             vec4(0.0, 0.0, 0.0, 0.0)
@@ -1867,7 +1970,7 @@ fn table(
                         &Para {
                             size: fs,
                             color,
-                            bold: *bold,
+                            bold,
                         },
                         height,
                     );
@@ -1880,7 +1983,7 @@ fn table(
                     &Para {
                         size: fs,
                         color,
-                        bold: *bold,
+                        bold,
                     },
                     height,
                 ) {
@@ -2003,6 +2106,7 @@ fn code_block(
     w: f64,
 ) -> f64 {
     if lang.trim().eq_ignore_ascii_case("mermaid") {
+        d.state.markdown_paragraphs.dynamic_height = true;
         let diagram = super::super::mermaid::draw(cx, d, opts, text, x, y, w);
         if diagram.show_source {
             return diagram.height
@@ -2051,7 +2155,17 @@ fn code_source(
         .and_then(|snapshot| snapshot.codes.get(&(text.as_ptr() as usize)))
         .cloned();
     let (laid, found, copy_text) = if let Some(semantic) = semantic {
-        let colors = if d.state.markdown_paragraphs.frozen {
+        let cache_key = LayoutCacheKey::Document(
+            text.as_ptr() as usize,
+            layout_width.to_bits(),
+            line_height.to_bits(),
+            false,
+        );
+        // Admission waits for syntax colors. Once admitted, the pending
+        // paragraph owns them through every mapping and hydration pass.
+        let cache = &d.state.markdown_paragraphs;
+        let admitted = cache.frozen || cache.entries.borrow().contains_key(&cache_key);
+        let colors = if admitted {
             None
         } else {
             let owner = d.result_owner(cx);
@@ -2065,12 +2179,6 @@ fn code_source(
             }
             colors
         };
-        let cache_key = LayoutCacheKey::Document(
-            text.as_ptr() as usize,
-            layout_width.to_bits(),
-            line_height.to_bits(),
-            false,
-        );
         let Some(prepared) = prepare_semantic(
             cx,
             d,
@@ -2580,7 +2688,7 @@ mod font_epoch_tests {
                 counter: 0,
             };
             let mut doc = DocumentLayout {
-                chunks: snapshot.chunks(),
+                prefix: PrefixLayout::for_snapshot(&snapshot, None),
                 snapshot,
                 look: d.look,
                 theme_epoch: crate::theme::epoch(),
@@ -2615,6 +2723,92 @@ mod font_epoch_tests {
             assert!(height > 2.0 * (24.0 + block_gap(d.look.compact)) + opts.font_size);
             assert_eq!(opts.counter, 2);
             assert_eq!(find.seen, 3);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn streaming_table_prefix_keeps_find_keys_height_and_selection_in_sync() {
+        use super::super::worker::ParseOptions;
+
+        with_native_draw(|draw, d, _| {
+            let mut previous = None;
+            let head = "| needle | path |\n| --- | --- |\n| one | [source](src/lib.rs) |\n\n```\nneedle\n```\n\n";
+            let pattern = Regex::new("needle").unwrap();
+            let tails = ["open", "open needle", "open needle\n\nnext"];
+            for (revision, tail) in tails.into_iter().enumerate() {
+                let text = format!("{head}{tail}");
+                let mut find = FindMark {
+                    pattern: pattern.clone(),
+                    occurrence: 2,
+                    seen: 0,
+                };
+                d.state.markdown_worker.release_backlog();
+                d.state.markdown_worker.update(
+                    ("row", "host", "agent"),
+                    Rc::new(serde_json::json!({"item": {"text": text}})),
+                    true,
+                    ParseOptions {
+                        root: None,
+                        linkify: false,
+                        find: Some(&find.pattern),
+                    },
+                    revision as f64,
+                    |_| false,
+                );
+                let snapshot = d.state.markdown_worker.candidate().unwrap();
+                let mut opts = MdOpts {
+                    font_size: 14.0,
+                    key: "row",
+                    find: Some(&mut find),
+                    core: None,
+                    host_id: "host",
+                    workspace_root: None,
+                    syntax_theme: "one",
+                    counter: 0,
+                };
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut doc = DocumentLayout {
+                    prefix: PrefixLayout::for_snapshot(&snapshot, previous.as_ref()),
+                    snapshot,
+                    look: d.look,
+                    theme_epoch: crate::theme::epoch(),
+                    width: 320.0,
+                    font_size: opts.font_size,
+                    occurrence: Some(2),
+                    resume: None,
+                    cache: ParagraphCache {
+                        advance_available: true,
+                        advance_deadline: Some(deadline),
+                        inline_remaining: INTERACTIVE_SOURCE_BYTES,
+                        inline_deadline: Some(deadline),
+                        ..Default::default()
+                    },
+                };
+                let height = d.measure(|d| draw_document(draw, d, &mut opts, &mut doc, 0.0, 0.0));
+                assert!(!doc.cache.pending);
+                assert_eq!(opts.counter, 2);
+                let matches = if revision == 0 { 2 } else { 3 };
+                assert_eq!(opts.find.as_ref().unwrap().seen, matches);
+                assert!(d.state.markdown_worker.publish(doc.snapshot.revision));
+                doc.cache.frozen = true;
+                opts.counter = 0;
+                opts.find.as_deref_mut().unwrap().seen = 0;
+                d.state.find_y = None;
+                d.canvas.begin(dvec2(0.0, 0.0));
+                assert_eq!(
+                    draw_document(draw, d, &mut opts, &mut doc, 0.0, 0.0),
+                    height
+                );
+                assert_eq!(opts.counter, 2);
+                assert_eq!(opts.find.as_ref().unwrap().seen, matches);
+                assert_eq!(d.state.find_y.is_some(), revision != 0);
+                d.canvas.selection = Some((0, d.canvas.source_len()));
+                let selected = d.canvas.selected_text().unwrap();
+                assert!(selected.contains("source"));
+                assert!(selected.ends_with(tail.replace("\n\n", "\n").as_str()));
+                previous = Some(doc);
+            }
         });
     }
 
@@ -2656,7 +2850,7 @@ mod font_epoch_tests {
         };
         let published = DocumentLayout {
             snapshot: snapshot.clone(),
-            chunks: snapshot.chunks(),
+            prefix: PrefixLayout::for_snapshot(&snapshot, None),
             look,
             theme_epoch: 7,
             width: 320.0,
@@ -2708,7 +2902,7 @@ mod font_epoch_tests {
         };
         let doc = |width: f64| DocumentLayout {
             snapshot: snapshot.clone(),
-            chunks: snapshot.chunks(),
+            prefix: PrefixLayout::for_snapshot(&snapshot, None),
             look,
             theme_epoch: 1,
             width,

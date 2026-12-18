@@ -27,33 +27,19 @@ pub(super) async fn handle(
             let events = owner.as_ref().map(|_| manager.subscribe_events());
             match list(manager, context, request).await {
                 Ok(mut payload) => {
-                    let stamps: HashMap<String, String> = if owner.is_some() {
-                        payload["entries"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|e| {
-                                (
-                                    text(&e["agent"], "id").to_owned(),
-                                    text(&e["agent"], "updatedAt").to_owned(),
-                                )
-                            })
-                            .collect()
-                    } else {
-                        HashMap::new()
-                    };
-                    let sent = if owner.is_some() {
-                        payload["entries"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|entry| (text(&entry["agent"], "id").to_owned(), entry.clone()))
-                            .collect()
-                    } else {
-                        HashMap::new()
-                    };
+                    let mut followed = HashMap::new();
                     if let Some(owner) = &owner {
                         payload["subscriptionId"] = json!(owner.response_id());
+                        for entry in payload["entries"].as_array().into_iter().flatten() {
+                            let agent = &entry["agent"];
+                            followed.insert(
+                                text(agent, "id").to_owned(),
+                                FollowedAgent {
+                                    updated_at: text(agent, "updatedAt").to_owned(),
+                                    sent: Some(entry.clone()),
+                                },
+                            );
+                        }
                     }
                     reply(
                         context,
@@ -71,9 +57,8 @@ pub(super) async fn handle(
                             manager,
                             owner,
                             events.expect("subscription receiver"),
-                            request.clone(),
-                            stamps,
-                            sent,
+                            request,
+                            followed,
                         )?;
                     }
                 }
@@ -112,9 +97,10 @@ pub(super) async fn handle(
                     .projects
                     .project_placement_for_workspace(text(&agent, "workspaceId"))
                     .await?;
-                Ok::<_, anyhow::Error>(
-                    json!({"agent":snapshot_payload(&agent),"project":project,"error":null}),
-                )
+                let mut payload =
+                    directory_entry(snapshot_payload(&agent), project.unwrap_or(Value::Null));
+                payload["error"] = Value::Null;
+                Ok::<_, anyhow::Error>(payload)
             }
             .await;
             let payload = result.unwrap_or_else(
@@ -127,67 +113,31 @@ pub(super) async fn handle(
             )
             .await?;
         }
-        "fetch_recent_provider_sessions_request" => match manager.import_sessions(request).await {
-            Ok(value) => {
-                let entries: Vec<Value> = value["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|entry| {
-                        Value::Object(
-                            [
-                                "providerId",
-                                "providerLabel",
-                                "providerHandleId",
-                                "cwd",
-                                "title",
-                                "firstPromptPreview",
-                                "lastPromptPreview",
-                                "lastActivityAt",
-                            ]
-                            .into_iter()
-                            .filter_map(|key| {
-                                entry.get(key).map(|value| (key.to_owned(), value.clone()))
-                            })
-                            .collect(),
-                        )
-                    })
-                    .collect();
-                let mut payload = json!({"entries":entries});
-                if value["filteredAlreadyImportedCount"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-                {
-                    payload["filteredAlreadyImportedCount"] =
-                        value["filteredAlreadyImportedCount"].clone();
+        "fetch_recent_provider_sessions_request" => {
+            match manager.recent_provider_sessions(request).await {
+                Ok(listing) => {
+                    reply(
+                        context,
+                        "fetch_recent_provider_sessions_response",
+                        correlated(request, listing.into_wire()),
+                    )
+                    .await?;
                 }
-                if value["providerErrors"]
-                    .as_array()
-                    .is_some_and(|errors| !errors.is_empty())
-                {
-                    payload["providerErrors"] = value["providerErrors"].clone();
+                Err(error) => {
+                    rpc_error(
+                        context,
+                        request,
+                        if error.to_string() == "Invalid recent provider sessions since" {
+                            "invalid_since"
+                        } else {
+                            "fetch_recent_provider_sessions_failed"
+                        },
+                        &error,
+                    )
+                    .await?
                 }
-                reply(
-                    context,
-                    "fetch_recent_provider_sessions_response",
-                    correlated(request, payload),
-                )
-                .await?;
             }
-            Err(error) => {
-                rpc_error(
-                    context,
-                    request,
-                    if error.to_string() == "Invalid recent provider sessions since" {
-                        "invalid_since"
-                    } else {
-                        "fetch_recent_provider_sessions_failed"
-                    },
-                    &error,
-                )
-                .await?
-            }
-        },
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -226,6 +176,7 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
         bail!("Sequenced agent directory reads require scope=active and no filter.");
     }
     let history = request["type"] == "fetch_agent_history_request";
+    let mut search = history.then(|| search::Search::new(text(request, "search")));
     let mut filter = request.get("filter").cloned().unwrap_or_else(|| json!({}));
     if history && filter.get("includeArchived").is_none() {
         filter["includeArchived"] = json!(true);
@@ -255,8 +206,7 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
         {
             continue;
         }
-        let agent = directory_payload(&raw);
-        let workspace_id = text(&agent, "workspaceId");
+        let workspace_id = text(&raw, "workspaceId");
         if workspace_id.is_empty() {
             continue;
         }
@@ -267,7 +217,7 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
             );
         }
         let workspace = workspace_cache.get(workspace_id).and_then(Option::as_ref);
-        if !agent_directory_includes(&agent, workspace, background || sync) {
+        if !agent_directory_includes(&raw, workspace, background || sync) {
             continue;
         }
         if !placement_cache.contains_key(workspace_id) {
@@ -282,7 +232,7 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
             continue;
         };
         if request["scope"] == "active"
-            && (!agent["archivedAt"].is_null()
+            && (!raw["archivedAt"].is_null()
                 || workspace.is_none_or(|w| {
                     !w["archivedAt"].is_null()
                         || !active_projects
@@ -293,18 +243,22 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
         {
             continue;
         }
+        let agent = directory_payload(&raw);
         if !matches_agent_updates_filter(&agent, project, Some(&filter)) {
             continue;
         }
-        if history && !search::matches(text(request, "search"), &agent, project) {
+        if search
+            .as_mut()
+            .is_some_and(|search| !search.matches(&agent, project))
+        {
             continue;
         }
-        entries.push(json!({"agent":agent,"project":project}));
+        entries.push(directory_entry(agent, project.clone()));
     }
     if sync {
-        let entries = ordered(entries, &normalize_sort(request))
+        let entries = ordered(entries, &normalize_sort(request), None, usize::MAX)
             .into_iter()
-            .map(|(entry, _)| entry)
+            .map(|row| row.entry)
             .collect();
         let mut result =
             manager
@@ -326,21 +280,45 @@ async fn list(manager: &AgentManager, context: &RequestContext, request: &Value)
     }
     paginate(entries, request)
 }
+fn directory_entry(agent: Value, project: Value) -> Value {
+    let mut entry = json!({});
+    entry["agent"] = agent;
+    entry["project"] = project;
+    entry
+}
+
+#[derive(Default)]
+struct FollowedAgent {
+    updated_at: String,
+    sent: Option<Value>,
+}
+
+impl FollowedAgent {
+    fn remember(&mut self, entry: &Value) -> bool {
+        if self.sent.as_ref() == Some(entry) {
+            return false;
+        }
+        self.sent = Some(entry.clone());
+        true
+    }
+}
+
 fn follow(
     manager: &AgentManager,
     owner: crate::transport::OwnedSubscription,
     mut events: tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
-    request: Value,
-    mut stamps: HashMap<String, String>,
-    mut sent: HashMap<String, Value>,
+    request: &Value,
+    mut followed: HashMap<String, FollowedAgent>,
 ) -> Result<()> {
     let app = std::sync::Arc::downgrade(&manager.app()?);
+    let sync = request.get("sync").is_some();
+    let mut filter = request.get("filter").cloned().unwrap_or_else(|| json!({}));
+    if request["includeBackground"] == true {
+        filter["includeBackground"] = json!(true);
+    }
+    let background = filter["includeBackground"] == true;
     tokio::spawn(async move {
         let cancel = owner.cancellation();
-        let mut filter = request.get("filter").cloned().unwrap_or_else(|| json!({}));
-        if request["includeBackground"] == true {
-            filter["includeBackground"] = json!(true);
-        }
         let mut pending = std::collections::VecDeque::new();
         loop {
             if cancel.is_cancelled() {
@@ -362,13 +340,15 @@ fn follow(
                         };
                         let present: std::collections::HashSet<_> =
                             snapshots.iter().map(|agent| text(agent, "id")).collect();
-                        for id in stamps.keys().filter(|id| !present.contains(id.as_str())) {
+                        for id in followed.keys().filter(|id| !present.contains(id.as_str())) {
                             pending.push_back(std::sync::Arc::new(
                                 json!({"type":"agent_deleted","agentId":id}),
                             ));
                         }
                         pending.extend(snapshots.into_iter().map(|agent| {
-                            std::sync::Arc::new(json!({"type":"agent_state","agent":agent}))
+                            let mut event = json!({"type":"agent_state"});
+                            event["agent"] = agent;
+                            std::sync::Arc::new(event)
                         }));
                         continue;
                     }
@@ -380,17 +360,19 @@ fn follow(
             };
             let result: Result<()> = async {
                 let (id, entry, matches) = if event["type"] == "agent_deleted" {
-                    (text(&event, "agentId").to_owned(), None, false)
+                    (text(&event, "agentId"), None, false)
                 } else if event["type"] == "agent_state" || event["type"] == "agent_preparation" {
+                    let id = text(&event["agent"], "id");
                     let agent = directory_payload(&event["agent"]);
-                    let id = text(&agent, "id").to_owned();
-                    if stamps
-                        .get(&id)
-                        .is_some_and(|stamp| text(&agent, "updatedAt") < stamp.as_str())
-                    {
+                    let state = match followed.get_mut(id) {
+                        Some(state) => state,
+                        None => followed.entry(id.to_owned()).or_default(),
+                    };
+                    let updated_at = text(&agent, "updatedAt");
+                    if updated_at < state.updated_at.as_str() {
                         return Ok(());
                     }
-                    stamps.insert(id.clone(), text(&agent, "updatedAt").to_owned());
+                    updated_at.clone_into(&mut state.updated_at);
                     let project = app
                         .projects
                         .project_placement_for_workspace(text(&agent, "workspaceId"))
@@ -399,44 +381,37 @@ fn follow(
                     let matches = project
                         .as_ref()
                         .is_some_and(|p| matches_agent_updates_filter(&agent, p, Some(&filter)))
-                        && agent_directory_includes(
-                            &agent,
-                            workspace.as_ref(),
-                            filter["includeBackground"] == true,
-                        );
-                    let entry = project.map(|project| json!({"agent":agent,"project":project}));
+                        && agent_directory_includes(&agent, workspace.as_ref(), background);
+                    let entry = project.map(|project| directory_entry(agent, project));
                     (id, entry, matches)
                 } else {
                     return Ok(());
                 };
+                let visible = entry.as_ref().is_none_or(|entry| {
+                    provider_visible(owner.context(), text(&entry["agent"], "provider"))
+                });
+                let unchanged = if matches {
+                    visible && !followed.get_mut(id).unwrap().remember(entry.as_ref().unwrap())
+                } else {
+                    if let Some(state) = followed.get_mut(id) {
+                        state.sent = None;
+                    }
+                    false
+                };
+                let directory = &app.agents.directory_sync;
+                if !visible || unchanged {
+                    // Source sequencing is independent of this observer's delivery.
+                    directory.record_agent_update(entry, id)?;
+                    return Ok(());
+                }
                 let payload = if matches {
                     let entry = entry.as_ref().unwrap();
                     json!({"kind":"upsert","agent":entry["agent"],"project":entry["project"]})
                 } else {
                     json!({"kind":"remove","agentId":id})
                 };
-                let visible = entry.as_ref().is_none_or(|entry| {
-                    provider_visible(owner.context(), text(&entry["agent"], "provider"))
-                });
-                let unchanged =
-                    matches && visible && !remember_entry(&mut sent, &id, entry.as_ref().unwrap());
-                if !matches {
-                    sent.remove(&id);
-                }
-                let payload = app.agents.directory_sync.sequence_agent_update(
-                    payload,
-                    entry,
-                    &id,
-                    request.get("sync").is_some(),
-                    filter["includeBackground"] == true,
-                )?;
-                if visible && !unchanged {
-                    owner
-                        .emit(json!({"type":"agent_update","payload":payload}))
-                        .await
-                } else {
-                    Ok(())
-                }
+                let payload = directory.sequence_agent_update(payload, entry, id, sync, background)?;
+                owner.emit(response_message("agent_update", payload)).await
             }
             .await;
             if result.is_err() {
@@ -446,14 +421,6 @@ fn follow(
         let _ = owner.release().await;
     });
     Ok(())
-}
-
-fn remember_entry(sent: &mut HashMap<String, Value>, id: &str, entry: &Value) -> bool {
-    if sent.get(id) == Some(entry) {
-        return false;
-    }
-    sent.insert(id.to_owned(), entry.clone());
-    true
 }
 
 fn sort_value(agent: &Value, key: &str) -> Value {
@@ -501,9 +468,15 @@ fn compare_value(left: &Value, right: &Value) -> Ordering {
         crate::json::locale_compare(left.as_str().unwrap_or(""), right.as_str().unwrap_or(""))
     }
 }
-fn compare(left: &Value, left_id: &str, right: &Value, right_id: &str, sort: &[Value]) -> Ordering {
-    for spec in sort {
-        let order = compare_value(&left[text(spec, "key")], &right[text(spec, "key")]);
+fn compare(
+    left: &[Value],
+    left_id: &str,
+    right: &[Value],
+    right_id: &str,
+    sort: &[Value],
+) -> Ordering {
+    for ((left, right), spec) in left.iter().zip(right).zip(sort) {
+        let order = compare_value(left, right);
         if order != Ordering::Equal {
             return if spec["direction"] == "asc" {
                 order
@@ -514,17 +487,9 @@ fn compare(left: &Value, left_id: &str, right: &Value, right_id: &str, sort: &[V
     }
     crate::json::locale_compare(left_id, right_id)
 }
-fn values(agent: &Value, sort: &[Value]) -> Value {
-    Value::Object(
-        sort.iter()
-            .map(|s| (text(s, "key").to_owned(), sort_value(agent, text(s, "key"))))
-            .collect(),
-    )
-}
 fn paginate(entries: Vec<Value>, request: &Value) -> Result<Value> {
     let sort = normalize_sort(request);
-    let mut entries = ordered(entries, &sort);
-    if let Some(token) = request["page"]["cursor"].as_str().filter(|s| !s.is_empty()) {
+    let after = if let Some(token) = request["page"]["cursor"].as_str().filter(|s| !s.is_empty()) {
         let decoded: Value = URL_SAFE_NO_PAD
             .decode(token.trim_end_matches('='))
             .ok()
@@ -541,36 +506,37 @@ fn paginate(entries: Vec<Value>, request: &Value) -> Result<Value> {
         if !valid || !decoded["values"].is_object() || !decoded["id"].is_string() {
             bail!("Invalid fetch_agents cursor");
         }
-        if decoded["sort"] != json!(sort) {
+        if decoded["sort"].as_array() != Some(&sort) {
             bail!("fetch_agents cursor does not match current sort");
         }
-        entries.retain(|(entry, keys)| {
-            compare(
-                keys,
-                text(&entry["agent"], "id"),
-                &decoded["values"],
-                text(&decoded, "id"),
-                &sort,
-            ) == Ordering::Greater
-        });
-    }
+        Some(decoded)
+    } else {
+        None
+    };
     let limit = request["page"]["limit"].as_u64().unwrap_or(200) as usize;
+    let mut entries = ordered(entries, &sort, after.as_ref(), limit);
     let has_more = entries.len() > limit;
     entries.truncate(limit);
     let cursor = if has_more {
-        entries.last().map(|(entry, keys)| {
+        entries.last().map(|row| {
+            let keys = Value::Object(
+                sort.iter()
+                    .zip(&row.keys)
+                    .map(|(spec, key)| (text(spec, "key").to_owned(), key.clone()))
+                    .collect(),
+            );
             URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&json!({"sort":sort,"values":keys,"id":entry["agent"]["id"]}))
+                serde_json::to_vec(&json!({"sort":sort,"values":keys,"id":row.entry["agent"]["id"]}))
                     .expect("JSON cursor"),
             )
         })
     } else {
         None
     };
-    let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
-    Ok(
-        json!({"entries":entries,"pageInfo":{"nextCursor":cursor,"prevCursor":request["page"]["cursor"],"hasMore":has_more}}),
-    )
+    let mut result = json!({});
+    result["entries"] = Value::Array(entries.into_iter().map(|row| row.entry).collect());
+    result["pageInfo"] = json!({"nextCursor":cursor,"prevCursor":request["page"]["cursor"],"hasMore":has_more});
+    Ok(result)
 }
 
 fn normalize_sort(request: &Value) -> Vec<Value> {
@@ -587,23 +553,59 @@ fn normalize_sort(request: &Value) -> Vec<Value> {
     }
     sort
 }
-fn ordered(entries: Vec<Value>, sort: &[Value]) -> Vec<(Value, Value)> {
+struct OrderedEntry {
+    entry: Value,
+    keys: Vec<Value>,
+    index: usize,
+}
+
+fn ordered(
+    entries: Vec<Value>,
+    sort: &[Value],
+    after: Option<&Value>,
+    limit: usize,
+) -> Vec<OrderedEntry> {
+    let after = after.map(|cursor| {
+        let keys: Vec<_> = sort
+            .iter()
+            .map(|spec| cursor["values"][text(spec, "key")].clone())
+            .collect();
+        (keys, text(cursor, "id"))
+    });
     let mut entries: Vec<_> = entries
         .into_iter()
-        .map(|entry| {
-            let keys = values(&entry["agent"], sort);
-            (entry, keys)
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let agent = &entry["agent"];
+            let keys: Vec<_> = sort
+                .iter()
+                .map(|spec| sort_value(agent, text(spec, "key")))
+                .collect();
+            if let Some((previous, id)) = &after
+                && compare(&keys, text(agent, "id"), previous, id, sort) != Ordering::Greater
+            {
+                return None;
+            }
+            Some(OrderedEntry { entry, keys, index })
         })
         .collect();
-    entries.sort_by(|(a, ak), (b, bk)| {
+    let order = |a: &OrderedEntry, b: &OrderedEntry| {
         compare(
-            ak,
-            text(&a["agent"], "id"),
-            bk,
-            text(&b["agent"], "id"),
+            &a.keys,
+            text(&a.entry["agent"], "id"),
+            &b.keys,
+            text(&b.entry["agent"], "id"),
             sort,
         )
-    });
+        .then_with(|| a.index.cmp(&b.index))
+    };
+    if entries.len() > limit {
+        // Keep one unsorted witness for hasMore; the ordinal preserves stable collation ties.
+        entries.select_nth_unstable_by(limit, order);
+        entries.truncate(limit + 1);
+    }
+    let count = entries.len().min(limit);
+    entries[..count].sort_unstable_by(order);
     entries
 }
 
@@ -668,14 +670,14 @@ mod tests {
 
     #[test]
     fn unchanged_agent_and_project_upserts_are_skipped() {
-        let mut sent = HashMap::new();
+        let mut state = FollowedAgent::default();
         let mut entry = json!({"agent":{"id":"a","title":"A"},"project":{"projectName":"P"}});
-        assert!(remember_entry(&mut sent, "a", &entry));
-        assert!(!remember_entry(&mut sent, "a", &entry));
+        assert!(state.remember(&entry));
+        assert!(!state.remember(&entry));
         entry["project"]["projectName"] = json!("Renamed");
-        assert!(remember_entry(&mut sent, "a", &entry));
+        assert!(state.remember(&entry));
         entry["agent"]["title"] = json!("Renamed");
-        assert!(remember_entry(&mut sent, "a", &entry));
+        assert!(state.remember(&entry));
     }
     #[test]
     fn cursor_tiebreaker_avoids_losing_equal_timestamps() {
@@ -692,6 +694,31 @@ mod tests {
         .unwrap();
         assert_eq!(second["entries"][0]["agent"]["id"], "b");
         assert_eq!(second["pageInfo"]["hasMore"], false);
+    }
+    #[test]
+    fn paged_composite_sort_keeps_nulls_ties_and_cursor_key_order() {
+        let entries = vec![
+            json!({"agent":{"id":"d","title":"Beta","updatedAt":"invalid"}}),
+            json!({"agent":{"id":"b","title":"Alpha","updatedAt":"2026-01-01T00:00:00Z"}}),
+            json!({"agent":{"id":"c","title":"ALPHA"}}),
+            json!({"agent":{"id":"a","title":"Alpha","updatedAt":"2026-01-01T00:00:00Z"}}),
+        ];
+        let mut request = json!({"sort":[{"key":"title","direction":"asc"},
+            {"key":"updated_at","direction":"desc"}],"page":{"limit":2}});
+        let page = paginate(entries.clone(), &request).unwrap();
+        assert_eq!(page["entries"], json!([entries[3], entries[1]]));
+        let token = &page["pageInfo"]["nextCursor"];
+        let decoded = URL_SAFE_NO_PAD.decode(token.as_str().unwrap()).unwrap();
+        let cursor: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(
+            cursor["values"].to_string(),
+            r#"{"title":"alpha","updated_at":1767225600000}"#
+        );
+        request["page"]["cursor"] = token.clone();
+        let page = paginate(entries.clone(), &request).unwrap();
+        assert_eq!(page["entries"], json!([entries[2], entries[0]]));
+        assert_eq!(&page["pageInfo"]["prevCursor"], token);
+        assert_eq!(page["pageInfo"]["hasMore"], false);
     }
     #[test]
     fn cursor_rejects_changed_sort() {

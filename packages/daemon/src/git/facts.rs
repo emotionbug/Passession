@@ -564,15 +564,22 @@ async fn read_refs(
         tracking,
         operation_base_in_git_dir(root, dir, None, env, cancel.clone())
     )?;
-    let ahead_behind =
-        match base_divergence(root, base.as_deref(), branch.as_deref(), env, cancel.clone()).await {
-            Ok(counts) => counts,
-            Err(error) if !cancel.is_cancelled() => {
-                tracing::warn!(%error, checkout=%root.display(), "Could not read Git base divergence");
-                Value::Null
-            }
-            Err(error) => return Err(error),
-        };
+    let ahead_behind = match base_divergence(
+        root,
+        base.as_deref(),
+        branch.as_deref(),
+        env,
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(counts) => counts,
+        Err(error) if !cancel.is_cancelled() => {
+            tracing::warn!(%error, checkout=%root.display(), "Could not read Git base divergence");
+            Value::Null
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Refs {
         head,
         branch,
@@ -599,6 +606,7 @@ pub(super) struct ObservedRepo {
 pub(super) struct Refreshed {
     pub head_changed: bool,
     pub worktree_changed: bool,
+    pub status_changed: bool,
 }
 
 impl ObservedRepo {
@@ -701,9 +709,11 @@ impl ObservedRepo {
             let output = status(&self.root, env, cancel, status_options, false, &[]).await?;
             next_entries = Some(parse_status(&output)?.1);
         }
+        let refs_changed = next_refs.as_ref().is_some_and(|refs| *refs != self.refs);
         if let Some(refs) = next_refs {
             self.refs = refs;
         }
+        let was_clean = self.entries.is_empty();
         let mut worktree_changed = full || change.attributes_changed();
         if let Some(entries) = next_entries {
             self.entries = entries;
@@ -727,6 +737,7 @@ impl ObservedRepo {
         Ok(Refreshed {
             head_changed,
             worktree_changed,
+            status_changed: refs_changed || was_clean != self.entries.is_empty(),
         })
     }
 
@@ -1102,7 +1113,9 @@ mod observation_tests {
         .await?;
         let path = repo.root().join(".git/config");
         let mut config = tokio::fs::read(&path).await?;
-        config.extend_from_slice(b"\n[branch \"main\"]\n\tremote = .\n\tmerge = refs/heads/upstream-\xff\n");
+        config.extend_from_slice(
+            b"\n[branch \"main\"]\n\tremote = .\n\tmerge = refs/heads/upstream-\xff\n",
+        );
         tokio::fs::write(&path, config).await?;
 
         let git = repo.full().await?.value(repo.root());

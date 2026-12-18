@@ -95,10 +95,25 @@ const SEARCH_ROWS_LEGACY: &str = "SELECT row_json FROM timeline_rows WHERE posit
 const STORED_PAGE_METADATA: &str = "SELECT position, json_extract(row_json, '$.seqStart'), \
     json_extract(row_json, '$.seqEnd'), json_extract(row_json, '$.sourceSeqRanges') \
     FROM timeline_rows INDEXED BY timeline_rows_page WHERE position < ?1 ORDER BY position";
-const STORED_SEQ_END: &str = "SELECT MAX(json_extract(row_json, '$.seqEnd')) \
-    FROM timeline_rows INDEXED BY timeline_rows_page WHERE position < ?1";
+// Walk back at most the resident tail, even if a very early tool finished last.
+const STORED_SEQ_END: &str = "SELECT json_extract(row_json, '$.seqEnd') \
+    FROM timeline_rows INDEXED BY timeline_rows_end WHERE position < ?1 \
+    ORDER BY json_extract(row_json, '$.seqEnd') DESC LIMIT 1";
 const ROW_AT: &str = "SELECT position, row_json FROM timeline_rows WHERE position = ?1";
 const SCAN_ROWS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 ORDER BY position";
+const FORK_ROWS: &str =
+    "SELECT row_json FROM timeline_rows WHERE position < ?1 ORDER BY position DESC";
+const FORK_BEFORE: &str = "SELECT r.row_json FROM timeline_rows AS p INDEXED BY timeline_rows_page
+    CROSS JOIN timeline_rows AS r ON r.position = p.position
+    WHERE p.position < ?1 AND json_extract(p.row_json, '$.seqEnd') <= ?2 ORDER BY p.position DESC";
+// Read bounds from the covering page index. A tool near the start of a
+// checkpoint can complete after the selected response, outside the visible tail.
+const FORK_BOUNDS: &str = "SELECT
+    COUNT(*) FILTER (WHERE json_extract(row_json, '$.seqEnd') <= ?2),
+    COUNT(*) FILTER (WHERE json_extract(row_json, '$.seqEnd') = ?2) > 0,
+    COUNT(*) FILTER (WHERE json_extract(row_json, '$.seqStart') <= ?2
+                        AND json_extract(row_json, '$.seqEnd') > ?2) > 0
+    FROM timeline_rows INDEXED BY timeline_rows_page WHERE position < ?1";
 const SCAN_KINDS: &str = "SELECT row_json FROM timeline_rows WHERE position < ?1 \
     AND json_extract(row_json, '$.item.type') IN (?2, ?3) ORDER BY position";
 const LAST_OF_KIND: &str = "SELECT position, row_json FROM timeline_rows WHERE position < ?1 \
@@ -544,8 +559,11 @@ pub(super) fn take_read_counts() -> (usize, usize) {
 fn decode(encoded: &str) -> Result<Value> {
     #[cfg(test)]
     ROW_DECODES.with(|count| count.set(count.get() + 1));
-    let row: Value = serde_json::from_str(encoded)?;
+    let mut row: Value = serde_json::from_str(encoded)?;
     ensure!(valid_row(&row), "Invalid timeline row");
+    if row["item"]["type"] == "user_message" {
+        crate::activity::fork::project_legacy(&mut row["item"]);
+    }
     Ok(row)
 }
 
@@ -943,15 +961,14 @@ impl Timeline {
         options: &Value,
     ) -> Result<()> {
         let row = self.source_row(item, options);
-        project_row(self, row)?;
-        Ok(())
+        project_row(self, row, None)
     }
 
     /// Reprojects canonical rows during reconciliation without inventing source
     /// sequence numbers. Only the affected row and bounded tail are resident.
     pub(super) fn append_history_row(&mut self, row: Value) -> Result<()> {
         let next = self.next_seq;
-        project_row(self, row)?;
+        project_row(self, row, None)?;
         self.next_seq = next;
         Ok(())
     }
@@ -1276,7 +1293,7 @@ impl Timeline {
     /// Visits rows in position order, stored rows before the resident tail,
     /// until `visit` returns false. `kinds` (at most two item types) filters
     /// the rows; empty visits every row. Stored rows are decoded one at a time.
-    pub(in crate::agent) fn scan(
+    pub(crate) fn scan(
         &self,
         kinds: &[&str],
         mut visit: impl FnMut(Cow<'_, Value>) -> Result<bool>,
@@ -1311,6 +1328,81 @@ impl Timeline {
             }
         }
         Ok(self.len())
+    }
+
+    /// Validate the entire boundary even if only a few recent entries will fit.
+    pub(crate) fn fork_count(&self, through: Option<i64>) -> Result<usize> {
+        let Some(seq) = through else {
+            return self.checked_len();
+        };
+        let (mut count, mut exact, mut crossed) = (0, false, false);
+        let mut legacy = None;
+        if self.base > 0 {
+            let store = self.store()?;
+            if store.page_indexed && store.projection_indexed {
+                self.checked_len()?;
+                (count, exact, crossed) = store
+                    .connection
+                    .prepare_cached(FORK_BOUNDS)?
+                    .query_row(params![self.base as i64, seq], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?;
+            } else {
+                legacy = Some(store);
+            }
+        }
+        let mut observe = |row: &Value| {
+            let end = super::num(row, "seqEnd");
+            count += i64::from(end <= seq);
+            exact |= end == seq;
+            crossed |= end > seq && super::num(row, "seqStart") <= seq;
+        };
+        if let Some(store) = legacy {
+            store.scan(self.base, &[], &mut |row| {
+                observe(&row);
+                Ok(true)
+            })?;
+        }
+        self.rows.iter().for_each(observe);
+        ensure!(exact, "Selected timeline position is no longer available.");
+        ensure!(
+            !crossed,
+            "This checkpoint changed after it was created. Fork from a later completed response instead."
+        );
+        Ok(usize::try_from(count)?)
+    }
+
+    /// Newest display positions first; skip later bodies at the page index.
+    pub(crate) fn scan_fork_rows(
+        &self,
+        through: Option<i64>,
+        mut visit: impl FnMut(&Value) -> Result<bool>,
+    ) -> Result<()> {
+        let end = through.unwrap_or(i64::MAX);
+        for row in self.rows.iter().rev() {
+            if super::num(row, "seqEnd") <= end && !visit(row)? {
+                return Ok(());
+            }
+        }
+        if self.base == 0 {
+            return Ok(());
+        }
+        let store = self.store()?;
+        let mut statement;
+        let mut rows = if through.is_some() && store.page_indexed {
+            statement = store.connection.prepare_cached(FORK_BEFORE)?;
+            statement.query(params![self.base as i64, end])?
+        } else {
+            statement = store.connection.prepare_cached(FORK_ROWS)?;
+            statement.query([self.base as i64])?
+        };
+        while let Some(row) = rows.next()? {
+            let row = decode(row.get_ref(0)?.as_str()?)?;
+            if super::num(&row, "seqEnd") <= end && !visit(&row)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Every row of the history.
@@ -1561,7 +1653,8 @@ pub(super) fn append(
 ) -> Result<Value> {
     ensure_storage(timeline, path, agent_id)?;
     let row = timeline.source_row(item, options);
-    project_row(timeline, row)
+    project_row(timeline, row.clone(), None)?;
+    Ok(row)
 }
 
 /// A text merge only appends bytes and modifies the row's closing metadata.
@@ -1692,11 +1785,8 @@ pub(super) fn append_batch(
         let mut rows = Vec::with_capacity(entries.len());
         for (item, options) in entries {
             let row = timeline.source_row(item, &options);
-            rows.push(project_row_with(
-                timeline,
-                row,
-                Some((&transaction, &mut undo)),
-            )?);
+            project_row(timeline, row.clone(), Some((&transaction, &mut undo)))?;
+            rows.push(row);
         }
         // Several source events can converge on one resident row. Serialize
         // and write its final form once, but publish every committed source row.
@@ -1743,15 +1833,15 @@ pub(super) fn append_batch(
         }
     }
 }
-fn project_row(timeline: &mut Timeline, row: Value) -> Result<Value> {
-    project_row_with(timeline, row, None)
-}
 
-fn project_row_with(
+// Only live publishers need to retain a separate source row. Staged history
+// transfers its payload directly into the projection.
+fn project_row(
     timeline: &mut Timeline,
     row: Value,
     batch: Option<(&Connection, &mut Vec<RowUndo>)>,
-) -> Result<Value> {
+) -> Result<()> {
+    let row = super::canonical(row);
     let id = super::identity(&row);
     // A lifecycle update of a tool or plugin row older than the resident tail
     // merges into its stored row in place; the tail is unchanged.
@@ -1781,7 +1871,7 @@ fn project_row_with(
         _ => None,
     };
     if let Some((position, mut stored)) = stored
-        && super::merge_identity(&mut stored, &super::canonical(row.clone()))
+        && super::merge_identity(&mut stored, &row)
     {
         timeline.next_seq += 1;
         let committed = serde_json::to_string(&stored)
@@ -1799,7 +1889,7 @@ fn project_row_with(
             return Err(error);
         }
         timeline.evicted_seq_end = timeline.evicted_seq_end.max(super::num(&stored, "seqEnd"));
-        return Ok(row);
+        return Ok(());
     }
     let old_next = timeline.next_seq;
     let old_min = timeline.min_seq;
@@ -1819,7 +1909,7 @@ fn project_row_with(
         .as_ref()
         .and_then(|id| timeline.submitted.get(id).copied());
     timeline.next_seq += 1;
-    let position = timeline.append_row_with(row.clone(), |index, previous| {
+    let position = timeline.append_canonical(row, |index, previous| {
         old_row = Some(ChangedRow::Text(
             index,
             Box::new(TextUndo::capture(previous)),
@@ -1837,7 +1927,7 @@ fn project_row_with(
     };
     if let Some((_, changes)) = batch {
         changes.push(undo);
-        return Ok(row);
+        return Ok(());
     }
     let committed = serde_json::to_string(&timeline.rows[index])
         .map_err(anyhow::Error::from)
@@ -1859,7 +1949,7 @@ fn project_row_with(
         }
     }
     timeline.trim();
-    Ok(row)
+    Ok(())
 }
 
 fn write_projected_row(

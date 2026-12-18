@@ -20,11 +20,11 @@ use std::{
     time::Duration,
 };
 
-/// Commands a Pi launch reports, shared across session opens of one provider
-/// instance. The MCP integration depends on which extension provides `mcp`.
+/// Commands from a draft probe, never a live session's private bridge.
 pub type CommandProbes = Memo<Arc<[Value]>>;
 
 pub(super) const CATALOG_COMMAND_ENV: &str = "PSESS_OMP_CATALOG_COMMAND";
+const INITIAL_CONTROLS_ENV: &str = "PSESS_OMP_INITIAL_CONTROLS";
 
 pub struct Assets {
     pub directory: tempfile::TempDir,
@@ -52,6 +52,7 @@ fn provider_env(
         "ELECTRON_NO_ATTACH_CONSOLE",
         "ESBUILD_BINARY_PATH",
         CATALOG_COMMAND_ENV,
+        INITIAL_CONTROLS_ENV,
         crate::agent::teams::PROJECT_CONTEXT,
         PROFILE_CONTEXT,
     ] {
@@ -64,25 +65,30 @@ pub(super) fn command_prefix(spec: &ProviderSpec, env: &BTreeMap<String, String>
     if !spec.command.is_empty() {
         return spec.command.clone();
     }
-    vec![default_program(spec, env).to_owned()]
+    vec![default_program(&spec.family, env).to_owned()]
 }
 
-fn default_program<'a>(spec: &'a ProviderSpec, env: &'a BTreeMap<String, String>) -> &'a str {
-    let omp = spec.family == "omp";
-    env.get(if omp { "OMP_COMMAND" } else { "PI_COMMAND" })
-        .or_else(|| (!omp).then(|| env.get("PI_ACP_PI_COMMAND")).flatten())
-        .unwrap_or(&spec.family)
+pub(crate) fn default_program<'a>(family: &'a str, env: &'a BTreeMap<String, String>) -> &'a str {
+    match family {
+        "omp" => env.get(super::OMP_COMMAND_ENV),
+        "pi" => env
+            .get("PI_COMMAND")
+            .or_else(|| env.get("PI_ACP_PI_COMMAND")),
+        _ => None,
+    }
+    .map_or(family, String::as_str)
+}
+
+pub(super) fn program<'a>(spec: &'a ProviderSpec, env: &'a BTreeMap<String, String>) -> &'a str {
+    spec.command
+        .first()
+        .map_or_else(|| default_program(&spec.family, env), String::as_str)
 }
 
 pub(in crate::providers) fn omp_update_command(spec: &ProviderSpec) -> CommandSpec {
     let env = provider_env(spec, None);
-    let program = spec
-        .command
-        .first()
-        .map(String::as_str)
-        .unwrap_or_else(|| default_program(spec, &env));
     CommandSpec {
-        program: program.to_owned(),
+        program: program(spec, &env).to_owned(),
         args: Vec::new(),
         cwd: None,
         env,
@@ -162,6 +168,24 @@ fn task_enabled(argv: &[String]) -> bool {
         })
 }
 
+pub(super) fn omp_mode(config: &Value) -> &str {
+    config["modeId"].as_str().unwrap_or_else(|| {
+        psess_protocol::providers::omp_definition()
+            .default_mode_id
+            .as_deref()
+            .expect("embedded OMP default mode")
+    })
+}
+
+pub(super) fn omp_approval(mode: &str) -> Option<&'static str> {
+    match mode {
+        "full" => Some("yolo"),
+        "write" => Some("write"),
+        "ask" => Some("always-ask"),
+        _ => None,
+    }
+}
+
 pub(super) fn command(
     spec: &ProviderSpec,
     config: &Value,
@@ -173,7 +197,7 @@ pub(super) fn command(
         &spec.family,
         config.get("providerOptions").unwrap_or(&spec.options),
     )?;
-    let env = external_env(spec, context);
+    let mut env = external_env(spec, context);
     let omp = spec.family == "omp";
     let policy = if omp && !matches!(session, Some(Source::Fork(..))) {
         Policy::for_launch(context, spec, session.is_none())?
@@ -228,13 +252,9 @@ pub(super) fn command(
     }
     let options = config.get("providerOptions").unwrap_or(&spec.options);
     if omp {
-        let mode = config["modeId"].as_str().unwrap_or("full");
-        let approval = match mode {
-            "full" => "yolo",
-            "write" => "write",
-            "ask" => "always-ask",
-            _ => bail!("Unsupported OMP mode '{mode}'"),
-        };
+        let mode = omp_mode(config);
+        let approval =
+            omp_approval(mode).ok_or_else(|| anyhow!("Unsupported OMP mode '{mode}'"))?;
         argv.extend(["--approval-mode".into(), approval.into()]);
         for (key, flag) in [
             ("smolModel", "--smol"),
@@ -380,11 +400,36 @@ pub(super) fn command(
             }
         }
         if !prompt.is_empty() {
+            // This is literal text. OMP probes single-line values as paths and
+            // can reread a same-named workspace file on every /reload.
+            if !prompt.contains('\n') {
+                prompt.push('\n');
+            }
             argv.extend(["--append-system-prompt".into(), prompt]);
         }
     }
     if let Some(assets) = extension {
-        if !omp {
+        if omp {
+            // Assets can outlive an approval-mode restart. Pass the current
+            // session's toggles to this process, not to the shared module file.
+            let features = &config["featureValues"];
+            // A resumed journal may initially have a fallback model until
+            // initialized_state restores the exact requested provider.
+            let resume_provider = config["model"]
+                .as_str()
+                .filter(|model| matches!(session, Some(Source::Resume(..))) && !model.starts_with('@'))
+                .and_then(|model| model.split_once('/').or_else(|| model.split_once(':')))
+                .map(|(provider, _)| provider);
+            env.insert(
+                INITIAL_CONTROLS_ENV.into(),
+                json!({
+                    "precise_mode": features["precise_mode"] == true,
+                    "wait_watchdog": features["wait_watchdog"] == true,
+                    "resumeProvider": resume_provider,
+                })
+                .to_string(),
+            );
+        } else {
             let mcp = assets.directory.path().join("mcp.json");
             if mcp.exists() {
                 argv.extend(["--mcp-config".into(), mcp.to_string_lossy().into_owned()]);
@@ -454,25 +499,21 @@ pub fn system_prompt(config: &Value) -> String {
         format!("{system}\n\n{daemon}")
     }
 }
-pub fn timeout(spec: &ProviderSpec, config: &Value) -> Duration {
-    Duration::from_millis(
-        config
-            .pointer("/providerOptions/rpcTimeoutMs")
-            .or_else(|| spec.options.get("rpcTimeoutMs"))
-            .and_then(Value::as_u64)
-            .filter(|v| *v > 0)
-            .unwrap_or(60000),
-    )
+fn rpc_timeout(spec: &ProviderSpec, config: &Value) -> Option<Duration> {
+    config
+        .pointer("/providerOptions/rpcTimeoutMs")
+        .or_else(|| spec.options.get("rpcTimeoutMs"))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+        .map(Duration::from_millis)
 }
+
+pub fn timeout(spec: &ProviderSpec, config: &Value) -> Duration {
+    rpc_timeout(spec, config).unwrap_or(Duration::from_secs(60))
+}
+
 pub fn ready_timeout(spec: &ProviderSpec, config: &Value) -> Duration {
-    Duration::from_millis(
-        config
-            .pointer("/providerOptions/rpcTimeoutMs")
-            .or_else(|| spec.options.get("rpcTimeoutMs"))
-            .and_then(Value::as_u64)
-            .filter(|v| *v > 0)
-            .unwrap_or(20000),
-    )
+    rpc_timeout(spec, config).unwrap_or(Duration::from_secs(20))
 }
 
 fn helper_argv<'a>(key: &str, value: &'a Value) -> Result<(&'a str, &'a [Value])> {
@@ -637,14 +678,28 @@ fn pi_agent_dir(env: &BTreeMap<String, String>) -> PathBuf {
         })
         .unwrap_or_else(|| home.join(".pi/agent"))
 }
-/// The probe launch plus the extension and settings locations Pi loads
-/// commands from, so installing or removing an extension changes the key.
-async fn probe_key(launch: &CommandSpec) -> String {
-    let agent = pi_agent_dir(&launch.env);
-    let mut watched = vec![agent.join("extensions"), agent.join("settings.json")];
-    if let Some(cwd) = &launch.cwd {
-        watched.extend([cwd.join(".pi/extensions"), cwd.join(".pi/settings.json")]);
-    }
+async fn probe_key(launch: &CommandSpec, omp: Option<super::history::OmpCommandPaths>) -> String {
+    let watched = if let Some(omp) = omp {
+        let mut paths = Vec::new();
+        for dir in std::iter::once(&omp.agent).chain(omp.data.as_ref()) {
+            paths.extend([dir.join("agent.db"), dir.join("agent.db-wal")]);
+        }
+        let workspace = launch.cwd.as_ref().map(|cwd| cwd.join(".omp"));
+        for dir in std::iter::once(&omp.agent).chain(workspace.as_ref()) {
+            paths.extend(
+                ["extensions", "skills", "settings.json", "config.yml", "config.yaml", "models.json"]
+                    .map(|name| dir.join(name)),
+            );
+        }
+        paths
+    } else {
+        let agent = pi_agent_dir(&launch.env);
+        let mut paths = vec![agent.join("extensions"), agent.join("settings.json")];
+        if let Some(cwd) = &launch.cwd {
+            paths.extend([cwd.join(".pi/extensions"), cwd.join(".pi/settings.json")]);
+        }
+        paths
+    };
     let fingerprint = memo::fingerprint(&watched).await;
     memo::key(&json!([
         launch.program,
@@ -654,28 +709,74 @@ async fn probe_key(launch: &CommandSpec) -> String {
         fingerprint
     ]))
 }
-async fn extension_commands(
+pub(super) fn probe_command(
+    spec: &ProviderSpec,
+    config: &Value,
+    context: &LaunchContext,
+) -> Result<CommandSpec> {
+    let mut launch = command(spec, config, context, None, None)?;
+    if spec.family == "omp" {
+        // A catalog or command probe must not lease a configured conversation.
+        strip_omp_session_id(&mut launch.args);
+    }
+    Ok(launch)
+}
+
+pub(super) async fn start_probe(
+    launch: CommandSpec,
+    spec: &ProviderSpec,
+    config: &Value,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(Arc<Transport>, tokio::task::JoinHandle<()>)> {
+    let (runtime, mut events) = Transport::spawn(launch, timeout(spec, config), cancel).await?;
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    if spec.family == "omp"
+        && let Err(error) = runtime.negotiate(ready_timeout(spec, config)).await
+    {
+        runtime.close().await.ok();
+        drain.abort();
+        return Err(error);
+    }
+    Ok((runtime, drain))
+}
+
+pub(super) async fn probe_commands(
     spec: &ProviderSpec,
     config: &Value,
     context: &LaunchContext,
     probes: &CommandProbes,
 ) -> Result<Arc<[Value]>> {
-    let probe_config = json!({"cwd":config["cwd"],"providerOptions":config["providerOptions"]});
-    let launch = command(spec, &probe_config, context, None, None)?;
-    let key = probe_key(&launch).await;
+    let launch = probe_command(spec, config, context)?;
+    let omp = spec.family == "omp";
+    let paths = if omp {
+        Some(super::history::omp_command_paths(
+            &spec.command,
+            &launch.env,
+            launch.cwd.as_deref().context("OMP requires cwd")?,
+            &context.home,
+        )?)
+    } else {
+        None
+    };
+    let key = probe_key(&launch, paths).await;
     probes
         .get_or_load(key, &context.cancel, || async move {
-            let (probe, mut events) =
-                Transport::spawn(launch, timeout(spec, config), context.cancel.child_token())
-                    .await?;
-            let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
-            let commands = probe.request(json!({"type":"get_commands"})).await;
-            let _ = probe.close().await;
+            let cancel = context.cancel.child_token();
+            let _stop = cancel.clone().drop_guard();
+            let (probe, drain) = start_probe(launch, spec, config, cancel).await?;
+            let request = if omp {
+                "get_available_commands"
+            } else {
+                "get_commands"
+            };
+            let reply = probe.request(json!({"type":request})).await;
+            let close = probe.close().await;
             drain.abort();
-            let commands = commands?["commands"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let mut reply = reply?;
+            close?;
+            let Some(Value::Array(commands)) = reply.get_mut("commands").map(Value::take) else {
+                bail!("Provider returned no command list");
+            };
             Ok(Loaded::Complete(commands.into()))
         })
         .await
@@ -693,7 +794,8 @@ pub async fn pi_assets(
     let servers = context.mcp_servers.as_object();
     let mut supported = false;
     if servers.is_some_and(|s| !s.is_empty()) {
-        let commands = match extension_commands(spec, config, context, probes).await {
+        let probe_config = json!({"cwd":config["cwd"],"providerOptions":config["providerOptions"]});
+        let commands = match probe_commands(spec, &probe_config, context, probes).await {
             Ok(commands) => commands,
             Err(error) => {
                 tracing::debug!(%error,"Pi MCP capability probe unavailable");
@@ -1136,13 +1238,14 @@ mod tests {
         );
         let plain = command(&spec, &config, &context, None, Some(&assets))?;
         assert!(!plain.args.iter().any(|s| s == "--append-system-prompt"));
+        std::fs::write(home.path().join("Keep scope"), "Not the configured prompt")?;
         let prompt = json!({"cwd":home.path(),"systemPrompt":" Keep scope ","daemonAppendSystemPrompt":"Keep scope"});
         let launch = command(&spec, &prompt, &context, None, Some(&assets))?;
         assert!(
             launch
                 .args
                 .windows(2)
-                .any(|s| s == ["--append-system-prompt", "Keep scope"])
+                .any(|s| s == ["--append-system-prompt", "Keep scope\n"])
         );
         Ok(())
     }
@@ -1403,22 +1506,22 @@ mod tests {
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
         );
-        let first = probe_key(&launch(project.path(), "a", agent_dir.path())).await;
+        let first = probe_key(&launch(project.path(), "a", agent_dir.path()), None).await;
         assert_eq!(
             first,
-            probe_key(&launch(project.path(), "b", agent_dir.path())).await
+            probe_key(&launch(project.path(), "b", agent_dir.path()), None).await
         );
         assert_ne!(
             first,
-            probe_key(&launch(other.path(), "a", agent_dir.path())).await
+            probe_key(&launch(other.path(), "a", agent_dir.path()), None).await
         );
         std::fs::create_dir_all(project.path().join(".pi/extensions")).unwrap();
-        let project_extension = probe_key(&launch(project.path(), "a", agent_dir.path())).await;
+        let project_extension = probe_key(&launch(project.path(), "a", agent_dir.path()), None).await;
         assert_ne!(first, project_extension);
         std::fs::create_dir_all(agent_dir.path().join("extensions")).unwrap();
         assert_ne!(
             project_extension,
-            probe_key(&launch(project.path(), "a", agent_dir.path())).await
+            probe_key(&launch(project.path(), "a", agent_dir.path()), None).await
         );
     }
 }

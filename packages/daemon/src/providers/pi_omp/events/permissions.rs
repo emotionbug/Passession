@@ -1,5 +1,6 @@
 use super::ask_form::{CardAnswer, CardAnswers, RpcForm, submitted};
 use super::{array, first, put, string};
+use psess_protocol::providers::OMP_TOOL_APPROVAL;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 const FREEFORM: &str = "✏️ Type custom response...";
@@ -92,7 +93,13 @@ impl Permissions {
             self.rpiv = None;
         }
     }
-    pub fn dialog(&mut self, family: &str, provider: &str, event: &Value) -> Option<Value> {
+    pub fn dialog(
+        &mut self,
+        family: &str,
+        provider: &str,
+        turn: Option<&str>,
+        event: &Value,
+    ) -> Option<Value> {
         let method = string(&event["method"]);
         // Status/widget updates share this channel but must not advance or discard a form.
         if !matches!(method, "select" | "input" | "editor" | "confirm" | "form") {
@@ -128,7 +135,7 @@ impl Permissions {
             }
         }
         let mut req = if family == "omp" {
-            approval(event, provider).or_else(|| generic(event, provider, "OMP"))
+            approval(event, provider, turn).or_else(|| generic(event, provider, "OMP"))
         } else {
             generic(event, provider, "Pi")
         }?;
@@ -196,7 +203,7 @@ impl Permissions {
             return Ok(frame(id, body));
         }
         let req = &self.requests[pos];
-        if req["metadata"]["toolApproval"] == "omp_rpc_ui_tool_approval" {
+        if req["metadata"]["toolApproval"] == OMP_TOOL_APPROVAL {
             let behavior = match response["behavior"].as_str() {
                 Some(behavior @ ("allow" | "deny")) => behavior,
                 _ => anyhow::bail!("Invalid OMP approval behavior"),
@@ -428,7 +435,7 @@ fn generic(event: &Value, provider: &str, label: &str) -> Option<Value> {
 /// "Approve Once" beside grants), an optional "Approve <subject> for this
 /// session", then "Deny". OMP 19.5.1 marks the request with `approval`; before
 /// it only the tool's own rows tell an approval from a question.
-fn approval(e: &Value, provider: &str) -> Option<Value> {
+fn approval(e: &Value, provider: &str, turn: Option<&str>) -> Option<Value> {
     if e["method"] != "select" {
         return None;
     }
@@ -600,8 +607,23 @@ fn approval(e: &Value, provider: &str) -> Option<Value> {
             json!({"id":"approve_session","label":choice,"behavior":"allow","variant":"secondary"}),
         );
     }
+    let mut metadata = json!({"extensionUiMethod":"select","toolApproval":OMP_TOOL_APPROVAL,
+        "toolName":name,"toolArgs":args});
+    // Call IDs locate the owning timeline entry, never the dialog to answer.
+    // An eval/bash child has no execution row of its own.
+    if marked && let Some(id) = first(&[&e["toolCallId"]]) {
+        metadata["toolCallId"] = json!(id);
+        put(
+            &mut metadata,
+            "parentToolCallId",
+            first(&[&e["parentToolCallId"]]),
+        );
+        put(&mut metadata, "turnId", turn);
+    }
     Some(
-        json!({"id":e["id"],"provider":provider,"name":name,"kind":"tool","title":format!("Allow tool: {name}"),"description":description,"detail":detail,"actions":actions,"metadata":{"extensionUiMethod":"select","toolApproval":"omp_rpc_ui_tool_approval","toolName":name,"toolArgs":args}}),
+        json!({"id":e["id"],"provider":provider,"name":name,"kind":"tool",
+        "title":format!("Allow tool: {name}"),"description":description,
+        "detail":detail,"actions":actions,"metadata":metadata}),
     )
 }
 fn valid_rpiv(args: &Value) -> bool {

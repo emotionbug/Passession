@@ -232,29 +232,29 @@ impl Stream {
             }
             // Process observation messages and binary frames in the same pass. In
             // particular, the final output must be consumed before Exit releases its slot.
-            if let Some(observation) = self.observation.as_mut() {
-                for item in observation.take(std::slice::from_ref(event)) {
-                    changed |= self.receive(item);
-                }
-            }
-            if self.observation.is_some()
-                && let CoreEvent::HostEvent { host_id, event } = event
-                && *host_id == self.host_id
+            let Some(observation) = self.observation.as_mut() else {
+                continue;
+            };
+            if let CoreEvent::HostEvent { host_id, event } = event
                 && str_of(event, "type") == "terminal.frame"
             {
-                changed |= self.frame(payload(event));
+                if *host_id == self.host_id {
+                    changed |= self.frame(payload(event));
+                }
+            } else if let Some(item) = observation.receive(event) {
+                changed |= self.receive(item);
             }
         }
         changed
     }
 
-    pub(crate) fn receive(&mut self, event: ObsEvent) -> bool {
+    fn receive(&mut self, event: ObsEvent<'_>) -> bool {
         if !self.visible {
             return false;
         }
         match event {
             ObsEvent::Snapshot { payload, .. } => {
-                self.acknowledge(&payload);
+                self.acknowledge(payload);
                 true
             }
             ObsEvent::Failed(error) => {
@@ -273,13 +273,13 @@ impl Stream {
                 true
             }
             ObsEvent::Event(message) => {
-                let body = payload(&message).clone();
-                match str_of(&message, "type") {
+                let body = payload(message);
+                match str_of(message, "type") {
                     "subscribe_terminal_response" => {
-                        self.acknowledge(&body);
+                        self.acknowledge(body);
                         true
                     }
-                    "terminal_stream_exit" => self.exit(&body),
+                    "terminal_stream_exit" => self.exit(body),
                     _ => false,
                 }
             }
@@ -358,8 +358,7 @@ impl Stream {
                     };
                     let size = size("rows").zip(size("cols"));
                     let text = render_terminal_snapshot(state);
-                    let title = str_of(state, "title").to_owned();
-                    self.replace(&text, size, Some(&title));
+                    self.replace(&text, size, Some(str_of(state, "title")));
                     true
                 }
                 _ => {
@@ -373,8 +372,7 @@ impl Stream {
                     self.fail((self.text.restore_without_size)());
                     return true;
                 }
-                let text = str_of(frame, "text").to_owned();
-                self.replace(&text, None, None);
+                self.replace(str_of(frame, "text"), None, None);
                 true
             }
             _ => false,
@@ -477,18 +475,18 @@ mod tests {
     #[test]
     fn exit_with_error_is_a_failure_not_an_exit() {
         let mut stream = stream();
-        stream.receive(ObsEvent::Event(json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t", "error": "gone"}})));
+        stream.receive(ObsEvent::Event(&json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t", "error": "gone"}})));
         assert!(!stream.exited);
         assert_eq!(stream.error.as_deref(), Some("gone"));
         stream.receive(ObsEvent::Event(
-            json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t", "exitCode": 2}}),
+            &json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t", "exitCode": 2}}),
         ));
         assert!(stream.exited);
         assert_eq!(stream.exit_code, Some(2));
         // Older daemons send no code.
         let mut stream = self::stream();
         stream.receive(ObsEvent::Event(
-            json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t"}}),
+            &json!({"type": "terminal_stream_exit", "payload": {"terminalId": "t"}}),
         ));
         assert!(stream.exited);
         assert_eq!(stream.exit_code, None);
@@ -497,7 +495,7 @@ mod tests {
     #[test]
     fn snapshots_replace_the_screen_at_their_size() {
         let mut stream = stream();
-        stream.receive(ObsEvent::Event(json!({"type": "subscribe_terminal_response", "payload": {"terminalId": "t", "slot": 3}})));
+        stream.receive(ObsEvent::Event(&json!({"type": "subscribe_terminal_response", "payload": {"terminalId": "t", "slot": 3}})));
         assert!(stream.take_attached());
         let snapshot = json!({
             "slot": 3, "opcode": "snapshot",
@@ -565,7 +563,7 @@ mod tests {
     #[test]
     fn restore_needs_snapshot_dimensions() {
         let mut stream = stream();
-        stream.receive(ObsEvent::Event(json!({"type": "subscribe_terminal_response", "payload": {"terminalId": "t", "slot": 0}})));
+        stream.receive(ObsEvent::Event(&json!({"type": "subscribe_terminal_response", "payload": {"terminalId": "t", "slot": 0}})));
         stream.frame(&json!({"slot": 0, "opcode": "restore", "text": "x"}));
         assert_eq!(stream.error.as_deref(), Some("no size"));
     }

@@ -331,7 +331,7 @@ impl AgentManager {
         if snapshot["title"].is_null() && snapshot["lastUserMessageAt"].is_null() {
             let prompt = match notifications::single_agent_message_text(&input["prompt"]) {
                 Some(prompt) => prompt,
-                None => crate::providers::prompt::text(&input["prompt"])?,
+                None => crate::providers::prompt::submitted_text(&input["prompt"])?,
             };
             if let Some(title) = creation::title(None, &prompt) {
                 self.update_snapshot(&cell, |snapshot| {
@@ -506,7 +506,8 @@ impl AgentManager {
         }
         if operator && let Some(run) = session.clone().prepare_out_of_band(prompt) {
             self.drain_events(cell).await?;
-            let command = crate::providers::prompt::text(prompt)?;
+            let command = crate::providers::prompt::operator_text(prompt)
+                .ok_or_else(|| anyhow::anyhow!("Missing operator command"))?;
             self.apply_event(
                 id,
                 cell,
@@ -841,8 +842,7 @@ impl AgentManager {
         {
             return Ok(());
         }
-        let message =
-            json!({"text":crate::providers::prompt::text(prompt)?,"clientMessageId":client_id});
+        let message = json!({"text":crate::providers::prompt::submitted_text(prompt)?,"clientMessageId":client_id});
         self.update_snapshot(cell, |snapshot| {
             let mut queued = snapshot["queuedMessages"]
                 .as_array()
@@ -879,15 +879,29 @@ impl AgentManager {
         {
             return Ok(());
         }
-        let submitted = json!({"type":"user_message","text":crate::providers::prompt::text(prompt)?,"clientMessageId":client_id,"messageId":client_id});
+        let mut submitted = json!({"type":"user_message","text":crate::providers::prompt::submitted_text(prompt)?,"clientMessageId":client_id,"messageId":client_id});
+        let history: Vec<_> = prompt
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| crate::providers::prompt::is_chat_history(block))
+            .cloned()
+            .collect();
+        let items = if history.is_empty() {
+            notifications::project_agent_messages(&submitted)
+        } else {
+            submitted["attachments"] = Value::Array(history);
+            vec![submitted]
+        };
         let provider = cell.data.lock().await.snapshot["provider"].clone();
-        for item in notifications::project_agent_messages(&submitted) {
+        for item in items {
             let user_message = item["type"] == "user_message";
             if rejected && !user_message {
                 continue;
             }
-            let event = json!({"type":"timeline","provider":provider,"item":item,"turnId":turn});
-            let row = self.append_to_cell(id, cell, item, &event).await?;
+            let mut event = json!({"type":"timeline","provider":provider,"turnId":turn});
+            let mut row = self.append_to_cell(id, cell, item, &event).await?;
+            event["item"] = row["item"].take();
             self.update_snapshot(cell, |snapshot| {
                 if user_message {
                     snapshot["lastUserMessageAt"] = json!(now());
@@ -1007,6 +1021,7 @@ impl AgentManager {
             if snapshot["runtimeInfo"].is_object() {
                 snapshot["runtimeInfo"]["model"] = json!(model);
             }
+            update_session_features(snapshot, &session.features());
             if let Some(handle) = session.describe_persistence() {
                 snapshot["persistence"] = with_cwd(handle, &snapshot["cwd"]);
             }
@@ -1054,7 +1069,7 @@ impl AgentManager {
         self.drain_events(cell).await?;
         self.update_snapshot(cell, |snapshot| {
             snapshot["config"]["featureValues"][feature] = value;
-            snapshot["features"] = json!(session.features().as_ref());
+            update_session_features(snapshot, &session.features());
             Ok(())
         })
         .await
@@ -1999,6 +2014,42 @@ impl AgentManager {
 }
 /// lifecycle-command.ts updateAgentCommand rejection.
 pub(super) const NOTHING_TO_UPDATE: &str = "Nothing to update (provide name and/or labels)";
+
+// Providers can retire or reset controls without a separate feature event.
+// Persist only previously configured controls; leave unrelated settings alone.
+fn update_session_features(snapshot: &mut Value, features: &[Value]) {
+    if snapshot["features"].as_array().map(Vec::as_slice) != Some(features) {
+        let previous = std::mem::replace(&mut snapshot["features"], json!(features));
+        if let Some(values) = snapshot["config"]
+            .get_mut("featureValues")
+            .and_then(Value::as_object_mut)
+        {
+            for old in previous.as_array().into_iter().flatten() {
+                let Some(id) = old["id"].as_str() else {
+                    continue;
+                };
+                let Some(value) = values.get_mut(id) else {
+                    continue;
+                };
+                if let Some(current) = features.iter().find(|f| f["id"] == id) {
+                    if let Some(next) = current.get("value")
+                        && next != value
+                    {
+                        value.clone_from(next);
+                    }
+                } else {
+                    values.remove(id);
+                }
+            }
+        }
+    }
+    if snapshot["runtimeInfo"]["features"].is_array()
+        && snapshot["runtimeInfo"]["features"] != snapshot["features"]
+    {
+        snapshot["runtimeInfo"]["features"] = snapshot["features"].clone();
+    }
+}
+
 /// A cancel settles once the run is no longer busy; a pending replacement keeps the
 /// agent busy, so its interrupted turn settles when no turn remains active.
 fn run_settled(data: &AgentData) -> bool {
@@ -2086,6 +2137,26 @@ pub(super) mod tests {
             cell.data.lock().await.snapshot["labels"] = json!({"paseo.parent-agent-id":parent});
         }
         cell
+    }
+
+    #[test]
+    fn model_change_retires_unavailable_controls_without_losing_other_settings() {
+        let mut snapshot = json!({
+            "config":{"featureValues":{"fast_mode":true,"tier":"burst","other":true}},
+            "runtimeInfo":{"features":[]},
+            "features":[{"id":"fast_mode","value":true},{"id":"tier","value":"burst"}]
+        });
+        let updated = [
+            json!({"id":"tier","value":"normal"}),
+            json!({"id":"plan","value":false}),
+        ];
+        update_session_features(&mut snapshot, &updated);
+        assert_eq!(snapshot["features"], json!(updated));
+        assert_eq!(snapshot["runtimeInfo"]["features"], json!(updated));
+        assert_eq!(
+            snapshot["config"]["featureValues"],
+            json!({"tier":"normal","other":true})
+        );
     }
 
     #[tokio::test]
@@ -3562,6 +3633,58 @@ pub(super) mod tests {
             data.snapshot["cwd"] = json!(app.home.parent().unwrap());
         }
         cell
+    }
+
+    #[tokio::test]
+    async fn fork_send_keeps_history_out_of_the_prompt_and_reuses_it_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = AppState::new(
+            root.path().join("home"),
+            root.path().into(),
+            std::env::current_exe()?,
+        );
+        let manager = &app.agents;
+        let id = "00000000-0000-4000-8000-000000000067";
+        let cell = receipted_cell(&app, id).await;
+        manager
+            .apply_event(
+                id,
+                &cell,
+                json!({"type":"turn_completed","turnId":"live-turn","provider":"mock"}),
+                false,
+            )
+            .await?;
+        let attachment = crate::activity::build_fork_context(&json!({"rows":[
+            {"seq":1,"item":{"type":"assistant_message","text":"previous answer"}}
+        ]}))?["attachment"]
+            .take();
+        let request =
+            json!({"text":"continue here", "clientMessageId":"branch", "attachments":[attachment]});
+        manager
+            .send_immediate(&json!({"kind":"owner"}), id, request)
+            .await?;
+        manager.drain_events(&cell).await?;
+        let items = manager.timeline_items(id).await?;
+        let mut prompts = items.iter().filter(|item| item["type"] == "user_message");
+        let prompt = prompts.next().unwrap();
+        assert_eq!(prompt["text"], "continue here");
+        assert_eq!(prompt["attachments"][0], attachment);
+        assert!(prompts.next().is_none());
+        assert_eq!(
+            manager.timeline_prompts(id).await?["prompts"][0]["preview"],
+            "continue here"
+        );
+        let next = manager.fork_context(id, &json!({})).await?;
+        let context = next["attachment"]["text"].as_str().unwrap();
+        assert!(context.contains("[Assistant] previous answer\n[User] continue here"));
+        assert_eq!(context.matches("<chat-history-summary>").count(), 1);
+        manager.teardown_cell(id, &cell).await?;
+        let saved = Timeline::open_saved(&manager.timeline_path(id)?, id)?;
+        assert_eq!(
+            saved.submitted_user_message("branch")?.unwrap()["item"]["text"],
+            "continue here"
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -85,7 +85,7 @@ struct CachedRead {
     mode: DiffMode,
     changes: watch::Sender<u64>,
     build: Mutex<()>,
-    value: Mutex<Option<(u64, Value)>>,
+    value: Mutex<Option<(u64, Arc<Value>)>>,
     built_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 impl CachedRead {
@@ -333,7 +333,10 @@ impl GitService {
             || json!({"featuresEnabled":false,"pullRequest":null,"authState":"no_remote","error":null}),
             |(_, previous)| previous["forge"].clone(),
         );
-        json!({"cwd":cwd,"git":git,"forge":forge})
+        let mut snapshot = json!({"cwd":cwd,"git":null,"forge":null});
+        snapshot["git"] = git;
+        snapshot["forge"] = forge;
+        snapshot
     }
 
     /// Applies a classified watcher change to the cached facts, without
@@ -377,6 +380,7 @@ impl GitService {
                 Ok(facts::Refreshed {
                     head_changed: true,
                     worktree_changed: true,
+                    status_changed: true,
                 })
             }
         }
@@ -396,20 +400,26 @@ impl GitService {
             if entry.snapshot.generation.load(Ordering::Acquire) != generation {
                 return Ok(None);
             }
-            let value = Self::snapshot_value(&key, facts.as_ref(), stat, cached.as_ref());
-            if cached
-                .as_ref()
-                .is_some_and(|(_, previous)| *previous == value)
+            // Most edits change the diff, not the checkout's dirty bit. Keep
+            // the entire projection (including potentially large PR checks).
+            if !refreshed.status_changed
+                && cached
+                    .as_ref()
+                    .is_some_and(|(_, previous)| previous["git"]["diffStat"] == stat)
             {
-                // A full rebuild can settle a previously invalidated generation
-                // even if the wire projection did not change.
-                if let Some((old, _)) = cached.as_mut() {
-                    *old = generation;
-                }
                 None
             } else {
-                *cached = Some((generation, value.clone()));
-                Some(value)
+                let value = Self::snapshot_value(&key, facts.as_ref(), stat, cached.as_ref());
+                if let Some((old, previous)) = cached.as_mut()
+                    && *previous == value
+                {
+                    // A rebuild can settle an invalidated generation without a change.
+                    *old = generation;
+                    None
+                } else {
+                    *cached = Some((generation, value.clone()));
+                    Some(value)
+                }
             }
         };
         entry
@@ -471,6 +481,17 @@ impl GitService {
         compare: &Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        self.shared_diff(cwd, compare, cancel)
+            .await
+            .map(Arc::unwrap_or_clone)
+    }
+
+    async fn shared_diff(
+        &self,
+        cwd: &Path,
+        compare: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Value>> {
         let (key, checkout) = self.checkout_entry(cwd).await?;
         let entry = Self::diff_entry(&checkout, compare).await?;
         self.read_cached_diff(&key, &entry, compare, cancel).await
@@ -509,7 +530,7 @@ impl GitService {
         entry: &CachedRead,
         compare: &Value,
         cancel: CancellationToken,
-    ) -> Result<Value> {
+    ) -> Result<Arc<Value>> {
         let generation = *entry.changes.borrow();
         if entry.fresh()
             && let Some((g, value)) = entry.value.lock().await.as_ref()
@@ -528,12 +549,21 @@ impl GitService {
         let env = self.environment()?;
         let value = diff::read(key, compare, &env, cancel.clone()).await?;
         self.ensure_observation(key, &env, cancel).await?;
-        if *entry.changes.borrow() == generation {
-            *entry.value.lock().await = Some((generation, value.clone()));
-            *entry.built_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(std::time::Instant::now());
+        if *entry.changes.borrow() != generation {
+            return Ok(Arc::new(value));
         }
-        Ok(value)
+        let mut cached = entry.value.lock().await;
+        // Always re-read after invalidation, but share equal results with
+        // subscribers still holding the preceding generation.
+        let next = match cached.as_ref() {
+            Some((_, previous)) if Arc::strong_count(previous) > 1 && **previous == value => {
+                previous.clone()
+            }
+            _ => Arc::new(value),
+        };
+        *cached = Some((generation, next.clone()));
+        *entry.built_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        Ok(next)
     }
     async fn notify_mutation(&self, cwd: &Path, refs: bool) -> Result<()> {
         if let Err(error) = self.invalidate_checkout(cwd, refs).await {
@@ -622,7 +652,13 @@ fn checkout_status_update(cwd: &Path, snapshot: &Value) -> Value {
         pr["error"] = json!({"code":"UNKNOWN","message":forge["error"]["message"]});
     }
     payload["prStatus"] = pr;
-    json!({"type":"checkout_status_update","payload":payload})
+    checkout_frame("checkout_status_update", payload)
+}
+
+fn checkout_frame(kind: &str, payload: Value) -> Value {
+    let mut frame = json!({"type":kind,"payload":null});
+    frame["payload"] = payload;
+    frame
 }
 
 /// The source's `toCheckoutError`: only typed not-a-repository and merge-conflict

@@ -281,6 +281,9 @@ impl ProjectService {
         let cwd = self.absolute(cwd)?;
         require_directory(&cwd).await?;
         let checkout = self.checkout(&cwd).await?;
+        self.register_checkout(&cwd, &checkout).await
+    }
+    async fn register_checkout(&self, cwd: &Path, checkout: &Value) -> Result<Value> {
         let identity = self.app()?.transport.identity();
         let key = store::derive_project_key(
             &cwd.to_string_lossy(),
@@ -423,10 +426,11 @@ impl ProjectService {
         let cwd = self.absolute(cwd)?;
         require_directory(&cwd).await?;
         let checkout = self.checkout(&cwd).await?;
-        let project = if let Some(id) = input["projectId"].as_str() {
+        let project_id = input["source"].get("projectId").unwrap_or(&input["projectId"]);
+        let project = if let Some(id) = project_id.as_str() {
             self.active_project(id).await?
         } else {
-            self.register_project(&cwd).await?
+            self.register_checkout(&cwd, &checkout).await?
         };
         let mut record = store::initial_workspace_placement(
             &json!({"source":"checkout","cwd":cwd,"checkout":checkout}),
@@ -490,13 +494,9 @@ impl ProjectService {
         };
         let _guard = self.lifecycle.lock().await;
         let source = &input["source"];
-        let mut options = input.clone();
-        if let Some(id) = source.get("projectId") {
-            options["projectId"] = id.clone();
-        }
         let mut created = match text(source, "kind")? {
             "directory" => {
-                self.create_directory(Path::new(text(source, "path")?), &options)
+                self.create_directory(Path::new(text(source, "path")?), input)
                     .await?
             }
             "worktree" => return Err(unsupported_worktrees()),

@@ -138,6 +138,30 @@ fn replace_all_uses_original_map_insertion_order_for_removals() {
 }
 
 #[test]
+fn replace_all_validates_before_removing_and_sequences_duplicate_ids_in_order() {
+    let mut collection = VersionedCollection::new(id);
+    collection.replace(json!({"id":"old"})).unwrap();
+    assert!(
+        collection
+            .replace_all(vec![json!({"id":"new"}), json!({})])
+            .is_err()
+    );
+    assert_eq!(collection.sequence_for("old"), Some(1));
+    assert_eq!(collection.head_seq(), 1);
+    collection
+        .replace_all(vec![json!({"id":"new","v":1}), json!({"id":"new","v":2})])
+        .unwrap();
+    assert_eq!(
+        collection_read(collection.read_after(1)),
+        json!({
+            "mode":"changes","headSeq":4,
+            "values":[{"seq":3,"value":{"id":"new","v":2}}],
+            "removals":[{"id":"old","seq":4}]
+        })
+    );
+}
+
+#[test]
 fn custom_fingerprint_controls_unchanged_projection() {
     let mut collection =
         VersionedCollection::with_options(id, Some(|value| value["title"].to_string()), 1);

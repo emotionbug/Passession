@@ -370,7 +370,7 @@ fn not_repository_message(message: &str) -> bool {
     message.starts_with("Not a git repository")
 }
 
-fn load_payload(payload: &Value) -> Result<Vec<Value>, LoadFailure> {
+fn load_payload(payload: &Value) -> Result<&[Value], LoadFailure> {
     if let Some(message) = wire::payload_error(payload) {
         return Err(
             if text(object(payload, "error"), "code") == NOT_GIT_REPO
@@ -387,10 +387,10 @@ fn load_payload(payload: &Value) -> Result<Vec<Value>, LoadFailure> {
     if flag(payload, "diffTooLarge") {
         return Err(LoadFailure::TooLarge);
     }
-    Ok(array(payload, "files").to_vec())
+    Ok(array(payload, "files"))
 }
 
-fn load_result(result: &Result<Value, CoreError>) -> Result<Vec<Value>, LoadFailure> {
+fn load_result(result: &Result<Value, CoreError>) -> Result<&[Value], LoadFailure> {
     match result {
         Ok(payload) => load_payload(payload),
         Err(error) if error.code == NOT_GIT_REPO || not_repository_message(&error.message) => {
@@ -407,17 +407,48 @@ struct Selection {
     initialized: bool,
 }
 
+enum SummaryChange {
+    Unchanged,
+    Rows,
+    Tree,
+}
+
 impl Selection {
-    fn replace(&mut self, files: Vec<Value>) {
-        let present: HashSet<&str> = files.iter().map(|file| text(file, "path")).collect();
-        self.selected.retain(|path| present.contains(path.as_str()));
+    fn replace(&mut self, files: &[Value]) -> SummaryChange {
+        // Nodes reference file indices. A reorder or a move between tracked
+        // and untracked buckets changes the tree even with the same path set.
+        let same_tree = self.initialized
+            && self.files.len() == files.len()
+            && self.files.iter().zip(files).all(|(old, new)| {
+                text(old, "path") == text(new, "path")
+                    && flag(old, "untracked") == flag(new, "untracked")
+            });
+        if same_tree {
+            let mut change = SummaryChange::Unchanged;
+            for (old, new) in self.files.iter_mut().zip(files) {
+                if *old != *new {
+                    if file_status(old) != file_status(new)
+                        || text(old, "oldPath") != text(new, "oldPath")
+                    {
+                        change = SummaryChange::Rows;
+                    }
+                    old.clone_from(new);
+                }
+            }
+            return change;
+        }
         // Only the first snapshot selects all. New files arriving while the user
         // writes a message must not silently enter that pending commit.
-        if !self.initialized {
-            self.selected.extend(present.into_iter().map(str::to_owned));
+        let paths = files.iter().map(|file| text(file, "path"));
+        if self.initialized {
+            let present: HashSet<&str> = paths.collect();
+            self.selected.retain(|path| present.contains(path.as_str()));
+        } else {
+            self.selected.extend(paths.map(str::to_owned));
             self.initialized = true;
         }
-        self.files = files;
+        files.clone_into(&mut self.files);
+        SummaryChange::Tree
     }
 
     fn paths(&self) -> Vec<String> {
@@ -845,26 +876,31 @@ impl CommitView {
         ));
     }
 
-    fn snapshot(&mut self, result: Result<Vec<Value>, LoadFailure>) {
-        self.rows_dirty = true;
+    fn snapshot(&mut self, result: Result<&[Value], LoadFailure>) {
         self.loaded = true;
         match result {
             Ok(files) => {
                 self.failed = None;
                 self.has_snapshot = true;
-                self.selection.replace(files);
-                let tree = Tree::build(&self.selection.files, self.group_by_dir);
-                if tree != self.tree {
-                    self.tree = tree;
-                    self.tree_generation = self.tree_generation.wrapping_add(1);
+                match self.selection.replace(files) {
+                    SummaryChange::Unchanged => return,
+                    SummaryChange::Rows => {
+                        self.rows_dirty = true;
+                        return;
+                    }
+                    SummaryChange::Tree => {}
                 }
             }
             Err(failure) => {
                 // Retrying shows loading, not the stale list beneath the failure.
                 self.failed = Some(failure);
                 self.has_snapshot = false;
+                return;
             }
         }
+        self.rows_dirty = true;
+        self.tree = Tree::build(&self.selection.files, self.group_by_dir);
+        self.tree_generation = self.tree_generation.wrapping_add(1);
         self.tree.selected_prefix(
             &self.selection.files,
             &self.selection.selected,
@@ -884,7 +920,8 @@ impl CommitView {
         let mut changed = self.active != visible;
         self.active = visible;
         for event in &ui.events {
-            if !visible && !matches!(event, CoreEvent::Response { request_id, .. }
+            if !visible
+                && !matches!(event, CoreEvent::Response { request_id, .. }
                 if self.commit.as_ref() == Some(request_id))
             {
                 continue;
@@ -2421,19 +2458,45 @@ mod tests {
     #[test]
     fn refreshed_files_preserve_exclusions_without_silently_selecting_new_changes() {
         let mut selection = Selection::default();
-        selection.replace(vec![
-            json!({"path":"keep.rs"}),
-            json!({"path":"exclude.rs"}),
-        ]);
+        selection.replace(&[json!({"path":"keep.rs"}), json!({"path":"exclude.rs"})]);
         selection.selected.remove("exclude.rs");
-        selection.replace(vec![
+        selection.replace(&[
             json!({"path":"keep.rs"}),
             json!({"path":"exclude.rs"}),
             json!({"path":"new.rs"}),
         ]);
         assert_eq!(selection.paths(), vec!["keep.rs"]);
-        selection.replace(vec![json!({"path":"exclude.rs"}), json!({"path":"new.rs"})]);
+        selection.replace(&[json!({"path":"exclude.rs"}), json!({"path":"new.rs"})]);
         assert!(selection.paths().is_empty());
+    }
+
+    #[test]
+    fn summary_refresh_keeps_exclusions_and_updates_renames_and_buckets() {
+        let mut selection = Selection::default();
+        selection.replace(&[json!({"path":"a"}), json!({"path":"b","untracked":true})]);
+        selection.selected.remove("b");
+        let mut files = [
+            json!({"path":"a","oldPath":"old"}),
+            json!({"path":"b","untracked":true}),
+        ];
+        assert!(matches!(selection.replace(&files), SummaryChange::Rows));
+        assert_eq!(rename_hint(&selection.files[0]).as_deref(), Some("old → a"));
+        files[0]["additions"] = json!(3);
+        assert!(matches!(
+            selection.replace(&files),
+            SummaryChange::Unchanged
+        ));
+        files[1] = json!({"path":"b","isNew":true});
+        assert!(matches!(selection.replace(&files), SummaryChange::Tree));
+        assert_eq!(bucket_of(&selection.files[1]), Bucket::Changes);
+        files.swap(0, 1);
+        assert!(matches!(selection.replace(&files), SummaryChange::Tree));
+        assert_eq!(selection.paths(), ["a"]);
+
+        let mut empty = Selection::default();
+        empty.replace(&[]);
+        empty.replace(&files);
+        assert!(empty.paths().is_empty());
     }
 
     fn labels(tree: &Tree, files: &[Value]) -> Vec<(usize, String)> {
@@ -2628,7 +2691,7 @@ mod tests {
         );
         assert_eq!(
             load_payload(&json!({"files":[{"path":"a"}], "error": null})),
-            Ok(vec![json!({"path":"a"})])
+            Ok([json!({"path":"a"})].as_slice())
         );
         // Daemons that predate the typed code send only the message, which still
         // names the condition.

@@ -136,7 +136,7 @@ impl Transport {
                 if input.line().iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                let message: Value = match serde_json::from_slice(input.line()) {
+                let mut message: Value = match serde_json::from_slice(input.line()) {
                     Ok(v) => v,
                     Err(e) => break (format!("Invalid Codex app-server JSON: {e}"), false),
                 };
@@ -156,7 +156,8 @@ impl Transport {
                                 }
                                 .into())
                             } else {
-                                Ok(message["result"].clone())
+                                // A thread/read result can contain the entire transcript.
+                                Ok(message.get_mut("result").map(Value::take).unwrap_or_default())
                             };
                             let _ = pending.send(result);
                         }
@@ -224,7 +225,11 @@ impl Transport {
             control.pending.insert(id, tx);
         }
         let result = async {
-            if let Err(error) = self.process.write_json(&json!({"id":id,"method":method,"params":params})).await {
+            let mut request = json!({"id":id,"method":method});
+            request["params"] = params;
+            let written = self.process.write_json(&request).await;
+            drop(request);
+            if let Err(error) = written {
                 let control = self.control.lock().unwrap();
                 return Err(match &control.failure {
                     Some(failure) => anyhow!("{}", failure.message),
@@ -240,14 +245,14 @@ impl Transport {
         result
     }
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.process
-            .write_json(&json!({"method":method,"params":params}))
-            .await
+        let mut message = json!({"method":method});
+        message["params"] = params;
+        self.process.write_json(&message).await
     }
     pub async fn reply(&self, id: Value, result: Value) -> Result<()> {
-        self.process
-            .write_json(&json!({"id":id,"result":result}))
-            .await
+        let mut message = json!({"id":id});
+        message["result"] = result;
+        self.process.write_json(&message).await
     }
     pub async fn reject(&self, id: Value, message: &str) -> Result<()> {
         self.process

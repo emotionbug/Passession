@@ -164,7 +164,16 @@ async fn run_stream(
                 produced=0;stale=false;
             },
             event=receiver.recv()=>match event {
-                Ok(TerminalEvent::Output{revision:next,data})=>{if next>revision&&!stale{produced=produced.saturating_add(data.len());pending.extend_from_slice(&data);}},
+                Ok(TerminalEvent::Output { revision: next, data }) => {
+                    if next > revision && !stale && !data.is_empty() {
+                        produced = produced.saturating_add(data.len());
+                        if pending.is_empty() {
+                            pending = frame_buffer(1, slot, &data);
+                        } else {
+                            pending.extend_from_slice(&data);
+                        }
+                    }
+                },
                 Ok(TerminalEvent::Exit(code))=>{
                     resync_or_flush(terminal,owner,slot,&mut pending,stale,mode.as_deref(),scrollback,wrapped).await?;
                     owner.emit(exit_event(terminal,code)).await?;return Ok(());
@@ -189,8 +198,8 @@ async fn run_stream(
                 if mode.as_deref() == Some("live") {
                     mode = Some("visible-snapshot".into());
                 }
-            } else if pending.len() >= 16 * 1024 || flush_due {
-                flush(owner, slot, &mut pending).await?;
+            } else if pending.len() >= FRAME_HEADER_BYTES + 16 * 1024 || flush_due {
+                flush(owner, &mut pending).await?;
             }
         }
         if pending.is_empty() {
@@ -240,30 +249,31 @@ async fn resync_or_flush(
         snapshot(terminal, owner, slot, mode, scrollback, wrapped).await?;
         Ok(())
     } else {
-        flush(owner, slot, pending).await
+        flush(owner, pending).await
     }
 }
 /// The stream's end: the process exited with `exitCode` (additive; older clients ignore it).
 fn exit_event(terminal: &Terminal, code: i32) -> Value {
     json!({"type":"terminal_stream_exit","payload":{"terminalId":terminal.id,"exitCode":code}})
 }
-async fn flush(owner: &OwnedSubscription, slot: u8, pending: &mut BytesMut) -> Result<()> {
+async fn flush(owner: &OwnedSubscription, pending: &mut BytesMut) -> Result<()> {
     if !pending.is_empty() {
-        let mut bytes = BytesMut::with_capacity(pending.len() + 2);
-        bytes.put_u8(1);
-        bytes.put_u8(slot);
-        bytes.extend_from_slice(pending);
-        pending.clear();
-        owner.emit_binary(bytes.freeze()).await?;
+        owner.emit_binary(std::mem::take(pending).freeze()).await?;
     }
     Ok(())
 }
-pub(super) fn frame(opcode: u8, slot: u8, data: &[u8]) -> Bytes {
-    let mut bytes = BytesMut::with_capacity(data.len() + 2);
+const FRAME_HEADER_BYTES: usize = 2;
+
+fn frame_buffer(opcode: u8, slot: u8, data: &[u8]) -> BytesMut {
+    let mut bytes = BytesMut::with_capacity(data.len() + FRAME_HEADER_BYTES);
     bytes.put_u8(opcode);
     bytes.put_u8(slot);
     bytes.extend_from_slice(data);
-    bytes.freeze()
+    bytes
+}
+
+pub(super) fn frame(opcode: u8, slot: u8, data: &[u8]) -> Bytes {
+    frame_buffer(opcode, slot, data).freeze()
 }
 fn has_wrap(capabilities: &Value) -> bool {
     capabilities

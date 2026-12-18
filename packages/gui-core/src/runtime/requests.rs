@@ -45,7 +45,8 @@ pub(crate) type Accept = Box<dyn FnOnce(&Value)>;
 struct Pending {
     request_type: String,
     response_type: String,
-    fields: Value,
+    // Only legacy terminal listings correlate by a request field rather than ID.
+    terminals_cwd: Option<Value>,
     reply: oneshot::Sender<Result<Value, CoreError>>,
     accept: Option<Accept>,
 }
@@ -226,18 +227,26 @@ impl Conn {
     }
 
     fn convert_legacy(&self, body: &Value, reset: bool) -> Value {
-        let entries = body["entries"].as_array().cloned().unwrap_or_default();
+        let entries = body["entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let rows = self
             .legacy
             .borrow_mut()
             .as_mut()
-            .map(|legacy| legacy.read(&entries, reset))
+            .map(|legacy| legacy.read(entries, reset))
             .unwrap_or_default();
-        let mut converted = body.clone();
-        if converted.is_object() {
-            converted["entries"] = Value::Array(rows);
-            converted["emptyProjects"] = json!([]);
-        }
+        let mut converted = Value::Object(
+            body.as_object()
+                .expect("validated response")
+                .iter()
+                .filter(|(key, _)| key.as_str() != "entries" && key.as_str() != "emptyProjects")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        converted["entries"] = Value::Array(rows);
+        converted["emptyProjects"] = json!([]);
         converted
     }
 
@@ -252,14 +261,17 @@ impl Conn {
     ) -> Result<Value, CoreError> {
         let id = match message.get("requestId") {
             Some(Value::String(id)) if !id.is_empty() => id.clone(),
-            None | Some(Value::Null) => ids::new_id(),
+            None | Some(Value::Null) => {
+                let id = ids::new_id();
+                message["requestId"] = Value::String(id.clone());
+                id
+            }
             Some(_) => {
                 return Err(invalid_request(
                     "Request identity must be unique and nonempty",
                 ));
             }
         };
-        message["requestId"] = Value::String(id.clone());
         if self.closed.get() {
             return Err(not_connected());
         }
@@ -271,17 +283,14 @@ impl Conn {
                     "Request identity must be unique and nonempty",
                 ));
             }
-            let mut fields = message.clone();
-            if let Some(map) = fields.as_object_mut() {
-                map.remove("type");
-                map.remove("requestId");
-            }
+            let terminals_cwd =
+                (request_type == "subscribe_terminals_request").then(|| message["cwd"].clone());
             pending.insert(
                 id.clone(),
                 Pending {
-                    request_type: request_type.clone(),
+                    request_type,
                     response_type: response_type.to_owned(),
-                    fields,
+                    terminals_cwd,
                     reply,
                     accept,
                 },
@@ -338,19 +347,17 @@ impl Conn {
             kind == p.response_type || kind == "rpc_error" || is_response_type(kind)
         });
         if matches {
-            pending.remove(id).map(|p| (id.to_owned(), p))
+            pending.remove_entry(id)
         } else {
             None
         }
     }
 
-    fn settle(&self, id: &str, pending: Pending, message: &Value, kind: &str) {
-        let has_payload = message.get("payload").is_some();
-        let body = if has_payload {
-            &message["payload"]
-        } else {
-            message
-        };
+    fn settle(&self, id: &str, pending: Pending, mut message: Value) {
+        let kind = message["type"].as_str().unwrap_or_default();
+        let payload = message.get("payload");
+        let has_payload = payload.is_some();
+        let body = payload.unwrap_or(&message);
         let result = if !body.is_object() || (has_payload && body["requestId"] != id) {
             Err(invalid_response("Malformed correlated response"))
         } else if kind == "rpc_error" {
@@ -362,9 +369,9 @@ impl Conn {
             )))
         } else {
             validate_response(body, &pending.request_type, &pending.response_type)
-                .map(|_| body.clone())
         };
-        if let Ok(body) = &result
+        if result.is_ok()
+            && (pending.accept.is_some() || kind == "subscribe_terminal_response")
             && response_error(body, &pending.request_type).is_none()
         {
             if kind == "subscribe_terminal_response"
@@ -378,6 +385,13 @@ impl Conn {
                 accept(body);
             }
         }
+        let result = result.map(|()| {
+            if has_payload {
+                message["payload"].take()
+            } else {
+                message
+            }
+        });
         let _ = pending.reply.send(result);
     }
 
@@ -388,16 +402,14 @@ impl Conn {
             .pending
             .borrow()
             .iter()
-            .filter(|(_, p)| {
-                p.request_type == "subscribe_terminals_request" && p.fields["cwd"] == *cwd
-            })
+            .filter(|(_, p)| p.terminals_cwd.as_ref() == Some(cwd))
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
             let mut correlated = message.clone();
             correlated["payload"]["requestId"] = Value::String(id.clone());
             if let Some((id, pending)) = self.take_matching(&id, "terminals_changed") {
-                self.settle(&id, pending, &correlated, "terminals_changed");
+                self.settle(&id, pending, correlated);
             }
         }
     }
@@ -415,7 +427,7 @@ pub(crate) fn handle_message(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, 
             None => message,
         }
     };
-    let kind = message["type"].as_str().unwrap_or_default().to_owned();
+    let kind = message["type"].as_str().unwrap_or_default();
     if kind == "terminals_changed"
         && !conn.supports("ownedSubscriptions")
         && message["payload"].is_object()
@@ -423,25 +435,21 @@ pub(crate) fn handle_message(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, 
     {
         conn.correlate_legacy_terminals(&message);
     }
-    let body = if message.get("payload").is_some() {
-        &message["payload"]
-    } else {
-        &message
-    };
+    let body = message.get("payload").unwrap_or(&message);
     let id = if body.is_object() {
         body["requestId"].as_str()
     } else {
         message["requestId"].as_str()
-    }
-    .map(str::to_owned);
-    if let Some(id) = &id {
-        if let Some((id, pending)) = conn.take_matching(id, &kind) {
-            conn.settle(&id, pending, &message, &kind);
-            // A permission resolution answers its response and is also the broadcast event.
+    };
+    if let Some(id) = id {
+        if let Some((id, pending)) = conn.take_matching(id, kind) {
             if kind != "agent_permission_resolved" {
+                conn.settle(&id, pending, message);
                 return;
             }
-        } else if is_response_type(&kind) {
+            // Permission resolution is both a reply and an ordered broadcast.
+            conn.settle(&id, pending, message.clone());
+        } else if is_response_type(kind) {
             // The reply to an SDK operation; that operation owns it.
             return;
         }
@@ -453,7 +461,7 @@ pub(crate) fn handle_message(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, 
         *conn.server_info.borrow_mut() = body.clone();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(kind.as_str(), "hosts.route.frame" | "hosts.route.closed") {
+    if matches!(kind, "hosts.route.frame" | "hosts.route.closed") {
         let route_id = body["subscriptionId"].as_str().unwrap_or_default();
         let route = conn.routes.borrow().get(route_id).cloned();
         if let Some(route) = route {
@@ -581,10 +589,9 @@ pub(crate) fn handle_binary(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, b
                 TerminalOpcode::Input => return,
             }
             drop(slots);
-            core.host_event(
-                &host.server_id(),
-                json!({"type":"terminal.frame","payload":payload}),
-            );
+            let mut event = json!({"type":"terminal.frame"});
+            event["payload"] = payload;
+            core.host_event(&host.server_id(), event);
         }
         _ => {}
     }
@@ -683,7 +690,7 @@ pub(crate) fn gui_request(
         );
         return;
     };
-    let Some(kind) = message["type"].as_str().map(str::to_owned) else {
+    let Some(kind) = message["type"].as_str() else {
         core.respond(
             &host_id,
             &request_id,
@@ -694,7 +701,7 @@ pub(crate) fn gui_request(
         return;
     };
     let response_type = if response_type.is_empty() {
-        match response_type_for(&kind) {
+        match response_type_for(kind) {
             Some(response) => response,
             None => {
                 core.respond(
@@ -870,9 +877,9 @@ pub(crate) struct Observation {
     pub request_type: String,
     pub response_type: String,
     /// Subscribe fields as given (without `type`/`requestId`).
-    fields: Value,
-    /// Fields actually sent, including legacy adjustments.
-    pub sent_fields: Value,
+    fields: Rc<Value>,
+    /// The original fields are shared unless the wire request needs adjustments.
+    sent_fields: Rc<Value>,
     pub subscription_id: Option<String>,
     terminal_slot: Option<u8>,
     starting: bool,
@@ -894,12 +901,13 @@ impl Observation {
             map.remove("type");
             map.remove("requestId");
         }
+        let fields = Rc::new(message);
         Self {
             host_key,
             request_type,
             response_type,
-            sent_fields: message.clone(),
-            fields: message,
+            sent_fields: fields.clone(),
+            fields,
             subscription_id: None,
             terminal_slot: None,
             starting: false,
@@ -929,7 +937,7 @@ pub(crate) fn gui_observe(
         );
         return;
     };
-    let Some(kind) = message["type"].as_str().map(str::to_owned) else {
+    let Some(kind) = message["type"].as_str() else {
         core.respond(
             &host_id,
             &request_id,
@@ -940,7 +948,7 @@ pub(crate) fn gui_observe(
         return;
     };
     let response_type = if response_type.is_empty() {
-        match response_type_for(&kind) {
+        match response_type_for(kind) {
             Some(response) => response,
             None => {
                 core.respond(
@@ -1077,7 +1085,9 @@ fn start_gui_observation(core: &Rc<Core>, host: &Rc<Host>, conn: &Rc<Conn>, id: 
             match outcome {
                 Ok(mut snapshot) => {
                     snapshot["observationId"] = id.into();
-                    core.host_event(&host_id, json!({"type":"subscription.restored","payload":snapshot}));
+                    let mut event = json!({"type":"subscription.restored"});
+                    event["payload"] = snapshot;
+                    core.host_event(&host_id, event);
                 }
                 Err(error) => core.host_event(
                     &host_id,
@@ -1105,11 +1115,12 @@ async fn subscribe(
         )
     };
     let legacy = !conn.supports("ownedSubscriptions");
-    let local_id = format!("legacy:{}", ids::new_id());
+    let local_id = legacy.then(|| format!("legacy:{}", ids::new_id()));
     if DIRECTORY_REQUESTS.contains(&request_type.as_str()) && fields["subscribe"].is_null() {
-        fields["subscribe"] = json!({});
+        Rc::make_mut(&mut fields)["subscribe"] = json!({});
     }
-    if legacy {
+    if let Some(local_id) = &local_id {
+        let fields = Rc::make_mut(&mut fields);
         match request_type.as_str() {
             "fetch_agents_request"
             | "fetch_workspaces_request"
@@ -1151,14 +1162,12 @@ async fn subscribe(
         let sent = fields.clone();
         let local_id = local_id.clone();
         move |body: &Value| {
-            let subscription = if legacy {
-                Some(local_id)
-            } else {
+            let subscription = local_id.or_else(|| {
                 body["subscriptionId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-            };
+            });
             let Some(subscription) = subscription else {
                 return;
             };
@@ -1188,13 +1197,13 @@ async fn subscribe(
             }
         }
     };
-    let result = if broadcast {
-        let mut snapshot = fields.clone();
-        snapshot["requestId"] = local_id.clone().into();
+    let result = if let Some(local_id) = local_id.filter(|_| broadcast) {
+        let mut snapshot = fields.as_ref().clone();
+        snapshot["requestId"] = local_id.into();
         accept(&snapshot);
         Ok(snapshot)
     } else {
-        let mut message = fields;
+        let mut message = fields.as_ref().clone();
         message["type"] = request_type.clone().into();
         conn.request(
             message,

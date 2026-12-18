@@ -5,6 +5,7 @@
 //! to show is reported to the shell, which checks whether permission was the cause.
 
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
@@ -312,7 +313,7 @@ pub struct Activity {
     last_immediate: Option<Instant>,
     visible: bool,
     foreground: bool,
-    target: Option<PanelTarget>,
+    target: Option<Rc<PanelTarget>>,
     heartbeat: Timer,
     idle_poll: Timer,
     idle_request: Option<PlatformRequestId>,
@@ -375,9 +376,18 @@ impl Activity {
     }
 
     /// `updateView`: the focused tab and app visibility.
-    pub fn update_view(&mut self, ui: &UiContext, target: Option<&PanelTarget>, visible: bool) {
-        let same_target =
-            self.target.as_ref().map(PanelTarget::key) == target.map(PanelTarget::key);
+    pub fn update_view(&mut self, ui: &UiContext, target: Option<&Rc<PanelTarget>>, visible: bool) {
+        let same_target = match (self.target.as_ref(), target) {
+            (Some(old), Some(new)) => {
+                Rc::ptr_eq(old, new)
+                    || (old.server_id == new.server_id
+                        && old.workspace_id == new.workspace_id
+                        && old.kind == new.kind
+                        && old.id.as_deref().unwrap_or("") == new.id.as_deref().unwrap_or(""))
+            }
+            (None, None) => true,
+            _ => false,
+        };
         if self.visible == visible && same_target {
             return;
         }
@@ -423,13 +433,13 @@ impl Activity {
                 .as_ref()
                 .is_some_and(|t| t.server_id == server_id);
         let kind = self.target.as_ref().map(|t| t.kind.as_str());
-        let id = self.target.as_ref().and_then(|t| t.id.clone());
+        let id = self.target.as_ref().and_then(|t| t.id.as_deref());
         ui.core.notify(
             server_id,
             json!({
                 "type": "client_heartbeat",
                 "deviceType": if MOBILE { "mobile" } else { "web" },
-                "focusedAgentId": if focused && kind == Some("agent") { id.clone() } else { None },
+                "focusedAgentId": if focused && kind == Some("agent") { id } else { None },
                 "focusedTerminalId": if focused && matches!(kind, Some("execution_log" | "terminal")) { id } else { None },
                 "lastActivityAt": iso(self.last_activity),
                 "appVisible": visible,

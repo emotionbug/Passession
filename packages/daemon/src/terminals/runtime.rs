@@ -207,7 +207,7 @@ impl Terminal {
                     display.raw_tail.extend(&buffer[..count]);let excess=display.raw_tail.len().saturating_sub(64000);display.raw_tail.drain(..excess);
                     display.revision = display.revision.wrapping_add(1);
                     let revision=display.revision;
-                    let _ = terminal.events.send(TerminalEvent::Output { revision, data:Bytes::copy_from_slice(&buffer[..count]) });
+                    let _ = terminal.events.send(TerminalEvent::Output { revision, data: effects.output });
                     drop(display);
                     if !effects.replies.is_empty() && !reader_finished.load(Ordering::Acquire) {let(tx,_)=oneshot::channel();let _=input.blocking_send((effects.replies,tx));}
                     for code in effects.command_finished {let event=TerminalEvent::CommandFinished(code);let _=terminal.lifecycle.send(event.clone());let _=terminal.events.send(event);}

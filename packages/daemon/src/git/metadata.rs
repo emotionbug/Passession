@@ -17,7 +17,7 @@ impl GitService {
         } else {
             json!({"mode":"uncommitted","detail":"full"})
         };
-        let diff = self.read_diff(cwd, &compare, cancel.clone()).await?;
+        let diff = self.shared_diff(cwd, &compare, cancel.clone()).await?;
         let mut file_list = String::from("Files changed:\n");
         let mut patch = String::new();
         if !diff["error"].is_null() {

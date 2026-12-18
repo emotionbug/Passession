@@ -624,7 +624,7 @@ impl PsessShell {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     self.data.panels.entry(new)
                                 {
-                                    panel.target.server_id = next.to_owned();
+                                    Rc::make_mut(&mut panel.target).server_id = next.to_owned();
                                     panels::retarget(cx, &panel);
                                     slot.insert(panel);
                                 } else {
@@ -1027,14 +1027,14 @@ impl PsessShell {
             && chrome::sidebar_visible(self);
         let was_shown = std::mem::replace(&mut self.data.sidebar_observing, shown);
         if shown {
-            if !was_shown || !ui.events.is_empty() {
-                let changed = sidebar::sync_terminals(&mut self.data.sidebar, ui);
+            if !was_shown || !ui.events.is_empty() || ui.state_delta.workspace_catalog {
+                let changed = self.data.sidebar.terminals.sync(ui, !was_shown);
                 if changed || !was_shown {
                     self.data.sidebar.tree_layer.invalidate(cx);
                 }
             }
         } else if was_shown {
-            self.data.sidebar.terminals.clear();
+            self.data.sidebar.terminals = Default::default();
         }
     }
 
@@ -1058,7 +1058,7 @@ impl PsessShell {
                 let target = layout
                     .focused
                     .as_deref()
-                    .and_then(|key| self.data.layout.target(key));
+                    .and_then(|key| self.data.layout.tabs.get(key));
                 self.data
                     .activity
                     .update_view(ui, target, !self.data.app_inactive);
@@ -1614,7 +1614,7 @@ mod dispatch_tests {
         let mut shell = PsessShell::new_local(&mut cx);
         shell.data.compact = true;
         let target = PanelTarget::agent("srv", "ws", "/w", "streaming", "");
-        let panel = panels::mount(&mut cx, &shell.templates, &target).unwrap();
+        let panel = panels::mount(&mut cx, &shell.templates, Rc::new(target.clone())).unwrap();
         let transcript = panel
             .widget
             .as_chat_panel()

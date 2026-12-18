@@ -8,7 +8,7 @@ use makepad_widgets::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use super::matching::highlight_ranges;
+use super::matching::Matcher;
 use super::models::{self, Catalog};
 use super::results::{
     self, Contribution, Filter, Icon, Kind, ListRow, Projection, ResultRow, Run, Section,
@@ -114,6 +114,10 @@ pub struct CommandCenterPanel {
     #[rust]
     relayout: NextFrame,
     #[rust]
+    row_heights: Vec<f64>,
+    #[rust]
+    height_key: Option<(bool, u64)>,
+    #[rust]
     row_layouts: HashMap<WidgetUid, (f64, f64)>,
     #[rust]
     row_query: String,
@@ -132,12 +136,8 @@ pub struct MatchSpan {
 }
 
 impl MatchSpan {
-    fn new(text: &str, query: &str, muted: bool) -> Self {
-        let marks = if query.trim().is_empty() {
-            Vec::new()
-        } else {
-            highlight_ranges(query, text, false)
-        };
+    fn new(text: &str, matcher: &mut Matcher, muted: bool) -> Self {
+        let marks = matcher.highlights(text);
         Self {
             text: text.to_owned(),
             marks,
@@ -573,10 +573,7 @@ impl CommandCenterPanel {
     }
 
     fn handle_core(&mut self, cx: &mut Cx, ctx: &mut UiContext) {
-        host::learn(&ctx.events);
-        for effect in self.pending_effects.drain(..) {
-            ctx.effects.push(effect);
-        }
+        ctx.effects.append(&mut self.pending_effects);
         let mut changed = self.open && self.models.handle(ctx);
         for (req, result) in self.pending.take_raw(&ctx.events) {
             let Req::Files { generation } = req;
@@ -1579,8 +1576,9 @@ impl CommandCenterPanel {
     /// Preserve daemon ordering within the section, even when the daemon matches
     /// a file the local scorer would omit.
     fn file_section(&self, ctx: &UiContext) -> Section {
-        let target = Self::target(ctx);
-        let rows: Vec<_> = match &target {
+        let target = ctx.layout.selected_target();
+        let mut matcher = Matcher::new(&self.query, false);
+        let rows: Vec<_> = match target {
             Some(target) => self
                 .file_entries
                 .iter()
@@ -1605,7 +1603,7 @@ impl CommandCenterPanel {
                         Run::Effect(effect),
                     );
                     row.subtitle = directory.clone();
-                    row.score = results::score_fields(&self.query, &[name, path], &[]);
+                    row.score = results::Score::for_fields(&mut matcher, &[name, path], []);
                     row.icon = Icon::File(name.clone());
                     row
                 })
@@ -1645,6 +1643,7 @@ impl CommandCenterPanel {
     fn rebuild(&mut self, cx: &mut Cx, ctx: &UiContext) {
         let previous_active = self.active_id.clone();
         let projection = results::project_rows(self.sections(ctx));
+        self.height_key = None;
         // Late file/model results may outrank commands. Follow the best match
         // until the user has moved the highlight, then preserve their choice.
         if !self.moved || !projection.rows.iter().any(|row| {
@@ -1892,11 +1891,18 @@ impl CommandCenterPanel {
         let Some(projection) = &self.projection else {
             return;
         };
-        let heights: Vec<f64> = projection
-            .rows
-            .iter()
-            .map(|row| results::row_height(row, compact))
-            .collect();
+        let key = (compact, crate::theme::epoch());
+        if self.height_key != Some(key) {
+            self.row_heights.clear();
+            self.row_heights.extend(
+                projection
+                    .rows
+                    .iter()
+                    .map(|row| results::row_height(row, compact)),
+            );
+            self.height_key = Some(key);
+        }
+        let heights = &self.row_heights;
         let room = (self.max_height - self.chrome.unwrap_or(ESTIMATED_CHROME)).max(0.0);
         let height = if projection
             .selectable
@@ -1906,7 +1912,7 @@ impl CommandCenterPanel {
             // Never round a short landscape viewport down to just a heading.
             room
         } else {
-            results::list_height(&heights, room)
+            results::list_height(heights, room)
         };
         if (height - self.list_height).abs() > 0.5 {
             self.list_height = height;
@@ -1933,7 +1939,7 @@ impl CommandCenterPanel {
             }
             let current = (list.first_id(), list.scroll_position());
             if let Some((first, scroll)) =
-                results::reveal_anchor(&heights, current, height, top, bottom)
+                results::reveal_anchor(heights, current, height, top, bottom)
             {
                 list.set_first_id_and_scroll(first, scroll);
                 list.redraw(cx);
@@ -1966,6 +1972,12 @@ impl CommandCenterPanel {
         };
         list.set_item_range(cx, 0, projection.rows.len());
         let inset = results::row_inset(ctx_compact);
+        let query = if self.filter == Filter::Picker {
+            ""
+        } else {
+            &self.query
+        };
+        let mut matcher = Matcher::new(query, false);
         while let Some(index) = list.next_visible_item(cx) {
             let Some(row) = projection.rows.get(index) else {
                 continue;
@@ -1973,7 +1985,7 @@ impl CommandCenterPanel {
             match row {
                 ListRow::Section { title, divider } => {
                     let item = list.item(cx, index, live_id!(SectionRow));
-                    let height = results::row_height(row, ctx_compact);
+                    let height = self.row_heights[index];
                     let layout = (height, -1.0);
                     if self.row_layouts.get(&item.widget_uid()) != Some(&layout) {
                         self.row_layouts.insert(item.widget_uid(), layout);
@@ -2005,7 +2017,7 @@ impl CommandCenterPanel {
                             SurfaceRole::Transparent
                         },
                     );
-                    let height = results::row_height(row, ctx_compact);
+                    let height = self.row_heights[index];
                     let layout = (height, inset);
                     if self.row_layouts.get(&item.widget_uid()) != Some(&layout) {
                         self.row_layouts.insert(item.widget_uid(), layout);
@@ -2014,11 +2026,6 @@ impl CommandCenterPanel {
                             live! { height: (height), padding: { top: (inset), bottom: (inset) }, optimize: DrawList },
                         );
                     }
-                    let query = if self.filter == Filter::Picker {
-                        ""
-                    } else {
-                        &self.query
-                    };
                     let title = item.wa_match_text(id!(title));
                     let two_lines = result.two_line();
                     title.set_line_height(
@@ -2034,30 +2041,31 @@ impl CommandCenterPanel {
                             crate::shell::chrome::text_line_height(16.0, 12.0),
                         );
                     }
+                    let title_span = MatchSpan::new(&result.title, &mut matcher, false);
                     match result.kind {
                         Kind::File => {
-                            let mut spans = vec![MatchSpan::new(&result.title, query, false)];
+                            let mut spans = vec![title_span];
                             if !result.subtitle.is_empty() {
                                 spans.push(MatchSpan {
                                     text: " ".into(),
                                     marks: Vec::new(),
                                     muted: true,
                                 });
-                                spans.push(MatchSpan::new(&result.subtitle, query, true));
+                                spans.push(MatchSpan::new(&result.subtitle, &mut matcher, true));
                             }
                             title.set(cx, spans, None);
                         }
                         Kind::Agent | Kind::Action if two_lines => {
-                            title.set(cx, vec![MatchSpan::new(&result.title, query, false)], None);
+                            title.set(cx, vec![title_span], None);
                             // Never match or truncate the relative timestamp.
                             item.wa_match_text(id!(subtitle)).set(
                                 cx,
-                                vec![MatchSpan::new(&result.subtitle, query, true)],
+                                vec![MatchSpan::new(&result.subtitle, &mut matcher, true)],
                                 result.activity_at,
                             );
                         }
                         Kind::Action | Kind::Agent => {
-                            title.set(cx, vec![MatchSpan::new(&result.title, query, false)], None);
+                            title.set(cx, vec![title_span], None);
                             item.wa_match_text(id!(subtitle)).set_visible(cx, false);
                             let shortcut = item.widget(id!(shortcut));
                             shortcut.set_visible(cx, !result.shortcut.is_empty());

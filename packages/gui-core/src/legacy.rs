@@ -1,6 +1,8 @@
 //! Client-boundary compatibility with older daemons (docs/protocol-compatibility.md):
 //! pre-registry workspace grouping (`legacy_workspaces.dart`) and the legacy observation
 //! rules of `PsessClient._startObservation` / `_legacyMatches` / `_releaseObservation`.
+use std::{borrow::Cow, collections::HashSet};
+
 use serde_json::{Map, Value, json};
 
 /// Compatibility with daemons predating the workspace registry. IDs are opaque: a Windows
@@ -20,14 +22,23 @@ fn workspace_id(path: &str) -> String {
     }
 }
 
-fn stamp(agent: &Value) -> Value {
-    let mut agent = agent.clone();
+fn entry_workspace(entry: &Value) -> Option<Cow<'_, str>> {
+    entry["agent"]["workspaceId"]
+        .as_str()
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            entry["project"]["checkout"]["cwd"]
+                .as_str()
+                .map(|cwd| Cow::Owned(workspace_id(cwd)))
+        })
+}
+
+fn stamp(agent: &mut Value) {
     if agent["workspaceId"].is_null()
         && let Some(cwd) = agent["cwd"].as_str()
     {
         agent["workspaceId"] = Value::String(workspace_id(cwd));
     }
-    agent
 }
 
 fn trimmed(value: &Value) -> Option<&str> {
@@ -39,12 +50,12 @@ impl LegacyWorkspaces {
         if !message["payload"].is_object() {
             return message;
         }
-        let kind = message["type"].as_str().unwrap_or_default().to_owned();
+        let kind = message["type"].as_str().unwrap_or_default();
         if kind == "fetch_agents_response" {
             if let Some(entries) = message["payload"]["entries"].as_array_mut() {
                 for entry in entries {
                     if entry["agent"].is_object() {
-                        entry["agent"] = stamp(&entry["agent"]);
+                        stamp(&mut entry["agent"]);
                     }
                 }
             }
@@ -52,7 +63,7 @@ impl LegacyWorkspaces {
         }
         let status = message["payload"]["status"].as_str().unwrap_or_default();
         let stamped = matches!(
-            kind.as_str(),
+            kind,
             "agent_update"
                 | "fetch_agent_response"
                 | "fetch_agent_timeline_response"
@@ -60,8 +71,7 @@ impl LegacyWorkspaces {
         ) || (kind == "status"
             && matches!(status, "agent_created" | "agent_resumed"));
         if stamped && message["payload"]["agent"].is_object() {
-            let agent = stamp(&message["payload"]["agent"]);
-            message["payload"]["agent"] = agent;
+            stamp(&mut message["payload"]["agent"]);
         }
         message
     }
@@ -71,29 +81,17 @@ impl LegacyWorkspaces {
         if reset {
             self.agents.clear();
         }
-        let mut ids = Vec::new();
+        let mut ids = HashSet::new();
         for entry in entries {
             let Some(agent_id) = entry["agent"]["id"].as_str() else {
                 continue;
             };
             self.agents.insert(agent_id.to_owned(), entry.clone());
-            let id = entry["agent"]["workspaceId"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    entry["project"]["checkout"]["cwd"]
-                        .as_str()
-                        .map(workspace_id)
-                });
-            if let Some(id) = id {
-                ids.push(id);
+            if let Some(id) = entry_workspace(entry) {
+                ids.insert(id.into_owned());
             }
         }
-        self.workspaces()
-            .into_iter()
-            .filter(|(id, _)| ids.contains(id))
-            .map(|(_, workspace)| workspace)
-            .collect()
+        self.workspaces(&ids).into_values().collect()
     }
 
     /// Synthesized `workspace_update` events caused by one `agent_update`.
@@ -101,31 +99,51 @@ impl LegacyWorkspaces {
         if message["type"] != "agent_update" {
             return Vec::new();
         }
-        let before = self.workspaces();
         let payload = &message["payload"];
-        if payload["kind"] == "remove" {
-            if let Some(id) = payload["agentId"].as_str() {
-                self.agents.remove(id);
+        let remove = payload["kind"] == "remove";
+        let id = if remove {
+            &payload["agentId"]
+        } else {
+            &payload["agent"]["id"]
+        };
+        let Some(id) = id.as_str() else {
+            return Vec::new();
+        };
+        let previous = self.agents.get(id);
+        let next = if remove || !payload["agent"]["archivedAt"].is_null() {
+            if previous.is_none() {
+                return Vec::new();
             }
-        } else if let Some(agent_id) = payload["agent"]["id"].as_str() {
+            None
+        } else {
             let project = if payload["project"].is_null() {
-                self.agents
-                    .get(agent_id)
-                    .map(|entry| entry["project"].clone())
-                    .unwrap_or(Value::Null)
+                previous.map_or(&Value::Null, |entry| &entry["project"])
             } else {
-                payload["project"].clone()
+                &payload["project"]
             };
-            if !payload["agent"]["archivedAt"].is_null() {
-                self.agents.remove(agent_id);
-            } else if !project.is_null() {
-                self.agents.insert(
-                    agent_id.to_owned(),
-                    json!({"agent": payload["agent"], "project": project}),
-                );
+            if project.is_null()
+                || previous.is_some_and(|entry| {
+                    entry["agent"] == payload["agent"] && entry["project"] == *project
+                })
+            {
+                return Vec::new();
             }
+            Some(json!({"agent":payload["agent"],"project":project}))
+        };
+        // An agent can move. Only its old and new workspace can change status.
+        let affected = previous
+            .into_iter()
+            .chain(next.as_ref())
+            .filter_map(entry_workspace)
+            .map(Cow::into_owned)
+            .collect();
+        let before = self.workspaces(&affected);
+        if let Some(entry) = next {
+            self.agents.insert(id.to_owned(), entry);
+        } else {
+            self.agents.remove(id);
         }
-        let after = self.workspaces();
+        let after = self.workspaces(&affected);
         let mut events = Vec::new();
         for (id, workspace) in &after {
             if before.get(id) != Some(workspace) {
@@ -140,7 +158,7 @@ impl LegacyWorkspaces {
         events
     }
 
-    fn workspaces(&self) -> Map<String, Value> {
+    fn workspaces(&self, wanted: &HashSet<String>) -> Map<String, Value> {
         fn priority(status: &str) -> u8 {
             match status {
                 "needs_input" => 0,
@@ -155,11 +173,7 @@ impl LegacyWorkspaces {
             let agent = &entry["agent"];
             let project = &entry["project"];
             let checkout = &project["checkout"];
-            let Some(id) = agent["workspaceId"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| checkout["cwd"].as_str().map(workspace_id))
-            else {
+            let Some(id) = entry_workspace(entry).filter(|id| wanted.contains(id.as_ref())) else {
                 continue;
             };
             let pending = agent["pendingPermissions"]
@@ -176,7 +190,7 @@ impl LegacyWorkspaces {
             } else {
                 "done"
             };
-            if let Some(existing) = result.get(&id)
+            if let Some(existing) = result.get(id.as_ref())
                 && priority(existing["status"].as_str().unwrap_or_default()) <= priority(status)
             {
                 continue;
@@ -233,7 +247,7 @@ impl LegacyWorkspaces {
                     "behindOfOrigin": null,
                 }) },
             });
-            result.insert(id, workspace);
+            result.insert(id.into_owned(), workspace);
         }
         result
     }
@@ -345,6 +359,35 @@ mod tests {
             &fields,
             &json!({"type":"agent_stream","payload":{"agentId":"parent"}})
         ));
+    }
+
+    #[test]
+    fn moving_an_agent_updates_only_its_old_and_new_workspaces() {
+        let mut legacy = LegacyWorkspaces::default();
+        legacy.read(
+            &[
+                entry("a", "/w", "running"),
+                entry("b", "/w", "idle"),
+                entry("c", "/other", "idle"),
+            ],
+            true,
+        );
+        let moved = json!({"type":"agent_update","payload":entry("a","/new","running")});
+        let events = legacy.update(&moved);
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["payload"]["workspace"]["id"] == "/new"
+                    && event["payload"]["workspace"]["status"] == "running")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["payload"]["workspace"]["id"] == "/w"
+                    && event["payload"]["workspace"]["status"] == "done")
+        );
+        assert!(legacy.update(&moved).is_empty());
     }
 
     #[test]

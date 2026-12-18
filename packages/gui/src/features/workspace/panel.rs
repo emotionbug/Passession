@@ -5,7 +5,6 @@
 use makepad_widgets::*;
 use serde_json::Value;
 
-use super::host;
 use super::new_tab::{NewTabTarget, WaNewTabViewWidgetExt};
 use super::project_settings::WaProjectSettingsViewWidgetExt;
 use super::rpc::{object_of, str_of};
@@ -66,25 +65,26 @@ impl WorkspacePanel {
 
     /// Applies the target together with the dispatched tab's cwd, key and data.
     fn apply(&mut self, cx: &mut Cx, ctx: &UiContext) {
-        let Some(target) = self.target.clone() else {
-            return;
-        };
+        let Some(target) = &self.target else { return };
         let tab = ctx.target.as_ref();
-        let cwd = tab.map(|t| t.cwd.clone()).unwrap_or_default();
-        let tab_key = ctx.tab_key.clone().unwrap_or_default();
-        let data = tab.map(|t| t.data.clone()).unwrap_or(Value::Null);
-        let applied = (tab_key.clone(), cwd.clone(), data.clone());
-        if self.applied.as_ref() == Some(&applied) {
+        let cwd = tab.map_or("", |t| t.cwd.as_str());
+        let tab_key = ctx.tab_key.as_deref().unwrap_or_default();
+        let data = tab.map_or(&Value::Null, |t| &t.data);
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|(key, dir, value)| key == tab_key && dir == cwd && value == data)
+        {
             return;
         }
-        self.applied = Some(applied);
+        self.applied = Some((tab_key.to_owned(), cwd.to_owned(), data.clone()));
         match target {
             WorkspaceTarget::Setup {
                 host_id,
                 workspace_id,
             } => {
                 if let Some(mut setup) = self.view.wa_setup_view(id!(setup)).borrow_mut() {
-                    setup.set_workspace(cx, &host_id, &workspace_id, &cwd);
+                    setup.set_workspace(cx, host_id, workspace_id, cwd);
                 }
             }
             WorkspaceTarget::ProjectSettings {
@@ -92,21 +92,20 @@ impl WorkspacePanel {
                 project_key,
             } => {
                 let root = [
-                    str_of(&data, "repoRoot"),
-                    str_of(object_of(&data, "project"), "projectRootPath"),
+                    str_of(data, "repoRoot"),
+                    str_of(object_of(data, "project"), "projectRootPath"),
                     project_key.as_str(),
-                    cwd.as_str(),
+                    cwd,
                 ]
                 .into_iter()
                 .find(|value| !value.is_empty())
-                .unwrap_or("")
-                .to_owned();
+                .unwrap_or("");
                 if let Some(mut project) = self
                     .view
                     .wa_project_settings_view(id!(project))
                     .borrow_mut()
                 {
-                    project.set_project(cx, &host_id, &root, &tab_key);
+                    project.set_project(cx, host_id, root, tab_key);
                 }
             }
             WorkspaceTarget::NewTab {
@@ -117,12 +116,16 @@ impl WorkspacePanel {
                 source,
             } => {
                 let target = NewTabTarget {
-                    host_id,
-                    workspace_id: workspace_id.unwrap_or_default(),
-                    cwd: target_cwd.unwrap_or(cwd),
-                    tab_key: if tab_key.is_empty() { tab_id } else { tab_key },
-                    source,
-                    data,
+                    host_id: host_id.clone(),
+                    workspace_id: workspace_id.clone().unwrap_or_default(),
+                    cwd: target_cwd.as_deref().unwrap_or(cwd).to_owned(),
+                    tab_key: if tab_key.is_empty() {
+                        tab_id.clone()
+                    } else {
+                        tab_key.to_owned()
+                    },
+                    source: source.clone(),
+                    data: data.clone(),
                 };
                 if let Some(mut view) = self.view.wa_new_tab_view(id!(new_tab)).borrow_mut() {
                     view.set_new_tab(cx, target);
@@ -135,7 +138,6 @@ impl WorkspacePanel {
 impl Widget for WorkspacePanel {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Some(ctx) = scope.data.get_mut::<UiContext>() {
-            host::learn(&ctx.events);
             self.apply(cx, ctx);
         }
         let child = self.child();

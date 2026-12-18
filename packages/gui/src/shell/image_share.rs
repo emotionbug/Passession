@@ -593,7 +593,8 @@ fn add_to_draft(
         Destination::NewSession { .. } => {
             target = target.with_id(uuid::Uuid::new_v4().to_string());
             target.data["creationDraft"]["prompt"] = json!(text);
-            if let Some(panel) = panels::mount(cx, &shell.templates, &target)
+            if let Some(panel) =
+                panels::mount(cx, &shell.templates, std::rc::Rc::new(target.clone()))
                 && panel
                     .widget
                     .as_workspace_panel()

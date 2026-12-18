@@ -264,8 +264,9 @@ impl ClientSender {
         }
     }
     async fn json(&self, value: Value) -> Result<()> {
-        self.frame(HostFrame::Text(serde_json::to_string(&value)?))
-            .await
+        let text = serde_json::to_string(&value)?;
+        drop(value);
+        self.frame(HostFrame::Text(text)).await
     }
     async fn flush(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -738,9 +739,9 @@ impl DaemonClient {
         Ok(())
     }
     pub async fn send(&self, message: Value) -> Result<()> {
-        self.sender
-            .json(json!({"type":"session","message":message}))
-            .await
+        let mut frame = json!({"type":"session"});
+        frame["message"] = message;
+        self.sender.json(frame).await
     }
     pub async fn send_binary(&self, bytes: bytes::Bytes) -> Result<()> {
         self.sender.frame(HostFrame::Binary(bytes)).await
@@ -908,7 +909,7 @@ fn dispatch(state: &Shared, message: Value) {
                 || payload["accepted"] == false
                 || payload["success"] == false
             {
-                Err(ClientError::new(
+                let error = ClientError::new(
                     payload["code"]
                         .as_str()
                         .or_else(|| payload["errorCode"].as_str())
@@ -917,9 +918,8 @@ fn dispatch(state: &Shared, message: Value) {
                         .as_str()
                         .or_else(|| payload["message"].as_str())
                         .unwrap_or("Daemon rejected the request"),
-                )
-                .details(payload.clone())
-                .into())
+                );
+                Err(error.details(payload).into())
             } else {
                 Ok(payload)
             };

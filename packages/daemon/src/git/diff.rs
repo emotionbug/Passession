@@ -107,6 +107,25 @@ fn structured_limit() -> usize {
     protected.min(capacity - 40) - FILE_LIMIT
 }
 
+enum DiffFiles {
+    Ready(Vec<Value>),
+    TooLarge,
+}
+
+/// Count the compact JSON as files are built, without buffering the wire copy.
+struct JsonSize(usize);
+
+impl std::io::Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Response cwd remains the caller's cwd; Git paths are rooted at the checkout.
 /// Operational errors are source-compatible typed payloads; cancellation propagates.
 pub async fn read(
@@ -120,16 +139,14 @@ pub async fn read(
         bail!("git diff cancelled");
     }
     match result {
-        Ok(mut files) => {
-            files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-            if serde_json::to_vec(&files)?.len() > structured_limit() {
-                Ok(
-                    json!({"cwd":cwd,"files":[],"diffTooLarge":true,"error":{"code":"UNKNOWN","message":"Diff too large to display"}}),
-                )
-            } else {
-                Ok(json!({"cwd":cwd,"files":files,"error":null}))
-            }
+        Ok(DiffFiles::Ready(files)) => {
+            let mut payload = json!({"cwd":cwd,"files":null,"error":null});
+            payload["files"] = Value::Array(files);
+            Ok(payload)
         }
+        Ok(DiffFiles::TooLarge) => Ok(
+            json!({"cwd":cwd,"files":[],"diffTooLarge":true,"error":{"code":"UNKNOWN","message":"Diff too large to display"}}),
+        ),
         Err(error) => {
             let message = error.to_string();
             let code = if error.downcast_ref::<command::NotGitRepo>().is_some() {
@@ -147,7 +164,7 @@ async fn read_inner(
     compare: &Value,
     env: &BTreeMap<String, String>,
     cancel: &CancellationToken,
-) -> Result<Vec<Value>> {
+) -> Result<DiffFiles> {
     let mut env = readonly(env);
     let cwd = root(cwd, &env, cancel).await?;
     let mode = compare["mode"]
@@ -191,7 +208,7 @@ async fn read_inner(
             let Some(base) =
                 command::resolve_diff_base(&cwd, requested, &env, cancel.clone()).await?
             else {
-                return Ok(Vec::new());
+                return Ok(DiffFiles::Ready(Vec::new()));
             };
             let merged = command::run(
                 &cwd,
@@ -224,9 +241,13 @@ async fn read_inner(
     inventory_args.push("-z".into());
     let mut changes =
         parse::changes(&git(&cwd, &inventory_args, &env, cancel, INVENTORY_LIMIT).await?)?;
-    let mut stat_args = diff_args(&refs, whitespace, "--numstat");
-    stat_args.push("-z".into());
-    let stats = parse::stats(&git(&cwd, &stat_args, &env, cancel, TOTAL_LIMIT).await?)?;
+    let stats = if changes.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut stat_args = diff_args(&refs, whitespace, "--numstat");
+        stat_args.push("-z".into());
+        parse::stats(&git(&cwd, &stat_args, &env, cancel, TOTAL_LIMIT).await?)?
+    };
     if mode != "base" {
         let untracked = git(
             &cwd,
@@ -242,18 +263,18 @@ async fn read_inner(
             if path.ends_with(b"/") {
                 continue;
             }
-            let path = String::from_utf8_lossy(path).into_owned();
-            if !changes.iter().any(|c| c.path == path) {
-                changes.push(Change {
-                    path,
-                    old_path: None,
-                    status: 'A',
-                    untracked: true,
-                });
-            }
+            changes.push(Change {
+                path: String::from_utf8_lossy(path).into_owned(),
+                old_path: None,
+                status: 'A',
+                untracked: true,
+            });
         }
     }
+    // Stable sorting keeps the tracked entry first when a staged deletion
+    // also appears as an untracked replacement. Preserve tracked duplicates.
     changes.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.dedup_by(|later, earlier| later.untracked && later.path == earlier.path);
     let format = if !summary && changes.iter().any(|change| change.untracked) {
         let config = command::run(
             &cwd,
@@ -278,7 +299,8 @@ async fn read_inner(
     };
     let mut files = Vec::with_capacity(changes.len());
     let mut total = 0;
-    let mut serialized = 2;
+    let limit = structured_limit();
+    let mut serialized = JsonSize(2); // array brackets
     for change in changes {
         if cancel.is_cancelled() {
             bail!("git diff cancelled");
@@ -324,16 +346,14 @@ async fn read_inner(
                 }
             }
         };
-        serialized += serde_json::to_vec(&value)?.len() + usize::from(!files.is_empty());
-        files.push(value);
-        // Avoid building arbitrarily many JSON line objects when the wire
-        // envelope can no longer carry this response. read maps this to the
-        // source's all-or-nothing diffTooLarge result.
-        if serialized > structured_limit() {
-            break;
+        serialized.0 += usize::from(!files.is_empty()); // comma
+        serde_json::to_writer(&mut serialized, &value)?;
+        if serialized.0 > limit {
+            return Ok(DiffFiles::TooLarge);
         }
+        files.push(value);
     }
-    Ok(files)
+    Ok(DiffFiles::Ready(files))
 }
 
 fn null_device() -> &'static str {
@@ -496,12 +516,8 @@ async fn untracked_file(
     if meta.len() > FILE_LIMIT as u64 || content.len() > FILE_LIMIT {
         return Ok(Some(file(change, Stat::default(), "too_large")));
     }
-    let text = String::from_utf8_lossy(&content);
-    let count = if text.is_empty() {
-        0
-    } else {
-        text.split_terminator('\n').count()
-    };
+    let count = memchr::memchr_iter(b'\n', &content).count()
+        + usize::from(!content.is_empty() && !content.ends_with(b"\n"));
     let mut value = file(
         change,
         Stat {
@@ -527,14 +543,17 @@ async fn untracked_file(
     }
     *total += raw_length;
     if count > 0 {
+        let text = String::from_utf8_lossy(&content);
         let mut lines = Vec::with_capacity(count + 1);
         lines.push(json!({"type":"header","content":header}));
         lines.extend(
             text.split_terminator('\n')
                 .map(|line| json!({"type":"add","content":line})),
         );
-        value["hunks"] =
-            json!([{"oldStart":0,"oldCount":0,"newStart":1,"newCount":count,"lines":lines}]);
+        let mut hunk =
+            json!({"oldStart":0,"oldCount":0,"newStart":1,"newCount":count,"lines":null});
+        hunk["lines"] = Value::Array(lines);
+        value["hunks"] = Value::Array(vec![hunk]);
     }
     Ok(Some(value))
 }

@@ -9,9 +9,14 @@ use crate::providers::{
         refresh_activity,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    path::Path,
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Metadata {
@@ -35,7 +40,7 @@ pub(super) struct Discovery {
     pub metadata: Arc<Metadata>,
     /// None when the app-server could not list skills; callers then read the
     /// skill directories themselves.
-    pub skills: Option<Vec<Value>>,
+    pub skills: Option<Arc<[Value]>>,
 }
 
 #[derive(Default)]
@@ -120,42 +125,73 @@ fn degraded(result: Result<Value>, complete: &mut bool) -> Option<Value> {
     }
 }
 
+async fn list_models(client: &Transport) -> Result<Vec<Value>> {
+    let mut params = json!({});
+    let mut cursors = HashSet::new();
+    let mut models = Vec::new();
+    loop {
+        let mut reply = client.request("model/list", params).await?;
+        let page = reply
+            .get_mut("data")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("Codex model/list returned no model array"))?;
+        if models.is_empty() {
+            models = std::mem::take(page);
+        } else {
+            models.append(page);
+        }
+        let Some(cursor) = reply.get("nextCursor").filter(|v| !v.is_null()) else {
+            return Ok(models);
+        };
+        let cursor = cursor
+            .as_str()
+            .ok_or_else(|| anyhow!("Invalid Codex model/list cursor"))?;
+        if cursor.is_empty() {
+            return Ok(models);
+        }
+        ensure!(
+            cursors.insert(cursor.to_owned()),
+            "Codex model/list repeated a cursor"
+        );
+        params = json!({"cursor":cursor});
+    }
+}
+
 pub(super) async fn fetch(client: &Transport, cwd: &Value) -> Result<Loaded<Arc<Discovery>>> {
-    let model_reply =
-        refresh_activity("model/list", client.request("model/list", json!({}))).await?;
-    let models = model_reply["data"]
-        .as_array()
-        .ok_or_else(|| anyhow!("Codex model/list returned no model array"))?
-        .clone();
+    // Only model pages depend on one another. Keep auxiliary errors as values
+    // so a model failure still aborts immediately and degraded reads retry.
+    let (models, (read, saved), collaboration, skills) = tokio::try_join!(
+        refresh_activity("model/list", list_models(client)),
+        refresh_activity("config/read", async {
+            Ok(tokio::join!(
+                client.request("config/read", json!({"cwd":cwd})),
+                client.request("getUserSavedConfig", json!({})),
+            ))
+        }),
+        async { Ok(client.request("collaborationMode/list", json!({})).await) },
+        async { Ok(client.request("skills/list", json!({"cwds":[cwd]})).await) },
+    )?;
     let mut complete = true;
-    let resolved_config = refresh_activity("config/read", async {
-        let read = client.request("config/read", json!({"cwd":cwd})).await;
-        let mut config = degraded(read, &mut complete)
-            .map(|reply| reply["config"].clone())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        let saved = client.request("getUserSavedConfig", json!({})).await;
-        if let Some(saved) = degraded(saved, &mut complete) {
-            for (source, dest) in [
-                ("model", "model"),
-                ("modelReasoningEffort", "model_reasoning_effort"),
-            ] {
-                if saved["config"][source]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    config[dest] = saved["config"][source].clone();
-                }
+    let mut resolved_config = degraded(read, &mut complete)
+        .and_then(|mut reply| reply.get_mut("config").map(Value::take))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(saved) = degraded(saved, &mut complete) {
+        for (source, dest) in [
+            ("model", "model"),
+            ("modelReasoningEffort", "model_reasoning_effort"),
+        ] {
+            if saved["config"][source]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                resolved_config[dest] = saved["config"][source].clone();
             }
         }
-        Ok(config)
-    })
-    .await?;
-    let collaboration = client.request("collaborationMode/list", json!({})).await;
+    }
     let collaboration = degraded(collaboration, &mut complete)
-        .and_then(|v| v["data"].as_array().cloned())
+        .and_then(|mut v| v.get_mut("data")?.as_array_mut().map(std::mem::take))
         .unwrap_or_default();
-    let skills = client.request("skills/list", json!({"cwds":[cwd]})).await;
     let skills = degraded(skills, &mut complete).map(|v| {
         v["data"]
             .as_array()
@@ -220,7 +256,7 @@ mod tests {
                 models: vec![json!({"id":model})],
                 ..Metadata::default()
             }),
-            skills: Some(Vec::new()),
+            skills: Some(Arc::default()),
         })
     }
 
@@ -250,6 +286,99 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_handles_out_of_order_replies_and_degraded_skills() -> anyhow::Result<()> {
+        // Hold the first model page and cwd config until all independent reads
+        // arrive. The saved config must still win even when it arrives first.
+        let script = r#"
+            while IFS= read -r frame; do
+                id=${frame#*\"id\":}
+                id=${id%%,*}
+                case "$frame" in
+                    *'"method":"model/list"'*) models=$id ;;
+                    *'"method":"config/read"'*) config=$id ;;
+                    *'"method":"getUserSavedConfig"'*) saved=$id ;;
+                    *'"method":"collaborationMode/list"'*) modes=$id ;;
+                    *'"method":"skills/list"'*) skills=$id ;;
+                esac
+                if [ -n "$models" ] && [ -n "$config" ] && [ -n "$saved" ] && [ -n "$modes" ] && [ -n "$skills" ]; then
+                    printf '{"id":%s,"result":{"config":{"model":"saved"}}}\n' "$saved"
+                    printf '{"id":%s,"result":{"data":[{"name":"Plan"}]}}\n' "$modes"
+                    printf '{"id":%s,"error":{"code":-32603,"message":"unavailable"}}\n' "$skills"
+                    printf '{"id":%s,"result":{"config":{"model":"cwd","model_reasoning_effort":"high"}}}\n' "$config"
+                    printf '{"id":%s,"result":{"data":[{"id":"saved"}]}}\n' "$models"
+                fi
+            done
+        "#;
+        let (client, _events) = super::Transport::spawn(
+            psess_client::process::CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: BTreeMap::new(),
+                cwd: None,
+                clear_env: true,
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            super::fetch(&client, &Value::Null),
+        )
+        .await;
+        client.close().await?;
+        let Loaded::Partial(discovery) = result?? else {
+            panic!("transient skills failure must not be cached");
+        };
+        assert!(discovery.skills.is_none());
+        assert_eq!(discovery.metadata.models[0]["id"], "saved");
+        assert_eq!(discovery.metadata.collaboration[0]["name"], "Plan");
+        assert_eq!(
+            discovery.metadata.resolved_config,
+            json!({"model":"saved","model_reasoning_effort":"high"})
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repeated_model_cursor_does_not_publish_a_partial_catalog() -> anyhow::Result<()> {
+        use super::Transport;
+        use psess_client::process::CommandSpec;
+
+        let script = r#"
+            while IFS= read -r frame; do
+                id=${frame#*\"id\":}
+                printf '{"id":%s,"result":{"data":[{"id":"first"}],"nextCursor":"again"}}\n' "${id%%,*}"
+            done
+        "#;
+        let (client, _events) = Transport::spawn(
+            CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: BTreeMap::new(),
+                cwd: None,
+                clear_env: true,
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            super::list_models(&client),
+        )
+        .await;
+        client.close().await?;
+        assert!(
+            result?
+                .unwrap_err()
+                .to_string()
+                .contains("repeated a cursor")
+        );
+        Ok(())
     }
 
     #[tokio::test]

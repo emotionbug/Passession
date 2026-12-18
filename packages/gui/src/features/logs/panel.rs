@@ -9,7 +9,7 @@ use makepad_widgets::*;
 use super::session::{self, LogSession, display_title, scrollback_preference};
 use super::view::{WaLogView, WaLogViewWidgetExt};
 use crate::common::widgets::PLabelWidgetRefExt;
-use crate::common::{PanelTarget, Route, UiContext, UiEffect};
+use crate::common::{Route, UiContext, UiEffect};
 use crate::features::terminal::find::{FindCard, FindCommand, SearchMode};
 use crate::features::terminal::stream::HIDDEN_SCREEN_GRACE_SECONDS;
 use crate::features::workspace::host;
@@ -232,7 +232,6 @@ impl ExecutionLogPanel {
     }
 
     fn handle_core(&mut self, cx: &mut Cx, ctx: &mut UiContext) {
-        host::learn(&ctx.events);
         if !self.explicit_target
             && let Route::ExecutionLog {
                 host_id,
@@ -243,7 +242,7 @@ impl ExecutionLogPanel {
             let title = ctx
                 .target
                 .as_ref()
-                .and_then(|t: &PanelTarget| t.title.clone())
+                .and_then(|t| t.title.clone())
                 .unwrap_or_default();
             let next = LogTarget {
                 host_id: host_id.clone(),
@@ -257,25 +256,28 @@ impl ExecutionLogPanel {
                 self.session_opened = false;
             }
         }
-        let Some(target) = self.target.clone() else {
+        if self.target.is_none()
+            || (self.session_opened && !self.visibility_dirty && ctx.events.is_empty())
+        {
             return;
-        };
+        }
         let mut presentation_changed = !self.session_opened;
-        let was_connected = self.connected;
         if !self.session_opened {
             self.open_session(cx, ctx);
+        } else if let Some(target) = &self.target {
+            let connected = host::host(&ctx.state, &target.host_id).is_some_and(|h| h.connected());
+            presentation_changed |= self.connected != connected;
+            self.connected = connected;
         }
-        self.connected = host::host(&ctx.state, &target.host_id).is_some_and(|h| h.connected());
-        presentation_changed |= was_connected != self.connected;
-        let core = ctx.core.clone();
+        let core = &ctx.core;
         if self.visibility_dirty {
             self.visibility_dirty = false;
             let (visible, connected) = (!self.hidden, self.connected);
-            self.with_session(|session, _| session.set_visible(&core, visible, connected));
+            self.with_session(|session, _| session.set_visible(core, visible, connected));
             presentation_changed = true;
         }
         let outcome = self.with_session(|session, _| {
-            let changed = session.pump(&core, &ctx.events);
+            let changed = session.pump(core, &ctx.events);
             (changed, session.output_pending, session.take_attached())
         });
         if let Some((changed, pending, attached)) = outcome {

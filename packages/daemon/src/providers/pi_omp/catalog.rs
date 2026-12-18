@@ -1,4 +1,4 @@
-use psess_protocol::providers::valid_omp_effort;
+use psess_protocol::providers::{ProviderMode, omp_definition, valid_omp_effort};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 pub fn capabilities(omp: bool, mcp: bool) -> Value {
@@ -18,15 +18,8 @@ pub fn session_capabilities(omp: bool, mcp: bool, replayable: bool) -> Value {
     }
     result
 }
-pub fn modes(omp: bool) -> Vec<Value> {
-    if !omp {
-        return vec![];
-    }
-    vec![
-        json!({"id":"full","label":"Full Access","description":"Launches OMP with yolo approval mode so tools run without prompts.","icon":"ShieldOff","colorTier":"dangerous","isUnattended":true}),
-        json!({"id":"write","label":"Write Approval","description":"Launches OMP with write approval mode — reads are free, writes require approval.","icon":"ShieldAlert","colorTier":"moderate"}),
-        json!({"id":"ask","label":"Always Ask","description":"Launches OMP with always-ask approval mode for write and exec tools.","icon":"ShieldCheck","colorTier":"safe"}),
-    ]
+pub(super) fn modes(omp: bool) -> &'static [ProviderMode] {
+    if omp { &omp_definition().modes } else { &[] }
 }
 pub fn features(state: &Value) -> Vec<Value> {
     if !state["fastModeEnabled"].is_boolean() || !state["fastModeActive"].is_boolean() {
@@ -214,6 +207,27 @@ pub(super) fn model(model: &Value, provider: &str, omp: bool, slider: Option<&Va
     result["defaultThinkingOptionId"] = json!(default);
     result
 }
+
+fn todo_hint(command: &Value) -> String {
+    // Passession supplies edit; expand/collapse only control OMP's terminal HUD.
+    let mut hint = String::from("[edit [phase.task new text]");
+    if let Some(verbs) = command["subcommands"].as_array().filter(|v| !v.is_empty()) {
+        for verb in verbs {
+            if let Some(name) = verb["name"].as_str()
+                && !matches!(name, "" | "edit" | "expand" | "collapse" | "help" | "?")
+            {
+                hint.push('|');
+                hint.push_str(name);
+            }
+        }
+    } else if let Some(native) = command["input"]["hint"].as_str().filter(|s| !s.is_empty()) {
+        hint.push('|');
+        hint.push_str(native);
+    }
+    hint.push_str("|help]");
+    hint
+}
+
 pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
     let mut result = vec![
         json!({"name":"compact","description":"Manually compact the session context","argumentHint":"[instructions]","kind":"command"}),
@@ -232,7 +246,8 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
         if omp
             && (super::session::omp_controls::identity_block(name, "").is_some()
                 || name == "compact-cancel"
-                || (name == "refresh" && command["source"] != "builtin")
+                || (command["source"] != "builtin"
+                    && super::session::omp_controls::reload_name(name).is_some())
                 || super::session::omp_controls::COMMANDS
                     .iter()
                     .any(|(command, _, _)| *command == name))
@@ -240,8 +255,10 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
             continue;
         }
         let existing = result.iter().position(|v| v["name"] == name);
-        let hint = if omp && name == "todo" {
-            Some("[edit [phase.task new text]|append|start|done|drop|rm|help]")
+        let todo;
+        let hint = if omp && name == "todo" && command["source"] == "builtin" {
+            todo = todo_hint(command);
+            Some(todo.as_str())
         } else if omp {
             command.pointer("/input/hint").and_then(Value::as_str)
         } else {
@@ -262,6 +279,32 @@ pub fn commands(native: &[Value], omp: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn todo_hints_follow_the_runtime_without_advertising_terminal_controls() {
+        let hints = |command| {
+            commands(&[command], true)
+                .into_iter()
+                .find(|c| c["name"] == "todo")
+                .unwrap()["argumentHint"]
+                .clone()
+        };
+        assert_eq!(
+            hints(json!({"name":"todo","source":"builtin","subcommands":[
+                {"name":"edit"},{"name":"expand"},{"name":"copy"},{"name":"import"},
+                {"name":"collapse"},{"name":"archive"},{"name":"help"}
+            ]})),
+            "[edit [phase.task new text]|copy|import|archive|help]"
+        );
+        assert_eq!(
+            hints(json!({"name":"todo","source":"builtin","input":{"hint":"<verb>"}})),
+            "[edit [phase.task new text]|<verb>|help]"
+        );
+        assert_eq!(
+            hints(json!({"name":"todo","source":"extension","input":{"hint":"<list>"}})),
+            "<list>"
+        );
+    }
 
     #[test]
     fn omp_scoped_out_models_use_only_their_declared_efforts_and_default() {

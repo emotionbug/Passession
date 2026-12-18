@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::HashMap, sync::LazyLock};
 pub const PROVIDER_DEFINITIONS_JSON: &str = include_str!("provider-definitions.json");
+pub const OMP_TOOL_APPROVAL: &str = "omp_rpc_ui_tool_approval";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderMode {
@@ -44,6 +45,11 @@ pub fn get_provider_definition(id: &str) -> Option<&'static ProviderDefinition> 
         .chain(&DEFINITIONS.development)
         .find(|p| p.id == id)
 }
+
+pub fn omp_definition() -> &'static ProviderDefinition {
+    get_provider_definition("omp").expect("embedded OMP provider definition")
+}
+
 /// Syntax only: the host OMP catalog/session, not the client version, owns
 /// membership. Selectors also travel as argv values and model suffixes.
 pub fn valid_omp_effort(id: &str) -> bool {
@@ -56,10 +62,35 @@ pub fn valid_omp_effort(id: &str) -> bool {
 
 /// OMP routes multiple providers; the runtime alone does not identify a quota.
 pub fn omp_usage_label(provider: &str) -> String {
+    let label = &omp_definition().label;
     match provider.trim() {
-        "" | "omp" => "Oh My Pi".to_owned(),
-        id => format!("{id} (Oh My Pi)"),
+        "" | "omp" => label.clone(),
+        id => format!("{id} ({label})"),
     }
+}
+
+/// Fallback for reports without an explicit duration. IDs can be provider-qualified.
+pub fn usage_window_duration_ms(id: &str) -> Option<u64> {
+    let period = match id.rsplit(':').next()? {
+        "session" | "five_hour" => "5h",
+        "daily" => "1d",
+        "weekly" | "seven_day" => "7d",
+        "monthly" | "monthly_credits" => "30d",
+        period => period,
+    };
+    let (&unit, digits) = period.as_bytes().split_last()?;
+    let scale = match unit {
+        b's' => 1_000,
+        b'm' => 60_000,
+        b'h' => 3_600_000,
+        b'd' => 86_400_000,
+        _ => return None,
+    };
+    if !digits.first()?.is_ascii_digit() {
+        return None;
+    }
+    let count = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
+    count.checked_mul(scale).filter(|&ms| ms != 0)
 }
 
 pub fn is_builtin_provider(id: &str) -> bool {

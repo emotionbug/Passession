@@ -321,17 +321,25 @@ impl TimelineFold {
                 }
                 // stream.ts produceUserMessage "existing": the daemon echoes a
                 // prompt without its images/attachments; the sending composer kept them.
-                if let Some(local) = super::composer_bridge::sent_attachments(
+                if let Some(mut local) = super::composer_bridge::sent_attachments(
                     host_id,
                     agent_id,
                     str_of(get(item, "clientMessageId")),
                 ) {
                     let mut m = map(next_item.as_ref().unwrap_or(item)).clone();
                     if list(get(item, "images")).is_empty() {
-                        m.insert("images".into(), get(&local, "images").clone());
+                        m.insert("images".into(), local["images"].take());
                     }
-                    if list(get(item, "attachments")).is_empty() {
-                        m.insert("attachments".into(), get(&local, "attachments").clone());
+                    // The daemon may know the fork alone; keep the sender's other
+                    // files in their original order without duplicating the history pill.
+                    let remote = list(get(item, "attachments"));
+                    if remote.is_empty()
+                        || (remote.iter().all(|a| a["contextKind"] == "chat_history")
+                            && list(&local["attachments"])
+                                .iter()
+                                .any(|a| a["contextKind"] == "chat_history"))
+                    {
+                        m.insert("attachments".into(), local["attachments"].take());
                     }
                     next_item = Some(Value::Object(m));
                 }

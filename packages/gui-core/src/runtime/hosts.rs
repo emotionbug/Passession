@@ -2160,7 +2160,10 @@ pub(super) mod tests {
                 core.hosts.borrow_mut().clear();
                 core.touch();
                 tokio::time::sleep(Duration::from_millis(1)).await;
-                assert!(matches!(events(&core).as_slice(), [crate::CoreEvent::State { .. }]));
+                assert!(matches!(
+                    events(&core).as_slice(),
+                    [crate::CoreEvent::State { .. }]
+                ));
                 set_app_visible(&core, false);
                 for i in 0..10 {
                     *core.client_id.borrow_mut() = i.to_string();
@@ -2621,6 +2624,43 @@ pub(super) mod tests {
                     Some("origin")
                 );
                 assert!(core.host_for("slow").is_none());
+                core.cancel.cancel();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn permission_resolution_reaches_both_requester_and_chat() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_dir, core, host) = mobile_host();
+                let (conn, mut outbound) = test_connection(&core, &host).await;
+                let request = conn.request(
+                    json!({"type":"agent_permission_response","requestId":"approval","agentId":"a"}),
+                    "agent_permission_resolved",
+                    Some(Duration::from_secs(1)),
+                    None,
+                    None,
+                );
+                let peer = async {
+                    let sent = test_request(&mut outbound).await;
+                    requests::handle_message(&core, &host, &conn, json!({
+                        "type":"agent_permission_resolved",
+                        "payload":{"agentId":"a","requestId":sent["requestId"],"decision":"allow"}
+                    }));
+                };
+                let (response, ()) = tokio::join!(request, peer);
+                let body = response.unwrap();
+                assert_eq!(body["requestId"], "approval");
+                assert_eq!(body["decision"], "allow");
+                let events = events(&core);
+                let mut resolutions = events.iter().filter_map(|event| match event {
+                    crate::CoreEvent::HostEvent { event, .. }
+                        if event["type"] == "agent_permission_resolved" => Some(&event["payload"]),
+                    _ => None,
+                });
+                assert_eq!(resolutions.next(), Some(&body));
+                assert!(resolutions.next().is_none());
                 core.cancel.cancel();
             })
             .await;

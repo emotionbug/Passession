@@ -2,6 +2,8 @@
 //! Opcode 4 carries a JSON cell grid; this renders it to ANSI so the headless parser
 //! rebuilds the screen. Opcode 5 (restore) is ANSI already.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 use crate::features::workspace::rpc::{array_of, flag, int_of, object_of, str_of};
@@ -9,12 +11,11 @@ use crate::features::workspace::rpc::{array_of, flag, int_of, object_of, str_of}
 pub fn render_terminal_snapshot(state: &Value) -> String {
     let grid = array_of(state, "grid");
     let history = array_of(state, "scrollback");
-    let rows: Vec<&Value> = history.iter().chain(grid.iter()).collect();
-    let wraps: Vec<&Value> = array_of(state, "scrollbackWrapped")
-        .iter()
-        .chain(array_of(state, "gridWrapped").iter())
-        .collect();
-    let has_wraps = wraps.len() == rows.len();
+    let row_count = history.len() + grid.len();
+    let history_wraps = array_of(state, "scrollbackWrapped");
+    let grid_wraps = array_of(state, "gridWrapped");
+    let has_wraps = history_wraps.len() + grid_wraps.len() == row_count;
+    let mut wraps = history_wraps.iter().chain(grid_wraps);
     let cols = int_of(state, "cols").max(0) as usize;
     let mut out = String::new();
     if flag(state, "alternateScreen") {
@@ -27,9 +28,11 @@ pub fn render_terminal_snapshot(state: &Value) -> String {
         "char".to_owned(),
         Value::String(" ".into()),
     )]));
-    for (i, row) in rows.iter().enumerate() {
+    let mut previous = Vec::new();
+    let mut codes = Vec::new();
+    for (i, row) in history.iter().chain(grid).enumerate() {
         let cells = row.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let continues = has_wraps && wraps[i] == &Value::Bool(true);
+        let continues = has_wraps && wraps.next() == Some(&Value::Bool(true));
         let mut length = cells.len();
         while length > 0 {
             let cell = &cells[length - 1];
@@ -41,7 +44,7 @@ pub fn render_terminal_snapshot(state: &Value) -> String {
         if continues && length < cols {
             length = cols;
         }
-        let mut previous = "\x1b[0m".to_owned();
+        previous.clear();
         for col in 0..length {
             let cell = cells.get(col).unwrap_or(&blank);
             let ch = cell.get("char").and_then(Value::as_str);
@@ -49,20 +52,24 @@ pub fn render_terminal_snapshot(state: &Value) -> String {
                 // Wide-glyph continuation, not a blank.
                 continue;
             }
-            let style = style(cell);
-            if style != previous {
-                out.push_str(&style);
-                previous = style;
+            style_codes(cell, &mut codes);
+            if codes != previous {
+                out.push_str("\x1b[0");
+                for code in &codes {
+                    let _ = write!(out, ";{code}");
+                }
+                out.push('m');
+                std::mem::swap(&mut previous, &mut codes);
             }
             out.push_str(match ch {
                 Some(text) if !text.is_empty() => text,
                 _ => " ",
             });
         }
-        if previous != "\x1b[0m" {
+        if !previous.is_empty() {
             out.push_str("\x1b[0m");
         }
-        if i + 1 < rows.len() && !continues {
+        if i + 1 < row_count && !continues {
             out.push_str("\r\n");
         }
     }
@@ -110,8 +117,8 @@ fn styled(cell: &Value) -> bool {
         .any(|key| cell.get(*key) == Some(&Value::Bool(true)))
 }
 
-fn style(cell: &Value) -> String {
-    let mut codes: Vec<i64> = vec![0];
+fn style_codes(cell: &Value, codes: &mut Vec<i64>) {
+    codes.clear();
     for (key, code) in [
         ("bold", 1),
         ("dim", 2),
@@ -149,8 +156,6 @@ fn style(cell: &Value) -> String {
             _ => {}
         }
     }
-    let joined: Vec<String> = codes.iter().map(i64::to_string).collect();
-    format!("\x1b[{}m", joined.join(";"))
 }
 
 #[cfg(test)]
@@ -172,6 +177,22 @@ mod tests {
         assert_eq!(
             text,
             "a\r\n\x1b[0;1mb\x1b[0m\x1b[0m\x1b[2 q\x1b[2;2H\x1b[?25h"
+        );
+    }
+
+    #[test]
+    fn styled_runs_reset_across_soft_wraps_and_skip_wide_spacers() {
+        let state = json!({
+            "cols": 3,
+            "scrollback": [[{"char": "한", "bold": true}, {"char": ""}, {"char": "a", "bold": true}]],
+            "scrollbackWrapped": [true],
+            "grid": [[{"char": "e\u{301}", "bold": true}, {"char": "b"}, {"char": "c", "bold": true}]],
+            "gridWrapped": [false],
+            "cursor": {"row": 0, "col": 2}
+        });
+        assert_eq!(
+            render_terminal_snapshot(&state),
+            "\x1b[0;1m한a\x1b[0m\x1b[0;1me\u{301}\x1b[0mb\x1b[0;1mc\x1b[0m\x1b[0m\x1b[1;3H\x1b[?25h"
         );
     }
 

@@ -830,7 +830,7 @@ impl ChatSession {
     /// `subscription.restored` / `subscription.error` for this chat's observation.
     pub fn on_subscription_event(&mut self, io: &mut Io, message: &Value) -> bool {
         let payload = get(message, "payload");
-        let Some(observation) = self.observation.clone() else {
+        let Some(observation) = self.observation.as_ref() else {
             return false;
         };
         if get(payload, "observationId") != observation.as_str() || self.disposed {
@@ -843,8 +843,8 @@ impl ChatSession {
                 true
             }
             "subscription.error" if self.connected => {
+                io.core.cancel_request(observation);
                 self.observation = None;
-                io.core.cancel_request(&observation);
                 let error = get(payload, "error");
                 let message = non_empty_str(error)
                     .map(str::to_owned)
@@ -1972,9 +1972,7 @@ impl ChatSession {
                 && get(p, "subagentId") == sub
                 && kind == "timeline"
             {
-                let event = json!({"type": "timeline", "item": get(p, "item"),
-                    "provider": get(p, "provider"), "turnId": get(p, "turnId")});
-                self.live(p, &event);
+                self.live_row(p, p);
             }
             self.notify();
             return;
@@ -2072,65 +2070,68 @@ impl ChatSession {
         );
     }
 
-    /// processTimelineSequencingGate + turn-liveness.ts for lifecycle events.
-    fn live(&mut self, payload: &Value, event: &Value) {
-        let ty = str_of(get(event, "type"));
-        if ty == "timeline" {
-            let seq = get(payload, "seq");
-            let event_epoch = get(payload, "epoch");
-            let row = |position: i64| {
-                json!({
-                    "item": get(event, "item"),
-                    "provider": get(event, "provider"),
-                    "turnId": get(event, "turnId"),
-                    "timestamp": get(payload, "timestamp"),
-                    "seqStart": position,
-                    "seqEnd": position,
-                    "sourceSeqRanges": [{"startSeq": position, "endSeq": position}],
-                })
-            };
-            let (Some(seq), Some(event_epoch)) = (seq.as_i64(), event_epoch.as_str()) else {
-                // Unsequenced (legacy) delivery applies without moving cursors.
-                let mut r = row(self.end_cursor.as_ref().map(|c| c.seq).unwrap_or(0));
-                r["sourceSeqRanges"] = json!([]);
-                self.rows.push(r);
-                return;
-            };
-            if !self.synced {
-                // No authoritative baseline yet: a live overlay the first page replaces.
-                self.rows.push(row(seq));
-                return;
-            }
-            // A buffered event from the prior epoch can arrive after a reset
-            // page. Only history can establish which epoch is current.
-            if self
-                .epoch
-                .as_deref()
-                .is_some_and(|epoch| epoch != event_epoch)
-            {
-                self.gap_pending = true;
-                return;
-            }
-            let end = self.end_cursor.as_ref().map_or(0, |cursor| cursor.seq);
-            if seq <= end {
-                return;
-            }
-            if seq > end + 1 {
-                self.gap_pending = true;
-                return;
-            }
-            if self.end_cursor.is_none() {
-                self.epoch = Some(event_epoch.to_owned());
-                self.start_cursor = Some(Cursor {
-                    epoch: event_epoch.to_owned(),
-                    seq,
-                });
-            }
+    /// Sequence both parent and child rows before materializing their items.
+    fn live_row(&mut self, payload: &Value, event: &Value) {
+        let row = |position: i64| {
+            json!({
+                "item": get(event, "item"),
+                "provider": get(event, "provider"),
+                "turnId": get(event, "turnId"),
+                "timestamp": get(payload, "timestamp"),
+                "seqStart": position,
+                "seqEnd": position,
+                "sourceSeqRanges": [{"startSeq": position, "endSeq": position}],
+            })
+        };
+        let (Some(seq), Some(event_epoch)) = (payload["seq"].as_i64(), payload["epoch"].as_str())
+        else {
+            // Unsequenced (legacy) delivery applies without moving cursors.
+            let mut r = row(self.end_cursor.as_ref().map_or(0, |c| c.seq));
+            r["sourceSeqRanges"] = json!([]);
+            self.rows.push(r);
+            return;
+        };
+        if !self.synced {
+            // No authoritative baseline yet: a live overlay the first page replaces.
             self.rows.push(row(seq));
-            self.end_cursor = Some(Cursor {
+            return;
+        }
+        // A buffered event from the prior epoch can arrive after a reset
+        // page. Only history can establish which epoch is current.
+        if self
+            .epoch
+            .as_deref()
+            .is_some_and(|epoch| epoch != event_epoch)
+        {
+            self.gap_pending = true;
+            return;
+        }
+        let end = self.end_cursor.as_ref().map_or(0, |cursor| cursor.seq);
+        if seq <= end {
+            return;
+        }
+        if seq > end + 1 {
+            self.gap_pending = true;
+            return;
+        }
+        if self.end_cursor.is_none() {
+            self.epoch = Some(event_epoch.to_owned());
+            self.start_cursor = Some(Cursor {
                 epoch: event_epoch.to_owned(),
                 seq,
             });
+        }
+        self.rows.push(row(seq));
+        self.end_cursor = Some(Cursor {
+            epoch: event_epoch.to_owned(),
+            seq,
+        });
+    }
+
+    fn live(&mut self, payload: &Value, event: &Value) {
+        let ty = str_of(get(event, "type"));
+        if ty == "timeline" {
+            self.live_row(payload, event);
         } else if ty == "turn_started" {
             // A buffered start can predate the page's terminal snapshot.
             if event["turnId"].is_string() && self.agent["lastTurnId"] == event["turnId"] {

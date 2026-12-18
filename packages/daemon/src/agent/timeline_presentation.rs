@@ -4,7 +4,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 fn summary(text: &str) -> String {
-    let partial = text.encode_utf16().count() > 480;
+    let partial = text.encode_utf16().nth(480).is_some();
     let collapsed = utf16_prefix(text, 480)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -191,10 +191,10 @@ fn psess_display(name: &str, input: &Value, target: Option<&Value>) -> (String, 
     (label.into(), summary)
 }
 /// Canonical presentation shared by curation and other daemon consumers.
-pub fn tool_display(item: &Value) -> Value {
+pub(super) fn tool_label(item: &Value) -> (String, String) {
     let name = text(item, "name");
     let detail = &item["detail"];
-    let (display_name, summary) = if item["agentMessage"].is_object() {
+    if item["agentMessage"].is_object() {
         agent_message_display(&item["agentMessage"])
     } else if let Some(leaf) = psess_protocol::helpers::psess_tool_leaf_name(name) {
         psess_display(
@@ -260,7 +260,10 @@ pub fn tool_display(item: &Value) -> Value {
             }
         }
         (label, summary.into())
-    };
+    }
+}
+pub fn tool_display(item: &Value) -> Value {
+    let (display_name, summary) = tool_label(item);
     let mut out = json!({"displayName":display_name});
     if !summary.is_empty() {
         out["summary"] = json!(summary);

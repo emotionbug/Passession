@@ -18,6 +18,8 @@ pub struct StateDelta {
     pub prefs_keys: HashSet<String>,
     pub hosts: HashSet<String>,
     pub directories: HashSet<String>,
+    /// Workspace membership, project filters or host connectivity may have changed.
+    pub workspace_catalog: bool,
     pub content: bool,
     pub host_activity: bool,
     pub agent_activity: HashSet<(String, String)>,
@@ -52,18 +54,22 @@ impl StateDelta {
         }
         let old_prefs = before["prefs"].as_object();
         let new_prefs = after["prefs"].as_object();
-        for key in old_prefs
-            .into_iter()
-            .flat_map(|map| map.keys())
-            .chain(new_prefs.into_iter().flat_map(|map| map.keys()))
-        {
-            if old_prefs.and_then(|map| map.get(key)) != new_prefs.and_then(|map| map.get(key)) {
-                delta.prefs_keys.insert(key.clone());
+        if old_prefs != new_prefs {
+            for (key, revision) in old_prefs.into_iter().flatten() {
+                if new_prefs.and_then(|map| map.get(key)) != Some(revision) {
+                    delta.prefs_keys.insert(key.clone());
+                }
+            }
+            for (key, _) in new_prefs.into_iter().flatten() {
+                if old_prefs.is_none_or(|map| !map.contains_key(key)) {
+                    delta.prefs_keys.insert(key.clone());
+                }
             }
         }
         if !delta.prefs_keys.is_empty() {
             delta.sections.insert("prefs".into());
         }
+        delta.workspace_catalog = delta.sections.contains("hostSet");
         let mut previous: HashMap<u64, &Value> = j::array(old, "hosts")
             .iter()
             .filter_map(|host| Some((host["directoryKey"].as_u64()?, host)))
@@ -75,6 +81,7 @@ impl StateDelta {
                 .and_then(|key| previous.remove(&key))
             else {
                 delta.content = true;
+                delta.workspace_catalog = true;
                 delta.hosts.insert(server.to_owned());
                 delta.directories.insert(server.to_owned());
                 continue;
@@ -83,6 +90,8 @@ impl StateDelta {
                 match fields_differ(old, new, &HOST_ACTIVITY, &DIRECTORY_FIELDS) {
                     Difference::Content => {
                         delta.content = true;
+                        delta.workspace_catalog |= previous_host["status"] != host["status"]
+                            || previous_host["serverId"] != host["serverId"];
                         delta.hosts.insert(server.to_owned());
                     }
                     Difference::Activity => delta.host_activity = true,
@@ -100,12 +109,14 @@ impl StateDelta {
                 (None, None) => {}
                 _ => {
                     delta.content = true;
+                    delta.workspace_catalog = true;
                     delta.directories.insert(server.to_owned());
                 }
             }
         }
         for host in previous.values() {
             delta.content = true;
+            delta.workspace_catalog = true;
             delta.hosts.insert(j::text(host, "serverId").to_owned());
             delta
                 .directories
@@ -131,6 +142,7 @@ impl StateDelta {
         self.prefs_keys.extend(other.prefs_keys);
         self.hosts.extend(other.hosts);
         self.directories.extend(other.directories);
+        self.workspace_catalog |= other.workspace_catalog;
         self.content |= other.content;
         self.host_activity |= other.host_activity;
         self.agent_activity.extend(other.agent_activity);
@@ -161,6 +173,7 @@ impl StateDelta {
         if rows_differ(&old.projects, &new.projects)
             || rows_differ(&old.workspaces, &new.workspaces)
         {
+            self.workspace_catalog = true;
             return true;
         }
         if old.cached_at != new.cached_at {
@@ -250,14 +263,29 @@ fn fields_differ(
     skipped: &[&str],
 ) -> Difference {
     let mut result = Difference::None;
-    for key in old.keys().chain(new.keys()) {
-        if skipped.contains(&key.as_str()) || old.get(key) == new.get(key) {
+    let mut missing = old.len() != new.len();
+    for (key, previous) in old {
+        let current = new.get(key);
+        missing |= current.is_none();
+        if skipped.contains(&key.as_str()) || current == Some(previous) {
             continue;
         }
         if !activity.contains(&key.as_str()) {
             return Difference::Content;
         }
         result = Difference::Activity;
+    }
+    // With equal lengths and all old keys present, no new keys can be left.
+    if missing {
+        for key in new.keys() {
+            if skipped.contains(&key.as_str()) || old.contains_key(key) {
+                continue;
+            }
+            if !activity.contains(&key.as_str()) {
+                return Difference::Content;
+            }
+            result = Difference::Activity;
+        }
     }
     result
 }
@@ -318,6 +346,28 @@ mod tests {
         let delta = StateDelta::between(&old, &new);
         assert_eq!(delta.directories, HashSet::from(["a".to_owned()]));
         assert!(delta.content);
+        assert!(!delta.workspace_catalog);
+    }
+
+    #[test]
+    fn workspace_changes_survive_an_agent_only_publication_in_the_same_batch() {
+        let old = agents_state(json!([]), 1);
+        let mut next = old.clone();
+        let directory = Arc::make_mut(Arc::make_mut(&mut next.directories).get_mut(&1).unwrap());
+        directory.revision += 1;
+        directory.workspaces =
+            Arc::new(vec![Arc::new(json!({"id":"w","workspaceDirectory":"/w"}))]);
+        let mut latest = next.clone();
+        let directory = Arc::make_mut(Arc::make_mut(&mut latest.directories).get_mut(&1).unwrap());
+        directory.revision += 1;
+        directory.agents = [Arc::new(json!({"id":"a"}))].into_iter().collect();
+        let mut delta = StateDelta::default();
+        delta.merge(StateDelta::between(&old, &next));
+        delta.merge(StateDelta::between(&next, &latest));
+        assert!(delta.workspace_catalog);
+        assert!(!StateDelta::between(&next, &latest).workspace_catalog);
+        latest.value_mut()["hosts"][0]["status"] = json!("disconnected");
+        assert!(StateDelta::between(&next, &latest).workspace_catalog);
     }
 
     fn agents_state(agents: Value, revision: u64) -> CoreState {

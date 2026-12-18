@@ -24,8 +24,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use makepad_widgets::*;
-use psess_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState, DirectorySnapshot};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use psess_gui_core::{CoreError, CoreEvent, CoreHandle, CoreState, DirectorySnapshot};
 use serde_json::{Map, Value, json};
 
 pub use i18n::{locale_tag, month_day, tr, tr_args, tr_count};
@@ -141,11 +141,14 @@ pub struct UiContext {
     pub state: Arc<CoreState>,
     /// What the `State` publications of the current batch changed (empty without one).
     pub state_delta: state_delta::StateDelta,
+    /// Last change visible to conversation host facts, including optimistic preferences
+    /// and server hellos. Unlike the batch delta, this survives a hidden tab.
+    pub(crate) host_facts_revision: u64,
     pub events: Vec<CoreEvent>,
     pub route: Route,
     pub effects: Vec<UiEffect>,
     // Additions (GuiShell).
-    pub target: Option<PanelTarget>,
+    pub target: Option<Rc<PanelTarget>>,
     pub tab_key: Option<String>,
     pub activity: PanelActivity,
     pub compact: bool,
@@ -163,6 +166,7 @@ impl UiContext {
             core,
             state: Arc::new(CoreState::default()),
             state_delta: state_delta::StateDelta::default(),
+            host_facts_revision: 0,
             events: Vec::new(),
             route: Route::Welcome,
             effects: Vec::new(),
@@ -270,9 +274,13 @@ pub struct UiCommand {
     pub handled: bool,
 }
 
+/// Insertion order is part of layout v2. A geometry or focus change can share all
+/// tab data with the last snapshot; replacing a target changes only that entry.
+pub type TabTargets = Rc<indexmap::IndexMap<String, Rc<PanelTarget>>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutSnapshot {
-    pub tabs: Vec<PanelTarget>,
+    pub tabs: TabTargets,
     pub panes: Vec<PaneSnapshot>,
     pub focused_pane: String,
     pub selected: Option<String>,
@@ -282,7 +290,7 @@ pub struct LayoutSnapshot {
 
 impl LayoutSnapshot {
     pub fn target(&self, key: &str) -> Option<&PanelTarget> {
-        self.tabs.iter().find(|tab| tab.key() == key)
+        self.tabs.get(key).map(Rc::as_ref)
     }
 
     pub fn selected_target(&self) -> Option<&PanelTarget> {
@@ -647,16 +655,20 @@ impl PanelTarget {
     }
 
     pub fn key(&self) -> String {
-        [
-            self.server_id.as_str(),
-            self.workspace_id.as_str(),
-            self.kind.as_str(),
-            self.id.as_deref().unwrap_or(""),
-        ]
-        .iter()
-        .map(|part| encode_component(part))
-        .collect::<Vec<_>>()
-        .join("/")
+        self.key_on(&self.server_id)
+    }
+
+    pub(crate) fn key_on(&self, server_id: &str) -> String {
+        let id = self.id.as_deref().unwrap_or("");
+        let mut key = String::with_capacity(
+            server_id.len() + self.workspace_id.len() + self.kind.len() + id.len() + 3,
+        );
+        key.extend(utf8_percent_encode(server_id, URI_COMPONENT));
+        for part in [self.workspace_id.as_str(), self.kind.as_str(), id] {
+            key.push('/');
+            key.extend(utf8_percent_encode(part, URI_COMPONENT));
+        }
+        key
     }
 
     /// Layout v2 tab JSON (`AppStore._targetJson`).

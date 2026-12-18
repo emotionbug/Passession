@@ -283,12 +283,22 @@ impl App {
             if let Some(platform) = platform.as_mut() {
                 platform.observe_core_event(event);
             }
+            crate::features::workspace::host::learn(event);
             match event {
                 CoreEvent::Response {
                     request_id, result, ..
                 } => ui.terminal_terminations.settle(request_id, result),
                 CoreEvent::State { state } => {
-                    let delta = StateDelta::between(published, state);
+                    let mut delta = StateDelta::between(published, state);
+                    // A publication may also replace an optimistic preference, even
+                    // when the previous durable publication was identical.
+                    if !Arc::ptr_eq(published, &ui.state) {
+                        delta.workspace_catalog |= ui.state["preferences"]["navigation"]
+                            != state["preferences"]["navigation"];
+                        ui.host_facts_revision += 1;
+                    } else if delta.content {
+                        ui.host_facts_revision += 1;
+                    }
                     ui.state_delta.merge(delta);
                     *published = state.clone();
                     ui.state = state.clone();
@@ -297,6 +307,7 @@ impl App {
                     host_id,
                     server_info,
                 } => {
+                    ui.host_facts_revision += 1;
                     std::rc::Rc::make_mut(&mut ui.server_infos)
                         .insert(host_id.clone(), server_info.clone());
                 }

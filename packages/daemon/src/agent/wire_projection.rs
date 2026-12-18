@@ -199,7 +199,16 @@ pub(crate) fn serialize_stream_event(event: &Value) -> Option<Value> {
         "turn_completed" => &["type", "provider", "turnId", "usage"],
         "turn_failed" => &["type", "provider", "turnId", "error", "code", "diagnostic"],
         "turn_canceled" => &["type", "provider", "turnId", "reason"],
-        "timeline" => &["type", "provider", "item", "turnId"],
+        "timeline" => {
+            let mut projected = project_fields(event, &["type", "provider"]);
+            if let Some(item) = event.get("item") {
+                projected["item"] = crate::activity::fork::display_item(item);
+            }
+            if let Some(turn) = event.get("turnId") {
+                projected["turnId"] = turn.clone();
+            }
+            return Some(projected);
+        }
         "permission_requested" => &["type", "provider", "request"],
         "permission_resolved" => &["type", "provider", "requestId", "resolution"],
         "attention_required" => &[

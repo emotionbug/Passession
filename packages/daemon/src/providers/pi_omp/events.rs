@@ -112,6 +112,13 @@ fn put(v: &mut Value, key: &str, value: Option<&str>) {
     }
 }
 
+pub(super) fn command_output(frame: &Value) -> String {
+    let ansi = cached_regex!(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))");
+    ansi.replace_all(string(&frame["text"]), "")
+        .trim()
+        .to_owned()
+}
+
 pub(super) fn omp_task_status(row: &Value, terminal: bool) -> &'static str {
     if row["aborted"] == true
         || matches!(
@@ -871,8 +878,7 @@ impl Mapper {
         let kind = string(&frame["type"]);
         match kind{
             "command_output" if self.turn.is_some()=>{
-                let ansi=cached_regex!(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))");
-                let text=ansi.replace_all(string(&frame["text"]),"").trim().to_owned();
+                let text = command_output(frame);
                 if !text.is_empty(){if self.started{out.push(self.timeline(json!({"type":"assistant_message","text":text})));}else{self.no_turn_output.push((text,None));}}
             }
             "notice" if self.family == "omp" && frame["source"] == "cost-gate"
@@ -1084,7 +1090,13 @@ impl Mapper {
                         out.push(e);
                     }
                 }
-                else if let Some(request)=self.permissions.dialog(&self.family,&self.provider,frame){let mut e=self.event("permission_requested");e["request"]=request;out.push(e);}
+                else if let Some(request) = self.permissions.dialog(
+                    &self.family, &self.provider, self.turn.as_deref(), frame,
+                ) {
+                    let mut e = self.event("permission_requested");
+                    e["request"] = request;
+                    out.push(e);
+                }
             }
             "compaction_start"|"compaction_end"=>out.push(self.timeline(json!({"type":"compaction","status":if kind.ends_with("start"){"loading"}else{"completed"},"trigger":if frame["reason"]=="manual"{"manual"}else{"auto"}}))),
             "auto_retry_start" if self.family!="omp"=>out.push(self.timeline(json!({"type":"error","message":format!("Provider retry (attempt {}): {}",frame["attempt"],string(&frame["errorMessage"]))}))),
@@ -2353,6 +2365,7 @@ mod tests {
             "result":{"details":{"results":[],"progress":[
                 {"id":"first","agent":"scout","status":"pending"},
                 {"id":"second","agent":"worker","status":"pending"},
+                {"id":"third","agent":"worker","status":"pending"},
                 {"id":"native","agent":"worker","status":"pending"}
             ]}}}),
         );
@@ -2360,7 +2373,7 @@ mod tests {
             .iter()
             .filter(|e| e["type"] == "provider_subagent")
             .collect();
-        assert_eq!(children.len(), 2);
+        assert_eq!(children.len(), 3);
         assert!(
             children
                 .iter()
@@ -2372,16 +2385,19 @@ mod tests {
             {"type":"task","agentId":"first","status":"completed"},
             {"type":"task","agentId":"native","status":"completed"},
             {"type":"task","agentId":"unknown","status":"failed"},
-            {"type":"bash","jobId":"second","status":"completed"}
+            {"type":"bash","jobId":"second","status":"completed"},
+            {"type":"task","agentId":"third","status":"failed"}
         ]}});
         let completed = mapper.map(&json!({"type":"message_end","message":custom}));
         let children: Vec<_> = completed
             .iter()
             .filter(|e| e["type"] == "provider_subagent")
             .collect();
-        assert_eq!(children.len(), 1);
+        assert_eq!(children.len(), 2);
         assert_eq!(children[0]["event"]["id"], "first");
         assert_eq!(children[0]["event"]["status"], "completed");
+        assert_eq!(children[1]["event"]["id"], "third");
+        assert_eq!(children[1]["event"]["status"], "failed");
         let closed = mapper.close_work();
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0]["event"]["id"], "second");
@@ -2600,6 +2616,40 @@ mod tests {
             json!({"type":"extension_ui_response","id":"approve-1","value":"Approve"})
         );
         assert!(mapper.pending_permissions().is_empty());
+    }
+
+    #[test]
+    fn omp_approval_anchors_preserve_the_dialog_id_and_nested_call_identity() {
+        let mut mapper = Mapper::new("omp", "work-omp");
+        mapper.begin_turn("this-turn");
+        let mut select = json!({"type":"extension_ui_request","id":"direct","method":"select",
+            "approval":true,"toolCallId":"bash-1","title":"Allow tool: bash\nCommand: echo hi",
+            "options":["Approve","Deny"]});
+        let direct = mapper.map(&select)[0]["request"].clone();
+        assert_eq!(direct["metadata"]["turnId"], "this-turn");
+        assert_eq!(direct["metadata"]["toolCallId"], "bash-1");
+        assert!(direct["metadata"].get("parentToolCallId").is_none());
+        select["id"] = json!("nested");
+        select["toolCallId"] = json!("inner");
+        select["parentToolCallId"] = json!("cell");
+        let nested = mapper.map(&select)[0]["request"].clone();
+        assert_eq!(nested["metadata"]["toolCallId"], "inner");
+        assert_eq!(nested["metadata"]["parentToolCallId"], "cell");
+        assert_eq!(mapper.pending_permissions(), [direct.clone(), nested]);
+        assert_eq!(
+            mapper
+                .permission_response("nested", &json!({"behavior":"deny"}))
+                .unwrap(),
+            json!({"type":"extension_ui_response","id":"nested","value":"Deny"})
+        );
+        assert_eq!(mapper.pending_permissions(), [direct]);
+
+        select["id"] = json!("question");
+        select["title"] = json!("Choose a display");
+        select["options"] = json!(["Wide", "Narrow"]);
+        let question = &mapper.map(&select)[0]["request"];
+        assert_eq!(question["kind"], "question");
+        assert!(question["metadata"].get("toolCallId").is_none());
     }
 
     #[test]

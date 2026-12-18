@@ -94,23 +94,21 @@ fn wakes_queue(event: &Value) -> bool {
 
 impl ComposerService {
     pub(super) fn on_host_event(&mut self, host: &str, event: &Value) {
-        if self.supports(host, "agentMessageReceipts") {
-            self.apply_receipt_everywhere(host, &event["payload"]["receipt"]);
+        if let Some(receipt) = event["payload"].get("receipt")
+            && self.supports(host, "agentMessageReceipts")
+        {
+            self.apply_receipt_everywhere(host, receipt);
         }
-        let observation_ids: Vec<String> = list_ref(get(event, "observations"))
-            .iter()
-            .map(display)
-            .collect();
         if s(get(event, "type")) == "subscription.restored" {
-            let id = owned(get(get(event, "payload"), "observationId"));
+            let id = s(get(get(event, "payload"), "observationId"));
             if let Some(delivery) = self.delivery.get_mut(host)
-                && delivery.receipt_observation.as_deref() == Some(id.as_str())
+                && delivery.receipt_observation.as_deref() == Some(id)
             {
                 delivery.queried.clear();
             }
             self.schedule(host);
         }
-        self.creation_event(host, event, &observation_ids);
+        self.creation_event(host, event);
         let wake = wakes_queue(event);
         if (wake
             || (event["type"] == "agent_stream"
@@ -129,7 +127,7 @@ impl ComposerService {
             let stale: Vec<_> = delivery
                 .busy
                 .iter()
-                .filter(|key| key_identity(key).get(2).map(String::as_str) == agent_id)
+                .filter(|key| self.drafts.delivery_agent(key) == agent_id)
                 .cloned()
                 .collect();
             for key in stale {
@@ -160,28 +158,56 @@ impl ComposerService {
         let Some(core) = self.core.clone() else {
             return;
         };
-        let receipts = self.supports(host, "agentMessageReceipts");
-        let keys = self.drafts.agent_keys_for_server(host);
-        for key in keys {
-            if receipts {
-                let delivery = self.delivery.entry(host.to_owned()).or_default();
-                if delivery.receipt_observation.is_none() && !delivery.subscribing {
-                    delivery.subscribing = true;
-                    let request = core.observe(
-                        host,
-                        json!({"type": "session.events.set_subscription.request", "events": ["agent.message_receipt.update"]}),
-                        "session.events.set_subscription.response",
-                    );
-                    self.pending.insert(
-                        request,
-                        Pending::ReceiptObservation {
-                            host: host.to_owned(),
-                        },
-                    );
+        let keys = self.drafts.delivery_keys(host, None);
+        if let Some(delivery) = self.delivery.get(host) {
+            let retired: Vec<_> = delivery
+                .observations
+                .keys()
+                .filter(|key| {
+                    self.drafts.peek(key).is_none_or(|draft| {
+                        !list_ref(&draft["queue"])
+                            .iter()
+                            .any(|q| q["state"] == "queued")
+                    })
+                })
+                .cloned()
+                .collect();
+            for key in retired {
+                let delivery = self.delivery.get_mut(host).unwrap();
+                if let Some(observation) = delivery.observations.remove(&key) {
+                    delivery.observed.remove(&observation);
+                    self.pending.remove(&observation);
+                    core.cancel_request(&observation);
+                    self.invalidate_drain(host, &key);
                 }
-                let current = self.drafts.draft_snapshot(&key);
-                let uncertain = std::iter::once(&current["pending"]).chain(
-                    list_ref(&current["queue"])
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let receipts = self.supports(host, "agentMessageReceipts");
+        if receipts {
+            let delivery = self.delivery.entry(host.to_owned()).or_default();
+            if delivery.receipt_observation.is_none() && !delivery.subscribing {
+                delivery.subscribing = true;
+                let request = core.observe(
+                    host,
+                    json!({"type": "session.events.set_subscription.request", "events": ["agent.message_receipt.update"]}),
+                    "session.events.set_subscription.response",
+                );
+                self.pending.insert(
+                    request,
+                    Pending::ReceiptObservation {
+                        host: host.to_owned(),
+                    },
+                );
+            }
+        }
+        for key in keys {
+            let draft = self.drafts.draft_snapshot(&key);
+            if receipts {
+                let uncertain = std::iter::once(&draft["pending"]).chain(
+                    list_ref(&draft["queue"])
                         .iter()
                         .filter(|item| matches!(s(&item["state"]), "sending" | "unacknowledged")),
                 );
@@ -199,8 +225,8 @@ impl ComposerService {
                     }
                     let fresh = self
                         .delivery
-                        .entry(host.to_owned())
-                        .or_default()
+                        .get_mut(host)
+                        .unwrap()
                         .queried
                         .insert(format!("{key}:{id}"));
                     if fresh {
@@ -208,7 +234,6 @@ impl ComposerService {
                     }
                 }
             }
-            let draft = self.drafts.draft_snapshot(&key);
             let busy = self
                 .delivery
                 .get(host)
@@ -217,21 +242,13 @@ impl ComposerService {
                 && !self.active_sends.contains_key(&key)
                 && let Some(head) = ready_head(&draft)
             {
-                if head["sendNext"] == true {
+                let send_next = head["sendNext"] == true;
+                drop(draft);
+                if send_next {
                     self.send_head(host, &key);
                 } else {
                     self.drain(host, &key);
                 }
-            } else if list_ref(&draft["queue"])
-                .iter()
-                .all(|q| q["state"] != "queued")
-                && let Some(delivery) = self.delivery.get_mut(host)
-                && let Some(observation) = delivery.observations.remove(&key)
-            {
-                delivery.observed.remove(&observation);
-                self.pending.remove(&observation);
-                core.cancel_request(&observation);
-                self.invalidate_drain(host, &key);
             }
         }
     }
@@ -428,10 +445,7 @@ impl ComposerService {
     /// prompts stay editable and can be explicitly sent with Send now.
     pub(super) fn hold_queue(&mut self, host: &str, agent_id: &str) {
         let mut held = false;
-        for key in self.drafts.agent_keys_for_server(host) {
-            if key_identity(&key).get(2).is_none_or(|id| id != agent_id) {
-                continue;
-            }
+        for key in self.drafts.delivery_keys(host, Some(agent_id)) {
             self.invalidate_drain(host, &key);
             let mut queue = self.drafts.field(&key, "queue");
             let Some(items) = queue.as_array_mut() else {

@@ -64,7 +64,7 @@ fn show(
             .data
             .layout
             .tabs
-            .iter()
+            .values()
             .filter(|tab| {
                 tab.kind == "terminal"
                     && tab.server_id == target.server_id
@@ -206,7 +206,7 @@ struct Impact {
     lsp: bool,
     target: PanelTarget,
     source_model: String,
-    terminals: Vec<PanelTarget>,
+    terminals: Vec<std::rc::Rc<PanelTarget>>,
     page: Page,
     external: bool,
     pending: Option<Observation>,
@@ -538,7 +538,7 @@ impl Sheet for Impact {
                         inbox::navigate(ops,t,false);
                     } else { self.error=Some(tr("work.unavailable")); }
                 } else if let Some(i)=index("terminal:") && let Some(tab)=self.terminals.get(i) {
-                    inbox::navigate(ops,tab.clone(),false);
+                    inbox::navigate(ops,tab.as_ref().clone(),false);
                 } else if let Some(i)=index("failure:") && let Some(row)=j::array(&self.failures,"failures").get(i) {
                     let log=format!("{}\n{}\n{}",view::failure_status(row),j::text(row,"cwd"),j::text(row,"output"));
                     let command=j::text(row,"command").to_owned();

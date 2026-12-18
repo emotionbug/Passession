@@ -1,6 +1,7 @@
 //! Pure projections of `agent_controls.dart` (AgentControlsModel, label formatting, toolbar
 //! density) over the provider snapshot shared by the toolbar and the model sheet.
 
+use super::agent_form;
 use super::json::*;
 use serde_json::{Value, json};
 
@@ -14,10 +15,7 @@ pub struct ControlsModel<'a> {
 /// The selectable catalog models of a provider entry, borrowed: catalogs can hold hundreds of
 /// models and every draw reads them.
 pub fn models_of(provider: &Value) -> Vec<&Value> {
-    list_ref(get(provider, "models"))
-        .iter()
-        .filter(|model| model.is_object() && get(model, "isSelectable") != &Value::Bool(false))
-        .collect()
+    agent_form::selectable(provider).collect()
 }
 
 pub fn model_label(model: &Value) -> String {
@@ -43,26 +41,7 @@ impl<'a> ControlsModel<'a> {
 
     /// agent-controls/utils.ts pickSelectedModel.
     pub fn selected_model(&self) -> Option<&'a Value> {
-        let models = models_of(self.provider()?);
-        let id = s(get(self.config, "model")).trim();
-        if id.is_empty() {
-            return models
-                .iter()
-                .find(|m| get(m, "isDefault") == &Value::Bool(true))
-                .or_else(|| models.first())
-                .copied();
-        }
-        models
-            .iter()
-            .find(|m| s(get(m, "id")) == id)
-            .or_else(|| {
-                models.iter().find(|m| {
-                    list_ref(get(m, "aliases"))
-                        .iter()
-                        .any(|a| a.as_str() == Some(id))
-                })
-            })
-            .copied()
+        agent_form::selected_model(self.provider()?, s(&self.config["model"]))
     }
 
     /// provider-selection.ts resolveSelectedModelLabel.
@@ -76,30 +55,23 @@ impl<'a> ControlsModel<'a> {
             }
             _ => return labels.select_model.to_owned(),
         };
-        let models = models_of(provider);
-        if models.is_empty() && s(get(provider, "status")) == "loading" {
-            return labels.loading.to_owned();
+        let id = s(&self.config["model"]).trim();
+        if let Some(model) = agent_form::selected_model(provider, id) {
+            return model_label(model);
         }
-        if models.is_empty() && !get(provider, "error").is_null() {
-            return labels.error.to_owned();
+        if agent_form::selectable(provider).next().is_none() {
+            if provider["status"] == "loading" {
+                return labels.loading.to_owned();
+            }
+            if !provider["error"].is_null() {
+                return labels.error.to_owned();
+            }
         }
-        let selected_id = s(get(self.config, "model")).trim().to_owned();
-        let exact = models.iter().find(|m| {
-            get(m, "id") == get(self.config, "model") && !get(self.config, "model").is_null()
-        });
-        if exact.is_none() && !selected_id.is_empty() {
-            return selected_id;
+        if id.is_empty() {
+            labels.select_model.to_owned()
+        } else {
+            id.to_owned()
         }
-        let model = exact
-            .or_else(|| {
-                models
-                    .iter()
-                    .find(|m| get(m, "isDefault") == &Value::Bool(true))
-            })
-            .or_else(|| models.first());
-        model
-            .map(|m| model_label(m))
-            .unwrap_or_else(|| labels.select_model.to_owned())
     }
 
     pub fn thinking_options(&self) -> &'a [Value] {
@@ -112,12 +84,14 @@ impl<'a> ControlsModel<'a> {
     }
 
     pub fn selected_thinking(&self, options: &'a [Value]) -> Option<&'a Value> {
-        let selected = &self.config["thinkingOptionId"];
-        options
-            .iter()
-            .find(|o| &o["id"] == selected)
-            .or_else(|| options.iter().find(|o| o["isDefault"] == true))
-            .or_else(|| options.first())
+        let default = if self.config["_ompThinkingOptions"].is_array() {
+            ""
+        } else {
+            self.selected_model()
+                .map(|m| s(&m["defaultThinkingOptionId"]))
+                .unwrap_or_default()
+        };
+        agent_form::selected_thinking(options, s(&self.config["thinkingOptionId"]), default)
     }
 
     pub fn thinking_label(&self, labels: &ModelLabels) -> String {
@@ -128,18 +102,15 @@ impl<'a> ControlsModel<'a> {
     }
 
     pub fn selected_mode(&self) -> Option<&'a Value> {
-        self.modes
-            .iter()
-            .find(|m| get(m, "id") == get(self.config, "modeId"))
-            .or_else(|| self.modes.first())
+        let default = self
+            .provider()
+            .map(|p| s(&p["defaultModeId"]))
+            .unwrap_or_default();
+        agent_form::selected_mode(self.modes, s(&self.config["modeId"]), default)
     }
 
     pub fn feature_value<'b>(&'b self, feature: &'b Value) -> &'b Value {
-        let id = s(get(feature, "id"));
-        match get(get(self.config, "featureValues"), id) {
-            Value::Null => get(feature, "value"),
-            value => value,
-        }
+        agent_form::feature_value(self.config, feature)
     }
 
     pub fn with_model(&self, provider_id: &str, model_id: &str) -> Value {
@@ -436,6 +407,37 @@ pub fn presentation(density: Density) -> Presentation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_alias_and_removed_controls_show_the_choices_that_will_be_sent() {
+        let providers = [
+            json!({"provider":"custom","status":"ready","defaultModeId":"ask",
+            "modes":[{"id":"plan"},{"id":"ask"}],
+            "models":[{"id":"model","label":"Display name","aliases":["native"],
+                "defaultThinkingOptionId":"medium","thinkingOptions":[{"id":"low"},{"id":"medium"}]}]}),
+        ];
+        let config =
+            json!({"provider":"custom","model":"native","modeId":"old","thinkingOptionId":"old"});
+        let model = ControlsModel {
+            config: &config,
+            providers: &providers,
+            modes: list_ref(&providers[0]["modes"]),
+            features: &[],
+        };
+        let labels = ModelLabels {
+            select_model: "Choose",
+            loading: "Loading",
+            error: "Error",
+            thinking_unknown: "Unknown",
+            extra_high: "Extra high",
+        };
+        assert_eq!(model.selected_model_label(&labels), "Display name");
+        assert_eq!(model.selected_mode().unwrap()["id"], "ask");
+        assert_eq!(
+            model.selected_thinking(model.thinking_options()).unwrap()["id"],
+            "medium"
+        );
+    }
 
     #[test]
     fn feature_state_distinguishes_explicit_off_defaults_and_unknown_choices() {

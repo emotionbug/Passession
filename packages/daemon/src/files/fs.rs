@@ -101,6 +101,7 @@ pub fn scoped(root: &str, relative: &str, home: &Path) -> Result<Scoped> {
 fn relative_name(root: &Path, path: &Path) -> String {
     match path.strip_prefix(root) {
         Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
+        Ok(relative) if std::path::MAIN_SEPARATOR == '/' => relative.to_string_lossy().into_owned(),
         Ok(relative) => relative
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/"),
@@ -293,6 +294,9 @@ fn classify(ext: &str, bytes: &[u8], prefix: bool) -> (&'static str, &'static st
     ("text", text_mime(ext), !prefix)
 }
 pub fn open(root: &str, path: &str, home: &Path) -> Result<Opened> {
+    open_sample(root, path, home, false)
+}
+fn open_sample(root: &str, path: &str, home: &Path, for_stream: bool) -> Result<Opened> {
     let scope = scoped(root, path, home)?;
     let mut file = open_no_follow(&scope.resolved)?;
     let metadata = file.metadata()?;
@@ -300,7 +304,11 @@ pub fn open(root: &str, path: &str, home: &Path) -> Result<Opened> {
     let mut sample = [0u8; 8192];
     let count = file.read(&mut sample)?;
     file.rewind()?;
-    let (kind, mime, conclusive_type) = classify(&extension(&scope.resolved), &sample[..count], true);
+    // A stream will inspect exactly the declared length. Version probes still use
+    // prefix rules, and inline reads classify the actual bytes they return.
+    let prefix = !for_stream || count as u64 != metadata.len();
+    let (kind, mime, conclusive_type) =
+        classify(&extension(&scope.resolved), &sample[..count], prefix);
     Ok(Opened {
         scope,
         file,
@@ -324,6 +332,27 @@ pub fn version(root: &str, path: &str, home: &Path) -> Value {
         }
     }
 }
+
+struct DirectoryEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    size: u64,
+    modified_at: String,
+}
+
+impl From<DirectoryEntry> for Value {
+    fn from(entry: DirectoryEntry) -> Self {
+        Value::Object(serde_json::Map::from_iter([
+            ("name".into(), Value::String(entry.name)),
+            ("path".into(), Value::String(entry.path)),
+            ("kind".into(), entry.kind.into()),
+            ("size".into(), entry.size.into()),
+            ("modifiedAt".into(), Value::String(entry.modified_at)),
+        ]))
+    }
+}
+
 pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> Result<Value> {
     let scope = scoped(root, path, home)?;
     ensure!(
@@ -342,7 +371,7 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let requested = scope.requested.join(&name);
-        let result = (|| -> Result<Value> {
+        let result = (|| -> Result<DirectoryEntry> {
             // Windows directory enumeration already carries metadata for locked
             // files (such as pagefile.sys). Canonicalizing every child opens a
             // handle and can turn one sharing violation into a failed listing.
@@ -352,9 +381,13 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
             } else {
                 metadata
             };
-            Ok(
-                json!({"name":name,"path":relative_name(&scope.root, &requested),"kind":if metadata.is_dir(){"directory"}else{"file"},"size":metadata.len(),"modifiedAt":modified(&metadata)?}),
-            )
+            Ok(DirectoryEntry {
+                name,
+                path: relative_name(&scope.root, &requested),
+                kind: if metadata.is_dir() { "directory" } else { "file" },
+                size: metadata.len(),
+                modified_at: modified(&metadata)?,
+            })
         })();
         match result {
             Ok(entry) => entries.push(entry),
@@ -364,21 +397,18 @@ pub fn list(root: &str, path: &str, home: &Path, cancel: &CancellationToken) -> 
         }
     }
     entries.sort_by(|a, b| {
-        b["modifiedAt"]
-            .as_str()
-            .cmp(&a["modifiedAt"].as_str())
-            .then_with(|| {
-                crate::json::locale_compare(
-                    a["name"].as_str().unwrap_or(""),
-                    b["name"].as_str().unwrap_or(""),
-                )
-            })
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| crate::json::locale_compare(&a.name, &b.name))
     });
     // The expanded, normalized requested directory (not the canonical symlink target), so
     // clients can show and navigate the user's own path.
-    Ok(
-        json!({"path":scope.relative,"absolutePath":scope.requested.to_string_lossy(),"entries":entries}),
-    )
+    let mut directory = json!({
+        "path": scope.relative,
+        "absolutePath": scope.requested.to_string_lossy(),
+    });
+    directory["entries"] = Value::Array(entries.into_iter().map(Value::from).collect());
+    Ok(directory)
 }
 pub fn read(
     root: &str,
@@ -435,7 +465,7 @@ pub fn stream_open(
     max: Option<u64>,
     cancel: &CancellationToken,
 ) -> Result<Opened> {
-    let mut file = open(root, path, home)?;
+    let mut file = open_sample(root, path, home, true)?;
     let initial_revision = revision(&file.file, &file.metadata)?;
     if let Some(max) = max.filter(|m| *m > 0) {
         ensure!(file.metadata.len() <= max, "File is too large to display");
@@ -1110,6 +1140,28 @@ mod tests {
         );
         assert_eq!(result["error"], "File is too large to edit");
     }
+    #[test]
+    fn listing_sorts_newest_first_then_by_locale_within_a_millisecond() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (name, micros) in [("b", 900), ("a", 100), ("z", 10_000_000)] {
+            let file = File::create(root.join(name)).unwrap();
+            file.set_modified(base + Duration::from_micros(micros))
+                .unwrap();
+        }
+        let listed = list(root.to_str().unwrap(), ".", root, &CancellationToken::new()).unwrap();
+        let names: Vec<_> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["z", "a", "b"]);
+    }
+
     #[test]
     fn listing_reports_the_expanded_absolute_directory() {
         let dir = tempfile::tempdir().unwrap();

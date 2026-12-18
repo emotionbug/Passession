@@ -14,6 +14,7 @@ const FIXTURE_FILTER: &str = "omp_controls::tests::fake_native_omp";
 const MODEL_SWITCH_FIXTURE: &str = "--psess-model-switch-fixture";
 const CLEAR_REFUSED_FIXTURE: &str = "--psess-clear-refused-fixture";
 const INTERRUPT_FIXTURE: &str = "--psess-interrupt-fixture";
+const DEFERRED_PICKER: &str = "--psess-deferred-picker";
 
 #[test]
 #[ignore = "subprocess protocol fixture"]
@@ -54,6 +55,7 @@ fn fake_native_omp() {
         .filter(|_| std::env::var_os("PSESS_FAKE_OMP_NO_ACCOUNTS").is_none());
     let model_switch = args.lines().any(|arg| arg == MODEL_SWITCH_FIXTURE);
     let session_controls = args.lines().any(|arg| arg == "--psess-session-controls");
+    let deferred_picker = args.lines().any(|arg| arg == DEFERRED_PICKER);
     let catalog_bridge = model_switch.then(|| std::env::var(launch::CATALOG_COMMAND_ENV).unwrap());
     let mut cached_model_loaded = false;
     let mut absent_model_requests = 0;
@@ -92,6 +94,13 @@ fn fake_native_omp() {
     });
     let mut controls =
         json!({"precise_mode":false,"wait_watchdog":false,"preset":"Work","cancelCompaction":true});
+    if session_controls && bridge.is_some() {
+        let initial: Value =
+            serde_json::from_str(&std::env::var("PSESS_OMP_INITIAL_CONTROLS").unwrap()).unwrap();
+        for id in ["precise_mode", "wait_watchdog"] {
+            controls[id] = initial[id].clone();
+        }
+    }
     let mut queued_compaction = true;
     let mut context_tokens = None::<u32>;
     let mut previous_prompt = Value::Null;
@@ -179,8 +188,16 @@ fn fake_native_omp() {
             json!({"name":"kiro-accounts","source":"extension"}),
             json!({"name":"session","source":"builtin"}),
         ];
-        if session_controls {
+        if root.join("reload-supported").exists() {
+            commands.push(
+                json!({"name":"reload","source":"builtin","aliases":["refresh"],
+                "input":{"hint":"[tree] [keep]"}}),
+            );
+        } else if session_controls {
             commands.push(json!({"name":"refresh","source":"builtin"}));
+            commands.push(json!({"name":"reload-plugins","source":"builtin"}));
+        } else {
+            commands.push(json!({"name":"reload","source":"extension"}));
         }
         if !args.lines().any(|arg| arg == "--psess-no-compact") {
             commands.push(json!({"name":"compact","source":"builtin"}));
@@ -193,6 +210,41 @@ fn fake_native_omp() {
         }
         commands
     };
+    let account_result = |provider: &str, account: Option<u64>, signed_out: bool| {
+        let accounts = match provider {
+            "kiro" if !signed_out => {
+                json!([{"id":11,"label":"First account"},{"id":22,"label":"Second account"}])
+            }
+            "openai-codex" => json!([{"id":31,"label":"Codex account"}]),
+            _ => json!([]),
+        };
+        let mut result = json!({"explicit":account,"accounts":accounts});
+        if session_controls {
+            result["usage"] = json!({"active":account,"totalTokens":20,"models":[]});
+        }
+        result
+    };
+    let startup_account = json!({"requestId":bridge,"sessionId":native_id,"provider":provider,
+        "result":account_result(provider, account, signed_out)});
+    let release_account = || {
+        println!(
+            "{}",
+            notice("accounts", format!("PSESS_COMMAND_RESULT {startup_account}"))
+        );
+    };
+    if let Some(key) = &bridge {
+        let mut registration = json!({"requestId":key,"sessionId":native_id,"provider":provider,"controls":{}});
+        if session_controls {
+            registration["controls"] = controls.clone();
+        }
+        println!(
+            "{}",
+            notice("registered", format!("PSESS_COMMAND_RESULT {registration}"))
+        );
+        if !deferred_picker {
+            release_account();
+        }
+    }
     println!("{}", json!({"type":"ready"}));
     let child_stream = args.lines().any(|s| s == "--psess-child-stream");
     if child_stream && !secondary {
@@ -278,6 +330,12 @@ fn fake_native_omp() {
                 respond(&q, json!({"tokens":{"input":input,"output":2}}));
             }
             "set_event_filter" => respond(&q, json!({"messageUpdates":"delta"})),
+            "get_available_commands" if deferred_picker => {
+                panic!("session startup must not request a command catalog")
+            }
+            "get_available_commands" if root.join("catalog-unavailable").exists() => {
+                error(&q, "Command catalog temporarily unavailable")
+            }
             "get_available_commands" => respond(&q, json!({"commands":command_list()})),
             "get_available_models" => {
                 let mut models = vec![json!({"provider":provider,"id":"one","name":"One"})];
@@ -390,6 +448,12 @@ fn fake_native_omp() {
                 assert_eq!(q["cancelled"], true);
                 println!("{}", notice("stale", "Late dialog declined".into()));
             }
+            "extension_ui_response" if deferred_picker && q["id"] == "old-approval" => {
+                assert!(pending_question && queue_prompt);
+                assert_eq!(q["cancelled"], true);
+                pending_question = false;
+                release_account();
+            }
             "extension_ui_response" if q["id"] == "old-approval" => {
                 assert!(pending_question && redirected);
                 assert_eq!(q["cancelled"], true);
@@ -419,6 +483,11 @@ fn fake_native_omp() {
                 respond(&q, json!({}));
             }
             "prompt" if q["message"] == "queue fixture" => {
+                if deferred_picker {
+                    assert!(secondary);
+                    assert_eq!(controls["wait_watchdog"], false);
+                    assert_eq!(controls["precise_mode"], true);
+                }
                 queue_prompt = true;
                 respond(&q, json!({"agentInvoked":true}));
                 println!("{}", json!({"type":"agent_start"}));
@@ -591,6 +660,36 @@ fn fake_native_omp() {
                         "skipped":true,"errorMessage":"Nothing to compact (session too small)"})
                     );
                 }
+            }
+            "prompt" if q["message"] == "/reload-plugins" => {
+                assert!(session_controls);
+                println!(
+                    "{}",
+                    json!({"type":"command_output","text":"Reloaded plugin skills."})
+                );
+                respond(&q, json!({"agentInvoked":false}));
+            }
+            "prompt"
+                if q["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("/reload")) =>
+            {
+                assert!(root.join("reload-supported").exists());
+                let mut commands = command_list();
+                commands.push(json!({"name":"new-skill","source":"skill"}));
+                println!(
+                    "{}",
+                    json!({"type":"available_commands_update","commands":commands})
+                );
+                let text = match q["message"].as_str().unwrap() {
+                    "/reload" => "Applied held changes.",
+                    "/reload keep" => "Held for the warm prompt cache.",
+                    "/reload tree" => "Reloaded 1 subagent.",
+                    "/reload tree keep" => "Kept cache.\nReloaded 1 subagent.",
+                    _ => panic!("invalid reload: {q}"),
+                };
+                println!("{}", json!({"type":"command_output","text":text}));
+                respond(&q, json!({"agentInvoked":false}));
             }
             "prompt" if q["message"] == "/refresh" => {
                 assert!(session_controls);
@@ -950,18 +1049,10 @@ fn fake_native_omp() {
                     if let Some(selected) = payload.get("credentialId") {
                         account = selected.as_u64();
                     }
-                    let accounts = match provider {
-                        "kiro" if !signed_out => {
-                            json!([{"id":11,"label":"First account"},{"id":22,"label":"Second account"}])
-                        }
-                        "openai-codex" => json!([{"id":31,"label":"Codex account"}]),
-                        _ => json!([]),
-                    };
-                    let mut result = json!({"requestId":payload["requestId"],"result":{"explicit":account,"accounts":accounts}});
+                    assert!(!deferred_picker, "startup must not send a hidden prompt");
+                    let mut result = json!({"requestId":payload["requestId"],
+                        "result":account_result(provider, account, signed_out)});
                     if session_controls {
-                        if payload["initial"]["wait_watchdog"] == true {
-                            controls["wait_watchdog"] = json!(true);
-                        }
                         result["controls"] = controls.clone();
                     }
                     // A command's own output precedes the reply that ends it.
@@ -1401,6 +1492,11 @@ async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
     let (root, session, mut events) =
         open_fixture_with_args(false, &["--psess-exclusive-session-fixture"]).await;
     let original = session.describe_persistence().unwrap();
+    let modes = session.available_modes().await.unwrap();
+    let selected = session.current_mode().await.unwrap().unwrap();
+    assert!(modes.iter().any(|mode| mode["id"] == selected));
+    assert!(session.set_mode("yolo").await.is_err());
+    assert_eq!(session.current_mode().await.unwrap(), Some(selected));
     session.set_mode("ask").await.unwrap();
     let reject = root.path().join("reject-write");
     tokio::fs::write(&reject, "").await.unwrap();
@@ -1421,6 +1517,75 @@ async fn omp_mode_handoff_releases_the_writer_and_recovers_a_rejected_change() {
     assert_eq!(handle["sessionId"], original["sessionId"]);
     assert_eq!(handle["nativeHandle"], original["nativeHandle"]);
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_mode_handoff_retries_discovery_without_reusing_the_old_catalog() -> Result<()> {
+    let (root, session, _events) =
+        open_fixture_with_args(false, &["--psess-session-controls"]).await;
+    assert_eq!(
+        session.usage_session().unwrap()["activeUsageCredential"],
+        22
+    );
+    let unavailable = root.path().join("catalog-unavailable");
+    std::fs::write(&unavailable, "")?;
+    std::fs::write(root.path().join("reload-supported"), "")?;
+    session.set_mode("ask").await?;
+    assert_eq!(session.usage_session().unwrap()["activeUsageCredential"], 22);
+    assert!(session.list_commands().await.is_err());
+    std::fs::remove_file(unavailable)?;
+    let commands = session.list_commands().await?;
+    assert!(commands.iter().any(|c| c["name"] == "reload"));
+    assert!(!commands.iter().any(|c| c["name"] == "refresh"));
+    oob(&session, "/next-thinking").await?;
+    assert!(session.features().iter().any(|f| f["id"] == "precise_mode"));
+    session.close().await
+}
+
+#[tokio::test]
+async fn omp_deferred_picker_does_not_own_startup_prompt_or_permission() -> Result<()> {
+    let (_root, session, mut events) =
+        open_fixture_with_args(false, &["--psess-session-controls", DEFERRED_PICKER]).await;
+    for id in ["wait_watchdog", "precise_mode"] {
+        session.set_feature(id, json!(true)).await?;
+    }
+    // Both processes hold back the account result. Only the replacement's
+    // first prompt and permission response can release it.
+    session.set_mode("ask").await?;
+    assert!(!session.features().iter().any(|f| f["id"] == "oauth_account"));
+    assert!(session.features().iter().any(|f| f["id"] == "wait_watchdog" && f["value"] == true));
+    session.set_feature("wait_watchdog", json!(false)).await?;
+    session.start_turn(json!("queue fixture"), json!({})).await?;
+    session
+        .inner
+        .runtime()?
+        .request(json!({"type":"fixture_permission"}))
+        .await?;
+    until(&mut events, |e| e["request"]["id"] == "old-approval").await;
+    session
+        .respond_to_permission("old-approval", json!({"behavior":"deny"}))
+        .await?;
+    let changed = until(&mut events, |e| e["type"] == "model_changed").await;
+    let features = changed["runtimeInfo"]["features"].as_array().unwrap();
+    assert!(features.iter().any(|f| f["id"] == "oauth_account" && f["value"] == "kiro/22"));
+    assert!(features.iter().any(|f| f["id"] == "wait_watchdog" && f["value"] == false));
+    assert!(features.iter().any(|f| f["id"] == "precise_mode" && f["value"] == true));
+    assert_eq!(session.usage_session().unwrap()["activeUsageCredential"], 22);
+    assert!(session.pending_permissions().is_empty());
+    session.close().await
+}
+
+#[tokio::test]
+async fn omp_control_queued_during_mode_handoff_runs_on_the_replacement() -> Result<()> {
+    let (_root, session, _events) = open_fixture(false).await;
+    let gate = session.inner.lock_operation().await?;
+    let mut cycle = std::pin::pin!(oob(&session, "/next-thinking"));
+    assert!(futures_util::poll!(&mut cycle).is_pending());
+    session.inner.restart("ask").await?;
+    drop(gate);
+    cycle.await?;
+    assert_eq!(session.runtime_info().await?["thinkingOptionId"], "high");
+    session.close().await
 }
 
 #[test]
@@ -2776,6 +2941,42 @@ async fn omp_native_controls_retry_subagents_and_cancelled_shell_row() {
 }
 
 #[tokio::test]
+async fn omp_operator_text_blocks_route_controls_without_running_attachments() -> Result<()> {
+    let (_root, session, _events) = open_fixture(false).await;
+    let cycle = json!([{"type":"text","text":"/NEXT-THINKING"}]);
+    assert!(session.out_of_band_requires_order(&cycle));
+    session.clone().prepare_out_of_band(&cycle).unwrap().await?;
+    assert_eq!(session.runtime_info().await?["thinkingOptionId"], "high");
+
+    for command in ["/next-thinking", "/todo edit 1.1 changed", "/reload tree"] {
+        let attached = json!([
+            {"type":"text","contextKind":"chat_history","text":"previous conversation"},
+            {"type":"text","text":command}
+        ]);
+        let run = session.clone().prepare_out_of_band(&attached).unwrap();
+        assert!(
+            run.await
+                .unwrap_err()
+                .to_string()
+                .contains("without attachments")
+        );
+    }
+    assert_eq!(session.runtime_info().await?["thinkingOptionId"], "high");
+    for block in [
+        json!({"type":"text","mimeType":"text/plain","text":"/bash echo file"}),
+        json!({"type":"text","text":"/todo append check fixture"}),
+    ] {
+        assert!(
+            session
+                .clone()
+                .prepare_out_of_band(&json!([block]))
+                .is_none()
+        );
+    }
+    session.close().await
+}
+
+#[tokio::test]
 async fn omp_native_controls_cycle_updates_model_thinking_and_account_options() {
     let (_root, session, mut events) = open_fixture(false).await;
     oob(&session, "/next-model").await.unwrap();
@@ -2823,6 +3024,13 @@ async fn omp_context_actions_are_session_scoped_and_do_not_prompt_older_runtimes
         .await;
     }
     assert!(oob(&session, "/compact-cancel now").await.is_err());
+    assert!(oob(&session, "/reload").await.is_err());
+    assert!(oob(&session, "/refresh tree").await.is_err());
+    oob(&session, "/reload-plugins").await?;
+    until(&mut events, |e| {
+        e["item"]["message"] == "Reloaded plugin skills."
+    })
+    .await;
     assert!(
         session
             .start_turn(json!("/refresh now"), json!({}))
@@ -2846,12 +3054,83 @@ async fn omp_context_actions_are_session_scoped_and_do_not_prompt_older_runtimes
             .any(|c| c["name"] == "compact-cancel")
     );
     assert!(oob(&older, "/compact-cancel").await.is_err());
+    assert!(
+        !older
+            .list_commands()
+            .await?
+            .iter()
+            .any(|c| c["name"] == "reload")
+    );
+    let refusal = oob(&older, "/reload keep").await.unwrap_err();
+    assert!(refusal.to_string().contains("built-in /reload"));
+    assert!(oob(&older, "/reload-plugins").await.is_err());
     let error = older
         .start_turn(json!("/refresh"), json!({}))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("built-in /refresh"));
     older.close().await
+}
+
+#[tokio::test]
+async fn omp_reload_tree_is_ordered_and_keeps_the_foreground_and_its_children() -> Result<()> {
+    let (root, session, mut events) = open_fixture_with_args(true, &[INTERRUPT_FIXTURE]).await;
+    std::fs::write(root.path().join("reload-supported"), "")?;
+    let runtime = session.inner.runtime()?;
+    let start = session
+        .start_turn(json!("queue fixture"), json!({}))
+        .await?;
+    runtime
+        .request(json!({"type":"fixture_start_children"}))
+        .await?;
+    until(&mut events, |e| e["item"]["text"] == "queue fixture").await;
+    for command in [
+        "/reload tree now",
+        "/reload-plugins keep",
+        "/follow-up /reload",
+        "/steer /refresh",
+    ] {
+        assert!(oob(&session, command).await.is_err(), "{command}");
+    }
+    let with_image = json!([{"type":"text","text":"/reload"},{"type":"image","data":"AA=="}]);
+    assert!(
+        session
+            .clone()
+            .prepare_out_of_band(&with_image)
+            .unwrap()
+            .await
+            .is_err()
+    );
+    for (command, reply) in [
+        ("/refresh", "Applied held changes."),
+        ("/reload-plugins", "Held for the warm prompt cache."),
+        ("/reload tree", "Reloaded 1 subagent."),
+        ("/REFRESH:KEEP tree", "Kept cache.\nReloaded 1 subagent."),
+        ("/reload tree keep", "Kept cache.\nReloaded 1 subagent."),
+    ] {
+        assert!(session.out_of_band_requires_order(&json!(command)));
+        oob(&session, command).await?;
+        until(&mut events, |e| {
+            assert!(!terminal_event(e));
+            e["item"]["message"] == reply
+        })
+        .await;
+        assert_eq!(
+            session.inner.state.lock().unwrap().active.as_deref(),
+            start["turnId"].as_str()
+        );
+    }
+    let commands = session.list_commands().await?;
+    assert!(commands.iter().any(|c| c["name"] == "new-skill"));
+    assert!(
+        commands
+            .iter()
+            .any(|c| c["name"] == "reload" && c["argumentHint"] == "[tree] [keep]")
+    );
+    let roster = runtime.request(json!({"type":"get_subagents"})).await?;
+    assert_eq!(roster["aborts"], 0);
+    assert_eq!(roster["subagents"][0]["id"], "child-42");
+    session.close().await
 }
 
 #[tokio::test]
@@ -3077,12 +3356,27 @@ async fn omp_native_controls_kiro_commands_refresh_models_and_keep_native_todo_e
             .to_string()
             .contains("does not exist")
     );
-    oob(&session, "/todo edit 1.1 verify redacted login")
-        .await
-        .unwrap();
-    let edit = until(&mut events, |e| e["item"]["type"] == "todo").await;
-    assert_eq!(edit["item"]["items"][0]["text"], "verify redacted login");
-    assert_eq!(edit["item"]["items"][0]["status"], "pending");
+    for (rename, expected) in [
+        (
+            json!("/todo edit 1.1 verify redacted login"),
+            "verify redacted login",
+        ),
+        (
+            json!([{"type":"text","text":"/todo edit 1.1 verify logout"}]),
+            "verify logout",
+        ),
+    ] {
+        assert!(session.out_of_band_requires_order(&rename));
+        session
+            .clone()
+            .prepare_out_of_band(&rename)
+            .unwrap()
+            .await
+            .unwrap();
+        let edit = until(&mut events, |e| e["item"]["type"] == "todo").await;
+        assert_eq!(edit["item"]["items"][0]["text"], expected);
+        assert_eq!(edit["item"]["items"][0]["status"], "pending");
+    }
     session.close().await.unwrap();
 }
 

@@ -167,6 +167,27 @@ pub fn restore_text_if_empty(
     }
 }
 
+/// A fork owns a new draft. Keeping its attachment in the tab target as well
+/// would copy the whole conversation on layout saves, even after removal.
+pub(crate) fn seed_fork_draft(
+    host: &str,
+    workspace: &str,
+    config: Value,
+    attachment: Value,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = drafts::draft_key(host, workspace, &id);
+    let mut fields = json!({"draft":true});
+    fields["config"] = config;
+    fields["attachments"] = Value::Array(vec![attachment]);
+    service::with(|svc| {
+        svc.drafts.update(&key, fields);
+        svc.after_mutation();
+        svc.save_pending();
+    });
+    id
+}
+
 /// Insert reviewed content into this exact session without touching its delivery queue.
 pub(crate) fn append_shared_content(
     cx: &mut Cx,

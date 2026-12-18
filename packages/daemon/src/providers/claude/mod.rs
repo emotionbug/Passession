@@ -7,6 +7,8 @@ mod storage;
 mod tasks;
 mod transport;
 
+pub(crate) use catalog::{external_transport, model_family_label};
+
 use super::api::{
     AgentProvider, AgentSession, EventSink, HistoryCoverage, ImportedSession, LaunchContext,
     ProviderSpec, RewindTarget, SubagentHistory, SubagentHistoryRequest, UnloadReadiness,
@@ -18,8 +20,8 @@ use crate::providers::registry::catalog::{
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use psess_client::process::{CommandSpec, run};
 use projection::Projection;
+use psess_client::process::{CommandSpec, run};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -128,11 +130,7 @@ impl ClaudeProvider {
             .ok_or_else(|| anyhow!("Claude requires the original working directory"))?
             .to_owned();
         let env = merged_env(&self.spec, Some(&context));
-        let mode = config["modeId"]
-            .as_str()
-            .filter(|mode| !mode.is_empty())
-            .unwrap_or("default")
-            .to_owned();
+        let mode = catalog::launch_mode(&config).to_owned();
         options::validate_mode(&mode, &env)?;
         catalog::validate_thinking(
             config["model"].as_str(),
@@ -153,12 +151,15 @@ impl ClaudeProvider {
         };
         let mut anchors = Vec::new();
         let mut history_skipped = false;
-        let before = if let Some(id) = &native_id {
-            if let Ok(path) = storage::transcript_path(&cwd, id, &env).await {
-                storage::native_revision(&path).await
-            } else {
-                None
-            }
+        // A relocated transcript can require searching every project directory.
+        // Replay the path we sampled, then resolve it afresh before certification.
+        let transcript = if let Some(id) = &native_id {
+            storage::transcript_path(&cwd, id, &env).await.ok()
+        } else {
+            None
+        };
+        let before = if let Some(path) = &transcript {
+            storage::native_revision(path).await
         } else {
             None
         };
@@ -167,14 +168,17 @@ impl ClaudeProvider {
                 .as_ref()
                 .is_some_and(|native| options["historyCheckpoint"]["native"] == *native)
             && let Ok(saved) =
-                serde_json::from_value(options["historyCheckpoint"]["anchors"].clone())
+                serde::Deserialize::deserialize(&options["historyCheckpoint"]["anchors"])
         {
             anchors = saved;
             history_skipped = true;
         }
         if let Some(id) = native_id.as_ref().filter(|_| !history_skipped) {
             let loaded = async {
-                let path = storage::transcript_path(&cwd, id, &env).await?;
+                let path = match transcript {
+                    Some(path) => path,
+                    None => storage::transcript_path(&cwd, id, &env).await?,
+                };
                 storage::read_history(&path).await
             }
             .await;
@@ -186,16 +190,11 @@ impl ClaudeProvider {
                     history_events = projection::project_history(&self.spec.id, &history);
                     if history.complete {
                         history_coverage = crate::providers::api::HistoryCoverage::Complete;
-                        let after = if let Ok(path) = storage::transcript_path(&cwd, id, &env).await
-                        {
-                            storage::native_revision(&path).await
-                        } else {
-                            None
-                        };
                         if history.subagents.is_empty()
                             && history.workflows.is_empty()
                             && before.is_some()
-                            && before == after
+                            && let Ok(path) = storage::transcript_path(&cwd, id, &env).await
+                            && before == storage::native_revision(&path).await
                         {
                             history_events.push(json!({"type":"history_checkpoint",
                                 "revision":{"native":before,"anchors":anchors}}));
@@ -285,6 +284,7 @@ impl ClaudeProvider {
         let key = memo::key(&json!([
             launch.command.program,
             launch.command.args,
+            home.as_os_str().as_encoded_bytes(),
             memo::shared_env(&launch.command.env),
             launch.initialize,
             fingerprint
@@ -337,28 +337,11 @@ impl AgentProvider for ClaudeProvider {
     fn resolve_configured_model(&self, model: Value) -> Result<Value> {
         Ok(catalog::resolve_configured_model(model))
     }
-    async fn resolve_default_mode(
+    async fn resolve_catalog_modes(
         &self,
-        input: Value,
         _cancel: CancellationToken,
-    ) -> Result<Option<String>> {
-        let overrides = input["config"]["env"].as_object().map(|values| {
-            values
-                .iter()
-                .filter_map(|(key, value)| {
-                    value.as_str().map(|value| (key.clone(), value.to_owned()))
-                })
-                .collect::<BTreeMap<_, _>>()
-        });
-        let env = options::provider_env(&self.spec, overrides.as_ref());
-        Ok(Some(
-            if catalog::auto_mode_transport(&env).is_some() {
-                "default"
-            } else {
-                "auto"
-            }
-            .to_owned(),
-        ))
+    ) -> Result<Option<super::manifest::CatalogModes>> {
+        Ok(Some(catalog::mode_catalog(&merged_env(&self.spec, None))))
     }
     async fn create_session(
         &self,
@@ -389,27 +372,27 @@ impl AgentProvider for ClaudeProvider {
         Ok(Some("host".to_owned()))
     }
     async fn fetch_catalog(&self, _options: Value, cancel: CancellationToken) -> Result<Value> {
-        let version = refresh_activity("version", async {
-            run(
-                self.command(&["--version"])?,
-                65536,
-                Duration::from_secs(5),
-                cancel.clone(),
-            )
-            .await
-        })
-        .await
-        .ok()
-        .and_then(|output| {
+        let (version, initialize) = tokio::join!(
+            refresh_activity("version", async {
+                run(
+                    self.command(&["--version"])?,
+                    65536,
+                    Duration::from_secs(5),
+                    cancel.clone(),
+                )
+                .await
+            }),
+            refresh_activity("models", self.discover(cancel.clone())),
+        );
+        let version = version.ok().and_then(|output| {
             let value = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 output.stderr
             );
             catalog::executable_version(&value)
-                .map(|version| format!("{}.{}.{}", version[0], version[1], version[2]))
         });
-        let initialize = match refresh_activity("models", self.discover(cancel.clone())).await {
+        let initialize = match initialize {
             Ok(value) => value,
             Err(error) => {
                 if cancel.is_cancelled() {
@@ -422,21 +405,15 @@ impl AgentProvider for ClaudeProvider {
         let env = merged_env(&self.spec, None);
         let config_dir = storage::config_dir(&env)?;
         let mut result = refresh_activity("settings", async {
-            Ok(catalog::catalog(&config_dir, version.as_deref(), &initialize, &env).await)
+            Ok(catalog::catalog(&config_dir, version, &initialize, &env).await)
         })
         .await?;
         if cancel.is_cancelled() {
             bail!("Claude catalog refresh canceled");
         }
+        // The registry merges configured models by field. Replacing native rows
+        // here would discard defaults and aliases before that merge.
         if let Some(models) = result["models"].as_array_mut() {
-            for model in &self.spec.configured_models {
-                let model = catalog::resolve_configured_model(model.clone());
-                if let Some(index) = models.iter().position(|m| m["id"] == model["id"]) {
-                    models[index] = model;
-                } else {
-                    models.push(model);
-                }
-            }
             for model in models {
                 model["provider"] = json!(self.spec.id);
             }
@@ -1201,9 +1178,6 @@ impl ClaudeSession {
                             state.main_running = true;
                             state.runtime_model = frame["model"].as_str().map(str::to_owned);
                             state.interrupt_pending = false;
-                            state.projection.set_context_window(catalog::context_window(
-                                frame["model"].as_str(),
-                            ));
                         }
                         Some("commands_changed") => {
                             state.initialized["commands"] = frame["commands"].clone()
@@ -1249,7 +1223,7 @@ impl ClaudeSession {
             events.push(tasks::changed(&self.spec.id));
         }
         if let Some(mode) = mode_changed {
-            events.push(json!({"type":"mode_changed","provider":self.spec.id,"currentModeId":mode,"availableModes":catalog::mode_catalog(&self.env)["modes"]}));
+            events.push(json!({"type":"mode_changed","provider":self.spec.id,"currentModeId":mode,"availableModes":catalog::mode_catalog(&self.env).session_modes()}));
         }
         self.emit(events).await
     }
@@ -1456,7 +1430,7 @@ impl AgentSession for ClaudeSession {
             self.runtime_failed(&runtime, &error).await;
             return Err(error);
         }
-        let mut user = message.clone();
+        let mut user = message;
         if let Some(id) = options["clientMessageId"].as_str() {
             user["clientMessageId"] = json!(id);
         }
@@ -1587,9 +1561,10 @@ impl AgentSession for ClaudeSession {
     }
     async fn runtime_info(&self) -> Result<Value> {
         let state = self.state.lock().unwrap();
-        let model = catalog::normalize_runtime_model_id(state.runtime_model.as_deref())
-            .map(Value::from)
-            .unwrap_or_else(|| state.config["model"].clone());
+        let runtime_model = state.runtime_model.as_deref().map(str::trim);
+        let model = catalog::normalize_runtime_model_id(runtime_model)
+            .or_else(|| state.config["model"].as_str())
+            .or_else(|| runtime_model.filter(|id| !matches!(*id, "" | "<synthetic>")));
         let mut info = json!({"provider":self.spec.id,"sessionId":state.native_id,"model":model,"modeId":state.mode});
         if let Some(model) = &state.runtime_model {
             info["extra"] = json!({"runtimeModel":model});
@@ -1597,10 +1572,7 @@ impl AgentSession for ClaudeSession {
         Ok(info)
     }
     async fn available_modes(&self) -> Result<Vec<Value>> {
-        Ok(catalog::mode_catalog(&self.env)["modes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default())
+        Ok(catalog::mode_catalog(&self.env).session_modes())
     }
     async fn current_mode(&self) -> Result<Option<String>> {
         Ok(Some(self.state.lock().unwrap().mode.clone()))
@@ -2256,6 +2228,39 @@ while IFS= read -r line; do
     esac
 done
 "#;
+
+    #[tokio::test]
+    async fn claude_repeated_init_keeps_the_native_limit_for_a_new_model() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (session, runtime, mut events, _incoming) =
+            control_session(&root, CONTROL_SCRIPT).await?;
+        let init = json!({"type":"system","subtype":"init","model":"claude-future-6"});
+        session.receive(&runtime, init.clone()).await?;
+        assert_eq!(session.runtime_info().await?["model"], "claude-future-6");
+        session
+            .receive(
+                &runtime,
+                json!({"type":"result","subtype":"success","usage":{"input_tokens":10},
+                    "modelUsage":{"claude-future-6":{"contextWindow":800000}}}),
+            )
+            .await?;
+        session.receive(&runtime, init).await?;
+        session
+            .receive(
+                &runtime,
+                json!({"type":"stream_event","event":{"type":"message_start",
+                    "message":{"usage":{"input_tokens":20}}}}),
+            )
+            .await?;
+        let update = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| event["type"] == "usage_updated")
+            .unwrap();
+        assert_eq!(
+            update["usage"]["contextWindowMaxTokens"].as_f64(),
+            Some(800_000.0)
+        );
+        runtime.close().await
+    }
 
     #[tokio::test]
     async fn claude_interruption_refusal_keeps_turn_and_permission_live() -> Result<()> {
