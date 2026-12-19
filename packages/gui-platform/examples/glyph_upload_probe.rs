@@ -105,7 +105,8 @@ impl AppMain for App {
             // CxDraw's destructor has handed the updated CPU atlas pages to
             // the renderer. In the reference run, upload each of them in full.
             if self.reference {
-                for texture in self.text.draw_vars.texture_slots.iter().flatten() {
+                let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+                for texture in fonts.borrow().atlas_textures() {
                     match texture.get_format(cx) {
                         TextureFormat::VecRu8 { updated, .. } if !updated.is_empty() => {
                             let data = texture.take_vec_u8(cx);

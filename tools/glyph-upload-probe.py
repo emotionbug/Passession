@@ -12,7 +12,6 @@ import tempfile
 import time
 
 TITLE = "Makepad glyph upload probe"
-FULL_PAGE = 16 * 1024 * 1024
 TRACE = re.compile(r"\btexture_uploads=(\d+) texture_upload_bytes=(\d+)\b")
 
 
@@ -113,9 +112,16 @@ def main():
     sets = [run(args.binary.resolve(), args.emoji_font.resolve(), args.mesa_gles, reference)
             for reference in (True, False)]
     (reference, _), (actual, log) = sets
-    assert reference[0][1:] == actual[0][1:] == (2, 2 * FULL_PAGE), "first upload must populate both pages"
-    assert reference[1][1:] == reference[2][1:] == (1, FULL_PAGE)
-    assert actual[1][1] == actual[2][1] == 1
+    # The two draws use different samplers. Their unused slots share one
+    # transparent texture, not a second reference to a large atlas page.
+    assert reference[0][1:] == actual[0][1:], "initial uploads differ"
+    assert actual[0][1] == 3, "expected both pages and one shared placeholder"
+    assert reference[1][1] == reference[2][1] == actual[1][1] == actual[2][1] == 1
+    full_gray, full_color = reference[1][2], reference[2][2]
+    assert actual[1][2] < full_gray < 16 * 1024 * 1024, "expected a smaller initial grayscale page"
+    assert actual[2][2] < full_color < 16 * 1024 * 1024, "expected a smaller initial color page"
+    placeholder = actual[0][2] - full_gray - full_color
+    assert 0 < placeholder <= 1024, "first upload must populate both pages and a small placeholder"
     assert 0 < actual[1][2] < 16 * 1024, "new grayscale glyph did not use a small region"
     assert 0 < actual[2][2] < 256 * 1024, "new color glyph did not use a small region"
     for stage in range(3):

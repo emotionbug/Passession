@@ -37,6 +37,9 @@ impl<T: Clone + Default> AtlasPage<T> {
     fn allocate(&mut self, size: Size<usize>) -> Option<Rect<usize>> {
         let mut origin = self.current_point;
         let mut row_height = self.current_row_height;
+        if size.width > self.image.size().width {
+            return None;
+        }
         if origin.x + size.width > self.image.size().width {
             origin.x = 0;
             origin.y += row_height;
@@ -57,14 +60,20 @@ impl<T: Clone + Default> FontAtlas<T> {
     pub fn new(size: Size<usize>) -> Self {
         Self {
             size,
-            pages: vec![Some(AtlasPage::new(size))],
+            pages: Vec::new(),
             current_page: 0,
             cached_glyph_image_rects: HashMap::new(),
         }
     }
 
+    /// Maximum page dimensions. Live pages never resize: retained UVs are
+    /// normalized against the dimensions chosen when the page was created.
     pub fn size(&self) -> Size<usize> {
         self.size
+    }
+
+    pub(crate) fn page_size(&self, page: usize) -> Option<Size<usize>> {
+        Some(self.pages.get(page)?.as_ref()?.image.size())
     }
 
     pub fn page_count(&self) -> usize {
@@ -91,11 +100,32 @@ impl<T: Clone + Default> FontAtlas<T> {
 
     /// The caller must first prove no retained draw call references this page.
     pub fn release_page(&mut self, page: usize) {
-        assert_ne!(page, 0, "the primary font texture stays available");
-        self.pages[page] = None;
-        self.cached_glyph_image_rects.retain(|_, (id, _)| *id != page);
-        if self.current_page == page {
-            self.current_page = 0;
+        self.retain_pages(|id| id != page);
+    }
+
+    pub(super) fn retain_pages(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let mut retired = false;
+        for (id, slot) in self.pages.iter_mut().enumerate() {
+            if slot.is_some() && !keep(id) {
+                *slot = None;
+                retired = true;
+            }
+        }
+        if !retired {
+            return;
+        }
+        while self.pages.last().is_some_and(Option::is_none) {
+            self.pages.pop();
+        }
+        if !self.has_page(self.current_page) {
+            self.current_page = self.pages.len().saturating_sub(1);
+        }
+        if self.pages.is_empty() {
+            self.cached_glyph_image_rects = HashMap::new();
+        } else {
+            self.cached_glyph_image_rects.retain(|_, (id, _)| {
+                self.pages.get(*id).is_some_and(Option::is_some)
+            });
         }
     }
 
@@ -119,11 +149,17 @@ impl<T: Clone + Default> FontAtlas<T> {
             return None;
         }
         let mut page = self.current_page;
-        let rect = if let Some(rect) = self.pages[page].as_mut().unwrap().allocate(size) {
+        let allocated = self.pages.get_mut(page).and_then(Option::as_mut).and_then(|p| p.allocate(size));
+        let rect = if let Some(rect) = allocated {
             rect
         } else {
             page = self.pages.iter().position(Option::is_none).unwrap_or(self.pages.len());
-            let fresh = Some(AtlasPage::new(self.size));
+            // Start at 1 MiB per used format. Grow new pages geometrically
+            // up to the configured ceiling, accommodating large first glyphs.
+            let initial: usize = if std::mem::size_of::<T>() == 1 { 1024 } else { 512 };
+            let side = (initial << page.min(2)).max(size.width.max(size.height).next_power_of_two());
+            let dimensions = Size::new(side.min(self.size.width), side.min(self.size.height));
+            let fresh = Some(AtlasPage::new(dimensions));
             if page == self.pages.len() {
                 self.pages.push(fresh);
             } else {
@@ -147,7 +183,7 @@ impl GrayscaleAtlas {
     pub fn save_to_png(&self, page: usize, path: impl AsRef<Path>) {
         let file = File::create(path).unwrap();
         let writer = BufWriter::new(file);
-        let size = self.size();
+        let size = self.image(page).size();
         let mut encoder = png::Encoder::new(writer, size.width as u32, size.height as u32);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
@@ -164,7 +200,7 @@ impl ColorAtlas {
     pub fn save_to_png(&self, page: usize, path: impl AsRef<Path>) {
         let file = File::create(path).unwrap();
         let writer = BufWriter::new(file);
-        let size = self.size();
+        let size = self.image(page).size();
         let mut encoder = png::Encoder::new(writer, size.width as u32, size.height as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -194,6 +230,31 @@ mod tests {
 
     fn key(id: GlyphId, size: usize) -> GlyphImageKey {
         GlyphImageKey { font_id: FontId::from("atlas-page-test"), glyph_id: id, size: Size::new(size, size) }
+    }
+
+    #[test]
+    fn atlas_grows_without_rescaling_live_pages_and_can_release_page_zero() {
+        let mut atlas = GrayscaleAtlas::new(Size::new(4096, 4096));
+        assert!(atlas.get_or_allocate_glyph_image(key(0, 4097)).is_none());
+        assert_eq!(atlas.page_count(), 0);
+        let (first, GlyphImage::Allocated(mut glyph)) = atlas.get_or_allocate_glyph_image(key(1, 12)).unwrap() else { panic!() };
+        glyph[Point::ZERO] = R::new(77);
+        let initial = atlas.image(first).size();
+        assert!(initial.width < atlas.size().width);
+        let larger = initial.width + 1;
+        let (second, _) = atlas.get_or_allocate_glyph_image(key(2, larger)).unwrap();
+        assert!(atlas.image(second).size().width >= larger);
+        assert_eq!(atlas.image(first).size(), initial);
+        assert_eq!(atlas.image(first)[Point::ZERO], R::new(77));
+        atlas.release_page(first);
+        assert!(!atlas.has_page(first));
+        assert!(matches!(atlas.get_or_allocate_glyph_image(key(2, larger)), Some((1, GlyphImage::Cached(_)))));
+        assert!(matches!(atlas.get_or_allocate_glyph_image(key(1, 12)), Some((_, GlyphImage::Allocated(_)))));
+        atlas.retain_pages(|_| false);
+        assert_eq!(atlas.page_count(), 0);
+        let (page, GlyphImage::Allocated(glyph)) = atlas.get_or_allocate_glyph_image(key(1, 12)).unwrap() else { panic!() };
+        assert_eq!(page, 0);
+        assert_eq!(glyph[Point::ZERO], R::default());
     }
 
     #[test]

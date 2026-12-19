@@ -45,53 +45,41 @@ impl GlyphOutline {
         rasterizer: &mut ab_glyph_rasterizer::Rasterizer,
         mut emit: impl FnMut(usize, usize, u8),
     ) {
-        fn to_ab_glyph(p: Point<f32>) -> ab_glyph_rasterizer::Point {
-            ab_glyph_rasterizer::point(p.x, p.y)
-        }
-
         let (_, height) = rasterizer.dimensions();
         let origin = self.bounds.origin;
         let transform = Transform::from_translate(-origin.x, -origin.y)
             .scale_uniform(dpxs_per_em / self.units_per_em);
-        let mut last = Point::ZERO;
+        let device = |p: Point<f32>| {
+            let p = p.apply_transform(transform);
+            ab_glyph_rasterizer::point(p.x, p.y)
+        };
+        let mut last = device(Point::ZERO);
         let mut last_move = None;
         for command in self.commands.iter().copied() {
             match command {
                 Command::MoveTo(p) => {
-                    last = p;
-                    last_move = Some(p);
+                    last = device(p);
+                    last_move = Some(last);
                 }
                 Command::LineTo(p) => {
-                    rasterizer.draw_line(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
-                    last = p;
+                    let end = device(p);
+                    rasterizer.draw_line(last, end);
+                    last = end;
                 }
                 Command::QuadTo(p1, p) => {
-                    rasterizer.draw_quad(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p1.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
-                    last = p;
+                    let end = device(p);
+                    rasterizer.draw_quad(last, device(p1), end);
+                    last = end;
                 }
                 Command::CurveTo(p1, p2, p) => {
-                    rasterizer.draw_cubic(
-                        to_ab_glyph(last.apply_transform(transform)),
-                        to_ab_glyph(p1.apply_transform(transform)),
-                        to_ab_glyph(p2.apply_transform(transform)),
-                        to_ab_glyph(p.apply_transform(transform)),
-                    );
-                    last = p;
+                    let end = device(p);
+                    rasterizer.draw_cubic(last, device(p1), device(p2), end);
+                    last = end;
                 }
                 Command::Close => {
-                    if let Some(last_move) = last_move.take() {
-                        rasterizer.draw_line(
-                            to_ab_glyph(last.apply_transform(transform)),
-                            to_ab_glyph(last_move.apply_transform(transform)),
-                        );
-                        last = last_move;
+                    if let Some(start) = last_move.take() {
+                        rasterizer.draw_line(last, start);
+                        last = start;
                     }
                 }
             }

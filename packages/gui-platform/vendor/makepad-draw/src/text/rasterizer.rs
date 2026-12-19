@@ -8,7 +8,10 @@ use super::{
     sdfer::Sdfer,
 };
 use ::sdfer::{Image2d, Unorm8};
-use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, OnceLock, Weak,
+};
 
 #[derive(Debug)]
 pub struct Rasterizer {
@@ -16,7 +19,7 @@ pub struct Rasterizer {
     grayscale_atlas: GrayscaleAtlas,
     color_atlas: ColorAtlas,
     png_buffer: Vec<u8>,
-    workers: Option<Vec<SdfWorker>>,
+    workers: Option<SdfWorkers>,
     new_glyph_count: usize,
 }
 
@@ -64,7 +67,6 @@ impl Rasterizer {
         glyph_id: GlyphId,
         dpxs_per_em: f32,
     ) -> Option<RasterizedGlyph> {
-        self.finish_glyphs();
         self.rasterize_glyph_outline(font, glyph_id, dpxs_per_em, false)
             .or_else(|| self.rasterize_glyph_raster_image(font, glyph_id, dpxs_per_em))
     }
@@ -82,12 +84,20 @@ impl Rasterizer {
 
     pub(crate) fn finish_glyphs(&mut self) {
         let Some(workers) = &mut self.workers else { return };
-        for worker in workers {
-            if let Some(job) = worker.pending.take() {
-                // Claim queued jobs inline; a worker already computing this
-                // glyph finishes it exactly once before we read its pixels.
-                job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+        if workers.pending.is_empty() { return; }
+        // Workers take the oldest requests first. Help from the other end,
+        // committing completed pixels as we go. Only wait once no queued
+        // work remains, never behind an early expensive outline.
+        workers.pending.reverse();
+        workers.pending.retain(|job| {
+            if job.result.get().is_none() && !job.claim() {
+                return true;
             }
+            job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+            false
+        });
+        for job in workers.pending.drain(..) {
+            job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
         }
     }
 
@@ -109,7 +119,20 @@ impl Rasterizer {
             size: atlas_image_size + Size::from(atlas_image_padding) * 2,
         })?;
         let atlas_image_bounds = match image {
-            GlyphImage::Cached(rect) => rect,
+            GlyphImage::Cached(rect) => {
+                // A synchronous reader needs this reservation, not a barrier
+                // for every other glyph submitted by the draw pass.
+                if let Some(workers) = self.workers.as_mut().filter(|_| !defer) {
+                    if let Some(index) = workers.pending.iter().position(|job| {
+                        job.page == atlas_page && job.bounds == rect
+                    }) {
+                        let job = workers.pending.swap_remove(index);
+                        job.claim();
+                        job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+                    }
+                }
+                rect
+            }
             GlyphImage::Allocated(sdf) => {
                 let bounds = sdf.bounds();
                 let job = SdfJob {
@@ -118,6 +141,7 @@ impl Rasterizer {
                     size: atlas_image_size,
                     page: atlas_page,
                     bounds,
+                    claimed: AtomicBool::new(false),
                     result: OnceLock::new(),
                 };
                 self.new_glyph_count += 1;
@@ -129,7 +153,7 @@ impl Rasterizer {
         Some(RasterizedGlyph {
             atlas_kind: AtlasKind::Grayscale,
             atlas_page,
-            atlas_size: self.grayscale_atlas().size(),
+            atlas_size: self.grayscale_atlas.page_size(atlas_page).unwrap(),
             atlas_image_bounds,
             atlas_image_padding,
             origin_in_dpxs: bounds_in_ems.origin * dpxs_per_em,
@@ -144,21 +168,24 @@ impl Rasterizer {
             && job.outline.command_count() <= 4096
         {
             let settings = self.sdfer.settings();
-            let workers = self.workers.get_or_insert_with(|| SdfWorker::start(settings));
-            for worker in workers {
-                if let Some(previous) = &worker.pending {
-                    if previous.result.get().is_none() { continue; }
-                    previous.finish(&mut self.sdfer, &mut self.grayscale_atlas);
-                    worker.pending = None;
-                }
-                let job = Arc::new(job);
-                if worker.sender.try_send(Arc::downgrade(&job)).is_ok() {
-                    worker.pending = Some(job);
+            let workers = self.workers.get_or_insert_with(|| SdfWorkers::start(settings));
+            if workers.pending.len() == workers.limit {
+                if let Some(index) = workers.pending.iter().position(|job| job.result.get().is_some()) {
+                    workers.pending.swap_remove(index).finish(&mut self.sdfer, &mut self.grayscale_atlas);
                 } else {
+                    // Backpressure includes running jobs and uncommitted pixels,
+                    // not just the channel. Never wait for space in the queue.
                     job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+                    return;
                 }
-                return;
             }
+            let job = Arc::new(job);
+            if workers.sender.try_send(Arc::downgrade(&job)).is_ok() {
+                workers.pending.push(job);
+            } else {
+                job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
+            }
+            return;
         }
         job.finish(&mut self.sdfer, &mut self.grayscale_atlas);
     }
@@ -191,7 +218,7 @@ impl Rasterizer {
         Some(RasterizedGlyph {
             atlas_kind: AtlasKind::Color,
             atlas_page,
-            atlas_size: self.color_atlas.size(),
+            atlas_size: self.color_atlas.page_size(atlas_page).unwrap(),
             atlas_image_bounds,
             atlas_image_padding: COLOR_PADDING,
             origin_in_dpxs: metrics.origin_in_dpxs,
@@ -208,10 +235,16 @@ struct SdfJob {
     size: Size<usize>,
     page: usize,
     bounds: Rect<usize>,
+    claimed: AtomicBool,
     result: OnceLock<Image2d<Unorm8>>,
 }
 
 impl SdfJob {
+    fn claim(&self) -> bool {
+        // Only ownership of the work is decided here; OnceLock publishes pixels.
+        !self.claimed.swap(true, Ordering::Relaxed)
+    }
+
     fn compute(&self, sdfer: &mut Sdfer) -> Image2d<Unorm8> {
         sdfer.outline_to_sdf(&self.outline, self.dpxs_per_em, self.size)
     }
@@ -223,35 +256,44 @@ impl SdfJob {
     }
 }
 
-struct SdfWorker {
+struct SdfWorkers {
     sender: mpsc::SyncSender<Weak<SdfJob>>,
-    pending: Option<Arc<SdfJob>>,
+    pending: Vec<Arc<SdfJob>>,
+    limit: usize,
 }
 
-impl SdfWorker {
-    fn start(settings: sdfer::Settings) -> Vec<Self> {
+impl SdfWorkers {
+    fn start(settings: sdfer::Settings) -> Self {
+        const JOBS_PER_WORKER: usize = 4;
         let count = std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3));
-        let mut workers = Vec::with_capacity(count);
+        let (sender, receiver) = mpsc::sync_channel::<Weak<SdfJob>>(count * JOBS_PER_WORKER);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut limit = 0;
         for _ in 0..count {
-            let (sender, receiver) = mpsc::sync_channel::<Weak<SdfJob>>(1);
+            let receiver = receiver.clone();
             let thread = std::thread::Builder::new().name("makepad-glyph".into()).spawn(move || {
                 let mut sdfer = Sdfer::new(settings);
-                while let Ok(job) = receiver.recv() {
-                    if let Some(job) = job.upgrade() {
+                loop {
+                    // Only dequeue under the lock; a shared FIFO lets whichever
+                    // worker finishes first pick up the next complex glyph.
+                    let queued = receiver.lock().unwrap().recv();
+                    let Ok(job) = queued else { break };
+                    let Some(job) = job.upgrade() else { continue };
+                    if job.claim() {
                         job.result.get_or_init(|| job.compute(&mut sdfer));
                     }
                 }
             });
             if thread.is_err() { break; }
-            workers.push(Self { sender, pending: None });
+            limit += JOBS_PER_WORKER;
         }
-        workers
+        Self { sender, pending: Vec::with_capacity(limit), limit }
     }
 }
 
-impl std::fmt::Debug for SdfWorker {
+impl std::fmt::Debug for SdfWorkers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SdfWorker").field("pending", &self.pending.is_some()).finish()
+        f.debug_struct("SdfWorkers").field("pending", &self.pending.len()).finish()
     }
 }
 
@@ -349,6 +391,41 @@ mod tests {
         assert_eq!(hit.atlas_image_bounds, new.atlas_image_bounds);
         assert_eq!(rasterizer.take_new_glyph_count(), 1);
         assert_eq!(rasterizer.grayscale_atlas().image(hit.atlas_page).subimage(hit.atlas_image_bounds).to_image(), expected);
+    }
+
+    #[test]
+    fn korean_burst_matches_synchronous_pixels_across_pages_and_interleaved_reads() {
+        let (font, rasterizer) = fixture(
+            include_bytes!("../../../../../gui/resources/fonts/NotoSansKR-Regular.otf").to_vec(),
+        );
+        let mut queued = rasterizer.borrow_mut();
+        let mut reference = Rasterizer::new(Settings {
+            sdfer: queued.sdfer.settings(),
+            grayscale_atlas_size: queued.grayscale_atlas.size(),
+            color_atlas_size: queued.color_atlas.size(),
+        });
+        let mut drawn = Vec::new();
+        for (i, ch) in "가나다라마바사아자차카타파하한글입력창테스트한글".chars().enumerate() {
+            let id = font.ttf_parser_face().glyph_index(ch).unwrap().0;
+            let size = if i % 3 == 0 { 36.0 } else { 16.0 };
+            let glyph = queued.rasterize_for_draw(&font, id, size).unwrap();
+            drawn.push((id, size, glyph));
+        }
+        let (id, size, first) = drawn[0];
+        let hit = queued.rasterize_glyph(&font, id, size).unwrap();
+        assert_eq!(hit.atlas_image_bounds, first.atlas_image_bounds);
+        assert!(queued.grayscale_atlas.image(hit.atlas_page).subimage(hit.atlas_image_bounds)
+            .to_image().as_pixels().iter().any(|pixel| pixel.r() != 0));
+        queued.finish_glyphs();
+        assert!(queued.grayscale_atlas.page_count() > 1);
+        for (id, size, glyph) in drawn {
+            let expected = reference.rasterize_glyph(&font, id, size).unwrap();
+            assert_eq!(glyph.atlas_size, queued.grayscale_atlas.image(glyph.atlas_page).size());
+            assert_eq!(
+                queued.grayscale_atlas.image(glyph.atlas_page).subimage(glyph.atlas_image_bounds).to_image(),
+                reference.grayscale_atlas.image(expected.atlas_page).subimage(expected.atlas_image_bounds).to_image(),
+            );
+        }
     }
 
     // One bitmap-only glyph with three equal-sized PNG strikes. The middle

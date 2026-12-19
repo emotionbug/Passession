@@ -80,12 +80,10 @@ live_design! {
         }
         
         fn pixel(self) -> vec4 {
-            let dxt = length(dFdx(self.t));
-            let dyt = length(dFdy(self.t));
-            let color = #0000
+            let dxt = length(dFdx(self.t) * self.grayscale_atlas_size);
+            let dyt = length(dFdy(self.t) * self.grayscale_atlas_size);
             if self.texture_index == 0 {
-                // TODO: Support non square atlases?
-                let scale = (dxt + dyt) * self.grayscale_atlas_size.x * 0.5;
+                let scale = (dxt + dyt) * 0.5;
                 let s = self.sdf(scale, self.t.xy);
                 let c = self.get_color();
                 return s * vec4(c.rgb * c.a, c.a);
@@ -465,7 +463,7 @@ impl DrawText {
     ) {
         self.page_areas.clear();
         let mut instances = None;
-        let mut pages = [0, 0];
+        let mut pages = [None, None];
         self.glyph_depth = self.draw_depth;
         for row in rows {
             self.draw_row(
@@ -493,22 +491,25 @@ impl DrawText {
         self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, area);
     }
 
-    fn update_draw_vars(&mut self, cx: &mut Cx2d, pages: [usize; 2]) {
+    fn update_draw_vars(&mut self, cx: &mut Cx2d, pages: [Option<usize>; 2]) {
         let fonts = cx.fonts.clone();
         let mut fonts = fonts.borrow_mut();
-        let rasterizer = fonts.rasterizer().borrow();
-        let sdfer_settings = rasterizer.sdfer().settings();
+        let sdfer_settings = fonts.rasterizer().borrow().sdfer().settings();
         self.draw_vars.user_uniforms[0] = sdfer_settings.radius;
         self.draw_vars.user_uniforms[1] = sdfer_settings.cutoff;
-        let grayscale_atlas_size = rasterizer.grayscale_atlas().size();
-        self.draw_vars.user_uniforms[2] = grayscale_atlas_size.width as f32;
-        self.draw_vars.user_uniforms[3] = grayscale_atlas_size.height as f32;
-        let color_atlas_size = rasterizer.color_atlas().size();
-        self.draw_vars.user_uniforms[4] = color_atlas_size.width as f32;
-        self.draw_vars.user_uniforms[5] = color_atlas_size.height as f32;
-        drop(rasterizer);
-        self.draw_vars.texture_slots[0] = Some(fonts.grayscale_texture(cx, pages[0]).clone());
-        self.draw_vars.texture_slots[1] = Some(fonts.color_texture(cx, pages[1]).clone());
+        for (slot, page) in pages.into_iter().enumerate() {
+            // Bind a complete transparent texture even on backends that
+            // require both samplers, without pinning an unused atlas page.
+            let texture = match page {
+                None => cx.null_texture(),
+                Some(page) if slot == 0 => fonts.grayscale_texture(cx, page).clone(),
+                Some(page) => fonts.color_texture(cx, page).clone(),
+            };
+            let (width, height) = texture.get_format(cx).vec_width_height().unwrap();
+            self.draw_vars.user_uniforms[2 + slot * 2] = width as f32;
+            self.draw_vars.user_uniforms[3 + slot * 2] = height as f32;
+            self.draw_vars.texture_slots[slot] = Some(texture);
+        }
     }
 
     fn draw_row(
@@ -517,7 +518,7 @@ impl DrawText {
         origin_in_lpxs: Point<f32>,
         row: &LaidoutRow,
         instances: &mut Option<ManyInstances>,
-        pages: &mut [usize; 2],
+        pages: &mut [Option<usize>; 2],
         viewport: Option<makepad_platform::Rect>,
     ) {
         let visible = viewport.filter(|_| self.font_scale > 0.0 && self.temp_y_shift == 0.0);
@@ -529,31 +530,49 @@ impl DrawText {
         } else {
             0..row.glyphs.len()
         };
-        for glyph in &row.glyphs[glyph_range] {
-            if let Some(viewport) = visible {
-                let bounds = glyph.paint_bounds_in_lpxs();
-                let left = origin_in_lpxs.x + bounds.origin.x * self.font_scale;
-                let top = origin_in_lpxs.y + bounds.origin.y * self.font_scale;
-                let right = left + bounds.size.width * self.font_scale;
-                let bottom = top + bounds.size.height * self.font_scale;
-                // Unknown raster extents are deliberately unbounded. Never
-                // interpret a nonfinite bound as evidence of invisibility.
-                if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()
-                    && (right < viewport.pos.x as f32
-                        || left > (viewport.pos.x + viewport.size.x) as f32
-                        || bottom < viewport.pos.y as f32
-                        || top > (viewport.pos.y + viewport.size.y) as f32)
-                {
-                    continue;
+        // Reserve a short run of visible glyphs before building instances.
+        // Workers get a head start, and mixed text can bind both first pages
+        // without sampling a placeholder when the first emoji arrives.
+        const LOOKAHEAD: usize = 16;
+        let dpi = cx.current_dpi_factor() as f32;
+        for chunk in row.glyphs[glyph_range].chunks(LOOKAHEAD) {
+            let mut prepared = [None; LOOKAHEAD];
+            let mut first_pages = [None; 2];
+            for (glyph, entry) in chunk.iter().zip(&mut prepared) {
+                if let Some(viewport) = visible {
+                    let bounds = glyph.paint_bounds_in_lpxs();
+                    let left = origin_in_lpxs.x + bounds.origin.x * self.font_scale;
+                    let top = origin_in_lpxs.y + bounds.origin.y * self.font_scale;
+                    let right = left + bounds.size.width * self.font_scale;
+                    let bottom = top + bounds.size.height * self.font_scale;
+                    // Nonfinite paint bounds are deliberately unbounded.
+                    if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()
+                        && (right < viewport.pos.x as f32
+                            || left > (viewport.pos.x + viewport.size.x) as f32
+                            || bottom < viewport.pos.y as f32
+                            || top > (viewport.pos.y + viewport.size.y) as f32)
+                    {
+                        continue;
+                    }
+                }
+                if let Some(raster) = glyph.font.rasterize_for_draw(glyph.id, glyph.font_size_in_lpxs * dpi) {
+                    first_pages[raster.atlas_kind as usize].get_or_insert(raster.atlas_page);
+                    *entry = Some((glyph, raster));
                 }
             }
-            self.draw_glyph(
-                cx,
-                origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale,
-                glyph,
-                instances,
-                pages,
-            );
+            if instances.is_none() {
+                *pages = first_pages;
+            }
+            for (glyph, raster) in prepared[..chunk.len()].iter().flatten() {
+                self.draw_glyph(
+                    cx,
+                    origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale,
+                    glyph,
+                    *raster,
+                    instances,
+                    pages,
+                );
+            }
         }
 
         let width_in_lpxs = row.width_in_lpxs * self.font_scale;
@@ -605,43 +624,40 @@ impl DrawText {
         cx: &mut Cx2d,
         origin_in_lpxs: Point<f32>,
         glyph: &LaidoutGlyph,
+        rasterized_glyph: RasterizedGlyph,
         instances: &mut Option<ManyInstances>,
-        pages: &mut [usize; 2],
+        pages: &mut [Option<usize>; 2],
     ) {
-        use crate::text::geom::Point;
-        let font_size_in_dpxs = glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32;
-        if let Some(rasterized_glyph) = glyph.font.rasterize_for_draw(glyph.id, font_size_in_dpxs) {
-            let slot = match rasterized_glyph.atlas_kind {
-                AtlasKind::Grayscale => 0,
-                AtlasKind::Color => 1,
-            };
-            if pages[slot] != rasterized_glyph.atlas_page {
-                if let Some(previous) = instances.take() {
-                    self.page_areas.push(cx.end_many_instances(previous));
-                }
-                pages[slot] = rasterized_glyph.atlas_page;
+        let slot = rasterized_glyph.atlas_kind as usize;
+        if pages[slot] != Some(rasterized_glyph.atlas_page) {
+            if let Some(previous) = instances.take() {
+                self.page_areas.push(cx.end_many_instances(previous));
             }
-            if instances.is_none() {
-                self.update_draw_vars(cx, *pages);
-                if !self.page_areas.is_empty() {
-                    // Do not append a returning page to an older batch: combining
-                    // glyphs and styled spans must retain their submission order.
-                    cx.get_draw_call(false, &self.draw_vars);
-                }
-                *instances = cx.begin_many_aligned_instances(&self.draw_vars);
-            }
-            let Some(instances) = instances else { return };
-            self.draw_rasterized_glyph(
-                Point::new(
-                    origin_in_lpxs.x + glyph.offset_in_lpxs() * self.font_scale,
-                    origin_in_lpxs.y,
-                ),
-                glyph.font_size_in_lpxs,
-                glyph.color,
-                rasterized_glyph,
-                &mut instances.instances,
-            );
+            pages[slot] = Some(rasterized_glyph.atlas_page);
         }
+        if instances.is_none() {
+            self.update_draw_vars(cx, *pages);
+            if !self.page_areas.is_empty() {
+                // Do not append a returning page to an older batch: combining
+                // glyphs and styled spans must retain their submission order.
+                cx.get_draw_call(false, &self.draw_vars);
+            }
+            *instances = cx.begin_many_aligned_instances(&self.draw_vars);
+            // Only the retained draw call needs these references. A dormant
+            // widget must not keep entire pages alive through its last draw.
+            self.draw_vars.texture_slots[..2].fill(None);
+        }
+        let Some(instances) = instances else { return };
+        self.draw_rasterized_glyph(
+            Point::new(
+                origin_in_lpxs.x + glyph.offset_in_lpxs() * self.font_scale,
+                origin_in_lpxs.y,
+            ),
+            glyph.font_size_in_lpxs,
+            glyph.color,
+            rasterized_glyph,
+            &mut instances.instances,
+        );
     }
 
     fn draw_rasterized_glyph(
