@@ -210,9 +210,15 @@ impl GlyphIndex {
         start.min(end)..end
     }
 
-    pub fn index_to_x(&self, index: usize, width: f32) -> f32 {
-        self.stops.binary_search_by_key(&index, |entry| entry.0).ok()
-            .map_or(width, |at| self.stops[at].1)
+    pub fn index_to_x(&self, index: usize, len: usize, width: f32, prefer_start: bool) -> f32 {
+        // The row end is an implicit stop, including after a multi-byte final grapheme.
+        if index >= len { return width; }
+        let at = match self.stops.binary_search_by_key(&index, |entry| entry.0) {
+            Ok(at) => at,
+            Err(at) if prefer_start => at.saturating_sub(1),
+            Err(at) => at,
+        };
+        self.stops.get(at).map_or(width, |stop| stop.1)
     }
 
     pub fn x_to_index(&self, x: f32, len: usize) -> usize {

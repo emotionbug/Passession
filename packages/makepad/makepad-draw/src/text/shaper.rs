@@ -3,6 +3,7 @@ use {
         async_layout::{immediate, Budget},
         cache::{vec_bytes, TextCache, RC_HEADER_BYTES},
         font::{Font, GlyphId},
+        geom::Size,
         slice::SliceExt,
         substr::Substr,
     },
@@ -247,7 +248,11 @@ impl Shaper {
                 id: glyph_info.glyph_id as u16,
                 cluster,
                 advance_in_ems: scale * glyph_position.x_advance as f32 / font.units_per_em(),
-                offset_in_ems: scale * glyph_position.x_offset as f32 / font.units_per_em(),
+                // Font coordinates point up; layout and paint coordinates point down.
+                offset_in_ems: Size::new(
+                    scale * glyph_position.x_offset as f32,
+                    -scale * glyph_position.y_offset as f32,
+                ) / font.units_per_em(),
                 is_tab: control == Some('\t'),
             }
         };
@@ -320,7 +325,7 @@ pub struct ShapedGlyph {
     pub id: GlyphId,
     pub cluster: usize,
     pub advance_in_ems: f32,
-    pub offset_in_ems: f32,
+    pub offset_in_ems: Size<f32>,
     /// A TAB: the blank space glyph, whose advance in a row is the distance to the next stop.
     pub is_tab: bool,
 }

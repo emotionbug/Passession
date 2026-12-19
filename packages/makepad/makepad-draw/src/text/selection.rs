@@ -17,6 +17,8 @@ impl Selection {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Cursor {
     pub index: usize,
+    /// Prefer the next row at a soft wrap. Inside a grapheme this same
+    /// affinity selects its leading edge; the opposite selects its trailing edge.
     pub prefer_next_row: bool,
 }
 

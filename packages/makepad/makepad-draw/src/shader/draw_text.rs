@@ -588,7 +588,7 @@ impl DrawText {
             for (glyph, raster) in prepared[..chunk.len()].iter().flatten() {
                 self.draw_glyph(
                     cx,
-                    origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale,
+                    origin_in_lpxs + Size::from(glyph.paint_origin_in_lpxs()) * self.font_scale,
                     glyph,
                     *raster,
                     instances,
@@ -671,10 +671,7 @@ impl DrawText {
         }
         let Some(instances) = instances else { return };
         self.draw_rasterized_glyph(
-            Point::new(
-                origin_in_lpxs.x + glyph.offset_in_lpxs() * self.font_scale,
-                origin_in_lpxs.y,
-            ),
+            origin_in_lpxs,
             glyph.font_size_in_lpxs,
             glyph.color,
             rasterized_glyph,

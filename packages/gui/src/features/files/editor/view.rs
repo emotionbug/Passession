@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use makepad_widgets::makepad_draw::text::layouter::LaidoutText;
+use makepad_widgets::makepad_draw::text::{layouter::LaidoutText, selection::Cursor};
 use makepad_widgets::text_input::{
     EditKind, TextEditShortcut, TextInputKeyCommand, TextInputMotion, normalize_input_lines,
 };
@@ -76,8 +76,16 @@ impl RowLayout {
         (self.slice.start + within).min(self.slice.end)
     }
 
-    fn x_at(&self, offset: usize) -> f64 {
-        self.origin + SourceEditor::x_in_row(&self.laid, &self.map, offset - self.slice.start)
+    fn x_at(&self, offset: usize, selection: Selection) -> f64 {
+        if self.laid.rows.is_empty() {
+            return self.origin;
+        }
+        let index = to_display(&self.map, offset - self.slice.start);
+        let cursor = Cursor {
+            index,
+            prefer_next_row: offset != selection.end(),
+        };
+        self.origin + self.laid.cursor_to_position(cursor).x_in_lpxs as f64
     }
 }
 
@@ -459,14 +467,6 @@ impl SourceEditor {
         layout
     }
 
-    fn x_in_row(laid: &LaidoutText, map: &[(usize, usize)], within: usize) -> f64 {
-        let display = to_display(map, within);
-        laid.rows
-            .first()
-            .map(|row| row.index_to_x_in_lpxs(display.min(row.text.len())) as f64)
-            .unwrap_or(0.0)
-    }
-
     fn index_at_x(laid: &LaidoutText, map: &[(usize, usize)], x: f64) -> usize {
         let display = laid
             .rows
@@ -511,7 +511,7 @@ impl SourceEditor {
         let row = self.row_of(offset);
         let (line, within_row) = self.row_to_line(row);
         let layout = self.layout_row(cx, kit, look, line, within_row, RowTarget::Offset(offset));
-        dvec2(layout.x_at(offset), row as f64 * line_height)
+        dvec2(layout.x_at(offset, self.buffer.selection), row as f64 * line_height)
     }
 
     fn scroll_bounds(&self, look: &EditorLook) -> DVec2 {
@@ -692,8 +692,8 @@ impl SourceEditor {
             let (a, b) = (sel.start(), sel.end());
             if !(sel.is_empty() || b < start || a > end || b == start) {
                 let (ra, rb) = (a.max(start), b.min(end));
-                let xa = layout.x_at(ra);
-                let mut xb = layout.x_at(rb);
+                let xa = layout.x_at(ra, sel);
+                let mut xb = layout.x_at(rb, sel);
                 // A selected line break shows as a char-wide tail.
                 if b > end && end == self.buffer.line_end(line) {
                     xb += self.char_width * 0.5;
@@ -725,7 +725,7 @@ impl SourceEditor {
                 let head = sel.head;
                 let at_row_end = head == end && (end == self.buffer.line_end(line));
                 if head >= start && (head < end || at_row_end) {
-                    let x = layout.x_at(head);
+                    let x = layout.x_at(head, sel);
                     caret_rect = Some(rect(x0 + x, y, 2.0, line_height));
                 }
             }

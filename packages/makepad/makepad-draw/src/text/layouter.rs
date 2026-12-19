@@ -1044,7 +1044,7 @@ impl LaidoutText {
         let row_index = self.cursor_to_row_index(cursor);
         let row = &self.rows[row_index];
         let x_in_lpxs = row.origin_in_lpxs.x
-            + row.index_to_x_in_lpxs(cursor.index - row.text.start_in_parent());
+            + row.caret_x(cursor.index - row.text.start_in_parent(), cursor.prefer_next_row);
         CursorPosition {
             row_index,
             x_in_lpxs,
@@ -1082,8 +1082,11 @@ impl LaidoutText {
 
     pub fn selection_rects_in_lpxs_clipped(&self, selection: Selection, top: f32, bottom: f32) -> Vec<Rect<f32>> {
         if self.rows.is_empty() { return Vec::new(); }
-        let start_row = self.cursor_to_row_index(selection.start());
-        let end_row = self.cursor_to_row_index(selection.end());
+        let first = selection.start();
+        let last = selection.end();
+        let collapsed = first.index == last.index;
+        let start_row = self.cursor_to_row_index(first);
+        let end_row = self.cursor_to_row_index(last);
         let visible = self.visible_row_range(top, bottom);
         let start = visible.start.max(start_row);
         let end = visible.end.min(end_row + 1);
@@ -1091,11 +1094,16 @@ impl LaidoutText {
         for row_index in start..end {
             let row = &self.rows[row_index];
             let left = if row_index == start_row {
-                row.index_to_x_in_lpxs(selection.start().index - row.text.start_in_parent())
+                let prefer_start = !collapsed || selection.cursor.prefer_next_row;
+                row.caret_x(first.index - row.text.start_in_parent(), prefer_start)
             } else { 0.0 };
-            let right = if row_index == end_row {
-                row.index_to_x_in_lpxs(selection.end().index - row.text.start_in_parent())
-            } else { row.width_in_lpxs };
+            let right = if row_index != end_row {
+                row.width_in_lpxs
+            } else if collapsed {
+                left
+            } else {
+                row.caret_x(last.index - row.text.start_in_parent(), false)
+            };
             rects.push(Rect::new(
                 Point::new(row.origin_in_lpxs.x + left, row.origin_in_lpxs.y - row.ascender_in_lpxs),
                 Size::new(right - left, row.ascender_in_lpxs - row.descender_in_lpxs),
@@ -1175,8 +1183,13 @@ impl LaidoutRow {
         self.glyph_index.x_to_index(x_in_lpxs, self.text.len())
     }
 
+    /// Row-relative byte offsets inside a grapheme resolve to its leading edge.
     pub fn index_to_x_in_lpxs(&self, index: usize) -> f32 {
-        self.glyph_index.index_to_x(index, self.width_in_lpxs)
+        self.caret_x(index, true)
+    }
+
+    fn caret_x(&self, index: usize, prefer_start: bool) -> f32 {
+        self.glyph_index.index_to_x(index, self.text.len(), self.width_in_lpxs, prefer_start)
     }
 }
 
@@ -1189,28 +1202,25 @@ pub struct LaidoutGlyph {
     pub id: GlyphId,
     pub cluster: usize,
     pub advance_in_ems: f32,
-    pub offset_in_ems: f32,
+    pub offset_in_ems: Size<f32>,
     pub(super) paint_bounds_in_ems: Rect<f32>,
 }
 
 impl LaidoutGlyph {
+    pub(crate) fn paint_origin_in_lpxs(&self) -> Point<f32> {
+        self.origin_in_lpxs + self.offset_in_ems * self.font_size_in_lpxs
+    }
+
     pub fn paint_bounds_in_lpxs(&self) -> Rect<f32> {
         let bounds = self.paint_bounds_in_ems;
         Rect::new(
-            Point::new(
-                self.origin_in_lpxs.x + self.offset_in_lpxs() + bounds.origin.x * self.font_size_in_lpxs,
-                self.origin_in_lpxs.y + bounds.origin.y * self.font_size_in_lpxs,
-            ),
+            self.paint_origin_in_lpxs() + Size::from(bounds.origin) * self.font_size_in_lpxs,
             bounds.size * self.font_size_in_lpxs,
         )
     }
 
     pub fn advance_in_lpxs(&self) -> f32 {
         self.advance_in_ems * self.font_size_in_lpxs
-    }
-
-    pub fn offset_in_lpxs(&self) -> f32 {
-        self.offset_in_ems * self.font_size_in_lpxs
     }
 
     pub fn ascender_in_lpxs(&self) -> f32 {
@@ -1721,6 +1731,46 @@ mod psess_linebreak_tests {
 
     fn near(actual: f32, expected: f32) -> bool {
         (actual - expected).abs() < 0.01
+    }
+
+    #[test]
+    fn partial_grapheme_ranges_and_carets_snap_to_their_own_edges() {
+        let (mut layouter, style) = layouter();
+        for cluster in ["e\u{301}", "\u{1f469}\u{200d}\u{1f4bb}"] {
+            let text = format!("title\np{cluster}tail{cluster}");
+            let result = layout(&mut layouter, style, &text, None);
+            let row = &result.rows[1];
+            let cursor = |index, prefer_next_row| Cursor { index, prefer_next_row };
+            for start in [1, row.text.len() - cluster.len()] {
+                let end = start + cluster.len();
+                let left = row.index_to_x_in_lpxs(start);
+                let right = row.index_to_x_in_lpxs(end);
+                assert!(left < right);
+                assert_eq!(right == row.width_in_lpxs, end == row.text.len());
+                let base = row.text.start_in_parent();
+                for (offset, _) in cluster.char_indices().skip(1) {
+                    let inside = base + start + offset;
+                    assert_eq!(row.index_to_x_in_lpxs(start + offset), left);
+                    for (prefer_next, x) in [(true, left), (false, right)] {
+                        let caret = cursor(inside, prefer_next);
+                        let pos = result.cursor_to_position(caret);
+                        assert_eq!((pos.row_index, pos.x_in_lpxs), (1, row.origin_in_lpxs.x + x));
+                        let rect = result.selection_rects_in_lpxs(Selection { anchor: caret, cursor: caret })[0];
+                        assert_eq!((rect.origin.x, rect.size.width), (pos.x_in_lpxs, 0.0));
+                    }
+                    // Match just the base, or select the suffix in reverse. The
+                    // range, not the cursor's wrap preference, owns the edges.
+                    for anchor in [base + start, base + end] {
+                        let rects = result.selection_rects_in_lpxs(Selection {
+                            anchor: cursor(anchor, false), cursor: cursor(inside, anchor < inside),
+                        });
+                        assert_eq!(rects.len(), 1);
+                        assert_eq!(rects[0].origin.x, row.origin_in_lpxs.x + left);
+                        assert_eq!(rects[0].size.width, right - left);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! inset, optional trailing status text.
 
 use makepad_widgets::makepad_draw::event::DigitId;
+use makepad_widgets::makepad_draw::text::selection::Cursor;
 use makepad_widgets::text_input::{
     EditKind, TextEditShortcut, TextInputKeyCommand, normalize_input_lines,
 };
@@ -207,13 +208,17 @@ impl TextField {
             );
         }
         let laid = kit.layout(cx, s, self.buffer.text(), None);
-        let x_of = |index: usize| {
-            laid.rows
-                .first()
-                .map(|row| row.index_to_x_in_lpxs(index) as f64)
-                .unwrap_or(0.0)
-        };
         let sel = self.buffer.selection;
+        let x_of = |index: usize| {
+            if laid.rows.is_empty() {
+                return 0.0;
+            }
+            let cursor = Cursor {
+                index,
+                prefer_next_row: index != sel.end(),
+            };
+            laid.cursor_to_position(cursor).x_in_lpxs as f64
+        };
         if self.focused && !self.owns_selection && !sel.is_empty() && cx.has_key_focus(ime_area) {
             cx.claim_text_selection(ime_area);
             self.owns_selection = true;

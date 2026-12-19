@@ -160,7 +160,7 @@ struct TransferGlyph {
     id: GlyphId,
     cluster: usize,
     advance: f32,
-    offset: f32,
+    offset: Size<f32>,
     bounds: Rect<f32>,
 }
 
@@ -814,7 +814,9 @@ mod tests {
                 assert_eq!(a.id, b.id);
                 assert_eq!(a.cluster, b.cluster);
                 assert_eq!(a.color, b.color);
-                assert_eq!([a.font_size_in_lpxs, a.advance_in_ems, a.offset_in_ems], [b.font_size_in_lpxs, b.advance_in_ems, b.offset_in_ems]);
+                assert_eq!(a.font_size_in_lpxs, b.font_size_in_lpxs);
+                assert_eq!(a.advance_in_ems, b.advance_in_ems);
+                assert_eq!(a.offset_in_ems, b.offset_in_ems);
                 assert_eq!(a.paint_bounds_in_lpxs(), b.paint_bounds_in_lpxs());
             }
         }
@@ -891,6 +893,45 @@ mod tests {
         layouter.set_fallback_requests(Some(refreshed.clone()));
         layouter.get_or_layout(params);
         assert_eq!(refreshed.drain().0, vec![missing]);
+    }
+
+    #[test]
+    fn positioned_marks_survive_hydration_and_extend_visible_ink() {
+        let (mut worker, style) = fixture();
+        let (mut ui, _) = fixture();
+        // Both marks remain separate glyphs in Liberation Mono.
+        let source = "X\u{301}g\u{323}";
+        let options = LayoutOptions::default();
+        let layout = worker.layout_shared(source.into(), &[Span { style, len: source.len() }], options);
+        let key = Key { revision: 1, fonts: 1, options };
+        let transfer = immediate(Transfer::from_layout(key, layout, &Budget::unlimited()));
+        let mut hydration = Hydration::new(transfer);
+        let mut glyphs = 4;
+        let mut rows = 1;
+        assert!(hydration.advance(|id| ui.load_font(id), &mut glyphs, &mut rows));
+        let text = &hydration.text;
+        let row = &text.rows[0];
+        let font = &row.glyphs[0].font;
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(source);
+        buffer.guess_segment_properties();
+        let shaped = rustybuzz::shape(font.rustybuzz_face(), &[], buffer);
+        let positions = shaped.glyph_positions();
+        assert!(positions[1].y_offset > 0 && positions[3].y_offset < 0);
+        for i in [1, 3] {
+            let glyph = &row.glyphs[i];
+            let delta = positions[i].y_offset as f32 / font.units_per_em() * glyph.font_size_in_lpxs;
+            assert_eq!(glyph.paint_origin_in_lpxs().y, -delta);
+            let bounds = glyph.paint_bounds_in_lpxs();
+            let unshifted = glyph.paint_bounds_in_ems.origin.y * glyph.font_size_in_lpxs;
+            assert_eq!(bounds.origin.y, unshifted - delta);
+        }
+        let top = row.origin_in_lpxs.y + row.glyphs[1].paint_bounds_in_lpxs().origin.y;
+        let below = row.glyphs[3].paint_bounds_in_lpxs();
+        let bottom = row.origin_in_lpxs.y + (below.origin.y + below.size.height);
+        assert_eq!(text.paint_y_bounds(), Some((top, bottom)));
+        assert_eq!(text.visible_row_range(top, top), 0..1);
+        assert_eq!(text.visible_row_range(bottom, bottom), 0..1);
     }
 
     #[test]
