@@ -319,28 +319,33 @@ def phase(name, log, display, run, output, settle=0.65):
     print(f'{name}: {len(oracle)} presentations, {oracle.count("equal")} partial matches, '
           f'{oracle.count("mismatch")} mismatches, {oracle.count("error")} oracle errors, '
           f'{frames} timed frames, {timing}', flush=True)
+    return len(oracle)
 
 
 def exercise(log, d, args):
-    def step(name, func, settle=0.65):
-        phase(name, log, d, func, args.screenshots, settle)
+    def step(name, func, settle=0.65, *, transition=False):
+        presented = phase(name, log, d, func, args.screenshots, settle)
+        if transition and not args.profile and not presented:
+            raise AssertionError(f'{name}: no frame presented; check fixture navigation and input coordinates')
+
+    def back():
+        d.click(30, 34)
+
+    def push():
+        # In the desktop fixture a separate live spinner sits above the parent.
+        d.click(*(args.compact_row or (175, 365 if args.compact else 412)))
 
     if args.compact:
-        def back():
-            d.click(30, 34)
-        row_x, row_y = args.compact_row or (175, 395)
-        def push():
-            d.click(row_x, row_y)
         step('compact-parent-stream', lambda: d.move(240, 365), 3.2)
         for n in range(1, 4):
-            step(f'compact-pop-{n}', back, 0.9)
-            step(f'compact-push-{n}', push, 0.9)
+            step(f'compact-pop-{n}', back, 0.9, transition=True)
+            step(f'compact-push-{n}', push, 0.9, transition=True)
         step('chat-fling', lambda: d.fling(220, 230, direction=1), 1.4)
         step('chat-fling-reset', lambda: d.wheel(220, 400, 5, 30))
         step('composer-focus', lambda: (d.tap(140, 690), d.key('d')))
         step('composer-blur', lambda: (d.key('BackSpace'), d.click(180, 69)))
-        step('subagent-sheet-open', lambda: d.tap(*args.compact_pill))
-        step('child-sheet-open', lambda: d.tap(*args.compact_child), 1.7)
+        step('subagent-sheet-open', lambda: d.tap(*args.compact_pill), transition=True)
+        step('child-sheet-open', lambda: d.tap(*args.compact_child), 1.7, transition=True)
         step('child-chat-fling', lambda: d.fling(210, 230, direction=1), 1.4)
         step('child-sheet-close', lambda: d.key('Escape'))
         step('subagent-sheet-reopen', lambda: d.tap(*args.compact_pill))
@@ -353,7 +358,7 @@ def exercise(log, d, args):
         step('settings-open', lambda: d.tap(*args.settings))
         step('settings-fling', lambda: d.fling(215, 620), 1.4)
         step('settings-close', lambda: d.key('Escape'))
-        step('live-session-push', push)
+        step('live-session-push', push, transition=True)
         step('live-session-stream', lambda: d.move(220, 360), 3.2)
         step('live-chat-fling', lambda: d.fling(220, 230, direction=1), 1.4)
         step('live-composer-focus', lambda: d.tap(140, 690))
@@ -373,7 +378,7 @@ def exercise(log, d, args):
         step('sheet-transitions', sheets, 0.2)
         return
     step('hover', lambda: d.move(390, 90))
-    step('typing', lambda: (d.click(165, 237), [d.key(key) for key in 'damage']))
+    step('typing', lambda: (d.click(470, 800), [d.key(key) for key in 'damage']), transition=True)
     step('typing-reset', lambda: [d.key('BackSpace') for _ in 'damage'])
     step('scroll', lambda: d.wheel(620, 400, 4, 10))
     step('scroll-back', lambda: d.wheel(620, 400, 5, 20))
@@ -387,8 +392,8 @@ def exercise(log, d, args):
     step('popover-open', lambda: d.click(*args.wide_pill))
     step('popover-close', lambda: d.key('Escape'))
     step('resize-compact', lambda: d.geometry(420, 760))
-    step('compact-pop', lambda: d.click(30, 34))
-    step('compact-push', lambda: d.click(*(args.compact_row or (175, 437))))
+    step('compact-pop', back, transition=True)
+    step('compact-push', push, transition=True)
     step('compact-escape-pop', lambda: d.key('Escape'))
 
 
